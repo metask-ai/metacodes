@@ -212,10 +212,14 @@ pub fn prefixOf(exe_path: []const u8) ?[]const u8 {
     return std.fs.path.dirname(bin_dir);
 }
 
+fn openManifest(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadShared(path);
+}
+
 fn manifestRoot(prefix: []const u8, buf: []u8) Error!?[]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const manifest_path = try joinZ(&path_buf, &.{ prefix, manifest_relative_path });
-    const fd = pfs.open(manifest_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    const fd = openManifest(manifest_path.ptr);
     if (fd < 0) {
         if (!pfs.exists(manifest_path.ptr)) return null;
         return error.InstallManifestUnreadable;
@@ -582,6 +586,30 @@ test "a verbatim install manifest root is never joined to the prefix" {
     try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveFrom(inputs, &buf));
     try install.writeManifest("{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"\\\\\\\\?\\\\C:\\\\mc-state\"}");
     try std.testing.expectError(error.StateRootNotAbsolute, resolveFrom(inputs, &buf));
+}
+
+test "an install replaces the manifest while a reader still holds it open, and that reader keeps the bytes it opened" {
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    const old_record = "{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"state-a\"}";
+    try install.writeManifest(old_record);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try joinZ(&path_buf, &.{ install.root, manifest_relative_path });
+    const reader = openManifest(path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+
+    try @import("fs.zig").writeAtomicMode(std.testing.allocator, path, "{\"schema_version\":\"metacodes-install-v1\",\"state_root\":\"state-b\"}", 0o644);
+
+    var held_buf: [256]u8 = undefined;
+    const held = pfs.read(reader, &held_buf);
+    try std.testing.expect(held >= 0);
+    try std.testing.expectEqualStrings(old_record, held_buf[0..@intCast(held)]);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = try resolveFrom(.{ .exe_path = install.exe, .home = install.root }, &buf);
+    try std.testing.expectEqual(Source.install, resolved.source);
+    try std.testing.expectEqualStrings("state-b", std.fs.path.basename(resolved.path));
 }
 
 test "a broken manifest fails closed instead of falling back to home" {

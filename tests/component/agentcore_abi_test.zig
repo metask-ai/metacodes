@@ -23094,13 +23094,25 @@ const ConcurrentAdd = struct {
     fixture: *AuthFixture,
     request: []const u8,
     code: u32 = wire.STATUS_INTERNAL_ERROR,
+    answer: [1024]u8 = undefined,
+    answer_len: usize = 0,
 
     fn run(self: *ConcurrentAdd) void {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         self.code = self.fixture.api.provider().addCustom()(self.fixture.runtime, sdk.bytesView(self.request), sdk.bytesView(""), &out, &diagnostic);
+        const json = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else "";
+        const kept = json[0..@min(json.len, self.answer.len)];
+        @memcpy(self.answer[0..kept.len], kept);
+        self.answer_len = kept.len;
         self.fixture.api.bufferRelease()(&out);
         self.fixture.api.bufferRelease()(&diagnostic);
+    }
+
+    fn expectLanded(self: *const ConcurrentAdd) !void {
+        if (self.code == wire.STATUS_OK) return;
+        std.debug.print("concurrent add_custom refused ({d}): {s}\n", .{ self.code, self.answer[0..self.answer_len] });
+        return error.ProviderCallRefused;
     }
 };
 
@@ -23116,8 +23128,8 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     const thread_b = try std.Thread.spawn(.{}, ConcurrentAdd.run, .{&second});
     thread_a.join();
     thread_b.join();
-    try std.testing.expectEqual(wire.STATUS_OK, first.code);
-    try std.testing.expectEqual(wire.STATUS_OK, second.code);
+    try first.expectLanded();
+    try second.expectLanded();
     const both = try providerList(&fixture);
     try std.testing.expect(listedProvider(both, "relay-a") != null);
     try std.testing.expect(listedProvider(both, "relay-b") != null);
@@ -23146,6 +23158,35 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     try std.testing.expect(std.mem.indexOf(u8, text, "x_hand_note") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "kept") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "relay-a") != null and std.mem.indexOf(u8, text, "relay-b") != null and std.mem.indexOf(u8, text, "relay-c") != null);
+}
+
+test "L2 provider: add_custom lands while another reader holds config.json open, and that reader keeps the bytes it opened" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-a\",\"channels\":[{\"protocol\":\"openai_chat\",\"base_url\":\"https://a.example.com/v1\"}],\"models\":[{\"id\":\"a\"}]}", ""));
+    const opened = try configText(&fixture);
+    const config_path = try std.fs.path.joinZ(a, &.{ fixture.settings.root, "config.json" });
+    const reader = core.util_fs.openPrivateRead(config_path);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-b\",\"channels\":[{\"protocol\":\"anthropic_messages\",\"base_url\":\"https://b.example.com\"}],\"models\":[{\"id\":\"b\"}]}", ""));
+    const listed = try providerList(&fixture);
+    try std.testing.expect(listedProvider(listed, "relay-a") != null);
+    try std.testing.expect(listedProvider(listed, "relay-b") != null);
+
+    var held: std.ArrayList(u8) = .empty;
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const read = pfs.read(reader, &buffer);
+        try std.testing.expect(read >= 0);
+        if (read == 0) break;
+        try held.appendSlice(a, buffer[0..@intCast(read)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
 }
 
 test "L2 provider: probe asks a custom provider's endpoint with its stored key, an address without one, and refuses a built-in provider and a key sent to a new origin" {
@@ -31804,32 +31845,86 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     try std.testing.expectEqual(@as(usize, 1), probe.idle_done);
 }
 
+const BackgroundJobGate = struct {
+    path: [:0]u8,
+    opened: bool = false,
+
+    fn init(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !BackgroundJobGate {
+        const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+        errdefer gpa.free(path);
+        if (pfs.makeFifo(path.ptr, 0o600) != 0) return error.MakeFifoFailed;
+        return .{ .path = path };
+    }
+
+    fn deinit(self: *BackgroundJobGate, gpa: std.mem.Allocator) void {
+        gpa.free(self.path);
+    }
+
+    fn open(self: *BackgroundJobGate) !void {
+        if (self.opened) return;
+        const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY }, 0);
+        if (fd < 0) return error.OpenFifoFailed;
+        defer pfs.close(fd);
+        if (!pfs.writeAll(fd, "\n")) return error.WriteFifoFailed;
+        self.opened = true;
+    }
+
+    fn openWhileRunWaits(raw: ?*anyopaque, _: ?*const wire.RunContextV1) callconv(.c) u32 {
+        const self: *BackgroundJobGate = @ptrCast(@alignCast(raw.?));
+        self.open() catch return 2;
+        return 0;
+    }
+};
+
 test "L2 run policy: background_job_notifications makes the Run wait for a background shell job and tells the model it ended; off, the Run ends at once" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const bash_bg = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 0.3; printf finished\\\",\\\"run_in_background\\\":true}");
-    const bodies = [_][]const u8{ bash_bg, FINAL_SSE, bash_bg, FINAL_SSE, FINAL_SSE };
+    const first_job = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"read line < first.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const second_job = teamToolSse("b2", "Bash", "{\\\"command\\\":\\\"read line < second.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const bodies = [_][]const u8{ first_job, FINAL_SSE, second_job, FINAL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
+    var first_gate = try BackgroundJobGate.init(a, fixture.settings.root, "first.gate");
+    defer first_gate.deinit(a);
+    var second_gate = try BackgroundJobGate.init(a, fixture.settings.root, "second.gate");
+    defer second_gate.deinit(a);
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
-    const callbacks = eventCallbacks(null, acceptEvent);
+    var callbacks = eventCallbacks(&second_gate, acceptEvent);
+    callbacks.on_pending_input = BackgroundJobGate.openWhileRunWaits;
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
 
     _ = try host.run("start it");
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const started = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    try std.testing.expectEqualStrings("running", started.get("shell").?.array.items[0].object.get("status").?.string);
+    try std.testing.expect(!second_gate.opened);
+
+    try first_gate.open();
+    const deadline = core.util_time.nowMs() + 3000;
+    while (true) {
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        if (!std.mem.eql(u8, jobs.get("shell").?.array.items[0].object.get("status").?.string, "running")) break;
+        if (core.util_time.nowMs() >= deadline) return error.BackgroundJobDidNotFinish;
+        core.util_time.sleepMs(10);
+    }
 
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
     const waited = try host.run("start it and wait");
     try std.testing.expectEqual(wire.STOP_END_TURN, waited.stop_reason_code);
+    try std.testing.expect(second_gate.opened);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
-    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
+    const tag = "<task-notification>";
+    const before = std.mem.count(u8, try requestBody(server, 1), tag);
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 2), tag));
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 3), tag));
+    try std.testing.expectEqual(before + 2, std.mem.count(u8, try requestBody(server, 4), tag));
 }
 
 test "L2 jobs: describe stays readable while a background shell runs and checkpoint export stays busy" {

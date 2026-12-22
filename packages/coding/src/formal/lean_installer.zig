@@ -1154,9 +1154,13 @@ fn copyArchiveNoFollow(io: std.Io, src_z: [*:0]const u8, dst_path: []const u8, e
     if (total != expected_bytes) return error.ArchiveSizeMismatch;
 }
 
+fn openSmallFile(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadSharedNoFollow(path);
+}
+
 fn readSmallFilePfs(arena: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
     const path_z = arena.dupeZ(u8, path) catch return null;
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(c_uint, 0));
+    const fd = openSmallFile(path_z.ptr);
     if (fd < 0) return null;
     defer _ = pfs.close(fd);
     var out: std.ArrayList(u8) = .empty;
@@ -3203,6 +3207,31 @@ test "cleanupLeftoversLocked drops downloads, staging, tmp, retired, and old fil
     _ = try std.Io.Dir.cwd().statFile(testing.io, try std.fs.path.join(arena, &.{ root, lock_file_name }), .{});
     _ = try std.Io.Dir.cwd().statFile(testing.io, keep_gen, .{});
     _ = try std.Io.Dir.cwd().statFile(testing.io, old_unowned, .{});
+}
+
+test "the current pointer is replaced while a reader still holds it open, and that reader keeps the generation it opened" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const deadline_ms = time.nowMs() + 5_000;
+
+    try writeCurrentPointer(arena, testing.io, root, "gen-1111111111111111", null, deadline_ms, .{ .max_attempts = 1 });
+    const current_path = try std.fs.path.join(arena, &.{ root, current_pointer_name });
+    const current_z = try arena.dupeZ(u8, current_path);
+    const reader = openSmallFile(current_z.ptr);
+    try testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    try writeCurrentPointer(arena, testing.io, root, "gen-2222222222222222", null, deadline_ms, .{ .max_attempts = 1 });
+
+    var held_buf: [64]u8 = undefined;
+    const held = pfs.read(reader, &held_buf);
+    try testing.expect(held >= 0);
+    try testing.expectEqualStrings("gen-1111111111111111\n", held_buf[0..@intCast(held)]);
+    try testing.expectEqualStrings("gen-2222222222222222\n", readSmallFilePfs(arena, current_path, max_current_file_bytes) orelse return error.TestUnexpectedResult);
 }
 
 test "failed fallback update preserves current pointer and previous generation" {

@@ -1193,11 +1193,15 @@ fn projectDirs(arena: std.mem.Allocator, root: []const u8, cwd: []const u8) Erro
     return out.toOwnedSlice(arena);
 }
 
+pub fn openConfigFile(path: [*:0]const u8) @import("platform").fs.Fd {
+    return @import("platform").fs.openReadShared(path);
+}
+
 /// Configuration files are small; a file that cannot be read is absent.
 fn readFileOrNull(arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
     const pfs = @import("platform").fs;
     const path_z = arena.dupeZ(u8, path) catch return null;
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openConfigFile(path_z.ptr);
     if (fd < 0) return null;
     defer _ = pfs.close(fd);
     var out: std.ArrayList(u8) = .empty;

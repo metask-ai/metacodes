@@ -23,6 +23,8 @@ use metacodes_tui::app::terminal::Selection;
 use metacodes_tui::app::terminal::SelectionState;
 use metacodes_tui::term::clipboard;
 use metacodes_tui::term::clipboard::CopyNotice;
+use metacodes_tui::term::clipboard::NATIVE_TIMEOUT;
+use metacodes_tui::term::clipboard::Piped;
 use metacodes_tui::term::clipboard::TmuxClipboard;
 use metacodes_tui::term::env::KeyboardPolicy;
 use metacodes_tui::term::env::Multiplexer;
@@ -363,15 +365,15 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
     );
     let two = NonZeroUsize::new(2).unwrap();
     assert_eq!(
-        clipboard::notice_for(true, TmuxClipboard::Drops, two),
+        clipboard::notice_for(Piped::Copied, TmuxClipboard::Drops, two),
         CopyNotice::SystemClipboard { chars: two }
     );
     assert_eq!(
-        clipboard::notice_for(false, TmuxClipboard::Unknown, two),
+        clipboard::notice_for(Piped::Failed, TmuxClipboard::Unknown, two),
         CopyNotice::TerminalClipboard { chars: two }
     );
     assert_eq!(
-        clipboard::notice_for(false, TmuxClipboard::Drops, two),
+        clipboard::notice_for(Piped::Failed, TmuxClipboard::Drops, two),
         CopyNotice::TmuxDropped
     );
     let chars = NonZeroUsize::new(2_207).unwrap();
@@ -388,9 +390,18 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
         "! tmux did not pass it on: set-clipboard on"
     );
     let (succeeds, fails) = exit_status_programs();
-    assert!(clipboard::pipe_to(&succeeds, "x"));
-    assert!(!clipboard::pipe_to(&fails, "x"));
-    assert!(!clipboard::pipe_to(Path::new("/no/such/pbcopy"), "x"));
+    assert_eq!(
+        clipboard::pipe_to(&succeeds, "x", NATIVE_TIMEOUT),
+        Piped::Copied
+    );
+    assert_eq!(
+        clipboard::pipe_to(&fails, "x", NATIVE_TIMEOUT),
+        Piped::Failed
+    );
+    assert_eq!(
+        clipboard::pipe_to(Path::new("/no/such/pbcopy"), "x", NATIVE_TIMEOUT),
+        Piped::Failed
+    );
     let mut out = Vec::new();
     let notice = clipboard::copy("hi", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
@@ -414,7 +425,7 @@ fn a_native_copy_that_succeeds_sends_no_osc52_and_a_failed_one_falls_back_to_it(
         "hi",
         Some(|text: &str| {
             asked = Some(text.to_string());
-            true
+            Piped::Copied
         }),
         TmuxClipboard::Drops,
         &mut out,
@@ -427,7 +438,7 @@ fn a_native_copy_that_succeeds_sends_no_osc52_and_a_failed_one_falls_back_to_it(
     let mut out = Vec::new();
     let notice = clipboard::copy_with(
         "hi",
-        Some(|_: &str| false),
+        Some(|_: &str| Piped::Failed),
         TmuxClipboard::Unknown,
         &mut out,
     );
@@ -435,19 +446,61 @@ fn a_native_copy_that_succeeds_sends_no_osc52_and_a_failed_one_falls_back_to_it(
     assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
 
     let mut out = Vec::new();
-    let notice = clipboard::copy_with("hi", Some(|_: &str| false), TmuxClipboard::Drops, &mut out);
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|_: &str| Piped::Failed),
+        TmuxClipboard::Drops,
+        &mut out,
+    );
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
     assert_eq!(notice, Some(CopyNotice::TmuxDropped));
 
     let mut out = Vec::new();
     let notice = clipboard::copy_with(
         "hi",
-        None::<fn(&str) -> bool>,
+        None::<fn(&str) -> Piped>,
         TmuxClipboard::Unknown,
         &mut out,
     );
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
     assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|_: &str| Piped::TimedOut),
+        TmuxClipboard::Unknown,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TimedOut { chars: two }));
+
+    let mut out = Vec::new();
+    let notice = clipboard::copy_with(
+        "hi",
+        Some(|_: &str| Piped::TimedOut),
+        TmuxClipboard::Drops,
+        &mut out,
+    );
+    assert_eq!(out, b"\x1b]52;c;aGk=\x07");
+    assert_eq!(notice, Some(CopyNotice::TmuxDropped));
+}
+
+#[test]
+fn a_timed_out_copy_warns_and_says_where_the_text_went() {
+    let chars = NonZeroUsize::new(2_207).unwrap();
+    let notice = CopyNotice::TimedOut { chars };
+    assert!(notice.warns());
+    assert_eq!(
+        notice.forms(),
+        vec![
+            "! The system clipboard timed out; sent 2,207 chars to the terminal's clipboard",
+            "! Copy timed out; sent 2,207 chars",
+            "! Copy timed out",
+        ]
+    );
+    assert!(!CopyNotice::SystemClipboard { chars }.warns());
+    assert!(!CopyNotice::TerminalClipboard { chars }.warns());
 }
 
 #[test]
@@ -603,6 +656,49 @@ fn assert_box_at_bottom(d: &Driver) {
 }
 
 #[test]
+fn a_tab_in_the_draft_draws_four_columns_and_a_selection_over_it_copies_the_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nassistant hi there\nend\n", 80, 24, dir.path());
+    d.event(Event::Paste("col1\tcol2 end".into()));
+    let buf = drawn(&d);
+    let areas = metacodes_tui::view::layout(&d.state);
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    let start = find_cell(&buf, "col1");
+    let end = find_cell(&buf, "end");
+    assert_eq!(start, (areas.input.x, areas.input.y));
+    assert_eq!(find_cell(&buf, "col2"), (start.0 + 8, start.1));
+    assert!(joints.contains(&metacodes_tui::app::terminal::Joint::Tab {
+        row: start.1,
+        col: start.0 + 4,
+        width: 4,
+    }));
+    let whole = Selection {
+        anchor: start,
+        focus: (end.0 + 2, end.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &whole, &joints),
+        "col1\tcol2 end"
+    );
+    let from_inside = Selection {
+        anchor: (start.0 + 6, start.1),
+        focus: (start.0 + 11, start.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &from_inside, &joints),
+        "\tcol2"
+    );
+    let before = Selection {
+        anchor: start,
+        focus: (start.0 + 3, start.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &before, &joints),
+        "col1"
+    );
+}
+
+#[test]
 fn a_short_transcript_puts_the_input_right_after_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("await-input\nassistant hi there\nend\n", 80, 24, dir.path());
@@ -684,7 +780,7 @@ fn selection_and_soft_wrap_joints_follow_the_moved_box() {
     assert!(
         joints
             .iter()
-            .all(|j| j.row > areas.transcript.y && j.row < areas.transcript.bottom())
+            .all(|j| j.row() > areas.transcript.y && j.row() < areas.transcript.bottom())
     );
     let buf = drawn(&d);
     let start = find_cell(&buf, "alpha");
@@ -1534,6 +1630,7 @@ fn osc52_goes_out_first_and_the_first_clipboard_program_that_works_wins() {
         "hi",
         &[&["/usr/bin/false"], &["/no/such/xclip"], &["/usr/bin/true"]],
         TmuxClipboard::Drops,
+        NATIVE_TIMEOUT,
         &mut out,
     );
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
@@ -1544,21 +1641,67 @@ fn osc52_goes_out_first_and_the_first_clipboard_program_that_works_wins() {
         "hi",
         &[&["/usr/bin/false"], &[]],
         TmuxClipboard::Unknown,
+        NATIVE_TIMEOUT,
         &mut out,
     );
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
     assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
 
     let mut out = Vec::new();
-    let notice = clipboard::copy_then_programs("hi", &[], TmuxClipboard::Drops, &mut out);
+    let notice =
+        clipboard::copy_then_programs("hi", &[], TmuxClipboard::Drops, NATIVE_TIMEOUT, &mut out);
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
     assert_eq!(notice, Some(CopyNotice::TmuxDropped));
 
     let mut out = Vec::new();
-    let notice =
-        clipboard::copy_then_programs("", &[&["/usr/bin/true"]], TmuxClipboard::Unknown, &mut out);
+    let notice = clipboard::copy_then_programs(
+        "",
+        &[&["/usr/bin/true"]],
+        TmuxClipboard::Unknown,
+        NATIVE_TIMEOUT,
+        &mut out,
+    );
     assert_eq!(out, b"\x1b]52;c;\x07");
     assert_eq!(notice, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clipboard_program_that_never_reads_or_exits_is_abandoned_at_the_injected_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stuck = dir.path().join("stuck-copy");
+    std::fs::write(&stuck, "#!/bin/sh\n/bin/sleep 3600\n").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stuck = stuck.to_str().unwrap().to_string();
+    let text = "x".repeat(4 << 20);
+    let limit = Duration::from_millis(300);
+    let (done, finished) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let notice = clipboard::copy_then_programs(
+            &text,
+            &[&[stuck.as_str()], &["/usr/bin/true"]],
+            TmuxClipboard::Unknown,
+            limit,
+            &mut out,
+        );
+        let piped = clipboard::pipe_to(Path::new(&stuck), &text, limit);
+        let _ = done.send((notice, out == clipboard::osc52(&text).as_bytes(), piped));
+    });
+    let (notice, sent_osc52, piped) = finished
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the copy returned instead of blocking on the helper's full stdin pipe");
+    assert!(started.elapsed() >= limit * 2);
+    let chars = NonZeroUsize::new(4 << 20).unwrap();
+    assert_eq!(notice, Some(CopyNotice::TimedOut { chars }));
+    assert!(sent_osc52);
+    assert_eq!(piped, Piped::TimedOut);
+    assert_eq!(
+        notice.unwrap().text(),
+        "! The system clipboard timed out; sent 4,194,304 chars to the terminal's clipboard"
+    );
 }
 
 #[test]

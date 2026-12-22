@@ -1938,6 +1938,48 @@ test "runner -p: --openai-protocol chat on a provider that lists only Chat Compl
     try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions", .chat_completions);
 }
 
+fn queryRelayConfig(a: std.mem.Allocator, origin: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\{{"custom_providers": {{"house-relay": {{
+        \\  "display_name": "House relay",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{{"name": "{s}", "kind": "api_key", "canonical": true}}],
+        \\  "channels": [{{"id": "primary", "base_url": "{s}/relay/v1/?api-version=2024-10-21&user=a", "protocol": "openai_chat"}}],
+        \\  "models": [{{"request_model_id": "relay-model", "display_name": "Relay model"}}]}}}}}}
+    , .{ RELAY_ENV, origin });
+}
+
+test "runner -p: a channel base_url with a query string sends Chat Completions to the path with the query kept after it" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer relay.stop();
+    try case.write("state/config.json", try queryRelayConfig(a, try originOf(a, relay)));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/chat/completions?api-version=2024-10-21&user=a", .chat_completions);
+}
+
+test "runner -p: --openai-protocol responses on a channel base_url with a query string moves the path, keeps the query, and --verbose names the Responses wire" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var relay = try harness.MockServer.startCassette(&.{RESPONSES_SSE}, 0);
+    defer relay.stop();
+    const origin = try originOf(a, relay);
+    try case.write("state/config.json", try queryRelayConfig(a, origin));
+
+    const out = try case.run(&.{RELAY_ENV ++ "=" ++ RELAY_KEY}, &.{ "--provider", "house-relay", "--model", "relay-model", "--openai-protocol", "responses", "--verbose", "-p", "hi" });
+    try expectOpenAiTurn(out, relay, "/relay/v1/responses?api-version=2024-10-21&user=a", .responses);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "provider route: house-relay/primary [openai_responses]"));
+    try expectAbsent(out.stderr, "[openai_chat]");
+    const endpoint = try std.fmt.allocPrint(a, "  endpoint {s}/relay/v1/responses?api-version=2024-10-21&user=a\n", .{origin});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, endpoint));
+}
+
 test "runner -p protocol route: an explicit responses protocol on a provider whose only OpenAI channel speaks Chat Completions moves there, sends to /responses, and the note names /responses" {
     var case: Case = undefined;
     try case.init();
