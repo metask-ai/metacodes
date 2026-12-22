@@ -107,7 +107,7 @@ The release unit is complete on every supported platform: the TUI and TinyKG
 as a separate archive of the same release, pinned into the executable too, and
 is downloaded into `libexec/metacodes/` the first time a project activates
 project rules (`metacodes lean install [--from <archive>]` installs it
-offline; see [LOCAL_CONFIG.md](LOCAL_CONFIG.md#preview-features)). Runtime
+offline; see [LOCAL_CONFIG.md](LOCAL_CONFIG.md#lean-kernel)). Runtime
 resolution checks the environment-variable pair first, then the adjacent file
 with its compiled-in digest, and `metacodes doctor` reports every runtime asset
 and the state root.
