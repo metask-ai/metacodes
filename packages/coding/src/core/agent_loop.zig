@@ -8818,6 +8818,7 @@ test "a write admitted through a link whose target does not exist is denied, not
     const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
     for ([_]@import("metacodes-guard").permission.mode.Mode{ .default, .accept_edits, .bypass_permissions }) |mode| {
         var pc = permission_mod.createContext(mode, a);
+        pc.no_interactive_prompt = true;
         pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
         const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
         const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = ghost, .content = "x" }, .{});
@@ -8849,6 +8850,7 @@ fn runAfterRootMove(
     calls: []const MovedRootCall,
     slots: []tool_exec_mod.Slot,
 ) !usize {
+    pc.no_interactive_prompt = true;
     var dummy: u8 = 0;
     const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
     const host = tools_mod.HostServices{ .ctx = @ptrCast(moving), .workingRootFn = MovingRoot.current };
