@@ -287,22 +287,22 @@
       "hash_style": "windows",
       "state_root": "@/state",
       "legacy_root": null,
-      "project_root": "C:\\Users\\dev\\repo",
-      "cwd": "C:\\Users\\dev\\repo",
+      "project_root": "C:\\Work\\dev\\repo",
+      "cwd": "C:\\Work\\dev\\repo",
       "session_dir": {
         "root": "@/sessions",
-        "hash_input": "C:/Users/dev/repo",
+        "hash_input": "C:/Work/dev/repo",
         "sid": "0123456789abcdef01234612"
       },
       "active": [
         {
           "root": "@/state",
-          "hash_input": "C:\\Users\\dev\\repo"
+          "hash_input": "C:\\Work\\dev\\repo"
         }
       ],
       "expected": {
         "root": "@/state",
-        "hash_input": "C:\\Users\\dev\\repo"
+        "hash_input": "C:\\Work\\dev\\repo"
       }
     },
     {
@@ -310,22 +310,22 @@
       "hash_style": "windows",
       "state_root": "@/state",
       "legacy_root": null,
-      "project_root": "C:\\Users\\dev\\repo",
-      "cwd": "C:\\Users\\dev\\repo",
+      "project_root": "C:\\Work\\dev\\repo",
+      "cwd": "C:\\Work\\dev\\repo",
       "session_dir": {
         "root": "@/custom-sessions",
-        "hash_input": "C:/Users/dev/repo",
+        "hash_input": "C:/Work/dev/repo",
         "sid": "0123456789abcdef01234613"
       },
       "active": [
         {
           "root": "@/custom-sessions",
-          "hash_input": "C:\\Users\\dev\\repo"
+          "hash_input": "C:\\Work\\dev\\repo"
         }
       ],
       "expected": {
         "root": "@/custom-sessions",
-        "hash_input": "C:\\Users\\dev\\repo"
+        "hash_input": "C:\\Work\\dev\\repo"
       }
     },
     {
@@ -333,22 +333,22 @@
       "hash_style": "windows",
       "state_root": "@/state",
       "legacy_root": "@/legacy",
-      "project_root": "C:\\Users\\dev\\repo",
-      "cwd": "C:\\Users\\dev\\repo\\packages\\api",
+      "project_root": "C:\\Work\\dev\\repo",
+      "cwd": "C:\\Work\\dev\\repo\\packages\\api",
       "session_dir": {
         "root": "@/sessions",
-        "hash_input": "C:/Users/dev/repo/packages/api",
+        "hash_input": "C:/Work/dev/repo/packages/api",
         "sid": "0123456789abcdef01234614"
       },
       "active": [
         {
           "root": "@/legacy",
-          "hash_input": "C:\\Users\\dev\\repo\\packages\\api"
+          "hash_input": "C:\\Work\\dev\\repo\\packages\\api"
         }
       ],
       "expected": {
         "root": "@/legacy",
-        "hash_input": "C:\\Users\\dev\\repo\\packages\\api"
+        "hash_input": "C:\\Work\\dev\\repo\\packages\\api"
       }
     },
     {
@@ -356,26 +356,26 @@
       "hash_style": "windows",
       "state_root": "@/state",
       "legacy_root": null,
-      "project_root": "C:\\Users\\dev\\repo",
-      "cwd": "C:\\Users\\dev\\repo",
+      "project_root": "C:\\Work\\dev\\repo",
+      "cwd": "C:\\Work\\dev\\repo",
       "session_dir": {
         "root": "@/sessions",
-        "hash_input": "C:/Users/dev/repo",
+        "hash_input": "C:/Work/dev/repo",
         "sid": "0123456789abcdef01234615"
       },
       "active": [
         {
           "root": "@/state",
-          "hash_input": "C:\\Users\\dev\\repo"
+          "hash_input": "C:\\Work\\dev\\repo"
         },
         {
           "root": "@/state",
-          "hash_input": "C:/Users/dev/repo"
+          "hash_input": "C:/Work/dev/repo"
         }
       ],
       "expected": {
         "root": "@/state",
-        "hash_input": "C:/Users/dev/repo"
+        "hash_input": "C:/Work/dev/repo"
       }
     },
     {
@@ -762,22 +762,22 @@
       "hash_style": "windows",
       "state_root": "@/state",
       "legacy_root": null,
-      "project_root": "c:\\Users\\dev\\repo",
-      "cwd": "c:\\Users\\dev\\repo",
+      "project_root": "c:\\Work\\dev\\repo",
+      "cwd": "c:\\Work\\dev\\repo",
       "session_dir": {
         "root": "@/sessions",
-        "hash_input": "C:/Users/dev/repo",
+        "hash_input": "C:/Work/dev/repo",
         "sid": "0123456789abcdef01234713"
       },
       "active": [
         {
           "root": "@/state",
-          "hash_input": "C:/Users/dev/repo"
+          "hash_input": "C:/Work/dev/repo"
         }
       ],
       "expected": {
         "root": "@/state",
-        "hash_input": "C:/Users/dev/repo"
+        "hash_input": "C:/Work/dev/repo"
       }
     },
     {
@@ -785,22 +785,22 @@
       "hash_style": "windows",
       "state_root": "@/state",
       "legacy_root": null,
-      "project_root": "c:\\Users\\dev\\repo",
-      "cwd": "c:\\Users\\dev\\repo",
+      "project_root": "c:\\Work\\dev\\repo",
+      "cwd": "c:\\Work\\dev\\repo",
       "session_dir": {
         "root": "@/sessions",
-        "hash_input": "C:/Users/dev/repo",
+        "hash_input": "C:/Work/dev/repo",
         "sid": "0123456789abcdef01234714"
       },
       "active": [
         {
           "root": "@/state",
-          "hash_input": "c:\\Users\\dev\\repo"
+          "hash_input": "c:\\Work\\dev\\repo"
         }
       ],
       "expected": {
         "root": "@/state",
-        "hash_input": "c:\\Users\\dev\\repo"
+        "hash_input": "c:\\Work\\dev\\repo"
       }
     },
     {
