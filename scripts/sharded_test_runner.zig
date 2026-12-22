@@ -9,6 +9,10 @@ const builtin = @import("builtin");
 const std = @import("std");
 const test_id_record = @import("test_id_record.zig");
 
+pub const std_options: std.Options = .{
+    .unexpected_error_tracing = builtin.os.tag != .windows and (std.Options{}).unexpected_error_tracing,
+};
+
 const shard_count_env = "METACODES_TEST_SHARD_COUNT";
 const shard_index_env = "METACODES_TEST_SHARD_INDEX";
 const skip_files_env = "METACODES_TEST_SKIP_FILES";
