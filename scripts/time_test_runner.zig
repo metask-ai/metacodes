@@ -5,6 +5,10 @@
 const builtin = @import("builtin");
 const std = @import("std");
 
+pub const std_options: std.Options = .{
+    .unexpected_error_tracing = builtin.os.tag != .windows and (std.Options{}).unexpected_error_tracing,
+};
+
 const slow_test_top_count = 24;
 
 const SlowTest = struct {
