@@ -825,6 +825,21 @@ fn resume_hint_matches_the_zig_exit_lines() {
         resume_hint_for(HintShell::Windows, "x", Some("C:\\a%b c"), None, false),
         ""
     );
+    for curly in ["say \u{201C}hi\u{201D}", "low \u{201E}quote"] {
+        assert_eq!(
+            resume_hint_for(HintShell::Windows, curly, None, None, false),
+            format!(
+                "\nResume this session with:\nmetacodes --resume\n{}\n",
+                metacodes_tui::app::run::RESUME_FALLBACK_NOTE
+            ),
+            "{curly}"
+        );
+        assert!(
+            resume_hint_for(HintShell::Posix, curly, None, None, false)
+                .contains(&format!("--resume '{curly}'")),
+            "{curly}"
+        );
+    }
 }
 
 #[test]

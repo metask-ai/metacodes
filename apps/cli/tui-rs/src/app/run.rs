@@ -921,7 +921,7 @@ fn single_quoted(word: &str) -> String {
 }
 
 fn double_quoted(word: &str) -> Option<String> {
-    let unsafe_char = |c: char| c.is_control() || "\"$`%!^".contains(c);
+    let unsafe_char = |c: char| c.is_control() || "\"$`%!^\u{201C}\u{201D}\u{201E}".contains(c);
     if word.chars().any(unsafe_char) || word.ends_with('\\') {
         return None;
     }
