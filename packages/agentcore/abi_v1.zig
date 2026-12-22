@@ -2262,11 +2262,67 @@ const AbiSession = struct {
         try self.teamwork.pending.append(observation.runId(), json);
     }
 
+    fn computeLiveDisplayLabel(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
+        var f: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+        const root_path = auth_login.resolvedSessionsRoot(&f) catch return fallback;
+        if (root_path.len == 0) return fallback;
+        const sessions = core.transcript.listSessionsMerged(
+            self.core_session.workspace.root,
+            .{ .path = root_path },
+            transcript_admin.legacyRoot(),
+            arena,
+        ) catch return fallback;
+        const sid = self.core_session.session_id.asSlice();
+        const label_info = (transcript_admin.findDisplayLabelForSession(arena, sessions, sid) catch return fallback) orelse return fallback;
+        return label_info.display_label;
+    }
+
+    fn encodeSessionTitleUpdatedJson(
+        self: *AbiSession,
+        alloc: std.mem.Allocator,
+        update: *const core.session_autotitle_runner.TitleUpdate,
+    ) error{OutOfMemory}![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const label = self.computeLiveDisplayLabel(arena_state.allocator(), update.display_label);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.writeAll("{\"session_title_updated\":{\"session_id\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, update.session_id.asSlice()) catch return error.OutOfMemory;
+        w.writeAll(",\"title\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, update.title) catch return error.OutOfMemory;
+        w.writeAll(",\"display_label\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, label) catch return error.OutOfMemory;
+        w.writeAll(",\"title_source\":") catch return error.OutOfMemory;
+        core.util_json.writeJsonString(w, @tagName(update.title_source)) catch return error.OutOfMemory;
+        if (update.usage) |usage| {
+            w.print(",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"cost_usd\":{d}}}", .{
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cost_usd,
+            }) catch return error.OutOfMemory;
+        }
+        w.writeAll("}}") catch return error.OutOfMemory;
+        return buf.toOwnedSlice() catch return error.OutOfMemory;
+    }
+
+    fn deliverPendingTitleUpdate(self: *AbiSession) !void {
+        const update = self.auto_title.takePendingUpdate() orelse return;
+        defer update.deinit(allocator);
+        const json = try self.encodeSessionTitleUpdatedJson(allocator, &update);
+        defer allocator.free(json);
+        try self.deliverTeamwork(json);
+    }
+
     fn pollEvents(self: *AbiSession) !void {
         if (self.teamwork.observers != null) {
             var items = try self.teamwork.pending.take();
             defer teamwork_session.ProgressQueue.release(&items);
             for (items.items) |item| try self.deliverTeamwork(item.json);
+        }
+        if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+            try self.deliverPendingTitleUpdate();
         }
         var ledger = try self.core_session.tasks.snapshotLedger(allocator);
         defer ledger.deinit();
@@ -8039,6 +8095,7 @@ const SessionBuildConfig = struct {
     new_session_id: ?core.session_id.SessionId = null,
     initial_goal: ?*const core.goal.Goal = null,
     lock_holder_out: ?*core.session_lock.LockHolder = null,
+    auto_title_enabled: bool = false,
 };
 
 const RestoredTranscript = struct {
@@ -8548,6 +8605,7 @@ fn buildAbiSession(
         else
             0,
         .prompt_checkpoint_section = prompt_section,
+        .auto_title_enabled = config.auto_title_enabled and config.transcript != null and config.restored == null,
     };
     keep_permission_state = true;
     keep_permission_audit = true;
@@ -9505,12 +9563,18 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const host = config.host orelse return fail(wire.STATUS_INVALID_ARGUMENT, "Session Host config is required", out_error);
     const callbacks = callbacks_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "session callbacks are required", out_error);
     const out = out_session orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
-    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or
+    if (config.struct_size != @sizeOf(wire.SessionCreateConfigV1) or config.reserved0 != 0 or config.reserved1 != 0 or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
         callbacks.struct_size != @sizeOf(wire.SessionCallbacksV1) or callbacks.reserved0 != 0 or
         !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
+    const auto_title_enabled: bool = switch (config.auto_title_code) {
+        wire.AUTO_TITLE_DEFAULT => false,
+        wire.AUTO_TITLE_ON => true,
+        wire.AUTO_TITLE_OFF => false,
+        else => return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error),
+    };
     const run_control = runControl(config.run_control_flags) orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
     const kind = provider(host.provider_kind_code) orelse
@@ -9657,6 +9721,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .new_session_id = new_session_id,
         .initial_goal = initial_goal,
         .lock_holder_out = &lock_holder,
+        .auto_title_enabled = auto_title_enabled,
     }) catch |err| {
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [256]u8 = undefined;
@@ -10595,6 +10660,14 @@ fn sessionRunInputImpl(
     }
     if (self.facade_poisoned.load(.acquire))
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+        self.deliverPendingTitleUpdate() catch |err| {
+            if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            if (err == error.CallbackFailed) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+            self.facade_poisoned.store(true, .release);
+            return self.failOnRecordedCallbackFailure(out_error);
+        };
+    }
     self.syncMetaskCatalog(false);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
     const options = options_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "run options are required", out_error);
@@ -10867,16 +10940,41 @@ fn sessionRunInputImpl(
     if (self.auto_title_enabled and
         result.stop_reason == .end_turn and
         !self.facade_poisoned.load(.acquire) and
-        self.transcript_writer != null and
         !self.auto_title.isAttempted())
     {
-        if (constraints) |owned| {
-            if (owned.native().request_gate) |gate| {
-                if (!gate.allowsRequest(.{
-                    .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
-                    .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
-                })) {
-                    autotitle_gate_allowed = false;
+        var config_auto_title: ?bool = null;
+        if (self.core_session.workspace.state_root.len > 0) {
+            const cfg = core.file_config.loadFromHome(allocator, self.core_session.workspace.state_root) catch core.file_config.FileConfig{};
+            defer cfg.deinit(allocator);
+            config_auto_title = cfg.auto_title;
+        }
+        const auto_title_will_run = core.session_autotitle.resolveEnabled(.{
+            .persist_transcript = self.transcript_writer != null,
+            .is_headless = false,
+            .agent_depth = self.core_session.agent_depth,
+            .is_teammate = self.core_session.isTeammateSession(),
+            .tty_skip_model = core.file_config.isTtySkipModelEnv(),
+            .explicit_override = self.core_session.auto_title_override,
+            .env_override = core.file_config.autoTitleEnvOverride(),
+            .config_auto_title = config_auto_title,
+        });
+        if (auto_title_will_run) {
+            if (self.transcript_writer) |*w| {
+                if (!w.hasExistingTitle()) {
+                    const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
+                    if (profile_opt) |profile| {
+                        profile.deinit(allocator);
+                        if (constraints) |owned| {
+                            if (owned.native().request_gate) |gate| {
+                                if (!gate.allowsRequest(.{
+                                    .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
+                                    .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+                                })) {
+                                    autotitle_gate_allowed = false;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -10890,6 +10988,14 @@ fn sessionRunInputImpl(
         run_id,
         terminalPhaseForStopReason(result.stop_reason),
     )) return self.failOnRecordedCallbackFailure(out_error);
+    if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+        self.deliverPendingTitleUpdate() catch |err| {
+            if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+            if (err == error.CallbackFailed) self.recordCallbackStatus(wire.STATUS_CALLBACK_FAILED);
+            self.facade_poisoned.store(true, .release);
+            return self.failOnRecordedCallbackFailure(out_error);
+        };
+    }
     const stop_code = switch (self.budget_state.last_outcome) {
         .budget_exhausted => wire.STOP_CHECKPOINT_BUDGET_EXHAUSTED,
         .resource_limit => wire.STOP_CHECKPOINT_RESOURCE_LIMIT,
@@ -11381,6 +11487,7 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .export_state = sessionExportState,
     .export_increment = sessionExportIncrement,
     .rollback_for_retry = SessionJsonCall(sessionRollbackForRetry).run,
+    .rename_session = SessionJsonCall(sessionRename).run,
 };
 
 const legacy_session_control_api_v1 = blk: {
@@ -11390,6 +11497,7 @@ const legacy_session_control_api_v1 = blk: {
     value.export_state = null;
     value.rollback_for_retry = null;
     value.export_increment = null;
+    value.rename_session = null;
     break :blk value;
 };
 
@@ -11663,6 +11771,94 @@ fn sessionRunShell(self: *AbiSession, request: []const u8, failure: *auth_login.
     return record.takeResult();
 }
 
+fn sessionRename(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    const runtime = self.runtime orelse return sessionUnusable(failure);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return auth_login.refuse(failure, catalogLifecycleStatus(err), @errorName(err));
+    defer runtime_call.deinit();
+    if (!self.tryBeginMutation()) return sessionBusy(failure);
+    defer self.finishMutation();
+    if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+
+    const RenameReq = struct {
+        custom_title: []const u8,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try provider_config.parse(RenameReq, arena, request, failure);
+
+    const writer = if (self.transcript_writer) |*w|
+        w
+    else
+        return provider_config.reject(
+            failure,
+            wire.STATUS_INVALID_STATE,
+            "the session has no persistent transcript",
+            "session_not_persisted",
+            &.{},
+        );
+
+    var outcome = self.auto_title.renameActive(writer, self.core_session.session_id, parsed.custom_title) catch |err| return switch (err) {
+        error.InvalidCustomTitle, error.TitleTooLong => provider_config.reject(
+            failure,
+            wire.STATUS_INVALID_ARGUMENT,
+            "custom_title must be valid UTF-8 within 256 bytes without control characters",
+            "invalid_custom_title",
+            &.{},
+        ),
+        error.UnsupportedTranscriptFormat => blk: {
+            const info = core.transcript.readFormatInfo(writer.dir, arena) catch core.transcript.FormatInfo{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            const owned_msg = core.transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
+            const msg = owned_msg orelse "saved session uses a newer format version than this build supports; upgrade before continuing";
+            const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
+            const max_ver = std.fmt.allocPrint(arena, "{d}", .{core.transcript.FORMAT_VERSION}) catch "1";
+            const refused = provider_config.reject(
+                failure,
+                wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+                msg,
+                "unsupported_transcript_format",
+                &.{
+                    .{ .key = "session_id", .value = self.core_session.session_id.asSlice() },
+                    .{ .key = "format_version", .value = fmt_ver },
+                    .{ .key = "max_supported_format_version", .value = max_ver },
+                    .{ .key = "writer_product", .value = info.writer_product },
+                    .{ .key = "kernel_version", .value = info.kernel_version },
+                },
+            );
+            failure.owned_message = owned_msg;
+            break :blk refused;
+        },
+        error.OutOfMemory => auth_login.outOfMemory(failure),
+        else => provider_config.reject(
+            failure,
+            wire.STATUS_CORE_ERROR,
+            "the active session cannot be renamed",
+            "transcript_rename_failed",
+            &.{.{ .key = "cause", .value = @errorName(err) }},
+        ),
+    };
+    defer outcome.deinit(allocator);
+
+    const display_label = self.computeLiveDisplayLabel(arena, outcome.display_label);
+    var out = auth_login.Writer.init();
+    defer out.deinit();
+    out.raw("{\"session_id\":") catch return auth_login.outOfMemory(failure);
+    out.string(self.core_session.session_id.asSlice()) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"title\":") catch return auth_login.outOfMemory(failure);
+    out.string(outcome.title) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"custom_title\":") catch return auth_login.outOfMemory(failure);
+    out.string(outcome.custom_title) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"auto_title\":") catch return auth_login.outOfMemory(failure);
+    out.string(outcome.auto_title) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"title_source\":") catch return auth_login.outOfMemory(failure);
+    out.string(@tagName(outcome.title_source)) catch return auth_login.outOfMemory(failure);
+    out.raw(",\"display_label\":") catch return auth_login.outOfMemory(failure);
+    out.string(display_label) catch return auth_login.outOfMemory(failure);
+    out.raw("}") catch return auth_login.outOfMemory(failure);
+    return out.finish() catch auth_login.outOfMemory(failure);
+}
+
 fn sessionRollbackForRetry(self: *AbiSession, _: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
@@ -11767,6 +11963,46 @@ fn transcriptDeleteSession(
     return ownedJson(out, encoded);
 }
 
+fn transcriptRenameSession(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = transcript_admin.renameSession(runtime.core_runtime, request, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
+fn transcriptSetArchived(
+    runtime_handle: ?*wire.RuntimeHandle,
+    request_json: wire.BytesViewV1,
+    out_result_json: ?*wire.OwnedBytesV1,
+    out_error: ?*wire.OwnedBytesV1,
+) callconv(.c) u32 {
+    if (out_result_json) |out| out.* = .{ .ptr = null, .len = 0 };
+    emptyError(out_error);
+    const runtime = runtimeFrom(runtime_handle orelse return fail(wire.STATUS_INVALID_ARGUMENT, "runtime is required", out_error));
+    const out = out_result_json orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result_json is required", out_error);
+    var runtime_call = runtime.catalogs.enterCall() catch |err|
+        return failError(catalogLifecycleStatus(err), err, out_error);
+    defer runtime_call.deinit();
+    const request = jsonRequest(request_json, out_error) orelse return wire.STATUS_INVALID_ARGUMENT;
+    var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
+    const encoded = transcript_admin.setArchived(runtime.core_runtime, request, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    return ownedJson(out, encoded);
+}
+
 const transcript_api_v1 = wire.TranscriptApiV1{
     .struct_size = @sizeOf(wire.TranscriptApiV1),
     .reserved0 = 0,
@@ -11776,6 +12012,9 @@ const transcript_api_v1 = wire.TranscriptApiV1{
     .import_session = JsonCall(transcript_admin.importSession).run,
     .delete_session = transcriptDeleteSession,
     .export_session = JsonCall(transcript_admin.exportSession).run,
+    .rename_session = transcriptRenameSession,
+    .set_archived = transcriptSetArchived,
+    .migrate_sessions = JsonCall(transcript_admin.migrateSessions).run,
 };
 
 const jobs_api_v1 = wire.JobsApiV1{
@@ -11971,6 +12210,7 @@ const auth_api_v1 = wire.AuthApiV1{
 };
 
 fn jsonFailed(failure: auth_login.Failure, out: *wire.OwnedBytesV1, out_error: ?*wire.OwnedBytesV1) u32 {
+    defer if (failure.owned_message) |msg| allocator.free(msg);
     if (failure.result) |result| out.* = .{ .ptr = result.ptr, .len = result.len };
     return fail(failure.status, failure.message, out_error);
 }
@@ -12368,15 +12608,18 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 36), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 37), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expect(api.team.?.take_spawn != null);
-    try std.testing.expectEqual(@as(u32, 56), api.transcript.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 80), api.transcript.?.struct_size);
     try std.testing.expect(api.transcript.?.delete_session != null);
     try std.testing.expect(api.transcript.?.export_session != null);
+    try std.testing.expect(api.transcript.?.rename_session != null);
+    try std.testing.expect(api.transcript.?.set_archived != null);
+    try std.testing.expect(api.transcript.?.migrate_sessions != null);
     try std.testing.expectEqual(@as(u32, 56), api.jobs.?.struct_size);
     try std.testing.expect(api.jobs.?.stop_all != null);
     try std.testing.expectEqual(@as(u32, 32), api.kg.?.struct_size);
@@ -12396,8 +12639,10 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.session_control.?.rollback_for_retry == null);
-    try std.testing.expectEqual(@as(u32, 176), extended.session_control.?.struct_size);
+    try std.testing.expect(api.session_control.?.rename_session == null);
+    try std.testing.expectEqual(@as(u32, 184), extended.session_control.?.struct_size);
     try std.testing.expect(extended.session_control.?.rollback_for_retry != null);
+    try std.testing.expect(extended.session_control.?.rename_session != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);
     try std.testing.expect(api.goal != null);

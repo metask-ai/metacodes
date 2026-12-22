@@ -12,8 +12,10 @@
   `-Dlean-kernel-sha256` build option and `build/agentcore.zig`
   `lean_kernel_sha256` field; migrate runtime and test env variables to
   `METACODES_LEAN_KERNEL_{PATH,SHA256,TIMEOUT_MS}` and
-  `METACODES_TEST_LEAN_KERNEL_{PATH,SHA256}` while failing closed on legacy
-  kernel env variables. `doctor` keeps both `formal_kernel` and
+  `METACODES_TEST_LEAN_KERNEL_{PATH,SHA256}`. The legacy kernel env
+  variables never name the kernel any more: a legacy variable with a value is
+  ignored with a one-time warning that names it and points to
+  `METACODES_LEAN_KERNEL_*`. `doctor` keeps both `formal_kernel` and
   `project_kernel` checks pointing at the single binary and digest.
 - Protect Windows upgrades in `install.zig` by running `removeDropped` before
   overwriting `manifest.json` and renaming locked dropped files to

@@ -703,6 +703,46 @@ static napi_value json_output(napi_env env, const char *operation, uint32_t stat
     return value;
 }
 
+static napi_value runtime_transcript_json(
+    napi_env env,
+    napi_callback_info info,
+    const char *operation,
+    metask_agentcore_json_request_fn_v1 fn
+) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "runtime and request are required"); return NULL; }
+    runtime_t *runtime = get_runtime(env, argv[0]);
+    if (runtime == NULL) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = fn(runtime->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, operation, status, &output, &diagnostic);
+}
+
+static napi_value runtime_transcript_list_sessions(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
+}
+
+static napi_value runtime_transcript_resolve_session_id(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
+}
+
+static napi_value runtime_transcript_rename_session(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.rename_session", g_api->transcript->rename_session);
+}
+
+static napi_value runtime_transcript_set_archived(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.set_archived", g_api->transcript->set_archived);
+}
+
+static napi_value runtime_transcript_migrate_sessions(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
+}
+
 static napi_value runtime_connect_configured(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2];
@@ -1137,6 +1177,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
     owned_t new_session_id = {0}, initial_goal = {0};
     uint32_t persist_transcript = 0;
+    uint32_t auto_title_code = METASK_AGENTCORE_AUTO_TITLE_DEFAULT;
     uint32_t callback_flags = 0;
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
@@ -1158,6 +1199,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
         !get_property_string(env, cfg, "initialGoalJson", &initial_goal) ||
         !get_property_u32(env, cfg, "persistTranscript", &persist_transcript) ||
+        !get_property_u32(env, cfg, "autoTitleCode", &auto_title_code) ||
         !get_property_u32(env, cfg, "callbackFlags", &callback_flags) ||
         !get_property_u32(env, cfg, "pendingInputEnabled", &pending_input_enabled) ||
         !get_property_string(env, cfg, "model", &model) ||
@@ -1195,6 +1237,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.model = view_of(&model);
     config.new_session_id = view_of(&new_session_id);
     config.persist_transcript = persist_transcript;
+    config.auto_title_code = auto_title_code;
+    config.reserved1 = 0;
 
     session = (session_t *)calloc(1, sizeof(session_t));
     if (session == NULL) {
@@ -1541,6 +1585,27 @@ static napi_value session_update_credential(napi_env env, napi_callback_info inf
     }
     g_api->buffer_release(&diagnostic);
     return NULL;
+}
+
+static napi_value session_rename_session(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
+    if (control->struct_size < offsetof(metask_agentcore_session_control_api_v1, rename_session) + sizeof(control->rename_session) ||
+        control->rename_session == NULL) {
+        napi_throw_error(env, "UNSUPPORTED", "session.rename_session is unavailable in this library");
+        return NULL;
+    }
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = control->rename_session(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "session.rename_session", status, &output, &diagnostic);
 }
 
 static napi_value session_set_run_policy(napi_env env, napi_callback_info info) {
@@ -1980,6 +2045,11 @@ NAPI_MODULE_INIT() {
     EXPORT("runtimeDestroy", runtime_destroy);
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
     EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
+    EXPORT("runtimeTranscriptListSessions", runtime_transcript_list_sessions);
+    EXPORT("runtimeTranscriptResolveSessionId", runtime_transcript_resolve_session_id);
+    EXPORT("runtimeTranscriptRenameSession", runtime_transcript_rename_session);
+    EXPORT("runtimeTranscriptSetArchived", runtime_transcript_set_archived);
+    EXPORT("runtimeTranscriptMigrateSessions", runtime_transcript_migrate_sessions);
     EXPORT("sessionCreate", session_create);
     EXPORT("sessionRun", session_run);
     EXPORT("sessionAbort", session_abort);
@@ -1988,6 +2058,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
+    EXPORT("sessionRenameSession", session_rename_session);
     EXPORT("sessionSetRunPolicy", session_set_run_policy);
     EXPORT("sessionSetRoute", session_set_route);
     EXPORT("sessionAbortTeamworkInterview", session_abort_teamwork_interview);

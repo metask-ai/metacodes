@@ -720,7 +720,7 @@ metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.sessions_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.rules_state_root: []const u8 = ""
-metacodes-core.agent_session.SessionConfig.require_rules_state_root: bool = false
+metacodes-core.agent_session.SessionConfig.require_rules_state_root: bool = true
 metacodes-core.agent_session.SessionConfig.metask_ledger: bool = false
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
@@ -3979,6 +3979,8 @@ metacodes-core.project_rule_bundle.LoadedActive.rules: []const RuleEntry
 metacodes-core.project_rule_bundle.LoadedActive.deinit: fn deinit(self: *LoadedActive) void
 metacodes-core.project_rule_bundle.projectIdentity: fn projectIdentity(project_root: []const u8) [64]u8
 metacodes-core.project_rule_bundle.hasActive: fn hasActive(directory: []const u8) bool
+metacodes-core.project_rule_bundle.activeProjectSha256: fn activeProjectSha256(allocator: std.mem.Allocator, directory: []const u8) ?[64]u8
+metacodes-core.project_rule_bundle.sameActivePointer: fn sameActivePointer(allocator: std.mem.Allocator, first: []const u8, second: []const u8) bool
 metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput: struct
 metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.evidence_dir: []const u8
 metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.evaluation_dir: ?[]const u8 = null
@@ -4019,6 +4021,8 @@ metacodes-core.project_rule_activation.RunControl.allocator: std.mem.Allocator
 metacodes-core.project_rule_activation.RunControl.session_dir: []u8
 metacodes-core.project_rule_activation.RunControl.state_root: ?[]u8 = null
 metacodes-core.project_rule_activation.RunControl.require_state_root: bool = false
+metacodes-core.project_rule_activation.RunControl.cwd: ?[]u8 = null
+metacodes-core.project_rule_activation.RunControl.legacy_root: ?[]u8 = null
 metacodes-core.project_rule_activation.RunControl.journal: journal_mod.Journal
 metacodes-core.project_rule_activation.RunControl.project_gate: ?*RunGate
 metacodes-core.project_rule_activation.RunControl.operational_observation_id: ?[64]u8
@@ -4030,7 +4034,8 @@ metacodes-core.project_rule_activation.RunControl.Options.abort: ?*const @import
 metacodes-core.project_rule_activation.RunControl.Options.report: ?*journal_mod.OpenReport = null
 metacodes-core.project_rule_activation.RunControl.Options.state_root: ?[]const u8 = null
 metacodes-core.project_rule_activation.RunControl.Options.require_state_root: bool = false
-metacodes-core.project_rule_activation.RunControl.init: fn init( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, report: ?*journal_mod.OpenReport, ) !*RunControl
+metacodes-core.project_rule_activation.RunControl.Options.cwd: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunControl.Options.legacy_root: ?[]const u8 = null
 metacodes-core.project_rule_activation.RunControl.initWithOptions: fn initWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, options: Options, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.loadProjectGate: fn loadProjectGate( self: *RunControl, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, ) !void
 metacodes-core.project_rule_activation.RunControl.observer: fn observer(self: *RunControl) observation.Sink
@@ -4045,18 +4050,54 @@ metacodes-core.project_rule_activation.RunGate.allocator: std.mem.Allocator
 metacodes-core.project_rule_activation.RunGate.directory: []u8
 metacodes-core.project_rule_activation.RunGate.active: bundle.LoadedActive
 metacodes-core.project_rule_activation.RunGate.runtime: runtime_gate.RuntimeGate
-metacodes-core.project_rule_activation.RunGate.load: fn load( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
 metacodes-core.project_rule_activation.RunGate.LoadOptions: struct
 metacodes-core.project_rule_activation.RunGate.LoadOptions.state_root: ?[]const u8 = null
 metacodes-core.project_rule_activation.RunGate.LoadOptions.require_state_root: bool = false
-metacodes-core.project_rule_activation.RunGate.loadWithStateRoot: fn loadWithStateRoot( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.LoadOptions.cwd: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunGate.LoadOptions.legacy_root: ?[]const u8 = null
 metacodes-core.project_rule_activation.RunGate.loadWithOptions: fn loadWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, options: LoadOptions, ) !?*RunGate
 metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) protocol.Gate
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
-metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
-metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
-metacodes-core.project_rule_activation.anyActiveRules: fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8) error{OutOfMemory}!bool
-metacodes-core.project_rule_activation.resolveActiveRulesDirectory: fn resolveActiveRulesDirectory( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, ) !?[]u8
+metacodes-core.project_rule_activation.shadowed_rules_format: const = "note: enforcing the project rules at {s}; the different active project rules at {s} are not enforced"
+metacodes-core.project_rule_activation.shadowed_unavailable_format: const = "note: enforcing the project rules at {s}; {s} could not be checked for other active project rules"
+metacodes-core.project_rule_activation.shadowNotice: fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8
+metacodes-core.project_rule_activation.lookup_unavailable_format: const = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules"
+metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
+metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, ProjectRulesLookupUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
+metacodes-core.project_rule_activation.anyActiveRules: fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8, legacy_root: ?[]const u8) error{OutOfMemory}!bool
+metacodes-core.project_rule_activation.RulesLookup: struct
+metacodes-core.project_rule_activation.RulesLookup.session_dir: []const u8
+metacodes-core.project_rule_activation.RulesLookup.state_root: ?[]const u8
+metacodes-core.project_rule_activation.RulesLookup.project_root: []const u8
+metacodes-core.project_rule_activation.RulesLookup.cwd: []const u8
+metacodes-core.project_rule_activation.RulesLookup.legacy_root: ?[]const u8
+metacodes-core.project_rule_activation.HashStyle: enum
+metacodes-core.project_rule_activation.HashStyle.host
+metacodes-core.project_rule_activation.HashStyle.posix
+metacodes-core.project_rule_activation.HashStyle.windows
+metacodes-core.project_rule_activation.ShadowKind: enum
+metacodes-core.project_rule_activation.ShadowKind.different
+metacodes-core.project_rule_activation.ShadowKind.unavailable
+metacodes-core.project_rule_activation.ActiveRules: struct
+metacodes-core.project_rule_activation.ActiveRules.directory: []u8
+metacodes-core.project_rule_activation.ActiveRules.identity_root: []u8
+metacodes-core.project_rule_activation.ActiveRules.shadowed: ?[]u8
+metacodes-core.project_rule_activation.ActiveRules.shadow_kind: ShadowKind = .different
+metacodes-core.project_rule_activation.ActiveRules.deinit: fn deinit(self: *ActiveRules, allocator: std.mem.Allocator) void
+metacodes-core.project_rule_activation.RulesLookupResult: union(enum)
+metacodes-core.project_rule_activation.RulesLookupResult.none
+metacodes-core.project_rule_activation.RulesLookupResult.found: ActiveRules
+metacodes-core.project_rule_activation.RulesLookupResult.unavailable: []u8
+metacodes-core.project_rule_activation.RulesLookupResult.deinit: fn deinit(self: *RulesLookupResult, allocator: std.mem.Allocator) void
+metacodes-core.project_rule_activation.RulesCandidate: struct
+metacodes-core.project_rule_activation.RulesCandidate.directory: []const u8
+metacodes-core.project_rule_activation.RulesCandidate.root_index: ?usize
+metacodes-core.project_rule_activation.RulesPlan: struct
+metacodes-core.project_rule_activation.RulesPlan.roots: []const []const u8
+metacodes-core.project_rule_activation.RulesPlan.candidates: []const RulesCandidate
+metacodes-core.project_rule_activation.lookupActiveRules: fn lookupActiveRules(allocator: std.mem.Allocator, lookup: RulesLookup) !RulesLookupResult
+metacodes-core.project_rule_activation.lookupActiveRulesForStyle: fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RulesLookupResult
+metacodes-core.project_rule_activation.rulesPlan: fn rulesPlan(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RulesPlan
 metacodes-core.message_repair: file
 metacodes-core.message_repair.isValidJson: fn isValidJson(data: []const u8) bool
 metacodes-core.message_repair.repairToolArgs: fn repairToolArgs(allocator: std.mem.Allocator, raw: []const u8) ![]u8

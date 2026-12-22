@@ -1,17 +1,18 @@
 - **The built-in terminal interface can no longer be reached: every
-  interactive session runs in `metacodes-tui`.** `metacodes-tui` already
+  interactive session runs in `metacodes-tui`, the Rust terminal interface
+  that release builds link into `metacodes` itself.** `metacodes-tui` already
   handles a pipe on stdin, `TERM=dumb` and a Windows console without VT
   processing in its line mode; `-p`, `-`, `serve` and the subcommands are
   unchanged ([doc/API.md](doc/API.md#cli-surface)).
   - `--zig-tui` (in any mode) and, for an interactive start,
     `METACODES_TUI=zig` exit 2 with an `error:` line and a `Fix:` line that
     names the flag to drop or the variable to unset.
-  - An interactive start without `metacodes-tui` beside `metacodes` exits 2
-    with `error: an interactive session runs in <path>, which is missing`
-    and a `Fix:` line (reinstall, or `scripts/install.sh --dev` from a
-    checkout); one whose `metacodes-tui` cannot start exits 2 with `error:
-    cannot start <path>: <reason>`. Neither falls back to another
-    interface.
+  - A build without a terminal interface (`-Dtui=off`) exits 2 on an
+    interactive start with an `error:` line and a `Fix:` line that names
+    `-p/--print`, instead of falling back to another interface. A source
+    build that keeps the interface as a separate `metacodes-tui` (built
+    without `-Dtui-lib`, for development tests) exits 2 the same way when
+    that file is missing beside `metacodes` or cannot start.
   - The flags that used to switch an interactive session to the built-in
     interface now stop an interactive start with exit 2 and `error: <flag>
     is not taken by an interactive session; pass -p/--print to run
@@ -32,14 +33,16 @@
   - `--team-name`, `--parent-session-id`, `--teammate-lease-id` and
     `--teammate-cwd` without `--agent-name` exit 2 in every mode instead of
     being ignored.
-  - `metacodes-tui` started on its own exits 2 on an argument it does not
-    take, or one that is not UTF-8, instead of starting the `metacodes`
-    beside it.
+  - In such a source build, `metacodes-tui` started on its own exits 2 on
+    an argument it does not take, or one that is not UTF-8, instead of
+    starting the `metacodes` beside it. Releases ship no separate
+    `metacodes-tui` file.
   - `scripts/install.sh --dev` needs `cargo`: without it the script stops
     before it builds anything, and a Rust build that fails stops the
     install, where both used to install without `metacodes-tui`. A stable
-    release unit without `metacodes-tui` is refused when its manifest is
-    written ([release/LAYOUT.md](release/LAYOUT.md)).
+    release unit without the terminal interface linked in
+    (`build.tui = "embedded"`) is refused when its manifest is written
+    ([release/LAYOUT.md](release/LAYOUT.md)).
   - The built-in interface itself (`apps/cli/src/repl/`, about 48,000 lines
     of Zig) is deleted, so `metacodes` no longer carries it. For
     contributors: `zig build test:picker` and `zig build test:scrollback`
@@ -52,7 +55,8 @@
   (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
   `serve`, or use the terminal UI; the trace view at `GET /trace` stays.
 - **`--web [port]` is gone, and `Config.web_port` with it from the Zig source
-  API:** `metacodes --web` and `metacodes-runner --web` exit 2, and the error
+  API:** `metacodes --web` and `metacodes runner --web` (and `--web` given to
+  the standalone `metacodes-runner` of the AgentCore SDK bundle) exit 2, and the error
   says to use `metacodes serve [port]`, which serves the same HTTP routes. `metacodes serve [port]` runs one
   session on the same routes, admission and token rules. `--web-bind`,
   `--web-token`, `--web-allow-unauth`, `METACODES_WEB_BIND` and

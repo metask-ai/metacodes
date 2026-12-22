@@ -453,7 +453,7 @@ has them open.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
   `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or (for upgrades
-  from 0.18.x installs that shipped a separate runner) `bin/metacodes-runner`
+  from 0.18.2 or earlier installs, which shipped a separate runner) `bin/metacodes-runner`
   from the prefix that is the parent of one, or, on Windows, a
   `bin/metacodes` from the prefix that is the parent of such a runner.
   Everything else from the prefix is a
@@ -579,7 +579,7 @@ under the lock.
 - **Never mistaken for part of the install.** No manifest lists `.update/`,
   so the installer's `removeDropped` never touches it, and
   `install.sh --uninstall` removes it with the prefix.
-- **Upgrading from `0.18.x` single-engine transition.** Old `0.18.x`
+- **Upgrading from `0.18.2` or earlier: single-engine transition.** Those older
   manifests omit `build.tui`, so `install.zig` allows that field to be absent
   when reading an existing installed manifest for upgrade cleanup (while new
   release manifests require `build.tui` to be `"embedded"` or `"off"`).

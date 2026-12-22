@@ -17,7 +17,10 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 36
+ABI_REVISION = 37
+AUTO_TITLE_DEFAULT = 0
+AUTO_TITLE_ON = 1
+AUTO_TITLE_OFF = 2
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -385,6 +388,8 @@ class SessionCreateConfig(ctypes.Structure):
         ("run_control_flags", ctypes.c_uint32),
         ("saved_session_id", BytesView),
         ("new_session_id", BytesView),
+        ("auto_title_code", ctypes.c_uint32),
+        ("reserved1", ctypes.c_uint32),
     ]
 
 
@@ -615,6 +620,7 @@ class SessionControlApi(ctypes.Structure):
         ("export_state", ctypes.c_void_p),
         ("rollback_for_retry", ctypes.c_void_p),
         ("export_increment", ctypes.c_void_p),
+        ("rename_session", SessionJsonRequestFn),
     ]
 
 
@@ -664,7 +670,20 @@ AuthApi = _slot_table("AuthApi", 9)
 ProviderApi = _slot_table("ProviderApi", 6)
 ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
-TranscriptApi = _slot_table("TranscriptApi", 6)
+class TranscriptApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("list_sessions", JsonRequestFn),
+        ("read_messages", JsonRequestFn),
+        ("resolve_session_id", JsonRequestFn),
+        ("import_session", JsonRequestFn),
+        ("delete_session", JsonRequestFn),
+        ("export_session", JsonRequestFn),
+        ("rename_session", JsonRequestFn),
+        ("set_archived", JsonRequestFn),
+        ("migrate_sessions", JsonRequestFn),
+    ]
 KgApi = _slot_table("KgApi", 3)
 
 
@@ -712,9 +731,13 @@ assert SessionApi.abort_shell.offset == 80
 assert ctypes.sizeof(RunConstraints) == 72
 assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
-assert ctypes.sizeof(SessionControlApi) == 176, "AgentCore extended Session Control table is 176 bytes"
+assert ctypes.sizeof(SessionCreateConfig) == 88
+assert SessionCreateConfig.auto_title_code.offset == 80
+assert SessionCreateConfig.reserved1.offset == 84
+assert ctypes.sizeof(SessionControlApi) == 184, "AgentCore extended Session Control table is 184 bytes"
 assert SessionControlApi.export_state.offset == 152
 assert SessionControlApi.initialize.offset == 144
+assert SessionControlApi.rename_session.offset == 176
 assert ctypes.sizeof(SessionInitializeConfig) == 48
 assert SessionInitializeConfig.initial_goal_json.offset == 24
 assert SessionInitializeConfig.restore_transcript.offset == 40
@@ -727,7 +750,10 @@ assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 assert ctypes.sizeof(RunResult) == 72, "AgentCore RunResultV1 is 72 bytes"
 assert RunResult.transcript_outcome_code.offset == 48
 assert RunResult.transcript_error_code.offset == 52
-assert ctypes.sizeof(TranscriptApi) == 56, "AgentCore TranscriptApiV1 is 56 bytes"
+assert ctypes.sizeof(TranscriptApi) == 80, "AgentCore TranscriptApiV1 is 80 bytes"
+assert TranscriptApi.rename_session.offset == 56
+assert TranscriptApi.set_archived.offset == 64
+assert TranscriptApi.migrate_sessions.offset == 72
 
 
 class AgentCoreError(RuntimeError):
@@ -833,6 +859,9 @@ class Library:
                     continue
                 if name == "session_control" and field in ("initialize", "export_state", "rollback_for_retry", "export_increment"):
                     continue
+                if name == "session_control" and field == "rename_session":
+                    if table.struct_size < SessionControlApi.rename_session.offset + ctypes.sizeof(ctypes.c_void_p):
+                        continue
                 slot = getattr(table, field)
                 if not slot:
                     problems.append("null %s.%s" % (name, field))

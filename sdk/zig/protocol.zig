@@ -611,12 +611,27 @@ pub const CoreEvent = union(enum) {
         snapshot: TeamworkSnapshot,
     },
     request_overrides_unsent: RequestOverridesUnsent,
+    session_title_updated: SessionTitleUpdated,
 };
 
 pub const RequestOverridesUnsent = struct {
     fields: []const []const u8,
     protocol: []const u8,
     message: []const u8,
+};
+
+pub const SessionTitleUpdatedUsage = struct {
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd: f64,
+};
+
+pub const SessionTitleUpdated = struct {
+    session_id: []const u8,
+    title: []const u8,
+    display_label: []const u8,
+    title_source: []const u8,
+    usage: ?SessionTitleUpdatedUsage = null,
 };
 
 /// A valid, single-tag observation event added after this SDK was shipped.
@@ -1079,6 +1094,9 @@ pub fn decodeCoreEvent(allocator: std.mem.Allocator, encoded: []const u8) Decode
                 return error.InvalidPayload,
             .notification => |value| if (value.message.len == 0) return error.InvalidPayload,
             .request_overrides_unsent => |value| if (value.fields.len == 0 or value.protocol.len == 0 or value.message.len == 0)
+                return error.InvalidPayload,
+            .session_title_updated => |value| if (value.session_id.len == 0 or
+                !(std.mem.eql(u8, value.title_source, "user") or std.mem.eql(u8, value.title_source, "auto") or std.mem.eql(u8, value.title_source, "guess")))
                 return error.InvalidPayload,
             else => {},
         }
@@ -2162,6 +2180,7 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120,\"time_used_ms\":5,\"created_at_ms\":1,\"updated_at_ms\":2}}",
         "{\"notification\":{\"message\":\"done\"}}",
         "{\"request_overrides_unsent\":{\"fields\":[\"temperature\",\"response_format\"],\"protocol\":\"anthropic_messages\",\"message\":\"Not sent on Anthropic Messages: temperature, response_format.\"}}",
+        "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"Fix Windows test timeout\",\"display_label\":\"Fix Windows test timeout\",\"title_source\":\"auto\",\"usage\":{\"input_tokens\":412,\"output_tokens\":18,\"cost_usd\":0.00018}}}",
         "{\"stream_done\":{}}",
         "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
         "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
@@ -2462,6 +2481,8 @@ test "CoreEvent decoder normalizes malformed and invalid inputs" {
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"stream_done\":{},\"stream_done\":{}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"retry_notice\":{\"attempt\":1,\"max\":2}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"request_overrides_unsent\":{\"fields\":[],\"protocol\":\"anthropic_messages\",\"message\":\"Not sent.\"}}"));
+    try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"session_title_updated\":{\"session_id\":\"\",\"title\":\"t\",\"display_label\":\"t\",\"title_source\":\"auto\"}}"));
+    try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"session_title_updated\":{\"session_id\":\"0123456789abcdef01234567\",\"title\":\"t\",\"display_label\":\"t\",\"title_source\":\"bogus\"}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"retry_notice\":{\"attempt\":-1,\"max\":2,\"delay_ms\":3}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"retry_notice\":{\"attempt\":1,\"max\":2,\"delay_ms\":18446744073709551616}}"));
     {

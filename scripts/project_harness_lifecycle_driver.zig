@@ -373,14 +373,12 @@ fn finalize(init: std.process.Init, allocator: std.mem.Allocator, options: Optio
     const runtime_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ project_dir, RUNTIME_SID });
     try cc.util_fs.mkdirParents(runtime_dir);
     const runtime_sid = cc.session_id.SessionId.fromSlice(RUNTIME_SID).?;
-    const control = try cc.project_rule_activation.RunControl.init(
-        allocator,
-        runtime_dir,
-        runtime_sid,
-        prepared.project_root,
-        null,
-        null,
-    );
+    const control = try cc.project_rule_activation.RunControl.initWithOptions(allocator, runtime_dir, runtime_sid, .{
+        .project_root = prepared.project_root,
+        .abandoned_run = .record_abandoned,
+        .abort = null,
+        .report = null,
+    });
     var control_live = true;
     defer if (control_live) control.deinit();
     var ctx = cc.tool_context.ToolContext.simple(allocator);

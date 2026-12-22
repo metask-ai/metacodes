@@ -756,7 +756,7 @@ const SessionStart = struct {
     }
 
     fn config(self: *const SessionStart, session_id: session_open.SessionId) abi_session.Config {
-        return session_open.config(self.workspace, .{
+        var cfg = session_open.config(self.workspace, .{
             .route = self.route,
             .session_id = session_id,
             .permission_mode_code = self.permission_mode_code,
@@ -765,6 +765,8 @@ const SessionStart = struct {
             .team = &self.team,
             .policy_json = self.policy_json,
         });
+        cfg.auto_title_code = sdk.types.AUTO_TITLE_OFF;
+        return cfg;
     }
 };
 

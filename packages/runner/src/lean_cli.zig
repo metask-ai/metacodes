@@ -27,6 +27,7 @@ pub const Config = struct {
     prefix_dir: ?[]const u8 = null,
     state_root: []const u8,
     sessions_root: ?[]const u8 = null,
+    legacy_root: ?[]const u8 = null,
     version: []const u8 = version_mod.semver,
     binary_sha256: ?[]const u8 = null,
     binary_bytes: ?u64 = null,
@@ -144,6 +145,7 @@ pub fn run(
 
     var cfg = configFor(prefix, state_dir, build_pins);
     cfg.sessions_root = sessions_dir;
+    cfg.legacy_root = state_root_mod.legacySessionsRoot();
     const code = runWithWriters(
         allocator,
         io,
@@ -288,7 +290,7 @@ fn runStatus(
             .expected_sha256 = if (status.expected_sha256) |*d| d[0..] else null,
             .provenance = status.provenance_valid,
             .auto_download = auto_download_value,
-            .active_rules = project_rule_activation.anyActiveRules(io, arena, cfg.state_root, cfg.sessions_root) catch return 1,
+            .active_rules = project_rule_activation.anyActiveRules(io, arena, cfg.state_root, cfg.sessions_root, cfg.legacy_root) catch return 1,
             .archive_pin = status.has_archive_pin,
             .legacy_env = clean_legacy,
             .config_error = clean_cfg_err,
