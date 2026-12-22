@@ -265,6 +265,7 @@ const Env = struct {
             .release = .{ .version = release.manifest_version orelse release.version, .channel = "stable" },
             .source = .{ .commit = "0123456789ab", .dirty = false },
             .target = .{ .id = release.target },
+            .build = .{ .tui = "embedded" },
             .files = files.items,
         }, .{ .whitespace = .indent_2 });
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "manifest.json" }), .data = manifest });
@@ -1393,6 +1394,7 @@ fn stageRealUnit(env: *Env) ![]const u8 {
         .schema_version = 2,
         .name = "metacodes-cli",
         .release = .{ .version = "1.0.0", .channel = "stable" },
+        .build = .{ .tui = "embedded" },
         .files = files.items,
     }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ unit, "manifest.json" }), .data = manifest });
@@ -2517,6 +2519,7 @@ test "install --upgrade from 0.18.x removes the dropped bin/metacodes-runner fil
         .release = .{ .version = "0.18.3", .channel = "stable" },
         .source = .{ .commit = "0123456789ab", .dirty = false },
         .target = .{ .id = update.hostTargetId() },
+        .build = .{ .tui = "off" },
         .files = old_manifest.files,
     }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = old_manifest_path, .data = patched_manifest });
@@ -2532,4 +2535,100 @@ test "install --upgrade from 0.18.x removes the dropped bin/metacodes-runner fil
     try testing.expectEqual(install.Detail.brief, outcome.detail);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, installed_runner, .{}));
     try testing.expect(std.mem.indexOf(u8, upgrade_log.written(), "removed ") != null);
+}
+
+test "update: upgrading from 0.18.2 removes legacy bin/metacodes-tui and preserves neighbors" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const ext = if (is_windows) ".exe" else "";
+    const legacy_tui = try std.fmt.allocPrint(a, "bin/metacodes-tui{s}", .{ext});
+    const neighbor_rg = try std.fmt.allocPrint(a, "bin/rg{s}", .{ext});
+    const neighbor_bak = try std.fmt.allocPrint(a, "bin/metacodes-tui.bak", .{});
+    const neighbor_helper = try std.fmt.allocPrint(a, "bin/metacodes-tui-helper", .{});
+    const neighbor_other = try std.fmt.allocPrint(a, "bin/other", .{});
+    const old_files = [_]ExtraFile{
+        .{ .rel = legacy_tui, .data = "old-tui", .exec = true },
+    };
+    const new_files = [_]ExtraFile{
+        .{ .rel = "share/licenses/metacodes-tui-NOTICES.md", .data = "notices\n" },
+    };
+    try env.installDirect(.{ .version = "0.18.2", .extra_files = &old_files }, try env.mirrorSource());
+    try putFile(a, env.prefix, neighbor_rg, "keep-rg");
+    try putFile(a, env.prefix, neighbor_bak, "keep-bak");
+    try putFile(a, env.prefix, neighbor_helper, "keep-helper");
+    try putFile(a, env.prefix, neighbor_other, "keep-other");
+    try testing.expectEqualStrings("old-tui", try readFile(a, env.prefix, legacy_tui));
+
+    try env.publish(.{ .version = "0.19.0", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.0");
+    const result = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, result.action);
+    try expectMissing(a, env.prefix, legacy_tui);
+    try testing.expectEqualStrings("notices\n", try readFile(a, env.prefix, "share/licenses/metacodes-tui-NOTICES.md"));
+    try testing.expectEqualStrings("keep-rg", try readFile(a, env.prefix, neighbor_rg));
+    try testing.expectEqualStrings("keep-bak", try readFile(a, env.prefix, neighbor_bak));
+    try testing.expectEqualStrings("keep-helper", try readFile(a, env.prefix, neighbor_helper));
+    try testing.expectEqualStrings("keep-other", try readFile(a, env.prefix, neighbor_other));
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ env.prefix, "bin", "metacodes" ++ ext }), .{});
+
+    try env.publish(.{ .version = "0.19.1", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.1");
+    const second = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, second.action);
+    try expectMissing(a, env.prefix, legacy_tui);
+    try testing.expectEqualStrings("keep-bak", try readFile(a, env.prefix, neighbor_bak));
+    try testing.expectEqualStrings("keep-helper", try readFile(a, env.prefix, neighbor_helper));
+    try testing.expectEqualStrings("keep-other", try readFile(a, env.prefix, neighbor_other));
+}
+
+test "update: removes unmanifested legacy bin/metacodes-tui and preserves neighbors" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const ext = if (is_windows) ".exe" else "";
+    const legacy_tui = try std.fmt.allocPrint(a, "bin/metacodes-tui{s}", .{ext});
+    const neighbor = "bin/metacodes-tui.bak";
+    try env.installDirect(.{ .version = "0.18.2" }, try env.mirrorSource());
+    try putFile(a, env.prefix, legacy_tui, "stray-tui");
+    try putFile(a, env.prefix, neighbor, "keep-bak");
+
+    const new_files = [_]ExtraFile{
+        .{ .rel = "share/licenses/metacodes-tui-NOTICES.md", .data = "notices\n" },
+    };
+    try env.publish(.{ .version = "0.19.0", .extra_files = &new_files }, false);
+    try env.setLatest("0.19.0");
+    const result = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, result.action);
+    try expectMissing(a, env.prefix, legacy_tui);
+    try testing.expectEqualStrings("keep-bak", try readFile(a, env.prefix, neighbor));
+}
+
+test "update: legacy bin/metacodes-tui cleanup failure warns, preserves entry, succeeds, and still repins TinyKG" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const legacy_tui = "bin/metacodes-tui";
+    const blocker = legacy_tui ++ "/blocker";
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    const kg_dir = try std.fs.path.join(a, &.{ env.prefix, "state", "kg" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, kg_dir);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ kg_dir, "daemon.json" }), .data = "{}" });
+    try putFile(a, env.prefix, blocker, "keep");
+
+    try env.publish(.{ .version = "1.1.0", .tinykgd = .{ .text = "tinykgd-2" } }, false);
+    try env.setLatest("1.1.0");
+    env.clearProbeLog();
+
+    const result = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, result.action);
+    try expectLine(env.probeLog(), &.{ "kg", "install" });
+    try testing.expectEqualStrings("keep", try readFile(a, env.prefix, blocker));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "warning: could not remove legacy ") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), legacy_tui) != null);
 }

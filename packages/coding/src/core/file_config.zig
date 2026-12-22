@@ -222,22 +222,6 @@ pub fn isTtySkipModelEnv() bool {
     };
 }
 
-pub fn resolveAutoTitle(
-    allocator: std.mem.Allocator,
-    state_root: []const u8,
-    explicit_override: ?bool,
-) bool {
-    if (isTtySkipModelEnv()) return false;
-    if (explicit_override) |v| return v;
-    if (autoTitleEnvOverride()) |v| return v;
-    if (state_root.len > 0) {
-        const saved = loadFromHome(allocator, state_root) catch FileConfig{};
-        defer saved.deinit(allocator);
-        if (saved.auto_title) |v| return v;
-    }
-    return true;
-}
-
 fn parsePreview(value: std.json.Value) ?Features {
     switch (value) {
         .bool => |on| return if (on) .all else .none,

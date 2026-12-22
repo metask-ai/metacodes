@@ -69,7 +69,7 @@ const HOST_FAILED = 1;
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
 
-const PLATFORM_DIR = path.join(__dirname, 'prebuilds', `${process.platform}-${process.arch}`);
+const { nativePaths } = require('./location');
 
 function libraryFileName() {
   if (process.platform === 'darwin') return 'libmetask_agentcore.dylib';
@@ -83,7 +83,7 @@ function candidateLibraryPaths(explicit) {
   const name = libraryFileName();
   const paths = [];
   if (process.env.METACODES_AGENTCORE_LIB) paths.push(path.resolve(process.env.METACODES_AGENTCORE_LIB));
-  paths.push(path.join(PLATFORM_DIR, name));
+  paths.push(path.join(nativePaths().libDir, name));
   if (process.env.METACODES_AGENTCORE_SDK) paths.push(path.join(process.env.METACODES_AGENTCORE_SDK, 'lib', name));
   const opt = path.join(os.homedir(), '.local', 'opt');
   paths.push(path.join(opt, 'metacodes', 'sdk', 'agentcore', 'lib', name));
@@ -96,7 +96,7 @@ let loadedLibrary = null;
 
 function loadNative(explicit) {
   if (!native) {
-    const addon = path.join(PLATFORM_DIR, 'metacodes.node');
+    const addon = nativePaths().addonPath;
     if (!fs.existsSync(addon)) {
       throw new Error(`metacodes: no native addon for ${process.platform}-${process.arch} at ${addon}`);
     }

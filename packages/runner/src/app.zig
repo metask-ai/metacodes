@@ -468,7 +468,23 @@ pub const SessionFactory = struct {
             error.OutOfMemory => return error.CreateFailed,
         };
         const persisted = SessionFiles.hasTranscript(saved.dir);
-        if (restore and !persisted) return error.TranscriptNotFound;
+        if (restore and !persisted) {
+            const raw_cwd = @import("metacodes-base").util.fs.getCwd(gpa) catch return error.CreateFailed;
+            defer gpa.free(raw_cwd);
+            const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
+            const found = (transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed) orelse return error.TranscriptNotFound;
+            defer found.deinit(gpa);
+            transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
+                error.UnsupportedTranscriptFormat => {
+                    diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
+                    return error.UnsupportedTranscriptFormat;
+                },
+                error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
+                error.OutOfMemory => return error.CreateFailed,
+            };
+            if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+            return saved;
+        }
         if (!restore and persisted) return error.TranscriptExists;
         return saved;
     }
@@ -5123,10 +5139,14 @@ pub const App = struct {
     }
 
     fn recordTranscriptError(app: *App, files: SessionFiles, err: anyerror) void {
+        app.recordTranscriptErrorAt(files.dir, err);
+    }
+
+    fn recordTranscriptErrorAt(app: *App, dir: []const u8, err: anyerror) void {
         switch (err) {
             error.UnsupportedTranscriptFormat => {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
-                app.transcript_format_unsupported = files.unsupportedDiagnostic(app.allocator);
+                app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
             error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => app.transcript_meta_error = err,
             else => {},
@@ -5137,36 +5157,69 @@ pub const App = struct {
         const sessions_dir = app.sessionsRoot();
         const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
         defer files.deinit(app.allocator);
+        var fallback_dir: ?[]u8 = null;
+        defer if (fallback_dir) |d| app.allocator.free(d);
         if (!SessionFiles.hasTranscript(files.dir)) {
-            if (@import("metacodes-internal").util.fs.getCwd(app.allocator)) |raw_cwd| {
-                defer app.allocator.free(raw_cwd);
-                const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
-                if (transcript.resolveExistingSessionDirWithLegacyRoot(app.allocator, .{ .path = sessions_dir }, legacy_root, raw_cwd, app.session_id) catch null) |found| {
-                    defer found.deinit(app.allocator);
-                    if (found.is_legacy_root or found.is_legacy_hash) {
-                        transcript.checkWritableFormat(found.path, app.allocator) catch |err| {
-                            if (err == error.UnsupportedTranscriptFormat) {
-                                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
-                                app.transcript_format_unsupported = SessionFiles.diagnosticAt(found.path, app.allocator);
-                            }
-                            return err;
-                        };
-                        const canonical_hash = try transcript.sessionCwdHash(app.allocator, files.cwd);
-                        _ = @import("metacodes-internal").core.session_migrate.migrateSingleSession(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id) catch {};
+            const raw_cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
+            defer app.allocator.free(raw_cwd);
+            const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
+            if (try transcript.resolveExistingSessionDirWithLegacyRoot(app.allocator, .{ .path = sessions_dir }, legacy_root, raw_cwd, app.session_id)) |found| {
+                var free_found = true;
+                defer if (free_found) found.deinit(app.allocator);
+                if (found.is_legacy_root or found.is_legacy_hash) {
+                    transcript.checkWritableFormat(found.path, app.allocator) catch |err| {
+                        app.recordTranscriptErrorAt(found.path, err);
+                        return err;
+                    };
+                    const canonical_hash = try transcript.sessionCwdHash(app.allocator, files.cwd);
+                    if (@import("metacodes-internal").core.session_migrate.migrateSingleSession(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id)) |_| {} else |err| switch (err) {
+                        error.SessionLocked => {
+                            var conflict_holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
+                            if (@import("metacodes-internal").core.session_lock.SessionLock.acquireWithHolder(found.path, &conflict_holder)) |probe| {
+                                var p = probe;
+                                p.release();
+                            } else |_| {}
+                            app.transcript_conflict = conflict_holder;
+                            return error.SessionAlreadyOpen;
+                        },
+                        error.UnsupportedFormat => {
+                            app.recordTranscriptErrorAt(found.path, error.UnsupportedTranscriptFormat);
+                            return error.UnsupportedTranscriptFormat;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {
+                            @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(err) });
+                            free_found = false;
+                            fallback_dir = found.path;
+                        },
                     }
                 }
-            } else |_| {}
+            }
         }
-        files.checkWritable(app.allocator) catch |err| {
-            app.recordTranscriptError(files, err);
-            return err;
-        };
 
         var holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
-        const w = transcript.Writer.initWithHolder(app.allocator, files.cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
-            if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
-            app.recordTranscriptError(files, err);
-            return err;
+        const w = if (fallback_dir) |dir_owned| blk: {
+            transcript.checkWritableFormat(dir_owned, app.allocator) catch |err| {
+                app.recordTranscriptErrorAt(dir_owned, err);
+                return err;
+            };
+            const opened = transcript.Writer.openExistingWithHolder(app.allocator, dir_owned, app.activeModel(), 0, &holder) catch |err| {
+                if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                app.recordTranscriptErrorAt(dir_owned, err);
+                return err;
+            };
+            fallback_dir = null;
+            break :blk opened;
+        } else blk: {
+            files.checkWritable(app.allocator) catch |err| {
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            break :blk transcript.Writer.initWithHolder(app.allocator, files.cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
+                if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                app.recordTranscriptError(files, err);
+                return err;
+            };
         };
         if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
         app.borrowed_session_dir = null;

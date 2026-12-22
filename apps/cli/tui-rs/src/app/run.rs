@@ -192,6 +192,7 @@ where
         .map(|root| root.join(crate::composer::history::FILE_NAME));
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
+    state.ctrl_enter_works = term_env.ctrl_enter_distinct(guard.kitty_enabled());
     state.mouse = guard.mouse_enabled();
     state.right_click_pastes = guard.mouse_enabled() && term_env.pastes_natively();
     state.debug_keys = options.debug_keys;
@@ -241,9 +242,10 @@ where
         drop(tx);
     }
 
+    let home = crate::kernel::home_dir();
     let mut titles = Titles {
         enabled: titles_enabled,
-        dir: title::dir_label(&state.info.cwd).to_string(),
+        dir: dir_label_for_run(&state.info.cwd, home.as_deref()),
         last: None,
     };
     titles.write(&mut terminal, title::SAVE)?;
@@ -251,6 +253,7 @@ where
     draw(&mut terminal, &state, false, &mut marks, &kernel)?;
     let mut last_frame = Instant::now();
     let mut pending = Pending::default();
+    let mut saved_history_gen = state.history_gen;
 
     crate::term::defer_panic_message(true);
     let mut tick_at: Option<Instant> = None;
@@ -293,10 +296,14 @@ where
                 keys: marks.enabled.then_some(&mut marks.keys),
             };
             match pump_round(&mut pump, &mut queued, due) {
-                Round::Closed => break,
+                Round::Closed => {
+                    persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+                    break;
+                }
                 Round::Ticked => tick_at = None,
                 Round::Open => {}
             }
+            persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
             if crate::term::take_continued() {
                 if guard.reconcile()? {
                     titles.write(&mut terminal, title::SAVE)?;
@@ -322,6 +329,7 @@ where
                 finish_terminal_job(&mut state, &job, event, &mut kernel, &mut pending);
                 follow_size(&mut state, &mut kernel, &mut pending);
             }
+            persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
                 titles.update(&mut terminal, &state)?;
@@ -335,6 +343,7 @@ where
             if !pending.quit && !pending.after_frame.is_empty() {
                 let fx = std::mem::take(&mut pending.after_frame);
                 apply_all(&mut state, fx, &mut kernel, &mut pending);
+                persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
             }
         }
         Ok(())
@@ -384,6 +393,20 @@ where
         );
     }
     Ok(())
+}
+
+fn persist_history(path: Option<&std::path::Path>, state: &UiState, saved_gen: &mut u64) {
+    if state.history_gen == *saved_gen {
+        return;
+    }
+    match path {
+        Some(path) => {
+            if crate::composer::history::save(path, &state.history).is_ok() {
+                *saved_gen = state.history_gen;
+            }
+        }
+        None => *saved_gen = state.history_gen,
+    }
 }
 
 pub fn seed_resumed_context<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
@@ -510,6 +533,9 @@ pub fn prepare_state<K: Kernel>(
             kernel.call(&crate::kernel::Call::Goal(crate::kernel::GoalCall::Get))
         {
             state.goal_status = super::goal::decode(&json).map(|g| g.status);
+        }
+        if let Some(Some(title)) = super::sessions::current_title(kernel, None) {
+            state.session_title = Some(title);
         }
     }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
@@ -823,10 +849,22 @@ fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+fn dir_label_for_run(cwd: &str, home: Option<&std::path::Path>) -> String {
+    if let Some(home) = home
+        && let Ok(cwd_real) = crate::kernel::real_path(std::path::Path::new(cwd))
+        && let Ok(home_real) = crate::kernel::real_path(home)
+        && let (Some(cwd_str), Some(home_str)) = (cwd_real.to_str(), home_real.to_str())
+        && title::dir_label_for(cwd_str, Some(home_str)) == "~"
+    {
+        return "~".to_string();
+    }
+    title::dir_label_for(cwd, home.and_then(|p| p.to_str())).to_string()
+}
+
 struct Titles {
     enabled: bool,
     dir: String,
-    last: Option<title::Phase>,
+    last: Option<String>,
 }
 
 impl Titles {
@@ -843,16 +881,21 @@ impl Titles {
         self.last = None;
     }
 
-    fn due(&mut self, phase: title::Phase) -> Option<String> {
-        if self.last == Some(phase) {
+    fn due(&mut self, session_title: Option<&str>, phase: title::Phase) -> Option<String> {
+        let seq = title::osc_sequence(&title::compose_for_sanitized(
+            &self.dir,
+            session_title,
+            phase,
+        ))?;
+        if self.last.as_deref() == Some(seq.as_str()) {
             return None;
         }
-        self.last = Some(phase);
-        title::sequence(&title::compose(&self.dir, phase))
+        self.last = Some(seq.clone());
+        Some(seq)
     }
 
     fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
-        match self.due(title_phase(state)) {
+        match self.due(state.session_title.as_deref(), title_phase(state)) {
             Some(seq) => self.write(terminal, &seq),
             None => Ok(()),
         }
@@ -875,10 +918,58 @@ mod titles_tests {
     #[test]
     fn the_title_is_written_again_after_a_resume() {
         let mut t = titles();
-        assert!(t.due(Phase::ActionRequired).is_some());
-        assert!(t.due(Phase::ActionRequired).is_none());
+        assert!(t.due(None, Phase::ActionRequired).is_some());
+        assert!(t.due(None, Phase::ActionRequired).is_none());
         t.forget();
-        assert!(t.due(Phase::ActionRequired).is_some());
+        assert!(t.due(None, Phase::ActionRequired).is_some());
+    }
+
+    #[test]
+    fn the_title_is_written_again_when_the_session_title_changes() {
+        let mut t = titles();
+        assert_eq!(
+            t.due(None, Phase::Idle).as_deref(),
+            Some("\x1b]0;metacodes metacodes\x07")
+        );
+        assert!(t.due(None, Phase::Idle).is_none());
+        assert_eq!(
+            t.due(Some("first prompt"), Phase::Idle).as_deref(),
+            Some("\x1b]0;first prompt · metacodes\x07")
+        );
+        assert!(t.due(Some("first prompt"), Phase::Idle).is_none());
+        assert_eq!(
+            t.due(Some("renamed"), Phase::Idle).as_deref(),
+            Some("\x1b]0;renamed · metacodes\x07")
+        );
+        assert_eq!(
+            t.due(None, Phase::Idle).as_deref(),
+            Some("\x1b]0;metacodes metacodes\x07")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_label_for_run_matches_symlinked_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = dir.path().join("real-home");
+        let link_home = dir.path().join("link-home");
+        let other = dir.path().join("real-proj");
+        let link_proj = dir.path().join("link-proj");
+        std::fs::create_dir(&real_home).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
+        std::os::unix::fs::symlink(&other, &link_proj).unwrap();
+
+        let real_home_str = real_home.to_str().unwrap();
+        let link_proj_str = link_proj.to_str().unwrap();
+        assert_eq!(
+            super::dir_label_for_run(real_home_str, Some(&link_home)),
+            "~"
+        );
+        assert_eq!(
+            super::dir_label_for_run(link_proj_str, Some(&link_home)),
+            "link-proj"
+        );
     }
 }
 

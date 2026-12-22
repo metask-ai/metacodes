@@ -65,6 +65,7 @@ pub enum Step {
         tool_calls: u32,
     },
     Notice(String),
+    SessionTitle(String),
     Tasks(String),
     Event(CoreEvent),
     Stderr(String),
@@ -177,6 +178,7 @@ impl Script {
                     }
                 }
                 "notice" => Step::Notice(unescape(rest)),
+                "session-title" => Step::SessionTitle(unescape(rest)),
                 "adopt" => Step::Adopt,
                 "tasks" => Step::Tasks(rest.to_string()),
                 "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
@@ -728,6 +730,23 @@ impl FakeKernel {
                 }));
             }
             Step::Notice(text) => self.send(KernelMsg::Script(ScriptAction::Notice(text))),
+            Step::SessionTitle(title) => {
+                let id = "demo-session";
+                self.resume_id = Some(id.to_string());
+                self.sessions_json = Some(
+                    serde_json::json!({
+                        "project_dir": "/p",
+                        "sessions": [{
+                            "session_id": id,
+                            "title": title,
+                            "model": "fake-model",
+                            "message_count": 2,
+                            "last_modified_ns": 1
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
             Step::Adopt => {
                 for (input_id, _) in std::mem::take(&mut self.submitted) {
                     self.adopted += 1;

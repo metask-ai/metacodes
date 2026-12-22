@@ -905,10 +905,13 @@ pub fn resolve_sessions_root_with_defaults_in(
             source: SessionsRootSource::StateRoot,
         });
     }
-    if let Some(home_dir) = home_from_in(home, windows) {
+    if let Some(raw_home) = raw_home_from_in(home, windows) {
+        if is_unsupported_verbatim(&raw_home) {
+            return Err(SessionsRootError::VerbatimUnsupported);
+        }
         return Ok(ResolvedSessionsRoot {
             path: trim_trailing_separators(
-                without_verbatim(home_dir)
+                without_verbatim(raw_home)
                     .join(SHARED_HOME_DIR)
                     .join(SHARED_SESSIONS_SUBDIR),
             ),
@@ -919,6 +922,64 @@ pub fn resolve_sessions_root_with_defaults_in(
         path: trim_trailing_separators(without_verbatim(state_root.to_path_buf())),
         source: SessionsRootSource::StateRoot,
     })
+}
+
+pub fn prepare_tui_sessions_dir(
+    resolved: ResolvedSessionsRoot,
+    state_dir: &std::path::Path,
+) -> (Option<std::path::PathBuf>, Option<String>) {
+    match resolved.source {
+        SessionsRootSource::StateRoot => (None, None),
+        SessionsRootSource::DefaultShared => {
+            if let Err(err) = std::fs::create_dir_all(&resolved.path) {
+                (
+                    Some(state_dir.to_path_buf()),
+                    Some(format!(
+                        "warning: cannot create shared sessions root {} ({err}); falling back to {}\n",
+                        resolved.path.display(),
+                        state_dir.display()
+                    )),
+                )
+            } else {
+                (Some(resolved.path), None)
+            }
+        }
+        _ => (Some(resolved.path), None),
+    }
+}
+
+fn raw_home_from_in(inputs: HomeInputs, windows: bool) -> Option<std::path::PathBuf> {
+    if !windows {
+        return inputs
+            .home
+            .filter(|v| !v.is_empty())
+            .or_else(|| inputs.profile.filter(|v| !v.is_empty()))
+            .map(std::path::PathBuf::from);
+    }
+    if let Some(raw) = inputs.home.filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(&raw);
+        if is_unsupported_verbatim(&path) {
+            return Some(path);
+        }
+        if let Some(text) = without_verbatim(path).to_str().and_then(windows_home_text) {
+            return Some(std::path::PathBuf::from(text));
+        }
+    }
+    if let Some(raw) = inputs.profile.filter(|v| !v.is_empty()) {
+        let path = std::path::PathBuf::from(&raw);
+        if is_unsupported_verbatim(&path) {
+            return Some(path);
+        }
+        let plain = without_verbatim(path);
+        if plain.to_str().is_some_and(is_windows_absolute) {
+            return Some(plain);
+        }
+    }
+    inputs
+        .drive_path
+        .and_then(|path| path.into_string().ok())
+        .filter(|path| is_windows_absolute(path))
+        .map(std::path::PathBuf::from)
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {

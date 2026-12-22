@@ -1540,21 +1540,6 @@ fn resolveResumeSession(allocator: std.mem.Allocator, sessions_root_path: []cons
         std.debug.print("error: no session matching '{s}' in {s} (/resume lists them)\n", .{ query, cwd });
         return error.ResumeTargetNotFound;
     };
-    if (session_id.SessionId.fromSlice(entry.id)) |parsed_id| {
-        const canonical_dir = transcript.sessionDir(allocator, .{ .path = sessions_root_path }, cwd, parsed_id) catch null;
-        defer if (canonical_dir) |d| allocator.free(d);
-        if (canonical_dir) |expected_dir| {
-            if (!std.mem.eql(u8, entry.path, expected_dir)) {
-                const can_migrate = if (transcript.checkWritableFormat(entry.path, allocator)) |_| true else |_| false;
-                if (can_migrate) {
-                    const canonical_hash = transcript.sessionCwdHash(allocator, cwd) catch null;
-                    if (canonical_hash) |h| {
-                        _ = session_migrate.migrateSingleSession(allocator, entry.path, sessions_root_path, h[0..], parsed_id) catch {};
-                    }
-                }
-            }
-        }
-    }
     return allocator.dupe(u8, entry.id) catch {
         std.debug.print("error: --resume: out of memory\n", .{});
         return error.ResumeTargetNotFound;

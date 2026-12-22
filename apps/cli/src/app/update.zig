@@ -25,7 +25,7 @@ const pprocess = platform.process;
 const install = @import("install.zig");
 const release_source = @import("release_source.zig");
 const release_fetch = @import("release_fetch.zig");
-const unit_archive = @import("unit_archive.zig");
+const unit_archive = @import("metacodes-base").util.unit_archive;
 const state_root = @import("metacodes-base").util.state_root;
 const time = @import("metacodes-base").util.time;
 
@@ -480,6 +480,7 @@ fn runRelease(
     outcome.running_sessions = running;
 
     try delegate(arena, io, prefix, argv.items, log);
+    install.removeLegacyTui(arena, io, prefix, unit_manifest, log.w);
     outcome.sdk = sdk_root != null;
     try repinTinyKg(arena, io, options, measurement.manifest, unit_manifest, log, &outcome);
     if (log.full) {
@@ -999,8 +1000,10 @@ test "update removeOldExecutables removes renamed product executables only" {
     const live_runner = product_executable.names[1] ++ ".exe";
     try testing.expect(product_executable.isOldExecutableName("metacodes.exe.123.old"));
     try testing.expect(product_executable.isOldExecutableName(old_runner));
+    try testing.expect(product_executable.isOldExecutableName("metacodes-tui.exe.44.old"));
     try testing.expect(!product_executable.isOldExecutableName("metacodes.exe"));
     try testing.expect(!product_executable.isOldExecutableName(live_runner));
+    try testing.expect(!product_executable.isOldExecutableName("metacodes-tui.exe"));
     try testing.expect(!product_executable.isOldExecutableName("other.exe.789.old"));
 
     var tmp = testing.tmpDir(.{});
@@ -1008,6 +1011,7 @@ test "update removeOldExecutables removes renamed product executables only" {
     try tmp.dir.createDirPath(testing.io, "bin");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes.exe.11.old", .data = "old" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/" ++ old_runner, .data = "old" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes-tui.exe.44.1.old", .data = "old" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/keep.exe.33.old", .data = "keep" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/metacodes.exe", .data = "live" });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1020,6 +1024,7 @@ test "update removeOldExecutables removes renamed product executables only" {
 
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/metacodes.exe.11.old", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/" ++ old_runner, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "bin/metacodes-tui.exe.44.1.old", .{}));
     _ = try tmp.dir.statFile(testing.io, "bin/keep.exe.33.old", .{});
     _ = try tmp.dir.statFile(testing.io, "bin/metacodes.exe", .{});
 }

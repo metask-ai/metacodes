@@ -1436,22 +1436,18 @@ pub fn build(b: *std.Build) void {
     const TuiBuildMode = enum { auto, off };
     const tui_opt = b.option(TuiBuildMode, "tui", "Terminal interface build mode (auto or off)") orelse .auto;
     const tui_lib = b.option([]const u8, "tui-lib", "A built libmetacodes_tui.a static library to link into bin/metacodes");
-    const tui_bin = b.option([]const u8, "tui-bin", "A built bin/metacodes-tui to install beside bin/metacodes");
     const tui_notices = b.option([]const u8, "tui-notices", "Third-party notices installed as share/licenses/metacodes-tui-NOTICES.md");
-    const tui_config_err: ?[]const u8 = if (tui_opt == .off and (tui_lib != null or tui_bin != null or tui_notices != null))
-        "-Dtui=off cannot be combined with -Dtui-lib, -Dtui-bin, or -Dtui-notices"
-    else if (tui_lib != null and tui_bin != null)
-        "-Dtui-lib and -Dtui-bin cannot be combined"
+    const tui_config_err: ?[]const u8 = if (tui_opt == .off and (tui_lib != null or tui_notices != null))
+        "-Dtui=off cannot be combined with -Dtui-lib or -Dtui-notices"
     else if (tui_lib != null and tui_notices == null)
         "-Dtui-lib and -Dtui-notices go together: the embedded interface ships with its notices"
-    else if (tui_bin != null and tui_notices == null)
-        "-Dtui-bin and -Dtui-notices go together: the interface ships with its notices"
-    else if (tui_lib == null and tui_bin == null and tui_notices != null)
-        "-Dtui-notices requires -Dtui-lib or -Dtui-bin"
+    else if (tui_lib == null and tui_notices != null)
+        "-Dtui-notices requires -Dtui-lib"
     else
         null;
     if (tui_config_err) |msg| b.getInstallStep().dependOn(&b.addFail(msg).step);
     const cli_tui_mode: []const u8 = if (tui_opt == .off) "off" else if (tui_lib != null) "staticlib" else "external";
+    const release_tui_layout: []const u8 = if (tui_lib != null) "embedded" else "off";
     const build_identity = gitIdentity(b);
     const build_info = buildInfoOptions(b, target.result, .ReleaseSafe, release_layout, tinykg_input, build_identity, "external");
     const cli_build_info = buildInfoOptions(b, target.result, .ReleaseSafe, release_layout, tinykg_input, build_identity, cli_tui_mode);
@@ -1774,16 +1770,9 @@ pub fn build(b: *std.Build) void {
         )).step);
     }
 
-    if (tui_config_err == null) {
-        if (tui_lib != null and tui_notices != null) {
-            const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
-            b.getInstallStep().dependOn(&install_tui_notices.step);
-        } else if (tui_bin != null and tui_notices != null) {
-            const install_tui = b.addInstallFileWithDir(.{ .cwd_relative = tui_bin.? }, .bin, if (target.result.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui");
-            const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
-            b.getInstallStep().dependOn(&install_tui.step);
-            b.getInstallStep().dependOn(&install_tui_notices.step);
-        }
+    if (tui_config_err == null and tui_lib != null and tui_notices != null) {
+        const install_tui_notices = b.addInstallFileWithDir(.{ .cwd_relative = tui_notices.? }, .{ .custom = "share/licenses" }, "metacodes-tui-NOTICES.md");
+        b.getInstallStep().dependOn(&install_tui_notices.step);
     }
 
     const busybox_bundle = busyboxBundleInfo(b, target.result);
@@ -2124,6 +2113,7 @@ pub fn build(b: *std.Build) void {
         .tfilter = tfilter,
         .release_mod = release_mod,
         .release_stripped = cli_release.stripped,
+        .release_tui_layout = release_tui_layout,
         .cli_install_debug_file = cli_install.debug_file,
         .release_stage_step = release_stage_step,
         .agentcore_manifest_types_mod = agentcore_manifest_types_mod,
@@ -3157,7 +3147,6 @@ pub fn build(b: *std.Build) void {
         });
         session_migrate_step.dependOn(&addTestRunArtifact(b, t).step);
     }
-
     const new_step = b.step("test:new", "Run only the new e2e-framework L2 component tests");
     const new_files = [_][]const u8{
         "tests/component/user_context_inject_test.zig",

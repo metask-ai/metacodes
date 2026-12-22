@@ -3,10 +3,13 @@ const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const pthread = @import("platform").thread;
 const core = @import("test_core");
+const runner = @import("test_runner");
 const transcript = core.transcript;
 const session_migrate = core.session_migrate;
 const session_lock = core.session_lock;
 const util_fs = core.util_fs;
+const util_state_root = core.util_state_root;
+const SessionHost = core.session_host.SessionHost;
 const SessionId = core.session_id.SessionId;
 const Conversation = core.conversation.Conversation;
 
@@ -584,4 +587,812 @@ test "L2 session_migrate: legacy rev<=33 tool-results blobs with session_cwd_map
     defer rerun.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), rerun.migrated.len);
     try std.testing.expectEqual(@as(usize, 1), rerun.unmapped_orphans.len);
+}
+
+test "L2 session_migrate: .migration.lock holder cleans stale .migrating-blob-*.tmp while preserving real blobs" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/blob-stale");
+    const sid = transcript.genSessionId();
+    const blob_bytes = "real-persisted-blob";
+    const blob_hex = sha256Hex(blob_bytes);
+    const real_blob_name = try std.fmt.allocPrint(a, "{s}.blob", .{blob_hex[0..]});
+    defer a.free(real_blob_name);
+    const dst_blobs_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/{s}/tool-results/sha256", .{ new_root, cwd_hash[0..], sid.asSlice() });
+    defer a.free(dst_blobs_dir);
+    try writeFile(a, dst_blobs_dir, real_blob_name, blob_bytes);
+    try writeFile(a, dst_blobs_dir, ".migrating-blob-99999-1.tmp", "partial-blob-data");
+
+    const stale_blob_path = try std.fmt.allocPrint(a, "{s}/.migrating-blob-99999-1.tmp", .{dst_blobs_dir});
+    defer a.free(stale_blob_path);
+    try std.testing.expect(try pathExists(a, stale_blob_path));
+
+    var report = try session_migrate.migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), report.cleaned_stale_staging);
+    try std.testing.expect(!try pathExists(a, stale_blob_path));
+
+    const kept_blob = try readFile(a, dst_blobs_dir, real_blob_name);
+    defer a.free(kept_blob);
+    try std.testing.expectEqualStrings(blob_bytes, kept_blob);
+}
+
+test "L2 session_migrate: higher format_version=2 refuses migrateSingleSession with zero disk mutation" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-v2", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-v2", .{base});
+    defer a.free(new_root);
+    const cwd_hash = transcript.hashCwd("/work/v2-future");
+    const sid = transcript.genSessionId();
+
+    const old_dir = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer a.free(old_dir);
+    const v2_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"kernel_version\":\"9.0.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"v2\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const v2_tr = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"future session\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", v2_meta);
+    try writeFile(a, old_dir, "transcript.jsonl", v2_tr);
+
+    try std.testing.expectError(
+        error.UnsupportedFormat,
+        session_migrate.migrateSingleSession(a, old_dir, new_root, cwd_hash[0..], sid),
+    );
+    try std.testing.expect(!try pathExists(a, new_root));
+
+    const lock_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ old_dir, session_lock.FILE_NAME });
+    defer a.free(lock_path);
+    try std.testing.expect(!try pathExists(a, lock_path));
+
+    const meta_after = try readFile(a, old_dir, "meta.json");
+    defer a.free(meta_after);
+    try std.testing.expectEqualStrings(v2_meta, meta_after);
+    const tr_after = try readFile(a, old_dir, "transcript.jsonl");
+    defer a.free(tr_after);
+    try std.testing.expectEqualStrings(v2_tr, tr_after);
+}
+
+fn noHelpFn() void {}
+
+test "L2 session_migrate: App resume falls back to legacy dir with full history and zero fork on migration failure, and rejects SessionLocked as SessionAlreadyOpen" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+    try util_fs.mkdirParents(old_root);
+    try util_fs.mkdirParents(new_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, cwd, sid);
+    defer a.free(old_dir);
+    const new_dir = try transcript.sessionDir(a, .{ .path = new_root }, cwd, sid);
+    defer a.free(new_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"legacy history\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first turn\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second turn\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+    try util_state_root.setLegacySessionsRoot(old_root);
+
+    const lock_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ new_root, session_migrate.MIGRATION_LOCK_NAME }, 0);
+    defer a.free(lock_path);
+    const mig_lock_fd = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mig_lock_fd >= 0);
+    var mig_lock_open = true;
+    defer if (mig_lock_open) pfs.close(mig_lock_fd);
+    try pfs.tryLockExclusive(mig_lock_fd);
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = old_root;
+        config.sessions_root = new_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = sid.asSlice();
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        const resumed = try app.resumePersistedConversation();
+        try std.testing.expectEqual(@as(usize, 2), resumed.messages);
+        try std.testing.expectEqual(@as(usize, 2), app.conversation.len());
+        try std.testing.expectEqualStrings(old_dir, app.sessionDir().?);
+        try std.testing.expect(!try pathExists(a, new_dir));
+
+        try app.conversation.appendText(.user, "third turn in fallback");
+        app.persistTranscript();
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+
+    const old_tr_after = try readFile(a, old_dir, "transcript.jsonl");
+    defer a.free(old_tr_after);
+    try std.testing.expect(std.mem.indexOf(u8, old_tr_after, "third turn in fallback") != null);
+
+    pfs.close(mig_lock_fd);
+    mig_lock_open = false;
+
+    var held = try session_lock.SessionLock.acquire(old_dir);
+    defer held.release();
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = old_root;
+        config.sessions_root = new_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = sid.asSlice();
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        try std.testing.expect(app.transcript_conflict != null);
+        try std.testing.expectError(error.SessionAlreadyOpen, app.resumePersistedConversation());
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+}
+
+test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAlreadyOpen and falls back cleanly to legacy dir on migration failure" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const workspace = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(workspace);
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+    try util_fs.mkdirParents(workspace);
+    try util_fs.mkdirParents(old_root);
+    try util_fs.mkdirParents(new_root);
+
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, workspace, sid);
+    defer a.free(old_dir);
+    const new_dir = try transcript.sessionDir(a, .{ .path = new_root }, workspace, sid);
+    defer a.free(new_dir);
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":1,\"title_guess\":\"host legacy\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"host saved turn\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{});
+    defer host.deinit();
+
+    const sess_cfg: core.agent_session.SessionConfig = .{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .base_url = "http://127.0.0.1:9/v1/messages",
+        .workspace = .{ .root = workspace, .home = base, .state_root = old_root },
+        .sessions_root = new_root,
+        .allowed_tools = &.{"ReadArtifact"},
+        .artifact_store = .{ .saved_session = .{ .state_root = .{ .path = new_root }, .cwd = workspace } },
+        .run_journal = .{ .saved_session = .{ .state_root = .{ .path = new_root }, .cwd = workspace } },
+    };
+
+    {
+        var held = try session_lock.SessionLock.acquire(old_dir);
+        defer held.release();
+        try std.testing.expectError(error.SessionAlreadyOpen, host.open(.{
+            .id = sid,
+            .mode = .@"resume",
+            .config = sess_cfg,
+        }));
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+
+    const lock_path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ new_root, session_migrate.MIGRATION_LOCK_NAME }, 0);
+    defer a.free(lock_path);
+    const mig_lock_fd = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mig_lock_fd >= 0);
+    defer pfs.close(mig_lock_fd);
+    try pfs.tryLockExclusive(mig_lock_fd);
+
+    const hosted = try host.open(.{
+        .id = sid,
+        .mode = .@"resume",
+        .config = sess_cfg,
+    });
+    defer {
+        host.close(sid) catch {};
+        host.release(hosted);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), hosted.messages);
+    try std.testing.expectEqualStrings(old_dir, hosted.writer.?.dir);
+    try std.testing.expectEqualStrings(old_dir, hosted.store_dir.?);
+    try std.testing.expectEqualStrings(old_dir, hosted.session.artifact_root);
+    try std.testing.expectEqualStrings(old_dir, hosted.session.run_journal_root);
+    try std.testing.expect(!try pathExists(a, new_dir));
+}
+
+test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir and recovers migration while never overwriting non-empty target" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/unsupported-kill");
+    const sid_empty_target = transcript.genSessionId();
+    const sid_nonempty_target = transcript.genSessionId();
+    const sid_single_empty = transcript.genSessionId();
+
+    const old_empty_src = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid_empty_target);
+    defer a.free(old_empty_src);
+    const meta_empty_src = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":100,\"message_count\":1,\"title_guess\":\"recovered-from-empty\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_empty_src = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"recovered payload\"}]}\n";
+    try writeFile(a, old_empty_src, "meta.json", meta_empty_src);
+    try writeFile(a, old_empty_src, "transcript.jsonl", tr_empty_src);
+
+    const old_nonempty_src = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid_nonempty_target);
+    defer a.free(old_nonempty_src);
+    const meta_old_nonempty = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":50,\"message_count\":1,\"title_guess\":\"older-source\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try writeFile(a, old_nonempty_src, "meta.json", meta_old_nonempty);
+    try writeFile(a, old_nonempty_src, "transcript.jsonl", tr_empty_src);
+
+    const dst_proj = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ new_root, cwd_hash[0..] });
+    defer a.free(dst_proj);
+    const dst_empty_leftover = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], sid_empty_target);
+    defer a.free(dst_empty_leftover);
+    try util_fs.mkdirParents(dst_empty_leftover);
+
+    const stale_staging = try std.fmt.allocPrint(a, "{s}/.migrating-{s}-99999-1", .{ dst_proj, sid_empty_target.asSlice() });
+    defer a.free(stale_staging);
+    try writeFile(a, stale_staging, "meta.json", "stale");
+
+    const dst_nonempty = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], sid_nonempty_target);
+    defer a.free(dst_nonempty);
+    const meta_new_nonempty = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":999,\"message_count\":2,\"title_guess\":\"keep-new-nonempty\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    try writeFile(a, dst_nonempty, "meta.json", meta_new_nonempty);
+
+    var report = try session_migrate.migrate(a, old_root, new_root, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), report.cleaned_stale_staging);
+    try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
+    try std.testing.expectEqualStrings(sid_empty_target.asSlice(), report.migrated[0].session_id);
+    try std.testing.expectEqual(@as(usize, 1), report.skipped_existing);
+    try std.testing.expect(!try pathExists(a, stale_staging));
+
+    const recovered_meta = try readFile(a, dst_empty_leftover, "meta.json");
+    defer a.free(recovered_meta);
+    try std.testing.expectEqualStrings(meta_empty_src, recovered_meta);
+    const recovered_tr = try readFile(a, dst_empty_leftover, "transcript.jsonl");
+    defer a.free(recovered_tr);
+    try std.testing.expectEqualStrings(tr_empty_src, recovered_tr);
+
+    const preserved_nonempty = try readFile(a, dst_nonempty, "meta.json");
+    defer a.free(preserved_nonempty);
+    try std.testing.expectEqualStrings(meta_new_nonempty, preserved_nonempty);
+
+    const old_single_src = try transcript.sessionDirForHash(a, .{ .path = old_root }, cwd_hash[0..], sid_single_empty);
+    defer a.free(old_single_src);
+    try writeFile(a, old_single_src, "meta.json", meta_empty_src);
+    try writeFile(a, old_single_src, "transcript.jsonl", tr_empty_src);
+    const dst_single_empty = try transcript.sessionDirForHash(a, .{ .path = new_root }, cwd_hash[0..], sid_single_empty);
+    defer a.free(dst_single_empty);
+    try util_fs.mkdirParents(dst_single_empty);
+
+    const single_res = try session_migrate.migrateSingleSession(a, old_single_src, new_root, cwd_hash[0..], sid_single_empty);
+    try std.testing.expectEqual(session_migrate.SingleMigrateResult.migrated, single_res);
+    const single_meta = try readFile(a, dst_single_empty, "meta.json");
+    defer a.free(single_meta);
+    try std.testing.expectEqualStrings(meta_empty_src, single_meta);
+
+    const nonempty_res = try session_migrate.migrateSingleSession(a, old_nonempty_src, new_root, cwd_hash[0..], sid_nonempty_target);
+    try std.testing.expectEqual(session_migrate.SingleMigrateResult.already_present, nonempty_res);
+    const preserved_again = try readFile(a, dst_nonempty, "meta.json");
+    defer a.free(preserved_again);
+    try std.testing.expectEqualStrings(meta_new_nonempty, preserved_again);
+}
+
+const RULE_FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_fin\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}}\n\n";
+
+fn writeToolUseSse(allocator: std.mem.Allocator, file_path: []const u8) ![]u8 {
+    const args_json = try std.json.Stringify.valueAlloc(allocator, .{ .file_path = file_path, .content = "should-be-blocked\n" }, .{});
+    defer allocator.free(args_json);
+    const quoted_args = try std.json.Stringify.valueAlloc(allocator, args_json, .{});
+    defer allocator.free(quoted_args);
+    return std.fmt.allocPrint(
+        allocator,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_write_1\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+}
+
+fn installWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
+    const script =
+        "#!/usr/bin/env python3\n" ++
+        "import json, sys\n" ++
+        "req = json.load(sys.stdin)\n" ++
+        "def mk(r):\n" ++
+        "    op = r['operation']\n" ++
+        "    blk = op == 'pre_decision' and r.get('payload', {}).get('pre', {}).get('tool') == 'Write'\n" ++
+        "    adm = not blk\n" ++
+        "    return {\n" ++
+        "        'schema_version': 'metacodes-project-harness-verdict-v3',\n" ++
+        "        'checker_version': 'metacodes-project-harness-kernel-v3',\n" ++
+        "        'request_id': r['request_id'],\n" ++
+        "        'operation': op,\n" ++
+        "        'kernel_sha256': r['kernel_sha256'],\n" ++
+        "        'candidate_id': r['candidate_id'],\n" ++
+        "        'project_sha256': r['project_sha256'],\n" ++
+        "        'bundle_sha256': r['bundle_sha256'],\n" ++
+        "        'bundle_revision': r['bundle_revision'],\n" ++
+        "        'decision': 'admit' if adm else 'block',\n" ++
+        "        'admitted': adm,\n" ++
+        "        'reason_codes': [] if adm else ['rule_precondition_blocked'],\n" ++
+        "        'checks': {'request_valid': True, 'rule_valid': True, 'lifecycle_valid': True, 'decision_valid': True},\n" ++
+        "    }\n" ++
+        "if req.get('schema_version') == 'metacodes-project-harness-batch-request-v3':\n" ++
+        "    out = {'schema_version': 'metacodes-project-harness-batch-verdict-v3', 'checker_version': 'metacodes-project-harness-kernel-v3', 'verdicts': [mk(r) for r in req['requests']]}\n" ++
+        "else:\n" ++
+        "    out = mk(req)\n" ++
+        "sys.stdout.write(json.dumps(out, separators=(',', ':')) + '\\n')\n";
+    try writeFile(allocator, dir, "write-deny-checker.py", script);
+    const checker_path = try std.fmt.allocPrint(allocator, "{s}/write-deny-checker.py", .{dir});
+    errdefer allocator.free(checker_path);
+    const checker_z = try allocator.dupeZ(u8, checker_path);
+    defer allocator.free(checker_z);
+    if (pfs.chmod(checker_z.ptr, 0o700) != 0) return error.TestChmodFailed;
+    return .{ .path = checker_path, .sha256 = sha256Hex(script) };
+}
+
+fn promoteWriteDenyBundle(
+    allocator: std.mem.Allocator,
+    evidence_dir: []const u8,
+    rules_dir: []const u8,
+    project_root: []const u8,
+    config: core.project_harness_runtime.Config,
+) !void {
+    try util_fs.mkdirParents(evidence_dir);
+    const project = core.project_rule_bundle.projectIdentity(project_root);
+    const sid = SessionId.fromSlice("0123456789abcdef01234570").?;
+    var journal = try core.tool_observation_journal.Journal.init(evidence_dir, sid);
+    const sink = journal.sink();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 2,
+        .input_sha256 = sha256Hex("{}"),
+    } }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = sha256Hex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try journal.finishRun("end_turn");
+    const binding = try journal.runBinding();
+    journal.deinit();
+
+    const proposer = [_]u8{'b'} ** 64;
+    const candidate = try core.rule_candidate.persist(evidence_dir, .{
+        .project_sha256 = project,
+        .proposer_sha256 = proposer,
+        .invariant = "Project policy denies Write before dispatch.",
+        .rule_spec = .{
+            .target = .{ .tool = "Write" },
+            .deny_target = true,
+            .max_input_bytes = 8192,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+        .lean_source = "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+        .source = .{ .agent_reflection = .{
+            .observation = binding,
+            .reflector_sha256 = proposer,
+            .falsifier = "A Write reaches the dispatcher while this bundle is active.",
+        } },
+    });
+
+    const source_dir = try std.fmt.allocPrint(allocator, "{s}/build-source", .{evidence_dir});
+    defer allocator.free(source_dir);
+    try util_fs.mkdirParents(source_dir);
+
+    var loaded_cand = try core.rule_candidate.load(allocator, evidence_dir, candidate.candidate_id);
+    defer loaded_cand.deinit();
+    const spec = try core.project_rule_spec.renderCanonical(allocator, loaded_cand.rule_spec);
+    defer allocator.free(spec);
+    const export_output = try std.fmt.allocPrint(allocator, "{s}\n", .{spec});
+    defer allocator.free(export_output);
+    const audit = "'CandidateRule.spec_valid' does not depend on any axioms\n";
+
+    const trusted_names = [_][]const u8{ "trusted-lake", "trusted-sdk.lean", "trusted-sdk.olean" };
+    const trusted_contents = [_][]const u8{ "lake-binary", "sdk-source", "sdk-olean" };
+    var trusted_paths: [3][]u8 = undefined;
+    var owned_count: usize = 0;
+    defer for (trusted_paths[0..owned_count]) |p| allocator.free(p);
+    for (trusted_names, trusted_contents, 0..) |name, bytes, index| {
+        try writeFile(allocator, evidence_dir, name, bytes);
+        trusted_paths[index] = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ evidence_dir, name });
+        owned_count += 1;
+    }
+    const trusted = core.rule_build_bundle.TrustedFiles{
+        .toolchain_path = trusted_paths[0],
+        .sdk_source_path = trusted_paths[1],
+        .sdk_olean_path = trusted_paths[2],
+    };
+
+    const authoritative_name = try std.fmt.allocPrint(allocator, "{s}{s}.json", .{ core.rule_candidate.FILE_PREFIX, candidate.candidate_id[0..] });
+    defer allocator.free(authoritative_name);
+    const authoritative = try readFile(allocator, evidence_dir, authoritative_name);
+    defer allocator.free(authoritative);
+
+    const artifact_contents = [_][]const u8{ authoritative, spec, "olean-evidence", "", "", export_output, "", audit, "" };
+    var artifact_hashes: [core.rule_build_bundle.ARTIFACT_NAMES.len][64]u8 = undefined;
+    var records: [core.rule_build_bundle.ARTIFACT_NAMES.len]core.rule_build_bundle.FileRecord = undefined;
+    for (core.rule_build_bundle.ARTIFACT_NAMES, artifact_contents, 0..) |name, bytes, index| {
+        try writeFile(allocator, source_dir, name, bytes);
+        artifact_hashes[index] = sha256Hex(bytes);
+        records[index] = .{ .name = name, .bytes = bytes.len, .sha256 = artifact_hashes[index][0..] };
+    }
+
+    const spec_sha = sha256Hex(spec);
+    const compiled_sha = sha256Hex(artifact_contents[2]);
+    const toolchain_sha = sha256Hex(trusted_contents[0]);
+    const sdk_sha = sha256Hex(trusted_contents[1]);
+    const sdk_olean_sha = sha256Hex(trusted_contents[2]);
+    const manifest = core.rule_build_bundle.Manifest{
+        .schema_version = core.rule_build_bundle.MANIFEST_SCHEMA,
+        .candidate_id = candidate.candidate_id[0..],
+        .project_sha256 = project[0..],
+        .lean_source_sha256 = loaded_cand.lean_source_sha256[0..],
+        .rule_spec_sha256 = spec_sha[0..],
+        .compiled_artifact_sha256 = compiled_sha[0..],
+        .compiled_artifact_bytes = artifact_contents[2].len,
+        .toolchain_sha256 = toolchain_sha[0..],
+        .toolchain_bytes = trusted_contents[0].len,
+        .sdk_sha256 = sdk_sha[0..],
+        .sdk_bytes = trusted_contents[1].len,
+        .sdk_olean_sha256 = sdk_olean_sha[0..],
+        .sdk_olean_bytes = trusted_contents[2].len,
+        .axiom_policy = "empty",
+        .forbidden_declaration_count = 0,
+        .unexpected_axiom_count = 0,
+        .network_disabled = true,
+        .secrets_absent = true,
+        .source_bounded = true,
+        .output_bounded = true,
+        .isolation_backend = "macos-seatbelt-v1",
+        .compile_elapsed_ns = 1,
+        .export_elapsed_ns = 1,
+        .axiom_elapsed_ns = 1,
+        .files = &records,
+        .completion_marker = true,
+    };
+    const manifest_bytes = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+    defer allocator.free(manifest_bytes);
+    try writeFile(allocator, source_dir, "manifest.json", manifest_bytes);
+    const recorded = try core.rule_build_bundle.verifyAndRecord(allocator, evidence_dir, source_dir, candidate.candidate_id, project, trusted, .{
+        .builder_sha256 = .{'c'} ** 64,
+        .build_checker_sha256 = .{'1'} ** 64,
+        .auditor_sha256 = .{'d'} ** 64,
+        .axiom_checker_sha256 = .{'2'} ** 64,
+    });
+
+    const replay_cases = [_]core.rule_evaluation.ReplayCase{
+        .{ .case_id = "read-admit", .expected_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+        .{ .case_id = "write-deny", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+    };
+    const replay = try core.rule_evaluation.evaluateAndRecordReplay(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, recorded.axiom_receipt_id, .{'e'} ** 64, config, &replay_cases);
+    const shadow_decisions = [_]core.rule_evaluation.ShadowDecision{.{
+        .decision_id = "shadow-read-pre",
+        .dispatch_id = "seed-read",
+        .observed_admit = true,
+        .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } },
+    }};
+    const shadow = try core.rule_evaluation.evaluateAndRecordShadow(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, replay.receipt_id, .{'f'} ** 64, config, binding, &shadow_decisions);
+
+    const promoted = try core.project_rule_bundle.promote(allocator, .{
+        .evidence_dir = evidence_dir,
+        .project_rules_dir = rules_dir,
+        .candidate_id = candidate.candidate_id,
+        .project_sha256 = project,
+        .shadow_receipt_id = shadow.receipt_id,
+        .promoter_sha256 = .{'7'} ** 64,
+        .trusted_build_files = trusted,
+        .config = config,
+    });
+    try std.testing.expectEqual(@as(u64, 1), promoted.revision);
+}
+
+fn noHelpText() void {}
+
+test "L2 project_rules: AgentSession enforces real active bundle from state_root when sessions_root is separate and blocks Write" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const work_git_dir = try std.fmt.allocPrint(a, "{s}/.git", .{work_dir});
+    defer a.free(work_git_dir);
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    const evidence_dir = try std.fmt.allocPrint(a, "{s}/evidence", .{base});
+    defer a.free(evidence_dir);
+    try util_fs.mkdirParents(work_git_dir);
+    try util_fs.mkdirParents(state_root);
+    try util_fs.mkdirParents(sessions_root);
+
+    const checker = try installWriteDenyChecker(a, base);
+    defer a.free(checker.path);
+    const checker_z = try a.dupeZ(u8, checker.path);
+    defer a.free(checker_z);
+    const sha_z = try a.dupeZ(u8, &checker.sha256);
+    defer a.free(sha_z);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+
+    const hash = try transcript.sessionCwdHash(a, work_dir);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer a.free(rules_dir);
+    try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/agent-session-blocked.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Write"} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{ .transcripts = true });
+    defer host.deinit();
+
+    const hosted = try host.open(.{
+        .config = .{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .base_url = url,
+            .permission_mode = .accept_edits,
+            .workspace = .{ .root = work_dir, .home = work_dir, .state_root = state_root },
+            .sessions_root = sessions_root,
+            .rules_state_root = state_root,
+            .require_rules_state_root = true,
+            .run_journal = .{ .saved_session = .{ .state_root = .{ .path = sessions_root }, .cwd = work_dir } },
+            .run_control = .{ .project_rules = .enforced },
+            .allowed_tools = &.{"Write"},
+        },
+    });
+    defer host.release(hosted);
+
+    try hosted.submit(.{ .text = "write a file" });
+    var cursor: usize = 0;
+    var done = false;
+    var attempts: usize = 0;
+    while (!done and attempts < 64) : (attempts += 1) {
+        var start: usize = 0;
+        if (try hosted.journal.waitSinceFrom(a, cursor, 5000, &start)) |lines| {
+            defer {
+                for (lines) |line| a.free(line);
+                a.free(lines);
+            }
+            for (lines) |line| {
+                if (std.mem.indexOf(u8, line, "\"type\":\"run_done\"") != null) {
+                    done = true;
+                    break;
+                }
+            }
+            cursor = start + lines.len;
+        } else break;
+    }
+    try std.testing.expect(done);
+
+    try std.testing.expect(!try pathExists(a, target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const second_req = server.requestAt(1).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, second_req, "Project rule") != null or std.mem.indexOf(u8, second_req, "project_rule_blocked") != null or std.mem.indexOf(u8, second_req, "blocked") != null);
+
+    const sdir = try transcript.sessionDir(a, .{ .path = sessions_root }, work_dir, hosted.id);
+    defer a.free(sdir);
+    const journal_text = try readFile(a, sdir, core.tool_observation_journal.FILE_NAME);
+    defer a.free(journal_text);
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
+
+test "L2 project_rules: headless -p enforces real active bundle from state_root when sessions_root is separate and blocks Write" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const work_git_dir = try std.fmt.allocPrint(a, "{s}/.git", .{work_dir});
+    defer a.free(work_git_dir);
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    const evidence_dir = try std.fmt.allocPrint(a, "{s}/evidence", .{base});
+    defer a.free(evidence_dir);
+    try util_fs.mkdirParents(work_git_dir);
+    try util_fs.mkdirParents(state_root);
+    try util_fs.mkdirParents(sessions_root);
+
+    const checker = try installWriteDenyChecker(a, base);
+    defer a.free(checker.path);
+    const checker_z = try a.dupeZ(u8, checker.path);
+    defer a.free(checker_z);
+    const sha_z = try a.dupeZ(u8, &checker.sha256);
+    defer a.free(sha_z);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    ppaths.setEnv("METACODES_NO_PROBE", "1");
+    ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer ppaths.unsetEnv("METACODES_NO_PROBE");
+    defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
+
+    const hash = try transcript.sessionCwdHash(a, work_dir);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer a.free(rules_dir);
+    try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/headless-blocked.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const url_z = try a.dupeZ(u8, url);
+    defer a.free(url_z);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var config = runner.startup.parseArgsForTest(
+        &.{ "metacodes", "-p", "write a file", "--permission", "acceptEdits", "--base-url", url_z.ptr, "--model", "test-model" },
+        arena,
+        noHelpText,
+    );
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = state_root;
+    config.sessions_root = sessions_root;
+
+    const prev_cwd = try util_fs.getCwd(a);
+    defer a.free(prev_cwd);
+    const work_z = try a.dupeZ(u8, work_dir);
+    defer a.free(work_z);
+    const prev_z = try a.dupeZ(u8, prev_cwd);
+    defer a.free(prev_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(work_z.ptr));
+    defer _ = pfs.chdir(prev_z.ptr);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+
+    const code = if (comptime !is_windows) blk: {
+        const saved_stdout = std.c.dup(1);
+        try std.testing.expect(saved_stdout >= 0);
+        defer {
+            _ = std.c.dup2(saved_stdout, 1);
+            pfs.close(saved_stdout);
+        }
+        const devnull = pfs.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        try std.testing.expect(devnull >= 0);
+        defer pfs.close(devnull);
+        try std.testing.expect(std.c.dup2(devnull, 1) >= 0);
+        break :blk try runner.repl_headless.run(app, arena, "write a file", null, false, null);
+    } else unreachable;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(!try pathExists(a, target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+
+    const sdir = app.sessionDir() orelse return error.MissingSessionDir;
+    try std.testing.expect(std.mem.startsWith(u8, sdir, sessions_root));
+    const journal_text = try readFile(a, sdir, core.tool_observation_journal.FILE_NAME);
+    defer a.free(journal_text);
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
 }

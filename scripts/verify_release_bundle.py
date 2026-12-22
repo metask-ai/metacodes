@@ -356,6 +356,30 @@ def check_build_strip(prefix: Path, manifest: dict) -> None:
         raise BundleError("; ".join(findings))
 
 
+def check_tui_layout(prefix: Path, manifest: dict) -> None:
+    tui = manifest["build"]["tui"]
+    listed = {entry["path"] for entry in manifest["files"]}
+    notices_rel = "share/licenses/metacodes-tui-NOTICES.md"
+    for legacy in ("bin/metacodes-tui", "bin/metacodes-tui.exe"):
+        if legacy in listed:
+            raise BundleError(f"manifest lists unexpected separate binary: {legacy}")
+        if (prefix / legacy).exists():
+            raise BundleError(f"unexpected separate binary: {legacy}")
+    if tui == "embedded":
+        if notices_rel not in listed:
+            raise BundleError(f"embedded tui layout missing {notices_rel} in manifest files[]")
+        notices = prefix / notices_rel
+        if not notices.is_file() or notices.stat().st_size == 0:
+            raise BundleError(f"embedded tui layout missing or empty {notices_rel}")
+    elif tui == "off":
+        if notices_rel in listed:
+            raise BundleError(f"off tui layout lists unexpected {notices_rel} in manifest files[]")
+        if (prefix / notices_rel).exists():
+            raise BundleError(f"off tui layout carries unexpected {notices_rel}")
+    else:
+        raise BundleError(f"invalid build.tui value: {tui!r}")
+
+
 def verify(prefix: Path, native: bool) -> list[str]:
     """Every finding, in check order; an empty list is a verified bundle."""
     findings: list[str] = []
@@ -363,7 +387,7 @@ def verify(prefix: Path, native: bool) -> list[str]:
         manifest = load_manifest(prefix)
     except BundleError as exc:
         return [f"check 1 (manifest): {exc}"]
-    for label, check in (("check 1 (files)", check_files), ("check 1 (build.strip)", check_build_strip), ("check 7 (licences)", check_licenses)):
+    for label, check in (("check 1 (files)", check_files), ("check 1 (tui)", check_tui_layout), ("check 1 (build.strip)", check_build_strip), ("check 7 (licences)", check_licenses)):
         try:
             check(prefix, manifest)
         except BundleError as exc:
@@ -437,7 +461,7 @@ def _fixture(root: Path) -> dict:
         "source": {"commit": commit, "dirty": False},
         "toolchain": {"zig_version": "0.16.0"},
         "target": {"id": "x86_64-linux-gnu", "architecture": "x86_64", "os": "linux", "abi": "gnu", "zig_target": "x86_64-linux-gnu"},
-        "build": {"optimize": "ReleaseSafe", "strip": True},
+        "build": {"optimize": "ReleaseSafe", "strip": True, "tui": "off"},
         "contract": {"cli_surface_version": 1, "binary_abi_status": "experimental", "binary_abi_version": 1, "binary_abi_revision": 28, "config_schema_version": 1},
         "components": [
             {"role": "primary_executable", "name": "metacodes", "path": "bin/metacodes", "sha256": digests["bin/metacodes"], "version": "0.1.0"},
@@ -564,6 +588,52 @@ def self_test() -> int:
         broken["unexpected"] = 1
         _write_manifest(root, broken)
         _expect(verify(root, native=False), "unexpected key 'unexpected'")
+
+        broken = json.loads(json.dumps(manifest))
+        del broken["build"]["tui"]
+        _write_manifest(root, broken)
+        _expect(verify(root, native=False), "missing required key 'tui'")
+
+        broken = json.loads(json.dumps(manifest))
+        broken["build"]["tui"] = "separate"
+        _write_manifest(root, broken)
+        _expect(verify(root, native=False), "$.build.tui")
+
+        notices_rel = "share/licenses/metacodes-tui-NOTICES.md"
+        notices_digest = _write(root, notices_rel, b"tui notices")
+        embedded_manifest = json.loads(json.dumps(manifest))
+        embedded_manifest["build"]["tui"] = "embedded"
+        embedded_manifest["files"].append({"path": notices_rel, "sha256": notices_digest})
+        embedded_manifest["files"].sort(key=lambda entry: entry["path"])
+        _write_manifest(root, embedded_manifest)
+        if verify(root, native=False):
+            raise SystemExit("self-test: embedded fixture bundle with notices must verify")
+
+        off_with_notices = json.loads(json.dumps(embedded_manifest))
+        off_with_notices["build"]["tui"] = "off"
+        _write_manifest(root, off_with_notices)
+        _expect(verify(root, native=False), f"off tui layout lists unexpected {notices_rel}")
+
+        (root / notices_rel).unlink()
+        _write_manifest(root, embedded_manifest)
+        _expect(verify(root, native=False), f"embedded tui layout missing or empty {notices_rel}")
+
+        embedded_missing_entry = json.loads(json.dumps(manifest))
+        embedded_missing_entry["build"]["tui"] = "embedded"
+        _write_manifest(root, embedded_missing_entry)
+        _expect(verify(root, native=False), f"embedded tui layout missing {notices_rel} in manifest files[]")
+
+        _write(root, notices_rel, b"tui notices")
+        _write(root, "bin/metacodes-tui", b"legacy")
+        _write_manifest(root, embedded_manifest)
+        _expect(verify(root, native=False), "unexpected separate binary: bin/metacodes-tui")
+        (root / "bin/metacodes-tui").unlink()
+        (root / notices_rel).unlink()
+
+        _write(root, "bin/metacodes-tui", b"legacy")
+        _write_manifest(root, manifest)
+        _expect(verify(root, native=False), "unexpected separate binary: bin/metacodes-tui")
+        (root / "bin/metacodes-tui").unlink()
 
         broken = json.loads(json.dumps(manifest))
         broken["components"][1]["sha256"] = "0" * 64

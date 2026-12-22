@@ -373,10 +373,10 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const dir = (transcript.resolveExistingSessionDir(arena, root, cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
         return sessionNotFound(failure, request.session_id);
 
-    transcript.renameSessionDir(arena, found.path, request.custom_title) catch |err| return switch (err) {
+    transcript.renameSessionDir(arena, dir, request.custom_title) catch |err| return switch (err) {
         error.InvalidCustomTitle, error.TitleTooLong => provider.reject(
             failure,
             wire.STATUS_INVALID_ARGUMENT,
@@ -393,7 +393,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
             "session_open",
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),
-        error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, found.path, request.session_id),
+        error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, dir, request.session_id),
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
@@ -442,10 +442,10 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const found = (transcript.resolveExistingSessionDirWithLegacyRoot(arena, root, legacyRoot(), cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
+    const dir = (transcript.resolveExistingSessionDir(arena, root, cwd.raw, id) catch return auth.outOfMemory(failure)) orelse
         return sessionNotFound(failure, request.session_id);
 
-    transcript.setArchivedDir(arena, found.path, request.archived) catch |err| return switch (err) {
+    transcript.setArchivedDir(arena, dir, request.archived) catch |err| return switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -455,7 +455,7 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
             "session_open",
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),
-        error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, found.path, request.session_id),
+        error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, dir, request.session_id),
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,

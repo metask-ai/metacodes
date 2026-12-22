@@ -687,6 +687,7 @@ metacodes-core.agent_session.RunJournalConfig.saved_session: SavedSessionDir
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir: struct
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.state_root: transcript_mod.StateRoot
 metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.cwd: []const u8
+metacodes-core.agent_session.RunJournalConfig.SavedSessionDir.exact_dir: ?[]const u8 = null
 metacodes-core.agent_session.RunJournalConfig.enabled: fn enabled(self: RunJournalConfig) bool
 metacodes-core.agent_session.RunWaitReason: enum
 metacodes-core.agent_session.RunWaitReason.knowledge_graph
@@ -718,6 +719,8 @@ metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
 metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.sessions_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.rules_state_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.require_rules_state_root: bool = false
 metacodes-core.agent_session.SessionConfig.metask_ledger: bool = false
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
@@ -886,6 +889,8 @@ metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(Worktree
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_artifact_root: []u8
 metacodes-core.agent_session.AgentSession.sessions_root_abs: []u8
+metacodes-core.agent_session.AgentSession.rules_state_root: []u8
+metacodes-core.agent_session.AgentSession.require_rules_state_root: bool
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
@@ -985,10 +990,13 @@ metacodes-core.agent_session.AgentSession.SideChannelCost.request_count: u64 = 0
 metacodes-core.agent_session.AgentSession.SideChannelCost.pendingUsd: fn pendingUsd(self: SideChannelCost) f64
 metacodes-core.agent_session.AgentSession.recordSideChannelCost: fn recordSideChannelCost(self: *AgentSession, cost_usd: f64, input_tokens: u64, output_tokens: u64) void
 metacodes-core.agent_session.AgentSession.sideChannelCostSnapshot: fn sideChannelCostSnapshot(self: *AgentSession) SideChannelCost
-metacodes-core.agent_session.AgentSession.claimPendingSideChannelCostDebit: fn claimPendingSideChannelCostDebit(self: *AgentSession) f64
-metacodes-core.agent_session.AgentSession.cumulativeCostUsd: fn cumulativeCostUsd(self: *AgentSession) f64
 metacodes-core.agent_session.AgentSession.canAffordAutoTitle: fn canAffordAutoTitle(self: *AgentSession, model: []const u8, request_gate: ?request_gate_mod.Gate) bool
-metacodes-core.agent_session.AgentSession.selectAutoTitleProfile: fn selectAutoTitleProfile(self: *const AgentSession) ?session_autotitle.Selection
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection: struct
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.model: []u8
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.reasoning_effort: types.ReasoningEffort
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.max_tokens_override: ?u32
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.deinit: fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void
+metacodes-core.agent_session.AgentSession.selectAutoTitleProfileOwned: fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection
 metacodes-core.agent_session.AgentSession.isTeammateSession: fn isTeammateSession(self: *const AgentSession) bool
 metacodes-core.agent_session.AgentSession.makeAutoTitleProvider: fn makeAutoTitleProvider( self: *AgentSession, allocator: std.mem.Allocator, selection: session_autotitle.Selection, stream_idle_timeout_ms: u64, ) !provider_factory.OwnedProvider
 metacodes-core.agent_session.AgentSession.makeDetachedProvider: fn makeDetachedProvider(self: *AgentSession) !provider_factory.OwnedProvider
@@ -3994,6 +4002,8 @@ metacodes-core.project_rule_activation.artifact_actuation: const observation.For
 metacodes-core.project_rule_activation.RunControl: struct
 metacodes-core.project_rule_activation.RunControl.allocator: std.mem.Allocator
 metacodes-core.project_rule_activation.RunControl.session_dir: []u8
+metacodes-core.project_rule_activation.RunControl.state_root: ?[]u8 = null
+metacodes-core.project_rule_activation.RunControl.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunControl.journal: journal_mod.Journal
 metacodes-core.project_rule_activation.RunControl.project_gate: ?*RunGate
 metacodes-core.project_rule_activation.RunControl.operational_observation_id: ?[64]u8
@@ -4003,6 +4013,8 @@ metacodes-core.project_rule_activation.RunControl.Options.abandoned_run: journal
 metacodes-core.project_rule_activation.RunControl.Options.prompt: ?@import("prompt_sections.zig").Manifest = null
 metacodes-core.project_rule_activation.RunControl.Options.abort: ?*const @import("abort.zig").AbortSignal = null
 metacodes-core.project_rule_activation.RunControl.Options.report: ?*journal_mod.OpenReport = null
+metacodes-core.project_rule_activation.RunControl.Options.state_root: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunControl.Options.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunControl.init: fn init( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, report: ?*journal_mod.OpenReport, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.initWithOptions: fn initWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, options: Options, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.loadProjectGate: fn loadProjectGate( self: *RunControl, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, ) !void
@@ -4019,8 +4031,14 @@ metacodes-core.project_rule_activation.RunGate.directory: []u8
 metacodes-core.project_rule_activation.RunGate.active: bundle.LoadedActive
 metacodes-core.project_rule_activation.RunGate.runtime: runtime_gate.RuntimeGate
 metacodes-core.project_rule_activation.RunGate.load: fn load( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.LoadOptions: struct
+metacodes-core.project_rule_activation.RunGate.LoadOptions.state_root: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunGate.LoadOptions.require_state_root: bool = false
+metacodes-core.project_rule_activation.RunGate.loadWithStateRoot: fn loadWithStateRoot( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.loadWithOptions: fn loadWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, options: LoadOptions, ) !?*RunGate
 metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) protocol.Gate
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
+metacodes-core.project_rule_activation.resolveActiveRulesDirectory: fn resolveActiveRulesDirectory( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, ) !?[]u8
 metacodes-core.message_repair: file
 metacodes-core.message_repair.isValidJson: fn isValidJson(data: []const u8) bool
 metacodes-core.message_repair.repairToolArgs: fn repairToolArgs(allocator: std.mem.Allocator, raw: []const u8) ![]u8
@@ -4694,6 +4712,7 @@ metacodes-core.transcript.Writer.flushWithOutcome: fn flushWithOutcome(self: *Wr
 metacodes-core.transcript.Writer.renderMessageJson: fn renderMessageJson(w: *std.Io.Writer, m: *const msg_mod.Message) !void
 metacodes-core.transcript.Writer.markFlushed: fn markFlushed(self: *Writer, conversation: *const Conversation) void
 metacodes-core.transcript.Writer.rename: fn rename(self: *Writer, custom_title: []const u8) MetaMutationError!void
+metacodes-core.transcript.Writer.renameAndReadTitles: fn renameAndReadTitles(self: *Writer, allocator: std.mem.Allocator, custom_title: []const u8) (MetaMutationError || error{OutOfMemory})!PersistedTitles
 metacodes-core.transcript.Writer.setArchived: fn setArchived(self: *Writer, archived: bool) MetaMutationError!void
 metacodes-core.transcript.Writer.writeAutoTitle: fn writeAutoTitle(self: *Writer, auto_title: []const u8) MetaMutationError!bool
 metacodes-core.transcript.Writer.writeAutoTitleIfUnaborted: fn writeAutoTitleIfUnaborted(self: *Writer, auto_title: []const u8, abort: ?*const AbortSignal) MetaMutationError!bool
@@ -4776,8 +4795,9 @@ metacodes-core.transcript.SessionListEntry.custom_title: []const u8 = ""
 metacodes-core.transcript.SessionListEntry.created_at_ms: i64 = 0
 metacodes-core.transcript.SessionListEntry.archived: bool = false
 metacodes-core.transcript.SessionListEntry.byte_size: u64 = 0
-metacodes-core.transcript.listSessionsMerged: fn listSessionsMerged( cwd: []const u8, sessions_root: StateRoot, legacy_root: ?StateRoot, allocator: std.mem.Allocator, ) ![]SessionListEntry
 metacodes-core.transcript.listSessions: fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry
+metacodes-core.transcript.listSessionsInProjectDir: fn listSessionsInProjectDir(project_dir: []const u8, allocator: std.mem.Allocator) ![]SessionListEntry
+metacodes-core.transcript.listSessionsMerged: fn listSessionsMerged( cwd: []const u8, sessions_root: StateRoot, legacy_root: ?StateRoot, allocator: std.mem.Allocator, ) ![]SessionListEntry
 metacodes-core.transcript.parseFormatInfoFromBytes: fn parseFormatInfoFromBytes(bytes: []const u8, allocator: std.mem.Allocator) !FormatInfo
 metacodes-core.transcript.readFormatInfo: fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !FormatInfo
 metacodes-core.transcript.checkWritableMetaBytes: fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, InvalidMeta, OutOfMemory }!void
@@ -4793,128 +4813,6 @@ metacodes-core.transcript.setArchived: fn setArchived( allocator: std.mem.Alloca
 metacodes-core.transcript.findSession: fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry
 metacodes-core.transcript.freeSessionList: fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void
 metacodes-core.transcript.deleteSession: fn deleteSession( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, ) DeleteError!void
-metacodes-core.session_autotitle: file
-metacodes-core.session_autotitle.MAX_USER_EXCERPT_BYTES: const usize = 1_000
-metacodes-core.session_autotitle.MAX_ASSISTANT_EXCERPT_BYTES: const usize = 400
-metacodes-core.session_autotitle.MAX_STREAM_TEXT_BYTES: const usize = 256
-metacodes-core.session_autotitle.ANTHROPIC_MAX_TOKENS_OVERRIDE: const u32 = 64
-metacodes-core.session_autotitle.TITLE_MAX_BYTES: const usize = 80
-metacodes-core.session_autotitle.MAX_CJK_DISPLAY_COLS: const usize = 40
-metacodes-core.session_autotitle.MAX_ASCII_DISPLAY_COLS: const usize = 48
-metacodes-core.session_autotitle.DEFAULT_TIMEOUT_MS: const u64 = 6_000
-metacodes-core.session_autotitle.DEFAULT_STREAM_IDLE_TIMEOUT_MS: const u64 = 4_000
-metacodes-core.session_autotitle.ESTIMATED_INPUT_TOKENS: const u64 = 600
-metacodes-core.session_autotitle.ESTIMATED_OUTPUT_TOKENS: const u64 = 64
-metacodes-core.session_autotitle.FALLBACK_ESTIMATED_COST_USD: const f64 = 0.005
-metacodes-core.session_autotitle.METASK_HAIKU_MODEL_ID: const []const u8 = "claude-haiku-4-5-20251001"
-metacodes-core.session_autotitle.SYSTEM_PROMPT: const []const u8 = "Generate a concise session title summarizing the user's task. Match the user's primary language (Chinese: 6-15 characters; English: 3-7 words). Output the title text only: no quotes, no markdown, no prefix like \"Title:\", no trailing punctuation."
-metacodes-core.session_autotitle.Wire: enum
-metacodes-core.session_autotitle.Wire.anthropic_messages
-metacodes-core.session_autotitle.Wire.openai_chat
-metacodes-core.session_autotitle.Wire.openai_responses
-metacodes-core.session_autotitle.Wire.gemini_generate_content
-metacodes-core.session_autotitle.Wire.bedrock_converse
-metacodes-core.session_autotitle.Wire.fromProvider: fn fromProvider(kind: ai.types.ProviderKind, openai_protocol: ai.types.OpenAIProtocol) Wire
-metacodes-core.session_autotitle.SelectionInput: struct
-metacodes-core.session_autotitle.SelectionInput.provider_id: ?[]const u8
-metacodes-core.session_autotitle.SelectionInput.wire: Wire
-metacodes-core.session_autotitle.SelectionInput.current_model: []const u8
-metacodes-core.session_autotitle.SelectionInput.base_url: ?[]const u8 = null
-metacodes-core.session_autotitle.SelectionInput.custom_base_url: bool = false
-metacodes-core.session_autotitle.SelectionInput.catalog: ?*const ai.api.catalog.Catalog = null
-metacodes-core.session_autotitle.Selection: struct
-metacodes-core.session_autotitle.Selection.model: []const u8
-metacodes-core.session_autotitle.Selection.reasoning_effort: ai.types.ReasoningEffort
-metacodes-core.session_autotitle.Selection.max_tokens_override: ?u32
-metacodes-core.session_autotitle.EnablementInput: struct
-metacodes-core.session_autotitle.EnablementInput.persist_transcript: bool = true
-metacodes-core.session_autotitle.EnablementInput.is_headless: bool = false
-metacodes-core.session_autotitle.EnablementInput.agent_depth: u8 = 0
-metacodes-core.session_autotitle.EnablementInput.is_teammate: bool = false
-metacodes-core.session_autotitle.EnablementInput.tty_skip_model: bool = false
-metacodes-core.session_autotitle.EnablementInput.explicit_override: ?bool = null
-metacodes-core.session_autotitle.EnablementInput.env_override: ?bool = null
-metacodes-core.session_autotitle.EnablementInput.config_auto_title: ?bool = null
-metacodes-core.session_autotitle.resolveEnabled: fn resolveEnabled(input: EnablementInput) bool
-metacodes-core.session_autotitle.parseEnvBool: fn parseEnvBool(raw: []const u8) ?bool
-metacodes-core.session_autotitle.isBuiltinDefaultBaseUrl: fn isBuiltinDefaultBaseUrl(provider_id: []const u8, base_url: []const u8) bool
-metacodes-core.session_autotitle.selectProfile: fn selectProfile(input: SelectionInput) ?Selection
-metacodes-core.session_autotitle.inferProviderId: fn inferProviderId( explicit_provider_id: ?[]const u8, provider_kind: ai.types.ProviderKind, dialect: ai.provider.vendor.Declaration, base_url: ?[]const u8, ) ?[]const u8
-metacodes-core.session_autotitle.buildUserPrompt: fn buildUserPrompt( allocator: std.mem.Allocator, user_excerpt: []const u8, assistant_excerpt: ?[]const u8, ) error{OutOfMemory}![]u8
-metacodes-core.session_autotitle.estimateCostUsd: fn estimateCostUsd(model: []const u8) f64
-metacodes-core.session_autotitle.computeActualCostUsd: fn computeActualCostUsd( model: []const u8, input_tokens: u64, output_tokens: u64, cache_read_tokens: u64, cache_creation_tokens: u64, ) f64
-metacodes-core.session_autotitle.estimateFallbackUsageTokens: fn estimateFallbackUsageTokens(user_prompt_bytes: usize, output_text_bytes: usize) struct { input_tokens: u64, output_tokens: u64 }
-metacodes-core.session_autotitle.StreamAccumulator: struct
-metacodes-core.session_autotitle.StreamAccumulator.buf: [MAX_STREAM_TEXT_BYTES]u8 = undefined
-metacodes-core.session_autotitle.StreamAccumulator.len: usize = 0
-metacodes-core.session_autotitle.StreamAccumulator.has_non_whitespace: bool = false
-metacodes-core.session_autotitle.StreamAccumulator.should_stop: bool = false
-metacodes-core.session_autotitle.StreamAccumulator.pushTextDelta: fn pushTextDelta(self: *StreamAccumulator, delta: []const u8) bool
-metacodes-core.session_autotitle.StreamAccumulator.text: fn text(self: *const StreamAccumulator) []const u8
-metacodes-core.session_autotitle.stripTerminalUnsafe: fn stripTerminalUnsafe(allocator: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8
-metacodes-core.session_autotitle.sanitizeAutoTitle: fn sanitizeAutoTitle(allocator: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]u8
-metacodes-core.session_autotitle_runner: file
-metacodes-core.session_autotitle_runner.UsageSummary: struct
-metacodes-core.session_autotitle_runner.UsageSummary.input_tokens: u64
-metacodes-core.session_autotitle_runner.UsageSummary.output_tokens: u64
-metacodes-core.session_autotitle_runner.UsageSummary.cost_usd: f64
-metacodes-core.session_autotitle_runner.TitleUpdate: struct
-metacodes-core.session_autotitle_runner.TitleUpdate.session_id: SessionId
-metacodes-core.session_autotitle_runner.TitleUpdate.title: []u8
-metacodes-core.session_autotitle_runner.TitleUpdate.display_label: []u8
-metacodes-core.session_autotitle_runner.TitleUpdate.title_source: session_query.TitleSource
-metacodes-core.session_autotitle_runner.TitleUpdate.revision: u64
-metacodes-core.session_autotitle_runner.TitleUpdate.usage: ?UsageSummary = null
-metacodes-core.session_autotitle_runner.TitleUpdate.deinit: fn deinit(self: TitleUpdate, allocator: std.mem.Allocator) void
-metacodes-core.session_autotitle_runner.UpdateSink: struct
-metacodes-core.session_autotitle_runner.UpdateSink.ctx: *anyopaque
-metacodes-core.session_autotitle_runner.UpdateSink.notifyFn: *const fn (ctx: *anyopaque, update: *const TitleUpdate) void
-metacodes-core.session_autotitle_runner.TestHook: struct
-metacodes-core.session_autotitle_runner.TestHook.ctx: *anyopaque
-metacodes-core.session_autotitle_runner.TestHook.runFn: *const fn (ctx: *anyopaque) void
-metacodes-core.session_autotitle_runner.TestHook.call: fn call(self: TestHook) void
-metacodes-core.session_autotitle_runner.StartOptions: struct
-metacodes-core.session_autotitle_runner.StartOptions.is_headless: bool = false
-metacodes-core.session_autotitle_runner.StartOptions.timeout_ms: u64 = session_autotitle.DEFAULT_TIMEOUT_MS
-metacodes-core.session_autotitle_runner.StartOptions.stream_idle_timeout_ms: u64 = session_autotitle.DEFAULT_STREAM_IDLE_TIMEOUT_MS
-metacodes-core.session_autotitle_runner.StartOptions.tty_skip_model_override: ?bool = null
-metacodes-core.session_autotitle_runner.StartOptions.explicit_auto_title_override: ?bool = null
-metacodes-core.session_autotitle_runner.StartOptions.request_gate: ?request_gate_mod.Gate = null
-metacodes-core.session_autotitle_runner.StartOptions.update_sink: ?UpdateSink = null
-metacodes-core.session_autotitle_runner.StartOptions.before_connect_hook: ?TestHook = null
-metacodes-core.session_autotitle_runner.StartOptions.before_provider_deinit_hook: ?TestHook = null
-metacodes-core.session_autotitle_runner.StartOptions.pre_aborted_for_test: bool = false
-metacodes-core.session_autotitle_runner.RenameOutcome: struct
-metacodes-core.session_autotitle_runner.RenameOutcome.title: []u8
-metacodes-core.session_autotitle_runner.RenameOutcome.custom_title: []u8
-metacodes-core.session_autotitle_runner.RenameOutcome.auto_title: []u8
-metacodes-core.session_autotitle_runner.RenameOutcome.display_label: []u8
-metacodes-core.session_autotitle_runner.RenameOutcome.title_source: session_query.TitleSource
-metacodes-core.session_autotitle_runner.RenameOutcome.revision: u64
-metacodes-core.session_autotitle_runner.RenameOutcome.deinit: fn deinit(self: RenameOutcome, allocator: std.mem.Allocator) void
-metacodes-core.session_autotitle_runner.AutoTitleRunner: struct
-metacodes-core.session_autotitle_runner.AutoTitleRunner.allocator: std.mem.Allocator
-metacodes-core.session_autotitle_runner.AutoTitleRunner.mutex: sync.Mutex = .{}
-metacodes-core.session_autotitle_runner.AutoTitleRunner.watchdog_cond: sync.Condition = .{}
-metacodes-core.session_autotitle_runner.AutoTitleRunner.attempted: bool = false
-metacodes-core.session_autotitle_runner.AutoTitleRunner.worker_done: bool = false
-metacodes-core.session_autotitle_runner.AutoTitleRunner.abort: AbortSignal = AbortSignal.init()
-metacodes-core.session_autotitle_runner.AutoTitleRunner.external_abort: AbortSignal = AbortSignal.init()
-metacodes-core.session_autotitle_runner.AutoTitleRunner.active_provider: ?provider_mod.Provider = null
-metacodes-core.session_autotitle_runner.AutoTitleRunner.worker_thread: ?std.Thread = null
-metacodes-core.session_autotitle_runner.AutoTitleRunner.pending_title_mutex: sync.Mutex = .{}
-metacodes-core.session_autotitle_runner.AutoTitleRunner.title_revision: u64 = 0
-metacodes-core.session_autotitle_runner.AutoTitleRunner.published_title_revision: u64 = 0
-metacodes-core.session_autotitle_runner.AutoTitleRunner.pending_update: ?TitleUpdate = null
-metacodes-core.session_autotitle_runner.AutoTitleRunner.init: fn init(allocator: std.mem.Allocator) AutoTitleRunner
-metacodes-core.session_autotitle_runner.AutoTitleRunner.deinit: fn deinit(self: *AutoTitleRunner) void
-metacodes-core.session_autotitle_runner.AutoTitleRunner.isAttempted: fn isAttempted(self: *AutoTitleRunner) bool
-metacodes-core.session_autotitle_runner.AutoTitleRunner.cancel: fn cancel(self: *AutoTitleRunner) void
-metacodes-core.session_autotitle_runner.AutoTitleRunner.stopAndJoin: fn stopAndJoin(self: *AutoTitleRunner) void
-metacodes-core.session_autotitle_runner.AutoTitleRunner.waitIdle: fn waitIdle(self: *AutoTitleRunner) void
-metacodes-core.session_autotitle_runner.AutoTitleRunner.takePendingUpdate: fn takePendingUpdate(self: *AutoTitleRunner) ?TitleUpdate
-metacodes-core.session_autotitle_runner.AutoTitleRunner.renameActive: fn renameActive( self: *AutoTitleRunner, writer: *transcript.Writer, session_id: SessionId, custom_title: []const u8, ) (transcript.MetaMutationError || error{OutOfMemory})!RenameOutcome
-metacodes-core.session_autotitle_runner.AutoTitleRunner.maybeStartAfterRun: fn maybeStartAfterRun( self: *AutoTitleRunner, session: *agent_session.AgentSession, writer: ?*transcript.Writer, stop_reason: agent_loop.StopReason, opts: StartOptions, ) bool
 metacodes-core.session_lock: file
 metacodes-core.session_lock.FILE_NAME: const = "session.lock"
 metacodes-core.session_lock.AcquireError: const = error{ SessionAlreadyOpen, SessionLockFailed, PathTooLong, NoParentDir, AccessDenied, }
@@ -4984,7 +4882,7 @@ metacodes-core.session_migrate.StartupMigrationOutcome.used_fallback: bool = fal
 metacodes-core.session_migrate.StartupMigrationOutcome.warning: ?[]u8 = null
 metacodes-core.session_migrate.StartupMigrationOutcome.report: MigrateReport = .{}
 metacodes-core.session_migrate.StartupMigrationOutcome.deinit: fn deinit(self: *StartupMigrationOutcome, allocator: std.mem.Allocator) void
-metacodes-core.session_migrate.SingleMigrateError: const = error{ SessionLocked, TargetUnwritable, UnsafeSource, ChecksumMismatch, CopyFailed, RenameFailed, OutOfMemory, }
+metacodes-core.session_migrate.SingleMigrateError: const = error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, TargetUnwritable, UnsafeSource, ChecksumMismatch, CopyFailed, RenameFailed, OutOfMemory, }
 metacodes-core.session_migrate.SingleMigrateResult: enum
 metacodes-core.session_migrate.SingleMigrateResult.migrated
 metacodes-core.session_migrate.SingleMigrateResult.already_present
@@ -10231,7 +10129,6 @@ metacodes-core.config.saveToHome: fn saveToHome(config: FileConfig, allocator: s
 metacodes-core.config.saveToFile: fn saveToFile(config: FileConfig, allocator: std.mem.Allocator, path: []const u8) !void
 metacodes-core.config.autoTitleEnvOverride: fn autoTitleEnvOverride() ?bool
 metacodes-core.config.isTtySkipModelEnv: fn isTtySkipModelEnv() bool
-metacodes-core.config.resolveAutoTitle: fn resolveAutoTitle( allocator: std.mem.Allocator, state_root: []const u8, explicit_override: ?bool, ) bool
 metacodes-core.config.ignoredNotice: fn ignoredNotice(gpa: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.version_info: file
 metacodes-core.version_info.BuildInfo: struct
@@ -10278,6 +10175,15 @@ metacodes-core.doctor.Source.config
 metacodes-core.doctor.Source.adjacent
 metacodes-core.doctor.Source.path
 metacodes-core.doctor.Source.fallback
+metacodes-core.doctor.KernelState: enum
+metacodes-core.doctor.KernelState.installed_ok
+metacodes-core.doctor.KernelState.not_installed
+metacodes-core.doctor.KernelState.disabled_by_config
+metacodes-core.doctor.KernelState.downloading
+metacodes-core.doctor.KernelState.corrupt
+metacodes-core.doctor.KernelState.digest_mismatch
+metacodes-core.doctor.KernelState.env_override
+metacodes-core.doctor.KernelState.legacy_env_warning
 metacodes-core.doctor.Check: struct
 metacodes-core.doctor.Check.name: []const u8
 metacodes-core.doctor.Check.resolved_path: ?[]u8
@@ -10289,6 +10195,7 @@ metacodes-core.doctor.Check.provenance: ?bool
 metacodes-core.doctor.Check.kernel_bytes: ?u64 = null
 metacodes-core.doctor.Check.note_buf: [128]u8 = undefined
 metacodes-core.doctor.Check.note_len: u8 = 0
+metacodes-core.doctor.Check.state: ?KernelState = null
 metacodes-core.doctor.Check.note: fn note(self: *const Check) []const u8
 metacodes-core.doctor.Check.deinit: fn deinit(self: *Check, allocator: std.mem.Allocator) void
 metacodes-core.doctor.Expectations: struct
@@ -10298,6 +10205,9 @@ metacodes-core.doctor.Expectations.tinykgd_sha256: ?[]const u8 = null
 metacodes-core.doctor.Expectations.formal_kernel_sha256: ?[]const u8 = null
 metacodes-core.doctor.Expectations.project_kernel_sha256: ?[]const u8 = null
 metacodes-core.doctor.Expectations.exe_path_override: ?[]const u8 = null
+metacodes-core.doctor.Expectations.state_root: ?[]const u8 = null
+metacodes-core.doctor.Expectations.lean_auto_download: ?bool = null
+metacodes-core.doctor.Expectations.lean_config_error: ?[]const u8 = null
 metacodes-core.doctor.StateRootDiagnosis: struct
 metacodes-core.doctor.StateRootDiagnosis.path: ?[]const u8
 metacodes-core.doctor.StateRootDiagnosis.source: ?[]const u8
@@ -14418,6 +14328,8 @@ metacodes-core.util_toolchain.ripgrepResolution: fn ripgrepResolution() error{Ri
 metacodes-core.util_toolchain.ripgrepBesideLibrary: fn ripgrepBesideLibrary(library_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.leanKernelPathBeside: fn leanKernelPathBeside(exe_path: []const u8, buf: []u8) ?[:0]const u8
 metacodes-core.util_toolchain.kernelPathBeside: fn kernelPathBeside(exe_path: []const u8, name: KernelName, buf: []u8) ?[:0]const u8
+metacodes-core.util_toolchain.setLeanKernelFallbackPath: fn setLeanKernelFallbackPath(path: ?[]const u8) error{OutOfMemory}!void
+metacodes-core.util_toolchain.resetLeanKernelCacheForTest: fn resetLeanKernelCacheForTest() void
 metacodes-core.util_toolchain.leanKernelAdjacentPath: fn leanKernelAdjacentPath() ?[:0]const u8
 metacodes-core.util_toolchain.kernelAdjacentPath: fn kernelAdjacentPath(name: KernelName) ?[:0]const u8
 metacodes-core.util_state_root: file

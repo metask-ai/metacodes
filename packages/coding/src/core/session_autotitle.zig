@@ -101,7 +101,14 @@ pub fn isBuiltinDefaultBaseUrl(provider_id: []const u8, base_url: []const u8) bo
     for (provider_registry.BUILTIN_PROFILES) |profile| {
         if (!std.ascii.eqlIgnoreCase(profile.id.slice(), provider_id)) continue;
         for (profile.channels) |channel| {
-            if (std.ascii.eqlIgnoreCase(trimTrailingSlash(channel.base_url), needle)) return true;
+            const chan = trimTrailingSlash(channel.base_url);
+            if (std.ascii.eqlIgnoreCase(chan, needle)) return true;
+            if (std.ascii.startsWithIgnoreCase(needle, chan) and
+                needle.len > chan.len and
+                std.ascii.eqlIgnoreCase(needle[chan.len..], "/v1/messages"))
+            {
+                return true;
+            }
         }
         return false;
     }
@@ -127,21 +134,105 @@ fn catalogHasMessagesModel(catalog: *const ai.api.catalog.Catalog, target: []con
     return false;
 }
 
-fn isClaudeModelName(model: []const u8) bool {
-    return model_name.containsIgnoreCase(model, "claude");
+const ClaudeLine = enum { opus, sonnet, haiku };
+
+fn hasPrefixIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(haystack, prefix);
+}
+
+fn isVersionBoundary(b: u8) bool {
+    return b == '-' or b == '.' or b == ':' or b == '@';
+}
+
+fn knownClaudeGeneration(model: []const u8) ?bedrock_dialect.ClaudeGeneration {
+    const idx = std.ascii.indexOfIgnoreCase(model, "claude-") orelse return null;
+    const rest = model[idx + "claude-".len ..];
+
+    if (rest.len >= 2 and rest[0] == '3' and (rest[1] == '-' or rest[1] == '.')) {
+        const tail = rest[2..];
+        if (hasPrefixIgnoreCase(tail, "haiku") or hasPrefixIgnoreCase(tail, "sonnet") or hasPrefixIgnoreCase(tail, "opus")) {
+            return .none;
+        }
+        if (tail.len >= 2 and tail[0] == '5' and (tail[1] == '-' or tail[1] == '.')) {
+            const sub = tail[2..];
+            if (hasPrefixIgnoreCase(sub, "haiku") or hasPrefixIgnoreCase(sub, "sonnet") or hasPrefixIgnoreCase(sub, "opus")) {
+                return .none;
+            }
+        }
+        if (tail.len >= 2 and tail[0] == '7' and (tail[1] == '-' or tail[1] == '.')) {
+            const sub = tail[2..];
+            if (hasPrefixIgnoreCase(sub, "sonnet") or hasPrefixIgnoreCase(sub, "haiku") or hasPrefixIgnoreCase(sub, "opus")) {
+                return .budgeted;
+            }
+        }
+        return null;
+    }
+
+    const lines = [_]struct { []const u8, ClaudeLine }{
+        .{ "opus-", .opus },
+        .{ "sonnet-", .sonnet },
+        .{ "haiku-", .haiku },
+    };
+    for (lines) |row| {
+        if (!hasPrefixIgnoreCase(rest, row[0])) continue;
+        const ver = rest[row[0].len..];
+        var i: usize = 0;
+        var major: u32 = 0;
+        while (i < ver.len and std.ascii.isDigit(ver[i])) : (i += 1) {
+            major = major * 10 + (ver[i] - '0');
+        }
+        if (i == 0 or i > 2) return null;
+        if (i < ver.len and !isVersionBoundary(ver[i])) return null;
+
+        var minor: u32 = 0;
+        if (i < ver.len and (ver[i] == '-' or ver[i] == '.')) {
+            var j = i + 1;
+            var digits: usize = 0;
+            var value: u32 = 0;
+            while (j < ver.len and std.ascii.isDigit(ver[j])) : (j += 1) {
+                value = value * 10 + (ver[j] - '0');
+                digits += 1;
+            }
+            if (digits >= 1 and digits <= 2) {
+                if (j < ver.len and !isVersionBoundary(ver[j])) return null;
+                minor = value;
+            } else if (digits == 8) {
+                if (j < ver.len and !isVersionBoundary(ver[j])) return null;
+                minor = 0;
+            } else if (digits == 0 and j < ver.len and (ver[j] == 'v' or ver[j] == 'V')) {
+                minor = 0;
+            } else {
+                return null;
+            }
+        }
+
+        if (major == 3) return .none;
+        if (major == 4) {
+            if (minor <= 5) return .budgeted;
+            if (minor <= 8) return .adaptive;
+            return null;
+        }
+        if (major == 5) {
+            if (minor == 0) return .adaptive_default_on;
+            if (minor == 5 and row[1] == .haiku) return .adaptive_default_on;
+            return null;
+        }
+        return null;
+    }
+    return null;
 }
 
 fn isMetaskDisableableClaude(model: []const u8) bool {
-    if (!isClaudeModelName(model)) return false;
-    return switch (bedrock_dialect.claudeVersion(model).generation) {
+    const gen = knownClaudeGeneration(model) orelse return false;
+    return switch (gen) {
         .none, .budgeted, .adaptive => true,
         .adaptive_default_on, .adaptive_only => false,
     };
 }
 
 fn isBedrockControllableClaude(model: []const u8) bool {
-    if (!isClaudeModelName(model)) return false;
-    return switch (bedrock_dialect.claudeVersion(model).generation) {
+    const gen = knownClaudeGeneration(model) orelse return false;
+    return switch (gen) {
         .none, .budgeted, .adaptive, .adaptive_default_on => true,
         .adaptive_only => false,
     };
@@ -241,13 +332,15 @@ pub fn selectProfile(input: SelectionInput) ?Selection {
 
     if (std.ascii.eqlIgnoreCase(provider_id, "metask")) {
         if (input.wire != .anthropic_messages) return null;
-        if (input.catalog) |cat| {
-            if (catalogHasMessagesModel(cat, METASK_HAIKU_MODEL_ID)) {
-                return .{
-                    .model = METASK_HAIKU_MODEL_ID,
-                    .reasoning_effort = .none,
-                    .max_tokens_override = ANTHROPIC_MAX_TOKENS_OVERRIDE,
-                };
+        if (!custom_url) {
+            if (input.catalog) |cat| {
+                if (catalogHasMessagesModel(cat, METASK_HAIKU_MODEL_ID)) {
+                    return .{
+                        .model = METASK_HAIKU_MODEL_ID,
+                        .reasoning_effort = .none,
+                        .max_tokens_override = ANTHROPIC_MAX_TOKENS_OVERRIDE,
+                    };
+                }
             }
         }
         if (isMetaskDisableableClaude(input.current_model)) {
@@ -302,14 +395,19 @@ pub fn inferProviderId(
             .kimi => "kimi",
             .openrouter => "openrouter",
             .openai => "openai",
-            .claude => if (provider_kind == .bedrock) "bedrock" else "metask",
+            .claude => if (provider_kind == .bedrock)
+                "bedrock"
+            else if (base_url == null or isBuiltinDefaultBaseUrl("metask", base_url.?))
+                "metask"
+            else
+                null,
             .mistral => null,
         };
     }
     return switch (provider_kind) {
         .bedrock => "bedrock",
         .gemini => "gemini",
-        .anthropic => if (base_url == null) "metask" else "metask",
+        .anthropic => if (base_url == null or isBuiltinDefaultBaseUrl("metask", base_url.?)) "metask" else null,
         .openai => null,
     };
 }
@@ -417,7 +515,10 @@ fn isDisallowedCodepoint(cp: u21) bool {
         0x034F,
         0x061C,
         0x180E,
-        0x200B...0x200F,
+        0x200B,
+        0x200C,
+        0x200E,
+        0x200F,
         0x202A...0x202E,
         0x2060...0x206F,
         0xFE00...0xFE0F,
@@ -425,6 +526,7 @@ fn isDisallowedCodepoint(cp: u21) bool {
         0xFFF9...0xFFFB,
         0xFFFD,
         0x1BCA0...0x1BCA3,
+        0xE0000...0xE007F,
         0xE0100...0xE01EF,
         => true,
         else => false,
@@ -482,16 +584,12 @@ fn stripEscapeSequences(allocator: std.mem.Allocator, repaired: []const u8) erro
             }
             const b = repaired[next_i];
             switch (b) {
-                ']' => {
+                ']', 'P', 'X', '^', '_' => {
                     i = consumeStString(repaired, next_i + 1, true);
                     continue;
                 },
                 '[' => {
                     i = consumeCsi(repaired, next_i + 1);
-                    continue;
-                },
-                'P', 'X', '^', '_' => {
-                    i = consumeStString(repaired, next_i + 1, false);
                     continue;
                 },
                 else => {
@@ -515,16 +613,12 @@ fn stripEscapeSequences(allocator: std.mem.Allocator, repaired: []const u8) erro
             }
         }
         switch (step.cp) {
-            0x009D => {
+            0x0090, 0x0098, 0x009D, 0x009E, 0x009F => {
                 i = consumeStString(repaired, i + step.len, true);
                 continue;
             },
             0x009B => {
                 i = consumeCsi(repaired, i + step.len);
-                continue;
-            },
-            0x0090, 0x0098, 0x009E, 0x009F => {
-                i = consumeStString(repaired, i + step.len, false);
                 continue;
             },
             else => {
@@ -716,12 +810,91 @@ fn isWideCodepoint(cp: u21) bool {
     };
 }
 
+fn isRegionalIndicator(cp: u21) bool {
+    return cp >= 0x1F1E6 and cp <= 0x1F1FF;
+}
+
+fn isClusterExtend(cp: u21) bool {
+    return switch (cp) {
+        0x0300...0x036F,
+        0x0483...0x0489,
+        0x0591...0x05BD,
+        0x05BF,
+        0x05C1...0x05C2,
+        0x05C4...0x05C5,
+        0x05C7,
+        0x0610...0x061A,
+        0x064B...0x065F,
+        0x0670,
+        0x0900...0x0903,
+        0x093A...0x094F,
+        0x0951...0x0957,
+        0x0962...0x0963,
+        0x1AB0...0x1AFF,
+        0x1DC0...0x1DFF,
+        0x20D0...0x20FF,
+        0xFE00...0xFE0F,
+        0xFE20...0xFE2F,
+        0x1F3FB...0x1F3FF,
+        0xE0100...0xE01EF,
+        => true,
+        else => false,
+    };
+}
+
+const GraphemeStep = struct {
+    end: usize,
+    width: usize,
+    is_space: bool,
+    is_wide: bool,
+};
+
+fn nextGraphemeCluster(s: []const u8, start: usize) GraphemeStep {
+    const first = decodeNext(s, start);
+    var i = start + first.len;
+    var wide = isWideCodepoint(first.cp) or isRegionalIndicator(first.cp);
+
+    if (isRegionalIndicator(first.cp) and i < s.len) {
+        const second = decodeNext(s, i);
+        if (isRegionalIndicator(second.cp)) {
+            i += second.len;
+        }
+    }
+
+    while (i < s.len) {
+        const next = decodeNext(s, i);
+        if (next.cp == 0x200D) {
+            i += next.len;
+            if (i < s.len) {
+                const joined = decodeNext(s, i);
+                if (isWideCodepoint(joined.cp) or isRegionalIndicator(joined.cp)) wide = true;
+                i += joined.len;
+            }
+            continue;
+        }
+        if (isClusterExtend(next.cp)) {
+            if (next.cp >= 0x1F3FB and next.cp <= 0x1F3FF) wide = true;
+            i += next.len;
+            continue;
+        }
+        break;
+    }
+
+    const width: usize = if (wide) 2 else if (first.cp == 0x200D or isClusterExtend(first.cp)) 0 else 1;
+    return .{
+        .end = i,
+        .width = width,
+        .is_space = first.cp == ' ' and i == start + first.len,
+        .is_wide = wide,
+    };
+}
+
 fn hasWideChar(s: []const u8) bool {
     var i: usize = 0;
     while (i < s.len) {
-        const step = decodeNext(s, i);
-        if (isWideCodepoint(step.cp)) return true;
-        i += step.len;
+        const cluster = nextGraphemeCluster(s, i);
+        if (cluster.is_wide) return true;
+        i = cluster.end;
     }
     return false;
 }
@@ -734,17 +907,16 @@ fn truncateToDisplayAndByteBudget(s: []const u8) []const u8 {
     var last_space_end: usize = 0;
     var exceeded = false;
     while (i < s.len) {
-        const step = decodeNext(s, i);
-        const w: usize = if (isWideCodepoint(step.cp)) 2 else 1;
-        if (cols + w > max_cols or i + step.len > TITLE_MAX_BYTES) {
+        const cluster = nextGraphemeCluster(s, i);
+        if (cols + cluster.width > max_cols or cluster.end > TITLE_MAX_BYTES) {
             exceeded = true;
             break;
         }
-        if (step.cp == ' ') {
+        if (cluster.is_space) {
             last_space_end = i;
         }
-        cols += w;
-        i += step.len;
+        cols += cluster.width;
+        i = cluster.end;
     }
     if (!exceeded) return s;
     if (!has_wide and last_space_end > 0) {
@@ -916,8 +1088,8 @@ test "T2: stripTerminalUnsafe matches shared terminal_title_sanitize_vectors.jso
 
     var parsed = try std.json.parseFromSlice(std.json.Value, a, raw.items, .{});
     defer parsed.deinit();
-    const cases = parsed.value.object.get("cases").?.array.items;
-    try testing.expect(cases.len >= 20);
+    const cases = parsed.value.array.items;
+    try testing.expect(cases.len >= 24);
 
     for (cases) |item| {
         const obj = item.object;
@@ -927,6 +1099,10 @@ test "T2: stripTerminalUnsafe matches shared terminal_title_sanitize_vectors.jso
         defer a.free(actual);
         try testing.expectEqualStrings(expected, actual);
     }
+
+    const fffd = try stripTerminalUnsafe(a, "ok\u{FFFD}title\u{FFFD}");
+    defer a.free(fffd);
+    try testing.expectEqualStrings("oktitle", fffd);
 
     const malformed = [_]u8{ 'o', 'k', 0xff, 0xfe, 't', 'e', 's', 't' };
     const cleaned_malformed = try stripTerminalUnsafe(a, &malformed);
@@ -1018,4 +1194,171 @@ test "T10: selectProfile enforces per-provider low-cost matrix and never enables
         .current_model = "unknown-proxy-model",
         .base_url = "http://127.0.0.1:9999",
     }) == null);
+}
+
+test "S4: inferProviderId rejects custom Anthropic endpoints and metask custom URL never guesses Haiku" {
+    const a = testing.allocator;
+
+    try testing.expectEqualStrings("metask", inferProviderId(null, .anthropic, .{}, null).?);
+    try testing.expectEqualStrings("metask", inferProviderId(null, .anthropic, .{}, "https://napi.metask-ai.com/v1/messages").?);
+    try testing.expect(inferProviderId(null, .anthropic, .{}, "https://custom-anthropic.example.com/v1/messages") == null);
+    try testing.expect(inferProviderId(null, .anthropic, .{}, "http://127.0.0.1:9999") == null);
+    try testing.expect(inferProviderId(null, .anthropic, .{ .route = .claude }, "https://custom-anthropic.example.com/v1/messages") == null);
+    try testing.expectEqualStrings("metask", inferProviderId(null, .anthropic, .{ .route = .claude }, null).?);
+    try testing.expectEqualStrings("bedrock", inferProviderId(null, .bedrock, .{ .route = .claude }, "https://custom-bedrock.example.com").?);
+
+    var cat = ai.api.catalog.Catalog.init(a);
+    defer cat.deinit();
+    try cat.entries.append(a, .{
+        .model_id = try a.dupe(u8, METASK_HAIKU_MODEL_ID),
+        .max_tokens = 8192,
+        .max_input_tokens = 200_000,
+        .messages = true,
+    });
+
+    const metask_default = selectProfile(.{
+        .provider_id = "metask",
+        .wire = .anthropic_messages,
+        .current_model = "claude-sonnet-4-6",
+        .base_url = "https://napi.metask-ai.com/v1/messages",
+        .catalog = &cat,
+    }).?;
+    try testing.expectEqualStrings(METASK_HAIKU_MODEL_ID, metask_default.model);
+
+    const metask_custom_claude = selectProfile(.{
+        .provider_id = "metask",
+        .wire = .anthropic_messages,
+        .current_model = "claude-sonnet-4-6",
+        .base_url = "http://127.0.0.1:9999",
+        .catalog = &cat,
+    }).?;
+    try testing.expectEqualStrings("claude-sonnet-4-6", metask_custom_claude.model);
+
+    try testing.expect(selectProfile(.{
+        .provider_id = "metask",
+        .wire = .anthropic_messages,
+        .current_model = "kimi-k3.1-pro",
+        .custom_base_url = true,
+        .catalog = &cat,
+    }) == null);
+}
+
+test "S5: Claude whitelist rejects unknown future Claude names and allows only known controllable generations" {
+    const unknown_models = [_][]const u8{
+        "claude-phoenix-1",
+        "claude-quantum",
+        "claude-next",
+        "claude-7",
+        "claude-sonnet-4-9",
+        "claude-opus-5-1",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-opus-6",
+        "claude-fable-5-1",
+        "claude-mythos-5",
+        "claude-instant-v1",
+        "us.anthropic.claude-future-2027",
+        "claude-sonnet-4-next",
+    };
+    for (unknown_models) |m| {
+        try testing.expect(selectProfile(.{
+            .provider_id = "metask",
+            .wire = .anthropic_messages,
+            .current_model = m,
+        }) == null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "bedrock",
+            .wire = .bedrock_converse,
+            .current_model = m,
+        }) == null);
+    }
+
+    const both_ok = [_][]const u8{
+        "claude-3-haiku-20240307",
+        "claude-3-5-sonnet-20241022",
+        "claude-3-7-sonnet-20250219",
+        "claude-sonnet-4-20250514",
+        "claude-haiku-4-5-20251001",
+        "claude-sonnet-4-6",
+        "us.anthropic.claude-opus-4-6-v1",
+        "anthropic.claude-opus-4-8",
+    };
+    for (both_ok) |m| {
+        try testing.expect(selectProfile(.{
+            .provider_id = "metask",
+            .wire = .anthropic_messages,
+            .current_model = m,
+        }) != null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "bedrock",
+            .wire = .bedrock_converse,
+            .current_model = m,
+        }) != null);
+    }
+
+    const bedrock_only = [_][]const u8{
+        "anthropic.claude-sonnet-5",
+        "anthropic.claude-opus-5",
+        "us.anthropic.claude-haiku-5-5",
+    };
+    for (bedrock_only) |m| {
+        try testing.expect(selectProfile(.{
+            .provider_id = "metask",
+            .wire = .anthropic_messages,
+            .current_model = m,
+        }) == null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "bedrock",
+            .wire = .bedrock_converse,
+            .current_model = m,
+        }) != null);
+    }
+}
+
+test "S8: truncateToDisplayAndByteBudget preserves grapheme clusters for ZWJ emoji, flags, and combining marks" {
+    const a = testing.allocator;
+    const zwj_tech = "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb";
+    const zwj_family = "\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6";
+    const flag_us = "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8";
+
+    const prefix_39 = "一二三四五六七八九十一二三四五六七八九a";
+    const boundary_zwj = try std.fmt.allocPrint(a, "{s}{s}尾巴", .{ prefix_39, zwj_tech });
+    defer a.free(boundary_zwj);
+    const t_zwj = (try sanitizeAutoTitle(a, boundary_zwj)).?;
+    defer a.free(t_zwj);
+    try testing.expectEqualStrings(prefix_39, t_zwj);
+    try testing.expect(!std.mem.endsWith(u8, t_zwj, "\xe2\x80\x8d"));
+
+    const prefix_38 = "一二三四五六七八九十一二三四五六七八九";
+    const exact_zwj = try std.fmt.allocPrint(a, "{s}{s}多余", .{ prefix_38, zwj_tech });
+    defer a.free(exact_zwj);
+    const t_exact = (try sanitizeAutoTitle(a, exact_zwj)).?;
+    defer a.free(t_exact);
+    const expected_exact = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix_38, zwj_tech });
+    defer a.free(expected_exact);
+    try testing.expectEqualStrings(expected_exact, t_exact);
+
+    const four_families = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ zwj_family, zwj_family, zwj_family, zwj_family });
+    defer a.free(four_families);
+    const t_bytes = (try sanitizeAutoTitle(a, four_families)).?;
+    defer a.free(t_bytes);
+    const three_families = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ zwj_family, zwj_family, zwj_family });
+    defer a.free(three_families);
+    try testing.expectEqualStrings(three_families, t_bytes);
+    try testing.expect(t_bytes.len <= TITLE_MAX_BYTES);
+
+    const boundary_flag = try std.fmt.allocPrint(a, "{s}{s}end", .{ prefix_39, flag_us });
+    defer a.free(boundary_flag);
+    const t_flag = (try sanitizeAutoTitle(a, boundary_flag)).?;
+    defer a.free(t_flag);
+    try testing.expectEqualStrings(prefix_39, t_flag);
+
+    var ascii_combining = std.ArrayList(u8).empty;
+    defer ascii_combining.deinit(a);
+    for (0..47) |_| try ascii_combining.append(a, 'a');
+    try ascii_combining.appendSlice(a, "e\xcc\x81z");
+    const t_comb = (try sanitizeAutoTitle(a, ascii_combining.items)).?;
+    defer a.free(t_comb);
+    try testing.expectEqualStrings(ascii_combining.items[0 .. ascii_combining.items.len - 1], t_comb);
+    try testing.expect(std.mem.endsWith(u8, t_comb, "e\xcc\x81"));
 }

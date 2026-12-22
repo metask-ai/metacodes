@@ -137,6 +137,7 @@ pub const CaptureOpts = struct {
     abort_poll: ?*const fn (?*const anyopaque) bool = null,
     tick_ctx: ?*const anyopaque = null,
     tick_cb: ?*const fn (?*const anyopaque, elapsed_ms: u64, label: []const u8) void = null,
+    tick_interval_ms: u64 = 2000,
     /// 非 null → 子进程在 spawn 时 chdir 到此目录(仅影响子进程,父进程 cwd 不变)。
     /// null → 继承父进程 cwd。借用切片,spawn 时消费,不持有。
     cwd: ?[]const u8 = null,
@@ -1730,7 +1731,8 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
             break;
         }
         if (opts.tick_cb) |cb| {
-            if (nowMs() - last_tick >= 2000) {
+            const interval: i64 = @intCast(@min(opts.tick_interval_ms, @as(u64, std.math.maxInt(i64))));
+            if (nowMs() - last_tick >= interval) {
                 cb(opts.tick_ctx, @intCast(elapsed), label);
                 last_tick = nowMs();
             }
@@ -2442,7 +2444,8 @@ fn captureWindows(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, op
             break;
         }
         if (opts.tick_cb) |cb| {
-            if (nowMs() - last_tick >= 2000) {
+            const interval: i64 = @intCast(@min(opts.tick_interval_ms, @as(u64, std.math.maxInt(i64))));
+            if (nowMs() - last_tick >= interval) {
                 cb(opts.tick_ctx, @intCast(elapsed), label);
                 last_tick = nowMs();
             }

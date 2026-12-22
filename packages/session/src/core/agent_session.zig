@@ -858,7 +858,10 @@ pub const ArtifactStoreConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -889,6 +892,7 @@ pub const RunJournalConfig = union(enum) {
     pub const SavedSessionDir = struct {
         state_root: transcript_mod.StateRoot,
         cwd: []const u8,
+        exact_dir: ?[]const u8 = null,
     };
 
     pub fn enabled(self: RunJournalConfig) bool {
@@ -917,7 +921,10 @@ pub const RunJournalConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -1011,6 +1018,8 @@ pub const SessionConfig = struct {
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
     sessions_root: []const u8 = "",
+    rules_state_root: []const u8 = "",
+    require_rules_state_root: bool = false,
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
@@ -2098,6 +2107,8 @@ pub const AgentSession = struct {
     artifact_root: []u8,
     earlier_artifact_root: []u8,
     sessions_root_abs: []u8,
+    rules_state_root: []u8,
+    require_rules_state_root: bool,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2442,15 +2453,30 @@ pub const AgentSession = struct {
         return self.side_channel_cost;
     }
 
-    pub fn claimPendingSideChannelCostDebit(self: *AgentSession) f64 {
+    const PendingSideChannelDebit = struct {
+        pending: f64 = 0,
+        snapshot_total: f64 = 0,
+    };
+
+    fn peekPendingSideChannelCostDebit(self: *AgentSession) PendingSideChannelDebit {
         self.side_channel_cost_mutex.lock();
         defer self.side_channel_cost_mutex.unlock();
-        const pending = @max(@as(f64, 0), self.side_channel_cost.total_usd - self.side_channel_cost.charged_usd);
-        self.side_channel_cost.charged_usd = self.side_channel_cost.total_usd;
-        return pending;
+        return .{
+            .pending = @max(@as(f64, 0), self.side_channel_cost.total_usd - self.side_channel_cost.charged_usd),
+            .snapshot_total = self.side_channel_cost.total_usd,
+        };
     }
 
-    pub fn cumulativeCostUsd(self: *AgentSession) f64 {
+    fn commitSideChannelCostDebit(self: *AgentSession, charged_up_to: f64) void {
+        self.side_channel_cost_mutex.lock();
+        defer self.side_channel_cost_mutex.unlock();
+        const capped = @min(charged_up_to, self.side_channel_cost.total_usd);
+        if (capped > self.side_channel_cost.charged_usd) {
+            self.side_channel_cost.charged_usd = capped;
+        }
+    }
+
+    fn cumulativeCostUsd(self: *AgentSession) f64 {
         self.side_channel_cost_mutex.lock();
         defer self.side_channel_cost_mutex.unlock();
         return self.main_runs_cost_usd + self.side_channel_cost.total_usd;
@@ -2470,16 +2496,33 @@ pub const AgentSession = struct {
         return (budget - spent) >= estimated;
     }
 
-    pub fn selectAutoTitleProfile(self: *const AgentSession) ?session_autotitle.Selection {
+    pub const OwnedAutoTitleSelection = struct {
+        model: []u8,
+        reasoning_effort: types.ReasoningEffort,
+        max_tokens_override: ?u32,
+
+        pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
+            allocator.free(self.model);
+        }
+    };
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
-        return session_autotitle.selectProfile(.{
+        const sel = session_autotitle.selectProfile(.{
             .provider_id = pid,
             .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
             .current_model = self.model,
             .base_url = self.base_url,
             .custom_base_url = self.custom_base_url,
             .catalog = if (self.model_catalog) |*catalog| catalog else null,
-        });
+        }) orelse return null;
+        return .{
+            .model = try allocator.dupe(u8, sel.model),
+            .reasoning_effort = sel.reasoning_effort,
+            .max_tokens_override = sel.max_tokens_override,
+        };
     }
 
     pub fn isTeammateSession(self: *const AgentSession) bool {
@@ -2493,32 +2536,36 @@ pub const AgentSession = struct {
         selection: session_autotitle.Selection,
         stream_idle_timeout_ms: u64,
     ) !provider_factory.OwnedProvider {
-        var spec = self.currentProviderSpec();
-        spec.model = selection.model;
-        spec.dialect = self.dialect.rebind(self.model, selection.model);
-        var owned = try provider_factory.makeProviderOwningRouteFor(
-            allocator,
-            spec.kind,
-            .{ .replaceable = spec.credential },
-            spec.model,
-            spec.base_url,
-            spec.openai_protocol,
-            spec.dialect_resolver,
-            .{
-                .auth_scheme = spec.auth_scheme,
-                .dialect = spec.dialect,
-                .limits = .{
-                    .catalog = spec.model_catalog,
-                    .model_context = spec.model_context,
-                    .max_tokens_override = selection.max_tokens_override,
+        var owned = blk: {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var spec = self.currentProviderSpec();
+            spec.model = selection.model;
+            spec.dialect = self.dialect.rebind(self.model, selection.model);
+            break :blk try provider_factory.makeProviderOwningRouteFor(
+                allocator,
+                spec.kind,
+                .{ .replaceable = spec.credential },
+                spec.model,
+                spec.base_url,
+                spec.openai_protocol,
+                spec.dialect_resolver,
+                .{
+                    .auth_scheme = spec.auth_scheme,
+                    .dialect = spec.dialect,
+                    .limits = .{
+                        .catalog = spec.model_catalog,
+                        .model_context = spec.model_context,
+                        .max_tokens_override = selection.max_tokens_override,
+                    },
+                    .stream_idle_timeout_ms = stream_idle_timeout_ms,
+                    .stream_body_idle_timeout_ms = stream_idle_timeout_ms,
+                    .capability_declarations = spec.capability_declarations,
+                    .token_renewal = spec.token_renewal,
+                    .web_search = null,
                 },
-                .stream_idle_timeout_ms = stream_idle_timeout_ms,
-                .stream_body_idle_timeout_ms = stream_idle_timeout_ms,
-                .capability_declarations = spec.capability_declarations,
-                .token_renewal = spec.token_renewal,
-                .web_search = null,
-            },
-        );
+            );
+        };
         errdefer owned.deinit();
         owned.provider().setReasoningEffort(selection.reasoning_effort) catch {};
         return owned;
@@ -2681,6 +2728,8 @@ pub const AgentSession = struct {
         const sessions_root_src = if (config.sessions_root.len > 0) config.sessions_root else workspace.state_root;
         const sessions_root_abs = try allocator.dupe(u8, sessions_root_src);
         errdefer allocator.free(sessions_root_abs);
+        const rules_state_root = try allocator.dupe(u8, config.rules_state_root);
+        errdefer allocator.free(rules_state_root);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2725,6 +2774,8 @@ pub const AgentSession = struct {
             .artifact_root = artifact_root,
             .earlier_artifact_root = earlier_artifact_root,
             .sessions_root_abs = sessions_root_abs,
+            .rules_state_root = rules_state_root,
+            .require_rules_state_root = config.require_rules_state_root,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -3102,6 +3153,7 @@ pub const AgentSession = struct {
         allocator.free(self.artifact_root);
         allocator.free(self.earlier_artifact_root);
         allocator.free(self.sessions_root_abs);
+        allocator.free(self.rules_state_root);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
@@ -5090,10 +5142,14 @@ pub const AgentSession = struct {
         };
         defer if (kg_recall) |text| self.allocator.free(text);
         const kg_context = self.firstUserContext();
-        const effective_cost_budget_usd: ?f64 = if (policy.cost_budget_usd) |budget| blk: {
-            const pending_side_channel = self.claimPendingSideChannelCostDebit();
-            break :blk @max(@as(f64, 0), budget - pending_side_channel);
-        } else null;
+        const side_channel_debit = if (policy.cost_budget_usd != null)
+            self.peekPendingSideChannelCostDebit()
+        else
+            PendingSideChannelDebit{};
+        const effective_cost_budget_usd: ?f64 = if (policy.cost_budget_usd) |budget|
+            @max(@as(f64, 0), budget - side_channel_debit.pending)
+        else
+            null;
         const run_options: agent_loop.Options = .{
             .background_request = &self.background_request,
             .pending_input = .{ .ctx = @ptrCast(self), .hasPendingFn = runInputPending },
@@ -5208,6 +5264,12 @@ pub const AgentSession = struct {
             return error.RunJournalFailed;
         };
 
+        const budget_exhausted_by_debit = native_result.stop_reason == .budget and
+            effective_cost_budget_usd != null and effective_cost_budget_usd.? == 0;
+        const run_consumed_budget = native_result.turns > 0 or native_result.cost_usd > 0 or budget_exhausted_by_debit;
+        if (policy.cost_budget_usd != null and side_channel_debit.pending > 0 and run_consumed_budget) {
+            self.commitSideChannelCostDebit(side_channel_debit.snapshot_total);
+        }
         if (native_result.cost_usd > 0) {
             self.side_channel_cost_mutex.lock();
             self.main_runs_cost_usd += native_result.cost_usd;
@@ -5238,6 +5300,12 @@ pub const AgentSession = struct {
         var report: tool_observation_journal.OpenReport = .{};
         self.clearRunRefusal();
         self.settleEarlierRunJournal(identity.session_id, &report) catch |err| return self.refuseOnBusyLease(err, &report);
+        const effective_state_root: []const u8 = if (self.rules_state_root.len > 0)
+            self.rules_state_root
+        else if (self.require_rules_state_root)
+            ""
+        else
+            self.workspace.state_root;
         const control = project_rule_activation.RunControl.initWithOptions(
             self.allocator,
             self.run_journal_root,
@@ -5247,12 +5315,15 @@ pub const AgentSession = struct {
                 .abandoned_run = self.run_control.abandoned_run,
                 .prompt = prompt,
                 .report = &report,
+                .state_root = if (effective_state_root.len > 0) effective_state_root else null,
+                .require_state_root = self.require_rules_state_root,
             },
         ) catch |err| return self.refuseOnBusyLease(err, &report);
         self.noteAbandonedRun(&report);
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
             .enforced => control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
+                if (err == error.ProjectRulesStateRootUnavailable) self.noteRunRefusal(err, &report);
                 control.deinit();
                 return .{ .refused = err };
             },

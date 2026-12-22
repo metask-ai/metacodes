@@ -16,6 +16,7 @@ pasted with `metacodes login --provider <id>`, and a model API of your own
 - [Presets](#presets)
 - [Preview features](#preview-features)
 - [Session auto-title](#session-auto-title)
+- [Lean kernel](#lean-kernel)
 - [What the file cannot set](#what-the-file-cannot-set)
 - [Checking it](#checking-it)
 
@@ -187,6 +188,11 @@ once after the first completed assistant turn and save it as `auto_title` in
 `meta.json`. Headless `-p`, subagents (`agent_depth > 0`), teammates/swarm
 members, and `TTY_SKIP_MODEL=1` never generate titles.
 
+Note: PR-2b lands the underlying auto-title engine only without modifying
+AgentCore ABI rev 36 (`AbiSession.auto_title_enabled` remains `false` by
+default). Interactive TUI and ABI hosts do not automatically generate titles
+yet until PR-4 (ABI rev 37) wires and enables it.
+
 Set the top-level `"auto_title": false` boolean in `<state root>/config.json`
 to turn it off (nested `"auto_title"` keys are ignored). `METACODES_AUTO_TITLE`
 overrides `config.json` bidirectionally (`1`/`true` enables, `0`/`false`
@@ -194,6 +200,51 @@ disables; empty or invalid values are treated as unset and fall back to
 `config.json` and the default `true`). Precedence is `TTY_SKIP_MODEL=1` >
 `METACODES_AUTO_TITLE` > `config.json` `"auto_title"` > default `true`. See
 [doc/API.md](API.md#session-auto-title) for the per-provider low-cost matrix.
+
+## Lean kernel
+
+Configure optional Lean kernel behavior under the top-level `"lean_kernel"`
+object in `<state root>/config.json`:
+
+```json
+{
+  "lean_kernel": {
+    "auto_download": true
+  }
+}
+```
+
+- `"auto_download"` defaults to `true` when the file, `"lean_kernel"`, or the
+  key is absent (or `"lean_kernel"` is `null`).
+- Validation is strict: non-object `"lean_kernel"`, unknown keys inside
+  `"lean_kernel"`, and non-boolean `"auto_download"` values are rejected with
+  an error.
+- `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` (`1`/`true` or `0`/`false`) overrides
+  `config.json` when set; invalid values are rejected.
+- `metacodes lean status` and `metacodes doctor` parse, validate, and report
+  this setting. Automatic download triggers are wired in a later change.
+
+Offline management commands:
+
+- `metacodes lean status [--json]`: report state (`installed_ok`,
+  `not_installed`, `disabled_by_config`, `downloading`, `corrupt`,
+  `digest_mismatch`, `env_override`), location, path, digest, provenance, and
+  source without making network requests.
+- `metacodes lean install [--from <path>]`: download and verify the pinned Lean
+  kernel, or install from a local unpacked directory or archive matching this
+  build's pin. Development builds without an archive pin reject network
+  downloads and unpinned archives and ask for `--from <dir>` (or the
+  `METACODES_LEAN_KERNEL_PATH` / `METACODES_LEAN_KERNEL_SHA256` pair). When a
+  build pins only `.tar.xz` (or `.zip` on Windows), pass that pinned archive or
+  an unpacked directory; `.tar.gz` is accepted only when the build pins it.
+- `metacodes lean remove`: remove installed Lean kernel files and installer
+  leftovers while preserving `<state root>/project-rules/`.
+
+In `metacodes doctor`, each Lean kernel check reports a `state` field. An
+absent Lean kernel (`not_installed`, `disabled_by_config`, or `downloading`) is
+not a failure and `metacodes doctor --strict` exits `0`. A missing, corrupt, or
+mismatched `METACODES_LEAN_KERNEL_PATH`/`SHA256` override, a corrupt binary or
+sidecar, or a digest mismatch still fails and exits `1`.
 
 ## Writing the file
 

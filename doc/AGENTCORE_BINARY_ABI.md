@@ -462,6 +462,12 @@ each other:
 └── manifest.json
 ```
 
+After `npm install @metask-labs/agentcore`, the platform package carries this
+same layout under `bundle/`. Use
+`require('@metask-labs/agentcore').resolve().root` as the SDK root, including
+when the package manager nests the platform dependency. See the
+[npm SDK guide](../sdk/npm/agentcore/README.md) for cross-target lookup.
+
 The manifest records vendor/component identity, package and source identity,
 the package target plus producer Zig and Cargo targets, optimization and strip
 settings, binary ABI status/version/revision, system link requirements, the

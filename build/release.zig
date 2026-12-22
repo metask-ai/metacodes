@@ -11,6 +11,7 @@ pub const Inputs = struct {
     tfilter: ?[]const u8,
     release_mod: *std.Build.Module,
     release_stripped: bool,
+    release_tui_layout: []const u8,
     cli_install_debug_file: ?std.Build.LazyPath,
     release_stage_step: *std.Build.Step,
     agentcore_manifest_types_mod: *std.Build.Module,
@@ -93,6 +94,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         @tagName(target.result.abi),
         @tagName(release_mod.optimize orelse optimize),
         if (inputs.release_stripped) "true" else "false",
+        inputs.release_tui_layout,
         manifest.version,
     });
     release_manifest_cmd.setCwd(b.path("."));

@@ -2142,7 +2142,7 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -8428,6 +8428,7 @@ fn prepareSavedSessionDirForResume(
     raw_root: []const u8,
     canonical_root: []const u8,
     id: core.session_id.SessionId,
+    lock_holder_out: ?*core.session_lock.LockHolder,
 ) ![]u8 {
     const found = (try core.transcript.resolveExistingSessionDirWithLegacyRoot(a, sessions_root, legacySessionsRootOpt(), raw_root, id)) orelse
         return core.transcript.sessionDir(a, sessions_root, canonical_root, id);
@@ -8442,9 +8443,17 @@ fn prepareSavedSessionDirForResume(
     };
     const canonical_hash = try core.transcript.sessionCwdHash(a, canonical_root);
     _ = core.session_migrate.migrateSingleSession(a, found.path, sessions_root.path, canonical_hash[0..], id) catch |err| switch (err) {
-        error.SessionLocked => return error.SessionAlreadyOpen,
+        error.SessionLocked => {
+            if (core.session_lock.SessionLock.acquireWithHolder(found.path, lock_holder_out)) |probe| {
+                var p = probe;
+                p.release();
+            } else |_| {}
+            return error.SessionAlreadyOpen;
+        },
+        error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
         error.OutOfMemory => return error.OutOfMemory,
         else => {
+            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(err) });
             free_found = false;
             return found.path;
         },
@@ -8619,8 +8628,20 @@ fn buildAbiSession(
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
     if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
+    const rules_state_root: []const u8 = if (workspace.state_root.len > 0)
+        workspace.state_root
+    else if (core.state_root.resolve()) |resolved|
+        resolved.path
+    else |_|
+        "";
     const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
     defer allocator.free(session_cwd);
+    const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
+    var saved_dir: ?[]u8 = if (saved_id) |id|
+        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, config.workspace.root, session_cwd, id, config.lock_holder_out)
+    else
+        null;
+    defer if (saved_dir) |dir| allocator.free(dir);
     const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
@@ -8641,13 +8662,15 @@ fn buildAbiSession(
             resolved.path
         else |_|
             "",
+        .rules_state_root = rules_state_root,
+        .require_rules_state_root = true,
         .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
-            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd } }
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } }
         else
             .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
-            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd } },
+            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } },
             else => config.run_journal,
         } else config.run_journal,
         .run_control = config.run_control,
@@ -8663,12 +8686,6 @@ fn buildAbiSession(
         .team = config.team,
         .auto_title_override = config.auto_title_override,
     };
-    const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
-    var saved_dir: ?[]u8 = if (saved_id) |id|
-        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, config.workspace.root, session_cwd, id)
-    else
-        null;
-    defer if (saved_dir) |dir| allocator.free(dir);
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
     var saved_read: SavedTranscriptRead = .{
