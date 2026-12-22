@@ -5364,7 +5364,6 @@ pub const App = struct {
         app.memdir_abs = memdir.ensure(app.allocator, app.stateRoot(), app.cwdAbs()) orelse return;
         // 挂到 permission_ctx:写 memdir 子树内文件任何模式豁免(decision isAutoMemPath)。
         app.permission_ctx.memdir_abs = app.memdir_abs;
-        memdir.pinRoot(app.memdir_abs);
     }
 
     /// KG 就绪判定(kg 非 null 且 ready)。system prompt 用它决定是否声明图谱与

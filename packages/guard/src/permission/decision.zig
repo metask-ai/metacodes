@@ -773,6 +773,37 @@ test "a link or junction inside the memory directory does not carry the exemptio
     try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
 }
 
+test "a memory directory set up by ensure keeps the root it was created at" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const memdir = @import("../core/memory/memdir.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const md = memdir.ensure(a, state, "/fake/repo") orelse return error.TestUnexpectedResult;
+    defer a.free(md);
+
+    const parent_rel = std.fs.path.dirname(md).?[root.len + 1 ..];
+    const leaf = std.fs.path.basename(md);
+    const parent_dir = try tmp.dir.openDir(io, parent_rel, .{});
+    defer parent_dir.close(io);
+    try parent_dir.deleteTree(io, leaf);
+    try parent_dir.symLink(io, outside, leaf, .{ .is_directory = true });
+
+    const ctx = Context{ .mode = .dont_ask, .memdir_abs = md, .memdir_allocator = a, .path_check_allocator = a };
+    const args = try memdirWriteArgs(a, &.{ md, "note.md" });
+    defer a.free(args);
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+}
+
 test "a memory directory reached through a linked state root keeps its exemption" {
     const a = std.testing.allocator;
     const io = std.testing.io;
