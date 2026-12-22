@@ -10638,7 +10638,7 @@ fn sessionRunInputImpl(
     // other call can admit a Run in between.
     const admitted_before = self.core_session.lastAdmittedRunId();
     var autotitle_stop_reason: ?core.agent_loop.StopReason = null;
-    var autotitle_gate_allowed = true;
+    var autotitle_cleared = false;
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
         if (admitted_here) {
@@ -10649,12 +10649,12 @@ fn sessionRunInputImpl(
             }
             if (self.auto_title_enabled) {
                 if (autotitle_stop_reason) |sr| {
-                    if (sr == .end_turn and autotitle_gate_allowed and !self.facade_poisoned.load(.acquire)) {
+                    if (sr == .end_turn and autotitle_cleared and !self.facade_poisoned.load(.acquire)) {
                         _ = self.auto_title.maybeStartAfterRun(
                             self.core_session,
                             if (self.transcript_writer) |*w| w else null,
                             sr,
-                            .{},
+                            .{ .resolved_enabled = true },
                         );
                     }
                 }
@@ -10963,6 +10963,7 @@ fn sessionRunInputImpl(
             .config_auto_title = config_auto_title,
         });
         if (auto_title_will_run) {
+            autotitle_cleared = true;
             if (self.transcript_writer) |*w| {
                 if (!w.hasExistingTitle()) {
                     const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
@@ -10974,7 +10975,7 @@ fn sessionRunInputImpl(
                                     .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
                                     .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
                                 })) {
-                                    autotitle_gate_allowed = false;
+                                    autotitle_cleared = false;
                                 }
                             }
                         }

@@ -39147,6 +39147,146 @@ test "L2 rev 37 request_gate preflight skips auto-title check when disabled by c
     }
 }
 
+test "L2 rev 37 auto-title start uses the preflight decision when config.json turns auto_title on after the preflight" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Raced Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const GateCounter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn retain(_: ?*anyopaque) callconv(.c) u32 {
+            return wire.STATUS_OK;
+        }
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+        fn onRequest(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 1;
+        }
+        fn descriptor(self: *@This()) wire.RunConstraintsV1 {
+            var d = std.mem.zeroes(wire.RunConstraintsV1);
+            d.struct_size = @sizeOf(wire.RunConstraintsV1);
+            d.ctx = self;
+            d.on_request = onRequest;
+            d.retain = retain;
+            d.release = release;
+            return d;
+        }
+    };
+
+    const ConfigFlip = struct {
+        path: [:0]const u8,
+        flips: usize = 0,
+        fn hook(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            if (fd < 0) return;
+            defer pfs.close(fd);
+            if (pfs.writeAll(fd, "{\"auto_title\":true}\n")) self.flips += 1;
+        }
+    };
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cfg_path = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/config.json", .{fixture.settings.root}, 0);
+    {
+        const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"auto_title\":false}\n"));
+    }
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    const NoopCb = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = NoopCb.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_ON;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+
+    var flip = ConfigFlip{ .path = cfg_path };
+    abi.setTestEpilogueHook(.{ .ctx = &flip, .runFn = ConfigFlip.hook });
+    defer abi.setTestEpilogueHook(null);
+
+    var gate = GateCounter{};
+    const desc = gate.descriptor();
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("check the preflight decision is final");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_diag);
+    const run_fn = fixture.api.session().runInputConstrained().?;
+    try std.testing.expectEqual(wire.STATUS_OK, run_fn(session.?, 1, &input, &options, &desc, &result, &run_diag));
+    abi.setTestEpilogueHook(null);
+    try std.testing.expectEqual(@as(usize, 1), flip.flips);
+
+    const deadline = core.util_time.nowMs() + 2_000;
+    while (server.requestCount() < 2 and core.util_time.nowMs() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(@as(usize, 1), gate.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
 test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" {
     const a = std.testing.allocator;
     const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");

@@ -363,12 +363,6 @@ extern "C" {
 #define METASK_AGENTCORE_EVENT_TAG_REQUEST_OVERRIDES_UNSENT "request_overrides_unsent"
 #define METASK_AGENTCORE_EVENT_TAG_SESSION_TITLE_UPDATED "session_title_updated"
 
-/* SessionCreateConfigV1.auto_title_code values:
- * DEFAULT (0): host did not opt in; background auto-title stays off.
- * ON      (1): opt in to background auto-title (still subject to config.json
- *              "auto_title", METACODES_AUTO_TITLE, TTY_SKIP_MODEL=1, budget,
- *              and the low-cost provider matrix).
- * OFF     (2): explicitly disable background auto-title. */
 #define METASK_AGENTCORE_AUTO_TITLE_DEFAULT 0u
 #define METASK_AGENTCORE_AUTO_TITLE_ON 1u
 #define METASK_AGENTCORE_AUTO_TITLE_OFF 2u
@@ -992,9 +986,6 @@ typedef struct {
     /* Non-empty: a fresh Session under this id instead of a generated one.
      * Exclusive with saved_session_id. */
     metask_agentcore_bytes_view_v1 new_session_id;
-    /* METASK_AGENTCORE_AUTO_TITLE_*: DEFAULT (0) leaves auto-title off;
-     * ON (1) opts in subject to config.json/METACODES_AUTO_TITLE/budget/matrix;
-     * OFF (2) disables it. */
     uint32_t auto_title_code;
     uint32_t reserved1;
 } metask_agentcore_session_create_config_v1;

@@ -2502,28 +2502,36 @@ pub const AgentSession = struct {
         model: []u8,
         reasoning_effort: types.ReasoningEffort,
         max_tokens_override: ?u32,
+        transport: session_autotitle.Transport,
 
         pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
             allocator.free(self.model);
         }
     };
 
-    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn autoTitleSelectionLocked(self: *AgentSession) ?session_autotitle.Selection {
         const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
-        const sel = session_autotitle.selectProfile(.{
+        const catalog: ?*const @import("metacodes-ai").api.catalog.Catalog = if (self.model_catalog) |*loaded| loaded else null;
+        return session_autotitle.selectProfile(.{
             .provider_id = pid,
             .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
             .current_model = self.model,
             .base_url = self.base_url,
             .custom_base_url = self.custom_base_url,
-            .catalog = if (self.model_catalog) |*catalog| catalog else null,
-        }) orelse return null;
+            .catalog = catalog,
+            .gateway_catalog = if (self.dialect.bound() == .metask) catalog else null,
+        });
+    }
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const sel = self.autoTitleSelectionLocked() orelse return null;
         return .{
             .model = try allocator.dupe(u8, sel.model),
             .reasoning_effort = sel.reasoning_effort,
             .max_tokens_override = sel.max_tokens_override,
+            .transport = sel.transport,
         };
     }
 
@@ -2541,13 +2549,30 @@ pub const AgentSession = struct {
         var owned = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
+            const current = self.autoTitleSelectionLocked() orelse return error.AutoTitleRouteChanged;
+            if (!std.mem.eql(u8, current.model, selection.model) or current.transport != selection.transport)
+                return error.AutoTitleRouteChanged;
             var spec = self.currentProviderSpec();
             spec.model = selection.model;
             spec.dialect = self.dialect.rebind(self.model, selection.model);
+            const gateway_messages_url: ?[]u8 = switch (selection.transport) {
+                .session_route => null,
+                .metask_gateway_messages => if (spec.kind == .anthropic)
+                    null
+                else
+                    (try session_autotitle.metaskChatToMessagesUrl(allocator, spec.base_url)) orelse return error.AutoTitleRouteChanged,
+            };
+            defer if (gateway_messages_url) |url| allocator.free(url);
+            if (gateway_messages_url) |url| {
+                spec.kind = .anthropic;
+                spec.base_url = url;
+            }
+            var credential = try spec.credential.snapshot(allocator);
+            defer credential.erase();
             break :blk try provider_factory.makeProviderOwningRouteFor(
                 allocator,
                 spec.kind,
-                .{ .replaceable = spec.credential },
+                .{ .fixed = credential.bytes },
                 spec.model,
                 spec.base_url,
                 spec.openai_protocol,

@@ -402,8 +402,9 @@ normative model; the entry points are:
 
 ### Session auto-title
 
-Persisted interactive sessions generate a one-shot background title after the
-first completed assistant turn (`end_turn`), persisting it to `meta.json` as
+A persisted interactive session whose Host asks for a title (see the opt-in
+paragraph below) generates a one-shot background title after the first
+completed assistant turn (`end_turn`), persisting it to `meta.json` as
 `auto_title` without modifying `Conversation`, `transcript.jsonl`, or the
 main-conversation prompt cache prefix. Requests use an isolated system prompt,
 `tools = null`, a 1,000-byte user excerpt (expanding Skill invocations to
@@ -415,14 +416,28 @@ side-channel cost accounting. Lock edges are strictly acyclic:
 `Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
 `AutoTitleRunner.pending_title_mutex`.
 
+Only a title response that finishes normally (`end_turn`, `stop_sequence`, or
+a stop reason this build does not recognize) is used. A response that stops on a
+refusal, a content filter, `max_tokens`, a context-window overflow,
+`pause_turn`, a malformed tool call, or a cancellation is discarded, and so
+is a stream that fails before it finishes: `auto_title` stays empty, the session
+keeps its first-prompt title, and the request's cost is still recorded. The
+Run that started the request reads `config.json` and `METACODES_AUTO_TITLE`
+once, and the background request follows that decision. The title request
+takes its endpoint, model, auth scheme and credential together, under the
+session lock, when it is prepared; a route, model or provider switch after
+that (a `/model` queued during the reply, or a Host's `set_route` right after
+the Run) does not change them, so one provider's key is never sent to another
+provider's endpoint.
+
 Host opt-in and configuration precedence: in AgentCore ABI revision 37,
 `SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
 background auto-title off until a Host explicitly opts in with `ON` (1)
 (`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
-When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force off)
-> `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
-unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
-`true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
+When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force
+off), then `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid
+treated as unset), then the root `"auto_title"` boolean in
+`<state root>/config.json`, then the default `true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
 provider matrix. Headless `-p`, subagents (`agent_depth > 0`), and
 teammates/swarm members never trigger title generation. Title updates are
 delivered via `session_title_updated` on `poll_events` or Run (when
@@ -453,7 +468,7 @@ keyed strictly by concrete `provider_id`, never `model_tiers`):
 | `qwen` | Enabled | `qwen3.8-flash`, thinking disabled (`none`); `max_tokens = 64` on Anthropic wire |
 | `minimax` | Enabled | `MiniMax-M3.1-Flash`, `reasoning_effort = low` |
 | `zai-coding-plan` | Enabled | `glm-5.3-flash`, `reasoning_effort = low`; `max_tokens = 64` on Anthropic wire |
-| `metask` | Model-gated (Messages wire) | `claude-haiku-4-5-20251001` when present in loaded catalog, else current Claude 3.x/4.x model with thinking disabled (`none`) and `max_tokens = 64`; other models skipped |
+| `metask` | Catalog-gated | With the model catalog of the session's own Metask gateway (Messages or Chat Completions wire): the current model when the catalog says it is served on `/v1/messages` and its reasoning can be turned off (`reasoning.disable.supported`) or it has none (`reasoning.supported: false`); else the first lightweight model of the same vendor (a `haiku`, `flash`, `lite`, `mini` or `nano` id) the catalog says the same of; else skipped. A model whose catalog entry lacks these fields counts as one whose reasoning cannot be turned off. The request goes to `/v1/messages` on the gateway's origin with the session's credential, `max_tokens = 64` and thinking disabled. No model of another vendor is borrowed. Without such a catalog: `claude-haiku-4-5-20251001` when the default endpoint's catalog lists it, else the current Claude 3.x/4.x model on the Messages wire with thinking disabled (`none`) and `max_tokens = 64`; other models skipped |
 | `bedrock` | Model-gated | Current Claude `<= 4.x`/`5.0` (non-`adaptive_only`) with thinking disabled (`none`) and `maxTokens = 64`; others skipped |
 | `kimi` | K2 only | Legacy K2 with thinking disabled (`none`); K3 and K2.7 skipped |
 | `openai`, `chatgpt-codex`, `openrouter`, `kimi-code`, custom providers | Skipped in v1 | Keeps `title_guess` |
