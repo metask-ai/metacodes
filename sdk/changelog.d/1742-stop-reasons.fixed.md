@@ -6,8 +6,8 @@
   `message` its explanation when it sent one, `http_status` 200 and `retry`
   `not_retryable`. The fragment's output segment is `partial` and nothing of the
   response enters the Conversation, so the next Run does not carry it. See
-  "Model failure detail" in `doc/AGENTCORE_BINARY_ABI.md`. No C layout, status
-  code, category or ABI revision change.
+  "Model failure detail" in `doc/AGENTCORE_BINARY_ABI.md`. It adds no C layout,
+  status code or category.
 - A stream chunk that carries reasoning, text and tool calls together delivers
   all of them on OpenAI-compatible routes and Gemini. Gemini thought parts
   arrive as `thinking_chunk` instead of `text_chunk`, and Gemini usage includes

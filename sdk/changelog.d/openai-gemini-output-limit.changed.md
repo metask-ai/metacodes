@@ -11,5 +11,5 @@
   any visible text; leave `max_tokens` out to keep the vendor's default. A
   route without a `dialect`, or with `metask`, sends the bytes it sent before,
   and a Host-declared model output limit is still never sent on these routes.
-  The ABI's structures and revision do not change
+  No C layout changes for this
   ([#1741](https://github.com/metask-ai/metacodes/issues/1741)).
