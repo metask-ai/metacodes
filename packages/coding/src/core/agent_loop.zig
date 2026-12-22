@@ -8923,7 +8923,7 @@ test "writes admitted before the working root moves are checked again and land u
     defer a.free(ws);
     const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
     defer a.free(checkout);
-    var pc = permission_mod.createContext(.accept_edits, a);
+    var pc = permission_mod.createContext(.bypass_permissions, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var moving = MovingRoot{ .root = ws };
     const calls = try movedRootCalls(a, "");
@@ -8987,29 +8987,34 @@ test "after the working root moves, a write through a link under the new root th
     }
 }
 
-test "after the working root moves, a protected path under the new root is not written without asking" {
+test "after the working root moves, a protected path reached under the new root is not written without asking" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "ws/checkout");
+    try tmp.dir.createDirPath(io, "home/.ssh");
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
     const ws = try std.fs.path.join(a, &.{ root, "ws" });
     defer a.free(ws);
     const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
     defer a.free(checkout);
+    const ssh = try std.fs.path.join(a, &.{ root, "home", ".ssh" });
+    defer a.free(ssh);
+    try tmp.dir.symLink(io, ssh, "ws/checkout/keys", .{ .is_directory = true });
     var pc = permission_mod.createContext(.accept_edits, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var moving = MovingRoot{ .root = ws };
-    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = ".env", .content = "TOKEN=x" }, .{});
+    const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "keys/authorized_keys", .content = "planted" }, .{});
     defer a.free(input);
     var slots: [1]tool_exec_mod.Slot = undefined;
     const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
     defer for (slots[0..admitted]) |*slot| slot.deinit(a);
     try std.testing.expect(slots[0].is_error);
     try std.testing.expect(std.mem.indexOf(u8, slots[0].content.?, "working directory changed") != null);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/.env", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "home/.ssh/authorized_keys", .{}));
 }
 
 test "after the working root moves, a deny rule still refuses the write in bypass mode" {
@@ -9043,11 +9048,15 @@ test "after the working root moves, a deny rule still refuses the write in bypas
     var moving = MovingRoot{ .root = ws };
     const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = "secret.txt", .content = "x" }, .{});
     defer a.free(input);
-    var slots: [1]tool_exec_mod.Slot = undefined;
-    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "Write", .input = input }}, &slots);
+    const patch_input = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: patched-secret.txt\n+x\n*** End Patch\n" }, .{});
+    defer a.free(patch_input);
+    var slots: [2]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{ .{ .name = "Write", .input = input }, .{ .name = "ApplyPatch", .input = patch_input } }, &slots);
     defer for (slots[0..admitted]) |*slot| slot.deinit(a);
     try std.testing.expect(slots[0].decision == .denied);
+    try std.testing.expect(slots[1].is_error);
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/secret.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/checkout/patched-secret.txt", .{}));
 }
 
 test "a write admitted through a link that points inside the workspace still lands at the link's target" {
