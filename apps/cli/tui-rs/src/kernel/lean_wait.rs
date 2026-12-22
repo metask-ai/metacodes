@@ -238,6 +238,14 @@ pub struct RulesLookup<'a> {
     pub legacy_root: Option<&'a str>,
 }
 
+pub fn native_separators(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_string()
+    }
+}
+
 fn is_cwd_hash(text: &str) -> bool {
     text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -284,6 +292,7 @@ pub fn rules_candidates(lookup: &RulesLookup<'_>, style: HashStyle) -> Vec<Strin
 
     let mut candidates: Vec<String> = Vec::new();
     let mut add = |candidate: String| {
+        let candidate = native_separators(&candidate);
         if !candidates.contains(&candidate) {
             candidates.push(candidate);
         }
@@ -294,7 +303,8 @@ pub fn rules_candidates(lookup: &RulesLookup<'_>, style: HashStyle) -> Vec<Strin
             add(format!("{state}/projects/{hash}/project-rules"));
         }
     }
-    let session_parent = Path::new(lookup.session_dir)
+    let session_dir = native_separators(lookup.session_dir);
+    let session_parent = Path::new(&session_dir)
         .parent()
         .and_then(Path::to_str)
         .unwrap_or("");

@@ -6,6 +6,7 @@ use metacodes_tui::kernel::lean_wait::canonical_session_cwd;
 use metacodes_tui::kernel::lean_wait::cwd_hash_hex;
 use metacodes_tui::kernel::lean_wait::has_active_project_rules;
 use metacodes_tui::kernel::lean_wait::lookup_active_rules;
+use metacodes_tui::kernel::lean_wait::native_separators;
 use serde_json::Value;
 
 struct Paths {
@@ -183,7 +184,7 @@ fn project_rules_lookup_matches_the_shared_vectors() {
         let found = lookup_active_rules(&lookup, style);
         let expected = match &vector["expected"] {
             Value::Null => RulesFound::None,
-            value => RulesFound::Found(paths.location(value, &session_dir)),
+            value => RulesFound::Found(native_separators(&paths.location(value, &session_dir))),
         };
         assert_eq!(found, expected, "vector {name}");
         ran += 1;
@@ -230,4 +231,29 @@ fn rules_left_in_the_old_state_root_project_rules_directory_do_not_count() {
     std::fs::write(state.join("project-rules").join("active.json"), "{}\n").expect("write active");
     let place = RulesPlace::for_session(&state, None, &repo, "0123456789abcdef01234605");
     assert!(!has_active_project_rules(&place.lookup()));
+}
+
+#[test]
+fn rules_under_an_extended_length_state_root_are_found() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path().canonicalize().expect("canonical tempdir");
+    let state = base.join("state");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    let extended = if cfg!(windows) && !state.to_str().unwrap().starts_with(r"\\?\") {
+        std::path::PathBuf::from(format!(r"\\?\{}", state.display()))
+    } else {
+        state.clone()
+    };
+    let place = RulesPlace::for_session(&extended, None, &repo, "0123456789abcdef01234606");
+    let rules = std::path::Path::new(&place.state_root)
+        .join("projects")
+        .join(metacodes_tui::kernel::lean_wait::session_cwd_hash(
+            repo.to_str().unwrap(),
+        ))
+        .join("project-rules");
+    std::fs::create_dir_all(&rules).expect("mkdir rules");
+    std::fs::write(rules.join("active.json"), "{}\n").expect("write active");
+    assert!(has_active_project_rules(&place.lookup()), "{place:?}");
 }
