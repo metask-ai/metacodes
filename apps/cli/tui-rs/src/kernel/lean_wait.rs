@@ -218,7 +218,8 @@ mod tests {
         std::fs::create_dir_all(&current).expect("mkdir current");
         std::fs::create_dir_all(&other).expect("mkdir other");
         std::fs::create_dir_all(&target).expect("mkdir target");
-        std::fs::create_dir_all(target.join("staging")).expect("mkdir staging");
+
+        assert!(!lean_wait_active(Some(&prefix), &state, &current));
 
         let lock_path = target.join("install.lock");
         let holder = std::fs::OpenOptions::new()
@@ -240,6 +241,11 @@ mod tests {
             .join("project-rules");
         std::fs::create_dir_all(&other_rules).expect("mkdir other rules");
         std::fs::write(other_rules.join("active.json"), "{}").expect("write other active");
+
+        assert!(has_active_project_rules(&state, &other));
+        assert!(!lean_wait_active(Some(&prefix), &state, &other));
+
+        std::fs::create_dir_all(target.join("staging")).expect("mkdir staging");
 
         assert!(!has_active_project_rules(&state, &current));
         assert!(!lean_wait_active(Some(&prefix), &state, &current));
