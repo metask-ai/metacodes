@@ -8343,12 +8343,13 @@ fn maybeRunStartupSessionMigration() void {
     const legacy_root = core.state_root.legacySessionsRoot() orelse return;
     const resolved_sessions = core.state_root.resolveSessionsRoot() catch return;
     if (std.mem.eql(u8, legacy_root, resolved_sessions.path)) return;
-    var outcome = core.session_migrate.runStartupMigration(allocator, legacy_root, resolved_sessions.path) catch return;
+    var outcome = core.session_migrate.runStartupMigrationWith(allocator, legacy_root, resolved_sessions.path, .{ .once_per_process = true }) catch return;
     defer outcome.deinit(allocator);
     if (outcome.used_fallback) {
         if (outcome.warning) |w| core.util_log.warn("session_migrate", "{s}", .{w});
         _ = core.state_root.fallbackSessionsRootToStateRoot() catch {};
     }
+    if (outcome.notice) |notice| core.util_log.warn("session_migrate", "{s}", .{notice});
 }
 
 fn canonicalSessionCwdOwned(a: std.mem.Allocator, raw_root: []const u8) error{OutOfMemory}![]u8 {

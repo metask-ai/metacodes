@@ -175,7 +175,11 @@ pub fn resolveSessionsFrom(inputs: SessionInputs, buf: []u8) Error!ResolvedSessi
 }
 
 pub fn legacyStateRootFor(state: Resolved, sessions: ResolvedSessionRoot) ?[]const u8 {
-    if (sessions.source != .default_shared) return null;
+    switch (sessions.source) {
+        .default_shared => {},
+        .metask_home => if (state.source == .flag or state.source == .env) return null,
+        else => return null,
+    }
     if (std.mem.eql(u8, state.path, sessions.path)) return null;
     return state.path;
 }
@@ -892,7 +896,9 @@ test "sessions root 5-level D19 precedence defaults unset and install.json to ~/
     const state_home: Resolved = .{ .path = "/home/u/.metacodes", .source = .home };
     try std.testing.expectEqualStrings("/home/u/.metacodes", legacyStateRootFor(state_home, from_home_default).?);
     try std.testing.expect(legacyStateRootFor(.{ .path = "/explicit/state", .source = .flag }, explicit_flag_state) == null);
-    try std.testing.expect(legacyStateRootFor(state_home, metask_beats_explicit_state) == null);
+    try std.testing.expectEqualStrings("/home/u/.metacodes", legacyStateRootFor(state_home, metask_beats_explicit_state).?);
+    try std.testing.expect(legacyStateRootFor(.{ .path = "/explicit/state", .source = .flag }, metask_beats_explicit_state) == null);
+    try std.testing.expect(legacyStateRootFor(.{ .path = "/env/state", .source = .env }, metask_beats_explicit_state) == null);
 
     const shared = try sharedDefault(std.testing.allocator, "/home/u");
     defer std.testing.allocator.free(shared);

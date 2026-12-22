@@ -37894,3 +37894,190 @@ test "L2 #1570 set_run_policy returns INVALID_STATE after stop_all closes the su
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":500,") != null);
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 0), "\"max_tokens\":999,") == null);
 }
+
+fn pr3bRuntimeJson(fixture: *AuthFixture, runtime: *wire.RuntimeHandle, call: wire.JsonRequestFnV1, request: []const u8) !ProviderAnswer {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = call(runtime, sdk.bytesView(request), &out, &diagnostic);
+    return .{ .code = code, .json = try fixture.take(&out), .diagnostic = try fixture.take(&diagnostic) };
+}
+
+const pr3b_abi_meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"legacy history\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+const pr3b_abi_tr =
+    "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"seed-history-marker\"}]}\n" ++
+    "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"seed reply\"}]}\n";
+
+fn pr3bAbiPathExists(path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return false;
+    return pfs.exists(z.ptr);
+}
+
+test "PR-3b B2 L2 transcript ABI: resuming a session whose shared dir an earlier build left without meta.json or transcript.jsonl heals it and carries the old history" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b06";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    const blob_data = "legacy rev<=33 tool result";
+    const blob_hex = abiSha256Hex(blob_data);
+    const blob_name = try std.fmt.allocPrint(arena, "{s}.blob", .{blob_hex[0..]});
+    const shared_blobs = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256", .{shared_dir});
+    try abiWriteFile(a, shared_blobs, blob_name, blob_data);
+    try abiWriteFile(a, shared_dir, "session.lock", "");
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    var resumed: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &resumed);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &.{}, &resumed));
+    try runTranscriptText(&fixture, resumed, 1, "resume-after-heal");
+    destroyTranscriptSession(&fixture, &resumed);
+
+    const body = server.requestAt(0).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "seed-history-marker") != null);
+    const shared_tr = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ shared_dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expect(std.mem.startsWith(u8, shared_tr, pr3b_abi_tr));
+    try std.testing.expect(std.mem.indexOf(u8, shared_tr, "resume-after-heal") != null);
+    const kept_blob = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ shared_blobs, blob_name }), arena, .limited(1024));
+    try std.testing.expectEqualStrings(blob_data, kept_blob);
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ legacy_dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, legacy_tr);
+}
+
+test "PR-3b B3 L2 transcript ABI: delete_session removes the migrated copy and the legacy original, answers byte for byte as before, and the session stays gone" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b07";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    {
+        var report = try core.session_migrate.migrate(a, legacy_state_dir, shared_sessions_dir, .{});
+        defer report.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, workspace);
+
+    const delete_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid_text });
+    const deleted = try pr3bRuntimeJson(&fixture, shared_rt, transcript.deleteSession(), delete_req);
+    try std.testing.expectEqual(wire.STATUS_OK, deleted.code);
+    try std.testing.expectEqualStrings("{\"session_id\":\"" ++ sid_text ++ "\",\"deleted\":true}", deleted.json);
+    try expectFixtureShape(&fixture, try fixture.object(deleted.json), "transcript_delete_session");
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+    try std.testing.expect(!pr3bAbiPathExists(legacy_dir));
+
+    const listed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 0), listed.get("sessions").?.array.items.len);
+    {
+        var report = try core.session_migrate.migrate(a, legacy_state_dir, shared_sessions_dir, .{});
+        defer report.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    }
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+}
+
+test "PR-3b B3 L2 transcript ABI: delete_session whose legacy original is read-only answers legacy_retained with that path and the session is no longer listed or readable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b08";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+    {
+        var report = try core.session_migrate.migrate(a, legacy_state_dir, shared_sessions_dir, .{});
+        defer report.deinit(a);
+    }
+    const legacy_dir_z = try arena.dupeZ(u8, legacy_dir);
+    const legacy_project_z = try arena.dupeZ(u8, std.fs.path.dirname(legacy_dir).?);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_dir_z.ptr, 0o500));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(legacy_project_z.ptr, 0o500));
+    defer {
+        _ = pfs.chmod(legacy_project_z.ptr, 0o700);
+        _ = pfs.chmod(legacy_dir_z.ptr, 0o700);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, workspace);
+
+    const delete_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid_text });
+    const deleted = try pr3bRuntimeJson(&fixture, shared_rt, transcript.deleteSession(), delete_req);
+    try std.testing.expectEqual(wire.STATUS_OK, deleted.code);
+    const expected = try std.fmt.allocPrint(arena, "{{\"session_id\":\"{s}\",\"deleted\":true,\"legacy_retained\":{s}}}", .{ sid_text, try quoted(&fixture, legacy_dir) });
+    try std.testing.expectEqualStrings(expected, deleted.json);
+    try expectFixtureShape(&fixture, try fixture.object(deleted.json), "transcript_delete_session_legacy_retained");
+    try std.testing.expect(!pr3bAbiPathExists(shared_dir));
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ legacy_dir, "transcript.jsonl" }), arena, .limited(1024 * 1024));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, legacy_tr);
+
+    const listed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 0), listed.get("sessions").?.array.items.len);
+    const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid_text });
+    _ = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.readMessages(), read_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+    _ = try expectProviderRefusal(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.deleteSession(), delete_req), wire.STATUS_INVALID_ARGUMENT, "session_not_found");
+}

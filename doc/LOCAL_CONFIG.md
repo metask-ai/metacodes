@@ -130,13 +130,17 @@ on Windows) whenever `--sessions-dir`, `METACODES_SESSIONS_DIR`, `METASK_HOME`,
 `--state-dir` or `METACODES_HOME` keeps sessions under that state root, while
 `METASK_HOME` selects `$METASK_HOME/sessions` and `--sessions-dir` /
 `METACODES_SESSIONS_DIR` select an explicit directory directly. On first startup
-under `~/.metask/sessions`, existing sessions from `<state root>/projects/` are
-copied read-only without deleting the originals, legacy-only sessions remain
-visible and migrate on resume, and an unwritable `~/.metask/sessions` falls back
-to `<state root>` with a warning. If you downgrade to an older binary that only
-reads `~/.metacodes/projects`, sessions written after migration are not visible
-there and continuing the same session ID on an older binary can diverge from the
-newer copy in `~/.metask/sessions`.
+under `~/.metask/sessions` (or `$METASK_HOME/sessions` without an explicit state
+root), existing sessions from `<state root>/projects/` are copied read-only
+without deleting the originals, legacy-only sessions remain visible and migrate
+on resume, and an unwritable shared root falls back to `<state root>` with a
+warning. A long first migration shows `Moving saved sessions… n/m`, and
+sessions that cannot be copied are summed up in one `note:` line. If you
+downgrade to an older binary that only reads `~/.metacodes/projects`, sessions
+written after migration are not visible there. Turns the older binary adds to a
+session are picked up by the next newer start when the shared copy has not
+changed since; when both copies changed, the newer binary keeps its copy and
+prints where the older copy is.
 
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line

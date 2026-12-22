@@ -212,7 +212,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    transcript.deleteSession(arena, root, cwd.raw, id) catch |err| return switch (err) {
+    const outcome = transcript.deleteSessionEverywhere(arena, root, legacyRoot(), cwd.raw, id) catch |err| return switch (err) {
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -233,7 +233,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
 
     var out = Writer.init();
     defer out.deinit();
-    writeDeleted(&out, request.session_id) catch return auth.outOfMemory(failure);
+    writeDeleted(&out, request.session_id, outcome.legacy_retained) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -342,10 +342,15 @@ fn sessionNotFound(failure: *Failure, session_id: []const u8) Error {
     return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "no saved session with this id in this directory", "session_not_found", &.{.{ .key = "session_id", .value = session_id }});
 }
 
-fn writeDeleted(out: *Writer, session_id: []const u8) !void {
+fn writeDeleted(out: *Writer, session_id: []const u8, legacy_retained: ?[]const u8) !void {
     try out.raw("{\"session_id\":");
     try out.string(session_id);
-    try out.raw(",\"deleted\":true}");
+    try out.raw(",\"deleted\":true");
+    if (legacy_retained) |path| {
+        try out.raw(",\"legacy_retained\":");
+        try out.string(path);
+    }
+    try out.raw("}");
 }
 
 fn writeList(out: *Writer, project_dir: []const u8, sessions: []const transcript.SessionListEntry) !void {

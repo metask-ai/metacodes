@@ -1268,6 +1268,49 @@ const darwin_rename = struct {
     extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 };
 
+pub const CloneResult = union(enum) {
+    cloned: Fd,
+    already_exists,
+    unsupported,
+};
+
+pub fn cloneFileNoReplace(src_fd: Fd, to: [*:0]const u8, mode: c_uint) CloneResult {
+    if (builtin.os.tag.isDarwin()) {
+        var src_stat: std.c.Stat = undefined;
+        if (std.c.fstat(src_fd, &src_stat) != 0 or src_stat.flags != 0) return .unsupported;
+        const at_fdcwd: c_int = -2;
+        if (darwin_clone.fclonefileat(src_fd, at_fdcwd, to, 0) != 0) {
+            return if (lastErrnoIs(.EXIST)) .already_exists else .unsupported;
+        }
+        const fd = open(to, .{ .ACCMODE = .RDWR, .NOFOLLOW = true }, 0);
+        if (fd < 0) {
+            unlinkPath(to) catch {};
+            return .unsupported;
+        }
+        if (std.c.fchmod(fd, @intCast(mode)) != 0) {
+            close(fd);
+            unlinkPath(to) catch {};
+            return .unsupported;
+        }
+        return .{ .cloned = fd };
+    }
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fd = open(to, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, mode);
+        if (fd < 0) return if (lastErrnoIs(.EXIST)) .already_exists else .unsupported;
+        const ficlone: u32 = 0x40049409;
+        if (linux.errno(linux.ioctl(fd, ficlone, @intCast(src_fd))) == .SUCCESS) return .{ .cloned = fd };
+        close(fd);
+        unlinkPath(to) catch {};
+        return .unsupported;
+    }
+    return .unsupported;
+}
+
+const darwin_clone = struct {
+    extern "c" fn fclonefileat(src_fd: c_int, dst_dir_fd: c_int, dst: [*:0]const u8, flags: u32) c_int;
+};
+
 test "renameNoReplace moves a file or a directory to a free name and never onto an existing one" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
