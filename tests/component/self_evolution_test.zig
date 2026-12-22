@@ -1531,3 +1531,344 @@ test "forensic replay: deterministic note against real store" {
         break;
     }
 }
+
+test "L2: loadProvisionalGate checks collectEnvelopes before downloading and degrades on failure" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const kg_bin = findKgBin(a) orelse return error.SkipZigTest;
+    defer a.free(kg_bin);
+    const net = @import("platform").net;
+    const thread = @import("platform").thread;
+    const ppaths = @import("platform").paths;
+    const lean_config = cc.formal_lean_config;
+    const lean_installer = cc.formal_lean_installer;
+    const lean_trigger = cc.formal_lean_trigger;
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    ppaths.setEnvUtf8(lean_installer.env_primary_base, null) catch {};
+    ppaths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+        ppaths.setEnvUtf8(lean_installer.env_primary_base, null) catch {};
+        ppaths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const store_dir = try std.fs.path.join(a, &.{ root, "store" });
+    defer a.free(store_dir);
+    const project_root = try std.fs.path.join(a, &.{ root, "project" });
+    defer a.free(project_root);
+    const session_dir = try std.fs.path.join(a, &.{ root, "session" });
+    defer a.free(session_dir);
+    try cc.util_fs.mkdirParents(project_root);
+    try cc.util_fs.mkdirParents(session_dir);
+
+    var kg = try cc.kg_client.KgClient.init(a, .{
+        .state_root = root,
+        .domain = "selfevo-lean-gate",
+        .config_bin = kg_bin,
+        .config_store = store_dir,
+        .env_bin = "",
+        .env_store = "",
+    });
+    defer kg.deinit();
+    kg.ensureReady();
+
+    var journal = try journal_mod.Journal.init(session_dir, cc.session_id.SessionId.fromSlice("fedcba987654321001234568").?);
+    defer journal.deinit();
+
+    const Server = struct {
+        listener: net.Listener,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        handle: ?std.Thread = null,
+        fn serve(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const conn = net.acceptConn(self.listener.sock) orelse continue;
+                defer net.closeSocket(conn);
+                if (self.stop.load(.acquire)) return;
+                net.setRecvTimeoutMs(conn, 2000);
+                var req_buf: [2048]u8 = undefined;
+                if (net.recv(conn, &req_buf) <= 0) continue;
+                _ = self.requests.fetchAdd(1, .monotonic);
+                const resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                var off: usize = 0;
+                while (off < resp.len) {
+                    const n = net.send(conn, resp[off..]);
+                    if (n <= 0) return;
+                    off += @intCast(n);
+                }
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.stop.store(true, .release);
+            if (net.connectLoopback(self.listener.port)) |s| net.closeSocket(s) else |_| {}
+            if (self.handle) |t| t.join();
+            net.closeSocket(self.listener.sock);
+        }
+    };
+    var server = Server{ .listener = try net.listenLoopback(0, 16) };
+    server.handle = try thread.spawn(.waiter, Server.serve, .{&server});
+    defer server.deinit();
+
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.listener.port});
+    defer a.free(base_url);
+    const pin = lean_installer.Pin{
+        .version = "0.19.0",
+        .binary_sha256 = ("a" ** 64).*,
+        .archive = .{
+            .name = "metacodes-lean-kernel-0.19.0-test.tar.gz",
+            .sha256 = ("b" ** 64).*,
+            .bytes = 64,
+        },
+    };
+    const opts = lean_trigger.EnsureOptions{
+        .prefix_dir = root,
+        .state_root = root,
+        .pin_override = pin,
+        .primary_base_override = base_url,
+        .fallback_base_override = base_url,
+        .use_env_overrides = false,
+        .total_budget_ms = 2_000,
+        .primary_budget_ms = 1_000,
+        .inject_fallback_path = false,
+    };
+
+    try std.testing.expect(self_evolution.loadProvisionalGateWithLeanOptions(a, &kg, null, project_root, session_dir, root, null, journal.sink(), opts) == null);
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    const env_text = try self_evolution.encodeEnvelope(a, .{
+        .candidate_id = &([_]u8{'c'} ** 64),
+        .invariant_sha256 = &([_]u8{'d'} ** 64),
+        .lean_source_sha256 = &([_]u8{'e'} ** 64),
+        .rule = .{
+            .target_kind = .tool,
+            .target = "NotebookEdit",
+            .target_scope = .all,
+            .deny_target = true,
+            .max_input_bytes = 1024 * 1024,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+    });
+    defer a.free(env_text);
+    _ = try kg.remember(.observation, env_text, self_evolution.SCHEMA_TYPE, false);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+    try std.testing.expect(self_evolution.loadProvisionalGateWithLeanOptions(a, &kg, null, project_root, session_dir, root, null, journal.sink(), opts) == null);
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    const split_state = try std.fs.path.join(a, &.{ root, "split-state" });
+    defer a.free(split_state);
+    const split_sessions = try std.fs.path.join(a, &.{ root, "split-sessions" });
+    defer a.free(split_sessions);
+    try cc.util_fs.mkdirParents(split_state);
+    const split_session_dir = try cc.transcript.sessionDir(a, .{ .path = split_sessions }, project_root, cc.session_id.SessionId.fromSlice("fedcba987654321001234569").?);
+    defer a.free(split_session_dir);
+    try cc.util_fs.mkdirParents(split_session_dir);
+    const split_cfg = try std.fs.path.join(a, &.{ split_state, "config.json" });
+    defer a.free(split_cfg);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = split_cfg, .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    var split_opts = opts;
+    split_opts.state_root = "";
+    try std.testing.expect(self_evolution.loadProvisionalGateWithLeanOptions(a, &kg, null, project_root, split_session_dir, split_state, null, journal.sink(), split_opts) == null);
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    try std.testing.expect(self_evolution.loadProvisionalGateWithLeanOptions(a, &kg, null, project_root, split_session_dir, null, null, journal.sink(), split_opts) == null);
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":true}}" });
+    try std.testing.expect(self_evolution.loadProvisionalGateWithLeanOptions(a, &kg, null, project_root, session_dir, root, null, journal.sink(), opts) == null);
+    try std.testing.expect(server.requests.load(.acquire) >= 1);
+}
+
+test "L2: self_evolution endOfRun downloads only when active rules exist and degrades on failure" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const kg_bin = findKgBin(a) orelse return error.SkipZigTest;
+    defer a.free(kg_bin);
+    const net = @import("platform").net;
+    const thread = @import("platform").thread;
+    const ppaths = @import("platform").paths;
+    const lean_config = cc.formal_lean_config;
+    const lean_installer = cc.formal_lean_installer;
+    const lean_trigger = cc.formal_lean_trigger;
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    ppaths.setEnvUtf8(lean_installer.env_primary_base, null) catch {};
+    ppaths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+        ppaths.setEnvUtf8(lean_installer.env_primary_base, null) catch {};
+        ppaths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const store_dir = try std.fs.path.join(a, &.{ root, "store" });
+    defer a.free(store_dir);
+    const project_root = try std.fs.path.join(a, &.{ root, "project" });
+    defer a.free(project_root);
+    const session_dir = try std.fs.path.join(a, &.{ root, "session" });
+    defer a.free(session_dir);
+    const state_root = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state_root);
+    try cc.util_fs.mkdirParents(project_root);
+    try cc.util_fs.mkdirParents(session_dir);
+    try cc.util_fs.mkdirParents(state_root);
+
+    const binding = try completedWeakeningRun(session_dir);
+    var kg = try cc.kg_client.KgClient.init(a, .{
+        .state_root = state_root,
+        .domain = "selfevo-eor-lean",
+        .config_bin = kg_bin,
+        .config_store = store_dir,
+        .env_bin = "",
+        .env_store = "",
+    });
+    defer kg.deinit();
+    kg.ensureReady();
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "author-key", "test-model", "http://127.0.0.1:9");
+    defer client.deinit();
+
+    const Server = struct {
+        listener: net.Listener,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        handle: ?std.Thread = null,
+        fn serve(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const conn = net.acceptConn(self.listener.sock) orelse continue;
+                defer net.closeSocket(conn);
+                if (self.stop.load(.acquire)) return;
+                net.setRecvTimeoutMs(conn, 2000);
+                var req_buf: [2048]u8 = undefined;
+                if (net.recv(conn, &req_buf) <= 0) continue;
+                _ = self.requests.fetchAdd(1, .monotonic);
+                const resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                var off: usize = 0;
+                while (off < resp.len) {
+                    const n = net.send(conn, resp[off..]);
+                    if (n <= 0) return;
+                    off += @intCast(n);
+                }
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.stop.store(true, .release);
+            if (net.connectLoopback(self.listener.port)) |s| net.closeSocket(s) else |_| {}
+            if (self.handle) |t| t.join();
+            net.closeSocket(self.listener.sock);
+        }
+    };
+    var server = Server{ .listener = try net.listenLoopback(0, 16) };
+    server.handle = try thread.spawn(.waiter, Server.serve, .{&server});
+    defer server.deinit();
+    const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.listener.port});
+    defer a.free(base_url);
+
+    const opts = lean_trigger.EnsureOptions{
+        .prefix_dir = root,
+        .state_root = state_root,
+        .pin_override = .{
+            .version = "0.19.0",
+            .binary_sha256 = ("a" ** 64).*,
+            .archive = .{
+                .name = "metacodes-lean-kernel-0.19.0-test.tar.gz",
+                .sha256 = ("b" ** 64).*,
+                .bytes = 64,
+            },
+        },
+        .primary_base_override = base_url,
+        .fallback_base_override = base_url,
+        .use_env_overrides = false,
+        .total_budget_ms = 2_000,
+        .primary_budget_ms = 1_000,
+        .inject_fallback_path = false,
+    };
+
+    _ = self_evolution.endOfRun(a, .{
+        .kg = &kg,
+        .session_dir = session_dir,
+        .project_root = project_root,
+        .state_root = state_root,
+        .lean_opts_override = opts,
+        .provider = client.provider(),
+        .actor_identity = "mock|test-model",
+        .model = "test-model",
+        .run_binding = binding,
+        .now_ns = 1_000_000_000,
+        .stop_reason = "end_turn",
+        .provisional_active_count = 0,
+        .abort = null,
+    });
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    const cwd_hash = try cc.transcript.sessionCwdHash(a, project_root);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, cwd_hash[0..] });
+    defer a.free(rules_dir);
+    try cc.util_fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(a, &.{ rules_dir, "active.json" });
+    defer a.free(active_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+    const cfg_path = try std.fs.path.join(a, &.{ state_root, "config.json" });
+    defer a.free(cfg_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    _ = self_evolution.endOfRun(a, .{
+        .kg = &kg,
+        .session_dir = session_dir,
+        .project_root = project_root,
+        .state_root = state_root,
+        .lean_opts_override = opts,
+        .provider = client.provider(),
+        .actor_identity = "mock|test-model",
+        .model = "test-model",
+        .run_binding = binding,
+        .now_ns = 1_000_000_000,
+        .stop_reason = "end_turn",
+        .provisional_active_count = 0,
+        .abort = null,
+    });
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "{\"lean_kernel\":{\"auto_download\":true}}" });
+    _ = self_evolution.endOfRun(a, .{
+        .kg = &kg,
+        .session_dir = session_dir,
+        .project_root = project_root,
+        .state_root = state_root,
+        .lean_opts_override = opts,
+        .provider = client.provider(),
+        .actor_identity = "mock|test-model",
+        .model = "test-model",
+        .run_binding = binding,
+        .now_ns = 1_000_000_000,
+        .stop_reason = "end_turn",
+        .provisional_active_count = 0,
+        .abort = null,
+    });
+    try std.testing.expect(server.requests.load(.acquire) >= 1);
+}

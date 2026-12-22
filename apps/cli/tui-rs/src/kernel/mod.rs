@@ -1,5 +1,6 @@
 pub mod event;
 pub mod fake;
+pub mod lean_wait;
 pub mod protections;
 #[cfg(feature = "kernel")]
 pub mod real;
@@ -134,6 +135,7 @@ pub enum KernelMsg {
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
     Warning(String),
     McpWait(bool),
+    LeanWait(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

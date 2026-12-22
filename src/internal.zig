@@ -199,6 +199,7 @@ pub const formal = struct {
     pub const kernel_test_fixtures = @import("metacodes-guard").formal.kernel_test_fixtures;
     pub const lean_config = @import("metacodes-coding").formal.lean_config;
     pub const lean_installer = @import("metacodes-coding").formal.lean_installer;
+    pub const lean_trigger = @import("metacodes-coding").formal.lean_trigger;
     pub const memory_migration = @import("metacodes-guard").formal.memory_migration;
     pub const project_harness_runtime = @import("metacodes-guard").formal.project_harness_runtime;
     pub const provenance = @import("metacodes-guard").formal.provenance;

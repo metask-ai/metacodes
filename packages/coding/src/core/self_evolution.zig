@@ -32,6 +32,8 @@ const protocol = @import("../tools/project_rule_gate.zig");
 const provider_mod = @import("metacodes-ai").api.provider;
 const activation_mod = @import("project_rule_activation.zig");
 const transcript_mod = @import("transcript.zig");
+const lean_trigger = @import("../formal/lean_trigger.zig");
+const platform_signal = @import("platform").signal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const log = @import("metacodes-base").util.log;
 
@@ -420,18 +422,68 @@ pub fn loadProvisionalGate(
     base: ?*const bundle_mod.LoadedActive,
     project_root: []const u8,
     session_dir: []const u8,
+    state_root: ?[]const u8,
     abort: ?*const AbortSignal,
     observation_sink: ?observation.Sink,
 ) ?*ProvisionalGate {
+    return loadProvisionalGateWithLeanOptions(
+        allocator,
+        kg,
+        base,
+        project_root,
+        session_dir,
+        state_root,
+        abort,
+        observation_sink,
+        null,
+    );
+}
+
+pub fn loadProvisionalGateWithLeanOptions(
+    allocator: std.mem.Allocator,
+    kg: *kg_client_mod.KgClient,
+    base: ?*const bundle_mod.LoadedActive,
+    project_root: []const u8,
+    session_dir: []const u8,
+    state_root: ?[]const u8,
+    abort: ?*const AbortSignal,
+    observation_sink: ?observation.Sink,
+    lean_opts_override: ?lean_trigger.EnsureOptions,
+) ?*ProvisionalGate {
     if (observation_sink == null) return null;
-    const config = switch (kernel.loadConfig()) {
-        .configured => |value| value,
-        else => return null, // 无 kernel 身份 = 无法裁决 = 不装临时规则
-    };
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const envelopes = collectEnvelopes(arena.allocator(), kg) catch return null;
     if (envelopes.len == 0) return null;
+    const config = switch (kernel.loadConfig()) {
+        .configured => |value| value,
+        .invalid => return null,
+        .missing => blk: {
+            const explicit_state: []const u8 = if (state_root) |sr| sr else "";
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var opts = lean_opts_override orelse lean_trigger.EnsureOptions{
+                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                .state_root = explicit_state,
+                .abort = abort,
+            };
+            if (opts.state_root.len == 0) opts.state_root = explicit_state;
+            if (opts.state_root.len == 0) {
+                log.warn("self-evolution", "state_root unavailable for provisional gate lean download", .{});
+                return null;
+            }
+            if (opts.abort == null) opts.abort = abort;
+            var threaded = platform_signal.threadedIo(allocator, .{});
+            defer threaded.deinit();
+            _ = lean_trigger.ensureProjectKernel(allocator, threaded.io(), opts) catch |err| {
+                log.warn("self-evolution", "lean kernel unavailable for provisional gate: {s}", .{@errorName(err)});
+                return null;
+            };
+            break :blk switch (kernel.loadConfig()) {
+                .configured => |value| value,
+                else => return null,
+            };
+        },
+    };
     const project_sha = if (base) |b| b.project_sha256 else bundle_mod.projectIdentity(project_root);
     const active = buildMergedActive(
         allocator,
@@ -728,6 +780,9 @@ pub const EndOfRunDeps = struct {
     session_dir: []const u8,
     project_root: []const u8,
     state_root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    legacy_root: ?[]const u8 = null,
+    lean_opts_override: ?lean_trigger.EnsureOptions = null,
     provider: provider_mod.Provider,
     /// actor provider 的身份串(base_url+model 即可);author 身份由它
     /// 加角色后缀派生——这是防同角色误配的辨识,不是端点来源证明。
@@ -802,23 +857,40 @@ fn finish(
     return outcome;
 }
 
-pub fn resolveRulesDir(
-    allocator: std.mem.Allocator,
-    session_dir: []const u8,
-    state_root_opt: ?[]const u8,
-    project_root: []const u8,
-) ![]u8 {
-    if (try activation_mod.resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root)) |active_dir| {
-        return active_dir;
+pub const RulesTarget = struct {
+    directory: []u8,
+    identity_root: []u8,
+
+    pub fn deinit(self: *RulesTarget, allocator: std.mem.Allocator) void {
+        allocator.free(self.directory);
+        allocator.free(self.identity_root);
+        self.* = undefined;
     }
-    if (state_root_opt) |state_root| {
-        if (state_root.len > 0 and project_root.len > 0) {
-            const hash = try transcript_mod.sessionCwdHash(allocator, project_root);
-            return std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+};
+
+pub fn resolveRulesDir(allocator: std.mem.Allocator, lookup: activation_mod.RulesLookup) !RulesTarget {
+    var found = try activation_mod.lookupActiveRules(allocator, lookup);
+    switch (found) {
+        .found => |rules| {
+            if (rules.shadowed) |other| allocator.free(other);
+            return .{ .directory = rules.directory, .identity_root = rules.identity_root };
+        },
+        .unavailable => {
+            found.deinit(allocator);
+            return error.ProjectRulesLookupUnavailable;
+        },
+        .none => {},
+    }
+    const identity_root = try allocator.dupe(u8, lookup.project_root);
+    errdefer allocator.free(identity_root);
+    if (lookup.state_root) |state_root| {
+        if (state_root.len > 0 and lookup.project_root.len > 0) {
+            const hash = try transcript_mod.sessionCwdHash(allocator, lookup.project_root);
+            return .{ .directory = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] }), .identity_root = identity_root };
         }
     }
-    const rules_root = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
-    return std.fmt.allocPrint(allocator, "{s}/project-rules", .{rules_root});
+    const rules_root = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
+    return .{ .directory = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{rules_root}), .identity_root = identity_root };
 }
 
 pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
@@ -843,14 +915,45 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
         .{deps.run_binding.run_id.asSlice()},
     ) catch return finish(allocator, deps, .degraded, "unspecified");
 
-    const rules_dir = resolveRulesDir(allocator, deps.session_dir, deps.state_root, deps.project_root) catch
+    var rules_target = resolveRulesDir(allocator, .{
+        .session_dir = deps.session_dir,
+        .state_root = deps.state_root,
+        .project_root = deps.project_root,
+        .cwd = deps.cwd orelse deps.project_root,
+        .legacy_root = deps.legacy_root,
+    }) catch
         return finish(allocator, deps, .degraded, "unspecified");
-    defer allocator.free(rules_dir);
+    defer rules_target.deinit(allocator);
+    const rules_dir = rules_target.directory;
+    const identity_root = rules_target.identity_root;
 
     var source = evolution.KgClientSource.init(deps.kg);
     const kernel_config: ?kernel.Config = switch (kernel.loadConfig()) {
         .configured => |value| value,
-        else => null,
+        .invalid => null,
+        .missing => blk: {
+            if (!bundle_mod.hasActive(rules_dir)) break :blk null;
+            const explicit_state: []const u8 = if (deps.state_root) |sr| sr else "";
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var opts = deps.lean_opts_override orelse lean_trigger.EnsureOptions{
+                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                .state_root = explicit_state,
+                .abort = deps.abort,
+            };
+            if (opts.state_root.len == 0) opts.state_root = explicit_state;
+            if (opts.state_root.len == 0) break :blk null;
+            if (opts.abort == null) opts.abort = deps.abort;
+            var threaded = platform_signal.threadedIo(allocator, .{});
+            defer threaded.deinit();
+            _ = lean_trigger.ensureForResolvedRules(allocator, threaded.io(), rules_dir, opts) catch |err| {
+                log.warn("self-evolution", "lean kernel unavailable for endOfRun: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+            break :blk switch (kernel.loadConfig()) {
+                .configured => |value| value,
+                else => null,
+            };
+        },
     };
 
     // 防泄漏框架的臂内实例化:生成窗 = 本 Run 的认证 journal 区间
@@ -866,7 +969,7 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     var generation = projection.deriveRunObservationEvidence(
         allocator,
         deps.session_dir,
-        bundle_mod.projectIdentity(deps.project_root),
+        bundle_mod.projectIdentity(identity_root),
         deps.run_binding,
         observation.sha256Hex(gen_member_seed),
     ) catch |err| {
@@ -929,7 +1032,7 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     for (triggers) |trigger| {
         prepared = evolution.prepare(allocator, .{
             .session_dir = deps.session_dir,
-            .project_root = deps.project_root,
+            .project_root = identity_root,
             .project_rules_dir = rules_dir,
             .ontology_source = source.source(),
             .kernel_config = kernel_config,
@@ -1333,9 +1436,9 @@ test "resolveRulesDir prefers state_root over separate sessions_root" {
     const expected_state_rules = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
     defer a.free(expected_state_rules);
 
-    const no_active_dir = try resolveRulesDir(a, session_dir, state_root, project_root);
-    defer a.free(no_active_dir);
-    try std.testing.expectEqualStrings(expected_state_rules, no_active_dir);
+    var no_active_dir = try resolveRulesDir(a, .{ .session_dir = session_dir, .state_root = state_root, .project_root = project_root, .cwd = project_root, .legacy_root = null });
+    defer no_active_dir.deinit(a);
+    try std.testing.expectEqualStrings(expected_state_rules, no_active_dir.directory);
 
     const pfs = @import("platform").fs;
     const stale_session_rules = try std.fmt.allocPrint(a, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?});
@@ -1360,11 +1463,11 @@ test "resolveRulesDir prefers state_root over separate sessions_root" {
         try std.testing.expect(pfs.writeAll(fd, "{}\n"));
     }
 
-    const with_both = try resolveRulesDir(a, session_dir, state_root, project_root);
-    defer a.free(with_both);
-    try std.testing.expectEqualStrings(expected_state_rules, with_both);
+    var with_both = try resolveRulesDir(a, .{ .session_dir = session_dir, .state_root = state_root, .project_root = project_root, .cwd = project_root, .legacy_root = null });
+    defer with_both.deinit(a);
+    try std.testing.expectEqualStrings(expected_state_rules, with_both.directory);
 
-    const fallback = try resolveRulesDir(a, session_dir, null, project_root);
-    defer a.free(fallback);
-    try std.testing.expectEqualStrings(stale_session_rules, fallback);
+    var fallback = try resolveRulesDir(a, .{ .session_dir = session_dir, .state_root = null, .project_root = project_root, .cwd = project_root, .legacy_root = null });
+    defer fallback.deinit(a);
+    try std.testing.expectEqualStrings(stale_session_rules, fallback.directory);
 }

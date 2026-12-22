@@ -310,14 +310,7 @@ test "L2 RunControl with no active bundle has zero operational observer artifact
     defer allocator.free(session_dir);
     try cc.util_fs.mkdirParents(session_dir);
     const sid = cc.session_id.SessionId.fromSlice("1123456789abcdef01234567").?;
-    const control = try cc.project_rule_activation.RunControl.init(
-        allocator,
-        session_dir,
-        sid,
-        root,
-        null,
-        null,
-    );
+    const control = try cc.project_rule_activation.RunControl.initWithOptions(allocator, session_dir, sid, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = null, .report = null });
     defer control.deinit();
     try control.finishRun("end_turn");
     try std.testing.expect(control.operationalObservationId() == null);

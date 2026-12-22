@@ -44,7 +44,7 @@ test "L2 auto-compact request: summary enters next request without compact promp
     if (conv.compact_summary) |s| {
         const content = try a.alloc(cc.types_mod.ApiContent, 1);
         content[0] = .{ .text = s };
-        try api_messages.append(a, .{ .role = .assistant, .content = content });
+        try api_messages.append(a, .{ .role = .user, .content = content });
     }
     for (conv.activeMessages()) |m| {
         const content = try a.alloc(cc.types_mod.ApiContent, m.blocks.len);
