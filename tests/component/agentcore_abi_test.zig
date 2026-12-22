@@ -31795,32 +31795,86 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     try std.testing.expectEqual(@as(usize, 1), probe.idle_done);
 }
 
+const BackgroundJobGate = struct {
+    path: [:0]u8,
+    opened: bool = false,
+
+    fn init(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !BackgroundJobGate {
+        const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+        errdefer gpa.free(path);
+        if (pfs.makeFifo(path.ptr, 0o600) != 0) return error.MakeFifoFailed;
+        return .{ .path = path };
+    }
+
+    fn deinit(self: *BackgroundJobGate, gpa: std.mem.Allocator) void {
+        gpa.free(self.path);
+    }
+
+    fn open(self: *BackgroundJobGate) !void {
+        if (self.opened) return;
+        const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY }, 0);
+        if (fd < 0) return error.OpenFifoFailed;
+        defer pfs.close(fd);
+        if (!pfs.writeAll(fd, "\n")) return error.WriteFifoFailed;
+        self.opened = true;
+    }
+
+    fn openWhileRunWaits(raw: ?*anyopaque, _: ?*const wire.RunContextV1) callconv(.c) u32 {
+        const self: *BackgroundJobGate = @ptrCast(@alignCast(raw.?));
+        self.open() catch return 2;
+        return 0;
+    }
+};
+
 test "L2 run policy: background_job_notifications makes the Run wait for a background shell job and tells the model it ended; off, the Run ends at once" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const bash_bg = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 0.3; printf finished\\\",\\\"run_in_background\\\":true}");
-    const bodies = [_][]const u8{ bash_bg, FINAL_SSE, bash_bg, FINAL_SSE, FINAL_SSE };
+    const first_job = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"read line < first.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const second_job = teamToolSse("b2", "Bash", "{\\\"command\\\":\\\"read line < second.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const bodies = [_][]const u8{ first_job, FINAL_SSE, second_job, FINAL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
+    var first_gate = try BackgroundJobGate.init(a, fixture.settings.root, "first.gate");
+    defer first_gate.deinit(a);
+    var second_gate = try BackgroundJobGate.init(a, fixture.settings.root, "second.gate");
+    defer second_gate.deinit(a);
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
-    const callbacks = eventCallbacks(null, acceptEvent);
+    var callbacks = eventCallbacks(&second_gate, acceptEvent);
+    callbacks.on_pending_input = BackgroundJobGate.openWhileRunWaits;
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
 
     _ = try host.run("start it");
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const started = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    try std.testing.expectEqualStrings("running", started.get("shell").?.array.items[0].object.get("status").?.string);
+    try std.testing.expect(!second_gate.opened);
+
+    try first_gate.open();
+    const deadline = core.util_time.nowMs() + 3000;
+    while (true) {
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        if (!std.mem.eql(u8, jobs.get("shell").?.array.items[0].object.get("status").?.string, "running")) break;
+        if (core.util_time.nowMs() >= deadline) return error.BackgroundJobDidNotFinish;
+        core.util_time.sleepMs(10);
+    }
 
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
     const waited = try host.run("start it and wait");
     try std.testing.expectEqual(wire.STOP_END_TURN, waited.stop_reason_code);
+    try std.testing.expect(second_gate.opened);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
-    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
+    const tag = "<task-notification>";
+    const before = std.mem.count(u8, try requestBody(server, 1), tag);
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 2), tag));
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 3), tag));
+    try std.testing.expectEqual(before + 2, std.mem.count(u8, try requestBody(server, 4), tag));
 }
 
 test "L2 jobs: describe stays readable while a background shell runs and checkpoint export stays busy" {
