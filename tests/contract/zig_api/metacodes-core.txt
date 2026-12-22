@@ -8376,7 +8376,12 @@ metacodes-core.api_stream.StopReason.max_tokens
 metacodes-core.api_stream.StopReason.stop_sequence
 metacodes-core.api_stream.StopReason.pause_turn
 metacodes-core.api_stream.StopReason.refusal
+metacodes-core.api_stream.StopReason.content_filtered
+metacodes-core.api_stream.StopReason.context_window_exceeded
+metacodes-core.api_stream.StopReason.malformed_tool_call
+metacodes-core.api_stream.StopReason.cancelled
 metacodes-core.api_stream.StopReason.fromStr: fn fromStr(s: []const u8) StopReason
+metacodes-core.api_stream.StopReason.isAbnormalTerminal: fn isAbnormalTerminal(self: StopReason) bool
 metacodes-core.api_stream.StreamEvent = metacodes-core.client.StreamEvent
 metacodes-core.api_stream.ToolCallResult = metacodes-core.client.ToolCallResult
 metacodes-core.api_stream.ApiResponse = metacodes-core.client.ApiResponse
@@ -8575,6 +8580,8 @@ metacodes-core.api_model_error.isOverloaded: fn isOverloaded(payload: []const u8
 metacodes-core.api_model_error.responseRetryAfterMs: fn responseRetryAfterMs() ?u64
 metacodes-core.api_model_error.noteTransportFailure: fn noteTransportFailure(category: Category, retry: Retry, message: []const u8) void
 metacodes-core.api_model_error.noteStreamFailure: fn noteStreamFailure(category: Category, retry: Retry, message: []const u8) void
+metacodes-core.api_model_error.noteAbnormalStop: fn noteAbnormalStop(category: Category, code: []const u8, message: []const u8) void
+metacodes-core.api_model_error.ensureAbnormalStop: fn ensureAbnormalStop(category: Category, code: []const u8, message: []const u8) void
 metacodes-core.api_model_error.noteContextWindowUnrecovered: fn noteContextWindowUnrecovered(message: []const u8) void
 metacodes-core.api_model_error.noteRequestError: fn noteRequestError(err: anyerror) void
 metacodes-core.api_model_error.noteStreamReadError: fn noteStreamReadError(err: anyerror) void

@@ -273,6 +273,11 @@ pub fn summarizeAbortableWithGate(
         }
     }
     if (abort.isAborted()) return error.Aborted;
+    const stop_reason = stream.stopReason();
+    if (stop_reason != .end_turn and stop_reason != .stop_sequence and stop_reason != .unknown) {
+        log.warn("compact", "summary stream stopped with non-completion reason={s} (falling back to keep-recent)", .{@tagName(stop_reason)});
+        return null;
+    }
     if (text.items.len == 0) return null;
     return applySummaryPrefix(allocator, text.items) catch return null;
 }

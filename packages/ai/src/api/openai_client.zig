@@ -694,6 +694,8 @@ const OpenAIStream = struct {
     /// (服务端漏发任一个都不能丢推理状态),靠键去重保证只回传一次。
     /// 键 = item 的 `id`;无 id 时退化为 item 全文。
     reasoning_keys: std.ArrayList([]u8) = .empty,
+    refusal_buf: std.ArrayList(u8) = .empty,
+    saw_refusal: bool = false,
 
     fn handle(self: *OpenAIStream) StreamHandle {
         return .{ .ctx = @ptrCast(self), .image_placeholder_ids = self.image_placeholder_ids, .nextFn = &hNext, .deinitFn = &hDeinit, .stopReasonFn = &hStop, .requestIdFn = &hRid, .serverRequestIdFn = &hServerRid, .httpStatusFn = &hHttpStatus, .retryAttemptFn = &hRetryAttempt, .toolCallStartedFn = &hToolCallStarted };
@@ -763,6 +765,7 @@ const OpenAIStream = struct {
         self.content_q.deinit(self.allocator);
         for (self.reasoning_keys.items) |key| self.allocator.free(key);
         self.reasoning_keys.deinit(self.allocator);
+        self.refusal_buf.deinit(self.allocator);
         self.line_overflow.deinit(self.allocator);
     }
 
@@ -926,15 +929,34 @@ const OpenAIStream = struct {
         return try self.parseChatDelta(data);
     }
 
-    /// chat chunk 的内容侧:finish_reason、content、reasoning(方言)、tool_calls 增量。
+    /// chat chunk 的内容侧:finish_reason、refusal、content、reasoning(方言)、tool_calls 增量。
     /// 返回至多一个内容事件(text/thinking),或 null(无可 emit 内容 / 增量累积中)。
     fn parseChatDelta(self: *OpenAIStream, data: []const u8) !?StreamEvent {
+        if (chatFirstChoiceDelta(data)) |delta_obj| {
+            if (util_json.topLevelStringField(delta_obj, "refusal")) |raw_refusal| {
+                const unescaped = try util_json.unescapeString(raw_refusal, self.allocator);
+                defer self.allocator.free(unescaped);
+                if (unescaped.len > 0) {
+                    self.saw_refusal = true;
+                    try self.refusal_buf.appendSlice(self.allocator, unescaped);
+                }
+            }
+        }
         // finish_reason → StopReason(末 chunk)。
-        if (util_json.extractStringField(data, "finish_reason")) |fr| {
+        if (chatFirstChoiceFinishReason(data) orelse util_json.extractStringField(data, "finish_reason")) |fr| {
             // 空串与 null 同义:部分兼容端在中间块里发 `"finish_reason":""`,它不是停止报告。
             if (fr.len > 0 and !std.mem.eql(u8, fr, "null")) {
-                self.last_stop = mapFinish(fr);
+                var mapped = mapFinish(fr);
+                if (self.saw_refusal and mapped == .end_turn and !self.tc_active) mapped = .refusal;
+                self.last_stop = mapped;
                 self.stop_reported = true;
+                if (mapped.isAbnormalTerminal()) {
+                    model_error.noteAbnormalStop(
+                        .unknown,
+                        if (mapped == .refusal) "refusal" else fr,
+                        self.refusal_buf.items,
+                    );
+                }
             }
         }
         // delta.content → text。OpenAI: {"choices":[{"delta":{"content":"hi"},...}]}
@@ -1100,19 +1122,72 @@ const OpenAIStream = struct {
             }
             return null;
         }
+        if (std.mem.eql(u8, ev_type, "response.refusal.delta")) {
+            if (util_json.topLevelStringField(data, "delta")) |raw_delta| {
+                const text = try util_json.unescapeString(raw_delta, self.allocator);
+                defer self.allocator.free(text);
+                self.saw_refusal = true;
+                if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+            }
+            return null;
+        }
+        if (std.mem.eql(u8, ev_type, "response.refusal.done")) {
+            self.saw_refusal = true;
+            if (self.refusal_buf.items.len == 0) {
+                if (util_json.topLevelStringField(data, "refusal")) |raw_ref| {
+                    const text = try util_json.unescapeString(raw_ref, self.allocator);
+                    defer self.allocator.free(text);
+                    if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+                }
+            }
+            return null;
+        }
         // 正常终止:usage + stop 归一 + flush tool_call 槽 + 排队 done(Responses 无 [DONE] 行)。
         if (std.mem.eql(u8, ev_type, "response.completed")) {
-            self.last_stop = if (self.tc_active) .tool_use else .end_turn;
+            if (!self.saw_refusal) try self.captureTerminalResponsesRefusal(data);
+            if (self.saw_refusal and !self.tc_active) {
+                self.last_stop = .refusal;
+                model_error.noteAbnormalStop(.unknown, "refusal", self.refusal_buf.items);
+            } else {
+                self.last_stop = if (self.tc_active) .tool_use else .end_turn;
+            }
             self.stop_reported = true;
             return self.finishResponsesTerminal(data);
         }
-        // 截断终止:incomplete_details.reason=max_output_tokens → .max_tokens,其余 .unknown。
+        // 截断或受限终止:按结构读 `response.incomplete_details.reason`,避免被回显的 tools schema
+        // 里的 `"reason"` 属性名遮蔽。
         if (std.mem.eql(u8, ev_type, "response.incomplete")) {
-            self.last_stop = if (util_json.extractStringField(data, "reason")) |reason|
-                (if (std.mem.eql(u8, reason, "max_output_tokens")) StopReason.max_tokens else .unknown)
-            else
-                .unknown;
+            if (!self.saw_refusal) try self.captureTerminalResponsesRefusal(data);
+            const reason = responsesIncompleteReason(data);
+            if (reason) |r| {
+                if (std.mem.eql(u8, r, "max_output_tokens")) {
+                    self.last_stop = .max_tokens;
+                } else if (std.mem.eql(u8, r, "content_filter")) {
+                    self.last_stop = .content_filtered;
+                    model_error.noteAbnormalStop(.unknown, r, self.refusal_buf.items);
+                } else if (std.mem.eql(u8, r, "max_input_tokens") or
+                    std.mem.eql(u8, r, "context_window_exceeded") or
+                    std.mem.eql(u8, r, "model_context_window_exceeded"))
+                {
+                    self.last_stop = .context_window_exceeded;
+                    model_error.noteAbnormalStop(.context_window, r, "");
+                } else if (std.mem.eql(u8, r, "pause_turn")) {
+                    self.last_stop = .pause_turn;
+                    model_error.noteAbnormalStop(.unknown, r, "");
+                } else {
+                    self.last_stop = .refusal;
+                    model_error.noteAbnormalStop(.unknown, r, self.refusal_buf.items);
+                }
+            } else {
+                self.last_stop = .unknown;
+            }
             self.stop_reported = true;
+            return self.finishResponsesTerminal(data);
+        }
+        if (std.mem.eql(u8, ev_type, "response.cancelled")) {
+            self.last_stop = .cancelled;
+            self.stop_reported = true;
+            model_error.noteAbnormalStop(.unknown, "cancelled", "The response was cancelled by the provider.");
             return self.finishResponsesTerminal(data);
         }
         // 失败终止(response.failed)/流级 error 事件:服务端声明的失败 → ApiError(不是断连,
@@ -1256,6 +1331,10 @@ const OpenAIStream = struct {
 
     fn finishFlush(self: *OpenAIStream) ?StreamEvent {
         if (!self.flushed) {
+            if (self.saw_refusal and self.last_stop == .end_turn and !self.tc_active) {
+                self.last_stop = .refusal;
+                model_error.noteAbnormalStop(.unknown, "refusal", self.refusal_buf.items);
+            }
             if (self.usage_reports.finish()) |u| {
                 self.flush_q.append(self.allocator, StreamEvent{ .usage = u }) catch {};
             }
@@ -1268,6 +1347,30 @@ const OpenAIStream = struct {
             return ev;
         }
         return null;
+    }
+
+    fn captureTerminalResponsesRefusal(self: *OpenAIStream, data: []const u8) !void {
+        const response = util_json.topLevelObjectField(data, "response") orelse return;
+        const output = util_json.topLevelField(response, "output") orelse return;
+        if (output.len == 0 or output[0] != '[') return;
+        var item_it = ElemIter{ .s = output[1 .. output.len - 1] };
+        while (item_it.next()) |item| {
+            const content = util_json.topLevelField(item, "content") orelse continue;
+            if (content.len == 0 or content[0] != '[') continue;
+            var part_it = ElemIter{ .s = content[1 .. content.len - 1] };
+            while (part_it.next()) |part| {
+                const ptype = util_json.topLevelStringField(part, "type") orelse continue;
+                if (!std.mem.eql(u8, ptype, "refusal")) continue;
+                self.saw_refusal = true;
+                if (self.refusal_buf.items.len == 0) {
+                    if (util_json.topLevelStringField(part, "refusal")) |raw_ref| {
+                        const text = try util_json.unescapeString(raw_ref, self.allocator);
+                        defer self.allocator.free(text);
+                        if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+                    }
+                }
+            }
+        }
     }
 };
 
@@ -1467,10 +1570,40 @@ const ElemIter = struct {
     }
 };
 
+fn chatFirstChoiceObject(data: []const u8) ?[]const u8 {
+    const choices = util_json.topLevelField(data, "choices") orelse return null;
+    if (choices.len == 0 or choices[0] != '[') return null;
+    var it = ElemIter{ .s = choices[1..choices.len -| 1] };
+    return it.next();
+}
+
+fn chatFirstChoiceDelta(data: []const u8) ?[]const u8 {
+    const choice = chatFirstChoiceObject(data) orelse return null;
+    return util_json.topLevelObjectField(choice, "delta");
+}
+
+fn chatFirstChoiceFinishReason(data: []const u8) ?[]const u8 {
+    const choice = chatFirstChoiceObject(data) orelse return null;
+    return util_json.topLevelStringField(choice, "finish_reason");
+}
+
+fn responsesIncompleteReason(data: []const u8) ?[]const u8 {
+    if (util_json.topLevelObjectField(data, "response")) |response| {
+        if (util_json.topLevelObjectField(response, "incomplete_details")) |details| {
+            if (util_json.topLevelStringField(details, "reason")) |r| return r;
+        }
+    }
+    if (util_json.topLevelObjectField(data, "incomplete_details")) |details| {
+        if (util_json.topLevelStringField(details, "reason")) |r| return r;
+    }
+    return null;
+}
+
 fn mapFinish(fr: []const u8) StopReason {
     if (std.mem.eql(u8, fr, "stop")) return .end_turn;
-    if (std.mem.eql(u8, fr, "tool_calls")) return .tool_use;
+    if (std.mem.eql(u8, fr, "tool_calls") or std.mem.eql(u8, fr, "function_call")) return .tool_use;
     if (std.mem.eql(u8, fr, "length")) return .max_tokens;
+    if (std.mem.eql(u8, fr, "content_filter")) return .content_filtered;
     return .unknown;
 }
 
@@ -3344,11 +3477,83 @@ test "issue #269 chat: an empty finish_reason on an intermediate chunk is not a 
 
 test "issue #269 chat: an unrecognized finish_reason still counts as reported" {
     const a = std.testing.allocator;
-    var got = try replaySse(a, "m", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"content_filter\"}]}\n\n" ++
+    var got = try replaySse(a, "m", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":\"future_finish_reason\"}]}\n\n" ++
         "data: [DONE]\n\n");
     defer got.deinit(a);
     try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .text, .done }, got.kinds.items);
     try std.testing.expectEqual(StopReason.unknown, got.stop);
+}
+
+test "OpenAI Chat and Responses classify content_filter, refusal, and cancelled as abnormal stops (#1731)" {
+    const a = std.testing.allocator;
+
+    // 1. Chat finish_reason: content_filter
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.content_filtered, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("content_filter", detail.view().code.?);
+    }
+
+    // 2. Chat delta.refusal with finish_reason: stop
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"Cannot help with that.\"},\"finish_reason\":null}]}\n\n" ++
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.refusal, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("refusal", detail.view().code.?);
+        try std.testing.expectEqualStrings("Cannot help with that.", detail.view().message);
+    }
+
+    // 3. Responses response.incomplete(content_filter) & echoed tool schema "reason" does NOT shadow max_output_tokens
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r1\",\"tools\":[{\"type\":\"function\",\"name\":\"t\",\"parameters\":{\"properties\":{\"reason\":{\"type\":\"string\"}}}}],\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.content_filtered, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("content_filter", detail.view().code.?);
+    }
+    {
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r2\",\"tools\":[{\"type\":\"function\",\"name\":\"t\",\"parameters\":{\"properties\":{\"reason\":{\"type\":\"string\"}}}}],\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.max_tokens, got.stop);
+    }
+
+    // 4. Responses response.refusal.delta + response.completed & response.cancelled
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Policy refusal.\"}\n\n" ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r3\",\"status\":\"completed\"}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.refusal, got.stop);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings("Policy refusal.", detail.view().message);
+    }
+    {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.cancelled\",\"response\":{\"id\":\"r4\",\"status\":\"cancelled\"}}\n\n");
+        defer got.deinit(a);
+        try std.testing.expectEqual(StopReason.cancelled, got.stop);
+    }
 }
 
 test "issue #269 Responses: EOF without response.completed/incomplete is StreamIncomplete" {

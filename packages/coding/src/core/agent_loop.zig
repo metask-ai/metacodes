@@ -4252,6 +4252,30 @@ const TurnDriver = struct {
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
 
+            if (turn_stop_reason.isAbnormalTerminal()) {
+                settleCandidate(
+                    opts.response_observer,
+                    &candidate_open,
+                    candidate,
+                    .{ .discarded = .stream_error },
+                );
+                // 非正常协议终止(refusal/content_filtered/pause_turn/context_window_exceeded
+                // /malformed_tool_call/cancelled):已流出字节只是未完成残片 → partial(不进 final
+                // text),绝不 commit 进 Conversation 污染后续轮次,也不触发后置宿主门控(#1731)。
+                output_channel.close(.partial, assistant_text.items);
+                prefetch.joinAll();
+                draft.clear();
+                visible_model_text_bytes = 0;
+                model_error.ensureAbnormalStop(
+                    if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
+                    if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
+                    "",
+                );
+                log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, assistant_text.items.len });
+                backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+            }
+
             break :request_recovery;
         }
         const rid = rid_for_turn;
@@ -10675,5 +10699,142 @@ test "buildApiMessages keeps leading user role and assistant thinking-first orde
         try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
         try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
         try std.testing.expect(api.items[1].content[0] == .thinking);
+    }
+}
+
+test "issue #1731: abnormal provider stop reasons end as api_error with modelError, partial segment, and unpoisoned history" {
+    const a = std.testing.allocator;
+    const AbnormalFake = struct {
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        stop_reason: api_stream.StopReason,
+        upstream_code: []const u8,
+        sends: u32 = 0,
+        step: u8 = 0,
+        rid: log.RequestId = undefined,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            defer self.step += 1;
+            if (self.text.len > 0 and self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, self.text) };
+            }
+            model_error.noteAbnormalStop(
+                if (self.stop_reason == .context_window_exceeded) .context_window else .unknown,
+                self.upstream_code,
+                "",
+            );
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            return state(ctx).stop_reason;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return state(ctx).rid;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            const self = state(ctx);
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            model_error.noteResponseHead(200, "req_1731", null, "");
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "abnormal-stop-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    for ([_]struct { reason: api_stream.StopReason, code: []const u8, expected_cat: model_error.Category }{
+        .{ .reason = .refusal, .code = "refusal", .expected_cat = .unknown },
+        .{ .reason = .pause_turn, .code = "pause_turn", .expected_cat = .unknown },
+        .{ .reason = .content_filtered, .code = "SAFETY", .expected_cat = .unknown },
+        .{ .reason = .malformed_tool_call, .code = "MALFORMED_FUNCTION_CALL", .expected_cat = .unknown },
+        .{ .reason = .cancelled, .code = "cancelled", .expected_cat = .unknown },
+        .{ .reason = .context_window_exceeded, .code = "model_context_window_exceeded", .expected_cat = .context_window },
+    }) |case| {
+        for ([_][]const u8{ "", "Let me explain " }) |partial_text| {
+            var conversation = Conversation.init(a);
+            defer conversation.deinit();
+            try conversation.appendText(.user, "hello");
+
+            var fake = AbnormalFake{
+                .allocator = a,
+                .text = partial_text,
+                .stop_reason = case.reason,
+                .upstream_code = case.code,
+            };
+            var segments = CandidateSegments{ .allocator = a };
+            defer segments.deinit();
+            var ledger = output_semantics.Ledger.init(a);
+            defer ledger.deinit();
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            var captured_err: ?model_error.Detail = null;
+
+            const result = try run(
+                &conversation,
+                fake.provider(),
+                &.{},
+                &perm,
+                .{
+                    .max_turns = 4,
+                    .colorize = false,
+                    .output_ledger = &ledger,
+                    .model_error_out = &captured_err,
+                    .requirement_ledger = true,
+                },
+                &backend,
+                a,
+            );
+
+            try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+            try std.testing.expectEqual(@as(u32, 1), fake.sends);
+            try std.testing.expectEqual(@as(u32, 1), result.turns);
+            // Partial / refused text must NOT be committed to Conversation or surfaced as finalText.
+            try std.testing.expectEqual(@as(usize, 1), conversation.len());
+            try std.testing.expect(ledger.finalText() == null);
+            try std.testing.expect(captured_err != null);
+            try std.testing.expectEqual(case.expected_cat, captured_err.?.category);
+            try std.testing.expectEqualStrings(case.code, captured_err.?.view().code.?);
+            if (partial_text.len > 0) {
+                try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, segments.dispositions.items);
+            }
+        }
     }
 }

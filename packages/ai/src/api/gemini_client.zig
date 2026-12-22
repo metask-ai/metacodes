@@ -675,9 +675,15 @@ const GeminiStream = struct {
         if (report.finish_reason) |fr| {
             self.last_stop = mapGeminiFinish(fr);
             self.stop_reported = true;
+            if (self.last_stop.isAbnormalTerminal()) {
+                model_error.noteAbnormalStop(.unknown, fr, "");
+            }
+        } else if (report.block_reason) |br| {
+            // 整条 prompt 被拒:没有候选、也就没有 finishReason,但流确实说清了它为什么停。
+            self.last_stop = .content_filtered;
+            self.stop_reported = true;
+            model_error.noteAbnormalStop(.unknown, br, "");
         }
-        // 整条 prompt 被拒:没有候选、也就没有 finishReason,但流确实说清了它为什么停。
-        if (report.blocked) self.stop_reported = true;
 
         // usageMetadata → 中立 UsageDelta(含 cachedContentTokenCount → cache_read,经 cache.zig)。
         // **关键(E 修复)**:Gemini 常把 usageMetadata 与末 content chunk(text+finishReason)合并。
@@ -781,7 +787,17 @@ fn mapGeminiFinish(fr: []const u8) StopReason {
     // complete"——同样是被截断的回答。归 unknown 会把它当完成交上去(issue #269 同类);
     // 归 max_tokens 让 agent_loop 的续写安全网接着要(不依赖 continuationToken)。
     if (std.mem.eql(u8, fr, "CONTINUATION")) return .max_tokens;
-    // 其余(SAFETY/RECITATION/MALFORMED_FUNCTION_CALL/…)是报告过的终止,只是本端不细分。
+    if (std.mem.eql(u8, fr, "SAFETY") or
+        std.mem.eql(u8, fr, "RECITATION") or
+        std.mem.eql(u8, fr, "BLOCKLIST") or
+        std.mem.eql(u8, fr, "PROHIBITED_CONTENT") or
+        std.mem.eql(u8, fr, "SPII") or
+        std.mem.eql(u8, fr, "IMAGE_SAFETY") or
+        std.mem.eql(u8, fr, "LANGUAGE")) return .content_filtered;
+    if (std.mem.eql(u8, fr, "MALFORMED_FUNCTION_CALL") or
+        std.mem.eql(u8, fr, "UNEXPECTED_TOOL_CALL") or
+        std.mem.eql(u8, fr, "TOO_MANY_TOOL_CALLS")) return .malformed_tool_call;
+    if (std.mem.eql(u8, fr, "OTHER")) return .refusal;
     return .unknown;
 }
 
@@ -804,7 +820,7 @@ fn freeToolUseStart(allocator: std.mem.Allocator, ev: StreamEvent) void {
 /// unused.")都不算:规范写明 finishReason 为空即"模型还没停"。
 const StopReport = struct {
     finish_reason: ?[]const u8 = null,
-    blocked: bool = false,
+    block_reason: ?[]const u8 = null,
 };
 
 fn stopReport(data: []const u8) StopReport {
@@ -825,7 +841,9 @@ fn stopReport(data: []const u8) StopReport {
         }
     };
     if (util_json.topLevelObjectField(data, "promptFeedback")) |feedback| {
-        if (jsonString(util_json.topLevelField(feedback, "blockReason"))) |reason| report.blocked = reason.len != 0;
+        if (jsonString(util_json.topLevelField(feedback, "blockReason"))) |reason| {
+            if (reason.len != 0) report.block_reason = reason;
+        }
     }
     return report;
 }
@@ -1764,11 +1782,48 @@ test "issue #269 Gemini: a finishReason key inside functionCall.args is not a st
 }
 
 test "issue #269 Gemini: a blocked prompt reports why it stopped without any candidate" {
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    model_error.noteResponseHead(200, null, null, "");
+
     var stop: StopReason = .unknown;
     const text = try replayGemini(std.testing.allocator, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":3}}\n\n", &stop);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("", text);
-    try std.testing.expectEqual(StopReason.unknown, stop);
+    try std.testing.expectEqual(StopReason.content_filtered, stop);
+    try std.testing.expect(capture.has_failure);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings("SAFETY", detail.view().code.?);
+}
+
+test "Gemini finishReason maps safety filters and malformed function calls to abnormal stops (#1731)" {
+    for ([_]struct { fr: []const u8, expected: StopReason }{
+        .{ .fr = "SAFETY", .expected = .content_filtered },
+        .{ .fr = "RECITATION", .expected = .content_filtered },
+        .{ .fr = "PROHIBITED_CONTENT", .expected = .content_filtered },
+        .{ .fr = "MALFORMED_FUNCTION_CALL", .expected = .malformed_tool_call },
+        .{ .fr = "UNEXPECTED_TOOL_CALL", .expected = .malformed_tool_call },
+    }) |case| {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var sse_buf: [256]u8 = undefined;
+        const sse = try std.fmt.bufPrint(
+            &sse_buf,
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"cut\"}}]}},\"finishReason\":\"{s}\"}}]}}\n\n",
+            .{case.fr},
+        );
+        var stop: StopReason = .unknown;
+        const text = try replayGemini(std.testing.allocator, sse, &stop);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(case.expected, stop);
+        try std.testing.expect(capture.has_failure);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings(case.fr, detail.view().code.?);
+    }
 }
 
 test "GeminiClient: catalog then Host declarations answer image input, Host first (issue #273)" {
