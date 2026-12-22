@@ -1365,7 +1365,8 @@ and none of its tool calls is committed or gets a result (a read-only call may
 already have been prefetched). Its `model_error` reads:
 
 - `code`: the provider's own stop identifier, verbatim (`refusal`,
-  `content_filter`, `SAFETY`, `malformed_tool_use`, ...). A refusal OpenAI sends
+  `content_filter`, `SAFETY`, `malformed_tool_use`, ...; [API.md](API.md#why-a-model-turn-failed)
+  lists every identifier recognized per protocol). A refusal OpenAI sends
   through its dedicated refusal field has no such identifier and reports
   `refusal`. An unrecognized stop identifier is accepted as a completed answer,
   except when a tool call's arguments are not valid JSON: that reports

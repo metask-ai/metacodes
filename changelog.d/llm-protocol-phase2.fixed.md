@@ -1,32 +1,20 @@
-- **A refused, filtered or otherwise abnormally stopped answer is no longer
-  shown as a finished one:** when the provider ends a response with a refusal, a
-  safety or content filter, a paused turn, a full context window, a malformed
-  tool call or output, or a cancellation, the run now ends as a model failure
-  that names the provider's own stop code. The fragment is not kept in the
-  conversation and none of its tool calls is committed. This covers Anthropic
-  Messages, OpenAI Chat Completions and Responses, Gemini and Bedrock Converse
-  ([#1731](https://github.com/metask-ai/metacodes/issues/1731),
-  [#1742](https://github.com/metask-ai/metacodes/pull/1742)).
-- The provider's explanation of a refusal is shown with that failure: the text
-  OpenAI sends in its refusal fields, which used to be dropped, Anthropic's
-  `stop_details.explanation`, and Gemini's `finishMessage` and
-  `blockReasonMessage`.
+- More of the stop codes that end an answer early are recognized: Bedrock's
+  `malformed_tool_use` and `malformed_model_output`, Mistral's `model_length`,
+  and Gemini's `MALFORMED_RESPONSE`, `MISSING_THOUGHT_SIGNATURE`, `ESCALATION`,
+  `PUP_LIMITED_DISABLED`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`,
+  `IMAGE_OTHER` and `NO_IMAGE`. They used to pass for a finished answer.
+- The explanation Anthropic (`stop_details.explanation`) or Gemini
+  (`finishMessage`, `blockReasonMessage`) sends with a refused or filtered
+  answer is shown with the failure.
 - **A tool call with broken arguments is no longer repaired and run after a stop
   reason metacodes does not know:** the run stops instead. Calls the provider
   finished normally are still repaired as before.
 - Chat endpoints that finish with `insufficient_system_resource`, `aborted` or
   `error` now count as a provider failure inside the stream, which is retried
   where a dropped stream is, instead of as a finished answer.
-- **A stream chunk that carries reasoning, text and tool calls together no
-  longer loses any of them** on OpenAI-compatible endpoints and Gemini. Gemini's
-  thought parts are shown as thinking instead of as part of the answer, and an
-  argument called `name` no longer replaces the tool's name (#1742).
-- Gemini usage now counts thinking tokens and tool-use prompt tokens, and
-  DeepSeek and Kimi no longer reject the next request after a tool call that
-  came without reasoning (#1742).
-- After compaction, requests always start with a user message, the summary is
-  separated from the next prompt, and a compaction summary cut at the output
-  token limit is kept with a note instead of being dropped (#1742).
+- The compaction summary is separated from the prompt that follows it, a restored
+  session sends it as a user message too, and a summary cut at the output token
+  limit is kept with a note instead of being dropped.
 - `WebSearch` reports a search the service refused or stopped early as
   incomplete instead of "No search results found".
 - **Emoji and other characters split between two stream chunks arrive whole**
