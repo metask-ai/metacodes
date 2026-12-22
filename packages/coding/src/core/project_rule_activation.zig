@@ -482,19 +482,69 @@ fn probeRepoRoot(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle
     if (style != .host) return .none;
     const start = if (lookup.cwd.len > 0) lookup.cwd else lookup.project_root;
     if (start.len == 0) return .none;
-    var dir = start;
-    while (dir.len > 1 and std.fs.path.isSep(dir[dir.len - 1])) dir = dir[0 .. dir.len - 1];
+    const windows_style = @import("builtin").os.tag == .windows;
+    var dir = trimRepoDir(start, windows_style);
     while (true) {
-        const git = try std.fmt.allocPrintSentinel(arena, "{s}{s}.git", .{ dir, if (std.fs.path.isSep(dir[dir.len - 1])) "" else "/" }, 0);
+        const git = try repoMarkerPath(arena, dir, windows_style);
         switch (@import("platform").fs.presence(git.ptr)) {
             .present => return .{ .found = dir },
             .unknown => return .{ .unknown = git },
             .absent => {},
         }
-        const parent = std.fs.path.dirname(dir) orelse return .none;
-        if (parent.len >= dir.len) return .none;
-        dir = parent;
+        dir = parentRepoDir(dir, windows_style) orelse return .none;
     }
+}
+
+fn isRepoSep(ch: u8, windows_style: bool) bool {
+    return ch == '/' or (windows_style and ch == '\\');
+}
+
+fn windowsVolumeLen(path: []const u8) usize {
+    var index: usize = 0;
+    if (path.len >= 4 and isRepoSep(path[0], true) and isRepoSep(path[1], true) and (path[2] == '?' or path[2] == '.') and isRepoSep(path[3], true)) {
+        index = 4;
+        if (path.len >= index + 4 and std.ascii.eqlIgnoreCase(path[index .. index + 3], "UNC") and isRepoSep(path[index + 3], true))
+            return skipWindowsComponents(path, index + 4, 2);
+    } else if (path.len >= 2 and isRepoSep(path[0], true) and isRepoSep(path[1], true)) {
+        return skipWindowsComponents(path, 2, 2);
+    }
+    if (path.len >= index + 2 and std.ascii.isAlphabetic(path[index]) and path[index + 1] == ':') return index + 2;
+    return index;
+}
+
+fn skipWindowsComponents(path: []const u8, start: usize, count: usize) usize {
+    var index = start;
+    var left = count;
+    while (left > 0) : (left -= 1) {
+        while (index < path.len and !isRepoSep(path[index], true)) index += 1;
+        if (left > 1 and index < path.len) index += 1;
+    }
+    return index;
+}
+
+fn trimRepoDir(dir: []const u8, windows_style: bool) []const u8 {
+    const floor: usize = if (windows_style) @max(windowsVolumeLen(dir), 1) else 1;
+    var end = dir.len;
+    while (end > floor and isRepoSep(dir[end - 1], windows_style)) end -= 1;
+    return dir[0..end];
+}
+
+fn repoMarkerPath(arena: std.mem.Allocator, dir: []const u8, windows_style: bool) ![:0]u8 {
+    const ends_with_sep = dir.len > 0 and isRepoSep(dir[dir.len - 1], windows_style);
+    const sep: []const u8 = if (ends_with_sep) "" else if (windows_style) "\\" else "/";
+    return std.fmt.allocPrintSentinel(arena, "{s}{s}.git", .{ dir, sep }, 0);
+}
+
+fn parentRepoDir(dir: []const u8, windows_style: bool) ?[]const u8 {
+    if (windows_style) {
+        const volume = windowsVolumeLen(dir);
+        if (dir.len <= volume) return null;
+        const parent = std.fs.path.dirnameWindows(dir) orelse return null;
+        if (parent.len < volume or parent.len >= dir.len) return null;
+        return trimRepoDir(parent, true);
+    }
+    const parent = std.fs.path.dirnamePosix(dir) orelse return null;
+    return if (parent.len < dir.len) parent else null;
 }
 
 pub fn rulesPlan(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RulesPlan {
@@ -1681,4 +1731,27 @@ test "lookupActiveRules enforces the first active rules and reports a later cand
     try std.testing.expect(found == .found);
     try std.testing.expectEqualStrings(state_rules_dir, found.found.directory);
     try std.testing.expectEqualStrings(beside, found.found.shadowed.?);
+}
+
+fn expectRepoMarkers(start: []const u8, windows_style: bool, expected: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var markers: std.ArrayList([]const u8) = .empty;
+    var dir: ?[]const u8 = trimRepoDir(start, windows_style);
+    while (dir) |current| : (dir = parentRepoDir(current, windows_style)) {
+        try markers.append(arena, try repoMarkerPath(arena, current, windows_style));
+        try std.testing.expect(markers.items.len <= expected.len);
+    }
+    try std.testing.expectEqual(expected.len, markers.items.len);
+    for (expected, markers.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "the repository-root walk spells each .git probe with the platform separator and stops at the volume root" {
+    try expectRepoMarkers("\\\\?\\C:\\repo\\sub\\", true, &.{ "\\\\?\\C:\\repo\\sub\\.git", "\\\\?\\C:\\repo\\.git", "\\\\?\\C:\\.git" });
+    try expectRepoMarkers("\\\\?\\UNC\\server\\share\\repo", true, &.{ "\\\\?\\UNC\\server\\share\\repo\\.git", "\\\\?\\UNC\\server\\share\\.git" });
+    try expectRepoMarkers("\\\\server\\share\\repo", true, &.{ "\\\\server\\share\\repo\\.git", "\\\\server\\share\\.git" });
+    try expectRepoMarkers("C:\\repo\\sub", true, &.{ "C:\\repo\\sub\\.git", "C:\\repo\\.git", "C:\\.git" });
+    try expectRepoMarkers("C:/repo", true, &.{ "C:/repo\\.git", "C:\\.git" });
+    try expectRepoMarkers("/repo/sub/", false, &.{ "/repo/sub/.git", "/repo/.git", "/.git" });
 }
