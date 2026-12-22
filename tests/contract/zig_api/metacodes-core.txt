@@ -916,6 +916,7 @@ metacodes-core.agent_session.AgentSession.session_start: i64 = 0
 metacodes-core.agent_session.AgentSession.abandoned_run_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.run_wait_sink: ?RunWaitSink = null
 metacodes-core.agent_session.AgentSession.run_refusal_notice: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.lean_prefetch: lean_trigger.Prefetcher = .{}
 metacodes-core.agent_session.AgentSession.session_zone: time_context.Zone = time_context.Zone.utc_unknown
 metacodes-core.agent_session.AgentSession.announcer: ?time_context.Announcer = null
 metacodes-core.agent_session.AgentSession.telemetry: ?telemetry_mod.RunTelemetry = null
@@ -3636,6 +3637,9 @@ metacodes-core.rule_evaluation.RevalidationSummary: struct
 metacodes-core.rule_evaluation.RevalidationSummary.replay_cases: u32
 metacodes-core.rule_evaluation.RevalidationSummary.shadow_decisions: u32
 metacodes-core.rule_evaluation.RevalidationSummary.shadow_interval_sha256: [64]u8
+metacodes-core.rule_evaluation.ensureAndRevalidateForPromotion: fn ensureAndRevalidateForPromotion( allocator: std.mem.Allocator, io: std.Io, lean_opts: lean_trigger.EnsureOptions, session_dir: []const u8, artifact_dir: []const u8, candidate_id: [64]u8, project_sha256: [64]u8, replay_evidence: lifecycle.ReplayEvidence, shadow_evidence: lifecycle.ShadowEvidence, abort: ?*const @import("abort.zig").AbortSignal, ) !RevalidationSummary
+metacodes-core.rule_evaluation.ensureAndEvaluateReplay: fn ensureAndEvaluateReplay( allocator: std.mem.Allocator, io: std.Io, lean_opts: lean_trigger.EnsureOptions, session_dir: []const u8, artifact_dir: []const u8, candidate_id: [64]u8, project_sha256: [64]u8, predecessor_receipt_id: [64]u8, evaluator_sha256: [64]u8, cases: []const ReplayCase, ) !ReplayRecorded
+metacodes-core.rule_evaluation.ensureAndEvaluateShadow: fn ensureAndEvaluateShadow( allocator: std.mem.Allocator, io: std.Io, lean_opts: lean_trigger.EnsureOptions, session_dir: []const u8, artifact_dir: []const u8, candidate_id: [64]u8, project_sha256: [64]u8, predecessor_receipt_id: [64]u8, evaluator_sha256: [64]u8, binding: journal_mod.RunBinding, decisions: []const ShadowDecision, ) !ShadowRecorded
 metacodes-core.rule_evaluation.revalidateForPromotion: fn revalidateForPromotion( allocator: std.mem.Allocator, session_dir: []const u8, artifact_dir: []const u8, candidate_id: [64]u8, project_sha256: [64]u8, replay_evidence: lifecycle.ReplayEvidence, shadow_evidence: lifecycle.ShadowEvidence, config: kernel.Config, abort: ?*const @import("abort.zig").AbortSignal, ) !RevalidationSummary
 metacodes-core.rule_evaluation.evaluateAndRecordReplay: fn evaluateAndRecordReplay( allocator: std.mem.Allocator, session_dir: []const u8, artifact_dir: []const u8, candidate_id: [64]u8, project_sha256: [64]u8, predecessor_receipt_id: [64]u8, evaluator_sha256: [64]u8, config: kernel.Config, cases: []const ReplayCase, ) !ReplayRecorded
 metacodes-core.rule_evaluation.evaluateAndRecordShadow: fn evaluateAndRecordShadow( allocator: std.mem.Allocator, session_dir: []const u8, artifact_dir: []const u8, candidate_id: [64]u8, project_sha256: [64]u8, predecessor_receipt_id: [64]u8, evaluator_sha256: [64]u8, config: kernel.Config, binding: journal_mod.RunBinding, decisions: []const ShadowDecision, ) !ShadowRecorded
@@ -3975,6 +3979,17 @@ metacodes-core.project_rule_bundle.LoadedActive.rules: []const RuleEntry
 metacodes-core.project_rule_bundle.LoadedActive.deinit: fn deinit(self: *LoadedActive) void
 metacodes-core.project_rule_bundle.projectIdentity: fn projectIdentity(project_root: []const u8) [64]u8
 metacodes-core.project_rule_bundle.hasActive: fn hasActive(directory: []const u8) bool
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput: struct
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.evidence_dir: []const u8
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.evaluation_dir: ?[]const u8 = null
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.project_rules_dir: []const u8
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.candidate_id: [64]u8
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.project_sha256: [64]u8
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.shadow_receipt_id: [64]u8
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.promoter_sha256: [64]u8
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.trusted_build_files: build_bundle.TrustedFiles
+metacodes-core.project_rule_bundle.PromoteEnsuringKernelInput.abort: ?*const @import("abort.zig").AbortSignal = null
+metacodes-core.project_rule_bundle.promoteEnsuringKernel: fn promoteEnsuringKernel( allocator: std.mem.Allocator, io: std.Io, input: PromoteEnsuringKernelInput, lean_opts: lean_trigger.EnsureOptions, ) !PromoteResult
 metacodes-core.project_rule_bundle.promote: fn promote(allocator: std.mem.Allocator, input: PromoteInput) !PromoteResult
 metacodes-core.project_rule_bundle.loadVerifiedActive: fn loadVerifiedActive( allocator: std.mem.Allocator, directory: []const u8, expected_project: [64]u8, config: kernel.Config, abort: ?*const @import("abort.zig").AbortSignal, ) !?LoadedActive
 metacodes-core.project_rule_gate: file
@@ -4038,6 +4053,8 @@ metacodes-core.project_rule_activation.RunGate.loadWithStateRoot: fn loadWithSta
 metacodes-core.project_rule_activation.RunGate.loadWithOptions: fn loadWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, options: LoadOptions, ) !?*RunGate
 metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) protocol.Gate
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
+metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
+metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
 metacodes-core.project_rule_activation.resolveActiveRulesDirectory: fn resolveActiveRulesDirectory( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, ) !?[]u8
 metacodes-core.message_repair: file
 metacodes-core.message_repair.isValidJson: fn isValidJson(data: []const u8) bool
@@ -8118,6 +8135,7 @@ metacodes-core.formal_task_audit.Facts.preserves_schema: bool
 metacodes-core.formal_task_audit.Facts.contradiction_safe: bool
 metacodes-core.formal_task_audit.Facts.reversible: bool
 metacodes-core.formal_task_audit.execute: fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8
+metacodes-core.formal_task_audit.executeWithLeanOptions: fn executeWithLeanOptions( ctx: *const ToolContext, args_json: []const u8, lean_opts: lean_trigger.EnsureOptions, ) anyerror![]u8
 metacodes-core.formal_task_audit.executeWithConfig: fn executeWithConfig( ctx: *const ToolContext, args_json: []const u8, config: runtime.Config, telemetry_override: ?[]const u8, ) anyerror![]u8
 metacodes-core.formal_task_audit.auditSnapshot: fn auditSnapshot( allocator: std.mem.Allocator, root_task_id: u64, encoded_snapshot: []const u8, config: runtime.Config, telemetry_path: ?[]const u8, abort: ?*const @import("abort.zig").AbortSignal, started_wall_ns: i128, started_monotonic_ns: i128, ) anyerror![]u8
 metacodes-core.formal_memory_migration: file

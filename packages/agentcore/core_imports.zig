@@ -18,6 +18,7 @@ pub const image_capability = @import("metacodes-ai").api.image_capability;
 pub const agent_job_registry = @import("metacodes-coding").core.agent_job_registry;
 pub const job_registry = @import("metacodes-coding").core.job_registry;
 pub const json = @import("metacodes-ai").json;
+pub const lean_trigger = @import("metacodes-coding").formal.lean_trigger;
 pub const mcp_canonical = @import("metacodes-coding").mcp.canonical;
 pub const mcp_catalog = @import("metacodes-coding").mcp.catalog;
 pub const mcp_client = @import("metacodes-coding").mcp.client;

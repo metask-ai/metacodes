@@ -124,6 +124,47 @@ pub const MCP_RECONNECT_COMMAND: &str = "/mcp reconnect";
 
 pub const MCP_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+pub use super::lean_wait::LEAN_WAIT_POLL;
+pub use super::lean_wait::constraints_enforce_project_rules;
+pub use super::lean_wait::has_active_project_rules;
+pub use super::lean_wait::lean_install_dir_active;
+pub use super::lean_wait::lean_wait_active;
+
+fn detect_prefix_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bin_dir = exe.parent()?;
+    Some(bin_dir.parent()?.to_path_buf())
+}
+
+fn spawn_lean_wait_watcher(
+    done: Arc<AtomicBool>,
+    prefix_dir: Option<PathBuf>,
+    state_dir: PathBuf,
+    workspace_root: PathBuf,
+    bridge: Arc<Bridge>,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("lean-wait-watch".into())
+        .spawn(move || {
+            let mut shown = false;
+            while !done.load(Ordering::SeqCst) && !bridge.aborting.load(Ordering::SeqCst) {
+                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir, &workspace_root);
+                if active && !shown {
+                    shown = true;
+                    (bridge.sink)(KernelMsg::LeanWait(true));
+                } else if !active && shown {
+                    shown = false;
+                    (bridge.sink)(KernelMsg::LeanWait(false));
+                }
+                std::thread::sleep(LEAN_WAIT_POLL);
+            }
+            if shown {
+                (bridge.sink)(KernelMsg::LeanWait(false));
+            }
+        })
+        .ok()
+}
+
 pub fn mcp_settled(describe: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(describe)
         .map(|v| v["configured"]["state"].as_str() != Some("connecting"))
@@ -1801,6 +1842,11 @@ impl RealKernel {
             };
             (run.skill_id, run.catalog_revision, arguments)
         });
+        let watch_lean = constraints_enforce_project_rules(&constraints)
+            && has_active_project_rules(&self.config.state_dir, &self.config.workspace_root);
+        let lean_state_dir = self.config.state_dir.clone();
+        let lean_workspace_root = self.config.workspace_root.clone();
+        let lean_prefix_dir = watch_lean.then(detect_prefix_dir).flatten();
         let max_turns = self.config.max_turns;
         let spawned = std::thread::Builder::new()
             .name(format!("agentcore-run-{run_id}"))
@@ -1818,6 +1864,18 @@ impl RealKernel {
                     (bridge.sink)(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None)));
                     return;
                 }
+                let lean_done = Arc::new(AtomicBool::new(false));
+                let lean_watcher = watch_lean
+                    .then(|| {
+                        spawn_lean_wait_watcher(
+                            lean_done.clone(),
+                            lean_prefix_dir,
+                            lean_state_dir,
+                            lean_workspace_root,
+                            bridge.clone(),
+                        )
+                    })
+                    .flatten();
                 let mut input: raw::metask_agentcore_run_input_v1 = unsafe { std::mem::zeroed() };
                 input.struct_size = size_of::<raw::metask_agentcore_run_input_v1>() as u32;
                 input.kind_code = kind;
@@ -1851,6 +1909,10 @@ impl RealKernel {
                         diagnostic.as_mut_ptr(),
                     )
                 };
+                lean_done.store(true, Ordering::SeqCst);
+                if let Some(watcher) = lean_watcher {
+                    let _ = watcher.join();
+                }
                 if let Some(describe) = describe {
                     let mut out = api.0.owned_buffer();
                     let mut error = api.0.owned_buffer();

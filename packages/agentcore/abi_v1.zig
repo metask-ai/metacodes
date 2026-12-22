@@ -2142,7 +2142,7 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -15976,6 +15976,58 @@ test "reconcileRunFailure: cleanup failure after an idle Core still closes as po
     const detail = diagnostic.ptr.?[0..@intCast(diagnostic.len)];
     try std.testing.expect(std.mem.indexOf(u8, detail, "ResourceLimit") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "CallbackFailed") == null);
+}
+
+test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const cwd = root_buffer[0..root_len];
+    const native_runtime = try core.agent_session.AgentRuntime.create(
+        std.testing.allocator,
+        .{ .builtin_tools = &.{} },
+    );
+    defer native_runtime.destroy() catch unreachable;
+    const native_session = try native_runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+    });
+    defer native_session.destroy() catch unreachable;
+    const notice_text = "Lean component is not installed and auto_download is disabled; run metacodes lean install --from <path>";
+    native_session.run_refusal_notice = try std.testing.allocator.dupe(u8, notice_text);
+
+    var fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = native_session,
+        .run_state_projector = run_state.Projector.init(std.testing.allocator),
+    };
+    defer fake.run_state_projector.deinit();
+    fake.run_state_projector.begin(30);
+    var lean_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&lean_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_CORE_ERROR,
+        fake.reconcileRunFailure(native_session.session_id, 30, wire.STATUS_CORE_ERROR, error.AutoDownloadDisabled, false, &lean_diag),
+    );
+    const lean_detail = lean_diag.ptr.?[0..@intCast(lean_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, lean_detail, "metacodes lean install") != null);
+
+    fake.run_state_projector.begin(31);
+    var oom_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&oom_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_OUT_OF_MEMORY,
+        fake.reconcileRunFailure(native_session.session_id, 31, wire.STATUS_OUT_OF_MEMORY, error.OutOfMemory, false, &oom_diag),
+    );
+    const oom_detail = oom_diag.ptr.?[0..@intCast(oom_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, oom_detail, "metacodes lean install") == null);
+    try std.testing.expect(std.mem.indexOf(u8, oom_detail, "OutOfMemory") != null);
 }
 
 test "reconcileRunFailure: a Host rejecting the poisoned terminal fails the Run with CALLBACK_FAILED (real Core session)" {

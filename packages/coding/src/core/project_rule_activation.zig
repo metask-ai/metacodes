@@ -7,6 +7,7 @@ const std = @import("std");
 const bundle = @import("project_rule_bundle.zig");
 const runtime_gate = @import("project_rule_gate.zig");
 const transcript = @import("transcript.zig");
+const lean_trigger = @import("../formal/lean_trigger.zig");
 const kernel = @import("metacodes-guard").formal.project_harness_runtime;
 const protocol = @import("../tools/project_rule_gate.zig");
 const observation = @import("metacodes-guard").tools.observation;
@@ -318,6 +319,54 @@ pub const RunGate = struct {
         allocator.destroy(self);
     }
 };
+
+pub fn prefetchActiveRules(
+    prefetcher: *lean_trigger.Prefetcher,
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    state_root_opt: ?[]const u8,
+    project_root: []const u8,
+    require_state_root: bool,
+    lean_opts: lean_trigger.EnsureOptions,
+) bool {
+    if (require_state_root) {
+        const sr = state_root_opt orelse return false;
+        if (sr.len == 0) return false;
+    }
+    const rules_dir = (resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root) catch return false) orelse return false;
+    defer allocator.free(rules_dir);
+    var opts = lean_opts;
+    if (opts.state_root.len == 0) {
+        if (state_root_opt) |sr| if (sr.len > 0) {
+            opts.state_root = sr;
+        };
+    }
+    return prefetcher.startForResolvedRules(rules_dir, opts);
+}
+
+pub fn ensureActiveRulesLean(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    session_dir: []const u8,
+    state_root_opt: ?[]const u8,
+    project_root: []const u8,
+    require_state_root: bool,
+    lean_opts: lean_trigger.EnsureOptions,
+) (error{ ProjectRulesStateRootUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult {
+    if (require_state_root) {
+        const sr = state_root_opt orelse return error.ProjectRulesStateRootUnavailable;
+        if (sr.len == 0) return error.ProjectRulesStateRootUnavailable;
+    }
+    const rules_dir = (try resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root)) orelse return .not_needed;
+    defer allocator.free(rules_dir);
+    var opts = lean_opts;
+    if (opts.state_root.len == 0) {
+        if (state_root_opt) |sr| if (sr.len > 0) {
+            opts.state_root = sr;
+        };
+    }
+    return lean_trigger.ensureForResolvedRules(allocator, io, rules_dir, opts);
+}
 
 pub fn resolveActiveRulesDirectory(
     allocator: std.mem.Allocator,
@@ -883,4 +932,154 @@ test "RunControl and RunGate load real active bundle from separate state_root an
     } }));
     try control.finishRun("end_turn");
     try std.testing.expect(control.operationalObservationId() != null);
+}
+
+test "split sessions_root and state_root finds active.json and triggers silent prefetch while missing state_root and absent rules do zero network" {
+    const net = @import("platform").net;
+    const thread = @import("platform").thread;
+    const ppaths = @import("platform").paths;
+    const archive_fixture = @import("metacodes-base").util.archive_fixture;
+    const base_version = @import("metacodes-base").version;
+    const kernel_fixtures = @import("metacodes-guard").formal.kernel_test_fixtures;
+    const lean_config = @import("../formal/lean_config.zig");
+    const lean_installer = @import("../formal/lean_installer.zig");
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    ppaths.setEnvUtf8(lean_installer.env_primary_base, null) catch {};
+    ppaths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_TIMEOUT_MS", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+        ppaths.setEnvUtf8(lean_installer.env_primary_base, null) catch {};
+        ppaths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ base, "prefix" });
+    const state_root = try std.fs.path.join(arena, &.{ base, "state" });
+    const sessions_root = try std.fs.path.join(arena, &.{ base, "sessions" });
+    const project_root = try std.fs.path.join(arena, &.{ base, "work" });
+    try @import("metacodes-base").util.fs.mkdirParents(prefix);
+    try @import("metacodes-base").util.fs.mkdirParents(state_root);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef0123456d").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project_root, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const binary_data = "activation-split-prefetch";
+    var bin_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(binary_data, &bin_digest, .{});
+    const bin_sha = std.fmt.bytesToHex(bin_digest, .lower);
+    const root_name = try std.fmt.allocPrint(arena, "metacodes-lean-kernel-{s}-test", .{base_version.semver});
+    const archive_name = try std.fmt.allocPrint(arena, "{s}.tar.gz", .{root_name});
+    const bin_member = try std.fmt.allocPrint(arena, "{s}/libexec/metacodes/{s}", .{ root_name, lean_installer.kernel_binary_name });
+    const manifest = try kernel_fixtures.leanKernelManifest(arena, &bin_sha, binary_data.len);
+    const receipt = try kernel_fixtures.leanKernelBuildReceipt(arena, manifest, &bin_sha);
+    const archive_bytes = try archive_fixture.tarGz(arena, &.{
+        .{ .name = try std.fmt.allocPrint(arena, "{s}/", .{root_name}), .kind = .directory },
+        .{ .name = try std.fmt.allocPrint(arena, "{s}/libexec/", .{root_name}), .kind = .directory },
+        .{ .name = try std.fmt.allocPrint(arena, "{s}/libexec/metacodes/", .{root_name}), .kind = .directory },
+        .{ .name = bin_member, .kind = .executable, .data = binary_data },
+        .{ .name = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{bin_member}), .data = manifest },
+        .{ .name = try std.fmt.allocPrint(arena, "{s}.build-receipt.json", .{bin_member}), .data = receipt },
+    });
+    var arch_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(archive_bytes, &arch_digest, .{});
+    const pin = lean_installer.Pin{
+        .version = base_version.semver,
+        .binary_sha256 = bin_sha,
+        .binary_bytes = binary_data.len,
+        .archive = .{
+            .name = archive_name,
+            .sha256 = std.fmt.bytesToHex(arch_digest, .lower),
+            .bytes = archive_bytes.len,
+        },
+    };
+
+    const Server = struct {
+        listener: net.Listener,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        bytes: []const u8,
+        handle: ?std.Thread = null,
+        fn serve(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const conn = net.acceptConn(self.listener.sock) orelse continue;
+                defer net.closeSocket(conn);
+                if (self.stop.load(.acquire)) return;
+                net.setRecvTimeoutMs(conn, 2000);
+                var req_buf: [2048]u8 = undefined;
+                if (net.recv(conn, &req_buf) <= 0) continue;
+                _ = self.requests.fetchAdd(1, .monotonic);
+                var hdr_buf: [256]u8 = undefined;
+                const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{self.bytes.len}) catch return;
+                var off: usize = 0;
+                while (off < hdr.len) {
+                    const n = net.send(conn, hdr[off..]);
+                    if (n <= 0) return;
+                    off += @intCast(n);
+                }
+                off = 0;
+                while (off < self.bytes.len) {
+                    const n = net.send(conn, self.bytes[off..]);
+                    if (n <= 0) return;
+                    off += @intCast(n);
+                }
+            }
+        }
+        fn deinit(self: *@This()) void {
+            self.stop.store(true, .release);
+            if (net.connectLoopback(self.listener.port)) |s| net.closeSocket(s) else |_| {}
+            if (self.handle) |t| t.join();
+            net.closeSocket(self.listener.sock);
+        }
+    };
+    var server = Server{ .listener = try net.listenLoopback(0, 16), .bytes = archive_bytes };
+    server.handle = try thread.spawn(.waiter, Server.serve, .{&server});
+    defer server.deinit();
+    const base_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    const opts = lean_trigger.EnsureOptions{
+        .prefix_dir = prefix,
+        .state_root = state_root,
+        .pin_override = pin,
+        .primary_base_override = base_url,
+        .fallback_base_override = base_url,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    };
+
+    var prefetcher = lean_trigger.Prefetcher{};
+    defer prefetcher.deinit();
+
+    try std.testing.expect(!prefetchActiveRules(&prefetcher, std.testing.allocator, session_dir, state_root, project_root, true, opts));
+    try std.testing.expectEqual(lean_trigger.EnsureResult.not_needed, try ensureActiveRulesLean(std.testing.allocator, std.testing.io, session_dir, state_root, project_root, true, opts));
+    try std.testing.expect(!prefetchActiveRules(&prefetcher, std.testing.allocator, session_dir, null, project_root, true, opts));
+    try std.testing.expectError(error.ProjectRulesStateRootUnavailable, ensureActiveRulesLean(std.testing.allocator, std.testing.io, session_dir, null, project_root, true, opts));
+    try std.testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+
+    const cwd_hash = try transcript.sessionCwdHash(arena, project_root);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, cwd_hash[0..] });
+    try @import("metacodes-base").util.fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(arena, &.{ rules_dir, bundle.ACTIVE_FILE });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+
+    try std.testing.expect(prefetchActiveRules(&prefetcher, std.testing.allocator, session_dir, state_root, project_root, true, opts));
+    prefetcher.join();
+    try std.testing.expect(server.requests.load(.acquire) >= 1);
+    const installed = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", lean_installer.kernel_binary_name });
+    _ = try std.Io.Dir.cwd().statFile(std.testing.io, installed, .{});
 }
