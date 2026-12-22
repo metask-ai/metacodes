@@ -375,6 +375,7 @@ fn runInstall(
         .alt_archive = cfg.alt_archive,
     };
 
+    var failure: lean_installer.LocationFailure = .{};
     var outcome = (if (from_path) |path|
         lean_installer.installFromLocal(allocator, io, .{
             .prefix_dir = cfg.prefix_dir,
@@ -383,6 +384,7 @@ fn runInstall(
             .pin = pin,
             .total_budget_ms = cfg.total_budget_ms,
             .inject_fallback_path = cfg.inject_fallback_path,
+            .location_failure = &failure,
         })
     else blk: {
         if (pin.archive == null and pin.alt_archive == null) {
@@ -399,9 +401,11 @@ fn runInstall(
             .total_budget_ms = cfg.total_budget_ms,
             .primary_budget_ms = cfg.primary_budget_ms,
             .inject_fallback_path = cfg.inject_fallback_path,
+            .location_failure = &failure,
         });
     }) catch |err| {
         stderr.print("error: lean install failed ({s}): {s}\n", .{ @errorName(err), lean_installer.errorHint(err) }) catch {};
+        if (err == error.NoWritableLocation) writeLocationFailure(allocator, cfg, failure, stderr);
         return 1;
     };
     defer outcome.deinit(allocator);
@@ -410,6 +414,22 @@ fn runInstall(
     writePrintable(stdout, outcome.path) catch return 1;
     stdout.print("\nsource: {s}\n", .{if (from_path != null) "local" else if (outcome.used_fallback_source) "fallback" else "primary"}) catch return 1;
     return 0;
+}
+
+fn writeLocationFailure(allocator: std.mem.Allocator, cfg: Config, failure: lean_installer.LocationFailure, stderr: *std.Io.Writer) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (cfg.prefix_dir) |prefix| if (prefix.len > 0) {
+        const dir = lean_installer.prefixLibexecDir(arena, prefix) catch return;
+        stderr.writeAll("  ") catch return;
+        writePrintable(stderr, dir) catch return;
+        stderr.print(": {s}\n", .{failure.prefix_reason orelse "not tried"}) catch return;
+    };
+    const fallback = lean_installer.fallbackRoot(arena, cfg.state_root) catch return;
+    stderr.writeAll("  ") catch return;
+    writePrintable(stderr, fallback) catch return;
+    stderr.print(": {s}\n", .{failure.state_reason orelse "not tried"}) catch return;
 }
 
 fn runRemove(

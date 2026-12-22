@@ -196,6 +196,15 @@ fn needsRepair(allocator: std.mem.Allocator, io: std.Io, opts: EnsureOptions) er
     };
 }
 
+fn alreadyInstalled(allocator: std.mem.Allocator, io: std.Io, opts: EnsureOptions) Error!bool {
+    const expected = expectedBinarySha(opts) orelse return false;
+    var pin: lean_installer.Pin = .{ .version = "", .binary_sha256 = expected };
+    if (opts.pin_override) |override| pin.binary_bytes = override.binary_bytes;
+    var found = (try lean_installer.locateInstalled(allocator, io, opts.prefix_dir, opts.state_root, pin, opts.inject_fallback_path)) orelse return false;
+    found.deinit(allocator);
+    return true;
+}
+
 const InstalledManifest = struct {
     components: []const struct {
         name: []const u8 = "",
@@ -280,7 +289,7 @@ fn ensureKernel(
         .env => return .ready,
         .invalid => return error.KernelEnvInvalid,
         .adjacent => if (!try needsRepair(allocator, io, opts)) return .ready,
-        .missing => {},
+        .missing => if (try alreadyInstalled(allocator, io, opts)) return .ready,
     }
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -1195,4 +1204,66 @@ test "the background prefetch also reinstalls an installed Lean kernel that no l
     prefetcher.deinit();
     try testing.expect(server.requests.load(.acquire) >= 1);
     try testing.expectEqual(lean_installer.StatusKind.installed_ok, try prefixStatus(prefix, state, test_bundle.pin));
+}
+
+test "a Lean kernel already installed in the state fallback is used with auto_download false, without a request" {
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ state, "project-rules" }));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "project-rules", "active.json" }), .data = "{}" });
+
+    const test_bundle = try buildTestBundle(arena, base_version.semver, "lean-trigger-fallback-offline");
+    var server = TriggerTestServer{ .listener = undefined, .mode = .ok, .bytes = test_bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    var placed = try lean_installer.ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer placed.deinit(testing.allocator);
+    try testing.expectEqual(lean_installer.InstallLocation.state_fallback, placed.location);
+    const requests = server.requests.load(.acquire);
+
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+    try testing.expectEqual(EnsureResult.ready, try ensureForActiveRules(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin_override = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .load_override = .missing,
+    }));
+    try testing.expectEqual(requests, server.requests.load(.acquire));
+
+    try std.Io.Dir.cwd().deleteTree(testing.io, try lean_installer.fallbackRoot(arena, state));
+    try testing.expectError(error.AutoDownloadDisabled, ensureForActiveRules(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin_override = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .load_override = .missing,
+    }));
 }
