@@ -370,9 +370,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.gz
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"])' "$RUNNER_TEMP/release/manifest.json")
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP/dist/metacodes-$version-${{ matrix.zig_target }}.tar.gz"
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
-          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.xz
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP/dist/metacodes-$version-${{ matrix.zig_target }}.tar.xz"
           "$RUNNER_TEMP/installed-xz/bin/metacodes" doctor --strict
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -617,8 +618,15 @@ jobs:
         run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist"
       - name: The archive installs
         if: env.RELEASE_PRODUCT != 'agentcore'
-        shell: cmd
-        run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'release\manifest.json') | ConvertFrom-Json).release.version
+          $archive = Join-Path $env:RUNNER_TEMP "dist\metacodes-$version-x86_64-windows-gnu.zip"
+          $prefix = Join-Path $env:RUNNER_TEMP 'installed'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 $archive -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::install.ps1 $archive exited with $LASTEXITCODE"; exit 1 }
+          & (Join-Path $prefix 'bin\metacodes.exe') doctor --strict
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::doctor --strict exited with $LASTEXITCODE"; exit 1 }
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: pwsh

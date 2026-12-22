@@ -167,6 +167,15 @@ class ReleaseWorkflowRunsItTest(unittest.TestCase):
                 self.assertIn("set -euo pipefail", step["run"])
                 self.assertIn("scripts/verify_lean_install.py \"$RUNNER_TEMP/installed\"", step["run"])
                 self.assertIn(archive, step["run"])
+    def test_the_unit_install_names_the_cli_archive_so_the_lean_archive_beside_it_is_not_picked(self) -> None:
+        for job, archive in (("build-posix", "metacodes-$version-${{ matrix.zig_target }}.tar"), ("build-windows", "metacodes-$version-x86_64-windows-gnu.zip")):
+            with self.subTest(job=job):
+                step = next(step for step in self.jobs[job]["steps"] if step.get("name") == "The archive installs")
+                self.assertIn(archive, step["run"])
+                self.assertNotIn("metacodes-*", step["run"])
+                self.assertNotIn("continue-on-error", step)
+
+    def test_the_cli_jobs_cover_every_native_platform(self) -> None:
         self.assertEqual({(row["os"], row["arch"]) for row in self.jobs["build-posix"]["strategy"]["matrix"]["include"]},
                          {("Linux", "X64"), ("Linux", "ARM64"), ("macOS", "ARM64"), ("macOS", "X64")})
 
