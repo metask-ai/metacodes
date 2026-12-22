@@ -531,3 +531,92 @@ test "WriteTool (Windows): the ANSI-decoded counterpart of a CJK path is never t
     try std.testing.expectEqualStrings("new", written);
 }
 extern "kernel32" fn MultiByteToWideChar(CodePage: u32, dwFlags: u32, lpMultiByteStr: [*]const u8, cbMultiByte: c_int, lpWideCharStr: ?[*]u16, cchWideChar: c_int) callconv(.winapi) c_int;
+
+fn writeArgsFor(a: std.mem.Allocator, path: []const u8, content: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = path, .content = content }, .{});
+}
+
+test "WriteTool refuses a target that resolves, at write time, to a path a deny rule or session protection covers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "sessions/projects/abcd/0001");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/projects/abcd/0001/meta.json", .data = "{}" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const meta = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001", "meta.json" });
+    defer a.free(meta);
+    try tmp.dir.symLink(io, outside, "ws/out", .{ .is_directory = true });
+    try tmp.dir.symLink(io, meta, "ws/meta_link.json", .{});
+
+    const deny_rule = try std.fmt.allocPrint(a, "Write(/{s}/**)", .{outside});
+    defer a.free(deny_rule);
+    var rules = try settings_mod.buildRuleSet(a, .{ .deny = &.{deny_rule} }, .{});
+    defer rules.deinit();
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &rules;
+    pctx.sessions_root_abs = sessions;
+    const ctx = ToolContext{ .allocator = a, .permission_ctx = &pctx };
+
+    const via_dir = try std.fs.path.join(a, &.{ root, "ws", "out", "planted.txt" });
+    defer a.free(via_dir);
+    const via_dir_args = try writeArgsFor(a, via_dir, "x");
+    defer a.free(via_dir_args);
+    try std.testing.expectError(error.PermissionDenied, execute(&ctx, via_dir_args));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/planted.txt", .{}));
+
+    const via_file = try std.fs.path.join(a, &.{ root, "ws", "meta_link.json" });
+    defer a.free(via_file);
+    const via_file_args = try writeArgsFor(a, via_file, "tampered");
+    defer a.free(via_file_args);
+    try std.testing.expectError(error.PermissionDenied, execute(&ctx, via_file_args));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("{}", try tmp.dir.readFile(io, "sessions/projects/abcd/0001/meta.json", &keep_buf));
+}
+
+test "WriteTool keeps writing through a link that points inside the workspace" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const permission = @import("metacodes-guard").permission_root;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/real.txt", .data = "old" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "real.txt", "ws/alias.txt", .{});
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "sub", "ws/linkdir", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    var pctx = permission.createContext(.accept_edits, a);
+    pctx.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    const ctx = ToolContext{ .allocator = a, .permission_ctx = &pctx, .cwd_abs = ws, .resolve_relative_paths = true };
+
+    const alias_args = try writeArgsFor(a, "alias.txt", "new");
+    defer a.free(alias_args);
+    const alias_result = try execute(&ctx, alias_args);
+    defer a.free(alias_result);
+    var real_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("real.txt", link_buf[0..try tmp.dir.readLink(io, "ws/alias.txt", &link_buf)]);
+
+    const nested = try std.fs.path.join(a, &.{ "linkdir", "made.txt" });
+    defer a.free(nested);
+    const nested_args = try writeArgsFor(a, nested, "made");
+    defer a.free(nested_args);
+    const nested_result = try execute(&ctx, nested_args);
+    defer a.free(nested_result);
+    var made_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("made", try tmp.dir.readFile(io, "ws/sub/made.txt", &made_buf));
+}

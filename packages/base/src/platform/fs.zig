@@ -735,6 +735,108 @@ pub fn openZ(path: []const u8, flags: O, mode: c_uint) error{OpenFailed}!Fd {
     return fd;
 }
 
+pub const NoLinkOpenError = error{ OpenFailed, PathChanged };
+
+const darwin_nofollow_any: u32 = 0x20000000;
+
+pub fn openWithoutLinks(path: []const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len == 0 or path.len >= pbuf.len) {
+        setErrno(.NAMETOOLONG);
+        return error.OpenFailed;
+    }
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&pbuf);
+    if (is_windows) {
+        return windowsOpenWithoutLinks(path, path_z, flags, mode);
+    } else if (builtin.os.tag == .linux) {
+        return linuxOpenWithoutLinks(pbuf[0..path.len :0], flags, mode);
+    } else {
+        var no_links = flags;
+        no_links.NOFOLLOW = true;
+        no_links.CLOEXEC = true;
+        const raw: u32 = @bitCast(no_links);
+        const fd = std.c.open(path_z, @bitCast(raw | darwin_nofollow_any), mode);
+        if (fd >= 0) return fd;
+        return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+    }
+}
+
+fn linuxOpenWithoutLinks(path: [:0]u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    if (path[0] != '/') {
+        setErrno(.INVAL);
+        return error.OpenFailed;
+    }
+    const dir_flags: O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    var dir = std.c.open("/", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (dir < 0) return error.OpenFailed;
+    defer _ = std.c.close(dir);
+    const base_start = (std.mem.lastIndexOfScalar(u8, path, '/') orelse 0) + 1;
+    if (base_start >= path.len) {
+        setErrno(.ISDIR);
+        return error.OpenFailed;
+    }
+    var start: usize = 1;
+    while (start < base_start) {
+        var end = start;
+        while (path[end] != '/') end += 1;
+        if (end > start) {
+            path[end] = 0;
+            const next = std.c.openat(dir, path[start..end :0].ptr, dir_flags, @as(std.c.mode_t, 0));
+            path[end] = '/';
+            if (next < 0) return if (lastErrnoIs(.LOOP) or lastErrnoIs(.NOTDIR)) error.PathChanged else error.OpenFailed;
+            _ = std.c.close(dir);
+            dir = next;
+        }
+        start = end + 1;
+    }
+    var final = flags;
+    final.NOFOLLOW = true;
+    final.CLOEXEC = true;
+    const fd = std.c.openat(dir, path[base_start..].ptr, final, mode);
+    if (fd >= 0) return fd;
+    return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+}
+
+fn windowsOpenWithoutLinks(path: []const u8, path_z: [*:0]const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    var deferred = flags;
+    deferred.TRUNC = false;
+    deferred.NOFOLLOW = true;
+    const fd = open(path_z, deferred, mode);
+    if (fd < 0) return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+    errdefer close(fd);
+    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const final = windowsFdFinalPath(fd, &final_buf) orelse return error.OpenFailed;
+    if (!sameWindowsPath(final, path)) {
+        setErrno(.LOOP);
+        return error.PathChanged;
+    }
+    if (flags.TRUNC) setSize(fd, 0) catch return error.OpenFailed;
+    return fd;
+}
+
+fn windowsFdFinalPath(fd: Fd, out: []u8) ?[]const u8 {
+    if (!is_windows) return null;
+    const raw = _get_osfhandle(fd);
+    if (raw == -1) return null;
+    var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+    const n = GetFinalPathNameByHandleW(@ptrFromInt(@as(usize, @bitCast(raw))), &wbuf, wbuf.len, 0);
+    if (n == 0 or n >= wbuf.len) return null;
+    const plain = fromWide(stripWin32ExtendedPrefix(wbuf[0..n]), out) orelse return null;
+    return std.mem.span(plain);
+}
+
+fn sameWindowsPath(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        const xs = if (x == '/') '\\' else std.ascii.toLower(x);
+        const ys = if (y == '/') '\\' else std.ascii.toLower(y);
+        if (xs != ys) return false;
+    }
+    return true;
+}
+
 /// `read` 的 error-union 包装:收编 `std.posix.read(fd, buf) catch …` 样板。返回读到字节
 /// 数(0=EOF);<0 → error.ReadFailed。
 pub fn readZ(fd: Fd, buf: []u8) error{ReadFailed}!usize {
@@ -2126,6 +2228,34 @@ test "open with NOFOLLOW refuses a symlink and reports ELOOP, not a stale errno"
     const fd = open(link.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expect(fd >= 0);
     close(fd);
+}
+
+test "openWithoutLinks opens a plain path and refuses a link in any component" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/target.txt", .data = "keep" });
+    try @import("test_support.zig").symlinkOrSkip(tmp.dir, io, "real", "dir_link", .{ .is_directory = true });
+    try @import("test_support.zig").symlinkOrSkip(tmp.dir, io, "target.txt", "real/file_link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const sep = std.fs.path.sep_str;
+    const created = try std.mem.concat(a, u8, &.{ root, sep, "real", sep, "new.txt" });
+    defer a.free(created);
+    const through_dir = try std.mem.concat(a, u8, &.{ root, sep, "dir_link", sep, "target.txt" });
+    defer a.free(through_dir);
+    const through_file = try std.mem.concat(a, u8, &.{ root, sep, "real", sep, "file_link.txt" });
+    defer a.free(through_file);
+
+    const fd = try openWithoutLinks(created, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try std.testing.expect(writeAll(fd, "new"));
+    close(fd);
+    try std.testing.expectError(error.PathChanged, openWithoutLinks(through_dir, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
+    try std.testing.expectError(error.PathChanged, openWithoutLinks(through_file, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "real/target.txt", &keep_buf));
 }
 
 test "plainWin32Path gives a verbatim drive or UNC path its plain spelling on every platform" {
