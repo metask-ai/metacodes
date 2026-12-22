@@ -50,8 +50,9 @@ const CAPABILITIES = (offer.CapabilityMatrix{
     .with(.vision, .supported);
 
 /// The K3 window is 1,048,576 tokens. Output is declared as 131,072, the
-/// server default: this repository never sends `max_completion_tokens`, so the
-/// default is the effective cap even though the API accepts up to 1,048,576.
+/// server default: `max_completion_tokens` is sent only when the user sets a
+/// limit, so the default is otherwise the effective cap even though the API
+/// accepts up to 1,048,576.
 const K3_LIMITS = offer.EffectiveLimits{
     .context_window = 1_048_576,
     .max_output_tokens = 131_072,

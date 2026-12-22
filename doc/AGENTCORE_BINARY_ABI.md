@@ -1270,8 +1270,10 @@ In-flight provider cancellation also retains its existing busy boundary.
 A checkpoint is resumable model state, not a raw transcript archive. Before
 compact it contains the complete Conversation. After compact it contains the
 summary plus active messages and omits the hidden raw prefix already replaced
-by that summary. Restore materializes the summary as leading assistant context,
-so continued Runs and later compaction preserve the same model-visible state.
+by that summary. Restore materializes the summary as a leading assistant
+message of the Conversation, and requests send it as leading user text, exactly
+as the live Session does after compaction, so continued Runs and later
+compaction preserve the same model-visible state.
 The checkpoint `max_messages` limit counts that materialized summary as one
 message in addition to the encoded active-message count.
 
@@ -1353,6 +1355,31 @@ body idle limits), `connection` (no response head), `stream_interrupted` (an
 accepted stream dropped, died or ended without saying how it stopped),
 `output_limit` (`max_tokens_exhausted`, the one `STOP_API_ERROR` that is not a
 failed request) and `unknown`.
+
+A response the provider accepted (HTTP 200) and then ended without completing an
+answer is a model failure too: a refusal, a safety or content filter, a paused
+server turn, a context window that filled mid-answer, a malformed tool call or
+output, or a cancelled response. Its Run stops with `STOP_API_ERROR`, its last
+output segment is `partial`, nothing of that response enters the Conversation,
+and none of its tool calls is committed or gets a result (a read-only call may
+already have been prefetched). Its `model_error` reads:
+
+- `code`: the provider's own stop identifier, verbatim (`refusal`,
+  `content_filter`, `SAFETY`, `malformed_tool_use`, ...; [API.md](API.md#why-a-model-turn-failed)
+  lists every identifier recognized per protocol). A refusal OpenAI sends
+  through its dedicated refusal field has no such identifier and reports
+  `refusal`. An unrecognized stop identifier is accepted as a completed answer,
+  except when a tool call's arguments are not valid JSON: that reports
+  `malformed_tool_call`.
+- `message`: the provider's explanation when it sent one (OpenAI's refusal text,
+  Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
+  `blockReasonMessage`), else a sentence of AgentCore's own.
+- `category`: `context_window` for a full context window, otherwise `unknown`;
+  `retry` is `not_retryable` and `http_status` is 200.
+
+A chat endpoint that names a failure of its own as the finish reason
+(`insufficient_system_resource`, `aborted`, `network_error`, `error`) is handled
+as a failure inside the stream instead, with that `code` and the usual retry rules.
 
 AgentCore implements no billing, balance, quota or access rules. It does not
 read meaning into `code`: the business answer is the Host's to draw from `code`
@@ -1445,7 +1472,7 @@ the Run id stays reusable and nothing is sent.
 - **What it does not show.** No tool call of a withdrawn attempt is announced
   or executed: `tool_start` follows a completed stream. A read-only call the
   loop may have started speculatively while the attempt streamed is joined
-  and its result dropped. An OpenAI Responses reasoning item never crosses
+  and its result dropped. A provider's opaque reasoning item never crosses
   this ABI; one from a withdrawn attempt is dropped with it and is never sent
   back to the model. Results of tools that completed on earlier turns stay in
   the Conversation and in the re-issued request.
@@ -1510,12 +1537,13 @@ of a tool batch. Three pressures start it:
 | Pressure | When | `auto_compact.cause` |
 |---|---|---|
 | Model window | The pending request reaches the auto-compact threshold derived from the model's real input window and output reservation | `pre_sampling_pending_turn_threshold`, `post_tool_follow_up_threshold` |
-| Provider refusal | The provider rejects the request as exceeding its context window | `context_window_exceeded_recovery` |
+| Provider refusal | The provider rejects the request as exceeding its context window. A window that fills while the answer is streaming does not start one: that Run ends (see "Model failure detail") | `context_window_exceeded_recovery` |
 | Checkpoint capacity | The durable estimate reaches `soft_bytes` (what `RUN_RESULT_COMPACTION_RECOMMENDED` reports), or the next sampling request would not fit under `hard_bytes` (or `provider_request_cap_bytes`) beside the durable state | `durable_capacity_threshold`, `durable_capacity_recovery` |
 
 `summary_fallback` and `tool_result_pressure` replace the cause when the
 summary request failed (the kernel's degraded replacement, which keeps the
-user's own requests) or oversized tool results had to be cut as well. The cause
+user's own requests) or oversized tool results had to be cut as well. A summary
+the provider cut at its output token limit is kept, with a note saying so. The cause
 set is open; a Host must accept one it does not know. While a compaction runs,
 `run_state.phase` is `compacting`.
 
@@ -1743,20 +1771,40 @@ Where each limit comes from depends on the route, strongest first:
 |---|---|---|
 | Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing, the built-in table (at most half the window except for the run policy's value) |
 | Bedrock | Host declaration, `models.toml`, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the built-in table |
-| OpenAI-compatible | Host declaration, `models.toml`, 128000 | Host declaration, 4096 |
-| Gemini | Host declaration, `models.toml`, 1048576 | Host declaration, 8192 |
+| OpenAI-compatible | Host declaration, `models.toml`, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 4096 |
+| Gemini | Host declaration, `models.toml`, 1048576 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 8192 |
 
 Only the Messages route reads a provider listing, as before this revision.
-The OpenAI-compatible and Gemini routes never send an output limit to the
-server, so there the run policy's `max_tokens` does not apply and a declared
-output limit is only the output the local checks reserve inside the window; on
-the Messages and Bedrock routes the output limit is also the request's
-`max_tokens`. The window sets the local window check before each request, the
+On the Messages and Bedrock routes the output limit is also the request's
+`max_tokens`. On an OpenAI-compatible or Gemini route a Host declaration is
+only the output the local checks reserve inside the window and is never sent.
+The run policy's `max_tokens` is sent there, unchanged, and is then also the
+output that request budgets count, only when the route's `dialect`
+(`set_route`) names a vendor with an output limit field on that protocol:
+
+| Route | `dialect` vendor | Field |
+|---|---|---|
+| Chat Completions | `openai`, `kimi`, `minimax`, `qwen`, `openrouter` | `max_completion_tokens` |
+| Chat Completions | `deepseek`, `glm`, `mistral` | `max_tokens` |
+| Responses | `openai`, without a `request_profile` | `max_output_tokens`, at least 16 |
+| Gemini | `gemini` | `generation_config.maxOutputTokens` |
+
+On every other OpenAI-compatible or Gemini route, a route without a `dialect`
+and a `metask` one included, the run policy's `max_tokens` does not apply and
+no output limit is sent.
+
+The window checks on OpenAI-compatible and Gemini routes reserve the output
+limit whole only inside a window the Host declares. Inside a `models.toml` or
+default window they reserve at most half of it, so a limit as large as an
+understated window leaves room for the input; the request still carries the
+run policy's own value, and `describe`'s `max_tokens` reports it.
+
+The window sets the local window check before each request, the
 automatic and manual compaction thresholds (`describe`'s `context`,
 `CompactResultV1.window_tokens` and `manual_compact_threshold`), the
 tool-result inline budget, and the smaller window `set_model` or `set_route`
 compacts for. Declaring an output limit without the window reserves it inside
-whatever window applies, so a Host that knows only the output limit of a model
+whatever window applies (at most half of it on the routes above), so a Host that knows only the output limit of a model
 whose window it cannot state usually declares neither.
 
 The limits hold, like image input, for the Session's model, every
@@ -4062,6 +4110,14 @@ does not save a transcript; it restores the checkpoint's own state.
 | `transcript->migrate_sessions(runtime, request_json, out_result_json, out_error)` | `{"source_state_dir","legacy_blobs_only":false,"session_cwd_map":[{"session_id","cwd"}],"dry_run":false}` | `{"migrated":[{"session_id","blobs_copied","bytes_copied"}],"missing_meta":[],"skipped_locked":[],"unmapped_orphans":[],"failed":[{"session_id","reason"}]}`; `dry_run: true` performs zero disk writes |
 | `session_control->rename_session(session, request_json, out_result_json, out_error)` | `{"custom_title"}` (`""` falls back `auto_title` -> `title_guess`) | `{"session_id","title","custom_title","auto_title","title_source","display_label"}`; cancels in-flight auto-title, writes atomically under `Writer.flush_mutex`, bumps `title_revision`, and queues `session_title_updated`. Returns `BUSY` during an active Run/compact, `INVALID_STATE` when non-persistent, and `TRANSCRIPT_FORMAT_UNSUPPORTED` on newer formats |
 
+`display_label` is display text: the effective title with terminal escape
+sequences, control characters, zero-width and bidirectional controls removed
+and runs of whitespace collapsed, while `title`, `title_guess`, `auto_title`
+and `custom_title` keep the stored text. A session with no title has the
+`display_label` `(untitled session)` in `list_sessions`, `resolve_session_id`,
+both `rename_session` calls and `session_title_updated`; that placeholder is
+never matched as a query.
+
 Duplicate titles within the same `(cwd_hash, effective_source)` group receive a
 local-time suffix in `display_label` (`MM-DD HH:MM`, upgrading to `:SS` or
 `YYYY-MM-DD` when needed; underlying `created_at_ms` remains UTC). On POSIX,
@@ -4080,7 +4136,12 @@ background auto-title, still subject to `config.json` `"auto_title": false`,
 `request_gate`, and the low-cost provider matrix;
 `METASK_AGENTCORE_AUTO_TITLE_OFF` (2) explicitly disables it; any other code or
 non-zero `reserved1` returns `INVALID_ARGUMENT`. Checkpoint-restored sessions
-(`session_control->restore`) never enable auto-title.
+(`session_control->restore`) never enable auto-title. `METACODES_AUTO_TITLE=1`
+and `config.json` `"auto_title": true` cannot turn auto-title on for `DEFAULT`
+(0) or `OFF` (2). For `ON` (1), the Run that ends with `end_turn` reads
+`TTY_SKIP_MODEL`, `METACODES_AUTO_TITLE` and `config.json` once, before the
+`request_gate` preflight, and the background title request follows that
+decision; a configuration change after it applies from the next Run.
 
 A session's `title` is the first text the user typed, cut to at most 80
 bytes: the rendered context envelope a Run's context blocks lead its record
@@ -4793,7 +4854,8 @@ sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it
-takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`).
+takes, as the CLI does (on OpenAI-compatible and Gemini routes `max_tokens`
+is sent only where [Model token limits](#model-token-limits) says).
 An override the route leaves out is named in a `request_overrides_unsent`
 event: `{"fields":[...],"protocol":"<protocol>","message":"Not sent on <route>: <fields>."}`,
 where `fields` lists, in this order, which of `temperature`, `top_p`,

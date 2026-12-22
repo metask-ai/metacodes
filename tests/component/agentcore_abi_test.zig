@@ -29724,6 +29724,10 @@ test "L2 session control: set_route's auth_scheme presents the credential in the
 }
 
 fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    return bedrockTurn(allocator, text, "end_turn");
+}
+
+fn bedrockTurn(allocator: std.mem.Allocator, text: []const u8, comptime stop_reason: []const u8) ![]u8 {
     const es = core.api_aws_event_stream;
     const delta = try std.fmt.allocPrint(allocator, "{{\"contentBlockIndex\":0,\"delta\":{{\"text\":\"{s}\"}}}}", .{text});
     defer allocator.free(delta);
@@ -29731,7 +29735,7 @@ fn bedrockEndTurn(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
         .{ "messageStart", "{\"role\":\"assistant\"}" },
         .{ "contentBlockDelta", delta },
         .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
-        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "messageStop", "{\"stopReason\":\"" ++ stop_reason ++ "\"}" },
         .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
     };
     var out: std.ArrayList(u8) = .empty;
@@ -33511,6 +33515,73 @@ test "L2 Revision 32 on the OpenAI-compatible and Gemini routes a declared outpu
     }
 }
 
+test "L2 set_route: the run policy's max_tokens is sent and reserved only while the route declares a vendor with an output limit field" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 300_000, .max_tokens = 52_000 };
+    const capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &profile)};
+    const Route = struct { provider: u32, protocol: u32 = wire.PROTOCOL_DEFAULT, path: []const u8, body: []const u8, dialect: []const u8, sent: []const u8 };
+    const routes = [_]Route{
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .body = OPENAI_FINAL_SSE, .dialect = "{\"route\":\"deepseek\"}", .sent = "\"max_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .body = OPENAI_FINAL_SSE, .dialect = "{\"model\":\"openai\"}", .sent = "\"max_completion_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/responses", .body = OPENAI_RESPONSES_FINAL_SSE, .dialect = "{\"route\":\"openai\"}", .sent = "\"max_output_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_GEMINI, .path = "", .body = GEMINI_FINAL_SSE, .dialect = "{\"route\":\"gemini\"}", .sent = "\"generation_config\":{\"maxOutputTokens\":1234}" },
+    };
+    const limited_policy = "{\"request_overrides\":{\"max_tokens\":1234}}";
+    const Step = struct { dialect: ?bool, policy: ?[]const u8, applies: bool };
+    const steps = [_]Step{
+        .{ .dialect = false, .policy = limited_policy, .applies = false },
+        .{ .dialect = true, .policy = null, .applies = true },
+        .{ .dialect = null, .policy = "{}", .applies = false },
+        .{ .dialect = null, .policy = limited_policy, .applies = true },
+        .{ .dialect = false, .policy = null, .applies = false },
+    };
+    for (routes) |route| {
+        errdefer std.debug.print("route: {s} {s}\n", .{ route.path, route.dialect });
+        const bodies = [_][]const u8{route.body} ** steps.len;
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        const endpoint = try std.fmt.allocPrint(a, "{s}{s}", .{ url[0 .. url.len - "/v1/messages".len], route.path });
+        defer a.free(endpoint);
+        var fixture = try PublicSessionFixture.initCapabilities(root, endpoint, "profile-model", route.provider, route.protocol, &capabilities);
+        defer fixture.deinit();
+        for (steps, 0..) |step, index| {
+            errdefer std.debug.print("step: {d}\n", .{index});
+            var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+            defer fixture.api.bufferRelease()(&out);
+            if (step.dialect) |declares| {
+                const request = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"profile-model\"{s}{s}}}", .{
+                    route.provider,
+                    route.protocol,
+                    std.json.fmt(endpoint, .{}),
+                    if (declares) ",\"dialect\":" else "",
+                    if (declares) route.dialect else "",
+                });
+                defer a.free(request);
+                try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(request), &out, &fixture.diagnostic));
+                fixture.api.bufferRelease()(&out);
+                out = .{ .ptr = null, .len = 0 };
+            }
+            if (step.policy) |policy| try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRunPolicy()(fixture.session, sdk.bytesView(policy), &out, &fixture.diagnostic));
+            try expectDescribedLimits(fixture.api, fixture.session, 300_000, if (step.applies) 1234 else 52_000);
+            const result = try fixture.runText(index + 1, "hello");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+            const body = try requestBody(server, index);
+            if (step.applies) {
+                try std.testing.expect(std.mem.indexOf(u8, body, route.sent) != null);
+            } else for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens" }) |field| {
+                try std.testing.expect(std.mem.indexOf(u8, body, field) == null);
+            }
+        }
+        try std.testing.expectEqual(steps.len, server.requestCount());
+    }
+}
+
 test "L2 Revision 32 a limit the server states below a declared window bounds describe's max_input_tokens and inline budget" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -36255,6 +36326,334 @@ test "L2 project_rules upgrade repo_root: ABI blocks Write by the rules under th
     try expectAbiUpgradeRulesBlockWrite(.repo_root, "e595e595e595e595e5950044");
 }
 
+const RulesGateRun = struct { status: u32, file_written: bool, requests: usize, diagnostic: []const u8 = "" };
+
+const RulesGateEvents = struct {
+    events: std.ArrayList([]u8) = .empty,
+
+    fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+        const copy = std.testing.allocator.dupe(u8, raw) catch return wire.EVENT_FATAL;
+        self.events.append(std.testing.allocator, copy) catch {
+            std.testing.allocator.free(copy);
+            return wire.EVENT_FATAL;
+        };
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn notificationWith(self: *const @This(), needle: []const u8) bool {
+        return self.notificationCount(needle) > 0;
+    }
+
+    fn notificationCount(self: *const @This(), needle: []const u8) usize {
+        var count: usize = 0;
+        for (self.events.items) |event| {
+            if (std.mem.indexOf(u8, event, "\"notification\"") != null and std.mem.indexOf(u8, event, needle) != null) count += 1;
+        }
+        return count;
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.events.items) |event| std.testing.allocator.free(event);
+        self.events.deinit(std.testing.allocator);
+    }
+};
+
+const TUI_PROMPT_CONSTRAINTS = "{\"journal\":true,\"project_rules\":true,\"policy\":{\"stall_gate\":{\"mode\":\"enforce\"}}}";
+const TUI_SKILL_AND_MACRO_CONSTRAINTS = "{\"journal\":true,\"project_rules\":true,\"policy\":{\"stall_gate\":null}}";
+const UNGATED_MACRO_CONSTRAINTS = "{\"journal\":false,\"project_rules\":false,\"policy\":{\"stall_gate\":null}}";
+
+fn rulesGateWriteSse(arena: std.mem.Allocator, target_file: []const u8) ![]u8 {
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "gated\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    return std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gate_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_gate_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+}
+
+fn rulesGateRun(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    workspace: []const u8,
+    sid_text: []const u8,
+    file_name: []const u8,
+    constraints_json: ?[]const u8,
+    fork_skill: bool,
+) !RulesGateRun {
+    return rulesGateRunWithEvents(fixture, rt, workspace, sid_text, file_name, constraints_json, fork_skill, null, 1);
+}
+
+fn rulesGateRunWithEvents(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    workspace: []const u8,
+    sid_text: []const u8,
+    file_name: []const u8,
+    constraints_json: ?[]const u8,
+    fork_skill: bool,
+    events: ?*RulesGateEvents,
+    runs: u64,
+) !RulesGateRun {
+    const a = std.testing.allocator;
+    const arena = fixture.arena();
+    const target_file = try std.fs.path.join(arena, &.{ workspace, file_name });
+    const write_sse = try rulesGateWriteSse(arena, target_file);
+    const direct = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE, FINAL_SSE };
+    const forked = [_][]const u8{ FORK_SKILL_SSE, write_sse, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(if (fork_skill) &forked else &direct, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(workspace),
+        .workspace_home = sdk.bytesView(workspace),
+        .workspace_epoch = sdk.bytesView("rules-gate-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var decoded_policy: ?DecodedSkillPolicy = null;
+    defer if (decoded_policy) |*policy| policy.deinit();
+    if (fork_skill) {
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(rt, &query, &catalog, &descriptor, &diagnostic));
+        decoded_policy = try DecodedSkillPolicy.init(a, try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len }));
+    }
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    if (decoded_policy) |*policy| {
+        host_config.skill_catalog = catalog;
+        host_config.skill_policy = &policy.policy;
+    }
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ALL;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    if (events) |sink| {
+        callbacks.ctx = sink;
+        callbacks.on_event = RulesGateEvents.onEvent;
+    }
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(rt, &create_cfg, &callbacks, &session, &diagnostic));
+    defer destroyTranscriptSession(fixture, &session);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_err = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_err);
+    const status = if (constraints_json) |json| status: {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("write the file");
+        var constraints = std.mem.zeroes(wire.RunConstraintsV1);
+        constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+        constraints.policy_json = sdk.bytesView(json);
+        break :status fixture.api.session().runInputConstrained().?(session, 1, &input, &options, &constraints, &result, &run_err);
+    } else status: {
+        var run_id: u64 = 1;
+        while (run_id < runs) : (run_id += 1) {
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, run_id, sdk.bytesView("write the file"), &options, &result, &run_err));
+        }
+        break :status fixture.api.session().runText(session, runs, sdk.bytesView("use the forked skill"), &options, &result, &run_err);
+    };
+    const run_diagnostic = if (run_err.ptr) |ptr| try arena.dupe(u8, ptr[0..@intCast(run_err.len)]) else "";
+    return .{ .status = status, .file_written = pathExists(target_file), .requests = server.requestCount(), .diagnostic = run_diagnostic };
+}
+
+const RulesGateHome = struct {
+    home: EnvOverride,
+    metacodes_home: EnvOverride,
+    sessions_dir: EnvOverride,
+    metask_home: EnvOverride,
+    auto_download: EnvOverride,
+    kernel_path: EnvOverride,
+    kernel_sha: EnvOverride,
+    state_root: []const u8,
+    sessions_root: []const u8,
+
+    fn enter(self: *RulesGateHome, fixture: *AuthFixture, kernel_path: [:0]const u8, kernel_sha: [:0]const u8) !void {
+        const arena = fixture.arena();
+        const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "rules-gate-home" });
+        self.state_root = try std.fs.path.join(arena, &.{ isolated_home, ".metacodes" });
+        self.sessions_root = try std.fs.path.join(arena, &.{ isolated_home, ".metask", "sessions" });
+        try core.util_fs.mkdirParents(self.state_root);
+        self.home = try EnvOverride.set("HOME", (try arena.dupeZ(u8, isolated_home)).ptr);
+        self.metacodes_home = try EnvOverride.clear("METACODES_HOME");
+        self.sessions_dir = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+        self.metask_home = try EnvOverride.clear("METASK_HOME");
+        self.auto_download = try EnvOverride.set("METACODES_LEAN_KERNEL_AUTO_DOWNLOAD", "0");
+        self.kernel_path = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", kernel_path.ptr);
+        self.kernel_sha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", kernel_sha.ptr);
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    fn leave(self: *RulesGateHome) void {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        self.kernel_sha.restore();
+        self.kernel_path.restore();
+        self.auto_download.restore();
+        self.metask_home.restore();
+        self.sessions_dir.restore();
+        self.metacodes_home.restore();
+        self.home.restore();
+    }
+};
+
+test "L2 project_rules: a model-invoked fork Skill's child runs under the parent Run's rule gate, and every TUI run source's constraints keep the gate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, checker.path), try arena.dupeZ(u8, &checker.sha256));
+    defer env.leave();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.state_root, hash[0..] });
+    try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+    try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const fork = try rulesGateRun(&fixture, rt, workspace, "a1b2a1b2a1b2a1b2a1b20001", "fork-child.txt", null, true);
+    try std.testing.expectEqual(wire.STATUS_OK, fork.status);
+    try std.testing.expectEqual(@as(usize, 4), fork.requests);
+    try std.testing.expect(!fork.file_written);
+
+    for ([_][]const u8{ TUI_PROMPT_CONSTRAINTS, TUI_SKILL_AND_MACRO_CONSTRAINTS }, [_][]const u8{ "a1b2a1b2a1b2a1b2a1b20002", "a1b2a1b2a1b2a1b2a1b20003" }, [_][]const u8{ "tui-prompt.txt", "tui-macro.txt" }) |json, sid, name| {
+        const run = try rulesGateRun(&fixture, rt, workspace, sid, name, json, false);
+        try std.testing.expectEqual(wire.STATUS_OK, run.status);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expect(!run.file_written);
+    }
+}
+
+test "L2 project_rules: without active rules, every TUI run source's constraints run unchanged and consult no Lean kernel" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const missing_kernel = try std.fs.path.join(arena, &.{ fixture.settings.root, "no-lean-kernel-here" });
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, missing_kernel), "0000000000000000000000000000000000000000000000000000000000000000");
+    defer env.leave();
+    try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const constraints = [_][]const u8{ TUI_PROMPT_CONSTRAINTS, TUI_SKILL_AND_MACRO_CONSTRAINTS, UNGATED_MACRO_CONSTRAINTS };
+    const sids = [_][]const u8{ "b2c3b2c3b2c3b2c3b2c30001", "b2c3b2c3b2c3b2c3b2c30002", "b2c3b2c3b2c3b2c3b2c30003" };
+    const names = [_][]const u8{ "plain-prompt.txt", "plain-macro.txt", "plain-ungated.txt" };
+    for (constraints, sids, names) |json, sid, name| {
+        const run = try rulesGateRun(&fixture, rt, workspace, sid, name, json, false);
+        try std.testing.expectEqual(wire.STATUS_OK, run.status);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expect(run.file_written);
+    }
+    const fork = try rulesGateRun(&fixture, rt, workspace, "b2c3b2c3b2c3b2c3b2c30004", "plain-fork-child.txt", null, true);
+    try std.testing.expectEqual(wire.STATUS_OK, fork.status);
+    try std.testing.expectEqual(@as(usize, 4), fork.requests);
+    try std.testing.expect(fork.file_written);
+    try std.testing.expect(!pathExists(missing_kernel));
+}
+
+test "L2 project_rules: a Host sees which rules a Run enforces when another active bundle is not enforced, and the path a refused lookup could not check" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, checker.path), try arena.dupeZ(u8, &checker.sha256));
+    defer env.leave();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const state_project = try std.fmt.allocPrintSentinel(arena, "{s}/projects/{s}", .{ env.state_root, hash[0..] }, 0);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/project-rules", .{state_project});
+    try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+    const beside = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.sessions_root, hash[0..] });
+    try core.util_fs.mkdirParents(beside);
+    try abiWriteFile(arena, beside, "active.json", "{\"other\":true}\n");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    var shadow_events: RulesGateEvents = .{};
+    defer shadow_events.deinit();
+    const shadowed = try rulesGateRunWithEvents(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40001", "shadowed.txt", null, false, &shadow_events, 2);
+    try std.testing.expectEqual(wire.STATUS_OK, shadowed.status);
+    try std.testing.expectEqual(@as(usize, 4), shadowed.requests);
+    try std.testing.expect(!shadowed.file_written);
+    try std.testing.expectEqual(@as(usize, 1), shadow_events.notificationCount("are not enforced"));
+    try std.testing.expect(shadow_events.notificationWith(beside));
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(state_project.ptr, 0));
+    defer _ = pfs.chmod(state_project.ptr, 0o700);
+    const refused = try rulesGateRun(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40002", "unchecked.txt", null, false);
+    try std.testing.expect(refused.status != wire.STATUS_OK);
+    try std.testing.expectEqual(@as(usize, 0), refused.requests);
+    try std.testing.expect(!refused.file_written);
+    try std.testing.expect(std.mem.indexOf(u8, refused.diagnostic, "cannot check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused.diagnostic, rules_dir) != null);
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {
@@ -38906,6 +39305,106 @@ test "L2 rev 37 display_label matches across rename_session, session_title_updat
     try std.testing.expectEqualStrings("Shared Title", inactive_renamed.get("display_label").?.string);
 }
 
+test "L2 rev 37 an untitled session carries the (untitled session) display_label in list_sessions, resolve_session_id and both rename_session calls" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+
+    const sid_untitled = "000001a25100000000000301";
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_untitled,
+        "{\"format_version\":1,\"writer_product\":\"metacodes-agentcore\",\"creator_product\":\"metacodes-agentcore\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n",
+    );
+
+    const t_api = fixture.api.transcript();
+    const list_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings("(untitled session)", sessions[0].object.get("display_label").?.string);
+    try std.testing.expectEqualStrings("", sessions[0].object.get("title").?.string);
+
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid_untitled });
+    const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.resolveSessionId(), resolve_req));
+    try std.testing.expectEqualStrings("(untitled session)", resolved.get("display_label").?.string);
+
+    const rename_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"\"}}", .{ cwd_json, sid_untitled });
+    const inactive_renamed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_req));
+    try std.testing.expectEqualStrings("(untitled session)", inactive_renamed.get("display_label").?.string);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    const Ignore = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = Ignore.onEvent;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
+    const active_label = active_renamed.get("display_label").?.string;
+    const active_id = active_renamed.get("session_id").?.string;
+    const relisted = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const relisted_items = relisted.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), relisted_items.len);
+    const sq = core.session_query;
+    const tc = sq.TimeContext.systemNow();
+    const now_year = sq.localDateTime(tc.now_unix_seconds, tc.offsetMinutesAt(tc.now_unix_seconds)).year;
+    var dts: [2]sq.LocalDateTime = undefined;
+    var active_index: ?usize = null;
+    var listed_label: ?[]const u8 = null;
+    for (relisted_items, 0..) |item, i| {
+        const created_s = @divFloor(item.object.get("created_at_ms").?.integer, 1000);
+        dts[i] = sq.localDateTime(created_s, tc.offsetMinutesAt(created_s));
+        if (std.mem.eql(u8, item.object.get("session_id").?.string, active_id)) {
+            active_index = i;
+            listed_label = item.object.get("display_label").?.string;
+        }
+    }
+    const with_year = dts[0].year != now_year or dts[1].year != now_year;
+    const with_seconds = dts[0].year == dts[1].year and dts[0].month == dts[1].month and dts[0].day == dts[1].day and dts[0].hour == dts[1].hour and dts[0].minute == dts[1].minute;
+    const suffix = try sq.formatTimeSuffix(arena, dts[active_index orelse return error.TestUnexpectedResult], with_year, with_seconds);
+    const expected = try std.fmt.allocPrint(arena, "(untitled session) \xc2\xb7 {s}", .{suffix});
+    try std.testing.expectEqualStrings(expected, active_label);
+    try std.testing.expectEqualStrings(active_label, listed_label orelse return error.TestUnexpectedResult);
+}
+
 fn expectFormatUnsupportedSession(
     fixture: *AuthFixture,
     answer: ProviderAnswer,
@@ -39166,6 +39665,146 @@ test "L2 rev 37 request_gate preflight skips auto-title check when disabled by c
     }
 }
 
+test "L2 rev 37 auto-title start uses the preflight decision when config.json turns auto_title on after the preflight" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Raced Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const GateCounter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn retain(_: ?*anyopaque) callconv(.c) u32 {
+            return wire.STATUS_OK;
+        }
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+        fn onRequest(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 1;
+        }
+        fn descriptor(self: *@This()) wire.RunConstraintsV1 {
+            var d = std.mem.zeroes(wire.RunConstraintsV1);
+            d.struct_size = @sizeOf(wire.RunConstraintsV1);
+            d.ctx = self;
+            d.on_request = onRequest;
+            d.retain = retain;
+            d.release = release;
+            return d;
+        }
+    };
+
+    const ConfigFlip = struct {
+        path: [:0]const u8,
+        flips: usize = 0,
+        fn hook(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            if (fd < 0) return;
+            defer pfs.close(fd);
+            if (pfs.writeAll(fd, "{\"auto_title\":true}\n")) self.flips += 1;
+        }
+    };
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cfg_path = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/config.json", .{fixture.settings.root}, 0);
+    {
+        const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"auto_title\":false}\n"));
+    }
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    const NoopCb = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = NoopCb.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_ON;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+
+    var flip = ConfigFlip{ .path = cfg_path };
+    abi.setTestEpilogueHook(.{ .ctx = &flip, .runFn = ConfigFlip.hook });
+    defer abi.setTestEpilogueHook(null);
+
+    var gate = GateCounter{};
+    const desc = gate.descriptor();
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("check the preflight decision is final");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_diag);
+    const run_fn = fixture.api.session().runInputConstrained().?;
+    try std.testing.expectEqual(wire.STATUS_OK, run_fn(session.?, 1, &input, &options, &desc, &result, &run_diag));
+    abi.setTestEpilogueHook(null);
+    try std.testing.expectEqual(@as(usize, 1), flip.flips);
+
+    const deadline = core.util_time.nowMs() + 2_000;
+    while (server.requestCount() < 2 and core.util_time.nowMs() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(@as(usize, 1), gate.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
 test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" {
     const a = std.testing.allocator;
     const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
@@ -39258,4 +39897,177 @@ test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" 
     }
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try std.testing.expectEqual(@as(usize, 0), counter.title_events);
+}
+
+const AbnormalStopCase = struct {
+    provider: u32,
+    protocol: u32 = wire.PROTOCOL_DEFAULT,
+    model: []const u8 = "test-model",
+    reply: []const u8,
+    code: []const u8,
+    message: ?[]const u8 = null,
+    category: sdk.protocol.ModelErrorCategory = .unknown,
+};
+
+const ABNORMAL_PARTIAL = "PARTIAL_LEAK_MARK";
+
+fn anthropicAbnormalSse(comptime delta: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{" ++ delta ++ "},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn expectAbnormalStop(case: AbnormalStopCase) !void {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&.{ case.reply, case.reply }, 0);
+    defer server.stop();
+    server.extra_response_headers = "x-request-id: req-1742\r\n";
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const base = if (case.provider == wire.PROVIDER_BEDROCK) url[0..std.mem.indexOf(u8, url, "/v1/").?] else url;
+    var probe = ModelErrorProbe{};
+    var fixture = try PublicSessionFixture.initObservedProviderConfigured(root, base, case.model, null, wire.RUN_JOURNAL_EPHEMERAL, case.provider, case.protocol, &.{}, &probe, ModelErrorProbe.event);
+    defer fixture.deinit();
+
+    const result = try fixture.runTextTurns(1, "first question", 4);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    var message_buf: [160]u8 = undefined;
+    try probe.expect(1, .{
+        .category = case.category,
+        .code = case.code,
+        .message = case.message orelse try std.fmt.bufPrint(&message_buf, "The model stopped before completing an answer ({s}).", .{case.code}),
+        .http_status = 200,
+        .request_id = "req-1742",
+        .retry = .not_retryable,
+    });
+
+    _ = try fixture.runTextTurns(2, "second question", 1);
+    const body = try requestBody(server, 1);
+    try std.testing.expect(contains(body, "second question"));
+    try std.testing.expect(!contains(body, ABNORMAL_PARTIAL));
+}
+
+test "L2 #1742 an answer the provider stops abnormally ends the Run with its own stop code and leaves no fragment behind" {
+    const a = std.testing.allocator;
+    const filtered = try bedrockTurn(a, ABNORMAL_PARTIAL, "content_filtered");
+    defer a.free(filtered);
+    const malformed = try bedrockTurn(a, ABNORMAL_PARTIAL, "malformed_tool_use");
+    defer a.free(malformed);
+    const bedrock_model = "us.anthropic.claude-sonnet-4-6";
+    const chat_text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" ++ ABNORMAL_PARTIAL ++ "\"}}]}\n\n";
+    for ([_]AbnormalStopCase{
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "refusal", .reply = anthropicAbnormalSse("\"stop_reason\":\"refusal\"") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "refusal", .message = "Declined for safety.", .reply = anthropicAbnormalSse("\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"Declined for safety.\"}") },
+        .{ .provider = wire.PROVIDER_ANTHROPIC, .code = "model_context_window_exceeded", .category = .context_window, .reply = anthropicAbnormalSse("\"stop_reason\":\"model_context_window_exceeded\"") },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "content_filter", .reply = chat_text ++ "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "sensitive", .reply = chat_text ++ "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"sensitive\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I cannot \"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"help.\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "content_filter", .reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ ABNORMAL_PARTIAL ++ "\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot help.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\"}}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"SAFETY\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n" },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "content_filtered", .reply = filtered },
+        .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "malformed_tool_use", .reply = malformed },
+    }) |case| {
+        errdefer std.debug.print("provider {d} protocol {d} code {s}\n", .{ case.provider, case.protocol, case.code });
+        try expectAbnormalStop(case);
+    }
+}
+
+fn firstMessageJson(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    return std.json.Stringify.valueAlloc(arena, request.object.get("messages").?.array.items[0], .{});
+}
+
+test "L2 #1742 a compacted Session sends the same leading user summary live, restored, and restored again" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ** 4), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try fixture.runText(1, &old_context, 1);
+    for (2..7) |id| _ = try fixture.runText(id, "recent context", 1);
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_COMPACTED, compact_result.outcome_code);
+
+    _ = try fixture.runText(7, "live after compact", 1);
+    try fixture.reopen();
+    try expectRewind(fixture.api, fixture.session, 1, wire.STATUS_NOT_USER_MESSAGE);
+    _ = try fixture.runText(8, "restored after compact", 1);
+    try fixture.reopen();
+    try expectRewind(fixture.api, fixture.session, 1, wire.STATUS_NOT_USER_MESSAGE);
+    _ = try fixture.runText(9, "restored again", 1);
+
+    const live = try firstMessageJson(arena, try requestBody(server, 7));
+    try std.testing.expect(std.mem.startsWith(u8, live, "{\"role\":\"user\""));
+    try std.testing.expect(contains(live, "Another language model started"));
+    try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 8)));
+    try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 9)));
+}
+
+fn signedAnswerSse(comptime signature: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"" ++ signature ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"signed answer\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 #1740 thinking signed after a compaction still matches its request prefix live, restored, and restored again" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const signed = comptime [_][]const u8{ signedAnswerSse("SIGNED-7"), signedAnswerSse("SIGNED-8"), signedAnswerSse("SIGNED-9"), FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ++ signed), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try fixture.runText(1, &old_context, 1);
+    for (2..7) |id| _ = try fixture.runText(id, "recent context", 1);
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_COMPACTED, compact_result.outcome_code);
+
+    _ = try fixture.runText(7, "first after compact", 1);
+    _ = try fixture.runText(8, "live", 1);
+    try fixture.reopen();
+    _ = try fixture.runText(9, "restored", 1);
+    try fixture.reopen();
+    _ = try fixture.runText(10, "restored again", 1);
+
+    const produced = [_][]const u8{ "\"signature\":\"SIGNED-7\"", "\"signature\":\"SIGNED-8\"", "\"signature\":\"SIGNED-9\"" };
+    for (8..11, 1..) |request, expected| {
+        const body = try requestBody(server, request);
+        try std.testing.expect(contains(body, "Another language model started"));
+        for (produced, 1..) |signature, n| try std.testing.expectEqual(n <= expected, contains(body, signature));
+    }
 }

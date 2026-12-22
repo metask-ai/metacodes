@@ -21,6 +21,24 @@ pub fn requestOutputTokens(listed_output_tokens: u32, raw_context_window: u32) u
     return @min(listed_output_tokens, raw_context_window / 2);
 }
 
+pub const Window = union(enum) {
+    host_declared: u32,
+    estimated: u32,
+
+    pub fn tokens(self: Window) u32 {
+        return switch (self) {
+            inline else => |value| value,
+        };
+    }
+
+    pub fn outputReserve(self: Window, output_tokens: u32) u32 {
+        return switch (self) {
+            .host_declared => output_tokens,
+            .estimated => |window| requestOutputTokens(output_tokens, window),
+        };
+    }
+};
+
 pub const ContextPressure = struct {
     pub const Level = enum {
         low,
@@ -239,4 +257,14 @@ test "ContextPressure learned cap lowers every threshold and never raises them" 
     // Tiny observed caps degrade gracefully (saturating), no underflow.
     const tiny = ContextPressure.fromModelWithCap(200_000, 32_000, null, 0, 100);
     try std.testing.expectEqual(@as(usize, 0), tiny.auto_compact_threshold);
+}
+
+test "Window.outputReserve: an estimated window keeps half for the input, one the Host declares reserves the whole output" {
+    for ([_]u32{ 127_000, 128_000, 131_072, 1_048_576 }) |output| {
+        const estimated = Window{ .estimated = 128_000 };
+        try std.testing.expectEqual(@as(u32, 64_000), estimated.outputReserve(output));
+        try std.testing.expect(!ContextPressure.fromModel(estimated.tokens(), estimated.outputReserve(output), null, 20_000).isAtAutoCompactThreshold());
+        try std.testing.expectEqual(output, (Window{ .host_declared = 1_050_000 }).outputReserve(output));
+    }
+    try std.testing.expectEqual(@as(u32, 4_096), (Window{ .estimated = 128_000 }).outputReserve(4_096));
 }

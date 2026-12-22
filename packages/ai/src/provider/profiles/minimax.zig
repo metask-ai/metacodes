@@ -43,8 +43,8 @@ const M3_CONTROLS = [_]controls.ControlSpec{.{
 }};
 
 /// 1M window ("1M long context", M3.1-Flash). Output is declared as 131,072,
-/// the recommended value: this repository never sends `max_completion_tokens`
-/// although the API accepts up to 524,288.
+/// the recommended value: `max_completion_tokens` is sent only when the user
+/// sets a limit, although the API accepts up to 524,288.
 const LIMITS = offer.EffectiveLimits{
     .context_window = 1_000_000,
     .max_output_tokens = 131_072,

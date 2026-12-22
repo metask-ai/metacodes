@@ -34,6 +34,8 @@ pub const effortLabel = effort_labels.effortLabel;
 
 pub const switched_on_level: types.ReasoningEffort = .medium;
 
+pub const ReasoningOff = enum { unknown, can_disable, no_reasoning };
+
 pub const Catalog = struct {
     allocator: std.mem.Allocator,
     /// model_id → {max_tokens, max_input_tokens}。entry 里的 string 由 allocator 拥有。
@@ -63,6 +65,7 @@ pub const Catalog = struct {
         messages: ?bool = null,
         chat_completions: ?bool = null,
         thinking_switch: model_adapter.ThinkingSwitch = .family,
+        reasoning_off: ReasoningOff = .unknown,
 
         pub fn servedOnMessagesOrChat(self: Entry) bool {
             const messages = self.messages != false;
@@ -123,7 +126,7 @@ pub const Catalog = struct {
         for (self.entries.items) |entry| {
             const id = try allocator.dupe(u8, entry.model_id);
             errdefer allocator.free(id);
-            try copy.entries.append(allocator, .{ .model_id = id, .max_tokens = entry.max_tokens, .max_input_tokens = entry.max_input_tokens, .reasoning_mask = entry.reasoning_mask, .image_input = entry.image_input, .effort_vocabulary = entry.effort_vocabulary, .messages = entry.messages, .chat_completions = entry.chat_completions, .thinking_switch = entry.thinking_switch });
+            try copy.entries.append(allocator, .{ .model_id = id, .max_tokens = entry.max_tokens, .max_input_tokens = entry.max_input_tokens, .reasoning_mask = entry.reasoning_mask, .image_input = entry.image_input, .effort_vocabulary = entry.effort_vocabulary, .messages = entry.messages, .chat_completions = entry.chat_completions, .thinking_switch = entry.thinking_switch, .reasoning_off = entry.reasoning_off });
         }
         return copy;
     }
@@ -204,6 +207,7 @@ pub const Catalog = struct {
                 .messages = messages,
                 .chat_completions = chat_completions,
                 .thinking_switch = thinking_switch,
+                .reasoning_off = if (gateway) |g| g.reasoning_off else .unknown,
             });
             log.debug("catalog", "model {s}: max_tokens={?d} max_input_tokens={?d} image_input={?}", .{ id, mt, mit, image_input });
         }
@@ -385,9 +389,9 @@ fn effortBlockMask(caps: []const u8) u8 {
     return mask;
 }
 
-const GatewayReasoning = struct { mask: u8, vocabulary: EffortVocabulary, thinking_switch: model_adapter.ThinkingSwitch };
+const GatewayReasoning = struct { mask: u8, vocabulary: EffortVocabulary, thinking_switch: model_adapter.ThinkingSwitch, reasoning_off: ReasoningOff };
 
-const switched_on_or_off = GatewayReasoning{ .mask = reasoningBit(switched_on_level), .vocabulary = .on_off, .thinking_switch = .off_or_on };
+const switched_on_or_off = GatewayReasoning{ .mask = reasoningBit(switched_on_level), .vocabulary = .on_off, .thinking_switch = .off_or_on, .reasoning_off = .can_disable };
 
 fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasoning {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, caps, .{}) catch return null;
@@ -395,10 +399,11 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
     const raw = metask_reasoning.parseRawReasoning(parsed.object);
     if (!raw.present) return null;
     if (raw.supported != true or raw.translated != true) {
-        return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported };
+        return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported, .reasoning_off = if (raw.supported == false) .no_reasoning else .unknown };
     }
     const eval = metask_reasoning.evaluate(raw, null, .anthropic_messages);
-    if (!eval.visible) return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported };
+    if (!eval.visible) return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported, .reasoning_off = .unknown };
+    const reasoning_off: ReasoningOff = if (raw.disable_supported) .can_disable else .unknown;
     return switch (raw.efforts) {
         .levels => |lv| blk: {
             var mask: u8 = 0;
@@ -408,6 +413,7 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
                 .mask = mask,
                 .vocabulary = .neutral,
                 .thinking_switch = if (mask != 0 and raw.disable_supported) .off_or_levels else .family,
+                .reasoning_off = reasoning_off,
             };
         },
         .empty => switched_on_or_off,
@@ -415,6 +421,7 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
             .mask = 0,
             .vocabulary = if (raw.disable_supported) .on_off else .neutral,
             .thinking_switch = if (raw.disable_supported) .off_or_levels else .family,
+            .reasoning_off = reasoning_off,
         },
     };
 }
@@ -1003,6 +1010,29 @@ test "Catalog withholds none for no-choice Metask models (always-on, missing rea
         try std.testing.expectEqual(model_adapter.ThinkingSwitch.unsupported, entry.thinking_switch);
     }
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.high}, reasoningOptions(catalog.entries.items[5].reasoning_mask, &buf));
+}
+
+test "Catalog records whether a Metask model's reasoning can be turned off, and treats a missing reasoning block as unknown" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[
+        \\ {"id":"levels-disable","capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":true}}}},
+        \\ {"id":"switch-disable","capabilities":{"reasoning":{"supported":true,"translated":true,"efforts":[],"disable":{"supported":true}}}},
+        \\ {"id":"missing-efforts-disable","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true}}}},
+        \\ {"id":"no-reasoning","capabilities":{"reasoning":{"supported":false}}},
+        \\ {"id":"levels-no-disable","capabilities":{"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":false}}}},
+        \\ {"id":"untranslated-disable","capabilities":{"reasoning":{"supported":true,"translated":false,"efforts":["low"],"disable":{"supported":true}}}},
+        \\ {"id":"always-on","capabilities":{"reasoning":{"supported":true,"translated":true,"efforts":[],"disable":{"supported":false}}}},
+        \\ {"id":"no-block","capabilities":{"endpoints":{"messages":{"supported":true}}}}
+        \\]}
+    );
+    const expected = [_]ReasoningOff{ .can_disable, .can_disable, .can_disable, .no_reasoning, .unknown, .unknown, .unknown, .unknown };
+    try std.testing.expectEqual(expected.len, catalog.entries.items.len);
+    for (catalog.entries.items, expected) |entry, want| try std.testing.expectEqual(want, entry.reasoning_off);
+    var copy = try catalog.clone(std.testing.allocator);
+    defer copy.deinit();
+    for (copy.entries.items, expected) |entry, want| try std.testing.expectEqual(want, entry.reasoning_off);
 }
 
 test "Catalog non-Metask effortBlockMask ignores minimal-only entry" {

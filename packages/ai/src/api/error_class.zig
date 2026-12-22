@@ -29,6 +29,26 @@ pub fn isImageRejection(status_code: u16, body: []const u8) bool {
     return status_code == 400 and isImageRejected(body);
 }
 
+const THINKING_REJECTIONS = [_][]const u8{
+    "is bound to a different conversation",
+    "Invalid `signature` in `thinking` block",
+    "`redacted_thinking` blocks in the latest assistant message cannot be modified",
+};
+
+pub fn isThinkingRejected(message: []const u8) bool {
+    for (THINKING_REJECTIONS) |phrase| if (std.mem.indexOf(u8, message, phrase) != null) return true;
+    return false;
+}
+
+test "isThinkingRejected: the documented refusals of a replayed thinking block, bare or inside a gateway's envelope" {
+    try std.testing.expect(isThinkingRejected("{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \\\"drop_block\\\".\"}}"));
+    try std.testing.expect(isThinkingRejected("messages.3.content.0: Invalid `signature` in `thinking` block"));
+    try std.testing.expect(isThinkingRejected("messages.3.content.1: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response."));
+    try std.testing.expect(isThinkingRejected("{\"error\":{\"message\":\"Provider returned error\",\"code\":400,\"metadata\":{\"raw\":\"{\\\"message\\\":\\\"messages.1.content.0: Invalid `signature` in `thinking` block\\\"}\"}}}"));
+    try std.testing.expect(!isThinkingRejected("adaptive thinking is not supported on this model"));
+    try std.testing.expect(!isThinkingRejected("messages.1.content.0.thinking.cache_control: Extra inputs are not permitted"));
+}
+
 /// Numbers an overflow message may carry. Every field is optional: this is a
 /// best-effort reading across dialects, and the agent loop keeps a
 /// provider-neutral fallback (the last accepted prompt size) for messages that

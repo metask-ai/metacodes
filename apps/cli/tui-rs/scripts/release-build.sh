@@ -38,6 +38,7 @@ if [ "$staticlib" -eq 1 ]; then
   export METASK_AGENTCORE_LINK=external
 fi
 export METASK_AGENTCORE_BUNDLE_DIR="$bundle"
+export METACODES_TUI_RELEASE=1
 case "$rust_target" in
   *-linux-* | *-windows-gnu*)
     target_env=$(printf '%s' "$rust_target" | tr 'a-z-' 'A-Z_')

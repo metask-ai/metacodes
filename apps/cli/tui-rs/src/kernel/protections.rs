@@ -57,14 +57,10 @@ impl RunSource {
     pub fn primary(self) -> bool {
         self == RunSource::Prompt
     }
-
-    pub fn project_rules(self) -> bool {
-        self != RunSource::Macro
-    }
 }
 
 pub fn run_constraints(source: RunSource, journal: RunJournal, stall_gate: StallGate) -> String {
-    let durable = source.project_rules() && journal == RunJournal::DurableWorkspace;
+    let durable = journal.run_control();
     let stall_gate = if source.primary() {
         stall_gate.interactive_mode()
     } else {

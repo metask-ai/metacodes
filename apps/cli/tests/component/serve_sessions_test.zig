@@ -1832,7 +1832,7 @@ test "serve completes a Run when legacy kernel env vars are set" {
     try sse.waitFor("\"run_done\"");
 }
 
-test "serve completes a Run with active project-rules bundle when legacy kernel env vars are set" {
+test "serve completes a Run when legacy kernel env vars are set and a promoted bundle sits in the state root's unread project-rules directory" {
     const resolved_kernel = (try core.formal_test_kernel.resolve(std.testing.io, .project)) orelse return error.SkipZigTest;
     const paths = @import("platform").paths;
     const a = std.testing.allocator;

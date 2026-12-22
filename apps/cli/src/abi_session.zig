@@ -685,43 +685,103 @@ pub const Session = struct {
 
         pub const Entry = struct {
             session_id: []const u8,
+            display_label: []const u8 = "",
             title: []const u8,
+            title_guess: []const u8 = "",
+            auto_title: []const u8 = "",
+            custom_title: []const u8 = "",
+            title_source: []const u8 = "",
             model: []const u8,
+            created_at_ms: i64 = 0,
+            last_modified_ns: i128 = 0,
             message_count: usize,
+            byte_size: u64 = 0,
+            archived: bool = false,
+            format_version: u32 = 1,
+            writer_product: []const u8 = "",
+            creator_product: []const u8 = "",
+            kernel_version: []const u8 = "",
         };
-
-        pub fn resolve(self: SavedSessions, query: []const u8) ?[]const u8 {
-            if (query.len == 0) return null;
-            if (std.fmt.parseInt(usize, query, 10) catch null) |n| {
-                if (n >= 1 and n <= self.sessions.len) return self.sessions[n - 1].session_id;
-            }
-            for (self.sessions) |entry| {
-                if (std.mem.startsWith(u8, entry.session_id, query)) return entry.session_id;
-            }
-            return null;
-        }
     };
 
-    fn queryProject(self: *Session, gpa: std.mem.Allocator, cwd: []const u8, comptime Response: type) Error!std.json.Parsed(Response) {
-        const request = try std.json.Stringify.valueAlloc(gpa, .{ .cwd = cwd }, .{});
+    pub const ListSessionsOptions = struct {
+        query: []const u8 = "",
+        match_mode: []const u8 = "picker",
+        source: []const u8 = "all",
+        sort: []const u8 = "updated_desc",
+        include_archived: bool = false,
+    };
+
+    pub const ResolveSessionOptions = struct {
+        query: []const u8 = "",
+        latest: bool = false,
+        include_archived: bool = false,
+    };
+
+    fn queryProject(
+        self: *Session,
+        gpa: std.mem.Allocator,
+        cwd: []const u8,
+        opts: ListSessionsOptions,
+        comptime Response: type,
+    ) Error!std.json.Parsed(Response) {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{
+            .cwd = cwd,
+            .query = opts.query,
+            .match_mode = opts.match_mode,
+            .source = opts.source,
+            .sort = opts.sort,
+            .include_archived = opts.include_archived,
+        }, .{});
         defer gpa.free(request);
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&out);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        defer self.api.bufferRelease()(&diagnostic);
         const status = self.api.transcript().listSessions()(self.runtime, sdk.bytesView(request), &out, &diagnostic);
-        if (status != wire.STATUS_OK) return error.Refused;
+        try self.settle(status, &diagnostic);
         const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
         return std.json.parseFromSlice(Response, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err|
             if (err == error.OutOfMemory) error.OutOfMemory else error.Refused;
     }
 
     pub fn savedSessions(self: *Session, gpa: std.mem.Allocator, cwd: []const u8) Error!std.json.Parsed(SavedSessions) {
-        return self.queryProject(gpa, cwd, SavedSessions);
+        return self.queryProject(gpa, cwd, .{}, SavedSessions);
+    }
+
+    pub fn savedSessionsFiltered(
+        self: *Session,
+        gpa: std.mem.Allocator,
+        cwd: []const u8,
+        opts: ListSessionsOptions,
+    ) Error!std.json.Parsed(SavedSessions) {
+        return self.queryProject(gpa, cwd, opts, SavedSessions);
+    }
+
+    pub fn resolveSavedSession(
+        self: *Session,
+        gpa: std.mem.Allocator,
+        cwd: []const u8,
+        opts: ResolveSessionOptions,
+    ) Error!std.json.Parsed(SavedSessions.Entry) {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{
+            .cwd = cwd,
+            .query = opts.query,
+            .latest = opts.latest,
+            .include_archived = opts.include_archived,
+        }, .{});
+        defer gpa.free(request);
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const status = self.api.transcript().resolveSessionId()(self.runtime, sdk.bytesView(request), &out, &diagnostic);
+        try self.settle(status, &diagnostic);
+        const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
+        return std.json.parseFromSlice(SavedSessions.Entry, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err|
+            if (err == error.OutOfMemory) error.OutOfMemory else error.Refused;
     }
 
     pub fn projectDirectory(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
-        var parsed = try self.queryProject(gpa, self.workspace_root, struct { project_dir: []const u8 });
+        var parsed = try self.queryProject(gpa, self.workspace_root, .{}, struct { project_dir: []const u8 });
         defer parsed.deinit();
         return gpa.dupe(u8, parsed.value.project_dir);
     }

@@ -143,7 +143,9 @@ block to the conversation as a provider-private `reasoning_item` (its Converse
 JSON, verbatim, gated by model name), which the transcript and the AgentCore
 checkpoint keep; the next request for the same model writes the same bytes
 back at the head of their assistant message, so the signature survives a
-resume and the cached prefix stays byte-identical.
+resume and the cached prefix stays byte-identical. Anthropic Messages and
+OpenRouter keep their signed thinking the same way; what decides whether it
+goes back is in [API.md](API.md#signed-thinking-anthropic-messages-openrouter).
 
 ## Amazon Bedrock
 

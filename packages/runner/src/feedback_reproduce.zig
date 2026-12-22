@@ -1,6 +1,8 @@
 const std = @import("std");
 const transcript = @import("metacodes-internal").core.transcript;
+const session_query = @import("metacodes-internal").core.session_query;
 const session_bundle = @import("metacodes-internal").core.session_bundle;
+const state_root_mod = @import("metacodes-base").util.state_root;
 const util_fs = @import("metacodes-internal").util.fs;
 const util_time = @import("metacodes-internal").util.time;
 const platform = @import("metacodes-internal").platform;
@@ -102,14 +104,22 @@ pub fn runWithOutcome(
         return .{ .exit = 1 };
     };
     std.debug.print("{s}", .{restored.summary});
-    std.debug.print("Restored as session {s} in {s}\n", .{ restored.session_id, restored.session_dir });
+    if (formatRestoredNotice(arena, restored.display_label, restored.cwd)) |notice| {
+        std.debug.print("{s}\n", .{notice});
+    } else |_| {
+        std.debug.print("Restored session in {s}\n", .{restored.cwd});
+    }
     if (resume_when_done and restored_json == null) {
         const session_id = gpa.dupe(u8, restored.session_id) catch return .{ .exit = 1 };
+        const display_label = gpa.dupe(u8, restored.display_label) catch return .{ .exit = 1 };
+        const hint_target = gpa.dupe(u8, restored.hint_target) catch return .{ .exit = 1 };
         const owned_state = gpa.dupe(u8, state_root) catch return .{ .exit = 1 };
         const owned_sessions = gpa.dupe(u8, effective_sessions) catch return .{ .exit = 1 };
         const owned_model = if (restored.model) |model| gpa.dupe(u8, model) catch return .{ .exit = 1 } else null;
         return .{ .resume_session = .{
             .session_id = session_id,
+            .display_label = display_label,
+            .hint_target = hint_target,
             .state_root = owned_state,
             .sessions_root = owned_sessions,
             .model = owned_model,
@@ -118,14 +128,36 @@ pub fn runWithOutcome(
     const json_path = restored_json orelse {
         var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hint_buf);
-        resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, restored.session_id, null) catch {
-            std.debug.print("Resume it with: {s} --resume {s}\n", .{ command_name, restored.session_id });
-            return .{ .exit = 0 };
+        const outcome = resume_hint.writeResumeCommand(arena, &w, command_name, explicit_state_dir, explicit_sessions_dir, restored.hint_target, null) catch |err| switch (err) {
+            error.Unquotable => return .{ .exit = 0 },
+            else => blk: {
+                var fallback_buf: [512]u8 = undefined;
+                var fw: std.Io.Writer = .fixed(&fallback_buf);
+                const fb_out = resume_hint.writeResumeCommand(arena, &fw, command_name, null, null, restored.hint_target, null) catch |fb_err| switch (fb_err) {
+                    error.Unquotable => return .{ .exit = 0 },
+                    else => {
+                        std.debug.print("Resume it with: {s} --resume\n", .{command_name});
+                        return .{ .exit = 0 };
+                    },
+                };
+                std.debug.print("Resume it with: {s}\n", .{fw.buffered()});
+                if (fb_out.fallback) std.debug.print("{s}\n", .{resume_hint.windows_fallback_note});
+                break :blk null;
+            },
         };
-        std.debug.print("Resume it with: {s}\n", .{w.buffered()});
+        if (outcome) |ok| {
+            std.debug.print("Resume it with: {s}\n", .{w.buffered()});
+            if (ok.fallback) std.debug.print("{s}\n", .{resume_hint.windows_fallback_note});
+        }
         return .{ .exit = 0 };
     };
-    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{
+    const RestoredJson = struct {
+        session_id: []const u8,
+        state_root: []const u8,
+        sessions_root: []const u8 = "",
+        model: ?[]const u8,
+    };
+    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredJson{
         .session_id = restored.session_id,
         .state_root = state_root,
         .sessions_root = effective_sessions,
@@ -140,6 +172,8 @@ pub fn runWithOutcome(
 
 pub const RestoredSession = struct {
     session_id: []const u8,
+    display_label: []const u8 = "",
+    hint_target: []const u8 = "",
     state_root: []const u8,
     sessions_root: []const u8 = "",
     model: ?[]const u8,
@@ -171,9 +205,18 @@ fn describe(err: anyerror) []const u8 {
 const Restored = struct {
     model: ?[]const u8,
     session_id: []const u8,
-    session_dir: []const u8,
+    display_label: []const u8,
+    hint_target: []const u8,
+    cwd: []const u8,
     summary: []const u8,
 };
+
+pub fn formatRestoredNotice(allocator: std.mem.Allocator, display_label: []const u8, cwd: []const u8) error{OutOfMemory}![]u8 {
+    const clean = try session_query.sanitizeTerminalDisplay(allocator, display_label);
+    defer allocator.free(clean);
+    const shown = session_query.displayLabelOrUntitled(clean);
+    return std.fmt.allocPrint(allocator, "Restored '{s}' in {s}", .{ shown, cwd });
+}
 
 fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessions_root: []const u8, target: []const u8) !Restored {
     const work = try workDir(arena, state_root);
@@ -192,10 +235,14 @@ fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessi
     const report_id = reportId(arena, report) orelse std.fs.path.stem(target);
     const sessions: transcript.StateRoot = .{ .path = sessions_root };
     const restored = try session_bundle.restore(arena, sessions, cwd, transcript_path, report_id);
+    const legacy_root: ?transcript.StateRoot = if (state_root_mod.legacySessionsRoot()) |p| .{ .path = p } else null;
+    const display = try resume_hint.resolveSessionDisplay(arena, sessions_root, legacy_root, raw_cwd, &restored.id.bytes);
     return .{
         .model = reportedModel(arena, report),
         .session_id = try arena.dupe(u8, &restored.id.bytes),
-        .session_dir = try transcript.sessionDir(arena, sessions, cwd, restored.id),
+        .display_label = display.display_label,
+        .hint_target = display.hint_target,
+        .cwd = cwd,
         .summary = try summary(arena, report, report_id),
     };
 }
@@ -289,7 +336,7 @@ fn reportId(arena: std.mem.Allocator, report: ?[]const u8) ?[]const u8 {
 fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    try w.print("Feedback report {s}\n", .{report_id});
+    try w.print("Feedback report {s}\n", .{try session_query.sanitizeTerminalDisplay(arena, report_id)});
     const bytes = report orelse {
         try w.writeAll("  (no report.json in the bundle)\n");
         return out.written();
@@ -300,38 +347,38 @@ fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8)
     };
     if (value != .object) return out.written();
     const root = value.object;
-    for ([_][]const u8{ "kind", "created_at", "session_id" }) |name| try line(w, name, root.get(name));
+    for ([_][]const u8{ "kind", "created_at", "session_id" }) |name| try line(arena, w, name, root.get(name));
     if (root.get("client")) |client| if (client == .object) {
-        for ([_][]const u8{ "version", "commit", "os", "arch", "terminal", "model", "provider" }) |name| try line(w, name, client.object.get(name));
+        for ([_][]const u8{ "version", "commit", "os", "arch", "terminal", "model", "provider" }) |name| try line(arena, w, name, client.object.get(name));
     };
     if (root.get("diagnostics")) |diagnostics| if (diagnostics == .object and diagnostics.object.count() > 0) {
         try w.writeAll("  diagnostics:\n");
         var it = diagnostics.object.iterator();
         while (it.next()) |entry| {
-            try w.print("    {s}: ", .{entry.key_ptr.*});
-            try writeScalar(w, entry.value_ptr.*);
+            try w.print("    {s}: ", .{try session_query.sanitizeTerminalDisplay(arena, entry.key_ptr.*)});
+            try writeScalar(arena, w, entry.value_ptr.*);
             try w.writeAll("\n");
         }
     };
     if (root.get("description")) |description| if (description == .string and description.string.len > 0) {
         try w.writeAll("  description:\n");
         var lines = std.mem.splitScalar(u8, description.string, '\n');
-        while (lines.next()) |text| try w.print("    {s}\n", .{text});
+        while (lines.next()) |text| try w.print("    {s}\n", .{try session_query.sanitizeTerminalDisplay(arena, text)});
     };
     return out.written();
 }
 
-fn line(w: *std.Io.Writer, name: []const u8, value: ?std.json.Value) !void {
+fn line(arena: std.mem.Allocator, w: *std.Io.Writer, name: []const u8, value: ?std.json.Value) !void {
     const found = value orelse return;
     if (found == .null) return;
     try w.print("  {s}: ", .{name});
-    try writeScalar(w, found);
+    try writeScalar(arena, w, found);
     try w.writeAll("\n");
 }
 
-fn writeScalar(w: *std.Io.Writer, value: std.json.Value) !void {
+fn writeScalar(arena: std.mem.Allocator, w: *std.Io.Writer, value: std.json.Value) !void {
     switch (value) {
-        .string => |text| try w.writeAll(text),
+        .string => |text| try w.writeAll(try session_query.sanitizeTerminalDisplay(arena, text)),
         else => try std.json.Stringify.value(value, .{}, w),
     }
 }
@@ -375,4 +422,45 @@ test "the summary shows the version, model and diagnostics of the report" {
         "Feedback report FB-1\n  kind: bug\n  version: 0.15.1\n  model: m\n  diagnostics:\n    http_status: 429\n  description:\n    a\n    b\n",
         text,
     );
+}
+
+test "the summary strips terminal escape sequences from every report field it prints" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const text = try summary(
+        arena_state.allocator(),
+        "{\"kind\":\"bug\\u001b[2J\",\"client\":{\"version\":\"1\\u001b]0;pwn\\u0007.0\"},\"diagnostics\":{\"k\\u001b[31m\":\"v\\u001b[0m\"},\"description\":\"lost\\u001b]0;pwn\\u0007 it\\nline\\u001b[2J two\"}",
+        "FB-\x1b]0;x\x072",
+    );
+    try testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, text, 0x07) == null);
+    try testing.expectEqualStrings(
+        "Feedback report FB-2\n  kind: bug\n  version: 1.0\n  diagnostics:\n    k: v\n  description:\n    lost it\n    line two\n",
+        text,
+    );
+}
+
+test "formatRestoredNotice strips terminal escape sequences from display labels" {
+    const a = testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "tests/fixtures/terminal_title_sanitize_vectors.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+
+    for (parsed.value.array.items) |vec_v| {
+        const obj = vec_v.object;
+        const input = obj.get("input").?.string;
+        const expected = obj.get("expected").?.string;
+        const notice = try formatRestoredNotice(a, input, "/work");
+        defer a.free(notice);
+        try testing.expect(std.mem.indexOfScalar(u8, notice, 0x1b) == null);
+        try testing.expect(std.mem.indexOfScalar(u8, notice, 0x07) == null);
+        const want = try std.fmt.allocPrint(a, "Restored '{s}' in /work", .{expected});
+        defer a.free(want);
+        try testing.expectEqualStrings(want, notice);
+    }
+
+    const empty_only = try formatRestoredNotice(a, "\x1b]0;pwn\x07", "/work");
+    defer a.free(empty_only);
+    try testing.expectEqualStrings("Restored '(untitled session)' in /work", empty_only);
 }

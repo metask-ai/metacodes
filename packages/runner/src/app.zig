@@ -492,7 +492,7 @@ pub const SessionFactory = struct {
     pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
         var config = self.config;
         config.session_id = id.asSlice();
-        if (restore) config.resume_session = id.asSlice();
+        if (restore) config.resume_session = .{ .query = id.asSlice() };
         return App.init(gpa, io, config, self.api_key);
     }
 };
@@ -1108,6 +1108,7 @@ pub const App = struct {
             app.openai_client = openai_mod.OpenAIClient.init(allocator, io, api_key, config.model, config.base_url);
             app.openai_client.?.protocol = config.openai_protocol;
             app.openai_client.?.web_search = config.web_search;
+            app.openai_client.?.max_tokens_override = config.max_tokens;
             app.openai_client.?.auth_scheme = config.auth_scheme;
             app.openai_client.?.reasoning_effort = config.reasoning_effort;
             app.openai_client.?.overrides = buildOverridesFromConfig(config);
@@ -1118,6 +1119,7 @@ pub const App = struct {
         if (config.provider_kind == .gemini) {
             app.gemini_client = gemini_mod.GeminiClient.init(allocator, io, api_key, config.model, config.base_url);
             app.gemini_client.?.overrides = buildOverridesFromConfig(config);
+            app.gemini_client.?.max_tokens_override = config.max_tokens;
         }
         // Bedrock 后端:仅当 provider_kind==.bedrock 才建(Converse + AWS event stream)。
         if (config.provider_kind == .bedrock) {
@@ -1400,7 +1402,7 @@ pub const App = struct {
             } else {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (METACODES_NO_PROBE)", .{});
             }
-            // CLI --max-tokens 覆盖(仅作用于 anthropic api_client)
+            // CLI --max-tokens 覆盖
             app.api_client.setMaxTokensOverride(config.max_tokens);
             app.api_client.reasoning_effort = config.reasoning_effort;
         } else if (config.provider_kind == .openai and bound and !metask_session_active and
@@ -1781,6 +1783,7 @@ pub const App = struct {
             }
         }
         if (app.abort.isAborted()) return error.Aborted;
+        if (stream.stopReason().isAbnormalTerminal()) return error.AnswerIncomplete;
         return try text.toOwnedSlice(allocator);
     }
 
@@ -4559,6 +4562,7 @@ pub const App = struct {
                     );
                     app.openai_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.openai_client.?.overrides = buildOverridesFromConfig(app.config);
+                    app.openai_client.?.max_tokens_override = app.config.max_tokens;
                     app.openai_client.?.reasoning_effort = app.config.reasoning_effort;
                     app.openai_client.?.model_context = &app.model_context;
                     app.openai_client.?.token_refresh.setRenewal(app.tokenRenewalHook());
@@ -4574,6 +4578,7 @@ pub const App = struct {
                     );
                     app.gemini_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.gemini_client.?.overrides = buildOverridesFromConfig(app.config);
+                    app.gemini_client.?.max_tokens_override = app.config.max_tokens;
                     created_client = true;
                 },
                 .bedrock => if (app.bedrock_client == null) {
@@ -5276,7 +5281,7 @@ pub const App = struct {
     /// `POST /sessions/create {"resume":true}`). The same steps as `/resume`:
     /// `transcript.loadTranscript`, a writer reopened past the restored
     /// messages (App.init opened one at zero, which would append them a second
-    /// time), the session's goal and its own model route (`--resume <id>`
+    /// time), the session's goal and its own model route (`--resume`
     /// prints the result, as `/resume` does). Leaves the App unchanged on error.
     pub fn resumePersistedConversation(app: *App) !session_host.ResumedConversation {
         std.debug.assert(app.conversation.len() == 0);

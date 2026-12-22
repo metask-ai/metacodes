@@ -13,6 +13,7 @@
 //! 是 dead code),用户无法配置这些方言字段。
 
 const types = @import("../types.zig");
+const vendor_mod = @import("../provider/vendor.zig");
 
 pub const ReasoningEffort = types.ReasoningEffort;
 pub const ToolChoice = @import("request.zig").ToolChoice;
@@ -30,6 +31,8 @@ pub const RequestOverrides = struct {
     /// 工具选择(per-call 工具行为,不进 Config;但 agent_loop 内部 per-turn 可传)。
     /// null = 不发 tool_choice(模型默认行为)。
     tool_choice: ?ToolChoice = null,
+
+    output_limit: ?OutputLimit = null,
 
     /// 结构化输出格式。null = 不发 response_format。
     /// dialect.serializeResponseFormat 会按 profile.response_format_support 能力守门
@@ -56,6 +59,7 @@ pub const RequestOverrides = struct {
     pub fn isEmpty(self: RequestOverrides) bool {
         return self.reasoning_effort == null and
             self.tool_choice == null and
+            self.output_limit == null and
             self.response_format == null and
             self.prompt_cache_key == null and
             self.parallel_tool_calls == null and
@@ -69,6 +73,7 @@ pub const RequestOverrides = struct {
         return .{
             .reasoning_effort = self.reasoning_effort orelse other.reasoning_effort,
             .tool_choice = self.tool_choice orelse other.tool_choice,
+            .output_limit = self.output_limit orelse other.output_limit,
             .response_format = self.response_format orelse other.response_format,
             .prompt_cache_key = self.prompt_cache_key orelse other.prompt_cache_key,
             .parallel_tool_calls = self.parallel_tool_calls orelse other.parallel_tool_calls,
@@ -173,4 +178,124 @@ test "RequestOverrides merge:都 null 仍 null" {
     const b: RequestOverrides = .{};
     const merged = a.merge(b);
     try std.testing.expect(merged.isEmpty());
+}
+
+pub const OutputLimitField = enum {
+    max_tokens,
+    max_completion_tokens,
+    max_output_tokens,
+    gemini_max_output_tokens,
+
+    pub fn wireName(self: OutputLimitField) []const u8 {
+        return switch (self) {
+            .max_tokens => "max_tokens",
+            .max_completion_tokens => "max_completion_tokens",
+            .max_output_tokens => "max_output_tokens",
+            .gemini_max_output_tokens => "maxOutputTokens",
+        };
+    }
+
+    fn minimum(self: OutputLimitField) u32 {
+        return switch (self) {
+            .max_output_tokens => 16,
+            .max_tokens, .max_completion_tokens, .gemini_max_output_tokens => 1,
+        };
+    }
+};
+
+pub const OutputLimit = struct {
+    field: OutputLimitField,
+    tokens: u32,
+
+    pub fn appendMember(self: OutputLimit, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+        try out.print(allocator, "\"{s}\":{d}", .{ self.field.wireName(), self.tokens });
+    }
+};
+
+pub const OutputBudget = struct {
+    tokens: u32,
+    sent: ?OutputLimit = null,
+
+    pub fn resolve(field: ?OutputLimitField, requested: ?u32, host_declared: ?u32, assumed: u32) OutputBudget {
+        if (field) |name| if (requested) |tokens| {
+            const limit = OutputLimit{ .field = name, .tokens = @max(tokens, name.minimum()) };
+            return .{ .tokens = limit.tokens, .sent = limit };
+        };
+        return .{ .tokens = host_declared orelse assumed };
+    }
+};
+
+pub fn openaiOutputLimitField(protocol: types.OpenAIProtocol, declared: ?vendor_mod.Vendor, request_profile: ?vendor_mod.RequestProfile) ?OutputLimitField {
+    if (request_profile) |route| if (!route.acceptsOutputLimit()) return null;
+    const vendor = declared orelse return null;
+    return switch (protocol) {
+        .chat_completions => switch (vendor) {
+            .openai, .kimi, .minimax, .qwen, .openrouter => .max_completion_tokens,
+            .deepseek, .glm, .mistral => .max_tokens,
+            .claude, .gemini, .metask => null,
+        },
+        .responses => switch (vendor) {
+            .openai => .max_output_tokens,
+            .claude, .gemini, .glm, .kimi, .deepseek, .qwen, .minimax, .mistral, .openrouter, .metask => null,
+        },
+    };
+}
+
+pub fn geminiOutputLimitField(declared: ?vendor_mod.Vendor) ?OutputLimitField {
+    return switch (declared orelse return null) {
+        .gemini => .gemini_max_output_tokens,
+        .openai, .claude, .glm, .kimi, .deepseek, .qwen, .minimax, .mistral, .openrouter, .metask => null,
+    };
+}
+
+test "output limit budget: only a requested limit on a route with a field is sent, and the local budget is that same number" {
+    const sent = OutputBudget.resolve(.max_completion_tokens, 1234, 52_000, 4096);
+    try std.testing.expectEqual(@as(u32, 1234), sent.tokens);
+    try std.testing.expectEqual(OutputLimit{ .field = .max_completion_tokens, .tokens = 1234 }, sent.sent.?);
+
+    const unknown_route = OutputBudget.resolve(null, 1234, 52_000, 4096);
+    try std.testing.expectEqual(@as(u32, 52_000), unknown_route.tokens);
+    try std.testing.expect(unknown_route.sent == null);
+
+    const declared = OutputBudget.resolve(.max_completion_tokens, null, 52_000, 4096);
+    try std.testing.expectEqual(@as(u32, 52_000), declared.tokens);
+    try std.testing.expect(declared.sent == null);
+
+    const assumed = OutputBudget.resolve(.max_completion_tokens, null, null, 4096);
+    try std.testing.expectEqual(@as(u32, 4096), assumed.tokens);
+    try std.testing.expect(assumed.sent == null);
+}
+
+test "output limit budget: the Responses minimum of 16 raises the sent limit and the budget together" {
+    const raised = OutputBudget.resolve(.max_output_tokens, 5, null, 4096);
+    try std.testing.expectEqual(@as(u32, 16), raised.tokens);
+    try std.testing.expectEqual(@as(u32, 16), raised.sent.?.tokens);
+    try std.testing.expectEqual(@as(u32, 5), OutputBudget.resolve(.max_completion_tokens, 5, null, 4096).sent.?.tokens);
+}
+
+test "output limit fields follow the declared vendor; an undeclared, Metask or Codex route has none" {
+    const Case = struct { vendor: vendor_mod.Vendor, chat: ?OutputLimitField, responses: ?OutputLimitField, gemini: ?OutputLimitField };
+    const cases = [_]Case{
+        .{ .vendor = .openai, .chat = .max_completion_tokens, .responses = .max_output_tokens, .gemini = null },
+        .{ .vendor = .kimi, .chat = .max_completion_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .minimax, .chat = .max_completion_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .qwen, .chat = .max_completion_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .openrouter, .chat = .max_completion_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .deepseek, .chat = .max_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .glm, .chat = .max_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .mistral, .chat = .max_tokens, .responses = null, .gemini = null },
+        .{ .vendor = .claude, .chat = null, .responses = null, .gemini = null },
+        .{ .vendor = .metask, .chat = null, .responses = null, .gemini = null },
+        .{ .vendor = .gemini, .chat = null, .responses = null, .gemini = .gemini_max_output_tokens },
+    };
+    try std.testing.expectEqual(@typeInfo(vendor_mod.Vendor).@"enum".fields.len, cases.len);
+    for (cases) |case| {
+        try std.testing.expectEqual(case.chat, openaiOutputLimitField(.chat_completions, case.vendor, null));
+        try std.testing.expectEqual(case.responses, openaiOutputLimitField(.responses, case.vendor, null));
+        try std.testing.expectEqual(case.gemini, geminiOutputLimitField(case.vendor));
+    }
+    try std.testing.expect(openaiOutputLimitField(.chat_completions, null, null) == null);
+    try std.testing.expect(openaiOutputLimitField(.responses, null, null) == null);
+    try std.testing.expect(geminiOutputLimitField(null) == null);
+    try std.testing.expect(openaiOutputLimitField(.responses, .openai, .chatgpt_codex) == null);
 }

@@ -1,0 +1,16 @@
+- A Run whose provider response ends abnormally (refusal, safety or content
+  filter, paused turn, context window filled mid-answer, malformed tool call, or
+  cancelled response) now stops with `STOP_API_ERROR` and one
+  `model_error` event instead of `STOP_END_TURN` with the fragment marked
+  `final` (#1731, #1742). `code` is the provider's own stop identifier,
+  `message` its explanation when it sent one, `http_status` 200 and `retry`
+  `not_retryable`. The fragment's output segment is `partial` and nothing of the
+  response enters the Conversation, so the next Run does not carry it. See
+  "Model failure detail" in `doc/AGENTCORE_BINARY_ABI.md`. It adds no C layout,
+  status code or category.
+- A stream chunk that carries reasoning, text and tool calls together delivers
+  all of them on OpenAI-compatible routes and Gemini. Gemini thought parts
+  arrive as `thinking_chunk` instead of `text_chunk`, and Gemini usage includes
+  thinking tokens and tool-use prompt tokens (#1742).
+- After compaction, the first message of every request is a user message that
+  carries the summary; it was an assistant message (#1742).

@@ -294,7 +294,11 @@ prompt 或工具 schema，因此启用 durability 不改变 prompt-cache key。
 报告 Run 失败后接着处理下一条消息一致）：本次输入不进入 Conversation，Session 回到 idle。被拒的
 suspended Run 续跑（`resumeWithResults`）同样不 poison，答案不进入 Conversation，SessionHost 保留
 挂起：`run_done` 给出错误名，同一 id 的 `ui_request` 再次写入 journal，请求按未回答记录，之后的
-`respond`（重启后也可以）照常续跑。journal 打不开仍会 poison。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
+`respond`（重启后也可以）照常续跑。journal 打不开仍会 poison。gate 生效时，这个 Run 起的子循环
+（Task、TaskBatch 的子任务、模型调用的 `context: fork` Skill）都在同一个 gate 下判定工具调用，写进
+同一个 journal；会在 Run 之后继续跑的工作照旧被拒：`Task(run_in_background)`、带名字的 teammate 和
+`TeamCreate` 返回 `ProjectRulesRequireSynchronousAgent`，后台 `Bash` 和 `Monitor` 返回
+`ProjectRulesRequireSynchronousExecution`。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
 非默认值在 create 时被拒（`error.RunControlRequiresRunJournal`）；启用 project rules 的
 Session 拒绝 `runIsolated`（`error.ProjectRulesUnsupportedForIsolatedRun`），因为 executor
 自己的 loop 不在 gate 之内。C ABI 的 `SessionConfigV1` 没有这个字段。
@@ -393,7 +397,9 @@ driver 就这样做：队列空闲时至多每 `cron_poll_ms` 取一次，只取
 出现两次时创建以 `error.DuplicateModel` 失败，一项什么都没声明时以 `error.EmptyDeclaration` 失败。
 声明的窗口压过 `models.toml`、provider 目录（只有 Anthropic Messages 路由读）和默认值。
 声明的输出上限在 Messages 和 Bedrock 路由上让位于 run policy 的 `request_overrides.max_tokens`；
-OpenAI 兼容和 Gemini 路由不发输出上限，也不接这个覆盖值，声明只进本地预算。
+OpenAI 兼容和 Gemini 路由上声明只进本地预算，从不外发；`request_overrides.max_tokens` 只在
+`SessionConfig.dialect` 声明的厂商有对应字段时按原值外发并计入请求预算；窗口不是 Host 声明时，窗口水位的输出预留不超过窗口一半（字段见
+[API.md](API.md)），其余路由不接这个覆盖值。
 声明压过 provider 目录与内置家族表，对 Session 当前模型、每个 `setModel` 目标和工具用的
 provider 都生效。`Provider.imageInput(model_override)` 返回 `{supported, source}`，`source`
 是 `host` / `catalog` / `model_family` / `unknown`——`unknown` 表示没有任何来源说过，

@@ -440,13 +440,21 @@ test "runner start: --resume of an unknown session exits 1 naming it before anyt
     var server = try harness.MockServer.startRepeatingStatus("{\"data\":[]}", "HTTP/1.1 200 OK", "");
     defer server.stop();
 
-    const run = try case.run(&.{
+    const env: []const []const u8 = &.{
         "METASK_API_KEY=mk-resume",
         try std.fmt.allocPrint(a, "METACODES_BASE_URL={s}", .{try originOf(a, server)}),
-    }, &.{ "--resume", "nosuchsession" });
+    };
+    const run = try case.run(env, &.{ "-p", "hi", "--resume", "nosuchsession" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
     try testing.expectEqual(@as(i32, 1), run.exit_code);
-    try expectContains(run.stderr, "error: no session matching 'nosuchsession' in ");
+    try expectContains(run.stderr, "error: --resume: no session matching 'nosuchsession' (0 sessions in this directory).");
+    try testing.expectEqual(@as(usize, 0), server.requestCount());
+    try testing.expectEqual(@as(usize, 0), try case.sessionDirectories());
+
+    const bare = try case.run(env, &.{ "--resume", "nosuchsession" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ bare.exit_code, bare.stderr });
+    try testing.expectEqual(@as(i32, 2), bare.exit_code);
+    try expectContains(bare.stderr, "error: no prompt: pass -p <prompt>");
     try testing.expectEqual(@as(usize, 0), server.requestCount());
     try testing.expectEqual(@as(usize, 0), try case.sessionDirectories());
 }

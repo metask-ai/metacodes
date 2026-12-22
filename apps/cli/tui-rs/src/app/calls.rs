@@ -15,10 +15,16 @@ pub enum Ask {
     Viewer,
     Retry,
     Compact,
-    Sessions(String),
+    SessionsQuery(crate::kernel::SessionListQuery),
+    RenameSession {
+        session_id: String,
+        custom_title: String,
+    },
     Resume {
         id: String,
         line: String,
+        title: Option<String>,
+        untitled: bool,
     },
     Goal(GoalCall),
     GoalRun(u32),
@@ -59,8 +65,16 @@ impl Ask {
             Ask::Viewer => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
-            Ask::Sessions(_) | Ask::SessionTitle { .. } => Call::ListSessions,
+            Ask::SessionsQuery(query) => Call::ListSessionsQuery(query.clone()),
+            Ask::RenameSession {
+                session_id,
+                custom_title,
+            } => Call::RenameSession {
+                session_id: session_id.clone(),
+                custom_title: custom_title.clone(),
+            },
             Ask::Resume { id, .. } => Call::Resume(id.clone()),
+            Ask::SessionTitle { .. } => Call::ListSessions,
             Ask::Goal(goal) => Call::Goal(goal.clone()),
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
@@ -79,6 +93,17 @@ impl Ask {
     }
 }
 
+pub fn for_current_session<K: Kernel + ?Sized>(kernel: &K, msg: &crate::kernel::KernelMsg) -> bool {
+    match msg {
+        crate::kernel::KernelMsg::Event(crate::kernel::CoreEvent::SessionTitleUpdated(updated)) => {
+            kernel
+                .resume_id()
+                .is_none_or(|current| current == updated.session_id)
+        }
+        _ => true,
+    }
+}
+
 pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if matches!(ask, Ask::GoalContinue)
         && let Ok(crate::kernel::Wakeup::Pending(_)) = kernel.pending_wakeup()
@@ -91,6 +116,26 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if let Ask::SessionTitle { epoch, id } = ask {
         let title = super::sessions::current_title(kernel, id.as_deref());
         return Event::SessionTitle { epoch, title };
+    }
+    if let Ask::RenameSession {
+        session_id,
+        custom_title,
+    } = ask
+    {
+        let active_match = kernel.resume_id().as_deref() == Some(session_id.as_str());
+        let result = kernel
+            .call(&Call::RenameSession {
+                session_id,
+                custom_title,
+            })
+            .map(|reply| match reply {
+                Reply::Json(json) => json,
+                _ => String::new(),
+            });
+        return Event::SessionRenamed {
+            active_match,
+            result,
+        };
     }
     if let Ask::Mode(Some(mode)) = &ask {
         let result = kernel
@@ -359,10 +404,6 @@ pub fn compact_report(r: &CompactReport) -> String {
     }
 }
 
-fn error_name(err: &str) -> &str {
-    err.split(':').next().unwrap_or(err).trim()
-}
-
 fn result(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
     state.transcript.push(kind, text);
     state.transcript.scroll_to_bottom();
@@ -390,6 +431,10 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
         Ask::Compact => match outcome {
+            Ok(Reply::Done) => {
+                state.start_compacting();
+                vec![Effect::RedrawNow]
+            }
             Ok(Reply::Compact(report)) => {
                 match report.outcome {
                     CompactOutcome::Compacted | CompactOutcome::Degraded => {
@@ -422,8 +467,8 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 &format!("/compact failed: {err}"),
             ),
         },
-        Ask::Sessions(arg) => match outcome {
-            Ok(Reply::Json(json)) => super::sessions::listed(state, &arg, &json),
+        Ask::SessionsQuery(q) => match outcome {
+            Ok(Reply::Json(json)) => super::sessions::listed(state, &q.query, &json),
             Ok(_) => Vec::new(),
             Err(err) => result(
                 state,
@@ -431,13 +476,23 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 &format!("listSessions failed: {err}"),
             ),
         },
-        Ask::Resume { id, line } => match outcome {
+        Ask::RenameSession { .. } => Vec::new(),
+        Ask::Resume {
+            id,
+            line,
+            title,
+            untitled,
+        } => match outcome {
             Ok(Reply::Messages(messages)) => {
-                let mut fx = super::sessions::resumed(state, &line, &messages);
-                fx.push(Effect::Kernel(Ask::SessionTitle {
-                    epoch: state.session_epoch,
-                    id: Some(id),
-                }));
+                let mut fx = super::sessions::resumed(state, &line, &messages, untitled);
+                if title.is_some() {
+                    state.session_title = title;
+                } else {
+                    fx.push(Effect::Kernel(Ask::SessionTitle {
+                        epoch: state.session_epoch,
+                        id: Some(id),
+                    }));
+                }
                 fx
             }
             Ok(_) => Vec::new(),
@@ -446,7 +501,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 CellKind::CommandResult,
                 &format!(
                     "load failed: {} (session state unchanged)",
-                    error_name(&err)
+                    super::sessions::shown(&err)
                 ),
             ),
         },
@@ -502,10 +557,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 vec![Effect::RedrawNow]
             }
             Err(err) if err == super::goal::WAKEUP_HOLDS_LOOP => super::goal::held_by_wakeup(state),
-            Err(_) => {
-                state.loop_remaining = None;
-                Vec::new()
-            }
+            Err(err) => super::goal::stop_loop_after_failure(state, Some(&err)),
         },
         Ask::GoalRefresh { epoch } => {
             if epoch == state.session_epoch

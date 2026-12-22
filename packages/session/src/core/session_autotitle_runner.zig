@@ -61,6 +61,7 @@ pub const StartOptions = struct {
     stream_idle_timeout_ms: u64 = session_autotitle.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     tty_skip_model_override: ?bool = null,
     explicit_auto_title_override: ?bool = null,
+    resolved_enabled: ?bool = null,
     request_gate: ?request_gate_mod.Gate = null,
     update_sink: ?UpdateSink = null,
 };
@@ -320,25 +321,7 @@ pub const AutoTitleRunner = struct {
         if (stop_reason != .end_turn) return false;
         const active_writer = writer orelse return false;
 
-        const tty_skip = opts.tty_skip_model_override orelse file_config.isTtySkipModelEnv();
-        const explicit_override = opts.explicit_auto_title_override orelse session.auto_title_override;
-        const env_override = file_config.autoTitleEnvOverride();
-        var config_auto_title: ?bool = null;
-        if (session.workspace.state_root.len > 0) {
-            const cfg = file_config.loadFromHome(self.allocator, session.workspace.state_root) catch file_config.FileConfig{};
-            defer cfg.deinit(self.allocator);
-            config_auto_title = cfg.auto_title;
-        }
-        const enabled = session_autotitle.resolveEnabled(.{
-            .persist_transcript = true,
-            .is_headless = opts.is_headless,
-            .agent_depth = session.agent_depth,
-            .is_teammate = session.isTeammateSession(),
-            .tty_skip_model = tty_skip,
-            .explicit_override = explicit_override,
-            .env_override = env_override,
-            .config_auto_title = config_auto_title,
-        });
+        const enabled = opts.resolved_enabled orelse self.resolveEnabledNow(session, opts);
         if (!enabled) return false;
 
         self.mutex.lock();
@@ -390,6 +373,7 @@ pub const AutoTitleRunner = struct {
                 .model = selection.model,
                 .reasoning_effort = selection.reasoning_effort,
                 .max_tokens_override = selection.max_tokens_override,
+                .transport = selection.transport,
             },
             opts.stream_idle_timeout_ms,
         );
@@ -433,6 +417,28 @@ pub const AutoTitleRunner = struct {
         self.worker_thread = thread;
         self.mutex.unlock();
         return true;
+    }
+
+    fn resolveEnabledNow(self: *AutoTitleRunner, session: *agent_session.AgentSession, opts: StartOptions) bool {
+        const tty_skip = opts.tty_skip_model_override orelse file_config.isTtySkipModelEnv();
+        const explicit_override = opts.explicit_auto_title_override orelse session.auto_title_override;
+        const env_override = file_config.autoTitleEnvOverride();
+        var config_auto_title: ?bool = null;
+        if (session.workspace.state_root.len > 0) {
+            const cfg = file_config.loadFromHome(self.allocator, session.workspace.state_root) catch file_config.FileConfig{};
+            defer cfg.deinit(self.allocator);
+            config_auto_title = cfg.auto_title;
+        }
+        return session_autotitle.resolveEnabled(.{
+            .persist_transcript = true,
+            .is_headless = opts.is_headless,
+            .agent_depth = session.agent_depth,
+            .is_teammate = session.isTeammateSession(),
+            .tty_skip_model = tty_skip,
+            .explicit_override = explicit_override,
+            .env_override = env_override,
+            .config_auto_title = config_auto_title,
+        });
     }
 
     fn markAttempted(self: *AutoTitleRunner) void {
@@ -523,11 +529,13 @@ pub const AutoTitleRunner = struct {
         var cache_read_tokens: u64 = 0;
         var cache_creation_tokens: u64 = 0;
         var early_stopped = false;
+        var read_failed = false;
 
         while (true) {
             const maybe_ev = stream.next() catch |err| {
                 if (!early_stopped) {
                     log.debug("autotitle", "stream read failed: {s}", .{@errorName(err)});
+                    read_failed = true;
                 }
                 break;
             };
@@ -587,6 +595,14 @@ pub const AutoTitleRunner = struct {
             output_tokens,
             cost_usd,
         });
+
+        if (!early_stopped) {
+            const stop = stream.stopReason();
+            if (read_failed or !session_autotitle.adoptsTitleStop(stop)) {
+                log.debug("autotitle", "title discarded: stop_reason={s} read_failed={}", .{ @tagName(stop), read_failed });
+                return;
+            }
+        }
 
         const sanitized = (session_autotitle.sanitizeAutoTitle(self.allocator, acc.text()) catch return) orelse return;
         defer self.allocator.free(sanitized);

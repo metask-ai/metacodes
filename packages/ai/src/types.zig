@@ -142,6 +142,11 @@ pub const PreviewSetting = struct {
     }
 };
 
+pub const ResumeArg = union(enum) {
+    latest,
+    query: []const u8,
+};
+
 /// 通用配置
 pub const Config = struct {
     /// 第一个无法识别的命令行参数(fail-closed:main 检查后报错退出)。
@@ -287,11 +292,7 @@ pub const Config = struct {
     /// 走 headless.resumeSuspended(read suspend.json→resumeRun→清/重写)。需同 session_id
     /// (--session / 持久化 transcript 目录一致)。null = 不启用。
     resume_response: ?[]const u8 = null,
-    /// `--resume <id>`: the interactive REPL starts with this stored session
-    /// of the working directory loaded (an id or an id prefix, as `/resume
-    /// <id>` takes). apps/cli/src/main.zig resolves it to `session_id` before
-    /// `App.init`, so the App starts as that session. null = a new session.
-    resume_session: ?[]const u8 = null,
+    resume_session: ?ResumeArg = null,
     /// `--settings <path>`:显式 settings 文件(CLI 层,优先级仅次于 managed)。
     settings_path: ?[]const u8 = null,
     /// `--allowedTools "Tool,Tool(spec),..."`:逗号分隔,注入 CLI 层 allow。
@@ -625,11 +626,11 @@ pub const ApiContent = union(enum) {
     /// wire 翻译按 provider 方言(dialect.serializeImagePart);不支持图像输入的
     /// (provider, model) 序列化时必须返回显式能力错误,绝不静默丢弃或降级为文本。
     image: ImageBlock,
-    /// Provider 私有的推理续传状态(issue #23)。目前唯一生产者/消费者是 OpenAI
-    /// Responses(`store:false` 下的 `reasoning` item + `encrypted_content`):
-    /// 服务端不存响应,推理上下文只能由客户端原样回传。**不是**可读文本——
+    /// Provider 私有的推理续传状态(issue #23):OpenAI Responses 在 `store:false` 下的
+    /// `reasoning` item(`encrypted_content`)等,推理上下文只能由客户端原样回传。**不是**可读文本——
     /// 与 `.thinking` 是两回事,永不展示、永不进 summary、永不当 assistant 正文。
-    /// 其它方言序列化时整块跳过(它们各有自己的推理回传约定或根本不需要)。
+    /// Bedrock、Anthropic Messages 与 OpenRouter 的签名思考也存成这种块,`json` 以各自的
+    /// 协议标识开头(`api/request.zig` 的 `reasoning_item`);每个 wire 只发自己的条目,其余整块跳过。
     reasoning_item: ReasoningItemBlock,
 };
 

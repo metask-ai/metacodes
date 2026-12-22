@@ -40,6 +40,7 @@ const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
 const result_projection = @import("result_projection.zig");
 const rejected_image = @import("rejected_image.zig");
+const rejected_thinking = @import("rejected_thinking.zig");
 const result_budget_mod = @import("metacodes-kernel").result_budget;
 const verification_progress_mod = @import("verification_progress.zig");
 const requirement_ledger_mod = @import("requirement_ledger.zig");
@@ -93,6 +94,8 @@ pub const MAX_ENVIRONMENT_FAULTS: u32 = 3;
 /// minutes after `message_start` ended a Run with `api_error`; the user's
 /// manual /retry finished the same request in 18.7 s.
 pub const STREAM_RETRIES_PER_REQUEST: u8 = 1;
+
+const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop reason this version does not recognize while a tool call's arguments were not valid JSON, so no tool was run.";
 
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
@@ -3369,6 +3372,7 @@ const TurnDriver = struct {
         var request_stream_retries: u8 = 0;
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
+        var request_thinking_retries: u8 = 0;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
         // The Run's count when this request started: the Run allowance this
@@ -3506,6 +3510,9 @@ const TurnDriver = struct {
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
+            if (conversation.signed_replays.stopped(signed_route))
+                try rejected_thinking.withholdSigned(allocator, api_messages.items);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
                     allocator,
@@ -3567,7 +3574,8 @@ const TurnDriver = struct {
             // discriminator the second attempt's id collides with the first's
             // — and a later resume's journal validation rejects the duplicate.
             // Fold every same-turn re-issue (context recovery, bounded
-            // mid-stream retry, overload retry and the rejected-image retry)
+            // mid-stream retry, overload retry and the rejected-image and
+            // rejected-thinking retries)
             // into the recorded generation; each outer
             // `continue :request_recovery` advances exactly one of these
             // counters, so the sum strictly increases per turn.
@@ -3575,7 +3583,8 @@ const TurnDriver = struct {
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
                 @as(usize, request_overload_retries) +
-                @as(usize, request_image_retries);
+                @as(usize, request_image_retries) +
+                @as(usize, request_thinking_retries);
             if (!retry_ui.prepare(
                 request_sha256,
                 turns + 1,
@@ -3722,6 +3731,14 @@ const TurnDriver = struct {
                                 .stop => log.warn("agent", "provider rejected an undelivered user image turn={d}: replaced with a stub", .{turns + 1}),
                             };
                         }
+                        if (request_thinking_retries == 0) {
+                            const removed = try rejected_thinking.recover(conversation, signed_route);
+                            if (removed > 0) {
+                                request_thinking_retries += 1;
+                                log.warn("agent", "provider rejected replayed thinking turn={d}: removed {d} signed item(s), retrying once", .{ turns + 1, removed });
+                                continue :request_recovery;
+                            }
+                        }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
@@ -3763,6 +3780,7 @@ const TurnDriver = struct {
             if (opts.response_observer) |observer| observer.begin(candidate);
             candidate_open = opts.response_observer != null;
             var candidate_rejected = false;
+            var tool_arguments_malformed = false;
             var aborted_during_stream = false;
             var stream_error = false;
             // Which error ended the stream (null = none, or a context-window frame).
@@ -3831,6 +3849,7 @@ const TurnDriver = struct {
                 const ev = ev_opt orelse break;
                 switch (ev) {
                     .text => |text| {
+                        defer allocator.free(text);
                         backend.emitEvent(sess, .{ .text_chunk = text });
                         output_channel.note(text.len);
                         try draft.appendText(text);
@@ -3841,8 +3860,6 @@ const TurnDriver = struct {
                             candidate,
                             .{ .text = text },
                         );
-                        // text bytes 是 stream 分配的 owned——用完必须 free，否则泄漏
-                        allocator.free(text);
                         if (admission == .reject) {
                             candidate_rejected = true;
                             break;
@@ -3852,6 +3869,7 @@ const TurnDriver = struct {
                         // 思考过程:不混入 assistant_text(最终回答),单独 emit 给 UI 折叠显示。
                         // preserved thinking:累加进 thinking_text,turn 末存入 thinking block,
                         // 下轮请求 serializeContent 回传给模型。
+                        defer allocator.free(text);
                         backend.emitEvent(sess, .{ .thinking_chunk = text });
                         try draft.appendThinking(text);
                         log.debugId("agent", rid, "thinking chunk bytes={d}", .{text.len});
@@ -3860,7 +3878,6 @@ const TurnDriver = struct {
                             candidate,
                             .{ .thinking = text },
                         );
-                        allocator.free(text);
                         if (admission == .reject) {
                             candidate_rejected = true;
                             break;
@@ -3871,7 +3888,9 @@ const TurnDriver = struct {
                         // P0.6 弱模型健壮性:tool input 非法 JSON(markdown 围栏/trailing comma/括号不
                         // 配平/前置噪声)→ 尽力 salvage,兜底 {}。单一 choke point 覆盖所有 provider。
                         // tu.input_json 是 owned(stream 转移),修复则 free 旧、换 owned repaired。
-                        if (!message_repair_mod.isValidJson(tu.input_json)) {
+                        const arrived_whole = message_repair_mod.isValidJson(tu.input_json);
+                        if (!arrived_whole) {
+                            tool_arguments_malformed = true;
                             if (message_repair_mod.repairToolArgs(allocator, tu.input_json)) |repaired| {
                                 log.warnId("agent", rid, "tool input repaired name={s}: {s} → {s}", .{ tu.name, tu.input_json, repaired });
                                 allocator.free(tu.input_json);
@@ -3916,7 +3935,7 @@ const TurnDriver = struct {
                         // started here it would run before the user answered.
                         const id_valid = tools_common.validToolCallId(tu.id);
                         const needs_confirm = id_valid and if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
-                        if (id_valid and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
+                        if (id_valid and arrived_whole and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
                             prefetch_ctx.isPrefetchSafe(tu.name))
                         prefetch: {
                             // The same argument admission as the authoritative path
@@ -3937,11 +3956,13 @@ const TurnDriver = struct {
                         // 主对话:照打 UI 装饰(⏺ Web Search ...),TUI 字节与旧版一致。
                         // ui_text 是预渲染的可见 assistant 内容(例外:含 ANSI 但属"可见输出")。
                         // content_json(结构化结果)主对话不消费(仅 web_search.zig 子请求用)。
+                        defer {
+                            allocator.free(w.ui_text);
+                            allocator.free(w.content_json);
+                        }
                         backend.emitEvent(sess, .{ .text_chunk = w.ui_text });
                         output_channel.note(w.ui_text.len);
                         try draft.appendText(w.ui_text);
-                        allocator.free(w.ui_text);
-                        allocator.free(w.content_json);
                     },
                     .web_search_query => |q| {
                         // 主对话不消费 query_update 进度(仅 web_search.zig 子请求驱动 TUI);释放。
@@ -3995,6 +4016,7 @@ const TurnDriver = struct {
             else
                 .succeeded;
             if (provider_outcome == .succeeded) {
+                if (stream.signed_thinking_sent) conversation.signed_replays.noteAccepted(signed_route);
                 counters.saw_successful_provider_response = true;
                 if (!response_usage.reported) counters.usage_unknown = true;
             }
@@ -4173,6 +4195,14 @@ const TurnDriver = struct {
                     }
                     continue :request_recovery;
                 }
+                if (request_thinking_retries == 0 and !showed_output and !tool_call_started) {
+                    const removed = try rejected_thinking.recover(conversation, signed_route);
+                    if (removed > 0) {
+                        request_thinking_retries += 1;
+                        log.warnId("agent", rid_for_turn, "provider rejected replayed thinking in the stream: removed {d} signed item(s), retrying once", .{removed});
+                        continue :request_recovery;
+                    }
+                }
                 // Mid-stream transient (connection drop, malformed tail):
                 // the partial turn was fully discarded above, so a bounded
                 // re-issue of the same request is safe. Aborts keep their
@@ -4255,6 +4285,8 @@ const TurnDriver = struct {
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
 
+            const malformed_unexplained_stop = turn_stop_reason == .unknown and tool_arguments_malformed;
+            if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
             if (turn_stop_reason.isAbnormalTerminal()) {
                 settleCandidate(
                     opts.response_observer,
@@ -4267,14 +4299,15 @@ const TurnDriver = struct {
                 // text),绝不 commit 进 Conversation 污染后续轮次,也不触发后置宿主门控(#1731)。
                 output_channel.close(.partial, assistant_text.items);
                 prefetch.joinAll();
+                const partial_bytes = assistant_text.items.len;
                 draft.clear();
                 visible_model_text_bytes = 0;
                 model_error.ensureAbnormalStop(
                     if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
                     if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
-                    "",
+                    if (malformed_unexplained_stop) MALFORMED_UNEXPLAINED_STOP else "",
                 );
-                log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, assistant_text.items.len });
+                log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, partial_bytes });
                 backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
@@ -5820,6 +5853,9 @@ const OptimizationNotes = struct { harnessmm: bool, rsi: bool };
 
 const HistoryImages = enum { native, omitted };
 
+const COMPACTED_HISTORY_NOTE = "[Earlier conversation history was compacted.]";
+const COMPACTED_HISTORY_END = "\n\n[End of the compacted history. The conversation continues below.]\n\n";
+
 const OMITTED_HISTORY_IMAGE = "[an image from an earlier message was omitted: this model does not support image input]";
 
 fn buildApiMessagesWithFeatures(
@@ -5842,6 +5878,7 @@ fn buildApiMessagesWithFeatures(
     if (inject_user_context) |ctx_text| {
         if (ctx_text.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = ctx_text };
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5853,9 +5890,12 @@ fn buildApiMessagesWithFeatures(
     //    首条 role == "assistant" 的请求(400);
     // 2. activeMessages()[0] 若为含 thinking/reasoning_item 的 assistant 消息,把摘要标为
     //    assistant 会在 mergeConsecutiveRoles 时把摘要文本拼到 thinking 块之前,触发 400。
+    var compacted: ?[]const u8 = null;
     if (conversation.compact_summary) |summ| {
         if (summ.len > 0) {
+            compacted = summ;
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = summ }; // 借用 conversation 拥有的摘要字节
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5863,10 +5903,14 @@ fn buildApiMessagesWithFeatures(
 
     const active = conversation.activeMessages();
     if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
+        compacted = COMPACTED_HISTORY_NOTE;
         const contents = try allocator.alloc(types.ApiContent, 1);
-        contents[0] = .{ .text = "[Earlier conversation history was compacted.]" };
+        errdefer allocator.free(contents);
+        contents[0] = .{ .text = COMPACTED_HISTORY_NOTE };
         try out.append(allocator, .{ .role = .user, .content = contents });
     }
+    const restored_summary = compacted == null and leadsWithRestoredSummary(allocator, active);
+    if (restored_summary) compacted = active[0].blocks[0].text;
     const current_prompt = latestUserPromptIndex(active);
     for (active, 0..) |m, index| {
         // A restored host instruction cannot reactivate a disabled feature.
@@ -5878,13 +5922,16 @@ fn buildApiMessagesWithFeatures(
                 (!notes.rsi and std.mem.startsWith(u8, text, @import("../skills/rsi.zig").PREFIX))) continue;
         }
         const appended = out.items.len;
-        try kernel.appendHistoryMessage(&out, allocator, m);
+        var projected = m;
+        if (index == 0 and restored_summary) projected.role = .user;
+        try kernel.appendHistoryMessage(&out, allocator, projected);
         if (history_images == .omitted and index < current_prompt and out.items.len > appended)
             try omitImages(allocator, &out.items[appended]);
     }
     if (synthetic_user_input) |synthetic_text| {
         if (synthetic_text.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
+            errdefer allocator.free(contents);
             contents[0] = .{ .text = synthetic_text };
             try out.append(allocator, .{ .role = .user, .content = contents });
         }
@@ -5892,7 +5939,38 @@ fn buildApiMessagesWithFeatures(
     // P0.6 弱模型健壮性层:发请求前规范化——剥孤儿 tool_result + 补缺失结果 + 合并连续同角色。
     // 维持 content 数组 owned / block 借用的内存契约(见 message_repair 顶注)。
     try @import("message_repair.zig").normalizeApiMessages(allocator, &out);
+    if (conversation.compact_boundary > 0 and (out.items.len == 0 or out.items[0].role == .assistant)) {
+        const contents = try allocator.alloc(types.ApiContent, 1);
+        errdefer allocator.free(contents);
+        contents[0] = .{ .text = COMPACTED_HISTORY_NOTE };
+        try out.insert(allocator, 0, .{ .role = .user, .content = contents });
+    }
+    if (compacted) |text| try separateCompactedHistory(allocator, out.items, text);
     return out;
+}
+
+fn leadsWithRestoredSummary(allocator: std.mem.Allocator, active: []const msg.Message) bool {
+    if (active.len == 0 or active[0].role != .assistant or active[0].blocks.len != 1) return false;
+    return switch (active[0].blocks[0]) {
+        .text => |text| @import("compact_summary.zig").isCompactedHistory(allocator, text),
+        else => false,
+    };
+}
+
+fn separateCompactedHistory(allocator: std.mem.Allocator, messages: []types.ApiMessage, compacted: []const u8) !void {
+    for (messages) |*message| {
+        for (message.content, 1..) |part, next| {
+            if (part != .text or part.text.ptr != compacted.ptr) continue;
+            if (next == message.content.len or message.content[next] != .text) return;
+            const content = try allocator.alloc(types.ApiContent, message.content.len + 1);
+            @memcpy(content[0..next], message.content[0..next]);
+            content[next] = .{ .text = COMPACTED_HISTORY_END };
+            @memcpy(content[next + 1 ..], message.content[next..]);
+            allocator.free(message.content);
+            message.content = content;
+            return;
+        }
+    }
 }
 
 fn latestUserPromptIndex(messages: []const msg.Message) usize {
@@ -5946,6 +6024,8 @@ fn estimateNextRequestTokens(
     // 冷路径(首轮/后端不报 usage/前缀被 compact 改写):序列化真实下一请求做全量估算。
     var api_messages = try buildApiMessages(conversation, allocator, inject_user_context, synthetic_user_input);
     defer freeApiMessages(&api_messages, allocator);
+    if (conversation.signed_replays.stopped(.of(provider.endpointId(), model_override orelse provider.model())))
+        try rejected_thinking.withholdSigned(allocator, api_messages.items);
     return estimateApiRequestTokens(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override);
 }
 
@@ -6066,6 +6146,7 @@ fn serializeForEstimation(
         .stream = true,
         .tools = tool_defs,
         .reasoning_effort = provider.reasoningEffort(),
+        .signed_thinking = .measured_in_full,
     }, allocator);
     return .{ .body = body, .image_tokens = image_tokens };
 }
@@ -6225,7 +6306,7 @@ fn pressureFor(
     const learned = context_caps.learnedInputCap(provider.endpointId(), model);
     return context_pressure_mod.ContextPressure.fromModelWithCap(
         provider.maxInputTokensFor(model_override),
-        provider.maxTokensFor(model_override),
+        provider.outputReserveFor(model_override),
         configured_threshold,
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,
@@ -8388,7 +8469,7 @@ test "auto-compact summary carries in_progress task anchor through compaction" {
     );
     try std.testing.expectEqual(AutoCompactOutcome.compacted, outcome);
 
-    // 投影:摘要存在 compact_summary(投影时作边界前一条 assistant 消息注入),不在 messages.items。
+    // 投影:摘要存在 compact_summary(投影时作边界前一条 user 消息注入),不在 messages.items。
     // 里面必须带确定性任务锚(进行中任务 + 闭合指引),completed 不进锚。
     try std.testing.expect(c.compact_summary != null);
     const summ = c.compact_summary.?;
@@ -10839,5 +10920,544 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
                 try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, segments.dispositions.items);
             }
         }
+    }
+}
+
+test "a call whose arguments arrived cut is not prefetched before the stream says how it stopped" {
+    const a = std.testing.allocator;
+    const RefusedRead = struct {
+        input: []const u8,
+        done: bool = false,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            if (self.done) return null;
+            self.done = true;
+            const gpa = std.testing.allocator;
+            const id = try gpa.dupe(u8, "call_r");
+            errdefer gpa.free(id);
+            const name = try gpa.dupe(u8, "Read");
+            errdefer gpa.free(name);
+            return .{ .tool_use_start = .{ .id = id, .name = name, .input_json = try gpa.dupe(u8, self.input) } };
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(_: *anyopaque) api_stream.StopReason {
+            return .refusal;
+        }
+        fn requestId(_: *anyopaque) log.RequestId {
+            return log.genRequestId();
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "refused-read-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "r.txt", .data = "hello\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPathFile(std.testing.io, ".", &root_buf)]);
+    const path = try std.fmt.allocPrint(a, "{s}/r.txt", .{root});
+    defer a.free(path);
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    try input.appendSlice(a, "{\"file_path\":");
+    try @import("metacodes-base").util.json.serializeString(path, &input, a);
+    try input.append(a, '}');
+    for ([_]bool{ true, false }) |whole| {
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "hello");
+        var fake = RefusedRead{ .input = if (whole) input.items else input.items[0 .. input.items.len - 1] };
+        var reads = ReadState.init(a);
+        defer reads.deinit();
+        var segments = CandidateSegments{ .allocator = a };
+        defer segments.deinit();
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        const result = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &reads }, &backend, a);
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(whole, reads.get(path) != null);
+    }
+}
+
+const CompactionWires = struct {
+    chat: []u8,
+    responses: []u8,
+    gemini: []u8,
+    bedrock: []u8,
+    anthropic: []u8,
+
+    fn render(a: std.mem.Allocator, messages: []const types.ApiMessage) !CompactionWires {
+        const api = @import("metacodes-ai").api;
+        const chat = try api.openai_client.serializeOpenAIRequest(a, "gpt-4o", messages, null, null, null, null);
+        errdefer a.free(chat);
+        const responses = try api.openai_client.serializeOpenAIResponsesRequest(a, "gpt-5", messages, null, null, .{}, api.dialect.dialectFor(.openai, "gpt-5"));
+        errdefer a.free(responses);
+        const gemini = try api.gemini_client.serializeGeminiRequest(a, messages, null, null, null, "gemini-2.5-pro", null, null);
+        errdefer a.free(gemini);
+        var report = json_mod.SerializationReport{};
+        defer report.deinit(a);
+        const model = "us.anthropic.claude-sonnet-4-6";
+        const bedrock = try api.bedrock_client.serializeConverseRequest(a, .{
+            .model = model,
+            .messages = messages,
+            .system = null,
+            .tools = null,
+            .max_tokens = 100,
+            .dialect = api.dialect.dialectFor(.bedrock, model),
+        }, &report);
+        errdefer a.free(bedrock);
+        const anthropic = try json_mod.serializeMessagesRequest(.{ .model = "claude-sonnet-4", .max_tokens = 100, .messages = messages }, a);
+        return .{ .chat = chat, .responses = responses, .gemini = gemini, .bedrock = bedrock, .anthropic = anthropic };
+    }
+
+    fn all(self: CompactionWires) [5][]const u8 {
+        return .{ self.chat, self.responses, self.gemini, self.bedrock, self.anthropic };
+    }
+
+    fn deinit(self: CompactionWires, a: std.mem.Allocator) void {
+        for (self.all()) |wire| a.free(wire);
+    }
+};
+
+test "compacted history keeps a boundary before the next user text on every wire" {
+    const a = std.testing.allocator;
+    const marker = "[End of the compacted history. The conversation continues below.]";
+
+    var compacted = Conversation.init(a);
+    defer compacted.deinit();
+    try compacted.appendText(.user, "old question");
+    try compacted.appendText(.assistant, "old answer");
+    try compacted.appendText(.user, "NEXT-PROMPT");
+    compacted.compact_boundary = 2;
+    compacted.compact_summary = try a.dupe(u8, "SUMMARY-END");
+    for ([_]?[]const u8{ null, "<system-reminder>ctx</system-reminder>\n" }) |context| {
+        var api = try buildApiMessages(&compacted, a, context, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(@as(usize, 1), api.items.len);
+        const wires = try CompactionWires.render(a, api.items);
+        defer wires.deinit(a);
+        for (wires.all()) |wire| {
+            try std.testing.expect(std.mem.indexOf(u8, wire, "SUMMARY-ENDNEXT-PROMPT") == null);
+            const summary = std.mem.indexOf(u8, wire, "SUMMARY-END").?;
+            const end = std.mem.indexOf(u8, wire, marker) orelse return error.BoundaryMissing;
+            try std.testing.expect(summary < end and end < std.mem.indexOf(u8, wire, "NEXT-PROMPT").?);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, marker));
+        }
+    }
+
+    var degraded = Conversation.init(a);
+    defer degraded.deinit();
+    try degraded.appendText(.user, "old question");
+    const thinking = try a.alloc(msg.Block, 1);
+    thinking[0] = .{ .thinking = try a.dupe(u8, "only thinking") };
+    try degraded.append(.{ .role = .assistant, .blocks = thinking });
+    try degraded.appendText(.user, "NEXT-PROMPT");
+    degraded.compact_boundary = 1;
+    var note = try buildApiMessages(&degraded, a, null, null);
+    defer freeApiMessages(&note, a);
+    const note_wires = try CompactionWires.render(a, note.items);
+    defer note_wires.deinit(a);
+    for (note_wires.all()) |wire| try std.testing.expect(std.mem.indexOf(u8, wire, marker) != null);
+}
+
+test "compacted history adds no boundary without a following user text and none without compaction" {
+    const a = std.testing.allocator;
+    var plain = Conversation.init(a);
+    defer plain.deinit();
+    try plain.appendText(.user, "hello");
+    try plain.appendText(.assistant, "hi");
+    var untouched = try buildApiMessages(&plain, a, "CTX", null);
+    defer freeApiMessages(&untouched, a);
+    const wires = try CompactionWires.render(a, untouched.items);
+    defer wires.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, wires.chat, "\"messages\":[{\"role\":\"user\",\"content\":\"CTXhello\"},{\"role\":\"assistant\",\"content\":\"hi\"}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wires.anthropic, "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"CTX\"},{\"type\":\"text\",\"text\":\"hello\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]") != null);
+
+    plain.compact_boundary = 1;
+    plain.compact_summary = try a.dupe(u8, "SUMMARY");
+    var last = try buildApiMessages(&plain, a, "CTX", null);
+    defer freeApiMessages(&last, a);
+    try std.testing.expectEqual(@as(usize, 2), last.items[0].content.len);
+    try std.testing.expectEqual(types.MessageRole.assistant, last.items[1].role);
+}
+
+fn separateOwnedCopy(a: std.mem.Allocator, parts: []const types.ApiContent) !void {
+    var messages = [_]types.ApiMessage{.{ .role = .user, .content = try a.dupe(types.ApiContent, parts) }};
+    defer a.free(messages[0].content);
+    try separateCompactedHistory(a, &messages, parts[0].text);
+    try std.testing.expectEqual(@as(usize, 3), messages[0].content.len);
+}
+
+test "compacted history boundary keeps the message owned when an allocation fails" {
+    const parts = [_]types.ApiContent{ .{ .text = "SUMMARY" }, .{ .text = "next" } };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, separateOwnedCopy, .{&parts});
+}
+const ScriptedStopFake = struct {
+    const Ev = union(enum) { text: []const u8, thinking: []const u8, reasoning: []const u8, tool: struct { id: []const u8, name: []const u8, input: []const u8 }, usage: u64 };
+    allocator: std.mem.Allocator,
+    script: []const Ev,
+    stop_reason: api_stream.StopReason,
+    sends: u32 = 0,
+    step: usize = 0,
+    leaked_fragment: bool = false,
+    rid: log.RequestId = undefined,
+    fn state(ctx: *anyopaque) *@This() {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+        const self = state(ctx);
+        if (self.step >= self.script.len) {
+            return null;
+        }
+        defer self.step += 1;
+        const a = self.allocator;
+        return switch (self.script[self.step]) {
+            .text => |t| .{ .text = try a.dupe(u8, t) },
+            .thinking => |t| .{ .thinking = try a.dupe(u8, t) },
+            .reasoning => |t| .{ .reasoning_item = try a.dupe(u8, t) },
+            .usage => |n| .{ .usage = .{ .input_tokens = n, .output_tokens = 5 } },
+            .tool => |t| blk: {
+                const id = try a.dupe(u8, t.id);
+                errdefer a.free(id);
+                const name = try a.dupe(u8, t.name);
+                errdefer a.free(name);
+                break :blk .{ .tool_use_start = .{ .id = id, .name = name, .input_json = try a.dupe(u8, t.input) } };
+            },
+        };
+    }
+    fn streamDeinit(_: *anyopaque) void {}
+    fn stop(ctx: *anyopaque) api_stream.StopReason {
+        return state(ctx).stop_reason;
+    }
+    fn requestId(ctx: *anyopaque) log.RequestId {
+        return state(ctx).rid;
+    }
+    fn sendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+        const self = state(ctx);
+        self.sends += 1;
+        self.step = 0;
+        for (messages) |m| {
+            if (m.role == .assistant) self.leaked_fragment = true;
+            for (m.content) |c| if (c == .text and std.mem.indexOf(u8, c.text, "FRAGMENT") != null) {
+                self.leaked_fragment = true;
+            };
+        }
+        self.rid = log.genRequestId();
+        return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+    }
+    fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+        return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+    }
+    fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+        return error.UnexpectedTestCall;
+    }
+    fn model(_: *anyopaque) []const u8 {
+        return "scripted-stop-fake";
+    }
+    fn maxTokens(_: *anyopaque) u32 {
+        return 16_384;
+    }
+    fn maxInputTokens(_: *anyopaque) u32 {
+        return 200_000;
+    }
+    fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+        return null;
+    }
+    fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+        return false;
+    }
+    fn endpointId(_: *anyopaque) []const u8 {
+        return "https://scripted.stop";
+    }
+    fn provider(self: *@This()) provider_mod.Provider {
+        return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports, .endpointIdFn = endpointId };
+    }
+};
+
+const ScriptedStopRun = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root_len: usize = 0,
+    conversation: Conversation,
+    read_state: ReadState,
+    segments: CandidateSegments,
+    detail: ?model_error.Detail = null,
+    sends: u32 = 0,
+
+    fn init(self: *ScriptedStopRun) !void {
+        const a = std.testing.allocator;
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .conversation = Conversation.init(a), .read_state = ReadState.init(a), .segments = .{ .allocator = a } };
+        errdefer self.deinit();
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.txt", .data = "hello\n" });
+        self.root_len = try self.tmp.dir.realPathFile(std.testing.io, ".", &self.root_buf);
+        _ = tt.normalizeSlashes(self.root_buf[0..self.root_len]);
+        try self.conversation.appendText(.user, "write it");
+    }
+
+    fn deinit(self: *ScriptedStopRun) void {
+        self.segments.deinit();
+        self.read_state.deinit();
+        self.conversation.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn input(self: *ScriptedStopRun, arena: std.mem.Allocator, comptime format: []const u8) ![]const u8 {
+        const escaped = try std.json.Stringify.valueAlloc(arena, self.root_buf[0..self.root_len], .{});
+        return std.fmt.allocPrint(arena, format, .{escaped[1 .. escaped.len - 1]});
+    }
+
+    fn go(self: *ScriptedStopRun, stop_reason: api_stream.StopReason, script: []const ScriptedStopFake.Ev) !RunResult {
+        const a = std.testing.allocator;
+        var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason };
+        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        defer self.sends = fake.sends;
+        return run(&self.conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
+    }
+
+    fn wrote(self: *ScriptedStopRun) bool {
+        self.tmp.dir.access(std.testing.io, "out.txt", .{}) catch return false;
+        return true;
+    }
+
+    fn didRead(self: *ScriptedStopRun, arena: std.mem.Allocator) !bool {
+        const path = try std.fmt.allocPrint(arena, "{s}/in.txt", .{self.root_buf[0..self.root_len]});
+        return self.read_state.get(path) != null;
+    }
+};
+
+const MALFORMED_WRITE = "{{\"file_path\":\"{s}/out.txt\",\"content\":\"half\"";
+const MALFORMED_READ = "{{\"file_path\":\"{s}/in.txt\"";
+
+test "an unrecognized stop reason with malformed tool arguments runs nothing and commits nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.go(.unknown, &.{
+        .{ .text = "Writing it now." },
+        .{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena, MALFORMED_READ) } },
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE) } },
+    });
+    try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+    try std.testing.expect(!fixture.wrote());
+    try std.testing.expect(!try fixture.didRead(arena));
+    try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+    try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
+    try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, fixture.segments.dispositions.items);
+    try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+    try std.testing.expectEqualStrings(MALFORMED_UNEXPLAINED_STOP, fixture.detail.?.view().message);
+}
+
+test "malformed tool arguments are still repaired and run when the provider said how it stopped" {
+    for ([_]api_stream.StopReason{ .tool_use, .end_turn }) |stop_reason| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const result = try fixture.go(stop_reason, &.{
+            .{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena, MALFORMED_READ) } },
+            .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE) } },
+        });
+        try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+        try std.testing.expect(fixture.wrote());
+        try std.testing.expect(try fixture.didRead(arena));
+        try std.testing.expectEqual(@as(usize, 3), fixture.conversation.len());
+    }
+}
+
+test "an unrecognized stop reason with valid tool arguments still runs the call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try fixture.go(.unknown, &.{
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = try fixture.input(arena, MALFORMED_WRITE ++ "}}") } },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+}
+
+test "a run that ends on an abnormal stop leaks nothing when any allocation fails" {
+    const script = [_]ScriptedStopFake.Ev{
+        .{ .thinking = "think" },
+        .{ .reasoning = "{\"type\":\"reasoning\",\"id\":\"r\"}" },
+        .{ .text = "text" },
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = "{\"file_path\":\"/nonexistent/x\",\"content\":\"half\"" } },
+        .{ .usage = 10 },
+    };
+    var exhausted = false;
+    for (0..4096) |fail_after| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
+        const a = failing.allocator();
+        {
+            var conversation = Conversation.init(a);
+            defer conversation.deinit();
+            try conversation.appendText(.user, "hello");
+            var segments = CandidateSegments{ .allocator = std.testing.allocator };
+            defer segments.deinit();
+            var fake = ScriptedStopFake{ .allocator = a, .script = &script, .stop_reason = .refusal };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            failing.fail_index = failing.alloc_index + fail_after;
+            if (run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .stream_retry_backoff_ms = 0 }, &backend, a)) |result| {
+                try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            for (conversation.messages.items) |message| try std.testing.expect(message.role == .user);
+            exhausted = !failing.has_induced_failure;
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (exhausted) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn projectCompacted(a: std.mem.Allocator, conversation: *const Conversation) !void {
+    var api = try buildApiMessages(conversation, a, "CTX", "SYNTHETIC");
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+}
+
+test "a restored summary that leads as an assistant message is sent exactly as the live compaction sends it" {
+    const a = std.testing.allocator;
+    const summaries = [_][]u8{
+        try @import("compact_summary.zig").applySummaryPrefix(a, "SUMMARY-END"),
+        try a.dupe(u8, "Earlier conversation was compacted without a model summary. Only the user's own requests survive, verbatim:\n[1] first"),
+    };
+    defer for (summaries) |summary| a.free(summary);
+    for (summaries) |summary| for ([_]?[]const u8{ null, "CTX" }) |context| for ([_]bool{ false, true }) |answer_first| {
+        var live = Conversation.init(a);
+        defer live.deinit();
+        try live.appendText(.user, "old question");
+        live.compact_boundary = 1;
+        live.compact_summary = try a.dupe(u8, summary);
+        var restored = Conversation.init(a);
+        defer restored.deinit();
+        try restored.appendText(.assistant, summary);
+        for ([_]*Conversation{ &live, &restored }) |conversation| {
+            if (answer_first) try conversation.appendText(.assistant, "answer");
+            try conversation.appendText(.user, "NEXT-PROMPT");
+        }
+
+        var live_api = try buildApiMessages(&live, a, context, null);
+        defer freeApiMessages(&live_api, a);
+        var restored_api = try buildApiMessages(&restored, a, context, null);
+        defer freeApiMessages(&restored_api, a);
+        const live_wires = try CompactionWires.render(a, live_api.items);
+        defer live_wires.deinit(a);
+        const restored_wires = try CompactionWires.render(a, restored_api.items);
+        defer restored_wires.deinit(a);
+        for (live_wires.all(), restored_wires.all()) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expectEqual(types.MessageRole.user, restored_api.items[0].role);
+        try std.testing.expectEqual(msg.Role.assistant, restored.messages.items[0].role);
+    };
+}
+
+test "an ordinary leading assistant message keeps its role" {
+    const a = std.testing.allocator;
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.assistant, "Hello, how can I help?");
+    try conversation.appendText(.user, "hi");
+    var api = try buildApiMessages(&conversation, a, null, null);
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(types.MessageRole.assistant, api.items[0].role);
+    try std.testing.expectEqual(@as(usize, 1), api.items[1].content.len);
+}
+
+test "compacted history still leads with a user message after an orphan tool result is stripped" {
+    const a = std.testing.allocator;
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "old question");
+    const results = try a.alloc(msg.Block, 1);
+    results[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "gone"), .content = try a.dupe(u8, "late"), .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = results });
+    conversation.compact_boundary = 1;
+    {
+        var alone = try buildApiMessages(&conversation, a, null, null);
+        defer freeApiMessages(&alone, a);
+        try std.testing.expectEqual(@as(usize, 1), alone.items.len);
+        try std.testing.expectEqualStrings(COMPACTED_HISTORY_NOTE, alone.items[0].content[0].text);
+    }
+    try conversation.appendText(.assistant, "answer");
+    try conversation.appendText(.user, "next");
+    var api = try buildApiMessages(&conversation, a, null, null);
+    defer freeApiMessages(&api, a);
+    try std.testing.expectEqual(@as(usize, 3), api.items.len);
+    try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+    try std.testing.expectEqualStrings(COMPACTED_HISTORY_NOTE, api.items[0].content[0].text);
+    try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+}
+
+test "projecting compacted history releases everything when an allocation fails" {
+    const a = std.testing.allocator;
+    var with_summary = Conversation.init(a);
+    defer with_summary.deinit();
+    try with_summary.appendText(.user, "old question");
+    try with_summary.appendText(.assistant, "old answer");
+    try with_summary.appendText(.user, "next");
+    with_summary.compact_boundary = 2;
+    with_summary.compact_summary = try a.dupe(u8, "SUMMARY");
+    try std.testing.checkAllAllocationFailures(a, projectCompacted, .{&with_summary});
+}
+
+test "a signed reasoning item goes with the turn when an unrecognized stop meets malformed arguments, and stays with a kept one" {
+    const signed = "{\"anthropic_messages\":{\"prefix\":\"p\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG\"}]}}";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |malformed| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const cut = try fixture.input(arena, MALFORMED_READ);
+        const input = if (malformed) cut else try std.mem.concat(arena, u8, &.{ cut, "}" });
+        _ = try fixture.go(.unknown, &.{
+            .{ .tool = .{ .id = "call_r", .name = "Read", .input = input } },
+            .{ .reasoning = signed },
+        });
+        var kept: usize = 0;
+        for (fixture.conversation.messages.items) |m| for (m.blocks) |block| {
+            if (block == .reasoning_item) kept += 1;
+        };
+        try std.testing.expectEqual(@as(usize, @intFromBool(!malformed)), kept);
+        if (malformed) try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
     }
 }

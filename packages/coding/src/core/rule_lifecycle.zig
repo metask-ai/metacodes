@@ -808,7 +808,7 @@ fn loadHead(
     defer allocator.free(path);
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = openRecord(path_z.ptr);
     if (fd < 0) {
         if (!pfs.exists(path_z.ptr)) return null;
         return error.HeadOpenFailed;
@@ -892,10 +892,14 @@ fn fsyncDirectory(directory: []const u8) !void {
     try pfs.fsyncChecked(fd);
 }
 
+fn openRecord(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadSharedNoFollow(path);
+}
+
 fn readBounded(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = openRecord(path_z.ptr);
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
     const before = pfs.fileInfo(fd) catch return error.StatFailed;
@@ -1243,4 +1247,37 @@ fn goodReplay() ReplayEvidence {
         .false_negative_count = 0,
         .completed = true,
     };
+}
+
+test "a stage head replaces its file while a reader still holds it open, and that reader keeps the receipt it opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const allocator = std.testing.allocator;
+    const candidate = [_]u8{'a'} ** 64;
+    const first_receipt = [_]u8{'b'} ** 64;
+    const second_receipt = [_]u8{'c'} ** 64;
+    try publishHead(root, candidate, first_receipt, .replay_passed);
+
+    const head_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}{s}.json", .{ root, HEAD_PREFIX, candidate[0..] }, 0);
+    defer allocator.free(head_path);
+    const reader = openRecord(head_path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer _ = pfs.close(reader);
+    try publishHead(root, candidate, second_receipt, .shadow_passed);
+
+    var held: [512]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < held.len) {
+        const count = pfs.read(reader, held[offset..]);
+        if (count <= 0) break;
+        offset += @intCast(count);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, held[0..offset], &first_receipt) != null);
+    const fresh = try readBounded(allocator, head_path);
+    defer allocator.free(fresh);
+    try std.testing.expect(std.mem.indexOf(u8, fresh, &second_receipt) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fresh, &first_receipt) == null);
 }

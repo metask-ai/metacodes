@@ -900,3 +900,61 @@ test "L2: a forked Skill's child runs its Bash under the parent's sandbox" {
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try std.testing.expect(!pfs.exists(target.ptr));
 }
+
+const WriteDenyingGate = struct {
+    write_pres: usize = 0,
+    deepest_write: u8 = 0,
+
+    fn pre(raw: *anyopaque, signal: cc.project_rule_gate_protocol.PreSignal) cc.project_rule_gate_protocol.PreResult {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (!std.mem.eql(u8, signal.tool, "Write")) return .admit;
+        self.write_pres += 1;
+        self.deepest_write = @max(self.deepest_write, signal.agent_depth);
+        return .{ .block = .none };
+    }
+
+    fn post(_: *anyopaque, _: cc.project_rule_gate_protocol.PostSignal) cc.project_rule_gate_protocol.Result {
+        return .admit;
+    }
+
+    fn gate(self: *@This()) cc.project_rule_gate_protocol.Gate {
+        return .{ .ctx = @ptrCast(self), .preFn = pre, .postFn = post };
+    }
+};
+
+test "L2: a model-invoked forked Skill's child runs under the parent's project rule gate" {
+    const allocator = std.testing.allocator;
+    var root_buf: [512]u8 = undefined;
+    const root = fixtureRoot(&root_buf, "cc-zig-skill-fork-rule-gate");
+    defer cleanup(root, "gatedfork");
+    try makeSkill(root, "gatedfork", "---\nname: gatedfork\ndescription: writes a file\ncontext: fork\n---\nWrite the file.\n");
+    const target = try std.fmt.allocPrintSentinel(allocator, "{s}/gated-fork-write.txt", .{root}, 0);
+    defer allocator.free(target);
+    defer pfs.unlinkPath(target) catch {};
+    const write_sse = try writeToolSse(allocator, target);
+    defer allocator.free(write_sse);
+    const bodies = [_][]const u8{ write_sse, MINIMAL_END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(allocator);
+    defer allocator.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(allocator, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator, io_runtime.io(), root);
+    defer fixture.deinit(allocator);
+    var gate = WriteDenyingGate{};
+    var ctx = fixture.context(allocator, root, &client);
+    ctx.project_rule_gate = gate.gate();
+    const entry = fixture.registry.find("Skill").?;
+    var output_body = try entry.execute(&ctx, "{\"name\":\"gatedfork\"}");
+    defer output_body.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), gate.write_pres);
+    try std.testing.expect(gate.deepest_write >= 1);
+    try std.testing.expect(!pfs.exists(target.ptr));
+}
