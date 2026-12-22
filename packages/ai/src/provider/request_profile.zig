@@ -31,8 +31,8 @@ pub const RequestProfile = enum {
     ///   reasoning between turns, and returns it encrypted only when asked
     ///   (`include`); the transport already sends such items back verbatim.
     /// - `instructions` must be present, even empty.
-    /// - A requested output limit is refused; the Responses serializer never
-    ///   sends `max_output_tokens`.
+    /// - A requested output limit is refused, so `max_output_tokens` is never
+    ///   sent on this route.
     chatgpt_codex,
 
     pub const Header = struct {
@@ -62,6 +62,12 @@ pub const RequestProfile = enum {
     pub fn responsesInclude(self: RequestProfile) []const []const u8 {
         return switch (self) {
             .chatgpt_codex => &.{"reasoning.encrypted_content"},
+        };
+    }
+
+    pub fn acceptsOutputLimit(self: RequestProfile) bool {
+        return switch (self) {
+            .chatgpt_codex => false,
         };
     }
 

@@ -636,3 +636,22 @@ test "assistant draft orders blocks, drops reasoning-only turns, and survives al
     try std.testing.expectEqual(@as(usize, 1), kept.len);
     try std.testing.expectEqualStrings("partial", kept[0].text);
 }
+
+test "an abnormal stop discards the reply and runs none of its tools" {
+    for ([_]ai.StopReason{ .refusal, .content_filtered, .pause_turn, .context_window_exceeded, .malformed_tool_call, .cancelled, .malformed_output }) |stop_reason| {
+        var harness = try Harness.init();
+        defer harness.deinit();
+        var fake: FakeProvider = .{ .scripts = &.{.{ .events = &.{ .{ .text = "par" }, .{ .tool = .{ .id = "t1", .name = "read" } } }, .stop_reason = stop_reason }} };
+        var log: Log = .{};
+        var recorder: Recorder = .{ .log = &log };
+        var observer: Observer = .{ .log = &log, .label = "A" };
+        const outcome = harness.run(&fake, &.{recorder.tool("read", .sequential)}, &.{observer.hook()}, 10);
+        try std.testing.expectEqual(kernel.Stop{ .failed = error.AbnormalStop }, outcome.stop);
+        try std.testing.expectEqual(stop_reason, outcome.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), harness.conversation.messages.items.len);
+        try std.testing.expectEqualStrings(
+            "agent_start;turn_start 1;A prepare 1;message_start assistant;text par;message_discarded assistant;turn_end 1;agent_end failed;",
+            log.text(),
+        );
+    }
+}

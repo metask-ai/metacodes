@@ -71,7 +71,7 @@ pub const DEFAULT_BEDROCK_BASE = "https://bedrock-runtime.us-east-1.amazonaws.co
 /// How a replayable reasoning block starts: the Converse content block, as the
 /// stream wrote it into a `reasoning_item`. Anything else in a `reasoning_item`
 /// (an OpenAI Responses item, say) is not this wire's and is never sent.
-pub const REASONING_ITEM_PREFIX = "{\"reasoningContent\":";
+pub const REASONING_ITEM_PREFIX = @import("request.zig").reasoning_item.BEDROCK_PREFIX;
 
 pub const BedrockClient = struct {
     allocator: std.mem.Allocator,
@@ -284,7 +284,9 @@ pub const BedrockClient = struct {
         errdefer self.allocator.free(placeholder_ids);
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |handle| {
+            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {
+                var handle = opened;
+                handle.signed_thinking_sent = report.signed_thinking_sent;
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -628,6 +630,7 @@ fn serializeContent(
             if (!std.mem.eql(u8, item.model, req.model)) continue;
             if (!std.mem.startsWith(u8, item.json, REASONING_ITEM_PREFIX)) continue;
             try out.appendSlice(allocator, item.json);
+            report.signed_thinking_sent = true;
             try out.append(allocator, ',');
         },
         .text => |t| {
@@ -1062,6 +1065,8 @@ pub fn mapStopReason(reason: []const u8) StopReason {
         .{ "stop_sequence", .stop_sequence },
         .{ "guardrail_intervened", .refusal },
         .{ "content_filtered", .content_filtered },
+        .{ "malformed_tool_use", .malformed_tool_call },
+        .{ "malformed_model_output", .malformed_output },
         .{ "model_context_window_exceeded", .context_window_exceeded },
     };
     for (table) |row| if (std.mem.eql(u8, reason, row[0])) return row[1];
@@ -1265,6 +1270,8 @@ test "Converse stop reasons map onto the neutral set" {
     try testing.expectEqual(StopReason.refusal, mapStopReason("guardrail_intervened"));
     try testing.expectEqual(StopReason.content_filtered, mapStopReason("content_filtered"));
     try testing.expectEqual(StopReason.context_window_exceeded, mapStopReason("model_context_window_exceeded"));
+    try testing.expectEqual(StopReason.malformed_tool_call, mapStopReason("malformed_tool_use"));
+    try testing.expectEqual(StopReason.malformed_output, mapStopReason("malformed_model_output"));
     try testing.expectEqual(StopReason.unknown, mapStopReason("something_new"));
 }
 

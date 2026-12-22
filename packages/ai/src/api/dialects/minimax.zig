@@ -54,8 +54,8 @@
 //!
 //! ## 已知差异
 //!
-//! - 输出上限字段是 `max_completion_tokens`(M3/M3.1 建议 131072,上限 524288);本仓库的
-//!   OpenAI chat 序列化器不发,用服务端默认。
+//! - 输出上限字段是 `max_completion_tokens`(M3/M3.1 建议 131072,上限 524288);OpenAI
+//!   chat 渠道只在用户给了上限时发,没给时用服务端默认。
 //! - 视觉:M3 起原生多模态(OpenAI image_url part);M2.x 纯文本。
 //! - 2026-08 的旧实现给 M3 发 `thinking.type:"enabled"`;现行文档只列 disabled / adaptive,
 //!   已改成 adaptive。

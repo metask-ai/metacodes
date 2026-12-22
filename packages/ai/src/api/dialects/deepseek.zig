@@ -150,6 +150,7 @@ const Messages = struct {
         _ = ctx;
         var p = model_adapter.profileFor(kind, model);
         p.echoes_reasoning_content = true;
+        p.thinking_bound_to_prefix = false;
         return p;
     }
 

@@ -38,6 +38,7 @@ pub fn ready(d: Dialect) Dialect {
 pub const base = Dialect{
     .ctx = undefined,
     .extractThinkingDeltaFn = extractReasoningContent,
+    .rawThinkingDeltaFn = rawReasoningContent,
     .serializeToolChoiceFn = serializeToolChoice,
     .serializeResponseFormatFn = serializeResponseFormat,
     .serializePromptCacheKeyFn = serializePromptCacheKey,
@@ -183,6 +184,10 @@ pub fn extractReasoningContent(ctx: *anyopaque, raw: []const u8, a: std.mem.Allo
     return extractStringDelta(raw, "reasoning_content", a);
 }
 
+fn rawReasoningContent(_: *anyopaque, raw: []const u8) ?[]const u8 {
+    return rawStringDelta(raw, "reasoning_content");
+}
+
 /// 将原始 chat chunk 收窄到 `choices[0].delta`(或测试简写形态的顶层 `delta`),避免外层
 /// 网关元数据(如 citations / provider 诊断块)里的同名字段遮蔽真实增量。无包裹时退回 `raw`
 /// 自身(兼容调用方已直接传入 `delta` 对象的情形)。
@@ -222,13 +227,12 @@ fn chatDeltaScope(raw: []const u8) []const u8 {
 /// `extractReasoningContent` 的通用形:按字段名从 `choices[0].delta`(或直接传入的 `delta` 对象)
 /// 取一个顶层流式字符串增量,不跨层做全文子串匹配。
 pub fn extractStringDelta(raw: []const u8, field: []const u8, a: std.mem.Allocator) !?[]u8 {
-    const delta = chatDeltaScope(raw);
-    if (util_json.topLevelStringField(delta, field)) |escaped| {
-        const r = try util_json.unescapeString(escaped, a);
-        if (r.len > 0) return r;
-        a.free(r);
-    }
-    return null;
+    return try util_json.unescapeString(rawStringDelta(raw, field) orelse return null, a);
+}
+
+pub fn rawStringDelta(raw: []const u8, field: []const u8) ?[]const u8 {
+    const escaped = util_json.topLevelStringField(chatDeltaScope(raw), field) orelse return null;
+    return if (escaped.len == 0) null else escaped;
 }
 
 /// 追加 `,"<name>":"<value>"`。

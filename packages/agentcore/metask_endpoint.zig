@@ -62,6 +62,7 @@ pub const ChatFallback = struct {
             .maxInputTokensFn = maxInputTokens,
             .maxTokensForFn = maxTokensFor,
             .maxInputTokensForFn = maxInputTokensFor,
+            .outputReserveForFn = outputReserveFor,
             .reasoningEffortFn = reasoningEffort,
             .supportsFn = supports,
             .supportsForModelFn = supportsForModel,
@@ -193,6 +194,10 @@ pub const ChatFallback = struct {
 
     fn maxInputTokensFor(raw: *anyopaque, name: []const u8) u32 {
         return cast(raw).current().maxInputTokensFor(name);
+    }
+
+    fn outputReserveFor(raw: *anyopaque, name: []const u8) u32 {
+        return cast(raw).current().outputReserveFor(name);
     }
 
     fn reasoningEffort(raw: *anyopaque) ?core.types.ReasoningEffort {

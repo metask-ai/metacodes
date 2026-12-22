@@ -31,15 +31,13 @@
 //!
 //! ## 回传与缓存
 //!
-//! - thinking 块不回传:签名(`signature_delta`)没有保存,发回无签名的 thinking 块会被拒。
+//! - 带签名的 thinking 块和 `redacted_thinking` 块原样回传;无签名的不回传,发回会被拒。
 //! - 缓存:`cache_control` 断点由 `request.zig` 放置,不经方言。
 //!
 //! ## 已知差异
 //!
 //! - `tool_choice` 已经是 Anthropic 语义,由 `request.zig` 原样序列化;本方言不接管。
 //! - `response_format` 不发(用 system prompt 指示 JSON)。
-//! - Anthropic 文档要求带工具的思考回合回传最后一条 assistant 的 thinking 块(含签名);
-//!   本仓库不保存签名,这是现有行为,本方言没有处理。
 //!
 //! ## 来源
 //!

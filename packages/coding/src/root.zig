@@ -69,6 +69,7 @@ pub const core = struct {
     };
     pub const read_state = @import("core/read_state.zig");
     pub const rejected_image = @import("core/rejected_image.zig");
+    pub const rejected_thinking = @import("core/rejected_thinking.zig");
     pub const request_gate = @import("core/request_gate.zig");
     pub const requirement_ledger = @import("core/requirement_ledger.zig");
     pub const response_candidate = @import("core/response_candidate.zig");

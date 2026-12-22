@@ -53,11 +53,15 @@ fn responseBytes(a: std.mem.Allocator, events: []const [2][]const u8) ![]u8 {
 }
 
 fn endTurn(a: std.mem.Allocator) ![]u8 {
+    return stoppedTurn(a, "end_turn");
+}
+
+fn stoppedTurn(a: std.mem.Allocator, comptime stop_reason: []const u8) ![]u8 {
     return responseBytes(a, &.{
         .{ "messageStart", "{\"role\":\"assistant\"}" },
         .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"done\"}}" },
         .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
-        .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        .{ "messageStop", "{\"stopReason\":\"" ++ stop_reason ++ "\"}" },
         .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" },
     });
 }
@@ -90,7 +94,9 @@ test "L2 bedrock: the built-in profile's startup route drives an App to the Conv
     const a = std.testing.allocator;
     const body = try endTurn(a);
     defer a.free(body);
-    var server = try harness.MockServer.startCassette(&.{body}, 0);
+    const filtered = try stoppedTurn(a, "content_filtered");
+    defer a.free(filtered);
+    var server = try harness.MockServer.startCassette(&.{ body, body, filtered }, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
@@ -142,4 +148,9 @@ test "L2 bedrock: the built-in profile's startup route drives an App to the Conv
     try std.testing.expect(std.mem.startsWith(u8, requestLine(captured), "POST /model/us.anthropic.claude-sonnet-4-6/converse-stream "));
     try std.testing.expectEqualStrings("Bearer brk-key", headerValue(captured, "authorization").?);
     try std.testing.expectEqualStrings(MODEL, app.activeModel());
+
+    const answer = try app.answerSideQuery(a, "what was decided?");
+    defer a.free(answer);
+    try std.testing.expectEqualStrings("done", answer);
+    try std.testing.expectError(error.AnswerIncomplete, app.answerSideQuery(a, "what was decided?"));
 }
