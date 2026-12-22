@@ -296,7 +296,7 @@ jobs:
           bash scripts/build-lean-kernel.sh --no-finalize "$lean_bin"
           bash scripts/build-lean-kernel.sh --finalize "$lean_bin"
           if [ "$RELEASE_PRODUCT" != agentcore ]; then
-            version=$(python3 -c 'import re, pathlib; m = re.search(r"\.version\s*=\s*\"([^\"]+)\"", pathlib.Path("build.zig.zon").read_text(encoding="utf-8")); print(m.group(1))')
+            version=$(python3 scripts/release_version.py)
             lean_os=$(printf '%s' "${{ matrix.os }}" | tr 'A-Z' 'a-z')
             python3 scripts/release_archive.py --kind lean-kernel "$lean_prefix" "$RUNNER_TEMP/dist" --version "$version" --target-id "${{ matrix.zig_target }}" --os "$lean_os"
             for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-${{ matrix.zig_target }}.tar.xz; do
@@ -419,7 +419,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import re, pathlib; m = re.search(r"\.version\s*=\s*\"([^\"]+)\"", pathlib.Path("build.zig.zon").read_text(encoding="utf-8")); print(m.group(1))')
+          version=$(python3 scripts/release_version.py)
           lean_os=$(printf '%s' "${{ matrix.os }}" | tr 'A-Z' 'a-z')
           zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS $TUI_OPTIONS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist-again"
           python3 scripts/release_archive.py --kind lean-kernel "$RUNNER_TEMP/lean-prefix" "$RUNNER_TEMP/dist-again" --version "$version" --target-id "${{ matrix.zig_target }}" --os "$lean_os"
@@ -553,8 +553,8 @@ jobs:
       - name: Archive and pin the Lean kernel
         shell: cmd
         run: |
-          python -c "import pathlib, re; t = pathlib.Path('build.zig.zon').read_text('utf-8'); print(re.search(r'\.version\s*=\s*\x22([^\x22]+)\x22', t).group(1))" > "%RUNNER_TEMP%\rel-ver.txt" || exit /b 1
-          set /p REL_VER=<"%RUNNER_TEMP%\rel-ver.txt"
+          for /f "delims=" %%V in ('python scripts\release_version.py') do set "REL_VER=%%V"
+          if not defined REL_VER exit /b 1
           if not "%RELEASE_PRODUCT%"=="agentcore" (
             python scripts\release_archive.py --kind lean-kernel "%RUNNER_TEMP%\lean-prefix" "%RUNNER_TEMP%\dist" --version "%REL_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
             for %%A in ("%RUNNER_TEMP%\dist\metacodes-lean-kernel-*-x86_64-windows-gnu.zip") do (
@@ -652,8 +652,8 @@ jobs:
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
         run: |
-          python -c "import pathlib, re; t = pathlib.Path('build.zig.zon').read_text('utf-8'); print(re.search(r'\.version\s*=\s*\x22([^\x22]+)\x22', t).group(1))" > "%RUNNER_TEMP%\rel-ver.txt" || exit /b 1
-          set /p REL_VER=<"%RUNNER_TEMP%\rel-ver.txt"
+          for /f "delims=" %%V in ('python scripts\release_version.py') do set "REL_VER=%%V"
+          if not defined REL_VER exit /b 1
           zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" || exit /b 1
           python scripts\release_archive.py --kind lean-kernel "%RUNNER_TEMP%\lean-prefix" "%RUNNER_TEMP%\dist-again" --version "%REL_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
           for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul || exit /b 1

@@ -523,8 +523,139 @@ def _read_lean_archive_members(archive_path: Path) -> dict[str, bytes]:
         raise BundleError(f"unreadable lean archive {archive_path.name}: {exc}") from exc
 
 
-def verify_lean_archive(archive_path: Path, check_codesign: bool = True) -> list[str]:
+def check_lean_archive_contents(
+    label: str,
+    coordinate: str,
+    is_windows: bool,
+    members: dict[str, bytes],
+) -> tuple[list[str], bytes | None, str | None]:
     findings: list[str] = []
+    roots = {path.split("/", 1)[0] for path in members}
+    if roots != {coordinate}:
+        return ([f"{label}: root directories must be exactly {{{coordinate!r}}}, found {sorted(roots)!r}"], None, None)
+    relative_members = {path[len(coordinate) + 1 :]: data for path, data in members.items() if "/" in path}
+    exe_suffix = ".exe" if is_windows else ""
+    rel_bin = f"libexec/metacodes/metacodes-lean-kernel{exe_suffix}"
+    rel_prov = f"{rel_bin}.provenance.json"
+    rel_receipt = f"{rel_bin}.build-receipt.json"
+    expected = {rel_bin, rel_prov, rel_receipt} | {f"share/licenses/{item}" for item in LEAN_RUNTIME_LICENSES}
+    for missing in sorted(expected - set(relative_members)):
+        findings.append(f"{label}: lean archive missing member: {missing}")
+    for extra in sorted(set(relative_members) - expected):
+        findings.append(f"{label}: lean archive unexpected member: {extra}")
+    if findings:
+        return (findings, None, None)
+    for lic in LEAN_RUNTIME_LICENSES:
+        rel_lic = f"share/licenses/{lic}"
+        if len(relative_members[rel_lic]) == 0:
+            findings.append(f"{label}: lean archive license is empty: {rel_lic}")
+    binary = relative_members[rel_bin]
+    prov_bytes = relative_members[rel_prov]
+    receipt_bytes = relative_members[rel_receipt]
+    actual_sha = hashlib.sha256(binary).hexdigest()
+    try:
+        prov = json.loads(prov_bytes.decode("utf-8"))
+    except ValueError as exc:
+        findings.append(f"{label}: lean archive provenance is invalid JSON: {exc}")
+        prov = None
+    try:
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+    except ValueError as exc:
+        findings.append(f"{label}: lean archive build receipt is invalid JSON: {exc}")
+        receipt = None
+    if isinstance(prov, dict):
+        if prov.get("binary_sha256") != actual_sha or prov.get("binary_bytes") != len(binary):
+            findings.append(f"{label}: lean archive provenance mismatch for {rel_bin}")
+    if isinstance(receipt, dict):
+        manifest_sha = hashlib.sha256(prov_bytes).hexdigest()
+        if receipt.get("binary_sha256") != actual_sha or receipt.get("artifact_manifest_sha256") != manifest_sha:
+            findings.append(f"{label}: lean archive build receipt mismatch for {rel_bin}")
+    return (findings, binary, rel_bin)
+
+
+def _check_elf_binary(image: bytes, rel_bin: str) -> list[str]:
+    if len(image) < 64 or image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
+        return [f"lean archive binary is malformed or truncated ELF: {rel_bin}"]
+    (section_offset,) = struct.unpack_from("<Q", image, 0x28)
+    entry_size, count, names_index = struct.unpack_from("<HHH", image, 0x3A)
+    if entry_size < 64 or count == 0 or names_index >= count or section_offset + count * entry_size > len(image):
+        return [f"lean archive binary is malformed or truncated ELF section table: {rel_bin}"]
+    names_header = section_offset + names_index * entry_size
+    names_offset, names_size = struct.unpack_from("<QQ", image, names_header + 0x18)
+    if names_offset + names_size > len(image):
+        return [f"lean archive binary is malformed or truncated ELF string table: {rel_bin}"]
+    names = image[names_offset : names_offset + names_size]
+    for index in range(count):
+        (name_offset,) = struct.unpack_from("<I", image, section_offset + index * entry_size)
+        if name_offset >= len(names):
+            return [f"lean archive binary is malformed or truncated ELF section name: {rel_bin}"]
+    if _elf_unstripped(image):
+        return [f"lean archive binary is unstripped: {rel_bin}"]
+    return []
+
+
+def _check_macho_binary(image: bytes, rel_bin: str, check_codesign: bool) -> list[str]:
+    if len(image) < 32 or image[:4] != b"\xcf\xfa\xed\xfe":
+        return [f"lean archive binary is malformed or truncated Mach-O: {rel_bin}"]
+    (command_count,) = struct.unpack_from("<I", image, 16)
+    offset = 32
+    saw_symtab = False
+    for _ in range(command_count):
+        if offset + 8 > len(image):
+            return [f"lean archive binary is malformed or truncated Mach-O load commands: {rel_bin}"]
+        command, size = struct.unpack_from("<II", image, offset)
+        if size < 8 or offset + size > len(image):
+            return [f"lean archive binary is malformed or truncated Mach-O load command: {rel_bin}"]
+        if command == 0x2:
+            if size < 24:
+                return [f"lean archive binary is malformed or truncated Mach-O symtab command: {rel_bin}"]
+            symbol_offset, symbol_count = struct.unpack_from("<II", image, offset + 8)
+            if symbol_offset + symbol_count * 16 > len(image):
+                return [f"lean archive binary is malformed or truncated Mach-O symtab: {rel_bin}"]
+            saw_symtab = True
+        offset += size
+    findings: list[str] = []
+    if saw_symtab:
+        if _macho_unstripped(image):
+            findings.append(f"lean archive binary is unstripped (STAB symbols): {rel_bin}")
+        if _macho_has_local_symbols(image):
+            findings.append(f"lean archive binary carries local symbols: {rel_bin}")
+    if check_codesign and sys.platform == "darwin":
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / Path(rel_bin).name
+            probe.write_bytes(image)
+            probe.chmod(0o755)
+            proc = subprocess.run(["codesign", "--verify", "--strict", str(probe)], capture_output=True, text=True)
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[:200]
+                findings.append(f"lean archive binary failed codesign --verify --strict: {detail}")
+    return findings
+
+
+def _check_pe_binary(image: bytes, rel_bin: str) -> list[str]:
+    if len(image) < 0x40 or image[:2] != b"MZ":
+        return [f"lean archive binary is malformed or truncated PE: {rel_bin}"]
+    (pe_offset,) = struct.unpack_from("<I", image, 0x3C)
+    if pe_offset + 24 > len(image) or image[pe_offset : pe_offset + 4] != b"PE\0\0":
+        return [f"lean archive binary is malformed or truncated PE header: {rel_bin}"]
+    num_sections = struct.unpack_from("<H", image, pe_offset + 6)[0]
+    symtab_ptr = struct.unpack_from("<I", image, pe_offset + 12)[0]
+    num_symbols = struct.unpack_from("<I", image, pe_offset + 16)[0]
+    opt_header_size = struct.unpack_from("<H", image, pe_offset + 20)[0]
+    sec_table = pe_offset + 24 + opt_header_size
+    if sec_table + num_sections * 40 > len(image):
+        return [f"lean archive binary is malformed or truncated PE section table: {rel_bin}"]
+    if symtab_ptr != 0 or num_symbols != 0:
+        return [f"lean archive binary is unstripped (COFF symbol table present): {rel_bin}"]
+    for index in range(num_sections):
+        raw_name = image[sec_table + index * 40 : sec_table + index * 40 + 8].split(b"\0", 1)[0]
+        sec_name = raw_name.decode("ascii", "replace").lower()
+        if sec_name.startswith(".debug") or sec_name in (".stab", ".stabstr", ".dwarf"):
+            return [f"lean archive binary is unstripped (debug section {sec_name}): {rel_bin}"]
+    return []
+
+
+def verify_lean_archive(archive_path: Path, check_codesign: bool = True) -> list[str]:
     name = archive_path.name
     match = re.fullmatch(r"(metacodes-lean-kernel-[0-9A-Za-z._+-]+)\.(tar\.xz|tar\.gz|zip)", name)
     if match is None:
@@ -537,63 +668,17 @@ def verify_lean_archive(archive_path: Path, check_codesign: bool = True) -> list
         members = _read_lean_archive_members(archive_path)
     except BundleError as exc:
         return [str(exc)]
-    roots = {path.split("/", 1)[0] for path in members}
-    if roots != {coordinate}:
-        return [f"lean archive root directories must be exactly {{{coordinate!r}}}, found {sorted(roots)!r}"]
-    relative_members = {path[len(coordinate) + 1 :]: data for path, data in members.items() if "/" in path}
-    exe_suffix = ".exe" if is_windows else ""
-    rel_bin = f"libexec/metacodes/metacodes-lean-kernel{exe_suffix}"
-    rel_prov = f"{rel_bin}.provenance.json"
-    rel_receipt = f"{rel_bin}.build-receipt.json"
-    expected = {rel_bin, rel_prov, rel_receipt} | {f"share/licenses/{item}" for item in LEAN_RUNTIME_LICENSES}
-    for missing in sorted(expected - set(relative_members)):
-        findings.append(f"lean archive missing member: {missing}")
-    for extra in sorted(set(relative_members) - expected):
-        findings.append(f"lean archive unexpected member: {extra}")
-    if findings:
+    findings, binary, rel_bin = check_lean_archive_contents(name, coordinate, is_windows, members)
+    if binary is None or rel_bin is None:
         return findings
-    for lic in LEAN_RUNTIME_LICENSES:
-        rel_lic = f"share/licenses/{lic}"
-        if len(relative_members[rel_lic]) == 0:
-            findings.append(f"lean archive license is empty: {rel_lic}")
-    binary = relative_members[rel_bin]
-    prov_bytes = relative_members[rel_prov]
-    receipt_bytes = relative_members[rel_receipt]
-    actual_sha = hashlib.sha256(binary).hexdigest()
-    try:
-        prov = json.loads(prov_bytes.decode("utf-8"))
-    except ValueError as exc:
-        findings.append(f"lean archive provenance is invalid JSON: {exc}")
-        prov = None
-    try:
-        receipt = json.loads(receipt_bytes.decode("utf-8"))
-    except ValueError as exc:
-        findings.append(f"lean archive build receipt is invalid JSON: {exc}")
-        receipt = None
-    if isinstance(prov, dict):
-        if prov.get("binary_sha256") != actual_sha or prov.get("binary_bytes") != len(binary):
-            findings.append(f"lean archive provenance mismatch for {rel_bin}")
-    if isinstance(receipt, dict):
-        manifest_sha = hashlib.sha256(prov_bytes).hexdigest()
-        if receipt.get("binary_sha256") != actual_sha or receipt.get("artifact_manifest_sha256") != manifest_sha:
-            findings.append(f"lean archive build receipt mismatch for {rel_bin}")
-    if binary[:4] == b"\x7fELF":
-        if _elf_unstripped(binary):
-            findings.append(f"lean archive binary is unstripped: {rel_bin}")
-    elif binary[:4] == b"\xcf\xfa\xed\xfe":
-        if _macho_unstripped(binary):
-            findings.append(f"lean archive binary is unstripped (STAB symbols): {rel_bin}")
-        if _macho_has_local_symbols(binary):
-            findings.append(f"lean archive binary carries local symbols: {rel_bin}")
-        if check_codesign and sys.platform == "darwin":
-            with tempfile.TemporaryDirectory() as tmp:
-                probe = Path(tmp) / Path(rel_bin).name
-                probe.write_bytes(binary)
-                probe.chmod(0o755)
-                proc = subprocess.run(["codesign", "--verify", "--strict", str(probe)], capture_output=True, text=True)
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout).strip()[:200]
-                    findings.append(f"lean archive binary failed codesign --verify --strict: {detail}")
+    if is_windows or binary[:2] == b"MZ":
+        findings.extend(_check_pe_binary(binary, rel_bin))
+    elif "macos" in coordinate or binary[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"):
+        findings.extend(_check_macho_binary(binary, rel_bin, check_codesign))
+    elif "linux" in coordinate or binary[:4] == b"\x7fELF":
+        findings.extend(_check_elf_binary(binary, rel_bin))
+    else:
+        findings.append(f"lean archive binary has unrecognized format: {rel_bin}")
     return findings
 
 

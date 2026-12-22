@@ -634,6 +634,8 @@ def evaluate_kernels(by_name: dict, prefix: Path, release: bool = False) -> list
         state = kernel.get("state")
         if resolved is None:
             if state in ON_DEMAND_KERNEL_STATES:
+                if release and (not isinstance(expected, str) or len(expected) != 64 or not all(ch in "0123456789abcdef" for ch in expected)):
+                    findings.append(f"doctor: {name} is on-demand ({state!r}) but expected_sha256 is missing or invalid: {expected!r}")
                 continue
             if state in ("corrupt", "digest_mismatch", "env_override"):
                 findings.append(f"doctor: {name} state is {state!r}")

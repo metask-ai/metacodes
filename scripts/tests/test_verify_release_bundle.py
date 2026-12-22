@@ -40,14 +40,31 @@ def _macho(symbol_types: tuple[int, ...]) -> bytes:
     return header + command + symbols + strings
 
 
-def _lean_members(coordinate: str, binary: bytes, is_windows: bool = False, bad_prov: bool = False, empty_license: bool = False, omit_member: str | None = None) -> dict[str, bytes]:
+def _pe(section_names: tuple[bytes, ...] = (b".text",), symtab_ptr: int = 0, num_symbols: int = 0) -> bytes:
+    pe_offset = 0x40
+    dos = b"MZ" + b"\0" * (0x3C - 2) + struct.pack("<I", pe_offset)
+    coff = struct.pack("<HHIIIHH", 0x8664, len(section_names), 0, symtab_ptr, num_symbols, 0, 0x22)
+    sections = b"".join(name.ljust(8, b"\0")[:8] + b"\0" * 32 for name in section_names)
+    return dos + b"PE\0\0" + coff + sections
+
+
+def _lean_members(
+    coordinate: str,
+    binary: bytes,
+    is_windows: bool = False,
+    bad_prov: bool = False,
+    bad_receipt: bool = False,
+    empty_license: bool = False,
+    omit_member: str | None = None,
+) -> dict[str, bytes]:
     suffix = ".exe" if is_windows else ""
     rel_bin = f"libexec/metacodes/metacodes-lean-kernel{suffix}"
     rel_prov = f"{rel_bin}.provenance.json"
     rel_receipt = f"{rel_bin}.build-receipt.json"
     digest = hashlib.sha256(binary).hexdigest()
     prov = json.dumps({"binary_sha256": ("0" * 64) if bad_prov else digest, "binary_bytes": len(binary)}).encode("utf-8")
-    receipt = json.dumps({"binary_sha256": digest, "artifact_manifest_sha256": hashlib.sha256(prov).hexdigest()}).encode("utf-8")
+    receipt_sha = ("f" * 64) if bad_receipt else hashlib.sha256(prov).hexdigest()
+    receipt = json.dumps({"binary_sha256": digest, "artifact_manifest_sha256": receipt_sha}).encode("utf-8")
     members = {
         f"{coordinate}/{rel_bin}": binary,
         f"{coordinate}/{rel_prov}": prov,
@@ -136,7 +153,7 @@ class VerifyReleaseBundleTest(unittest.TestCase):
             self.assertEqual(vrb.verify_lean_archive(tar_gz, check_codesign=False), [])
 
             win_coord = "metacodes-lean-kernel-0.19.0-x86_64-windows-gnu"
-            win_members = _lean_members(win_coord, b"MZstub", is_windows=True)
+            win_members = _lean_members(win_coord, _pe(), is_windows=True)
             win_zip = base / f"{win_coord}.zip"
             _write_zip(win_zip, win_members)
             self.assertEqual(vrb.verify_lean_archive(win_zip, check_codesign=False), [])
@@ -153,11 +170,22 @@ class VerifyReleaseBundleTest(unittest.TestCase):
             coord = "metacodes-lean-kernel-0.19.0-x86_64-linux-gnu"
             arc = base / f"{coord}.tar.xz"
 
-            _write_tar(arc, _lean_members(coord, _elf((".text",)), omit_member="share/licenses/lean4-LICENSE"), "w:xz")
-            self.assertTrue(any("missing member" in f for f in vrb.verify_lean_archive(arc, check_codesign=False)))
+            for omitted in (
+                "share/licenses/lean4-LICENSE",
+                "libexec/metacodes/metacodes-lean-kernel",
+                "libexec/metacodes/metacodes-lean-kernel.provenance.json",
+                "libexec/metacodes/metacodes-lean-kernel.build-receipt.json",
+            ):
+                with self.subTest(omitted=omitted):
+                    _write_tar(arc, _lean_members(coord, _elf((".text",)), omit_member=omitted), "w:xz")
+                    findings = vrb.verify_lean_archive(arc, check_codesign=False)
+                    self.assertTrue(any(f"missing member: {omitted}" in f for f in findings), findings)
 
             _write_tar(arc, _lean_members(coord, _elf((".text",)), bad_prov=True), "w:xz")
             self.assertTrue(any("provenance mismatch" in f for f in vrb.verify_lean_archive(arc, check_codesign=False)))
+
+            _write_tar(arc, _lean_members(coord, _elf((".text",)), bad_receipt=True), "w:xz")
+            self.assertTrue(any("build receipt mismatch" in f for f in vrb.verify_lean_archive(arc, check_codesign=False)))
 
             _write_tar(arc, _lean_members(coord, _elf((".text",)), empty_license=True), "w:xz")
             self.assertTrue(any("license is empty" in f for f in vrb.verify_lean_archive(arc, check_codesign=False)))
@@ -175,6 +203,44 @@ class VerifyReleaseBundleTest(unittest.TestCase):
 
             _write_tar(mac_arc, _lean_members(mac_coord, _macho((0x02,))), "w:xz")
             self.assertTrue(any("local symbols" in f for f in vrb.verify_lean_archive(mac_arc, check_codesign=False)))
+
+    def test_lean_archive_rejects_windows_zip_defects_and_malformed_or_unstripped_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            linux_coord = "metacodes-lean-kernel-0.19.0-x86_64-linux-gnu"
+            linux_arc = base / f"{linux_coord}.tar.xz"
+            _write_tar(linux_arc, _lean_members(linux_coord, b"\x7fELF\x02\x01\x01" + b"\0" * 16), "w:xz")
+            findings = vrb.verify_lean_archive(linux_arc, check_codesign=False)
+            self.assertTrue(any("malformed or truncated ELF" in f for f in findings), findings)
+
+            mac_coord = "metacodes-lean-kernel-0.19.0-aarch64-macos"
+            mac_arc = base / f"{mac_coord}.tar.xz"
+            _write_tar(mac_arc, _lean_members(mac_coord, b"\xcf\xfa\xed\xfe" + b"\0" * 12), "w:xz")
+            findings = vrb.verify_lean_archive(mac_arc, check_codesign=False)
+            self.assertTrue(any("malformed or truncated Mach-O" in f for f in findings), findings)
+
+            win_coord = "metacodes-lean-kernel-0.19.0-x86_64-windows-gnu"
+            win_zip = base / f"{win_coord}.zip"
+            _write_zip(win_zip, _lean_members(win_coord, _pe(), is_windows=True, omit_member="libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json"))
+            findings = vrb.verify_lean_archive(win_zip, check_codesign=False)
+            self.assertTrue(any("missing member: libexec/metacodes/metacodes-lean-kernel.exe.build-receipt.json" in f for f in findings), findings)
+
+            win_tar = base / f"{win_coord}.tar.xz"
+            _write_tar(win_tar, _lean_members(win_coord, _pe(), is_windows=True), "w:xz")
+            findings = vrb.verify_lean_archive(win_tar, check_codesign=False)
+            self.assertTrue(any("windows Lean archive must be a .zip" in f for f in findings), findings)
+
+            _write_zip(win_zip, _lean_members(win_coord, _pe(symtab_ptr=0x100, num_symbols=4), is_windows=True))
+            findings = vrb.verify_lean_archive(win_zip, check_codesign=False)
+            self.assertTrue(any("unstripped (COFF symbol table present)" in f for f in findings), findings)
+
+            _write_zip(win_zip, _lean_members(win_coord, _pe(section_names=(b".text", b".debug_i")), is_windows=True))
+            findings = vrb.verify_lean_archive(win_zip, check_codesign=False)
+            self.assertTrue(any("unstripped (debug section .debug_i)" in f for f in findings), findings)
+
+            _write_zip(win_zip, _lean_members(win_coord, b"MZshort", is_windows=True))
+            findings = vrb.verify_lean_archive(win_zip, check_codesign=False)
+            self.assertTrue(any("malformed or truncated PE" in f for f in findings), findings)
 
 
 if __name__ == "__main__":

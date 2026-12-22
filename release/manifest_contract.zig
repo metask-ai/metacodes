@@ -1224,16 +1224,16 @@ test "embedded and off tui layouts validate notices and forbid a separate binary
     for (linux_files) |file| {
         if (std.mem.eql(u8, file.path, "bin/metacodes-fs-helper")) continue;
         var entry = file;
-    const renames_tui = [_][2][]const u8{
-        .{ "bin/metacodes", "bin/metacodes.exe" },
-        .{ "bin/rg", "bin/rg.exe" },
-        .{ "bin/busybox", "bin/busybox.exe" },
-        .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
-        .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
-    };
-    for (renames_tui) |rename| if (std.mem.eql(u8, file.path, rename[0])) {
-        entry.path = rename[1];
-    };
+        const renames_tui = [_][2][]const u8{
+            .{ "bin/metacodes", "bin/metacodes.exe" },
+            .{ "bin/rg", "bin/rg.exe" },
+            .{ "bin/busybox", "bin/busybox.exe" },
+            .{ "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe" },
+            .{ "vendor/tinykg/tinykgd", "vendor/tinykg/tinykgd.exe" },
+        };
+        for (renames_tui) |rename| if (std.mem.eql(u8, file.path, rename[0])) {
+            entry.path = rename[1];
+        };
         win_base_files[win_count] = entry;
         win_count += 1;
     }

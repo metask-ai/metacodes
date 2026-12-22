@@ -954,6 +954,7 @@ def main() -> int:
     parser.add_argument("--kind", choices=KINDS + ("symbols", "lean-kernel"), default="cli")
     parser.add_argument("--debug-file", type=Path, help="--kind symbols: the unit's split symbol file (metacodes.debug)")
     parser.add_argument("--version", help="--kind lean-kernel: release version coordinate")
+    parser.add_argument("--resolve-version", action="store_true", help="--kind lean-kernel: compute version coordinate from build.zig.zon and git HEAD")
     parser.add_argument("--target-id", help="--kind lean-kernel: target id (e.g. aarch64-macos, x86_64-linux-gnu)")
     parser.add_argument("--os", dest="target_os", choices=("linux", "macos", "windows"), help="--kind lean-kernel: target OS")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1], help="repository the channel gate asks git about")
@@ -967,13 +968,18 @@ def main() -> int:
     if (args.kind == "symbols") != (args.debug_file is not None):
         parser.error("--debug-file goes with --kind symbols, and only with it")
     if args.kind == "lean-kernel":
-        if not args.version or not args.target_id or not args.target_os:
-            parser.error("--kind lean-kernel requires --version, --target-id, and --os")
+        if bool(args.version) == args.resolve_version or not args.target_id or not args.target_os:
+            parser.error("--kind lean-kernel requires exactly one of --version or --resolve-version, plus --target-id and --os")
         try:
+            version = args.version
+            if args.resolve_version:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import release_version
+                version = release_version.resolve_version(args.repo_root.resolve())
             archive, checksum = write_lean_kernel_archive(
                 args.bundle_root.resolve(),
                 args.output_dir.resolve(),
-                args.version,
+                version,
                 args.target_id,
                 args.target_os,
                 args.repo_root.resolve(),

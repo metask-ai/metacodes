@@ -548,6 +548,10 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         self.assertTrue(any("ships tinykgd" in finding for finding in findings))
         findings = evaluate_doctor(release_report(root, tinykgd={"expected_sha256": None, "match": None}), root, release=True)
         self.assertTrue(any("does not pin the tinykgd it ships" in finding for finding in findings))
+        findings = evaluate_doctor(release_report(root, formal_kernel={"expected_sha256": None}), root, release=True)
+        self.assertTrue(any("expected_sha256 is missing or invalid" in finding for finding in findings))
+        findings = evaluate_doctor(release_report(root, project_kernel={"expected_sha256": "not-hex"}), root, release=True)
+        self.assertTrue(any("expected_sha256 is missing or invalid" in finding for finding in findings))
 
     def test_a_shipped_kernel_needs_a_matching_digest_and_an_accepted_sidecar(self):
         root = self._make(DEFAULT_FILES + ("libexec/metacodes/metacodes-lean-kernel",))

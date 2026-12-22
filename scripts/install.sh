@@ -357,7 +357,7 @@ build_from_source() { # <checkout> <unit-dir> <target>
   fi
   build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
   lean_os=${3#*-}; lean_os=${lean_os%%-*}
-  dev_version=$(python3 -c 'import re, pathlib, sys; m = re.search(r"\.version\s*=\s*\"([^\"]+)\"", pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")); print(m.group(1))' "$1/build.zig.zon")
+  dev_version=$(python3 "$1/scripts/release_version.py" --repo-root "$1")
   mkdir -p "$work/lean-dist"
   build_step "archiving the Lean kernel" "$1" python3 scripts/release_archive.py --kind lean-kernel "$2" "$work/lean-dist" --version "$dev_version" --target-id "$3" --os "$lean_os"
   lean_archive=""

@@ -53,6 +53,7 @@ import kernel_pins  # noqa: E402
 import release_archive  # noqa: E402
 import release_common as common  # noqa: E402
 import verify_install_prefix  # noqa: E402
+import verify_release_bundle  # noqa: E402
 from release_common import CutError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1356,37 +1357,7 @@ def verify_dist(
 
 
 def _check_lean_archive(path: Path, expected_coordinate: str, is_windows: bool, members: Dict[str, bytes]) -> List[str]:
-    findings: List[str] = []
-    roots = {name.split("/", 1)[0] for name in members}
-    if roots != {expected_coordinate}:
-        return [f"{path.name}: root directories must be exactly {{{expected_coordinate!r}}}, found {sorted(roots)!r}"]
-    rel_members = {name[len(expected_coordinate) + 1 :]: data for name, data in members.items() if "/" in name}
-    suffix = ".exe" if is_windows else ""
-    rel_bin = f"libexec/metacodes/metacodes-lean-kernel{suffix}"
-    rel_prov = f"{rel_bin}.provenance.json"
-    rel_receipt = f"{rel_bin}.build-receipt.json"
-    expected_set = {rel_bin, rel_prov, rel_receipt} | {f"share/licenses/{Path(lic).name}" for lic in LEAN_RUNTIME_LICENSES}
-    missing = sorted(expected_set - set(rel_members))
-    extra = sorted(set(rel_members) - expected_set)
-    for item in missing:
-        findings.append(f"{path.name}: missing Lean kernel archive member {item}")
-    for item in extra:
-        findings.append(f"{path.name}: unexpected Lean kernel archive member {item}")
-    if findings:
-        return findings
-    binary = rel_members[rel_bin]
-    prov_bytes = rel_members[rel_prov]
-    receipt_bytes = rel_members[rel_receipt]
-    actual_sha = hashlib.sha256(binary).hexdigest()
-    try:
-        prov = json.loads(prov_bytes.decode("utf-8"))
-        receipt = json.loads(receipt_bytes.decode("utf-8"))
-    except ValueError as exc:
-        return [f"{path.name}: invalid Lean kernel sidecar JSON ({exc})"]
-    if prov.get("binary_sha256") != actual_sha or prov.get("binary_bytes") != len(binary):
-        findings.append(f"{path.name}: Lean provenance sidecar does not match {rel_bin}")
-    if receipt.get("binary_sha256") != actual_sha or receipt.get("artifact_manifest_sha256") != hashlib.sha256(prov_bytes).hexdigest():
-        findings.append(f"{path.name}: Lean build receipt does not match provenance sidecar or {rel_bin}")
+    findings, _, _ = verify_release_bundle.check_lean_archive_contents(path.name, expected_coordinate, is_windows, members)
     return findings
 
 
@@ -1435,6 +1406,8 @@ def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: 
             findings.append(f"{path.name} states ABI revision {stated}, but {contract.ABI_AUTHORITY} at this release says {revision}")
     for name in sorted(expected_lean - set(lean_assets)):
         findings.append(f"this release is missing Lean kernel archive {name}")
+    for name in sorted(set(lean_assets) - expected_lean):
+        findings.append(f"unexpected Lean kernel archive with no matching CLI unit: {name}")
     for name, path in sorted(lean_assets.items()):
         suffix = next(suffix for suffix in (".zip", ".tar.gz", ".tar.xz") if name.endswith(suffix))
         coordinate = name[: -len(suffix)]

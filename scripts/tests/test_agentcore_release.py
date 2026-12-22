@@ -1170,7 +1170,11 @@ class MainDoorTest(Tree):
                 rewritten.addfile(member, io.BytesIO(data) if data is not None else None)
         found = self.findings()
         self.assertIn(f"{xz.name} does not hold the files of {gz.name}", found)
-        self.assertIn("Lean provenance sidecar does not match", found)
+        self.assertIn("lean archive provenance mismatch", found)
+
+    def test_extra_lean_archive_without_matching_unit_is_refused(self) -> None:
+        self.make_lean_archive("0.10.0", "aarch64-linux-gnu", "linux")
+        self.assertIn("unexpected Lean kernel archive with no matching CLI unit: metacodes-lean-kernel-0.10.0-aarch64-linux-gnu.tar.gz", self.findings())
 
     def test_lean_archive_does_not_require_manifest_json(self) -> None:
         xz = self.dist / f"metacodes-lean-kernel-0.10.0-{TARGET}.tar.xz"

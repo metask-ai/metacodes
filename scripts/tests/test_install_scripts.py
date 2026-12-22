@@ -722,6 +722,9 @@ class InstallShTest(unittest.TestCase):
             '    print("-Dlean-kernel-sha256=lean-pin")\n',
             encoding="utf-8",
         )
+        (checkout / "scripts" / "release_version.py").write_text(
+            'print("0.9.0-dev+0123456789ab")\n', encoding="utf-8"
+        )
         (checkout / "scripts" / "release_archive.py").write_text(
             'import pathlib, sys\n'
             'out = pathlib.Path(sys.argv[sys.argv.index("lean-kernel") + 2])\n'
