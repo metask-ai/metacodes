@@ -589,6 +589,7 @@ fn runStartupMigrationOnce(
 
     if (same_legacy) {
         state.deinit(allocator);
+        state = .{};
         state = try readState(allocator, target_sessions_root, .with_signatures);
     }
     var report = try migrate(allocator, legacy_state_root, target_sessions_root, .{
@@ -2593,7 +2594,11 @@ fn listEntryNames(allocator: std.mem.Allocator, dir: []const u8) error{OutOfMemo
     }
     while (pdir.next(&it)) |ent| {
         if (std.mem.eql(u8, ent.name, ".") or std.mem.eql(u8, ent.name, "..")) continue;
-        try names.append(allocator, try allocator.dupe(u8, ent.name));
+        const owned = try allocator.dupe(u8, ent.name);
+        names.append(allocator, owned) catch |err| {
+            allocator.free(owned);
+            return err;
+        };
     }
     return names.toOwnedSlice(allocator);
 }
@@ -3108,4 +3113,44 @@ test "L2 session_migrate: refresh and heal create and hold the target session.lo
     const healed_note = try testReadFile(allocator, heal_blobs, "note.txt");
     defer allocator.free(healed_note);
     try std.testing.expectEqualStrings("left by an earlier build", healed_note);
+}
+
+const OomRerunFixture = struct {
+    old_root: []const u8,
+    new_root: []const u8,
+    state_bytes: []const u8,
+
+    fn run(allocator: std.mem.Allocator, fixture: *const OomRerunFixture) !void {
+        try testWriteFile(std.testing.allocator, fixture.new_root, STATE_FILE_NAME, fixture.state_bytes);
+        var outcome = try runStartupMigration(allocator, fixture.old_root, fixture.new_root);
+        outcome.deinit(allocator);
+    }
+};
+
+test "L2 session_migrate: running out of memory while re-reading the migration state frees everything exactly once" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/oom-rerun");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"oom\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"oom\"}]}\n";
+    try testWriteFile(allocator, src_dir, "meta.json", meta_bytes);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr);
+    var first = try runStartupMigration(allocator, old_root, new_root);
+    first.deinit(allocator);
+
+    const state_bytes = try std.fmt.allocPrint(allocator, STATE_SCHEMA ++ "\nlegacy={s}\nfingerprint=0000000000000001\nnotified_unmoved=0000000000000000\nnotified_diverged=0000000000000000\nsig={s}:1:0000000000000001\n", .{ old_root, sid.asSlice() });
+    defer allocator.free(state_bytes);
+    const fixture: OomRerunFixture = .{ .old_root = old_root, .new_root = new_root, .state_bytes = state_bytes };
+    try std.testing.checkAllAllocationFailures(allocator, OomRerunFixture.run, .{&fixture});
 }
