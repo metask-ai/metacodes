@@ -15,7 +15,6 @@ pub enum Ask {
     Viewer,
     Retry,
     Compact,
-    Sessions(String),
     SessionsQuery(crate::kernel::SessionListQuery),
     RenameSession {
         session_id: String,
@@ -65,10 +64,6 @@ impl Ask {
             Ask::Viewer => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
-            Ask::Sessions(query) => Call::ListSessionsQuery(crate::kernel::SessionListQuery {
-                query: query.trim().to_string(),
-                ..Default::default()
-            }),
             Ask::SessionsQuery(query) => Call::ListSessionsQuery(query.clone()),
             Ask::RenameSession {
                 session_id,
@@ -94,6 +89,17 @@ impl Ask {
             ),
             Ask::Slot { slot, request, .. } => Call::Json(*slot, request.clone()),
         }
+    }
+}
+
+pub fn for_current_session<K: Kernel + ?Sized>(kernel: &K, msg: &crate::kernel::KernelMsg) -> bool {
+    match msg {
+        crate::kernel::KernelMsg::Event(crate::kernel::CoreEvent::SessionTitleUpdated(updated)) => {
+            kernel
+                .resume_id()
+                .is_none_or(|current| current == updated.session_id)
+        }
+        _ => true,
     }
 }
 
@@ -458,15 +464,6 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 state,
                 CellKind::ResultDanger,
                 &format!("/compact failed: {err}"),
-            ),
-        },
-        Ask::Sessions(arg) => match outcome {
-            Ok(Reply::Json(json)) => super::sessions::listed(state, &arg, &json),
-            Ok(_) => Vec::new(),
-            Err(err) => result(
-                state,
-                CellKind::CommandResult,
-                &format!("listSessions failed: {err}"),
             ),
         },
         Ask::SessionsQuery(q) => match outcome {

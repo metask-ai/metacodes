@@ -392,7 +392,7 @@ fn saved(role: &str, text: &str) -> SavedMessage {
 }
 
 #[test]
-fn resume_loads_a_session_by_number_or_prefix() {
+fn resume_with_text_opens_the_filtered_picker_and_enter_loads_the_highlighted_session() {
     let mut d = driver("");
     d.kernel.sessions_json = Some(
         r#"{"project_dir":"/p","sessions":[

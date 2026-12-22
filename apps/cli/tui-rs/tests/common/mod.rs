@@ -694,6 +694,9 @@ impl Driver {
                 return;
             }
             for msg in msgs {
+                if !metacodes_tui::app::calls::for_current_session(&self.kernel, &msg) {
+                    continue;
+                }
                 let now = self.state.clock;
                 let effects = metacodes_tui::app::dispatch(
                     &mut self.state,

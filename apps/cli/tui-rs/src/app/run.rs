@@ -1477,6 +1477,9 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
             Incoming::Term(ev, read_at) => {
                 (translate(ev, crossterm::terminal::size), Some(read_at))
             }
+            Incoming::Kernel(msg) if !super::calls::for_current_session(&*self.kernel, &msg) => {
+                (None, None)
+            }
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
             Incoming::Advance(due) => {
                 advance_due(self.kernel, &due);

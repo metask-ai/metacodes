@@ -1434,7 +1434,7 @@ fn commands_this_interface_does_not_list_go_to_the_model_with_a_hint() {
 }
 
 #[test]
-fn resume_lists_at_most_ten_sessions_without_a_terminal() {
+fn resume_lists_at_most_fifty_sessions_without_a_terminal() {
     let mut d = driver("");
     let sessions: Vec<serde_json::Value> = (1..=55)
         .map(|i| {

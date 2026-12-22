@@ -1513,6 +1513,9 @@ impl RealKernel {
         create.model = view(model);
         let fresh = fresh.filter(|_| journal.run_control());
         create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
+        if create.persist_transcript == 1 {
+            create.auto_title_code = raw::METASK_AGENTCORE_AUTO_TITLE_ON;
+        }
         create.saved_session_id = view(saved.unwrap_or(""));
         create.new_session_id = view(fresh.unwrap_or(""));
         create.run_control_flags = if journal.run_control() {
@@ -2835,31 +2838,19 @@ impl Kernel for RealKernel {
 
     fn resume_hint_target(&mut self) -> Option<String> {
         let id = self.resume_id()?;
-        let Ok(super::Reply::Json(listing)) = self.dispatch_call(&super::Call::ListSessions) else {
-            return Some(String::new());
+        let listing = match self.dispatch_call(&super::Call::ListSessions) {
+            Ok(super::Reply::Json(listing)) => Some(listing),
+            _ => None,
         };
-        let list = crate::app::sessions::parse(&listing).ok()?;
-        let entry = list.into_iter().find(|e| e.session_id == id)?;
-        let label = if !entry.display_label.is_empty() {
-            entry.display_label.clone()
-        } else {
-            entry.title.clone()
-        };
-        if label.is_empty() {
-            return Some(String::new());
-        }
-        if let Ok(resolved) = self.resolve_session(&label, false, false)
-            && resolved.session_id == id
-        {
-            return Some(label);
-        }
-        let scoped = format!("{label} [{}]", entry.effective_source());
-        if let Ok(resolved) = self.resolve_session(&scoped, false, false)
-            && resolved.session_id == id
-        {
-            return Some(scoped);
-        }
-        Some(String::new())
+        Some(crate::app::sessions::hint_target(
+            &id,
+            listing.as_deref(),
+            |query| {
+                self.resolve_session(query, false, false)
+                    .ok()
+                    .map(|entry| entry.session_id)
+            },
+        ))
     }
 
     fn wants_resume_picker(&self) -> bool {
@@ -2870,6 +2861,7 @@ impl Kernel for RealKernel {
         if self.session.is_null() || self.is_running() {
             return Ok(());
         }
+        self.join_worker();
         let Some(call) = self.api.session_control().poll_events() else {
             return Ok(());
         };

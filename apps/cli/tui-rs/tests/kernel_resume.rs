@@ -182,12 +182,10 @@ fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_s
             Ok(_) => panic!("an unknown query started a session"),
             Err(err) => err,
         };
-        assert!(
-            err.detail.contains("no session matching 'ffff'"),
-            "{}",
-            err.detail
+        assert_eq!(
+            err.detail,
+            "error: --resume: no session matching 'ffff' (1 sessions in this directory). Run --resume in a terminal to pick one."
         );
-        assert!(!err.detail.contains(SESSION_ID), "{}", err.detail);
     });
 }
 

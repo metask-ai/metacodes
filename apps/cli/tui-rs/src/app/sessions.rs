@@ -651,6 +651,35 @@ pub fn current_title<K: crate::kernel::Kernel + ?Sized>(
     Some(session_title_in(&list, &owned))
 }
 
+pub fn hint_target(
+    session_id: &str,
+    listing: Option<&str>,
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let Some(entry) = listing
+        .and_then(|json| parse(json).ok())
+        .and_then(|list| list.into_iter().find(|e| e.session_id == session_id))
+    else {
+        return String::new();
+    };
+    let label = if !entry.display_label.is_empty() {
+        entry.display_label.clone()
+    } else {
+        entry.title.clone()
+    };
+    if label.is_empty() {
+        return String::new();
+    }
+    if resolve(&label).as_deref() == Some(session_id) {
+        return label;
+    }
+    let scoped = format!("{label} [{}]", entry.effective_source());
+    if resolve(&scoped).as_deref() == Some(session_id) {
+        return scoped;
+    }
+    String::new()
+}
+
 pub fn open_initial_picker<K: crate::kernel::Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
     let query = SessionListQuery::default();
     if let Ok(crate::kernel::Reply::Json(json)) =
