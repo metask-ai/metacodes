@@ -8,6 +8,9 @@ const platform = @import("platform");
 const pfs = platform.fs;
 const exec = @import("metacodes-guard").sandbox.exec;
 const protocol = @import("metacodes-guard").sandbox.filesystem_helper;
+const rule_spec = @import("metacodes-guard").permission.rule_spec;
+const decision = @import("metacodes-guard").permission.decision;
+const permission = @import("metacodes-guard").permission_root;
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const read_state = @import("../core/read_state.zig");
 
@@ -104,10 +107,62 @@ pub fn helperPath(allocator: std.mem.Allocator) ![]u8 {
     return std.fs.path.join(allocator, &.{ dir, "metacodes-fs-helper" });
 }
 
+fn writes(flags: pfs.O) bool {
+    return flags.ACCMODE != .RDONLY or flags.CREAT or flags.TRUNC;
+}
+
+pub fn openResolvedForWrite(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uint) anyerror!pfs.Fd {
+    const allocator = ctx.allocator;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.WriteError;
+    const absolute = try std.fs.path.resolve(allocator, &.{ cwd, path });
+    defer allocator.free(absolute);
+    const physical = try resolveWriteTarget(ctx, path, absolute, flags.NOFOLLOW);
+    defer allocator.free(physical);
+    if (!std.mem.eql(u8, physical, absolute)) try recheckResolved(ctx, path, physical);
+    return pfs.openWithoutLinks(physical, flags, mode) catch |err| switch (err) {
+        error.PathChanged => return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path),
+        error.OpenFailed => return error.OpenFailed,
+    };
+}
+
+fn resolveWriteTarget(ctx: *const ToolContext, path: []const u8, absolute: []const u8, keep_final_link: bool) anyerror![]u8 {
+    const allocator = ctx.allocator;
+    const parent = std.fs.path.dirname(absolute);
+    const resolve_whole = !keep_final_link or parent == null;
+    const lookup = if (resolve_whole) absolute else parent.?;
+    const resolved = switch (try rule_spec.physicalTarget(allocator, lookup)) {
+        .resolved => |resolved| resolved,
+        .unresolved => return error.OpenFailed,
+        .dangling_link => return refuse(ctx, "writing '{s}' refused: it is a symbolic link whose target does not exist.", path),
+    };
+    if (resolve_whole) return resolved;
+    defer allocator.free(resolved);
+    return std.fs.path.join(allocator, &.{ resolved, std.fs.path.basename(absolute) });
+}
+
+fn recheckResolved(ctx: *const ToolContext, path: []const u8, physical: []const u8) anyerror!void {
+    const pctx = ctx.permission_ctx orelse return;
+    if (decision.isProtectedSessionTarget(ctx.allocator, pctx.sessions_root_abs, physical)) {
+        return refuse(ctx, "writing '{s}' refused: it resolves to protected session metadata.", path);
+    }
+    const args = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .file_path = physical }, .{});
+    defer ctx.allocator.free(args);
+    if (permission.checkPermission(pctx, "Write", args) == .deny) {
+        return refuse(ctx, "writing '{s}' refused: it resolves to a path a permission deny rule covers.", path);
+    }
+}
+
+fn refuse(ctx: *const ToolContext, comptime fmt: []const u8, path: []const u8) error{PermissionDenied} {
+    if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(ctx.allocator, fmt, .{path}) catch null;
+    return error.PermissionDenied;
+}
+
 pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uint, mkdir_parents: bool) anyerror!pfs.Fd {
     if (!enabled(ctx)) {
         if (mkdir_parents) try @import("metacodes-base").util.fs.mkdirParentsOf(path);
-        return pfs.openZ(path, flags, mode);
+        if (!writes(flags)) return pfs.openZ(path, flags, mode);
+        return openResolvedForWrite(ctx, path, flags, mode);
     }
     if (comptime !protocol.supported) return error.SandboxUnavailable;
     const allocator = ctx.allocator;

@@ -168,7 +168,7 @@ fn finalizeWrite(
 ) ![]u8 {
     try @import("comment_check.zig").checkFile(ctx, file_path, old_content, content);
     const write_fd = filesystem.open(ctx, file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+        if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
     defer _ = pfs.close(write_fd);

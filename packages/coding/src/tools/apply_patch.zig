@@ -36,6 +36,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const util_fs = @import("metacodes-base").util.fs;
+const filesystem = @import("../sandbox/filesystem.zig");
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const util_json = @import("metacodes-base").util.json;
@@ -613,7 +614,7 @@ fn applyOnePlan(ctx: *const ToolContext, arena: std.mem.Allocator, pl: *PlannedW
     switch (pl.kind) {
         .delete => try deleteFile(arena, pl.path),
         .add, .update, .move => {
-            try writeFileMkParents(pl.new_content, pl.path);
+            try writeFileMkParents(ctx, pl.new_content, pl.path);
             // Move = 写新 + 删旧。删旧失败**不吞**——否则源和目标同时存在(内容重复)却报成功。
             if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(arena, from);
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
@@ -698,9 +699,12 @@ fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
     return common.readAllFromFd(fd, arena);
 }
 
-fn writeFileMkParents(content: []const u8, abs: []const u8) !void {
+fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8) !void {
     util_fs.mkdirParentsOf(abs) catch {}; // best-effort;失败交给 openat 暴露
-    const fd = pfs.openZ(abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644) catch return error.WriteError;
+    const fd = filesystem.openResolvedForWrite(ctx, abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644) catch |err| switch (err) {
+        error.PermissionDenied => return err,
+        else => return error.WriteError,
+    };
     defer _ = pfs.close(fd);
     // 循环写:write(2) 允许短写(EINTR / ENOSPC 写到一半返回部分字节数,非负)。不循环会静默截断
     // 文件却报成功(对齐 write.zig 的正确写法)。
