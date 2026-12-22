@@ -95,6 +95,8 @@ pub const MAX_ENVIRONMENT_FAULTS: u32 = 3;
 /// manual /retry finished the same request in 18.7 s.
 pub const STREAM_RETRIES_PER_REQUEST: u8 = 1;
 
+const TRUNCATED_TOOL_CALL = "ToolArgumentsTruncated: the response reached the output token limit before the arguments of this call were complete, so it did not run. Send the call again with shorter arguments, or split the work into several smaller calls.";
+
 const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop reason this version does not recognize while a tool call's arguments were not valid JSON, so no tool was run.";
 
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
@@ -368,6 +370,7 @@ pub const RunResult = struct {
     /// seamless concatenation, so this is the only trace a host that reads
     /// only the result has of it (issue #269).
     continuations: u32 = 0,
+    tool_calls_truncated: bool = false,
     /// Non-null when a learning turn was armed and the run reached its
     /// terminal boundary (`learning_turn.zig`). `stop_reason` stays the
     /// attempt's own; this says what the learning turn did after it.
@@ -1353,6 +1356,23 @@ fn adoptRunInputs(
     }
 }
 
+fn lastCallWithoutRequiredArguments(blocks: []const msg.Block, tool_defs: []const json_mod.ToolDefinition) ?usize {
+    var last: ?msg.ToolUse = null;
+    var calls: usize = 0;
+    for (blocks) |block| if (block == .tool_use) {
+        last = block.tool_use;
+        calls += 1;
+    };
+    const call = last orelse return null;
+    if (!std.mem.eql(u8, call.input, "{}")) return null;
+    for (tool_defs) |definition| {
+        if (!std.mem.eql(u8, definition.name, call.name)) continue;
+        const required = definition.input_schema.required orelse return null;
+        return if (required.len != 0) calls - 1 else null;
+    }
+    return null;
+}
+
 fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
     if (id_len == 0) {
         return tool_error.errorToJson(
@@ -1921,7 +1941,10 @@ pub fn run(
         },
         .max_tokens_exhausted => {
             out.* = model_error.Detail{};
-            model_error.Detail.outputLimit(&out.*.?);
+            if (result.tool_calls_truncated)
+                model_error.Detail.outputLimitInToolCalls(&out.*.?)
+            else
+                model_error.Detail.outputLimit(&out.*.?);
         },
         else => {},
     };
@@ -3405,6 +3428,8 @@ const TurnDriver = struct {
         var draft = kernel.AssistantDraft.init(allocator);
         defer draft.deinit();
         const assistant_text = &draft.text;
+        var repaired_calls: std.ArrayList(usize) = .empty;
+        defer repaired_calls.deinit(allocator);
         var visible_model_text_bytes: usize = 0;
 
         // P0.4 流式预取:纯只读工具(Read/Grep/Glob)在其 tool_use_start 到达时就开线程执行,流末
@@ -3780,7 +3805,7 @@ const TurnDriver = struct {
             if (opts.response_observer) |observer| observer.begin(candidate);
             candidate_open = opts.response_observer != null;
             var candidate_rejected = false;
-            var tool_arguments_malformed = false;
+            repaired_calls.clearRetainingCapacity();
             var aborted_during_stream = false;
             var stream_error = false;
             // Which error ended the stream (null = none, or a context-window frame).
@@ -3890,7 +3915,6 @@ const TurnDriver = struct {
                         // tu.input_json 是 owned(stream 转移),修复则 free 旧、换 owned repaired。
                         const arrived_whole = message_repair_mod.isValidJson(tu.input_json);
                         if (!arrived_whole) {
-                            tool_arguments_malformed = true;
                             if (message_repair_mod.repairToolArgs(allocator, tu.input_json)) |repaired| {
                                 log.warnId("agent", rid, "tool input repaired name={s}: {s} → {s}", .{ tu.name, tu.input_json, repaired });
                                 allocator.free(tu.input_json);
@@ -3905,6 +3929,7 @@ const TurnDriver = struct {
                             .name = tu.name,
                             .input = tu.input_json,
                         });
+                        if (!arrived_whole) try repaired_calls.append(allocator, draft.tool_uses.items.len - 1);
                         // Observed *before* any prefetch starts: a rejected
                         // response tail must not start a tool effect that
                         // should not occur.
@@ -4285,7 +4310,7 @@ const TurnDriver = struct {
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
 
-            const malformed_unexplained_stop = turn_stop_reason == .unknown and tool_arguments_malformed;
+            const malformed_unexplained_stop = turn_stop_reason == .unknown and repaired_calls.items.len != 0;
             if (malformed_unexplained_stop) turn_stop_reason = .malformed_tool_call;
             if (turn_stop_reason.isAbnormalTerminal()) {
                 settleCandidate(
@@ -4371,8 +4396,15 @@ const TurnDriver = struct {
         progress_state.observeTurn(visible_model_text_bytes, has_tool_use, util_time.nowNs());
         // 本轮跟着工具调用 → 这段文字是执行过程中的可见说明,不是最终答案。
         if (has_tool_use) output_channel.close(.commentary, assistant_text.items);
-        // 模型这一轮恢复了(没被截断,或带着工具调用往下走)→ 连续续写归零。
-        if (turn_stop_reason != .max_tokens or has_tool_use) continuation_streak = 0;
+        // 模型这一轮恢复了(没被截断,或带着完整的工具调用往下走)→ 连续截断归零。
+        if (turn_stop_reason == .max_tokens) {
+            if (lastCallWithoutRequiredArguments(last_msg.blocks, gated_tool_defs)) |call_index| try repaired_calls.append(allocator, call_index);
+        }
+        const cut_calls: []const usize = if (turn_stop_reason == .max_tokens) repaired_calls.items else &.{};
+        const cut_calls_exhausted = cut_calls.len != 0 and continuation_streak >= MAX_CONTINUATIONS;
+        if (cut_calls.len != 0) {
+            continuation_streak = @min(continuation_streak + 1, MAX_CONTINUATIONS);
+        } else if (turn_stop_reason != .max_tokens or has_tool_use) continuation_streak = 0;
 
         if (!has_tool_use) {
             // A verifier leads round ended (isolated_verifier.zig §6): its
@@ -4926,14 +4958,25 @@ const TurnDriver = struct {
         };
         defer code_bridge.deinit();
         var required_first_accepted = false;
+        var next_call: usize = 0;
         for (last_msg.blocks) |b| {
             const tu = switch (b) {
                 .tool_use => |t| t,
                 else => continue,
             };
+            const call_index = next_call;
+            next_call += 1;
             total_tool_calls += 1;
             if (try admitToolCallId(tu, allocator)) |rejected| {
                 var denied = rejected;
+                errdefer denied.deinit(allocator);
+                try slots.append(allocator, denied);
+                continue;
+            }
+            if (std.mem.indexOfScalar(usize, cut_calls, call_index) != null) {
+                log.warnId("agent", rid, "tool call id={s} name={s} was cut off by the output token limit; not run", .{ tu.id, tu.name });
+                var denied = tool_exec.Slot{ .decision = .denied, .name = tu.name, .id = tu.id, .input = tu.input, .is_error = true };
+                denied.content = try tool_error.errorToJson("ToolArgumentsTruncated", TRUNCATED_TOOL_CALL, .{}, allocator);
                 errdefer denied.deinit(allocator);
                 try slots.append(allocator, denied);
                 continue;
@@ -5594,6 +5637,12 @@ const TurnDriver = struct {
         // The round's results are now the last message, one block per slot:
         // the stall gate anchors each key to the block the model will see.
         if (!in_learning_pass) if (stall_state) |state| state.anchorRound(conversation.messages.items);
+
+        if (cut_calls_exhausted and !in_learning_pass) {
+            log.warnId("agent", rid, "tool calls cut off by the output token limit {d} turns in a row; stopping", .{MAX_CONTINUATIONS + 1});
+            backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+            return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .max_tokens_exhausted, .turns = turns + 1, .tool_calls = total_tool_calls, .tool_calls_truncated = true }) };
+        }
 
         // 环境故障熔断:第 MAX_ENVIRONMENT_FAULTS 次之后停。放在结果提交进对话**之后**,
         // 续接时模型看得到全部证据;用 .tool_loop 收口(ABI 里保留的熔断停止原因),并发

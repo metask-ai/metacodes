@@ -40071,3 +40071,37 @@ test "L2 #1740 thinking signed after a compaction still matches its request pref
         for (produced, 1..) |signature, n| try std.testing.expectEqual(n <= expected, contains(body, signature));
     }
 }
+
+fn observedAnthropicFixture(root: []const u8, url: []const u8, probe: *ModelErrorProbe) !PublicSessionFixture {
+    return PublicSessionFixture.initObservedProviderConfigured(root, url, "test-model", null, wire.RUN_JOURNAL_EPHEMERAL, wire.PROVIDER_ANTHROPIC, wire.PROTOCOL_DEFAULT, &.{}, probe, ModelErrorProbe.event);
+}
+
+test "L2 output limit: tool calls cut off turn after turn reach the Host as output_limit with the reason" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const cut = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"cut\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/tmp/a\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+    var server = try harness.MockServer.startCassette(&([_][]const u8{cut} ** 8), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var probe = ModelErrorProbe{};
+    var fixture = try observedAnthropicFixture(root, url, &probe);
+    defer fixture.deinit();
+    const result = try fixture.runTextTurns(1, "read it", 8);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    const parsed = try sdk.decodeCoreEvent(a, probe.json_buf[0..probe.json_len]);
+    defer parsed.deinit();
+    const failure = parsed.value.known.model_error;
+    try std.testing.expectEqual(sdk.protocol.ModelErrorCategory.output_limit, failure.category);
+    try std.testing.expect(contains(failure.message, "tool calls"));
+    try std.testing.expect(contains(failure.message, "output token limit"));
+}

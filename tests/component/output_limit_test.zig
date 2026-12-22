@@ -390,3 +390,255 @@ test "L2 output limit: a server that holds an accurate window rejects once, and 
     try std.testing.expect(std.mem.indexOf(u8, retried.body(), "SECOND_ANSWER") == null);
     try std.testing.expect(std.mem.indexOf(u8, retried.body(), "\"max_tokens\":100000") != null);
 }
+
+const CutWire = enum { anthropic, chat, responses, bedrock };
+
+const Call = struct { name: []const u8, arguments: []const u8 };
+
+fn bedrockFrames(arena: std.mem.Allocator, events: []const [2][]const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (events) |event| try out.appendSlice(arena, try cc.api_aws_event_stream.encodeEvent(arena, event[0], event[1]));
+    return out.items;
+}
+
+fn quoted(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, text, .{});
+}
+
+fn cutReply(arena: std.mem.Allocator, wire: CutWire, calls: []const Call) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var frames: std.ArrayList([2][]const u8) = .empty;
+    if (wire == .anthropic) try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n");
+    if (wire == .bedrock) try frames.append(arena, .{ "messageStart", "{\"role\":\"assistant\"}" });
+    for (calls, 0..) |call, index| {
+        const arguments = try quoted(arena, call.arguments);
+        switch (wire) {
+            .anthropic => try w.print("data: {{\"type\":\"content_block_start\",\"index\":{0d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"call_{0d}\",\"name\":\"{1s}\",\"input\":{{}}}}}}\n\n" ++
+                "data: {{\"type\":\"content_block_delta\",\"index\":{0d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{2s}}}}}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":{0d}}}\n\n", .{ index, call.name, arguments }),
+            .chat => try w.print("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{0d},\"id\":\"call_{0d}\",\"type\":\"function\",\"function\":{{\"name\":\"{1s}\",\"arguments\":{2s}}}}}]}}}}]}}\n\n", .{ index, call.name, arguments }),
+            .responses => try w.print("data: {{\"type\":\"response.output_item.added\",\"output_index\":{0d},\"item\":{{\"type\":\"function_call\",\"id\":\"fc_{0d}\",\"call_id\":\"call_{0d}\",\"name\":\"{1s}\",\"arguments\":\"\"}}}}\n\n" ++
+                "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":{0d},\"delta\":{2s}}}\n\n", .{ index, call.name, arguments }),
+            .bedrock => {
+                try frames.append(arena, .{ "contentBlockStart", try std.fmt.allocPrint(arena, "{{\"contentBlockIndex\":{0d},\"start\":{{\"toolUse\":{{\"toolUseId\":\"call_{0d}\",\"name\":\"{1s}\"}}}}}}", .{ index, call.name }) });
+                try frames.append(arena, .{ "contentBlockDelta", try std.fmt.allocPrint(arena, "{{\"contentBlockIndex\":{d},\"delta\":{{\"toolUse\":{{\"input\":{s}}}}}}}", .{ index, arguments }) });
+                try frames.append(arena, .{ "contentBlockStop", try std.fmt.allocPrint(arena, "{{\"contentBlockIndex\":{d}}}", .{index}) });
+            },
+        }
+    }
+    switch (wire) {
+        .anthropic => try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\n"),
+        .chat => try w.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"),
+        .responses => try w.writeAll("data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"),
+        .bedrock => {
+            try frames.append(arena, .{ "messageStop", "{\"stopReason\":\"max_tokens\"}" });
+            try frames.append(arena, .{ "metadata", "{\"usage\":{\"inputTokens\":3,\"outputTokens\":1}}" });
+            return bedrockFrames(arena, frames.items);
+        },
+    }
+    return out.written();
+}
+
+fn finalReply(arena: std.mem.Allocator, wire: CutWire) ![]const u8 {
+    return switch (wire) {
+        .anthropic => "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n" ++
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        .chat => CHAT_SSE,
+        .responses => RESPONSES_SSE,
+        .bedrock => bedrockFrames(arena, &.{
+            .{ "messageStart", "{\"role\":\"assistant\"}" },
+            .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"ok\"}}" },
+            .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+            .{ "messageStop", "{\"stopReason\":\"end_turn\"}" },
+        }),
+    };
+}
+
+const CutRun = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tmp: std.testing.TmpDir,
+    root: []const u8 = "",
+    server: *harness.MockServer = undefined,
+    stop_reason: cc.agent_loop.StopReason = undefined,
+    detail: ?cc.api_model_error.Detail = null,
+    conversation: cc.conversation.Conversation,
+    offered: []const cc.json_mod.ToolDefinition = &.{},
+
+    fn init(self: *CutRun) !void {
+        self.* = .{ .arena_state = .init(std.testing.allocator), .tmp = std.testing.tmpDir(.{}), .conversation = .init(std.testing.allocator) };
+        const arena = self.arena_state.allocator();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = root_buf[0..try self.tmp.dir.realPath(std.testing.io, &root_buf)];
+        const escaped = try quoted(arena, real);
+        self.root = escaped[1 .. escaped.len - 1];
+    }
+
+    fn deinit(self: *CutRun) void {
+        self.conversation.deinit();
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+    }
+
+    fn write(self: *CutRun, name: []const u8, comptime tail: []const u8) !Call {
+        return .{ .name = "Write", .arguments = try std.fmt.allocPrint(self.arena_state.allocator(), "{{\"file_path\":\"{s}/{s}\"{s}", .{ self.root, name, tail }) };
+    }
+
+    fn exists(self: *CutRun, name: []const u8) bool {
+        self.tmp.dir.access(std.testing.io, name, .{}) catch return false;
+        return true;
+    }
+
+    fn go(self: *CutRun, wire: CutWire, replies: []const []const u8, max_turns: u32) !void {
+        const a = std.testing.allocator;
+        const arena = self.arena_state.allocator();
+        self.server = try harness.MockServer.startCassette(replies, 0);
+        const url = try self.server.urlOwned(arena);
+        const base = if (wire == .bedrock) url[0..std.mem.indexOf(u8, url, "/v1/").?] else url;
+        const kind: types.ProviderKind = switch (wire) {
+            .anthropic => .anthropic,
+            .chat, .responses => .openai,
+            .bedrock => .bedrock,
+        };
+        const model = if (wire == .bedrock) "us.anthropic.claude-sonnet-4-6" else "test-model";
+        var owned = try cc.api_provider_factory.makeProviderWithOptions(a, kind, .{ .fixed = "key" }, model, base, if (wire == .responses) .responses else .chat_completions, .builtin(), .{});
+        defer owned.deinit();
+        try self.conversation.appendText(.user, "write the report");
+        var render = cc.writer_backend.WriterBackend.initNull();
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+        const result = try cc.agent_loop.run(&self.conversation, owned.provider(), self.offered, &perm, .{ .max_turns = max_turns, .colorize = false, .model_error_out = &self.detail }, &render.backend(), a);
+        self.stop_reason = result.stop_reason;
+    }
+
+    fn toolResults(self: *CutRun) ![]const cc.message.ToolResult {
+        var out: std.ArrayList(cc.message.ToolResult) = .empty;
+        for (self.conversation.messages.items) |message| for (message.blocks) |block| switch (block) {
+            .tool_result => |result| try out.append(self.arena_state.allocator(), result),
+            .tool_use => |call| {
+                var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, call.input, .{});
+                parsed.deinit();
+            },
+            else => {},
+        };
+        return out.items;
+    }
+};
+
+const CUT_TAILS = [_][]const u8{ ",\"content\":\"the first half of a long", ",\"content\":\"whole text, missing only the brace\"" };
+
+test "L2 output limit: a tool call the limit cut off does not run and the model is told why, while its complete sibling runs, on every wire" {
+    inline for (std.meta.tags(CutWire)) |wire| inline for (CUT_TAILS) |tail| {
+        errdefer std.debug.print("wire: {s} tail: {s}\n", .{ @tagName(wire), tail });
+        var case: CutRun = undefined;
+        try case.init();
+        defer case.deinit();
+        const arena = case.arena_state.allocator();
+        const calls = [_]Call{ try case.write("whole.txt", ",\"content\":\"complete\"}"), try case.write("cut.txt", tail) };
+        try case.go(wire, &.{ try cutReply(arena, wire, &calls), try finalReply(arena, wire) }, 4);
+        defer case.server.stop();
+
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, case.stop_reason);
+        try std.testing.expect(case.exists("whole.txt"));
+        try std.testing.expect(!case.exists("cut.txt"));
+        const results = try case.toolResults();
+        try std.testing.expectEqual(@as(usize, 2), results.len);
+        try std.testing.expect(!results[0].is_error);
+        try std.testing.expect(results[1].is_error);
+        const told = "the response reached the output token limit before the arguments of this call were complete, so it did not run";
+        try std.testing.expect(std.mem.indexOf(u8, results[1].content, told) != null);
+        const second = case.server.requestAt(1) orelse return error.NoRequestCaptured;
+        try std.testing.expect(std.mem.indexOf(u8, second.body(), told) != null);
+    };
+}
+
+test "L2 output limit: a command whose timeout the limit cut short does not run" {
+    var case: CutRun = undefined;
+    try case.init();
+    defer case.deinit();
+    const arena = case.arena_state.allocator();
+    const whole = Call{ .name = "Bash", .arguments = "{\"command\":\"echo WHOLE_RAN\",\"timeout\":60000}" };
+    const cut = Call{ .name = "Bash", .arguments = "{\"command\":\"echo CUT_RAN\",\"timeout\":600" };
+    try case.go(.anthropic, &.{ try cutReply(arena, .anthropic, &.{ whole, cut }), try finalReply(arena, .anthropic) }, 4);
+    defer case.server.stop();
+    const results = try case.toolResults();
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    try std.testing.expect(std.mem.indexOf(u8, results[0].content, "WHOLE_RAN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, results[1].content, "CUT_RAN") == null);
+    try std.testing.expect(std.mem.indexOf(u8, results[1].content, "ToolArgumentsTruncated") != null);
+}
+
+test "L2 output limit: a last call that lost all its arguments does not run, and a tool that takes none does, on every wire" {
+    inline for (std.meta.tags(CutWire)) |wire| inline for (.{ .{ "Write", true }, .{ "TaskList", false } }) |last| {
+        errdefer std.debug.print("wire: {s} last: {s}\n", .{ @tagName(wire), last[0] });
+        var case: CutRun = undefined;
+        try case.init();
+        defer case.deinit();
+        const arena = case.arena_state.allocator();
+        const calls = [_]Call{ try case.write("whole.txt", ",\"content\":\"complete\"}"), .{ .name = last[0], .arguments = "" } };
+        case.offered = try cc.tools.toToolDefinitions(arena);
+        try case.go(wire, &.{ try cutReply(arena, wire, &calls), try finalReply(arena, wire) }, 4);
+        defer case.server.stop();
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, case.stop_reason);
+        try std.testing.expect(case.exists("whole.txt"));
+        const results = try case.toolResults();
+        try std.testing.expectEqual(@as(usize, 2), results.len);
+        errdefer std.debug.print("result: {s}\n", .{results[1].content});
+        try std.testing.expectEqual(last[1], std.mem.indexOf(u8, results[1].content, "ToolArgumentsTruncated") != null);
+    };
+}
+
+test "L2 output limit: a Gemini call that arrives whole runs even when the turn ends on the limit" {
+    const a = std.testing.allocator;
+    var case: CutRun = undefined;
+    try case.init();
+    defer case.deinit();
+    const arena = case.arena_state.allocator();
+    const call = try case.write("whole.txt", ",\"content\":\"complete\"}");
+    const reply = try std.fmt.allocPrint(arena, "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"functionCall\":{{\"name\":\"Write\",\"args\":{s}}}}}]}},\"finishReason\":\"MAX_TOKENS\"}}]}}\n\n", .{call.arguments});
+    var server = try harness.MockServer.startCassette(&.{ reply, GEMINI_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    var owned = try cc.api_provider_factory.makeProviderWithOptions(a, .gemini, .{ .fixed = "key" }, "gemini-2.5-pro", url, .chat_completions, .builtin(), .{});
+    defer owned.deinit();
+    try case.conversation.appendText(.user, "write the report");
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    const result = try cc.agent_loop.run(&case.conversation, owned.provider(), &.{}, &perm, .{ .max_turns = 4, .colorize = false }, &render.backend(), a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(case.exists("whole.txt"));
+}
+
+test "L2 output limit: tool calls cut off turn after turn stop the run after three retries and say why" {
+    inline for (std.meta.tags(CutWire)) |wire| {
+        errdefer std.debug.print("wire: {s}\n", .{@tagName(wire)});
+        var case: CutRun = undefined;
+        try case.init();
+        defer case.deinit();
+        const arena = case.arena_state.allocator();
+        const cut = try cutReply(arena, wire, &.{try case.write("cut.txt", CUT_TAILS[0])});
+        try case.go(wire, &.{ cut, cut, cut, cut, cut, cut, cut, cut }, 8);
+        defer case.server.stop();
+        try std.testing.expectEqual(@as(usize, 4), case.server.requestCount());
+        try std.testing.expectEqual(cc.agent_loop.StopReason.max_tokens_exhausted, case.stop_reason);
+        const detail = case.detail orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(cc.api_model_error.Category.output_limit, detail.category);
+        try std.testing.expect(std.mem.indexOf(u8, detail.view().message, "tool calls") != null);
+        const results = try case.toolResults();
+        try std.testing.expectEqual(@as(usize, 4), results.len);
+    }
+}
+
+test "L2 output limit: a turn that is not cut off starts the count of cut tool calls again" {
+    var case: CutRun = undefined;
+    try case.init();
+    defer case.deinit();
+    const arena = case.arena_state.allocator();
+    const cut = try cutReply(arena, .chat, &.{try case.write("cut.txt", CUT_TAILS[0])});
+    const whole = try cutReply(arena, .chat, &.{try case.write("whole.txt", ",\"content\":\"complete\"}")});
+    try case.go(.chat, &.{ cut, cut, cut, whole, cut, cut, cut, try finalReply(arena, .chat) }, 10);
+    defer case.server.stop();
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, case.stop_reason);
+    try std.testing.expectEqual(@as(usize, 8), case.server.requestCount());
+}

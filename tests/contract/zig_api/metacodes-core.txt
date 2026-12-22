@@ -309,6 +309,7 @@ metacodes-core.agent_loop.RunResult.usage_status: UsageStatus = .known
 metacodes-core.agent_loop.RunResult.suspend_info: ?SuspendInfo = null
 metacodes-core.agent_loop.RunResult.stall: ?stall_gate_mod.Report = null
 metacodes-core.agent_loop.RunResult.continuations: u32 = 0
+metacodes-core.agent_loop.RunResult.tool_calls_truncated: bool = false
 metacodes-core.agent_loop.RunResult.learning: ?learning_turn_mod.Report = null
 metacodes-core.agent_loop.RunResult.cost_usd: f64 = 0
 metacodes-core.agent_loop.PendingInputProbe: struct
@@ -8892,6 +8893,7 @@ metacodes-core.api_model_error.Detail.View.truncated: bool
 metacodes-core.api_model_error.Detail.view: fn view(self: *const Detail) View
 metacodes-core.api_model_error.Detail.unknownFailure: fn unknownFailure(out: *Detail) void
 metacodes-core.api_model_error.Detail.outputLimit: fn outputLimit(out: *Detail) void
+metacodes-core.api_model_error.Detail.outputLimitInToolCalls: fn outputLimitInToolCalls(out: *Detail) void
 metacodes-core.api_model_error.SendKind: enum
 metacodes-core.api_model_error.SendKind.first
 metacodes-core.api_model_error.SendKind.token_replay

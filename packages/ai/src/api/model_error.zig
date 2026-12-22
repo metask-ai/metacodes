@@ -117,6 +117,11 @@ pub const Detail = struct {
         out.* = .{ .category = .output_limit, .retry = .not_retryable };
         out.message.set("The model kept reaching its output token limit without completing an answer.", null);
     }
+
+    pub fn outputLimitInToolCalls(out: *Detail) void {
+        out.* = .{ .category = .output_limit, .retry = .not_retryable };
+        out.message.set("The model's tool calls were cut off at its output token limit several times in a row, so they were not run. Ask for smaller steps, or raise the output limit (--max-tokens, or max_tokens in request_overrides).", null);
+    }
 };
 
 pub const SendKind = enum { first, token_replay, transient_retry, cache_control_retry };
