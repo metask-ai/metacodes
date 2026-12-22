@@ -780,6 +780,8 @@ pub const EndOfRunDeps = struct {
     session_dir: []const u8,
     project_root: []const u8,
     state_root: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    legacy_root: ?[]const u8 = null,
     lean_opts_override: ?lean_trigger.EnsureOptions = null,
     provider: provider_mod.Provider,
     /// actor provider 的身份串(base_url+model 即可);author 身份由它
@@ -855,22 +857,17 @@ fn finish(
     return outcome;
 }
 
-pub fn resolveRulesDir(
-    allocator: std.mem.Allocator,
-    session_dir: []const u8,
-    state_root_opt: ?[]const u8,
-    project_root: []const u8,
-) ![]u8 {
-    if (try activation_mod.resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root)) |active_dir| {
+pub fn resolveRulesDir(allocator: std.mem.Allocator, lookup: activation_mod.RulesLookup) ![]u8 {
+    if (try activation_mod.findActiveRulesDirectory(allocator, lookup)) |active_dir| {
         return active_dir;
     }
-    if (state_root_opt) |state_root| {
-        if (state_root.len > 0 and project_root.len > 0) {
-            const hash = try transcript_mod.sessionCwdHash(allocator, project_root);
+    if (lookup.state_root) |state_root| {
+        if (state_root.len > 0 and lookup.project_root.len > 0) {
+            const hash = try transcript_mod.sessionCwdHash(allocator, lookup.project_root);
             return std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
         }
     }
-    const rules_root = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
+    const rules_root = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
     return std.fmt.allocPrint(allocator, "{s}/project-rules", .{rules_root});
 }
 
@@ -896,7 +893,13 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
         .{deps.run_binding.run_id.asSlice()},
     ) catch return finish(allocator, deps, .degraded, "unspecified");
 
-    const rules_dir = resolveRulesDir(allocator, deps.session_dir, deps.state_root, deps.project_root) catch
+    const rules_dir = resolveRulesDir(allocator, .{
+        .session_dir = deps.session_dir,
+        .state_root = deps.state_root,
+        .project_root = deps.project_root,
+        .cwd = deps.cwd orelse deps.project_root,
+        .legacy_root = deps.legacy_root,
+    }) catch
         return finish(allocator, deps, .degraded, "unspecified");
     defer allocator.free(rules_dir);
 
@@ -1409,7 +1412,7 @@ test "resolveRulesDir prefers state_root over separate sessions_root" {
     const expected_state_rules = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
     defer a.free(expected_state_rules);
 
-    const no_active_dir = try resolveRulesDir(a, session_dir, state_root, project_root);
+    const no_active_dir = try resolveRulesDir(a, .{ .session_dir = session_dir, .state_root = state_root, .project_root = project_root, .cwd = project_root, .legacy_root = null });
     defer a.free(no_active_dir);
     try std.testing.expectEqualStrings(expected_state_rules, no_active_dir);
 
@@ -1436,11 +1439,11 @@ test "resolveRulesDir prefers state_root over separate sessions_root" {
         try std.testing.expect(pfs.writeAll(fd, "{}\n"));
     }
 
-    const with_both = try resolveRulesDir(a, session_dir, state_root, project_root);
+    const with_both = try resolveRulesDir(a, .{ .session_dir = session_dir, .state_root = state_root, .project_root = project_root, .cwd = project_root, .legacy_root = null });
     defer a.free(with_both);
     try std.testing.expectEqualStrings(expected_state_rules, with_both);
 
-    const fallback = try resolveRulesDir(a, session_dir, null, project_root);
+    const fallback = try resolveRulesDir(a, .{ .session_dir = session_dir, .state_root = null, .project_root = project_root, .cwd = project_root, .legacy_root = null });
     defer a.free(fallback);
     try std.testing.expectEqualStrings(stale_session_rules, fallback);
 }

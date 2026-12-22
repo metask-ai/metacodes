@@ -508,6 +508,8 @@ pub fn run(
             .session_dir = control.session_dir,
             .project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
             .state_root = if (app.stateRoot().len > 0) app.stateRoot() else null,
+            .cwd = app.cwdAbs(),
+            .legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot(),
             .provider = app.provider(),
             .actor_identity = actor_identity,
             .model = app.activeModel(),
@@ -892,9 +894,28 @@ fn ensureRunControlLean(
     write_ctx: ?*anyopaque,
     write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
 ) bool {
+    return ensureRunControlLeanFor(allocator, .{
+        .session_dir = session_dir,
+        .state_root = state_root_opt,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    }, require_state_root, abort, lean_opts_override, write_ctx, write_fn);
+}
+
+fn ensureRunControlLeanFor(
+    allocator: std.mem.Allocator,
+    lookup: project_activation.RulesLookup,
+    require_state_root: bool,
+    abort: ?*const @import("metacodes-internal").util.abort.AbortSignal,
+    lean_opts_override: ?lean_trigger.EnsureOptions,
+    write_ctx: ?*anyopaque,
+    write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+) bool {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    const state_root_opt = lookup.state_root;
 
     if (require_state_root) {
         const sr = state_root_opt orelse {
@@ -907,7 +928,7 @@ fn ensureRunControlLean(
         }
     }
 
-    const rules_dir = (project_activation.resolveActiveRulesDirectory(a, session_dir, state_root_opt, project_root) catch |err| {
+    const rules_dir = (project_activation.findActiveRulesDirectory(a, lookup) catch |err| {
         var line_buf: [280]u8 = undefined;
         const msg = std.fmt.bufPrint(&line_buf, "error: {s}", .{@errorName(err)}) catch "error: project rules lookup failed";
         write_fn(write_ctx, msg);
@@ -955,7 +976,14 @@ fn ensureRunControlLean(
 fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const u8) ?*project_activation.RunControl {
     const project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs();
     const state_root_opt: ?[]const u8 = if (app.stateRoot().len > 0) app.stateRoot() else null;
-    if (!ensureRunControlLean(allocator, dir, state_root_opt, project_root, true, &app.abort, null, null, defaultStderrLine)) return null;
+    const legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot();
+    if (!ensureRunControlLeanFor(allocator, .{
+        .session_dir = dir,
+        .state_root = state_root_opt,
+        .project_root = project_root,
+        .cwd = app.cwdAbs(),
+        .legacy_root = legacy_root,
+    }, true, &app.abort, null, null, defaultStderrLine)) return null;
     var report: run_journal.OpenReport = .{};
     var text_buf: [512]u8 = undefined;
     const control = project_activation.RunControl.initWithOptions(
@@ -969,6 +997,8 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
             .report = &report,
             .state_root = state_root_opt,
             .require_state_root = true,
+            .cwd = app.cwdAbs(),
+            .legacy_root = legacy_root,
         },
     ) catch |err| {
         std.debug.print("error: {s}\n", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)});

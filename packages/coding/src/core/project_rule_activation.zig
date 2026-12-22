@@ -34,6 +34,8 @@ pub const RunControl = struct {
     session_dir: []u8,
     state_root: ?[]u8 = null,
     require_state_root: bool = false,
+    cwd: ?[]u8 = null,
+    legacy_root: ?[]u8 = null,
     journal: journal_mod.Journal,
     project_gate: ?*RunGate,
     operational_observation_id: ?[64]u8,
@@ -51,6 +53,8 @@ pub const RunControl = struct {
         report: ?*journal_mod.OpenReport = null,
         state_root: ?[]const u8 = null,
         require_state_root: bool = false,
+        cwd: ?[]const u8 = null,
+        legacy_root: ?[]const u8 = null,
     };
 
     /// A product session: a Run whose process died is closed as abandoned
@@ -90,6 +94,10 @@ pub const RunControl = struct {
         else
             null;
         errdefer if (owned_state_root) |sr| allocator.free(sr);
+        const owned_cwd = try dupeNonEmpty(allocator, options.cwd);
+        errdefer if (owned_cwd) |value| allocator.free(value);
+        const owned_legacy_root = try dupeNonEmpty(allocator, options.legacy_root);
+        errdefer if (owned_legacy_root) |value| allocator.free(value);
         const journal = try journal_mod.Journal.initWithOptions(session_dir, session_id, .{
             .prompt = options.prompt,
             .abandoned_run = options.abandoned_run,
@@ -100,6 +108,8 @@ pub const RunControl = struct {
             .session_dir = owned_session_dir,
             .state_root = owned_state_root,
             .require_state_root = options.require_state_root,
+            .cwd = owned_cwd,
+            .legacy_root = owned_legacy_root,
             .journal = journal,
             .project_gate = null,
             .operational_observation_id = null,
@@ -131,6 +141,8 @@ pub const RunControl = struct {
             .{
                 .state_root = self.state_root,
                 .require_state_root = self.require_state_root,
+                .cwd = self.cwd,
+                .legacy_root = self.legacy_root,
             },
         ) catch |err| {
             // No provider request or tool action can occur before RunControl
@@ -216,10 +228,18 @@ pub const RunControl = struct {
         if (self.project_gate) |gate| gate.deinit();
         self.journal.deinit();
         if (self.state_root) |sr| allocator.free(sr);
+        if (self.cwd) |value| allocator.free(value);
+        if (self.legacy_root) |value| allocator.free(value);
         allocator.free(self.session_dir);
         allocator.destroy(self);
     }
 };
+
+fn dupeNonEmpty(allocator: std.mem.Allocator, value: ?[]const u8) !?[]u8 {
+    const text = value orelse return null;
+    if (text.len == 0) return null;
+    return try allocator.dupe(u8, text);
+}
 
 pub const RunGate = struct {
     allocator: std.mem.Allocator,
@@ -240,6 +260,8 @@ pub const RunGate = struct {
     pub const LoadOptions = struct {
         state_root: ?[]const u8 = null,
         require_state_root: bool = false,
+        cwd: ?[]const u8 = null,
+        legacy_root: ?[]const u8 = null,
     };
 
     pub fn loadWithStateRoot(
@@ -267,7 +289,13 @@ pub const RunGate = struct {
             const sr = options.state_root orelse return error.ProjectRulesStateRootUnavailable;
             if (sr.len == 0) return error.ProjectRulesStateRootUnavailable;
         }
-        const directory = (try resolveActiveRulesDirectory(allocator, session_dir, options.state_root, project_root)) orelse return null;
+        const directory = (try findActiveRulesDirectory(allocator, .{
+            .session_dir = session_dir,
+            .state_root = options.state_root,
+            .project_root = project_root,
+            .cwd = options.cwd orelse project_root,
+            .legacy_root = options.legacy_root,
+        })) orelse return null;
         errdefer allocator.free(directory);
         // A production formal decision without a durable host journal is not
         // an auditable control loop. Direct RuntimeGate construction remains
@@ -329,17 +357,28 @@ pub fn prefetchActiveRules(
     require_state_root: bool,
     lean_opts: lean_trigger.EnsureOptions,
 ) bool {
-    if (require_state_root) {
-        const sr = state_root_opt orelse return false;
-        if (sr.len == 0) return false;
-    }
-    const rules_dir = (resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root) catch return false) orelse return false;
+    return prefetchActiveRulesFor(prefetcher, allocator, .{
+        .session_dir = session_dir,
+        .state_root = state_root_opt,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    }, require_state_root, lean_opts);
+}
+
+pub fn prefetchActiveRulesFor(
+    prefetcher: *lean_trigger.Prefetcher,
+    allocator: std.mem.Allocator,
+    lookup: RulesLookup,
+    require_state_root: bool,
+    lean_opts: lean_trigger.EnsureOptions,
+) bool {
+    if (require_state_root and nonEmptyRoot(lookup.state_root) == null) return false;
+    const rules_dir = (findActiveRulesDirectory(allocator, lookup) catch return false) orelse return false;
     defer allocator.free(rules_dir);
     var opts = lean_opts;
     if (opts.state_root.len == 0) {
-        if (state_root_opt) |sr| if (sr.len > 0) {
-            opts.state_root = sr;
-        };
+        if (nonEmptyRoot(lookup.state_root)) |sr| opts.state_root = sr;
     }
     return prefetcher.startForResolvedRules(rules_dir, opts);
 }
@@ -391,17 +430,23 @@ pub fn resolveActiveRulesDirectory(
     });
 }
 
+pub const HashStyle = enum { host, posix, windows };
+
 pub fn findActiveRulesDirectory(allocator: std.mem.Allocator, lookup: RulesLookup) !?[]u8 {
+    return findActiveRulesDirectoryForStyle(allocator, lookup, .host);
+}
+
+pub fn findActiveRulesDirectoryForStyle(allocator: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !?[]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const candidates = try rulesDirectoryCandidates(arena_state.allocator(), lookup);
+    const candidates = try rulesDirectoryCandidates(arena_state.allocator(), lookup, style);
     for (candidates) |candidate| {
         if (bundle.hasActive(candidate)) return try allocator.dupe(u8, candidate);
     }
     return null;
 }
 
-pub fn rulesDirectoryCandidates(arena: std.mem.Allocator, lookup: RulesLookup) ![]const []const u8 {
+pub fn rulesDirectoryCandidates(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) ![]const []const u8 {
     const session_parent = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
     var hashes: std.ArrayList([16]u8) = .empty;
     const sources = [_][]const u8{ lookup.project_root, lookup.cwd };
@@ -409,7 +454,11 @@ pub fn rulesDirectoryCandidates(arena: std.mem.Allocator, lookup: RulesLookup) !
     var present: [sources.len]bool = @splat(false);
     for (sources, 0..) |source, index| {
         if (source.len == 0) continue;
-        per_source[index] = try transcript.sessionCwdHashes(arena, source);
+        per_source[index] = switch (style) {
+            .host => try transcript.sessionCwdHashes(arena, source),
+            .posix => try transcript.sessionCwdHashesForStyle(arena, source, null, false),
+            .windows => try transcript.sessionCwdHashesForStyle(arena, source, null, true),
+        };
         present[index] = true;
         try appendUniqueHash(arena, &hashes, per_source[index].canonical);
     }
@@ -425,9 +474,17 @@ pub fn rulesDirectoryCandidates(arena: std.mem.Allocator, lookup: RulesLookup) !
         }
     }
     try appendUniqueCandidate(arena, &candidates, try std.fmt.allocPrint(arena, "{s}/project-rules", .{session_parent}));
+    const session_hash = std.fs.path.basename(session_parent);
+    const session_hash_is_cwd_hash = isCwdHash(session_hash);
+    if (session_hash_is_cwd_hash) {
+        if (std.fs.path.dirname(session_parent)) |projects_dir| {
+            for (hashes.items) |hash| {
+                try appendUniqueCandidate(arena, &candidates, try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, hash[0..] }));
+            }
+        }
+    }
     if (nonEmptyRoot(lookup.legacy_root)) |legacy_root| {
-        const session_hash = std.fs.path.basename(session_parent);
-        if (isCwdHash(session_hash)) {
+        if (session_hash_is_cwd_hash) {
             try appendUniqueCandidate(arena, &candidates, try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ legacy_root, session_hash }));
         }
         for (hashes.items) |hash| {

@@ -2878,12 +2878,10 @@ pub const AgentSession = struct {
         if (self.run_control.project_rules == .enforced and self.run_journal_root.len > 0) {
             const effective_state_root = self.effectiveRulesStateRoot();
             var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
-            _ = project_rule_activation.prefetchActiveRules(
+            _ = project_rule_activation.prefetchActiveRulesFor(
                 &self.lean_prefetch,
                 self.allocator,
-                self.run_journal_root,
-                if (effective_state_root.len > 0) effective_state_root else null,
-                self.workspace.root,
+                self.rulesLookup(if (effective_state_root.len > 0) effective_state_root else null),
                 self.require_rules_state_root,
                 .{
                     .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
@@ -5316,6 +5314,16 @@ pub const AgentSession = struct {
         return self.workspace.state_root;
     }
 
+    fn rulesLookup(self: *const AgentSession, state_root: ?[]const u8) project_rule_activation.RulesLookup {
+        return .{
+            .session_dir = self.run_journal_root,
+            .state_root = state_root,
+            .project_root = self.workspace.root,
+            .cwd = self.workspace.root,
+            .legacy_root = @import("metacodes-base").util.state_root.legacySessionsRoot(),
+        };
+    }
+
     fn openRunControl(
         self: *AgentSession,
         identity: RunIdentity,
@@ -5338,6 +5346,8 @@ pub const AgentSession = struct {
                 .report = &report,
                 .state_root = state_root_opt,
                 .require_state_root = self.require_rules_state_root,
+                .cwd = self.workspace.root,
+                .legacy_root = @import("metacodes-base").util.state_root.legacySessionsRoot(),
             },
         ) catch |err| return self.refuseOnBusyLease(err, &report);
         self.noteAbandonedRun(&report);
@@ -5353,11 +5363,9 @@ pub const AgentSession = struct {
                 }
                 var arena_state = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena_state.deinit();
-                const maybe_rules_dir = project_rule_activation.resolveActiveRulesDirectory(
+                const maybe_rules_dir = project_rule_activation.findActiveRulesDirectory(
                     arena_state.allocator(),
-                    self.run_journal_root,
-                    state_root_opt,
-                    self.workspace.root,
+                    self.rulesLookup(state_root_opt),
                 ) catch |err| {
                     control.journal.finishRun("project_gate_load_failed") catch {};
                     control.deinit();
