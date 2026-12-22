@@ -264,3 +264,65 @@ test "L2 dialect: a model entry's declaration writes that model's requests; its 
     try std.testing.expect(std.mem.indexOf(u8, other.body(), "\"model\":\"house-model-d\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, other.body(), "\"thinking\"") == null);
 }
+
+test "L2 output limit: --max-tokens is sent on a declared relay after a /model switch, by the App and by its child agents, and not on an undeclared one" {
+    var anthropic = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer anthropic.stop();
+    var relay = try harness.MockServer.startCassette(&.{ OPENAI_END_TURN_SSE, OPENAI_END_TURN_SSE, OPENAI_END_TURN_SSE }, 0);
+    defer relay.stop();
+
+    var case: Case = undefined;
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    try case.init(try originOf(setup.allocator(), relay));
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+    const start_url = try allocator.dupeZ(u8, try anthropic.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--api-key", "metask-key", "--base-url", start_url.ptr, "--model", "claude-sonnet-4-6", "--max-tokens", "1234" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, "metask-key");
+    defer app.deinit();
+
+    try std.testing.expect(model_select.select(app.modelRoutes(), "house-model-a") == .switched);
+    try std.testing.expectEqual(@as(u32, 1234), app.provider().maxTokens());
+    try drain(app.allocator, app.provider(), &HI);
+    const declared = relay.lastRequest() orelse return error.NoRequestCaptured;
+    try std.testing.expectEqualStrings("1234", declared.jsonField("max_tokens") orelse "");
+    {
+        var child = try app.agent_jobs.?.makeProvider();
+        defer child.deinit();
+        try std.testing.expectEqual(@as(u32, 1234), child.provider().maxTokens());
+        try drainAs(std.heap.c_allocator, child.provider(), &HI, null, null);
+        const sent = relay.lastRequest() orelse return error.NoRequestCaptured;
+        try std.testing.expectEqualStrings("1234", sent.jsonField("max_tokens") orelse "");
+    }
+
+    try std.testing.expect(model_select.select(app.modelRoutes(), "house-model-b") == .switched);
+    try std.testing.expectEqual(@as(u32, 4096), app.provider().maxTokens());
+    try drain(app.allocator, app.provider(), &HI);
+    const plain = relay.lastRequest() orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, plain.raw, "POST /plain/v1/chat/completions ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain.body(), "max_tokens") == null);
+}
+
+test "L2 output limit: --max-tokens is the budget of an App that starts on a declared OpenAI-wire or Gemini route" {
+    var case: Case = undefined;
+    try case.init("http://127.0.0.1:9");
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+    const argv = [_][*:0]const u8{ "metacodes", "--api-key", "key", "--model", "house-model", "--max-tokens", "1234" };
+    inline for (.{ .{ core.types_mod.ProviderKind.openai, Vendor.deepseek }, .{ core.types_mod.ProviderKind.gemini, Vendor.gemini } }) |start| {
+        var config = try case.config(&argv);
+        config.provider_kind = start[0];
+        config.dialect = .{ .route = start[1] };
+        config.base_url = "http://127.0.0.1:9/v1";
+        var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+        defer io_runtime.deinit();
+        const app = try App.init(std.testing.allocator, io_runtime.io(), config, "key");
+        defer app.deinit();
+        try std.testing.expectEqual(@as(u32, 1234), app.provider().maxTokens());
+    }
+}

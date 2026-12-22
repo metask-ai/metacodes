@@ -110,6 +110,76 @@ pub fn unescapeString(data: []const u8, allocator: std.mem.Allocator) ![]u8 {
     return try result.toOwnedSlice(allocator);
 }
 
+pub const FragmentDecoder = struct {
+    held: [max_held]u8 = undefined,
+    held_len: u8 = 0,
+
+    const max_held = "\\uD83D\\uDE0".len;
+
+    pub fn holding(self: *const FragmentDecoder) bool {
+        return self.held_len != 0;
+    }
+
+    pub fn decode(self: *FragmentDecoder, raw: []const u8, allocator: std.mem.Allocator) ![]u8 {
+        if (self.held_len == 0) return self.decodeWhole(raw, allocator);
+        const joined = try std.mem.concat(allocator, u8, &.{ self.held[0..self.held_len], raw });
+        defer allocator.free(joined);
+        return self.decodeWhole(joined, allocator);
+    }
+
+    pub fn finish(self: *FragmentDecoder, allocator: std.mem.Allocator) !?[]u8 {
+        if (self.held_len == 0) return null;
+        const decoded = try unescapeString(self.held[0..self.held_len], allocator);
+        self.held_len = 0;
+        return decoded;
+    }
+
+    fn decodeWhole(self: *FragmentDecoder, raw: []const u8, allocator: std.mem.Allocator) ![]u8 {
+        const cut = openEscapeStart(raw);
+        const decoded = try unescapeString(raw[0..cut], allocator);
+        const tail = raw[cut..];
+        @memcpy(self.held[0..tail.len], tail);
+        self.held_len = @intCast(tail.len);
+        return decoded;
+    }
+
+    fn openEscapeStart(raw: []const u8) usize {
+        var i: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, raw, i, '\\')) |start| {
+            const unit = switch (readEscape(raw[start..])) {
+                .open => return start,
+                .other => {
+                    i = start + 2;
+                    continue;
+                },
+                .unit => |value| value,
+            };
+            i = start + 6;
+            if (unit < 0xD800 or unit > 0xDBFF) continue;
+            if (i == raw.len) return start;
+            if (raw[i] != '\\') continue;
+            switch (readEscape(raw[i..])) {
+                .open => return start,
+                .other => {},
+                .unit => |low| if (low >= 0xDC00 and low <= 0xDFFF) {
+                    i += 6;
+                },
+            }
+        }
+        return raw.len;
+    }
+
+    const Escape = union(enum) { open, other, unit: u16 };
+
+    fn readEscape(raw: []const u8) Escape {
+        if (raw.len < 2) return .open;
+        if (raw[1] != 'u') return .other;
+        const digits = raw[2..@min(raw.len, 6)];
+        for (digits) |digit| if (!std.ascii.isHex(digit)) return .other;
+        return if (digits.len < 4) .open else .{ .unit = parseHex4(digits).? };
+    }
+};
+
 /// 解析 4 个 hex 字符为 u16。任何非 hex 字符返 null。
 fn parseHex4(s: []const u8) ?u16 {
     if (s.len < 4) return null;
@@ -506,6 +576,78 @@ pub fn topLevelField(data: []const u8, key: []const u8) ?[]const u8 {
         i = skipJsonWhitespace(data, i + 1);
     }
     return null;
+}
+
+pub const ArrayElements = struct {
+    data: []const u8,
+    index: usize = 0,
+
+    pub fn next(self: *ArrayElements) ?[]const u8 {
+        const separator: u8 = if (self.index == 0) '[' else ',';
+        const at = skipJsonWhitespace(self.data, self.index);
+        if (at >= self.data.len or self.data[at] != separator) return null;
+        const start = skipJsonWhitespace(self.data, at + 1);
+        self.index = jsonValueEnd(self.data, start) orelse return null;
+        return self.data[start..self.index];
+    }
+};
+
+pub fn arrayElements(data: []const u8) ArrayElements {
+    return .{ .data = data };
+}
+
+pub const ObjectMembers = struct {
+    data: []const u8,
+    index: usize = 0,
+
+    pub const Member = struct { key: []const u8, value: []const u8 };
+
+    pub fn next(self: *ObjectMembers) ?Member {
+        const separator: u8 = if (self.index == 0) '{' else ',';
+        const at = skipJsonWhitespace(self.data, self.index);
+        if (at >= self.data.len or self.data[at] != separator) return null;
+        const key_start = skipJsonWhitespace(self.data, at + 1);
+        if (key_start >= self.data.len or self.data[key_start] != '"') return null;
+        const key_end = jsonValueEnd(self.data, key_start) orelse return null;
+        const colon = skipJsonWhitespace(self.data, key_end);
+        if (colon >= self.data.len or self.data[colon] != ':') return null;
+        const value_start = skipJsonWhitespace(self.data, colon + 1);
+        self.index = jsonValueEnd(self.data, value_start) orelse return null;
+        return .{ .key = self.data[key_start + 1 .. key_end - 1], .value = self.data[value_start..self.index] };
+    }
+};
+
+pub fn objectMembers(data: []const u8) ObjectMembers {
+    return .{ .data = data };
+}
+
+test "objectMembers yields each raw member of a JSON object" {
+    var it = objectMembers("{ \"a\" : \"x\\\"\" ,\"b\":{\"a\":1}, \"c\":null}");
+    const first = it.next().?;
+    try std.testing.expectEqualStrings("a", first.key);
+    try std.testing.expectEqualStrings("\"x\\\"\"", first.value);
+    try std.testing.expectEqualStrings("{\"a\":1}", it.next().?.value);
+    try std.testing.expectEqualStrings("null", it.next().?.value);
+    try std.testing.expect(it.next() == null);
+    var empty = objectMembers("{}");
+    try std.testing.expect(empty.next() == null);
+    var truncated = objectMembers("{\"a\":\"x");
+    try std.testing.expect(truncated.next() == null);
+}
+
+test "arrayElements yields each raw element of a JSON array" {
+    var it = arrayElements(" [ {\"a\":[1,2]} , \"x,]\",3]");
+    try std.testing.expectEqualStrings("{\"a\":[1,2]}", it.next().?);
+    try std.testing.expectEqualStrings("\"x,]\"", it.next().?);
+    try std.testing.expectEqualStrings("3", it.next().?);
+    try std.testing.expect(it.next() == null);
+    var empty = arrayElements("[]");
+    try std.testing.expect(empty.next() == null);
+    var object = arrayElements("{\"a\":1}");
+    try std.testing.expect(object.next() == null);
+    var truncated = arrayElements("[{\"a\":1}, {\"b\"");
+    try std.testing.expect(truncated.next() != null);
+    try std.testing.expect(truncated.next() == null);
 }
 
 /// 顶层成员,且值是**完整闭合的 JSON object**(含两端花括号,借用 data)。键在但值是
@@ -1040,4 +1182,91 @@ test "repairJsonUtf8 repairs malformed payload without changing syntax" {
     try std.testing.expectEqualStrings("{\"message\":\"ok\xef\xbf\xbd\\n\"}", out);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out, .{});
     defer parsed.deinit();
+}
+
+fn expectFragments(raw: []const u8, cuts: []const usize) !void {
+    const a = std.testing.allocator;
+    const whole = try unescapeString(raw, a);
+    defer a.free(whole);
+    var decoder: FragmentDecoder = .{};
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(a);
+    var from: usize = 0;
+    for (0..cuts.len + 1) |i| {
+        const to = if (i < cuts.len) cuts[i] else raw.len;
+        const part = try decoder.decode(raw[from..to], a);
+        defer a.free(part);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(part));
+        try joined.appendSlice(a, part);
+        from = to;
+    }
+    if (try decoder.finish(a)) |rest| {
+        defer a.free(rest);
+        try joined.appendSlice(a, rest);
+    }
+    try std.testing.expectEqualStrings(whole, joined.items);
+    try std.testing.expect(!decoder.holding());
+}
+
+test "FragmentDecoder: any two cuts decode to the same bytes as the whole string" {
+    const cases = [_][]const u8{
+        "a\\uD83D\\uDE00b",
+        "\\\\\\\\uD83D\\n\\\"\\/\\t",
+        "\\\\ud83d\\\\ude00",
+        "\\uD83Dx\\uD83D\\n\\uD83D\\uD83D\\uDE00",
+        "\\uD83D\\u4F60\\uDE00\\u00e9",
+        "\\uD83D\\uZZ\\u12G4\\q",
+        "plain \u{4f60}\\u597d",
+        "\\uD83D",
+        "\\uD83D\\uDE",
+    };
+    for (cases) |raw| {
+        for (0..raw.len + 1) |first| {
+            for (first..raw.len + 1) |second| {
+                if ((first < raw.len and raw[first] & 0xC0 == 0x80) or (second < raw.len and raw[second] & 0xC0 == 0x80)) continue;
+                try expectFragments(raw, &.{ first, second });
+            }
+        }
+        var every: [64]usize = undefined;
+        for (every[0..raw.len], 0..) |*cut, i| cut.* = i;
+        if (std.mem.indexOfAny(u8, raw, "\u{4f60}") == null) try expectFragments(raw, every[0..raw.len]);
+    }
+}
+
+test "FragmentDecoder: a surrogate pair waits, a lone high surrogate is one U+FFFD" {
+    const a = std.testing.allocator;
+    var decoder: FragmentDecoder = .{};
+    const first = try decoder.decode("x\\uD83D", a);
+    defer a.free(first);
+    try std.testing.expectEqualStrings("x", first);
+    try std.testing.expect(decoder.holding());
+    const pair = try decoder.decode("\\uDE00", a);
+    defer a.free(pair);
+    try std.testing.expectEqualStrings("\u{1F600}", pair);
+
+    const none = try decoder.decode("\\uD83D", a);
+    defer a.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+    const lone = try decoder.decode("y", a);
+    defer a.free(lone);
+    try std.testing.expectEqualStrings("\u{FFFD}y", lone);
+
+    const again = try decoder.decode("\\uD83D", a);
+    defer a.free(again);
+    const end = (try decoder.finish(a)).?;
+    defer a.free(end);
+    try std.testing.expectEqualStrings("\u{FFFD}", end);
+    try std.testing.expect(try decoder.finish(a) == null);
+}
+
+fn decodeFragments(allocator: std.mem.Allocator, fragments: []const []const u8) !void {
+    var decoder: FragmentDecoder = .{};
+    for (fragments) |fragment| allocator.free(try decoder.decode(fragment, allocator));
+    if (try decoder.finish(allocator)) |rest| allocator.free(rest);
+}
+
+test "FragmentDecoder: every allocation failure surfaces and frees" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeFragments, .{
+        @as([]const []const u8, &.{ "a\\uD8", "3D\\", "uDE00b\\uD83D" }),
+    });
 }

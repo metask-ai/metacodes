@@ -1504,7 +1504,7 @@ the labels of the `model` and `provider` in use.
 |---|---|
 | `/feedback [text]` | sends `kind=suggestion` with the text (asked for when not given) and prints the report id |
 | `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
-| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
+| model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. An answer the provider refused, filtered or otherwise [stopped early](#why-a-model-turn-failed) counts as such a failure. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
 | `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
 | `metacodes-tui` (the default interface) | `/feedback [text]` and `/bug [text]` ask for the text when not given, then whether to attach this session; `/feedback` sends `kind=suggestion` and `/bug` `kind=bug`. Attaching stages the session through `transcript->export_session` (the same three files, masked by the same masker) into `<state root>/feedback/drafts/`, shows each file with its size and how many lines had secrets masked, and uploads exactly those files only after a second yes; the staged files are removed when the report is sent, declined or exported. A failed upload (a 413 included) offers the zip above. A turn that ends with `api_error` sends the background `kind=error` report above (once per distinct report, at most 16 a session, nothing of the session) and then asks once per session `Send this session to the metacodes team to help improve the product? … [y/N]`; `y` goes through the same preview and second yes and sends `kind=error` with the same `diagnostics`, the session id and the files; `n`, or typing anything else, sends nothing (anything else is then handled as the next input). `/clear` and `/resume` start the count over. `METACODES_FEEDBACK_PROMPT=off` (`0`, `false` and `no` too) leaves the question out and shows `To report this with the session attached, use /bug.` instead; `/cancel` stops any of these flows. The TUI sends through `metacodes feedback send` and `feedback export` |
 | `metacodes feedback send --kind <suggestion\|bug\|error> [--description <text>] [--model <label>] [--provider <label>] [--diagnostics <json>] [--session-id <id> --files <dir>] [--key <key>]` | sends one report as the TUIs do: the environment, the given labels and `diagnostics` (the fields above; others are dropped), and with `--files` the `transcript.jsonl`, `meta.json` and `spans.jsonl` that directory holds, uploaded as they are (stage them masked first). `--key` reuses an `Idempotency-Key`. Prints one JSON line, `{"key","outcome":"accepted","id"}`, `{"key","outcome":"too_large"}`, `{"key","outcome":"refused","status","message"}` or `{"key","outcome":"failed","reason"}`, and exits 0; 1 when the files cannot be read, 2 for invalid arguments. `--automatic` is the background error report: `kind=error` with no description, session or files (any of them is an invalid argument), a 15 s limit, and `{"outcome":"disabled"}` without sending when `METACODES_ERROR_REPORTS=off` |
@@ -1646,9 +1646,22 @@ input window and output limit (`Declaration.max_input_tokens` and
 `max_tokens`, or `ModelProfileV1` over the ABI); they outrank
 `models.toml`, the catalog (read on the Messages route only) and the defaults.
 On the Messages and Bedrock routes the run policy's
-`request_overrides.max_tokens` outranks the declared output limit; the
-OpenAI-compatible and Gemini routes send no output limit and do not apply that
-override
+`request_overrides.max_tokens` outranks the declared output limit. On an
+OpenAI-compatible or Gemini route a declared output limit is only the local
+reservation and is never sent. The user's own limit (`--max-tokens`, or
+`request_overrides.max_tokens`) is sent there, unchanged, and is what request
+budgets count, only when the route or the bound model's entry declares its
+vendor dialect and that vendor documents a field for it:
+`max_completion_tokens` on Chat Completions for `openai`, `kimi`, `minimax`,
+`qwen` and `openrouter`; `max_tokens` for `deepseek`, `glm` and `mistral`;
+`max_output_tokens` (raised to its minimum of 16) on Responses for `openai`,
+except the ChatGPT sign-in, which refuses one; `generation_config.maxOutputTokens`
+for `gemini`. On every other such route, the Metask gateway included, the
+user's limit is not applied. On all these routes the window checks reserve
+the output limit whole only inside a window the Host declares, and at most
+half of a `models.toml` or default window. These vendors count reasoning tokens toward the
+limit, so a small one can end a reply before any visible text. An AgentCore
+Session declares its vendor with `set_route`'s `dialect`
 ([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-token-limits)). The
 image-input truth has three layers, resolved in each
 client's `dialectFor` (Anthropic, OpenAI and Gemini alike) through
@@ -1994,7 +2007,9 @@ This is not `Block.thinking`. A thinking block is readable assistant
 reasoning that the UI displays and that only a model asking for its reasoning
 back receives (see the previous section); a reasoning item is opaque provider
 state that is never displayed, never enters a compaction summary, and never
-becomes assistant text. Every dialect other than OpenAI Responses skips it.
+becomes assistant text. Bedrock, Anthropic Messages and OpenRouter keep their
+signed reasoning in the same block (next section); each wire sends only the
+items that are its own and skips every other.
 
 Capture is event-independent: the same item may arrive in
 `response.output_item.done`, in the terminal `response.completed`'s
@@ -2009,6 +2024,48 @@ rather than sent to a model that would reject them. Reasoning items round-trip
 through the JSONL transcript and the AgentCore checkpoint (block tag 6), so a
 resumed session keeps the continuity. A conversation with no reasoning items
 serializes byte-identically to before.
+
+### Signed thinking (Anthropic Messages, OpenRouter)
+
+A response whose thinking is signed or encrypted becomes one
+`Block.reasoning_item` whose `json` names its wire:
+
+- `{"anthropic_messages":{"prefix":"<32 hex>","content":[...]}}`: the
+  response's `thinking` (with `signature`) and `redacted_thinking` blocks,
+  an empty signed block included. When text or tool calls came between them,
+  `text_ref` and `tool_use_ref` entries hold their places by length and digest.
+- `{"openrouter_chat":{"prefix":"<32 hex>","reasoning_details":[...]}}`: the
+  streamed `delta.reasoning_details`. A text or summary fragment joins the last
+  entry of its `index` when the type matches and the `id`s do not differ;
+  encrypted entries are left whole.
+
+One response makes one item, so its blocks go back together or not at all; a
+response with an unsigned block among them makes none. `prefix` is a digest of
+the system prompt, the tools and the messages of the request that produced the
+response. An item is sent when the wire and the model name match and, unless
+the model or its route is known not to be Claude, the same digest still holds:
+Claude 5.5 and later bind a signature to exactly that prefix and answer 400
+once it changed. A withheld item leaves the request as it was before items
+existed, with OpenRouter getting `reasoning_content` again. An item whose text
+or call in between was changed since is withheld as well, and so is one that
+would split the answer into a text block of whitespace alone.
+
+When a provider refuses a signature all the same (`is bound to a different
+conversation`, `Invalid signature in thinking block`), the agent loop removes
+every signed item from the conversation and sends the request once more; the
+later requests of that session no longer carry them. Blocks signed after that
+are sent again, so a refusal over one changed prefix costs no continuity. An
+endpoint that refuses the same model twice in a row, or four times in all, gets
+no signed item from that conversation again: its requests keep the shape they
+had before items existed. A completed response to a request that carried signed
+items ends a row. The count lives in memory with the conversation, per endpoint
+and model. Compaction and a copy of the conversation keep it; a sub-agent and a
+resumed session start without it. This covers Bedrock's items too.
+
+Each item counts as 2,048 tokens in the conversation's own estimate, like the
+Responses items. The estimate and the AgentCore byte budget that serialize the
+request in the Anthropic shape count an Anthropic item's real bytes and leave
+out the other wires' items.
 
 ## Web and daemon HTTP surface
 
@@ -2616,6 +2673,52 @@ The fields, what is redacted and how `retry` is decided are specified in
 [AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#model-failure-detail).
 `code` passes through whatever the provider sent: metacodes attaches no billing
 or quota meaning to it. `SessionHost` writes the same `run_done` line.
+
+#### Why a model turn failed
+
+`api_error` covers two kinds of failure. The request can fail: the provider
+refuses it, the connection breaks, or the retries run out. The provider can also
+accept it (`http_status` 200) and then stop before it finished an answer. In that
+case `code` is the provider's own stop identifier, unchanged, `retry` is
+`not_retryable`, and `category` is `unknown`, or `context_window` for a full
+context window:
+
+| Why it stopped | Anthropic Messages | Bedrock Converse | OpenAI Chat Completions | OpenAI Responses | Gemini |
+|---|---|---|---|---|---|
+| refusal | `refusal` | `guardrail_intervened` | `refusal` (the text came in the refusal field) | `refusal` (likewise), and any other `incomplete_details.reason` except `max_output_tokens` | `OTHER`, `IMAGE_OTHER`, `NO_IMAGE`, `MISSING_THOUGHT_SIGNATURE` |
+| safety or content filter | `content_filter`, `content_filtered` | `content_filtered` | `content_filter`, `sensitive` (GLM) | `content_filter` | `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, `LANGUAGE`, `ESCALATION`, `PUP_LIMITED_DISABLED`, `IMAGE_SAFETY`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`, and any `promptFeedback.blockReason` |
+| paused server turn | `pause_turn` | | | `pause_turn` | |
+| context window full while answering | `model_context_window_exceeded` | `model_context_window_exceeded` | `model_length` (Mistral) | `max_input_tokens`, `context_window_exceeded`, `model_context_window_exceeded` | |
+| malformed tool call or output | | `malformed_tool_use`, `malformed_model_output` | | | `MALFORMED_FUNCTION_CALL`, `UNEXPECTED_TOOL_CALL`, `TOO_MANY_TOOL_CALLS`, `MALFORMED_RESPONSE` |
+| cancelled by the provider | | | | `cancelled` | |
+
+A Chat Completions endpoint that passes on the Anthropic names is read the same
+way. `message` is the provider's explanation when it sent one (OpenAI's refusal
+text, Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
+`blockReasonMessage`). Otherwise it is
+`The model stopped before completing an answer (<code>).`, or
+`The response was cancelled by the provider.` for a cancelled one. The
+interactive interface shows it under `API request failed; the turn stopped.`
+
+What such a response had already streamed is `partial`. It stays on the screen,
+but it does not enter the conversation, so the next turn does not carry it, and
+none of its tool calls is committed.
+
+A stop identifier metacodes does not recognize counts as a finished answer, with
+one exception: when a tool call of that response has arguments that are not valid
+JSON, no tool runs and the turn ends with `api_error` and `code`
+`malformed_tool_call`. After a recognized normal stop such arguments are repaired
+and the call runs. A Chat Completions endpoint that finishes with
+`insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
+reports a failure of its own, and `code` is that word. The first is retried like
+an overloaded service. The others are sent again only where a Run may repeat any
+failed stream, as `metacodes -p` does; the interactive interface shows the
+failure at once.
+
+`metacodes -p` exits 1 on `api_error`. It still writes the text that arrived to
+stdout, and with `--json` the result line has `"stop_reason":"api_error"` and
+`"text_kind":"partial"`. It does not print the reason; `METACODES_LOG=warn` logs
+the kind of stop to stderr.
 
 If either field is refused, neither is applied, the text stays out of the
 conversation, no turn runs, and this line takes the place of `user_message`:

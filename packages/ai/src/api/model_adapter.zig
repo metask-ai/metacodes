@@ -174,6 +174,8 @@ pub const ModelProfile = struct {
     supports_multimodal_function_response: bool = false,
     tool_result_images_as_blocks: bool = false,
     thinking_switch: ThinkingSwitch = .family,
+    thinking_bound_to_prefix: bool = true,
+    echoes_reasoning_details: bool = false,
 };
 
 /// provider kind(与 capability.zig 对齐,但本模块独立持有以解耦)
@@ -220,7 +222,29 @@ fn anthropicProfile(model: []const u8) ModelProfile {
     // Metask gateway) still takes only its own three levels.
     p.glm53_effort_vocabulary = glmAlwaysThinks(model);
     p.tool_result_images_as_blocks = !hasSubstr(model, "claude");
+    p.thinking_bound_to_prefix = !knownNotClaude(model);
     return p;
+}
+
+const CLAUDE_NAMES = [_][]const u8{ "claude", "anthropic", "opus", "sonnet", "haiku", "fable", "mythos" };
+const OTHER_FAMILY_NAMES = [_][]const u8{
+    "kimi",   "moonshot", "deepseek", "glm-",  "qwen",    "minimax", "mistral", "gpt-",
+    "gemini", "gemma",    "grok",     "llama", "openai/", "google/", "x-ai/",
+};
+
+pub fn knownNotClaude(model: []const u8) bool {
+    for (CLAUDE_NAMES) |name| if (hasSubstr(model, name)) return false;
+    for (OTHER_FAMILY_NAMES) |name| if (hasSubstr(model, name)) return true;
+    return false;
+}
+
+test "knownNotClaude: only a name that says another family escapes the prefix check" {
+    inline for (.{ "kimi-k3.1-pro", "DeepSeek-V4.1-Flash-1017", "openai/gpt-6-astra", "google/gemini-3.8-flash", "glm-5.3-flash" }) |model|
+        try std.testing.expect(knownNotClaude(model));
+    inline for (.{ "claude-opus-5-6", "anthropic/claude-sonnet-5.5", "claude-deepseek-distill", "house-deployment", "openrouter/auto", "my-opus", "" }) |model|
+        try std.testing.expect(!knownNotClaude(model));
+    try std.testing.expect(profileFor(.anthropic, "house-deployment").thinking_bound_to_prefix);
+    try std.testing.expect(!profileFor(.anthropic, "kimi-k3").thinking_bound_to_prefix);
 }
 
 fn openaiProfile(model: []const u8) ModelProfile {

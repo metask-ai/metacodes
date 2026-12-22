@@ -416,6 +416,7 @@ pub fn makeProviderWithOptions(
             if (options.limits) |limits| {
                 if (limits.catalog) |catalog| c.catalog = try catalog.clone(a);
                 c.model_context = limits.model_context;
+                c.max_tokens_override = limits.max_tokens_override;
             }
             c.host_capabilities = try options.capability_declarations.clone(a);
             c.web_search = options.web_search;
@@ -434,6 +435,7 @@ pub fn makeProviderWithOptions(
             if (options.limits) |limits| {
                 if (limits.catalog) |catalog| c.catalog = try catalog.clone(a);
                 c.model_context = limits.model_context;
+                c.max_tokens_override = limits.max_tokens_override;
             }
             c.host_capabilities = try options.capability_declarations.clone(a);
             c.web_search = options.web_search;

@@ -623,6 +623,7 @@ pub const Provider = struct {
     /// which is what every caller got before these existed.
     maxTokensForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null,
     maxInputTokensForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null,
+    outputReserveForFn: ?*const fn (ctx: *anyopaque, model: []const u8) u32 = null,
     reasoningEffortFn: *const fn (ctx: *anyopaque) ?types.ReasoningEffort,
     /// Scoped subagent/teammate effort override. Optional because some wire
     /// protocols do not expose an equivalent control. A missing setter must
@@ -718,6 +719,11 @@ pub const Provider = struct {
         const name = model_override orelse return self.maxTokens();
         const resolve = self.maxTokensForFn orelse return self.maxTokens();
         return resolve(self.ctx, name);
+    }
+
+    pub inline fn outputReserveFor(self: Provider, model_override: ?[]const u8) u32 {
+        const resolve = self.outputReserveForFn orelse return self.maxTokensFor(model_override);
+        return resolve(self.ctx, model_override orelse self.model());
     }
     pub inline fn reasoningEffort(self: Provider) ?types.ReasoningEffort {
         return self.reasoningEffortFn(self.ctx);

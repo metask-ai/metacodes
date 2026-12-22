@@ -31,7 +31,7 @@
 //!   max,与中立档位一一对应,原样发;`none` 关推理(推理必开的模型会拒绝)。未指定不发,
 //!   由模型自己决定。
 //! - 不发 OpenAI 的顶层 `reasoning_effort`(OpenRouter 文档没有这个请求参数)。
-//! - 响应:流式 `delta.reasoning`(字符串);结构化的 `reasoning_details` 不解析。
+//! - 响应:流式 `delta.reasoning`(字符串);结构化的 `reasoning_details` 只为回传而收集。
 //!   兼容起见,没有 `reasoning` 时退回读 `reasoning_content`。
 //!
 //! ## 回传与缓存
@@ -39,11 +39,11 @@
 //! - 文档建议工具调用时把推理回传(`message.reasoning`,`reasoning_content` 是别名)。
 //!   本方言声明 `echoes_reasoning_content`,以 `reasoning_content` 回传 thinking 块——
 //!   挂在 DeepSeek 这类"带工具时必须回传"的上游后面时,这是必要的。
+//!   响应带签名或加密条目时改为回传 `reasoning_details`。
 //! - 缓存:由上游决定;本方言不发 `prompt_cache_key`。
 //!
 //! ## 已知差异
 //!
-//! - 加密 / 摘要型推理(`reasoning_details` 的 encrypted 条目)不保存、不回传。
 //! - 图像输入按模型名的家族表判断,目录的 `input_modalities` 声明优先。
 //!
 //! ## 来源
@@ -102,6 +102,8 @@ pub fn openaiProfile(model: []const u8) ModelProfile {
         .effort_levels = .full,
         .returns_reasoning_content = true,
         .echoes_reasoning_content = true,
+        .echoes_reasoning_details = true,
+        .thinking_bound_to_prefix = !model_adapter.knownNotClaude(model),
         .supports_image_input = family orelse false,
         .image_input_source = if (family != null) .model_family else .unknown,
     };
@@ -128,10 +130,15 @@ const Chat = struct {
         return compat.extractStringDelta(raw, "reasoning_content", a);
     }
 
+    fn rawThinkingDelta(_: *anyopaque, raw: []const u8) ?[]const u8 {
+        return compat.rawStringDelta(raw, "reasoning") orelse compat.rawStringDelta(raw, "reasoning_content");
+    }
+
     const dialect = blk: {
         var d = compat.base;
         d.serializeThinkingFn = serializeThinking;
         d.extractThinkingDeltaFn = extractThinkingDelta;
+        d.rawThinkingDeltaFn = rawThinkingDelta;
         d.profileFn = profile;
         break :blk d;
     };

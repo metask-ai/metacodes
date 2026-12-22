@@ -3258,6 +3258,7 @@ pub fn build(b: *std.Build) void {
         "tests/component/swarm_process_test.zig",
         "tests/component/add_dir_test.zig",
         "tests/component/dialect_matrix_test.zig",
+        "tests/component/signed_thinking_test.zig",
     };
     for (new_files) |f| {
         const m = b.createModule(.{
