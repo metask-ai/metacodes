@@ -4821,10 +4821,11 @@ thresholds that do not rise is `invalid_run_policy` with the field in
 the next turn. The cost budget holds for every Run, a Skill invocation that
 runs in its own context included; the gates hold for text Runs, as the CLI
 arms them only for a prompt. `background_job_notifications` (off by default)
-makes a Run, as the CLI's does, wait at its end for the background shell
-commands it started and tell the model when each ends, so a Run that starts
-one may last until it finishes; off, the Run ends as soon as the model does
-and the jobs keep running. The call is a mutation: BUSY while a Run,
+makes a Run, as the CLI's does, wait at its end for every background shell
+command this Session started whose end has not yet been reported, those
+started before the switch was turned on included, and tell the model when
+each ends, so a Run may last until they finish; off, the Run ends as soon as
+the model does and the jobs keep running. The call is a mutation: BUSY while a Run,
 compact, checkpoint or other mutation is in progress.
 
 `project_instructions` (off by default) puts the workspace's project
