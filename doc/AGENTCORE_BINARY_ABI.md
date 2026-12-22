@@ -1770,15 +1770,27 @@ Where each limit comes from depends on the route, strongest first:
 |---|---|---|
 | Messages (`PROVIDER_ANTHROPIC`) | Host declaration, `models.toml`, the provider's `/v1/models` listing, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the listing, the built-in table (at most half the window except for the run policy's value) |
 | Bedrock | Host declaration, `models.toml`, 200000 | run policy `request_overrides.max_tokens`, Host declaration, the built-in table |
-| OpenAI-compatible | Host declaration, `models.toml`, 128000 | Host declaration, 4096 |
-| Gemini | Host declaration, `models.toml`, 1048576 | Host declaration, 8192 |
+| OpenAI-compatible | Host declaration, `models.toml`, 128000 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 4096 |
+| Gemini | Host declaration, `models.toml`, 1048576 | run policy `request_overrides.max_tokens` on a route whose `dialect` has an output limit field (below), Host declaration, 8192 |
 
 Only the Messages route reads a provider listing, as before this revision.
-The OpenAI-compatible and Gemini routes never send an output limit to the
-server, so there the run policy's `max_tokens` does not apply and a declared
-output limit is only the output the local checks reserve inside the window; on
-the Messages and Bedrock routes the output limit is also the request's
-`max_tokens`. The window sets the local window check before each request, the
+On the Messages and Bedrock routes the output limit is also the request's
+`max_tokens`. On an OpenAI-compatible or Gemini route a Host declaration is
+only the output the local checks reserve inside the window and is never sent.
+The run policy's `max_tokens` is sent there, and is then also what the local
+checks reserve, only when the route's `dialect` (`set_route`) names a vendor
+with an output limit field on that protocol:
+
+| Route | `dialect` vendor | Field |
+|---|---|---|
+| Chat Completions | `openai`, `kimi`, `minimax`, `qwen`, `openrouter` | `max_completion_tokens` |
+| Chat Completions | `deepseek`, `glm`, `mistral` | `max_tokens` |
+| Responses | `openai`, without a `request_profile` | `max_output_tokens`, at least 16 |
+| Gemini | `gemini` | `generation_config.maxOutputTokens` |
+
+On every other OpenAI-compatible or Gemini route, a route without a `dialect`
+and a `metask` one included, the run policy's `max_tokens` does not apply and
+no output limit is sent. The window sets the local window check before each request, the
 automatic and manual compaction thresholds (`describe`'s `context`,
 `CompactResultV1.window_tokens` and `manual_compact_threshold`), the
 tool-result inline budget, and the smaller window `set_model` or `set_route`
@@ -4820,7 +4832,8 @@ sends what it sent before. `temperature` is 0 to 2, `top_p` 0 to 1,
 `json_object` or `json_schema`; anything else is `invalid_run_policy` with
 `problem` `request_overrides`. They reach the Session's provider through the
 same client fields the CLI sets, so each provider dialect sends the ones it
-takes, as the CLI does (OpenAI Chat Completions sends no `max_tokens`).
+takes, as the CLI does (on OpenAI-compatible and Gemini routes `max_tokens`
+is sent only where [Model token limits](#model-token-limits) says).
 An override the route leaves out is named in a `request_overrides_unsent`
 event: `{"fields":[...],"protocol":"<protocol>","message":"Not sent on <route>: <fields>."}`,
 where `fields` lists, in this order, which of `temperature`, `top_p`,

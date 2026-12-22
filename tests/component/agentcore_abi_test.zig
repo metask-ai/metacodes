@@ -33420,6 +33420,73 @@ test "L2 Revision 32 on the OpenAI-compatible and Gemini routes a declared outpu
     }
 }
 
+test "L2 set_route: the run policy's max_tokens is sent and reserved only while the route declares a vendor with an output limit field" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const profile = wire.ModelProfileV1{ .max_input_tokens = 300_000, .max_tokens = 52_000 };
+    const capabilities = [_]wire.ModelCapabilityV1{modelProfileCapability("profile-model", 0, &profile)};
+    const Route = struct { provider: u32, protocol: u32 = wire.PROTOCOL_DEFAULT, path: []const u8, body: []const u8, dialect: []const u8, sent: []const u8 };
+    const routes = [_]Route{
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .body = OPENAI_FINAL_SSE, .dialect = "{\"route\":\"deepseek\"}", .sent = "\"max_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_OPENAI, .path = "/v1/chat/completions", .body = OPENAI_FINAL_SSE, .dialect = "{\"model\":\"openai\"}", .sent = "\"max_completion_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .path = "/v1/responses", .body = OPENAI_RESPONSES_FINAL_SSE, .dialect = "{\"route\":\"openai\"}", .sent = "\"max_output_tokens\":1234" },
+        .{ .provider = wire.PROVIDER_GEMINI, .path = "", .body = GEMINI_FINAL_SSE, .dialect = "{\"route\":\"gemini\"}", .sent = "\"generation_config\":{\"maxOutputTokens\":1234}" },
+    };
+    const limited_policy = "{\"request_overrides\":{\"max_tokens\":1234}}";
+    const Step = struct { dialect: ?bool, policy: ?[]const u8, applies: bool };
+    const steps = [_]Step{
+        .{ .dialect = false, .policy = limited_policy, .applies = false },
+        .{ .dialect = true, .policy = null, .applies = true },
+        .{ .dialect = null, .policy = "{}", .applies = false },
+        .{ .dialect = null, .policy = limited_policy, .applies = true },
+        .{ .dialect = false, .policy = null, .applies = false },
+    };
+    for (routes) |route| {
+        errdefer std.debug.print("route: {s} {s}\n", .{ route.path, route.dialect });
+        const bodies = [_][]const u8{route.body} ** steps.len;
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        const endpoint = try std.fmt.allocPrint(a, "{s}{s}", .{ url[0 .. url.len - "/v1/messages".len], route.path });
+        defer a.free(endpoint);
+        var fixture = try PublicSessionFixture.initCapabilities(root, endpoint, "profile-model", route.provider, route.protocol, &capabilities);
+        defer fixture.deinit();
+        for (steps, 0..) |step, index| {
+            errdefer std.debug.print("step: {d}\n", .{index});
+            var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+            defer fixture.api.bufferRelease()(&out);
+            if (step.dialect) |declares| {
+                const request = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"protocol_kind_code\":{d},\"base_url\":{f},\"api_key\":\"test-key\",\"model\":\"profile-model\"{s}{s}}}", .{
+                    route.provider,
+                    route.protocol,
+                    std.json.fmt(endpoint, .{}),
+                    if (declares) ",\"dialect\":" else "",
+                    if (declares) route.dialect else "",
+                });
+                defer a.free(request);
+                try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(request), &out, &fixture.diagnostic));
+                fixture.api.bufferRelease()(&out);
+                out = .{ .ptr = null, .len = 0 };
+            }
+            if (step.policy) |policy| try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRunPolicy()(fixture.session, sdk.bytesView(policy), &out, &fixture.diagnostic));
+            try expectDescribedLimits(fixture.api, fixture.session, 300_000, if (step.applies) 1234 else 52_000);
+            const result = try fixture.runText(index + 1, "hello");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+            const body = try requestBody(server, index);
+            if (step.applies) {
+                try std.testing.expect(std.mem.indexOf(u8, body, route.sent) != null);
+            } else for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "maxOutputTokens" }) |field| {
+                try std.testing.expect(std.mem.indexOf(u8, body, field) == null);
+            }
+        }
+        try std.testing.expectEqual(steps.len, server.requestCount());
+    }
+}
+
 test "L2 Revision 32 a limit the server states below a declared window bounds describe's max_input_tokens and inline budget" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
