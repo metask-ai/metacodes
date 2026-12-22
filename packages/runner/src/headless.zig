@@ -237,6 +237,8 @@ pub fn run(
     var be = if (app.config.stream_json) stream_tee.backend() else wb_be;
     const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
         openRunControl(app, allocator, dir) orelse return 1
+    else if (rulesNeedMissingSessionDir(app, allocator))
+        return 1
     else
         null;
     defer if (run_control) |control| control.deinit();
@@ -949,6 +951,28 @@ fn ensureRunControlLean(
             return false;
         },
     };
+    return true;
+}
+
+fn rulesNeedMissingSessionDir(app: *app_mod.App, allocator: std.mem.Allocator) bool {
+    const files = app_mod.SessionFiles.init(allocator, app.sessionsRoot(), app.session_id) catch |err| switch (err) {
+        error.NoHome => return false,
+        else => {
+            std.debug.print("error: cannot check the project rules without a session directory: {s}\n", .{@errorName(err)});
+            return true;
+        },
+    };
+    defer files.deinit(allocator);
+    const project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs();
+    const state_root_opt: ?[]const u8 = if (app.stateRoot().len > 0) app.stateRoot() else null;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const rules_dir = project_activation.resolveActiveRulesDirectory(arena_state.allocator(), files.dir, state_root_opt, project_root) catch |err| {
+        std.debug.print("error: {s}\n", .{@errorName(err)});
+        return true;
+    };
+    if (rules_dir == null) return false;
+    std.debug.print("error: ProjectRulesRequireSessionDirectory: this project has active rules, and the session directory {s} could not be opened to record their checks\n", .{files.dir});
     return true;
 }
 

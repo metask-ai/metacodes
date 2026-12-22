@@ -222,6 +222,8 @@ pub fn command(state: &mut UiState, args: &str) -> Vec<Effect> {
 pub const WAKEUP_CANCELLED: &str = "[scheduled wakeup cancelled]";
 pub const LOOP_WAITS_FOR_WAKEUP: &str = "[loop continuation waits for the scheduled wakeup]";
 pub const WAKEUP_HOLDS_LOOP: &str = "WakeupPending";
+pub const GOAL_STAYS_ACTIVE: &str =
+    "The goal is still active; fix the cause, then /goal run to continue.";
 
 pub fn stop_loop(state: &mut UiState) -> Vec<Effect> {
     state.loop_remaining = None;
@@ -347,6 +349,22 @@ pub fn next_continuation(state: &mut UiState) -> Vec<Effect> {
     );
     state.transcript.scroll_to_bottom();
     vec![Effect::Kernel(Ask::GoalContinue)]
+}
+
+pub fn stop_loop_after_failure(state: &mut UiState, why: Option<&str>) -> Vec<Effect> {
+    if state.loop_remaining.take().is_none() {
+        return Vec::new();
+    }
+    let mut text = String::from("[loop continuation stopped");
+    if let Some(why) = why.filter(|why| !why.is_empty()) {
+        text.push_str(": ");
+        crate::transcript::tool_card::append_printable(&mut text, why);
+    }
+    text.push_str("]\n");
+    text.push_str(GOAL_STAYS_ACTIVE);
+    state.transcript.push(CellKind::Warning, &text);
+    state.transcript.scroll_to_bottom();
+    Vec::new()
 }
 
 pub fn held_by_wakeup(state: &mut UiState) -> Vec<Effect> {

@@ -239,6 +239,13 @@ object in `<state root>/config.json`:
   checks `collectEnvelopes()` first so an empty KG triggers zero requests and
   degrades gracefully on failure. Projects without active project rules perform
   zero network requests.
+- Every Run the TUI starts takes the project rules the same way, whatever
+  started it: a typed prompt, a Skill, `/init`, `/commit`, `/review`,
+  `/retry`, a `/goal` continuation or a scheduled prompt. Each waits for Lean
+  and is refused like a typed prompt; a refused `/goal` continuation stops
+  the loop with the reason and leaves the goal active. Headless (`-p`) refuses
+  a Run before any request when the project has active rules and its session
+  directory cannot be opened, since the rule checks could not be recorded.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The TUI shows a transient single-line
   `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean

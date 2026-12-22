@@ -1172,6 +1172,9 @@ fn executeFork(
             .session = ctx.session,
             .project_dir = ctx.project_dir,
             .execution_policy = child_execution_policy,
+            .tool_observer = ctx.tool_observer,
+            .execution_boundary = ctx.execution_boundary,
+            .project_rule_gate = ctx.project_rule_gate,
             .agent_ident = child_ident,
         },
     ) catch |run_error| {

@@ -445,7 +445,7 @@ pub const Environment = struct {
                 activation,
             ),
             .fork => self.executeFork(
-                tool_ctx.allocator,
+                tool_ctx,
                 &plan,
                 &activation,
             ),
@@ -486,10 +486,11 @@ pub const Environment = struct {
 
     fn executeFork(
         self: *Environment,
-        output_allocator: std.mem.Allocator,
+        parent: *const core.tool_context.ToolContext,
         plan: *const activation_mod.ActivationPlan,
         activation: *activation_mod.Activation,
     ) anyerror!core.tools.ToolDispatchOutcome {
+        const output_allocator = parent.allocator;
         const child_depth = try childDepth(self.agent_depth);
         var child_environment = Environment.init(.{
             .allocator = self.allocator,
@@ -606,6 +607,9 @@ pub const Environment = struct {
                 .dyn_registry = if (self.configured_servers) |servers| &servers.registry else null,
                 .mcp_sessions = if (self.configured_servers) |servers| &servers.sessions_view else null,
                 .execution_policy = child_environment.executionPolicy(),
+                .tool_observer = parent.tool_observer,
+                .execution_boundary = parent.execution_boundary,
+                .project_rule_gate = parent.project_rule_gate,
                 .host_run = host_run,
                 // SubagentResult has no resumable suspend payload. Allowing a
                 // child UI request here would lose that payload at this

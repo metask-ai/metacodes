@@ -2189,6 +2189,9 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         fx.push(Effect::StopWakeup);
     }
     state.deferred_goal_after_run = None;
+    if end.outcome == RunOutcome::Failed {
+        fx.extend(goal::stop_loop_after_failure(state, None));
+    }
     let aborted = end.outcome == RunOutcome::Aborted;
     if aborted {
         cancel_held_commands(state);
