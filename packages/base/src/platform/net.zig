@@ -63,6 +63,7 @@ const sys = struct {
 
 const FIONBIO: c_long = @bitCast(@as(c_ulong, 0x8004667e));
 const WSAEWOULDBLOCK: i32 = 10035;
+const WSAETIMEDOUT: i32 = 10060;
 /// `socket()`'s default: keep it, so only inheritance changes.
 const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
@@ -638,9 +639,9 @@ pub fn listenUnix(path: []const u8, backlog: u31) Error!Socket {
 }
 
 /// recv 返回 <0 后判定:是超时(EAGAIN/EWOULDBLOCK)或被信号打断(EINTR)= 可重试,而非真错误(应关连接)。
-/// POSIX;Windows 恒 true(UDS 不在 Windows 跑,此分支不可达但须编译)。
+/// POSIX;Windows 只有 SO_RCVTIMEO 的超时(WSAETIMEDOUT)可重试。
 pub fn recvRetriable() bool {
-    if (is_windows) return true;
+    if (is_windows) return sys.WSAGetLastError() == WSAETIMEDOUT;
     const e = std.c._errno().*;
     return e == @intFromEnum(std.c.E.AGAIN) or e == @intFromEnum(std.c.E.INTR);
 }
@@ -1108,6 +1109,24 @@ test "setRecvTimeout makes blocking recv return on idle" {
     var buf: [8]u8 = undefined;
     const n = recv(conn, &buf); // 对端不发,应超时
     try testing.expect(n < 0);
+}
+
+test "recvRetriable: a receive timeout is retriable, a receive after a local shutdown is not" {
+    const listener = try listenLoopback(0, 4);
+    defer closeSocket(listener.sock);
+    const client = try connectLoopback(listener.port);
+    defer closeSocket(client);
+    const conn = acceptConn(listener.sock) orelse return error.AcceptFailed;
+    defer closeSocket(conn);
+
+    setRecvTimeoutMs(conn, 50);
+    var buf: [8]u8 = undefined;
+    try testing.expect(recv(conn, &buf) < 0);
+    try testing.expect(recvRetriable());
+
+    shutdownSocket(conn);
+    const n = recv(conn, &buf);
+    try testing.expect(n == 0 or (n < 0 and !recvRetriable()));
 }
 
 test "loopbackListenState sees a listener come and go without connecting to it" {

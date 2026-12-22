@@ -1022,20 +1022,24 @@ test "T6: timeout abort, rapid destroy stopAndJoin under 500ms, and pre-aborted 
         }
 
         var runner = AutoTitleRunner.init(a);
-        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+        const started = runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
             .tty_skip_model_override = false,
             .timeout_ms = 6_000,
             .stream_idle_timeout_ms = 6_000,
-        }));
-        try waitForRequestCount(server, 2, 5_000);
+        });
+        const in_flight = if (started) waitForRequestCount(server, 2, 5_000) else {};
 
         const t0 = cc.util_time.nowMs();
         runner.stopAndJoin();
         const elapsed = cc.util_time.nowMs() - t0;
-        try testing.expect(elapsed < 500);
+        std.debug.print("T6 auto-title stopAndJoin took {d} ms\n", .{elapsed});
         runner.deinit();
-        try session.destroy();
+        const destroyed = session.destroy();
         writer.deinit();
+        try testing.expect(started);
+        try in_flight;
+        try destroyed;
+        try testing.expect(elapsed < 500);
     }
 
     {
