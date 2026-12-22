@@ -996,6 +996,7 @@ metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection: struct
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.model: []u8
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.reasoning_effort: types.ReasoningEffort
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.max_tokens_override: ?u32
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.transport: session_autotitle.Transport
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.deinit: fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void
 metacodes-core.agent_session.AgentSession.selectAutoTitleProfileOwned: fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection
 metacodes-core.agent_session.AgentSession.isTeammateSession: fn isTeammateSession(self: *const AgentSession) bool

@@ -758,7 +758,7 @@ test "T12: a vendor switch that lands between the end of the reply and the title
     runner.waitIdle();
 
     try testing.expect(hook.ran);
-    try testing.expect(hook.err == null);
+    try testing.expectEqual(@as(?anyerror, null), hook.err);
     try testing.expectEqualStrings("deepseek-chat", session.model);
     try testing.expectEqual(@as(usize, 0), new_server.requestCount());
     try testing.expectEqual(@as(usize, 2), old_server.requestCount());
@@ -858,7 +858,7 @@ test "T14: a Metask session whose own gateway catalog says its model serves Mess
 
         try testing.expectEqual(@as(usize, 2), server.requestCount());
         const title_req = server.requestAt(1) orelse return error.TestMissingRequest;
-        try testing.expect(std.mem.startsWith(u8, title_req.raw, "POST /v1/messages "));
+        try testing.expectStringStartsWith(title_req.raw, "POST /v1/messages ");
         try testing.expect(std.mem.indexOf(u8, title_req.raw, "Bearer gateway-key-3333") != null);
         const body = title_req.body();
         try testing.expect(isTitleRequestBody(body));
