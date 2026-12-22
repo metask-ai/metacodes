@@ -621,10 +621,8 @@ test "#254 destroy while a turn is generating: bounded, the driver joined, the r
         const response = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
         defer a.free(response);
         const took = elapsedSince(started);
-        if (took >= 5000) {
-            std.debug.print("destroy took {d} ms\n", .{took});
-            return error.DestroyNotBounded;
-        }
+        std.debug.print("destroy while a turn is generating took {d} ms\n", .{took});
+        if (took >= 5000) return error.DestroyNotBounded;
         try expectStatus(response, "200");
     }
     try std.testing.expectEqual(@as(usize, 1), fx.md.stats().drivers_joined);
@@ -767,10 +765,8 @@ fn expectDestroyStopsBackgroundAgent(fx: *Fixture) !void {
         const response = try fx.call("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), "");
         defer a.free(response);
         const took = elapsedSince(started);
-        if (took >= 5000) {
-            std.debug.print("destroy took {d} ms\n", .{took});
-            return error.DestroyNotBounded;
-        }
+        std.debug.print("destroy with a background agent job took {d} ms\n", .{took});
+        if (took >= 5000) return error.DestroyNotBounded;
         try expectStatus(response, "200");
     }
 
