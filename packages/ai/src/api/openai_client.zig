@@ -4209,3 +4209,96 @@ test "OpenAIStream: a dialect without a raw thinking reader still marks the answ
     try std.testing.expectEqualStrings("t", first.thinking);
     try std.testing.expectEqual(StreamEvent.done, (try stream.next()).?);
 }
+
+const DetailsRead = struct {
+    kinds: std.ArrayList(std.meta.Tag(StreamEvent)) = .empty,
+    item: ?[]u8 = null,
+
+    fn read(a: std.mem.Allocator, sse: []const u8) !DetailsRead {
+        const model = "anthropic/claude-sonnet-4.6";
+        const dialect = @import("dialects/openrouter.zig").dialect(.openai, model).?;
+        var stream = OpenAIStream{
+            .allocator = a,
+            .model = model,
+            .dialect = dialect,
+            .content_chunks = .none,
+            .request = undefined,
+            .response = undefined,
+            .id = .{ .bytes = .{0} ** 12 },
+            .credential = null,
+            .reasoning_details = .init(a, @splat('a')),
+        };
+        defer stream.releaseParseState();
+        var body = std.Io.Reader.fixed(sse);
+        stream.reader = &body;
+        var out: DetailsRead = .{};
+        errdefer out.deinit(a);
+        while (try stream.next()) |ev| {
+            defer switch (ev) {
+                .text, .thinking, .reasoning_item => |bytes| a.free(bytes),
+                .tool_use_start => |call| {
+                    a.free(call.id);
+                    a.free(call.name);
+                    a.free(call.input_json);
+                },
+                else => {},
+            };
+            try out.kinds.append(a, std.meta.activeTag(ev));
+            if (ev != .reasoning_item) continue;
+            try std.testing.expect(out.item == null);
+            out.item = try a.dupe(u8, ev.reasoning_item);
+        }
+        return out;
+    }
+
+    fn deinit(self: *DetailsRead, a: std.mem.Allocator) void {
+        self.kinds.deinit(a);
+        if (self.item) |item| a.free(item);
+    }
+};
+
+const DETAILS_TOOL_TURN = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"a\\uD83D\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\\uD83D\",\"index\":0}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\\uDE00\\uD83D\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"\\uDE00\\uD83D\",\"signature\":\"SIG\",\"index\":0}]}}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\\uD83D\"}}]}\n\n" ++
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"Read\",\"arguments\":\"{}\"}}]}}]}\n\n";
+
+fn finishWith(comptime reason: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" ++ reason ++ "\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n" ++ DONE_LINE;
+}
+
+test "reasoning_details: held half escapes leave before the item, and the item before the tool call" {
+    const a = std.testing.allocator;
+    var got = try DetailsRead.read(a, DETAILS_TOOL_TURN ++ comptime finishWith("tool_calls"));
+    defer got.deinit(a);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{
+        .thinking, .thinking, .thinking, .text, .text, .usage, .reasoning_item, .tool_use_start,
+    }, got.kinds.items);
+    try std.testing.expect(std.mem.indexOf(u8, got.item.?, "\"text\":\"a\\uD83D\\uDE00\\uD83D\"") != null);
+}
+
+test "reasoning_details: a filtered or refused answer keeps the item back" {
+    const a = std.testing.allocator;
+    const refused = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"X\"}],\"refusal\":\"no\"}}]}\n\n" ++ comptime finishWith("stop");
+    for ([_][]const u8{ DETAILS_TOOL_TURN ++ comptime finishWith("content_filter"), refused }) |wire| {
+        var got = try DetailsRead.read(a, wire);
+        defer got.deinit(a);
+        try std.testing.expect(got.item == null);
+        try std.testing.expect(std.mem.indexOfScalar(std.meta.Tag(StreamEvent), got.kinds.items, .tool_use_start) == null);
+    }
+}
+
+test "reasoning_details: allocation failures across held escapes and the item never leak" {
+    for ([_][]const u8{ DETAILS_TOOL_TURN ++ comptime finishWith("tool_calls"), DETAILS_TOOL_TURN ++ comptime finishWith("content_filter") }) |wire| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+            const a = failing.allocator();
+            if (DetailsRead.read(a, wire)) |read| {
+                var got = read;
+                got.deinit(a);
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            if (!failing.has_induced_failure) break;
+        }
+    }
+}

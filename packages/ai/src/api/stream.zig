@@ -3153,3 +3153,79 @@ fn captureDetailsUnderPressure(allocator: std.mem.Allocator) !void {
 test "ReasoningDetails releases everything when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, captureDetailsUnderPressure, .{});
 }
+
+const SignedRead = struct {
+    kinds: std.ArrayList(std.meta.Tag(Event)) = .empty,
+    item: ?[]u8 = null,
+
+    fn read(a: std.mem.Allocator, sse: []const u8) !SignedRead {
+        var reader = std.Io.Reader.fixed(sse);
+        var it = EventIterator.init(&reader);
+        defer it.deinit(a);
+        it.captureSignedThinking(TEST_PREFIX);
+        var out: SignedRead = .{};
+        errdefer out.deinit(a);
+        while (try it.next(a)) |ev| {
+            defer ev.deinit(a);
+            try out.kinds.append(a, std.meta.activeTag(ev));
+            if (ev != .reasoning_item) continue;
+            try std.testing.expect(out.item == null);
+            out.item = try a.dupe(u8, ev.reasoning_item);
+        }
+        return out;
+    }
+
+    fn deinit(self: *SignedRead, a: std.mem.Allocator) void {
+        self.kinds.deinit(a);
+        if (self.item) |item| a.free(item);
+    }
+
+    fn readAndFree(a: std.mem.Allocator, sse: []const u8) !void {
+        var got = try read(a, sse);
+        got.deinit(a);
+    }
+};
+
+const SIGNED_TOOL_TURN = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a\\uD83D\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\\uDE00 b\\uD83D\"}}\n\n" ++
+    "data: {\ndata: \"type\":\"content_block_delta\",\"index\":0,\ndata: \"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\n" ++ BLOCK_END ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"SECRET\"}}\n\n" ++ BLOCK_END ++
+    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\\uD83D\"}}\n\n" ++ BLOCK_END ++ TOOL_OPEN ++
+    "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n";
+
+fn stopWith(comptime reason: []const u8) []const u8 {
+    return "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" ++ reason ++ "\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "signed thinking: a held half escape leaves first and the item is made once, with the pair whole" {
+    const a = std.testing.allocator;
+    var got = try SignedRead.read(a, SIGNED_TOOL_TURN ++ BLOCK_END ++ comptime stopWith("tool_use"));
+    defer got.deinit(a);
+    try std.testing.expectEqualSlices(std.meta.Tag(Event), &.{
+        .thinking_delta, .thinking_delta, .thinking_delta, .text_delta, .text_delta, .tool_use_start, .reasoning_item, .usage, .done,
+    }, got.kinds.items);
+    const item = got.item.?;
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"thinking\":\"a\u{1F600} b\u{FFFD}\",\"signature\":\"SIG\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"data\":\"SECRET\"") != null);
+}
+
+test "signed thinking: an abnormal stop keeps the item back, with the tool call closed or still open" {
+    const a = std.testing.allocator;
+    inline for (.{ "refusal", "pause_turn", "content_filter", "model_context_window_exceeded" }) |reason| {
+        inline for (.{ BLOCK_END, "" }) |tool_end| {
+            var got = try SignedRead.read(a, SIGNED_TOOL_TURN ++ tool_end ++ comptime stopWith(reason));
+            defer got.deinit(a);
+            try std.testing.expect(got.item == null);
+            try std.testing.expectEqual(tool_end.len > 0, std.mem.indexOfScalar(std.meta.Tag(Event), got.kinds.items, .tool_use_start) != null);
+        }
+    }
+    try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, SIGNED_TOOL_TURN ++ comptime stopWith("tool_use")));
+}
+
+test "signed thinking: allocation failures across held escapes, joined events and the item never leak" {
+    inline for (.{ SIGNED_TOOL_TURN ++ BLOCK_END ++ comptime stopWith("tool_use"), SIGNED_TOOL_TURN ++ comptime stopWith("refusal") }) |wire|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, SignedRead.readAndFree, .{@as([]const u8, wire)});
+}
