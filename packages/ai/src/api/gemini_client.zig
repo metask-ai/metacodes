@@ -689,9 +689,13 @@ const GeminiStream = struct {
         // (同 OpenAI issue #258 的判定错误)。
         if (util_json.topLevelObjectField(data, "usageMetadata")) |usage_obj| {
             const cu = cache.parseGeminiCacheUsage(usage_obj);
+            const prompt_tokens = util_json.extractIntField(usage_obj, "promptTokenCount") +|
+                util_json.extractIntField(usage_obj, "toolUsePromptTokenCount");
+            const output_tokens = util_json.extractIntField(usage_obj, "candidatesTokenCount") +|
+                util_json.extractIntField(usage_obj, "thoughtsTokenCount");
             self.usage_reports.record(.{
-                .input_tokens = util_json.extractIntField(usage_obj, "promptTokenCount") -| cu.read_tokens,
-                .output_tokens = util_json.extractIntField(usage_obj, "candidatesTokenCount"),
+                .input_tokens = prompt_tokens -| cu.read_tokens,
+                .output_tokens = output_tokens,
                 .cache_read_input_tokens = cu.read_tokens,
                 .cache_creation_input_tokens = cu.creation_tokens,
             });
@@ -1848,4 +1852,16 @@ test "GeminiClient: aborting during stalled DNS resolution returns Aborted promp
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+test "GeminiStream usageMetadata includes thoughtsTokenCount and toolUsePromptTokenCount" {
+    var buf: [4]UsageDelta = undefined;
+    try std.testing.expectEqualSlices(UsageDelta, &.{
+        .{ .input_tokens = 95, .output_tokens = 252, .cache_read_input_tokens = 30 },
+    }, try replayGeminiUsage(
+        std.testing.allocator,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]," ++
+            "\"usageMetadata\":{\"promptTokenCount\":100,\"toolUsePromptTokenCount\":25,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":240}}\n\n",
+        &buf,
+    ));
 }

@@ -5820,17 +5820,26 @@ fn buildApiMessagesWithFeatures(
         }
     }
 
-    // P1.5 纯投影:压缩摘要作为边界前一条 assistant 消息注入(原始消息仍全量留在 conversation,
-    // 只是不发)。发给模型 = [inject_ctx] + [summary] + activeMessages()。与 totalTokens 投影一致。
+    // P1.5 纯投影:压缩摘要作为边界前一条 user 消息注入(原始消息仍全量留在 conversation,
+    // 只是不发)。用 user 角色有两道硬协议原因:
+    // 1. inject_user_context 为空(如 subagent / SDK 会话)时,Anthropic 与 Bedrock 均拒绝
+    //    首条 role == "assistant" 的请求(400);
+    // 2. activeMessages()[0] 若为含 thinking/reasoning_item 的 assistant 消息,把摘要标为
+    //    assistant 会在 mergeConsecutiveRoles 时把摘要文本拼到 thinking 块之前,触发 400。
     if (conversation.compact_summary) |summ| {
         if (summ.len > 0) {
             const contents = try allocator.alloc(types.ApiContent, 1);
             contents[0] = .{ .text = summ }; // 借用 conversation 拥有的摘要字节
-            try out.append(allocator, .{ .role = .assistant, .content = contents });
+            try out.append(allocator, .{ .role = .user, .content = contents });
         }
     }
 
     const active = conversation.activeMessages();
+    if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
+        const contents = try allocator.alloc(types.ApiContent, 1);
+        contents[0] = .{ .text = "[Earlier conversation history was compacted.]" };
+        try out.append(allocator, .{ .role = .user, .content = contents });
+    }
     const current_prompt = latestUserPromptIndex(active);
     for (active, 0..) |m, index| {
         // A restored host instruction cannot reactivate a disabled feature.
@@ -10605,4 +10614,66 @@ test "usage anchor: truncating a post-anchor tool_result keeps the anchor (glm �
     const cleared = result_projection.microcompactToolResultsByRecentResults(&c, 0);
     try std.testing.expectEqual(@as(usize, 1), cleared.cleared);
     try std.testing.expect(c.usageAnchor() != null);
+}
+
+test "buildApiMessages keeps leading user role and assistant thinking-first order after compaction" {
+    const a = std.testing.allocator;
+    var c = Conversation.init(a);
+    defer c.deinit();
+
+    try c.appendText(.user, "initial prompt");
+    const asst_blocks = try a.alloc(msg.Block, 2);
+    asst_blocks[0] = .{ .thinking = try a.dupe(u8, "step-by-step thought") };
+    asst_blocks[1] = .{ .tool_use = .{
+        .id = try a.dupe(u8, "call_1"),
+        .name = try a.dupe(u8, "Read"),
+        .input = try a.dupe(u8, "{\"path\":\"x\"}"),
+    } };
+    try c.append(.{ .role = .assistant, .blocks = asst_blocks });
+    const res_blocks = try a.alloc(msg.Block, 1);
+    res_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "call_1"),
+        .content = try a.dupe(u8, "contents"),
+        .is_error = false,
+    } };
+    try c.append(.{ .role = .user, .blocks = res_blocks });
+
+    // Compaction boundary lands on the assistant tool-use turn (index 1).
+    c.compact_boundary = 1;
+    c.compact_summary = try a.dupe(u8, "<context-summary>earlier context</context-summary>");
+
+    // 1. With inject_user_context == null: first message must still be .user,
+    //    and the assistant turn's .thinking block must remain at index 0.
+    {
+        var api = try buildApiMessages(&c, a, null, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expect(api.items.len >= 3);
+        try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+        try std.testing.expectEqualStrings("<context-summary>earlier context</context-summary>", api.items[0].content[0].text);
+        try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+        try std.testing.expect(api.items[1].content[0] == .thinking);
+        try std.testing.expect(api.items[1].content[1] == .tool_use);
+    }
+
+    // 2. With inject_user_context present: summary merges with user context, NOT into assistant turn.
+    {
+        var api = try buildApiMessages(&c, a, "<system-reminder>ctx</system-reminder>", null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+        try std.testing.expectEqual(@as(usize, 2), api.items[0].content.len);
+        try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+        try std.testing.expect(api.items[1].content[0] == .thinking);
+    }
+
+    // 3. Degraded compaction (compact_summary == null) with inject_user_context == null:
+    //    still starts with a .user message instead of leading .assistant.
+    a.free(c.compact_summary.?);
+    c.compact_summary = null;
+    {
+        var api = try buildApiMessages(&c, a, null, null);
+        defer freeApiMessages(&api, a);
+        try std.testing.expectEqual(types.MessageRole.user, api.items[0].role);
+        try std.testing.expectEqual(types.MessageRole.assistant, api.items[1].role);
+        try std.testing.expect(api.items[1].content[0] == .thinking);
+    }
 }

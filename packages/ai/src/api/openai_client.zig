@@ -1861,9 +1861,10 @@ fn serializeOpenAIMessage(
         };
         try util_json.serializeString(text_buf.items, out, allocator);
     }
-    // 思考回传:声明了回传的方言(DeepSeek 在请求带 tools 时要求回传全部历史思考,
-    // 否则 400)把 assistant 消息的 thinking 块按序拼成 `reasoning_content`。其余方言
-    // 不发,请求字节与投影 thinking 之前相同。
+    // 思考回传:声明了回传的方言(DeepSeek/Kimi 在启用 thinking 且历史含 tool_calls 时强制要求
+    // 每条 assistant tool-call 消息都携带 `reasoning_content` 键,哪怕思考为空串 `""`,缺键直接 400)
+    // 把 assistant 消息的 thinking 块按序拼成 `reasoning_content`。无思考且无 tool_use 的普通
+    // 历史文本消息仍省略该键,保持跨普通对话轮次的既有请求形态。
     if (m.role == .assistant and profile.echoes_reasoning_content and !echo_think_chunks) {
         var reasoning: std.ArrayList(u8) = .empty;
         defer reasoning.deinit(allocator);
@@ -1871,7 +1872,7 @@ fn serializeOpenAIMessage(
             .thinking => |t| try reasoning.appendSlice(allocator, t),
             else => {},
         };
-        if (reasoning.items.len > 0) {
+        if (reasoning.items.len > 0 or has_tool_use) {
             try out.appendSlice(allocator, ",\"reasoning_content\":");
             try util_json.serializeString(reasoning.items, out, allocator);
         }
@@ -3705,5 +3706,27 @@ test "OpenAIClient: aborting during stalled DNS resolution returns Aborted promp
             if (waited_ms >= 10_000) return error.TestUnexpectedResult;
             try io_rt.io().sleep(.fromMilliseconds(5), .awake);
         }
+    }
+}
+
+test "DeepSeek and Kimi serialize empty reasoning_content on assistant tool_calls without thinking" {
+    const a = std.testing.allocator;
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "check file" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{
+            .{ .tool_use = .{ .id = "call_1", .name = "Read", .input = "{\"path\":\"a.zig\"}" } },
+        } },
+        .{ .role = .user, .content = &[_]types.ApiContent{
+            .{ .tool_result = .{ .tool_use_id = "call_1", .content = "ok" } },
+        } },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .text = "done" }} },
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "next" }} },
+    };
+    inline for (.{ "deepseek-reasoner", "kimi-k2.5" }) |model| {
+        const body = try serializeOpenAIRequest(a, model, &msgs, null, null, null, null);
+        defer a.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"call_1\"") != null);
+        // Plain assistant text message without tool_use still omits empty reasoning_content.
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"reasoning_content\":"));
     }
 }
