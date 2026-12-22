@@ -126,6 +126,8 @@ const Fixture = struct {
         agent_teams: bool = false,
         /// `--permission`: `default` makes a Write ask the frontend.
         permission: [*:0]const u8 = "bypassPermissions",
+        model: [*:0]const u8 = "test-model",
+        provider: ?[*:0]const u8 = null,
     };
 
     /// In place: `self` must be at its final address.
@@ -158,9 +160,21 @@ const Fixture = struct {
             try harness.MockServer.startCassette(options.responses, 0);
         errdefer self.provider.stop();
         const url = try arena.dupeZ(u8, try self.provider.urlOwned(arena));
-        const base_argv = [_][*:0]const u8{ "metacodes", "serve", "0", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission };
-        const teams_argv = base_argv ++ [_][*:0]const u8{"--agent-teams"};
-        var config = cli_args.parse(if (options.agent_teams) &teams_argv else &base_argv, arena);
+        var argv_buf: [16][*:0]const u8 = undefined;
+        var argv_len: usize = 0;
+        const base_argv = [_][*:0]const u8{ "metacodes", "serve", "0", "--base-url", url.ptr, "--model", options.model, "--permission", options.permission };
+        @memcpy(argv_buf[0..base_argv.len], &base_argv);
+        argv_len = base_argv.len;
+        if (options.provider) |prov| {
+            argv_buf[argv_len] = "--provider";
+            argv_buf[argv_len + 1] = prov;
+            argv_len += 2;
+        }
+        if (options.agent_teams) {
+            argv_buf[argv_len] = "--agent-teams";
+            argv_len += 1;
+        }
+        var config = cli_args.parse(argv_buf[0..argv_len], arena);
         try std.testing.expect(config.parse_error == null);
         config.state_root = self.state_root;
 
@@ -2021,4 +2035,68 @@ test "serve completes a Run with active project-rules bundle when legacy kernel 
     try fx.message(id, "hello with active bundle and legacy env");
     try sse.waitFor("hello from the provider");
     try sse.waitFor("\"run_done\"");
+}
+
+test "L2 rev 37 daemon fresh create and resume sessions make exactly one LLM request each without auto-title" {
+    const a = std.testing.allocator;
+    const saved_skip = try ppaths.envOwnedZ(a, "TTY_SKIP_MODEL");
+    defer {
+        defer if (saved_skip) |v| a.free(v);
+        ppaths.setEnvUtf8("TTY_SKIP_MODEL", saved_skip) catch {};
+    }
+    const saved_auto = try ppaths.envOwnedZ(a, "METACODES_AUTO_TITLE");
+    defer {
+        defer if (saved_auto) |v| a.free(v);
+        ppaths.setEnvUtf8("METACODES_AUTO_TITLE", saved_auto) catch {};
+    }
+    try ppaths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var fx: Fixture = undefined;
+    try fx.setup(.{
+        .responses = &.{ textSse("first daemon answer"), textSse("second daemon answer"), textSse("unexpected auto title") },
+        .model = "claude-sonnet-4-6",
+        .provider = "metask",
+    });
+    defer fx.deinit();
+
+    const cfg_path = try std.fmt.allocPrintSentinel(fx.arena.allocator(), "{s}/config.json", .{fx.state_root}, 0);
+    {
+        const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"auto_title\":true}\n"));
+    }
+
+    const wanted = "00000000000000bb00000001";
+    const id = try fx.create("{\"session_id\":\"" ++ wanted ++ "\"}");
+    var path_buffer: [96]u8 = undefined;
+    {
+        const sse = try Stream.openSse(&fx, id);
+        defer sse.destroy();
+        try fx.message(id, "investigate daemon auto-title isolation");
+        try sse.waitFor("first daemon answer");
+        try sse.waitFor("\"run_done\"");
+    }
+    try std.testing.expectEqual(@as(usize, 1), fx.provider.requestCount());
+    try std.testing.expectEqual(@as(u16, 200), try fx.status("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), ""));
+    try fx.settle(id);
+    try std.testing.expectEqual(@as(usize, 1), fx.provider.requestCount());
+
+    {
+        const response = try fx.call("POST", "/sessions/create", "{\"session_id\":\"" ++ wanted ++ "\",\"resume\":true}");
+        defer a.free(response);
+        try expectStatus(response, "201");
+    }
+    {
+        const sse = try Stream.openSse(&fx, id);
+        defer sse.destroy();
+        try fx.message(id, "follow up after daemon resume");
+        try sse.waitFor("second daemon answer");
+        try sse.waitFor("\"run_done\"");
+    }
+    try std.testing.expectEqual(@as(usize, 2), fx.provider.requestCount());
+    try std.testing.expectEqual(@as(u16, 200), try fx.status("POST", Fixture.lifecyclePath(&path_buffer, id, "destroy"), ""));
+    try fx.settle(id);
+    try std.testing.expectEqual(@as(usize, 2), fx.provider.requestCount());
 }

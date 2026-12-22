@@ -454,9 +454,14 @@ PY
   fi
 
   # --- 关联 transcript(Stage 0):从 fake HOME 把本场景 transcript.jsonl 拷出来 ---
-  # transcript 写在 $fake_home/.metacodes/projects/<cwd_hash>/<session_id>/transcript.jsonl
-  local tpath
-  tpath="$(find "$fake_home/.metacodes/projects" -name 'transcript.jsonl' -type f 2>/dev/null | head -1)"
+  # transcript 写在 $fake_home/.metask/sessions/projects 或 $fake_home/.metacodes/projects 下
+  local tpath="" tdir
+  for tdir in "$fake_home/.metask/sessions/projects" "$fake_home/.metacodes/projects"; do
+    if [[ -d "$tdir" ]]; then
+      tpath="$(find "$tdir" -name 'transcript.jsonl' -type f 2>/dev/null | head -1)"
+      [[ -n "$tpath" ]] && break
+    fi
+  done
   if [[ -n "$tpath" ]]; then
     cp -f "$tpath" "$workdir/transcript.jsonl" 2>/dev/null || true
   fi

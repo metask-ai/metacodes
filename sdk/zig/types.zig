@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 36;
+pub const ABI_REVISION: u32 = 37;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 36 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 37 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -529,6 +529,12 @@ pub const CALLBACK_FLAG_DIAGNOSTIC_EVENTS: u64 = 1;
 pub const CALLBACK_FLAG_EXTENDED_EVENTS: u64 = 2;
 pub const CALLBACK_FLAG_BACKGROUND_HOST_TOOLS: u64 = 4;
 pub const CALLBACK_FLAGS_ALL: u64 = CALLBACK_FLAG_DIAGNOSTIC_EVENTS | CALLBACK_FLAG_EXTENDED_EVENTS | CALLBACK_FLAG_BACKGROUND_HOST_TOOLS;
+
+pub const EVENT_TAG_SESSION_TITLE_UPDATED: []const u8 = "session_title_updated";
+
+pub const AUTO_TITLE_DEFAULT: u32 = 0;
+pub const AUTO_TITLE_ON: u32 = 1;
+pub const AUTO_TITLE_OFF: u32 = 2;
 
 pub const EVENT_CONTINUE: u32 = 0;
 pub const EVENT_FATAL: u32 = 1;
@@ -1154,6 +1160,8 @@ pub const SessionCreateConfigV1 = extern struct {
     run_control_flags: u32,
     saved_session_id: BytesViewV1,
     new_session_id: BytesViewV1,
+    auto_title_code: u32 = AUTO_TITLE_DEFAULT,
+    reserved1: u32 = 0,
 };
 
 /// One additional directory using the canonical Agent Skill format. Registering
@@ -1820,6 +1828,7 @@ pub const SessionControlApiV1 = extern struct {
     export_state: ?SessionExportCheckpointFnV1 = null,
     rollback_for_retry: ?SessionJsonRequestFnV1 = null,
     export_increment: ?SessionExportIncrementFnV1 = null,
+    rename_session: ?SessionJsonRequestFnV1 = null,
 };
 
 pub const SkillApiV1 = extern struct {
@@ -1944,6 +1953,9 @@ pub const TranscriptApiV1 = extern struct {
     import_session: ?JsonRequestFnV1,
     delete_session: ?JsonRequestFnV1,
     export_session: ?JsonRequestFnV1,
+    rename_session: ?JsonRequestFnV1,
+    set_archived: ?JsonRequestFnV1,
+    migrate_sessions: ?JsonRequestFnV1,
 };
 
 pub const JobsApiV1 = extern struct {
@@ -2006,7 +2018,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(PromptSectionV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(PromptProfileV1));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(ContextBlockV1));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionCreateConfigV1));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionCreateConfigV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SkillSourceV1));
     try std.testing.expectEqual(@as(usize, 80), @sizeOf(SkillCatalogQueryV1));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunInputPartV1));
@@ -2034,7 +2046,9 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
-    try std.testing.expectEqual(@as(usize, 176), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 184), @sizeOf(SessionControlApiV1));
+    try std.testing.expectEqual(@as(usize, 168), @offsetOf(SessionControlApiV1, "export_increment"));
+    try std.testing.expectEqual(@as(usize, 176), @offsetOf(SessionControlApiV1, "rename_session"));
     try std.testing.expectEqual(@as(usize, 152), @offsetOf(SessionControlApiV1, "export_state"));
     try std.testing.expectEqual(@as(usize, 160), @offsetOf(SessionControlApiV1, "rollback_for_retry"));
     try std.testing.expectEqual(@as(usize, 144), @offsetOf(SessionControlApiV1, "initialize"));
@@ -2063,9 +2077,12 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
-    try std.testing.expectEqual(@as(usize, 56), @sizeOf(TranscriptApiV1));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(TranscriptApiV1));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(TranscriptApiV1, "delete_session"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(TranscriptApiV1, "export_session"));
+    try std.testing.expectEqual(@as(usize, 56), @offsetOf(TranscriptApiV1, "rename_session"));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(TranscriptApiV1, "set_archived"));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(TranscriptApiV1, "migrate_sessions"));
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(JobsApiV1));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(JobsApiV1, "list_tasks"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(JobsApiV1, "stop_all"));
@@ -2155,6 +2172,8 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 44), @offsetOf(SessionCreateConfigV1, "run_control_flags"));
     try std.testing.expectEqual(@as(usize, 48), @offsetOf(SessionCreateConfigV1, "saved_session_id"));
     try std.testing.expectEqual(@as(usize, 64), @offsetOf(SessionCreateConfigV1, "new_session_id"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(SessionCreateConfigV1, "auto_title_code"));
+    try std.testing.expectEqual(@as(usize, 84), @offsetOf(SessionCreateConfigV1, "reserved1"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(PromptSectionV1, "id"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(PromptSectionV1, "order"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(PromptSectionV1, "text"));
@@ -2290,9 +2309,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 36 keeps MCP wire codes stable" {
+test "Revision 37 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 36), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 37), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

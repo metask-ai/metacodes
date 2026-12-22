@@ -1,9 +1,9 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 36.
+C ABI v1 revision 37.
 
-The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
+The negotiated Session Control table is 184 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
 create/restore config. It can copy the full public Goal document without changing
 identity or usage. `restore_transcript: 1` binds a checkpoint's committed history

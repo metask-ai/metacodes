@@ -313,6 +313,7 @@ const cli_cases = [_]CliCase{
     .{ .name = "login-help", .args = &.{ "login", "--help" } },
     .{ .name = "doctor-help", .args = &.{ "doctor", "--help" } },
     .{ .name = "install-help", .args = &.{ "install", "--help" } },
+    .{ .name = "lean-help", .args = &.{ "lean", "--help" } },
     .{ .name = "sealed-help", .args = &.{ "sealed", "--help" } },
     .{ .name = "mcp-help", .args = &.{ "mcp", "--help" } },
     .{ .name = "providers-help", .args = &.{ "providers", "--help" } },
