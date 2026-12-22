@@ -418,6 +418,44 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("--shared-state", argv)
 
+    def broken_unit(self, body):
+        unit = self.unit("0.19.0", True, shared_state=True)
+        exe = unit / "bin" / "metacodes"
+        exe.write_text("#!/bin/sh\necho call >> \"$STUB_CALLS\"\n" + body, encoding="utf-8")
+        exe.chmod(0o755)
+        return unit
+
+    def test_a_unit_whose_help_crashes_or_prints_nothing_stops_the_install_and_changes_nothing(self):
+        home = self.tmp / "home"
+        prefix = home / ".local" / "opt" / "metacodes"
+        calls = self.tmp / "calls"
+        for name, body, detail in (
+            ("crash", "kill -SEGV $$\n", "killed by signal 11"),
+            ("empty", "exit 0\n", "exit 0 with no output"),
+            ("failure", "echo oops >&2\nexit 3\n", "exit code 3"),
+        ):
+            with self.subTest(case=name):
+                if calls.exists():
+                    calls.unlink()
+                code, err, argv = self.install(self.broken_unit(body), prefix, env={"STUB_CALLS": str(calls)})
+                self.assertNotEqual(code, 0, err)
+                self.assertIn("the program in this package cannot run on this machine", err)
+                self.assertIn(detail, err)
+                self.assertIn("nothing was changed", err)
+                self.assertIsNone(argv)
+                self.assertEqual(calls.read_text(encoding="utf-8").count("call"), 2)
+                self.assertFalse(prefix.exists())
+                self.assertFalse((home / ".metacodes").exists())
+                self.assertFalse((home / ".metask").exists())
+
+    def test_an_older_unit_whose_help_works_but_lacks_shared_state_still_installs_without_it(self):
+        prefix = self.tmp / "home" / ".local" / "opt" / "metacodes"
+        code, err, argv = self.install(self.unit("0.18.2", True, sources=True), prefix)
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(argv)
+        self.assertNotIn("--shared-state", argv)
+        self.assertNotIn("cannot run on this machine", err)
+
     def test_an_earlier_unit_is_held_to_the_installers_version_order(self):
         cases = order_cases()
         for shell in posix_shells():
@@ -1296,6 +1334,46 @@ class InstallPs1Test(unittest.TestCase):
         for (candidate, installed, older), answer in zip(cases, answers):
             with self.subTest(candidate=candidate, installed=installed):
                 self.assertEqual(answer, str(older))
+
+
+    @unittest.skipUnless(os.name == "posix", "the stand-in units are shell scripts")
+    def test_install_ps1_stops_when_the_units_help_crashes_or_prints_nothing_and_accepts_an_older_unit(self):
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        match = re.search(r"^function Get-UnitHelp\(.*?^\}$", text, re.S | re.M)
+        self.assertIsNotNone(match)
+        with tempfile.TemporaryDirectory() as directory:
+            units = {}
+            for name, body in (
+                ("crash", "kill -SEGV $$\n"),
+                ("empty", "exit 0\n"),
+                ("older", "echo 'usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]'\nexit 0\n"),
+            ):
+                exe = Path(directory) / name
+                exe.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+                exe.chmod(0o755)
+                units[name] = exe
+            script = match.group(0) + "\n" + "".join(
+                f"try {{ $h = Get-UnitHelp '{exe}'; '{name}: ok ' + ($h -match '--allow-downgrade') }} catch {{ '{name}: ' + $_.Exception.Message }}\n"
+                for name, exe in units.items()
+            )
+            path = Path(directory) / "probe.ps1"
+            path.write_text(script, encoding="utf-8-sig")
+            completed = subprocess.run(
+                [powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        lines = {line.split(":", 1)[0]: line for line in completed.stdout.splitlines() if ":" in line}
+        for name in ("crash", "empty"):
+            self.assertIn("cannot run on this machine", lines[name])
+            self.assertIn("nothing was changed", lines[name])
+        self.assertIn("exit 0 with no output", lines["empty"])
+        self.assertEqual(lines["older"], "older: ok True")
 
 
 if __name__ == "__main__":

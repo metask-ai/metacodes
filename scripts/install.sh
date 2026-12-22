@@ -391,6 +391,27 @@ build_from_source() { # <checkout> <unit-dir> <target>
   build_step "building and verifying metacodes" "$checkout" zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$unit_dir" $pins "$@"
 }
 
+probe_help() {
+  for _ in 1 2; do
+    if probe_out=$("$1" install --help 2>&1 </dev/null); then
+      if [ -n "$probe_out" ]; then
+        printf '%s\n' "$probe_out"
+        return 0
+      fi
+      probe_status="exit 0 with no output"
+    else
+      probe_code=$?
+      if [ "$probe_code" -gt 128 ]; then
+        probe_status="killed by signal $((probe_code - 128))"
+      else
+        probe_status="exit code $probe_code"
+      fi
+    fi
+  done
+  printf '%s\n' "$probe_status"
+  return 1
+}
+
 # The install a --dev from <checkout> produces is named after the checkout:
 # the main checkout is `metacodes-dev`, a linked worktree adds its directory
 # name, so testing a worktree never replaces the main checkout's install.
@@ -648,7 +669,8 @@ main() {
   # a unit that carries it decides for itself. The same help says whether the
   # unit can record where it came from (--release-base, --checkout), which
   # releases up to 0.7.0 cannot.
-  unit_help=$("$root/bin/metacodes" install --help 2>&1 </dev/null || true)
+  unit_help=$(probe_help "$root/bin/metacodes") ||
+    die "the program in this package cannot run on this machine: \`metacodes install --help\` failed twice ($unit_help); nothing was changed"
   unit_guards=0
   case "$unit_help" in *--allow-downgrade*) unit_guards=1 ;; esac
   unit_sources=0
