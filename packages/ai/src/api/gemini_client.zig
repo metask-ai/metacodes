@@ -524,6 +524,10 @@ const GeminiStream = struct {
     request: *http.Client.Request,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
+    line_overflow: std.ArrayList(u8) = .empty,
+    events: api_stream.SseEventAssembler = .{},
+    text_decoder: util_json.FragmentDecoder = .{},
+    thinking_decoder: util_json.FragmentDecoder = .{},
     reader: ?*std.Io.Reader = null,
     /// 字节级活性适配器(见 liveness_reader.zig):首次 next 时包在 body reader 外;heap 分配,地址稳定。
     liveness: liveness_reader.LivenessReader = undefined,
@@ -569,11 +573,17 @@ const GeminiStream = struct {
     fn hRid(ctx: *anyopaque) log.RequestId {
         return @as(*GeminiStream, @ptrCast(@alignCast(ctx))).id;
     }
-    fn deinit(self: *GeminiStream) void {
+    fn releaseParseState(self: *GeminiStream) void {
         self.allocator.free(self.image_placeholder_ids);
         // 未 drain 的排队事件(text/thinking/tool_use_start)持 owned 内存 → 释放防泄漏。
         for (self.fc_queue.items[self.fc_pos..]) |ev| freeQueuedEvent(self.allocator, ev);
         self.fc_queue.deinit(self.allocator);
+        self.line_overflow.deinit(self.allocator);
+        self.events.deinit(self.allocator);
+    }
+
+    fn deinit(self: *GeminiStream) void {
+        self.releaseParseState();
         if (self.abort_registry) |registry| registry.unregister(self.request);
         self.request.deinit();
         self.allocator.destroy(self.request);
@@ -599,15 +609,7 @@ const GeminiStream = struct {
 
     fn next(self: *GeminiStream) anyerror!?StreamEvent {
         // 同 chunk 多 part 事件队列优先 drain(thinking/text/functionCall 按原始顺序吐出)。
-        if (self.fc_pos < self.fc_queue.items.len) {
-            const ev = self.fc_queue.items[self.fc_pos];
-            self.fc_pos += 1;
-            if (self.fc_pos == self.fc_queue.items.len) {
-                self.fc_queue.clearRetainingCapacity();
-                self.fc_pos = 0;
-            }
-            return ev;
-        }
+        if (self.takeQueued()) |ev| return ev;
         if (self.done) return null;
         if (self.reader == null) {
             const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
@@ -621,7 +623,7 @@ const GeminiStream = struct {
         const r = self.reader.?;
         while (true) {
             if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
-            const line_opt = r.takeDelimiter('\n') catch |err| {
+            const line_opt = api_stream.takeSseLine(self.allocator, r, &self.line_overflow) catch |err| {
                 self.done = true;
                 // 取消优先:cancel 关掉了 socket,读才失败的——是 Aborted,不是 API 错误。
                 if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
@@ -647,8 +649,10 @@ const GeminiStream = struct {
                     client_mod.reportStreamIncomplete("gemini", self.id);
                     return error.StreamIncomplete;
                 }
-                if (self.usage_reports.finish()) |u| return StreamEvent{ .usage = u };
-                return null;
+                try self.settleHeld(.thinking);
+                try self.settleHeld(.text);
+                if (self.usage_reports.finish()) |u| try self.fc_queue.append(self.allocator, .{ .usage = u });
+                return self.takeQueued();
             };
             // 进展记账:非保活行才续正文空闲时钟(ping/注释行不算,见 stream.zig);
             // 保活行只交给注册表学习端点的保活节奏。
@@ -657,10 +661,11 @@ const GeminiStream = struct {
                 .keepalive => self.touchKeepalive(),
                 .separator => {},
             }
-            const trimmed = std.mem.trim(u8, line, " \r\n");
-            if (trimmed.len == 0) continue;
-            if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
-            const data = std.mem.trim(u8, trimmed[5..], " ");
+            const data = (self.events.push(self.allocator, line) catch |err| {
+                self.done = true;
+                log.warnId("gemini", self.id, "SSE event assembly failed: {s}", .{@errorName(err)});
+                return err;
+            }) orelse continue;
             if (try self.parseChunk(data)) |ev| return ev;
             // 该 chunk 无可 emit 内容(纯 usage/finishReason)→ parseChunk 已可能直接返回 usage;
             // 否则继续读下一行。
@@ -732,21 +737,16 @@ const GeminiStream = struct {
                 pos = part.end;
 
                 if (util_json.topLevelStringField(part.obj, "text")) |raw_text| {
-                    if (raw_text.len > 0) {
-                        const owned = try util_json.unescapeString(raw_text, self.allocator);
-                        if (owned.len == 0) {
-                            self.allocator.free(owned);
-                        } else {
-                            errdefer self.allocator.free(owned);
-                            const is_thought = util_json.topLevelBoolField(part.obj, "thought") orelse false;
-                            try self.fc_queue.append(
-                                self.allocator,
-                                if (is_thought) .{ .thinking = owned } else .{ .text = owned },
-                            );
-                        }
-                    }
+                    if (util_json.topLevelBoolField(part.obj, "thought") orelse false)
+                        try self.queueFragment(.thinking, raw_text)
+                    else
+                        try self.queueFragment(.text, raw_text);
                 }
 
+                if (util_json.topLevelField(part.obj, "functionCall") == null) continue;
+                defer call_index += 1;
+                try self.settleHeld(.thinking);
+                try self.settleHeld(.text);
                 if (util_json.topLevelObjectField(part.obj, "functionCall")) |fc_obj| {
                     const raw_name = util_json.topLevelStringField(fc_obj, "name") orelse continue;
                     const name_dup = try util_json.unescapeString(raw_name, self.allocator);
@@ -772,7 +772,6 @@ const GeminiStream = struct {
                     if (chunk_signatures) |list| {
                         if (call_index < list.len) if (list[call_index]) |signature| try self.signatures.?.put(id_dup, signature);
                     }
-                    call_index += 1;
                     try self.fc_queue.append(
                         self.allocator,
                         .{ .tool_use_start = .{ .id = id_dup, .name = name_dup, .input_json = args_dup } },
@@ -780,16 +779,46 @@ const GeminiStream = struct {
                 }
             }
         }
-        if (self.fc_pos < self.fc_queue.items.len) {
-            const ev = self.fc_queue.items[self.fc_pos];
-            self.fc_pos += 1;
-            if (self.fc_pos == self.fc_queue.items.len) {
-                self.fc_queue.clearRetainingCapacity();
-                self.fc_pos = 0;
-            }
-            return ev;
+        return self.takeQueued();
+    }
+
+    fn takeQueued(self: *GeminiStream) ?StreamEvent {
+        if (self.fc_pos == self.fc_queue.items.len) return null;
+        const ev = self.fc_queue.items[self.fc_pos];
+        self.fc_pos += 1;
+        if (self.fc_pos == self.fc_queue.items.len) {
+            self.fc_queue.clearRetainingCapacity();
+            self.fc_pos = 0;
         }
-        return null;
+        return ev;
+    }
+
+    const Prose = enum { text, thinking };
+
+    fn decoderFor(self: *GeminiStream, comptime kind: Prose) *util_json.FragmentDecoder {
+        return switch (kind) {
+            .text => &self.text_decoder,
+            .thinking => &self.thinking_decoder,
+        };
+    }
+
+    fn queueFragment(self: *GeminiStream, comptime kind: Prose, raw: []const u8) !void {
+        if (raw.len == 0) return;
+        try self.settleHeld(switch (kind) {
+            .text => .thinking,
+            .thinking => .text,
+        });
+        try self.queueDecoded(kind, try self.decoderFor(kind).decode(raw, self.allocator));
+    }
+
+    fn settleHeld(self: *GeminiStream, comptime kind: Prose) !void {
+        if (try self.decoderFor(kind).finish(self.allocator)) |decoded| try self.queueDecoded(kind, decoded);
+    }
+
+    fn queueDecoded(self: *GeminiStream, comptime kind: Prose, decoded: []u8) !void {
+        errdefer self.allocator.free(decoded);
+        if (decoded.len == 0) return self.allocator.free(decoded);
+        try self.fc_queue.append(self.allocator, @unionInit(StreamEvent, @tagName(kind), decoded));
     }
 };
 
@@ -1715,10 +1744,7 @@ fn replayGemini(a: std.mem.Allocator, sse: []const u8, stop: *StopReason) ![]u8 
         .id = .{ .bytes = .{0} ** 12 },
         .credential = null,
     };
-    defer {
-        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeQueuedEvent(a, ev);
-        stream.fc_queue.deinit(a);
-    }
+    defer stream.releaseParseState();
     var body = std.Io.Reader.fixed(sse);
     stream.reader = &body;
     var text: std.ArrayList(u8) = .empty;
@@ -1752,10 +1778,7 @@ fn replayGeminiUsage(a: std.mem.Allocator, sse: []const u8, out: []UsageDelta) !
         .id = .{ .bytes = .{0} ** 12 },
         .credential = null,
     };
-    defer {
-        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeQueuedEvent(a, ev);
-        stream.fc_queue.deinit(a);
-    }
+    defer stream.releaseParseState();
     var body = std.Io.Reader.fixed(sse);
     stream.reader = &body;
     var n: usize = 0;
@@ -1982,10 +2005,7 @@ test "GeminiStream separates thought parts, keeps text alongside functionCall, a
         .id = .{ .bytes = .{0} ** 12 },
         .credential = null,
     };
-    defer {
-        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeQueuedEvent(a, ev);
-        stream.fc_queue.deinit(a);
-    }
+    defer stream.releaseParseState();
     var body = std.Io.Reader.fixed(sse);
     stream.reader = &body;
 
@@ -2026,4 +2046,121 @@ test "GeminiStream separates thought parts, keeps text alongside functionCall, a
     try std.testing.expectEqualStrings("Read", tool_name.?);
     try std.testing.expectEqualStrings("{\"name\":\"nested_arg_file.txt\"}", tool_args.?);
     try std.testing.expectEqual(StopReason.end_turn, stream.last_stop);
+}
+
+const GeminiSeen = struct {
+    log: std.ArrayList(u8) = .empty,
+
+    fn read(a: std.mem.Allocator, sse: []const u8) !GeminiSeen {
+        var store = gemini_signatures.Store.init(a);
+        defer store.deinit();
+        var stream = GeminiStream{
+            .allocator = a,
+            .request = undefined,
+            .response = undefined,
+            .id = .{ .bytes = .{0} ** 12 },
+            .credential = null,
+            .signatures = &store,
+        };
+        defer stream.releaseParseState();
+        var source = std.Io.Reader.fixed(sse);
+        var small: [128]u8 = undefined;
+        var limited = std.Io.Reader.limited(&source, .unlimited, &small);
+        stream.reader = &limited.interface;
+        var out: GeminiSeen = .{};
+        errdefer out.log.deinit(a);
+        var last: ?std.meta.Tag(StreamEvent) = null;
+        while (try stream.next()) |ev| {
+            defer freeQueuedEvent(a, ev);
+            if (last != std.meta.activeTag(ev) or ev == .tool_use_start) try out.log.print(a, "|{s}:", .{@tagName(ev)});
+            last = std.meta.activeTag(ev);
+            switch (ev) {
+                .text, .thinking => |t| try out.log.appendSlice(a, t),
+                .tool_use_start => |t| try out.log.print(a, "{s}{s}={s}", .{ t.name, t.input_json, store.get(t.id) orelse "-" }),
+                .usage => |u| try out.log.print(a, "{d}", .{u.output_tokens}),
+                else => {},
+            }
+        }
+        return out;
+    }
+
+    fn expect(sse: []const u8, expected: []const u8) !void {
+        const a = std.testing.allocator;
+        var got = try read(a, sse);
+        defer got.log.deinit(a);
+        try std.testing.expectEqualStrings(expected, got.log.items);
+    }
+};
+
+const GEMINI_STOP = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":4}}\n\n";
+
+test "GeminiStream: a line longer than the transfer buffer is read whole" {
+    const big = "x" ** 20000;
+    try GeminiSeen.expect(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Write\",\"args\":{\"c\":\"" ++ big ++ "\"}},\"thoughtSignature\":\"S\"}]}}]}\n\n" ++ GEMINI_STOP,
+        "|tool_use_start:Write{\"c\":\"" ++ big ++ "\"}=S|usage:4",
+    );
+}
+
+test "GeminiStream: a line over the limit is StreamTooLong, then terminal" {
+    const a = std.testing.allocator;
+    const wire = try a.alloc(u8, api_stream.MAX_SSE_LINE_BYTES + 2);
+    defer a.free(wire);
+    @memset(wire, 'x');
+    @memcpy(wire[0.."data: [\"".len], "data: [\"");
+    wire[wire.len - 1] = '\n';
+    var stop: StopReason = .unknown;
+    try std.testing.expectError(error.StreamTooLong, replayGemini(a, wire, &stop));
+}
+
+test "GeminiStream: a surrogate pair cut at any byte arrives whole, a lone one is a single U+FFFD" {
+    const a = std.testing.allocator;
+    const raw = "a\\n\\uD83D\\uDE00\\\\b";
+    for ([_][2][]const u8{ .{ "", "text" }, .{ "\"thought\":true,", "thinking" } }) |kind| {
+        for (1..raw.len) |cut| {
+            var run: usize = 0;
+            while (run < cut and raw[cut - 1 - run] == '\\') run += 1;
+            if (run % 2 == 1) continue;
+            const wire = try std.fmt.allocPrint(a, "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{{s}\"text\":\"{s}\"}}]}}}}]}}\n\n" ++
+                "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{{s}\"text\":\"{s}\"}}]}}}}]}}\n\n" ++ "{s}", .{ kind[0], raw[0..cut], kind[0], raw[cut..], GEMINI_STOP });
+            defer a.free(wire);
+            const want = try std.fmt.allocPrint(a, "|{s}:a\n\u{1F600}\\b|usage:4", .{kind[1]});
+            defer a.free(want);
+            try GeminiSeen.expect(wire, want);
+        }
+    }
+    const parts = "data: {\"candidates\":[{\"content\":{\"parts\":[";
+    try GeminiSeen.expect(parts ++ "{\"text\":\"x\\uD83D\"}]}}]}\n\n" ++ GEMINI_STOP, "|text:x\u{FFFD}|usage:4");
+    try GeminiSeen.expect(
+        parts ++ "{\"thought\":true,\"text\":\"\\uD83D\"},{\"text\":\"y\\uD83D\"},{\"functionCall\":{\"name\":\"A\"}},{\"text\":\"z\"}]}}]}\n\n" ++ GEMINI_STOP,
+        "|thinking:\u{FFFD}|text:y\u{FFFD}|tool_use_start:A{}=-|text:z|usage:4",
+    );
+}
+
+const GEMINI_PRETTY = "data: {\ndata:   \"candidates\": [\ndata:     {\ndata:       \"content\": {\ndata:         \"parts\": [\n: keep-alive\ndata:           {\ndata:             \"text\": \"hi ]\"\ndata:           },\ndata:           {\ndata:             \"functionCall\": {\ndata:               \"name\": \"Read\",\ndata:               \"args\": {\"p\": 1}\ndata:             },\ndata:             \"thoughtSignature\": \"S\"\ndata:           }\ndata:         ]\ndata:       },\ndata:       \"finishReason\": \"STOP\"\ndata:     }\ndata:   ],\ndata:   \"usageMetadata\": {\ndata:     \"candidatesTokenCount\": 9\ndata:   }\ndata: }";
+
+test "GeminiStream: pretty-printed events over several data lines read like single-line ones" {
+    try GeminiSeen.expect(GEMINI_PRETTY, "|text:hi ]|tool_use_start:Read{\"p\": 1}=S|usage:9");
+    var stop: StopReason = .unknown;
+    try std.testing.expectError(error.StreamIncomplete, replayGemini(std.testing.allocator, GEMINI_PRETTY[0 .. GEMINI_PRETTY.len - "\ndata: }".len], &stop));
+}
+
+test "GeminiStream: a call without a usable name does not shift the signatures of the calls after it" {
+    try GeminiSeen.expect("data: {\"candidates\":[{\"content\":{\"parts\":[" ++
+        "{\"functionCall\":{\"args\":{}},\"thoughtSignature\":\"S0\"}," ++
+        "{\"functionCall\":{\"name\":\"\"},\"thoughtSignature\":\"S1\"}," ++
+        "{\"thought\":true,\"text\":\"t\",\"thoughtSignature\":\"ST\"}," ++
+        "{\"functionCall\":{\"name\":\"B\"},\"thoughtSignature\":\"S2\"}," ++
+        "{\"functionCall\":{\"name\":\"C\"}}]},\"finishReason\":\"STOP\"}]}\n\n", "|thinking:t|tool_use_start:B{}=S2|tool_use_start:C{}=-");
+}
+
+fn readGeminiAndDrop(a: std.mem.Allocator, sse: []const u8) !void {
+    var got = try GeminiSeen.read(a, sse);
+    got.log.deinit(a);
+}
+
+test "GeminiStream: every allocation failure surfaces and frees" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readGeminiAndDrop, .{
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"t\\uD83D\"},{\"text\":\"x\\uD83D\"}]}}]}\n\n" ++ GEMINI_PRETTY,
+    });
 }
