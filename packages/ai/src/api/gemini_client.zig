@@ -2102,7 +2102,7 @@ fn unsentResponse(request: *std.http.Client.Request) std.http.Client.Response {
     var response: std.http.Client.Response = .{ .request = request, .head = undefined };
     response.head.transfer_encoding = .none;
     response.head.content_length = null;
-    response.head.keep_alive = false;
+    response.head.keep_alive = true;
     return response;
 }
 
