@@ -928,12 +928,26 @@ fn ensureRunControlLeanFor(
         }
     }
 
-    const rules_dir = (project_activation.findActiveRulesDirectory(a, lookup) catch |err| {
+    const found = project_activation.lookupActiveRules(a, lookup) catch |err| {
         var line_buf: [280]u8 = undefined;
         const msg = std.fmt.bufPrint(&line_buf, "error: {s}", .{@errorName(err)}) catch "error: project rules lookup failed";
         write_fn(write_ctx, msg);
         return false;
-    }) orelse return true;
+    };
+    const rules = switch (found) {
+        .none => return true,
+        .unavailable => |path| {
+            const msg = std.fmt.allocPrint(a, project_activation.lookup_unavailable_format, .{path}) catch "error: ProjectRulesLookupUnavailable";
+            write_fn(write_ctx, msg);
+            return false;
+        },
+        .found => |value| value,
+    };
+    if (rules.shadowed) |other| {
+        const notice = std.fmt.allocPrint(a, project_activation.shadowed_rules_format, .{ rules.directory, other }) catch "note: other active project rules are not enforced";
+        write_fn(write_ctx, notice);
+    }
+    const rules_dir = rules.directory;
 
     const state_root = state_root_opt orelse "";
     var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;

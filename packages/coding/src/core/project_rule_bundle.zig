@@ -129,6 +129,29 @@ pub fn hasActive(directory: []const u8) bool {
     return pfs.presence(@ptrCast(path.ptr)) != .absent;
 }
 
+pub fn activeProjectSha256(allocator: std.mem.Allocator, directory: []const u8) ?[64]u8 {
+    const raw = readActivePointerBytes(allocator, directory) orelse return null;
+    defer allocator.free(raw);
+    const Probe = struct { body: struct { project_sha256: []const u8 } };
+    const parsed = std.json.parseFromSlice(Probe, allocator, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    defer parsed.deinit();
+    return parseHex(parsed.value.body.project_sha256);
+}
+
+pub fn sameActivePointer(allocator: std.mem.Allocator, first: []const u8, second: []const u8) bool {
+    const first_bytes = readActivePointerBytes(allocator, first) orelse return false;
+    defer allocator.free(first_bytes);
+    const second_bytes = readActivePointerBytes(allocator, second) orelse return false;
+    defer allocator.free(second_bytes);
+    return std.mem.eql(u8, first_bytes, second_bytes);
+}
+
+fn readActivePointerBytes(allocator: std.mem.Allocator, directory: []const u8) ?[]u8 {
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ directory, ACTIVE_FILE }) catch return null;
+    defer allocator.free(path);
+    return readPath(allocator, path, MAX_BUNDLE_BYTES) catch null;
+}
+
 const OptionalActive = union(enum) {
     missing,
     loaded: LoadedActive,

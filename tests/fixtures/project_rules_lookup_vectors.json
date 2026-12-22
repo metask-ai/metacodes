@@ -5,7 +5,11 @@
     "location": "{\"root\": R, \"hash_input\": H} is R/projects/<hashCwd(H)>/project-rules; {\"beside_session\": true} is dirname(session_dir)/project-rules.",
     "session_dir": "{\"root\": R, \"hash_input\": H, \"sid\": S} is R/projects/<hashCwd(H)>/S; {\"exact\": P} is P.",
     "hash_style": "host hashes project_root and cwd as the running platform does (materialized directories, skipped on Windows); windows and posix hash the given strings in that style on every platform.",
-    "expected": "The first candidate that has an active.json, or null."
+    "expected": "The first candidate that has an active.json, or null.",
+    "materialize": "dirs, git_dirs (a .git directory inside), git_files (a .git file inside, as in a worktree or submodule) and symlinks are created before the lookup; host-style project_root and cwd are created too.",
+    "hash_input": "hash_input is hashed in its canonical form for host style (as the product does, symlinks resolved) and as given otherwise; raw_hash_input is always hashed as given.",
+    "identity": "identity_of writes an active pointer recording that root's project identity; expected_identity is the root the gate must verify the bundle against; expected_shadowed is the different active pointer the lookup reports and does not enforce.",
+    "posix_only": "Vectors marked posix_only need symlinks and do not run on Windows; every other vector runs on every platform."
   },
   "vectors": [
     {
@@ -15,9 +19,21 @@
       "legacy_root": null,
       "project_root": "@/repo",
       "cwd": "@/repo",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234601" },
-      "active": [{ "root": "@/state", "hash_input": "@/repo" }],
-      "expected": { "root": "@/state", "hash_input": "@/repo" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234601"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      }
     },
     {
       "name": "repo_subdir_rules_under_state_root_by_cwd_hash",
@@ -26,9 +42,21 @@
       "legacy_root": null,
       "project_root": "@/repo",
       "cwd": "@/repo/packages/api",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo/packages/api", "sid": "0123456789abcdef01234602" },
-      "active": [{ "root": "@/state", "hash_input": "@/repo/packages/api" }],
-      "expected": { "root": "@/state", "hash_input": "@/repo/packages/api" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/packages/api",
+        "sid": "0123456789abcdef01234602"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo/packages/api"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo/packages/api"
+      }
     },
     {
       "name": "project_root_hash_precedes_cwd_hash",
@@ -37,12 +65,25 @@
       "legacy_root": null,
       "project_root": "@/repo",
       "cwd": "@/repo/packages/api",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo/packages/api", "sid": "0123456789abcdef01234603" },
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/packages/api",
+        "sid": "0123456789abcdef01234603"
+      },
       "active": [
-        { "root": "@/state", "hash_input": "@/repo/packages/api" },
-        { "root": "@/state", "hash_input": "@/repo" }
+        {
+          "root": "@/state",
+          "hash_input": "@/repo/packages/api"
+        },
+        {
+          "root": "@/state",
+          "hash_input": "@/repo"
+        }
       ],
-      "expected": { "root": "@/state", "hash_input": "@/repo" }
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      }
     },
     {
       "name": "custom_sessions_dir_rules_beside_session_when_state_root_has_none",
@@ -51,9 +92,19 @@
       "legacy_root": null,
       "project_root": "@/repo",
       "cwd": "@/repo",
-      "session_dir": { "root": "@/custom-sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234604" },
-      "active": [{ "beside_session": true }],
-      "expected": { "beside_session": true }
+      "session_dir": {
+        "root": "@/custom-sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234604"
+      },
+      "active": [
+        {
+          "beside_session": true
+        }
+      ],
+      "expected": {
+        "beside_session": true
+      }
     },
     {
       "name": "state_root_precedes_beside_session",
@@ -62,9 +113,24 @@
       "legacy_root": null,
       "project_root": "@/repo",
       "cwd": "@/repo",
-      "session_dir": { "root": "@/custom-sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234605" },
-      "active": [{ "beside_session": true }, { "root": "@/state", "hash_input": "@/repo" }],
-      "expected": { "root": "@/state", "hash_input": "@/repo" }
+      "session_dir": {
+        "root": "@/custom-sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234605"
+      },
+      "active": [
+        {
+          "beside_session": true
+        },
+        {
+          "root": "@/state",
+          "hash_input": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      }
     },
     {
       "name": "moved_session_rules_left_in_legacy_root",
@@ -73,9 +139,21 @@
       "legacy_root": "@/legacy",
       "project_root": "@/repo",
       "cwd": "@/repo",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234606" },
-      "active": [{ "root": "@/legacy", "hash_input": "@/repo" }],
-      "expected": { "root": "@/legacy", "hash_input": "@/repo" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234606"
+      },
+      "active": [
+        {
+          "root": "@/legacy",
+          "hash_input": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/legacy",
+        "hash_input": "@/repo"
+      }
     },
     {
       "name": "beside_session_precedes_legacy_root",
@@ -84,9 +162,23 @@
       "legacy_root": "@/legacy",
       "project_root": "@/repo",
       "cwd": "@/repo",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234607" },
-      "active": [{ "root": "@/legacy", "hash_input": "@/repo" }, { "beside_session": true }],
-      "expected": { "beside_session": true }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234607"
+      },
+      "active": [
+        {
+          "root": "@/legacy",
+          "hash_input": "@/repo"
+        },
+        {
+          "beside_session": true
+        }
+      ],
+      "expected": {
+        "beside_session": true
+      }
     },
     {
       "name": "exact_session_dir_still_finds_legacy_root_by_cwd_hash",
@@ -95,9 +187,19 @@
       "legacy_root": "@/legacy",
       "project_root": "@/repo",
       "cwd": "@/repo/packages/api",
-      "session_dir": { "exact": "@/runs/lead/session" },
-      "active": [{ "root": "@/legacy", "hash_input": "@/repo/packages/api" }],
-      "expected": { "root": "@/legacy", "hash_input": "@/repo/packages/api" }
+      "session_dir": {
+        "exact": "@/runs/lead/session"
+      },
+      "active": [
+        {
+          "root": "@/legacy",
+          "hash_input": "@/repo/packages/api"
+        }
+      ],
+      "expected": {
+        "root": "@/legacy",
+        "hash_input": "@/repo/packages/api"
+      }
     },
     {
       "name": "no_state_root_skips_state_candidates",
@@ -106,8 +208,17 @@
       "legacy_root": null,
       "project_root": "@/repo",
       "cwd": "@/repo",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234608" },
-      "active": [{ "root": "@/state", "hash_input": "@/repo" }],
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234608"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo"
+        }
+      ],
       "expected": null
     },
     {
@@ -117,7 +228,11 @@
       "legacy_root": "@/legacy",
       "project_root": "@/repo",
       "cwd": "@/repo/packages/api",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo/packages/api", "sid": "0123456789abcdef01234609" },
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/packages/api",
+        "sid": "0123456789abcdef01234609"
+      },
       "active": [],
       "expected": null
     },
@@ -128,9 +243,21 @@
       "legacy_root": null,
       "project_root": "@/repo/",
       "cwd": "@/repo/",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234610" },
-      "active": [{ "root": "@/sessions", "hash_input": "@/repo/" }],
-      "expected": { "root": "@/sessions", "hash_input": "@/repo/" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234610"
+      },
+      "active": [
+        {
+          "root": "@/sessions",
+          "hash_input": "@/repo/"
+        }
+      ],
+      "expected": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/"
+      }
     },
     {
       "name": "non_canonical_workspace_root_rules_in_legacy_root_under_raw_hash",
@@ -139,9 +266,21 @@
       "legacy_root": "@/legacy",
       "project_root": "@/repo/",
       "cwd": "@/repo/",
-      "session_dir": { "root": "@/sessions", "hash_input": "@/repo", "sid": "0123456789abcdef01234611" },
-      "active": [{ "root": "@/legacy", "hash_input": "@/repo/" }],
-      "expected": { "root": "@/legacy", "hash_input": "@/repo/" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234611"
+      },
+      "active": [
+        {
+          "root": "@/legacy",
+          "hash_input": "@/repo/"
+        }
+      ],
+      "expected": {
+        "root": "@/legacy",
+        "hash_input": "@/repo/"
+      }
     },
     {
       "name": "windows_backslash_hash_under_state_root",
@@ -150,9 +289,21 @@
       "legacy_root": null,
       "project_root": "C:\\Users\\dev\\repo",
       "cwd": "C:\\Users\\dev\\repo",
-      "session_dir": { "root": "@/sessions", "hash_input": "C:/Users/dev/repo", "sid": "0123456789abcdef01234612" },
-      "active": [{ "root": "@/state", "hash_input": "C:\\Users\\dev\\repo" }],
-      "expected": { "root": "@/state", "hash_input": "C:\\Users\\dev\\repo" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "C:/Users/dev/repo",
+        "sid": "0123456789abcdef01234612"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "C:\\Users\\dev\\repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "C:\\Users\\dev\\repo"
+      }
     },
     {
       "name": "windows_custom_sessions_dir_rules_beside_session_under_backslash_hash",
@@ -161,9 +312,21 @@
       "legacy_root": null,
       "project_root": "C:\\Users\\dev\\repo",
       "cwd": "C:\\Users\\dev\\repo",
-      "session_dir": { "root": "@/custom-sessions", "hash_input": "C:/Users/dev/repo", "sid": "0123456789abcdef01234613" },
-      "active": [{ "root": "@/custom-sessions", "hash_input": "C:\\Users\\dev\\repo" }],
-      "expected": { "root": "@/custom-sessions", "hash_input": "C:\\Users\\dev\\repo" }
+      "session_dir": {
+        "root": "@/custom-sessions",
+        "hash_input": "C:/Users/dev/repo",
+        "sid": "0123456789abcdef01234613"
+      },
+      "active": [
+        {
+          "root": "@/custom-sessions",
+          "hash_input": "C:\\Users\\dev\\repo"
+        }
+      ],
+      "expected": {
+        "root": "@/custom-sessions",
+        "hash_input": "C:\\Users\\dev\\repo"
+      }
     },
     {
       "name": "windows_moved_session_rules_in_legacy_root_under_backslash_hash",
@@ -172,9 +335,21 @@
       "legacy_root": "@/legacy",
       "project_root": "C:\\Users\\dev\\repo",
       "cwd": "C:\\Users\\dev\\repo\\packages\\api",
-      "session_dir": { "root": "@/sessions", "hash_input": "C:/Users/dev/repo/packages/api", "sid": "0123456789abcdef01234614" },
-      "active": [{ "root": "@/legacy", "hash_input": "C:\\Users\\dev\\repo\\packages\\api" }],
-      "expected": { "root": "@/legacy", "hash_input": "C:\\Users\\dev\\repo\\packages\\api" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "C:/Users/dev/repo/packages/api",
+        "sid": "0123456789abcdef01234614"
+      },
+      "active": [
+        {
+          "root": "@/legacy",
+          "hash_input": "C:\\Users\\dev\\repo\\packages\\api"
+        }
+      ],
+      "expected": {
+        "root": "@/legacy",
+        "hash_input": "C:\\Users\\dev\\repo\\packages\\api"
+      }
     },
     {
       "name": "windows_canonical_hash_precedes_backslash_hash",
@@ -183,12 +358,25 @@
       "legacy_root": null,
       "project_root": "C:\\Users\\dev\\repo",
       "cwd": "C:\\Users\\dev\\repo",
-      "session_dir": { "root": "@/sessions", "hash_input": "C:/Users/dev/repo", "sid": "0123456789abcdef01234615" },
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "C:/Users/dev/repo",
+        "sid": "0123456789abcdef01234615"
+      },
       "active": [
-        { "root": "@/state", "hash_input": "C:\\Users\\dev\\repo" },
-        { "root": "@/state", "hash_input": "C:/Users/dev/repo" }
+        {
+          "root": "@/state",
+          "hash_input": "C:\\Users\\dev\\repo"
+        },
+        {
+          "root": "@/state",
+          "hash_input": "C:/Users/dev/repo"
+        }
       ],
-      "expected": { "root": "@/state", "hash_input": "C:/Users/dev/repo" }
+      "expected": {
+        "root": "@/state",
+        "hash_input": "C:/Users/dev/repo"
+      }
     },
     {
       "name": "posix_raw_trailing_slash_hash_beside_session",
@@ -197,9 +385,443 @@
       "legacy_root": null,
       "project_root": "/work/repo/",
       "cwd": "/work/repo/",
-      "session_dir": { "root": "@/sessions", "hash_input": "/work/repo", "sid": "0123456789abcdef01234616" },
-      "active": [{ "root": "@/sessions", "hash_input": "/work/repo/" }],
-      "expected": { "root": "@/sessions", "hash_input": "/work/repo/" }
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "/work/repo",
+        "sid": "0123456789abcdef01234616"
+      },
+      "active": [
+        {
+          "root": "@/sessions",
+          "hash_input": "/work/repo/"
+        }
+      ],
+      "expected": {
+        "root": "@/sessions",
+        "hash_input": "/work/repo/"
+      }
+    },
+    {
+      "name": "tui_in_repo_subdir_finds_rules_p_activated_under_repo_hash",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/repo"
+      ],
+      "project_root": "@/repo/sub",
+      "cwd": "@/repo/sub",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/sub",
+        "sid": "0123456789abcdef01234701"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo",
+          "identity_of": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      },
+      "expected_identity": "@/repo"
+    },
+    {
+      "name": "tui_in_repo_subdir_finds_rules_0182_activated_under_subdir_hash",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/repo"
+      ],
+      "project_root": "@/repo/sub",
+      "cwd": "@/repo/sub",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/sub",
+        "sid": "0123456789abcdef01234702"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo/sub",
+          "identity_of": "@/repo/sub"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo/sub"
+      },
+      "expected_identity": "@/repo/sub"
+    },
+    {
+      "name": "p_in_repo_subdir_keeps_repo_identity_of_0182_subdir_rules",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/repo"
+      ],
+      "project_root": "@/repo",
+      "cwd": "@/repo/sub",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/sub",
+        "sid": "0123456789abcdef01234703"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo/sub",
+          "identity_of": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo/sub"
+      },
+      "expected_identity": "@/repo"
+    },
+    {
+      "name": "non_git_directory_uses_its_own_identity",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "dirs": [
+        "@/plain"
+      ],
+      "project_root": "@/plain",
+      "cwd": "@/plain",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/plain",
+        "sid": "0123456789abcdef01234704"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/plain",
+          "identity_of": "@/plain"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/plain"
+      },
+      "expected_identity": "@/plain"
+    },
+    {
+      "name": "git_worktree_root_is_the_worktree",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/main"
+      ],
+      "git_files": [
+        "@/wt"
+      ],
+      "project_root": "@/wt/pkg",
+      "cwd": "@/wt/pkg",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/wt/pkg",
+        "sid": "0123456789abcdef01234705"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/wt",
+          "identity_of": "@/wt"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/wt"
+      },
+      "expected_identity": "@/wt"
+    },
+    {
+      "name": "git_submodule_root_is_the_submodule_not_the_superproject",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/super"
+      ],
+      "git_files": [
+        "@/super/mods/lib"
+      ],
+      "project_root": "@/super/mods/lib/src",
+      "cwd": "@/super/mods/lib/src",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/super/mods/lib/src",
+        "sid": "0123456789abcdef01234706"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/super",
+          "identity_of": "@/super"
+        },
+        {
+          "root": "@/state",
+          "hash_input": "@/super/mods/lib",
+          "identity_of": "@/super/mods/lib"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/super/mods/lib"
+      },
+      "expected_identity": "@/super/mods/lib"
+    },
+    {
+      "name": "copied_pointer_from_another_project_keeps_a_current_project_identity",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/repo"
+      ],
+      "dirs": [
+        "@/other"
+      ],
+      "project_root": "@/repo",
+      "cwd": "@/repo",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234707"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo",
+          "identity_of": "@/other"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      },
+      "expected_identity": "@/repo"
+    },
+    {
+      "name": "different_active_rules_in_two_candidates_use_the_first_and_report_the_other",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/repo"
+      ],
+      "project_root": "@/repo",
+      "cwd": "@/repo/sub",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/sub",
+        "sid": "0123456789abcdef01234708"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo/sub",
+          "identity_of": "@/repo/sub"
+        },
+        {
+          "root": "@/state",
+          "hash_input": "@/repo",
+          "identity_of": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      },
+      "expected_identity": "@/repo",
+      "expected_shadowed": {
+        "root": "@/state",
+        "hash_input": "@/repo/sub"
+      }
+    },
+    {
+      "name": "identical_active_pointers_in_two_candidates_are_not_reported",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "@/repo",
+      "cwd": "@/repo",
+      "session_dir": {
+        "root": "@/custom-sessions",
+        "hash_input": "@/repo",
+        "sid": "0123456789abcdef01234709"
+      },
+      "active": [
+        {
+          "beside_session": true
+        },
+        {
+          "root": "@/state",
+          "hash_input": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo"
+      }
+    },
+    {
+      "name": "legacy_root_hit_by_the_session_directory_hash",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": "@/legacy",
+      "project_root": "@/repo",
+      "cwd": "@/repo",
+      "session_dir": {
+        "root": "@/sessions",
+        "raw_hash_input": "@/elsewhere",
+        "sid": "0123456789abcdef01234710"
+      },
+      "active": [
+        {
+          "root": "@/legacy",
+          "raw_hash_input": "@/elsewhere"
+        }
+      ],
+      "expected": {
+        "root": "@/legacy",
+        "raw_hash_input": "@/elsewhere"
+      }
+    },
+    {
+      "name": "symlinked_workspace_finds_rules_under_its_raw_hash",
+      "hash_style": "host",
+      "posix_only": true,
+      "state_root": "@/state",
+      "legacy_root": null,
+      "symlinks": [
+        {
+          "link": "@/link-repo",
+          "target": "@/repo"
+        }
+      ],
+      "project_root": "@/link-repo",
+      "cwd": "@/link-repo",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/link-repo",
+        "sid": "0123456789abcdef01234711"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "raw_hash_input": "@/link-repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "raw_hash_input": "@/link-repo"
+      }
+    },
+    {
+      "name": "symlinked_workspace_finds_rules_under_the_target_hash",
+      "hash_style": "host",
+      "posix_only": true,
+      "state_root": "@/state",
+      "legacy_root": null,
+      "symlinks": [
+        {
+          "link": "@/link-repo",
+          "target": "@/repo"
+        }
+      ],
+      "project_root": "@/link-repo",
+      "cwd": "@/link-repo",
+      "session_dir": {
+        "root": "@/custom-sessions",
+        "hash_input": "@/link-repo",
+        "sid": "0123456789abcdef01234712"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "raw_hash_input": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "raw_hash_input": "@/repo"
+      }
+    },
+    {
+      "name": "windows_lowercase_drive_letter_finds_canonical_hash",
+      "hash_style": "windows",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "c:\\Users\\dev\\repo",
+      "cwd": "c:\\Users\\dev\\repo",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "C:/Users/dev/repo",
+        "sid": "0123456789abcdef01234713"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "C:/Users/dev/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "C:/Users/dev/repo"
+      }
+    },
+    {
+      "name": "windows_lowercase_drive_letter_finds_its_raw_hash",
+      "hash_style": "windows",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "c:\\Users\\dev\\repo",
+      "cwd": "c:\\Users\\dev\\repo",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "C:/Users/dev/repo",
+        "sid": "0123456789abcdef01234714"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "c:\\Users\\dev\\repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "c:\\Users\\dev\\repo"
+      }
+    },
+    {
+      "name": "posix_path_with_different_letter_case_is_another_project",
+      "hash_style": "posix",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "project_root": "/work/Repo",
+      "cwd": "/work/Repo",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "/work/Repo",
+        "sid": "0123456789abcdef01234715"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "/work/repo"
+        }
+      ],
+      "expected": null
     }
   ]
 }

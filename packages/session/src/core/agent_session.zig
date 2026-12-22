@@ -959,8 +959,8 @@ pub const ProjectRules = enum {
     /// No bundle is consulted (the default, and every Session before #445).
     ignored,
     /// As the bundled daemon gates a Run (`project_rule_activation.RunControl`):
-    /// when `<dirname(run journal root)>/project-rules` has an active bundle
-    /// for the workspace root, it is re-attested before the provider request
+    /// when `project_rule_activation.lookupActiveRules` finds an active bundle
+    /// for the workspace, it is re-attested before the provider request
     /// and decides each tool call through the project kernel; a missing or
     /// invalid kernel configuration, a bundle that fails attestation, or a
     /// running background job or active team fails the Run before any
@@ -2878,7 +2878,7 @@ pub const AgentSession = struct {
         if (self.run_control.project_rules == .enforced and self.run_journal_root.len > 0) {
             const effective_state_root = self.effectiveRulesStateRoot();
             var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
-            _ = project_rule_activation.prefetchActiveRulesFor(
+            _ = project_rule_activation.prefetchActiveRules(
                 &self.lean_prefetch,
                 self.allocator,
                 self.rulesLookup(if (effective_state_root.len > 0) effective_state_root else null),
@@ -5363,13 +5363,23 @@ pub const AgentSession = struct {
                 }
                 var arena_state = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena_state.deinit();
-                const maybe_rules_dir = project_rule_activation.findActiveRulesDirectory(
+                const found = project_rule_activation.lookupActiveRules(
                     arena_state.allocator(),
                     self.rulesLookup(state_root_opt),
                 ) catch |err| {
                     control.journal.finishRun("project_gate_load_failed") catch {};
                     control.deinit();
                     return .{ .refused = err };
+                };
+                const maybe_rules_dir: ?[]const u8 = switch (found) {
+                    .none => null,
+                    .found => |rules| rules.directory,
+                    .unavailable => |path| {
+                        log.warn("project-rules", project_rule_activation.lookup_unavailable_format, .{path});
+                        control.journal.finishRun("project_gate_load_failed") catch {};
+                        control.deinit();
+                        return .{ .refused = error.ProjectRulesLookupUnavailable };
+                    },
                 };
                 if (maybe_rules_dir) |rules_dir| {
                     var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;

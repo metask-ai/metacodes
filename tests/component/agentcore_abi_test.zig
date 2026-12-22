@@ -36007,7 +36007,7 @@ test "L2 project_rules: ABI default state_root enforces real active bundle from 
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
-const AbiUpgradeRulesScenario = enum { repo_subdir, custom_sessions_dir, moved_session_legacy_root, repo_root };
+const AbiUpgradeRulesScenario = enum { repo_subdir, repo_subdir_p_activated, custom_sessions_dir, moved_session_legacy_root, repo_root };
 
 fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: []const u8) !void {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -36030,7 +36030,7 @@ fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: 
     try core.util_fs.mkdirParents(sub);
     try core.util_fs.mkdirParents(state_dir);
     try core.util_fs.mkdirParents(sessions_dir);
-    const workspace = if (scenario == .repo_subdir) sub else repo;
+    const workspace = if (scenario == .repo_subdir or scenario == .repo_subdir_p_activated) sub else repo;
 
     const checker = try abiInstallWriteDenyChecker(arena, root);
     const checker_z = try arena.dupeZ(u8, checker.path);
@@ -36052,14 +36052,15 @@ fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: 
 
     const sid = core.session_id.SessionId.fromSlice(sid_text).?;
     const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = sessions_dir }, workspace, sid);
-    const cwd_hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const identity_root = if (scenario == .repo_subdir_p_activated) repo else workspace;
+    const cwd_hash = try core.transcript.sessionCwdHash(arena, identity_root);
     const rules_root = switch (scenario) {
-        .repo_subdir, .repo_root => state_dir,
+        .repo_subdir, .repo_subdir_p_activated, .repo_root => state_dir,
         .custom_sessions_dir => sessions_dir,
         .moved_session_legacy_root => legacy_root,
     };
     const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ rules_root, cwd_hash[0..] });
-    try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, workspace, .{
+    try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, identity_root, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
     });
@@ -36141,6 +36142,10 @@ fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: 
 
 test "L2 project_rules upgrade repo_subdir: ABI blocks Write by the rules 0.18.2 activated for the workspace" {
     try expectAbiUpgradeRulesBlockWrite(.repo_subdir, "e595e595e595e595e5950041");
+}
+
+test "L2 project_rules upgrade repo_subdir_p_activated: ABI host started in a repo subdirectory blocks Write by the rules -p activated for the repo" {
+    try expectAbiUpgradeRulesBlockWrite(.repo_subdir_p_activated, "e595e595e595e595e5950045");
 }
 
 test "L2 project_rules upgrade custom_sessions_dir: ABI blocks Write by the rules beside the session when the state dir has none" {
