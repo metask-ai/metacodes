@@ -1934,8 +1934,9 @@ A response whose thinking is signed or encrypted becomes one
   an empty signed block included. When text or tool calls came between them,
   `text_ref` and `tool_use_ref` entries hold their places by length and digest.
 - `{"openrouter_chat":{"prefix":"<32 hex>","reasoning_details":[...]}}`: the
-  streamed `delta.reasoning_details`, text and summary fragments merged by
-  `index`, encrypted entries left whole.
+  streamed `delta.reasoning_details`. A text or summary fragment joins the last
+  entry of its `index` when the type matches and the `id`s do not differ;
+  encrypted entries are left whole.
 
 One response makes one item, so its blocks go back together or not at all; a
 response with an unsigned block among them makes none. `prefix` is a digest of

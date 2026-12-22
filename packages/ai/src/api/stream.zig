@@ -1329,15 +1329,18 @@ pub const reasoning_capture = struct {
         fn openDetail(self: *ReasoningDetails, kind: Kind, element: []const u8) ?*Detail {
             if (kind != .text and kind != .summary) return null;
             const index = util_json.topLevelField(element, "index");
+            const id = util_json.topLevelStringField(element, "id") orelse "";
             var i = self.details.items.len;
             while (i > 0) {
                 i -= 1;
                 const detail = &self.details.items[i];
                 const other = if (detail.get("index")) |member| member.value.items else null;
                 const same_index = index == null or other == null or std.mem.eql(u8, index.?, other.?);
-                if (detail.kind == kind and same_index)
-                    return if (detail.stringValue("signature").len == 0) detail else null;
-                if (index == null or other == null) return null;
+                if (!same_index) continue;
+                const known_id = detail.stringValue("id");
+                const same_id = id.len == 0 or known_id.len == 0 or std.mem.eql(u8, id, known_id);
+                const open = detail.kind == kind and same_id and detail.stringValue("signature").len == 0;
+                return if (open) detail else null;
             }
             return null;
         }
@@ -3151,6 +3154,24 @@ test "ReasoningDetails keeps encrypted entries whole and apart, and merges summa
             "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"it\",\"index\":0}]}",
             "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"AAA\",\"id\":\"rs_1\",\"index\":0}]}",
             "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"BBB\",\"id\":\"rs_2\",\"index\":0}]}",
+        },
+    );
+}
+
+test "ReasoningDetails merges neither across an encrypted entry of the same index nor between two ids" {
+    try expectDetails(
+        "[{\"type\":\"reasoning.summary\",\"summary\":\"first\",\"id\":\"rs_1\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"E1\",\"id\":\"rs_1\",\"index\":0}," ++
+            "{\"type\":\"reasoning.summary\",\"summary\":\"second half\",\"index\":0,\"id\":\"rs_2\"}," ++
+            "{\"type\":\"reasoning.summary\",\"summary\":\"third\",\"id\":\"rs_3\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"E2\",\"id\":\"rs_3\",\"index\":0}]",
+        &.{
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"first\",\"id\":\"rs_1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"E1\",\"id\":\"rs_1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"second \",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"half\",\"id\":\"rs_2\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"third\",\"id\":\"rs_3\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"E2\",\"id\":\"rs_3\",\"index\":0}]}",
         },
     );
 }
