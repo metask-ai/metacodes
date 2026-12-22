@@ -2304,8 +2304,8 @@ test "doctor names the automatic reinstall for a Lean kernel that is corrupt or 
         var check: Check = .{
             .name = "project_kernel",
             .resolved_path = @constCast("/opt/mc/libexec/metacodes/metacodes-lean-kernel"),
-            .sha256 = "f" ** 64,
-            .expected_sha256 = "0" ** 64,
+            .sha256 = ("f" ** 64).*,
+            .expected_sha256 = ("0" ** 64).*,
             .match = false,
             .source = .adjacent,
             .provenance = true,
