@@ -126,7 +126,7 @@ pub fn hasActive(directory: []const u8) bool {
     // access(F_OK) follows symlinks, so a dangling active.json symlink would
     // otherwise look exactly like "never configured" and disable governance.
     if (pfs.isSymlink(@ptrCast(path.ptr))) return true;
-    return pfs.exists(@ptrCast(path.ptr));
+    return pfs.presence(@ptrCast(path.ptr)) != .absent;
 }
 
 const OptionalActive = union(enum) {

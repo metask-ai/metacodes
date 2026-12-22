@@ -1522,3 +1522,218 @@ test "L2 project_rules: headless -p enforces real active bundle from state_root 
     defer a.free(journal_text);
     try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
 }
+
+const LegacyBesideSessionRules = struct {
+    work_dir: []u8,
+    state_root: []u8,
+    sessions_root: []u8,
+    rules_dir: []u8,
+    checker_z: [:0]u8,
+    sha_z: [:0]u8,
+
+    fn init(a: std.mem.Allocator, base: []const u8) !LegacyBesideSessionRules {
+        const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+        errdefer a.free(work_dir);
+        const work_git_dir = try std.fmt.allocPrint(a, "{s}/.git", .{work_dir});
+        defer a.free(work_git_dir);
+        const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+        errdefer a.free(state_root);
+        const sessions_root = try std.fmt.allocPrint(a, "{s}/custom-sessions", .{base});
+        errdefer a.free(sessions_root);
+        const evidence_dir = try std.fmt.allocPrint(a, "{s}/evidence", .{base});
+        defer a.free(evidence_dir);
+        try util_fs.mkdirParents(work_git_dir);
+        try util_fs.mkdirParents(state_root);
+        try util_fs.mkdirParents(sessions_root);
+
+        const checker = try installWriteDenyChecker(a, base);
+        defer a.free(checker.path);
+        const checker_z = try a.dupeZ(u8, checker.path);
+        errdefer a.free(checker_z);
+        const sha_z = try a.dupeZ(u8, &checker.sha256);
+        errdefer a.free(sha_z);
+
+        const hash = try transcript.sessionCwdHash(a, work_dir);
+        const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ sessions_root, hash[0..] });
+        errdefer a.free(rules_dir);
+        try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
+            .checker_path = checker.path,
+            .expected_sha256 = checker.sha256,
+        });
+
+        const state_rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+        defer a.free(state_rules_dir);
+        try std.testing.expect(!try pathExists(a, state_rules_dir));
+
+        return .{
+            .work_dir = work_dir,
+            .state_root = state_root,
+            .sessions_root = sessions_root,
+            .rules_dir = rules_dir,
+            .checker_z = checker_z,
+            .sha_z = sha_z,
+        };
+    }
+
+    fn deinit(self: *LegacyBesideSessionRules, a: std.mem.Allocator) void {
+        a.free(self.work_dir);
+        a.free(self.state_root);
+        a.free(self.sessions_root);
+        a.free(self.rules_dir);
+        a.free(self.checker_z);
+        a.free(self.sha_z);
+    }
+};
+
+test "L2 project_rules 0.18.2 custom sessions-dir: AgentSession blocks Write by the active bundle beside the session when the explicit state_root has none" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var legacy = try LegacyBesideSessionRules.init(a, base);
+    defer legacy.deinit(a);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", legacy.checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", legacy.sha_z.ptr);
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/legacy-agent-session-blocked.txt", .{legacy.work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Write"} });
+    defer runtime.destroy() catch unreachable;
+
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .base_url = url,
+        .permission_mode = .accept_edits,
+        .workspace = .{ .root = legacy.work_dir, .home = legacy.work_dir, .state_root = legacy.state_root },
+        .sessions_root = legacy.sessions_root,
+        .rules_state_root = legacy.state_root,
+        .require_rules_state_root = true,
+        .run_journal = .{ .saved_session = .{ .state_root = .{ .path = legacy.sessions_root }, .cwd = legacy.work_dir } },
+        .run_control = .{ .project_rules = .enforced },
+        .allowed_tools = &.{"Write"},
+    });
+    defer session.destroy() catch {};
+
+    const Sink = struct {
+        fn emit(_: *anyopaque, _: core.session_id.SessionId, _: u64, _: core.ui_event.CoreEvent) bool {
+            return true;
+        }
+    };
+    var sink_ctx: u8 = 0;
+    _ = try session.runText(1, "write a file", 4, .{ .ctx = &sink_ctx, .emit = Sink.emit });
+
+    try std.testing.expect(!try pathExists(a, target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+
+    const sdir = try transcript.sessionDir(a, .{ .path = legacy.sessions_root }, legacy.work_dir, session.session_id);
+    defer a.free(sdir);
+    try std.testing.expectEqualStrings(legacy.rules_dir[0 .. legacy.rules_dir.len - "project-rules".len - 1], std.fs.path.dirname(sdir).?);
+    const journal_text = try readFile(a, sdir, core.tool_observation_journal.FILE_NAME);
+    defer a.free(journal_text);
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
+
+test "L2 project_rules 0.18.2 custom sessions-dir: headless -p blocks Write by the active bundle beside the session when the explicit state_root has none" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var legacy = try LegacyBesideSessionRules.init(a, base);
+    defer legacy.deinit(a);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", legacy.checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", legacy.sha_z.ptr);
+    ppaths.setEnv("METACODES_NO_PROBE", "1");
+    ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer ppaths.unsetEnv("METACODES_NO_PROBE");
+    defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/legacy-headless-blocked.txt", .{legacy.work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const url_z = try a.dupeZ(u8, url);
+    defer a.free(url_z);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const sessions_z = try a.dupeZ(u8, legacy.sessions_root);
+    defer a.free(sessions_z);
+    var config = runner.startup.parseArgsForTest(
+        &.{ "metacodes", "-p", "write a file", "--permission", "acceptEdits", "--base-url", url_z.ptr, "--model", "test-model", "--sessions-dir", sessions_z.ptr },
+        arena,
+        noHelpText,
+    );
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = legacy.state_root;
+    try std.testing.expectEqualStrings(legacy.sessions_root, config.sessions_root);
+
+    const prev_cwd = try util_fs.getCwd(a);
+    defer a.free(prev_cwd);
+    const work_z = try a.dupeZ(u8, legacy.work_dir);
+    defer a.free(work_z);
+    const prev_z = try a.dupeZ(u8, prev_cwd);
+    defer a.free(prev_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(work_z.ptr));
+    defer _ = pfs.chdir(prev_z.ptr);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+
+    const code = if (comptime !is_windows) blk: {
+        const saved_stdout = std.c.dup(1);
+        try std.testing.expect(saved_stdout >= 0);
+        defer {
+            _ = std.c.dup2(saved_stdout, 1);
+            pfs.close(saved_stdout);
+        }
+        const devnull = pfs.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        try std.testing.expect(devnull >= 0);
+        defer pfs.close(devnull);
+        try std.testing.expect(std.c.dup2(devnull, 1) >= 0);
+        break :blk try runner.repl_headless.run(app, arena, "write a file", null, false, null);
+    } else unreachable;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(!try pathExists(a, target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+
+    const sdir = app.sessionDir() orelse return error.MissingSessionDir;
+    try std.testing.expect(std.mem.startsWith(u8, sdir, legacy.sessions_root));
+    const journal_text = try readFile(a, sdir, core.tool_observation_journal.FILE_NAME);
+    defer a.free(journal_text);
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}

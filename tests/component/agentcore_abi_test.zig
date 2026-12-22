@@ -36007,6 +36007,127 @@ test "L2 project_rules: ABI default state_root enforces real active bundle from 
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
+test "L2 project_rules 0.18.2 custom sessions-dir: ABI blocks Write by the active bundle beside the session when the explicit state_dir has none" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "isolated-home" });
+    const explicit_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "explicit-state" });
+    const custom_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "custom-sessions" });
+    const evidence_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" });
+    try core.util_fs.mkdirParents(isolated_home);
+    try core.util_fs.mkdirParents(explicit_state_dir);
+    try core.util_fs.mkdirParents(custom_sessions_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    const checker_z = try arena.dupeZ(u8, checker.path);
+    const sha_z = try arena.dupeZ(u8, &checker.sha256);
+    const home_z = try arena.dupeZ(u8, isolated_home);
+
+    var g_home = try EnvOverride.set("HOME", home_z.ptr);
+    defer g_home.restore();
+    var g_mc_home = try EnvOverride.clear("METACODES_HOME");
+    defer g_mc_home.restore();
+    var g_mc_sess = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer g_mc_sess.restore();
+    var g_metask_home = try EnvOverride.clear("METASK_HOME");
+    defer g_metask_home.restore();
+    var g_kpath = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    defer g_kpath.restore();
+    var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer g_ksha.restore();
+
+    const sid_text = "e595e595e595e595e5950041";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = custom_sessions_dir }, workspace, sid);
+    const rules_dir = try std.fs.path.join(arena, &.{ std.fs.path.dirname(expected_session_dir).?, "project-rules" });
+    try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ explicit_state_dir, hash[0..] });
+    try std.testing.expect(!pathExists(state_rules_dir));
+
+    const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-legacy-beside-session-blocked.txt" });
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "blocked-by-beside-session-rules\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    const write_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_abi_lw\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_abi_lw\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{ write_sse, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, explicit_state_dir, custom_sessions_dir, "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ENFORCE_PROJECT_RULES;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(rt, &create_cfg, &callbacks, &session, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "write beside the legacy session rules");
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expect(!pathExists(target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const journal_text = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ expected_session_dir, core.tool_observation_journal.FILE_NAME }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {
