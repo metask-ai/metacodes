@@ -502,10 +502,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 vec![Effect::RedrawNow]
             }
             Err(err) if err == super::goal::WAKEUP_HOLDS_LOOP => super::goal::held_by_wakeup(state),
-            Err(_) => {
-                state.loop_remaining = None;
-                Vec::new()
-            }
+            Err(err) => super::goal::stop_loop_after_failure(state, Some(&err)),
         },
         Ask::GoalRefresh { epoch } => {
             if epoch == state.session_epoch

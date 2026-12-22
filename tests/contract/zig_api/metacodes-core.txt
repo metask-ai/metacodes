@@ -916,6 +916,7 @@ metacodes-core.agent_session.AgentSession.session_start: i64 = 0
 metacodes-core.agent_session.AgentSession.abandoned_run_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.run_wait_sink: ?RunWaitSink = null
 metacodes-core.agent_session.AgentSession.run_refusal_notice: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.reported_rules_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.lean_prefetch: lean_trigger.Prefetcher = .{}
 metacodes-core.agent_session.AgentSession.session_zone: time_context.Zone = time_context.Zone.utc_unknown
 metacodes-core.agent_session.AgentSession.announcer: ?time_context.Announcer = null

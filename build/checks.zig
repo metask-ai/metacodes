@@ -22,6 +22,7 @@ pub const Outputs = struct {
     terminal_automation_test_cmd: *std.Build.Step.Run,
     http_answer_test_cmd: *std.Build.Step.Run,
     keep_server_open_test_cmd: *std.Build.Step.Run,
+    project_rules_gate_test_cmd: *std.Build.Step.Run,
     bench_consumer_contract_test_cmd: *std.Build.Step.Run,
     model_name_test_cmd: *std.Build.Step.Run,
     test_ids_check_cmd: *std.Build.Step.Run,
@@ -113,6 +114,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const keep_server_open_test_step = b.step("test:keep-server-open", "Test that every request in src that closes its own connection asks the server to keep it open");
     keep_server_open_test_step.dependOn(&keep_server_open_test_cmd.step);
     units_test_step.dependOn(&keep_server_open_test_cmd.step);
+    const project_rules_gate_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_project_rules_gate_discipline",
+        "-v",
+    });
+    const project_rules_gate_test_step = b.step("test:project-rules-gate", "Test that every child agent loop runs under the parent Run's project rule gate and every TUI Run asks for it");
+    project_rules_gate_test_step.dependOn(&project_rules_gate_test_cmd.step);
+    units_test_step.dependOn(&project_rules_gate_test_cmd.step);
     const bench_consumer_contract_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -319,6 +330,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .terminal_automation_test_cmd = terminal_automation_test_cmd,
         .http_answer_test_cmd = http_answer_test_cmd,
         .keep_server_open_test_cmd = keep_server_open_test_cmd,
+        .project_rules_gate_test_cmd = project_rules_gate_test_cmd,
         .bench_consumer_contract_test_cmd = bench_consumer_contract_test_cmd,
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,

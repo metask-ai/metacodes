@@ -243,7 +243,12 @@ object in `<state root>/config.json`:
   another project is refused); a later location with a different pointer is
   named in a one-line note and not enforced. A location that cannot be
   checked (permission or IO error) refuses the Run with
-  `ProjectRulesLookupUnavailable` and its path. When
+  `ProjectRulesLookupUnavailable` and its path; so does a parent of the
+  working directory whose `.git` cannot be checked while looking for the
+  repository root. `-p` writes the note and the path to stderr; the
+  interactive interface, `serve` and AgentCore hosts get the note as a
+  `notification` event, once per session for the same pair of locations,
+  and the path in the refused Run's error. When
   `require_state_root` is set and `state_root` is unavailable, lookup fails
   closed with `ProjectRulesStateRootUnavailable` and performs zero network
   requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`
@@ -255,6 +260,17 @@ object in `<state root>/config.json`:
   checks `collectEnvelopes()` first so an empty KG triggers zero requests and
   degrades gracefully on failure. Projects without active project rules perform
   zero network requests.
+- Every Run the TUI starts takes the project rules the same way, whatever
+  started it: a typed prompt, a Skill, `/init`, `/commit`, `/review`,
+  `/retry`, a `/goal` continuation or a scheduled prompt. Each waits for Lean
+  and is refused like a typed prompt; a `/goal` continuation that fails
+  stops the loop with the reason and leaves the goal active. Headless (`-p`)
+  refuses a Run before any request when the project has active rules and its
+  session directory cannot be opened, since the rule checks could not be
+  recorded. Two gaps remain for now: in the interactive interface a
+  `context: fork` Skill the user invokes directly is refused
+  (`ProjectRulesUnsupportedForIsolatedRun`) even when the project has no
+  active rules, and Teamwork (preview) seats run outside the project rules.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The TUI shows a transient single-line
   `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean

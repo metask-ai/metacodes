@@ -2770,7 +2770,13 @@ leaving every Host to rebuild them:
   recorded open, so the answer the refused Run took is dropped and a later
   `respond` (also after a restart) resumes the turn. A journal that cannot
   open still poisons. After a Run the bundle is re-attested and the Run's
-  operational observation is published beside the journal.
+  operational observation is published beside the journal. Every child loop
+  of a gated Run runs under the same gate and records into the same journal:
+  a Task, a TaskBatch child and a model-invoked `context: fork` Skill.
+  Detached work stays refused while the gate is loaded, so it never outlives
+  the Run's checks: `Task(run_in_background)`, a named teammate and
+  `TeamCreate` fail with `ProjectRulesRequireSynchronousAgent`, and
+  background `Bash` and `Monitor` with `ProjectRulesRequireSynchronousExecution`.
   `abandoned_run = .record_abandoned` closes a Run whose process died as
   abandoned and runs the next one, as the daemon does; the default,
   `fail_closed`, keeps the Session closed (`UnfinishedRun`).
