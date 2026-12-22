@@ -260,6 +260,14 @@ Offline management commands:
 - `metacodes lean remove`: remove installed Lean kernel files and installer
   leftovers while preserving `<state root>/project-rules/`.
 
+An installed kernel that no longer matches this build's pin (left by an
+upgrade, replaced by hand, or damaged; `lean status` and `doctor` report
+`corrupt` or `digest_mismatch`) is reinstalled the next time Lean is needed,
+through the same verified download and atomic publish, unless
+`auto_download` is false. A process older than its install (the install's
+`manifest.json` pins another kernel) never reinstalls its own kernel; its
+checks fail closed until it is restarted.
+
 In `metacodes doctor`, each Lean kernel check reports a `state` field. An
 absent Lean kernel (`not_installed`, `disabled_by_config`, or `downloading`) is
 not a failure and `metacodes doctor --strict` exits `0`. A missing, corrupt, or

@@ -81,8 +81,13 @@ own `install.sh --dev`.
 - **Repairs.** It repairs an install whose files no longer match its
   manifest.
 - **Running sessions.** Exit the sessions of the install first, or pass
-  `--ignore-running` (not on Windows). Restart them afterwards: their next
-  formal-kernel check fails closed.
+  `--ignore-running` (not on Windows). Restart them afterwards: until then
+  their Lean checks fail closed.
+- **Lean component.** An install that had the Lean kernel gets the new
+  version's (`--skip-lean` skips it); an install that never had it downloads
+  nothing. When that download fails, the update still succeeds and says how to
+  repair it: `metacodes lean install`, or `metacodes lean install --from
+  <archive>` offline.
 
 `--check` only reports (exit 3 when there is something to do), `--version
 X.Y.Z` picks a release, and `--json` prints the result. Downloads go through

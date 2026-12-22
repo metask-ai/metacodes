@@ -1006,10 +1006,17 @@ does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
 `metacodes update [--check] [--version X.Y.Z] [--release-base <url>]
-[--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
+[--allow-downgrade] [--no-sdk] [--ignore-running] [--skip-lean] [--json] [--verbose]` brings the install
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
 `--release-base` names another base for one run and is not recorded.
+- **Lean component:** an install that had the Lean kernel (bundled, as 0.18.2
+  ships it, or downloaded on demand) keeps it when it matches the new
+  version's pin and otherwise gets the new version's, unless `--skip-lean` or
+  `lean_kernel.auto_download: false`. A failed download is a `warning:` line
+  naming `metacodes lean install [--from <archive>]`; the update still exits 0.
+  An install that never had it makes no Lean request. `metacodes install
+  --upgrade` does the same and takes `--skip-lean` too.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
@@ -1032,8 +1039,13 @@ launcher, after refusing if another session still runs from that prefix; this
 install's TinyKG service is stopped first. It removes only the files the
 install's `manifest.json` (and an installed SDK's) lists, the install record,
 `.update/` and the folders that end up empty; anything else in the prefix is
-named and kept, with the prefix folder. A state root inside the prefix is
-removed with it; an outside state root is preserved. With an outside state
+named and kept, with the prefix folder. The on-demand Lean kernel, its
+sidecars, `install.lock`, `staging/`, `downloads/`, `retired-*` and `*.old`
+leftovers under `<prefix>/libexec/metacodes/` are removed too. A Lean kernel
+in a shared state root (`components/lean-kernel/`) is kept and named, with
+`run metacodes lean remove to remove shared Lean cache`. A state root inside the prefix is
+removed with it, except its `project-rules/`, which uninstall never deletes;
+an outside state root is preserved. With an outside state
 root, it also refuses while the old `<prefix>/state` still has files; move that
 state elsewhere or delete it first. On Windows it refuses while its current
 directory is inside the prefix, removes everything but its own executable and
