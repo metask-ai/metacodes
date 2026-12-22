@@ -559,10 +559,10 @@ Evidence expires after 90 days; expiration costs a full run.
 | Linux x86_64, macOS ARM64, Windows x86_64 | Full native suites, subject to scope rules in §2 | Native release suites and artifacts |
 | Linux ARM64 | No extra cross-stage leg | Native ARM64 release suite plus musl cross-stage check |
 | macOS x86_64 | No Intel cross-build | Native Intel release suite and executable baseline check |
-| Windows ARM64 GNU/MSVC | No cross-build | SDK cross-build and consumer link checks, required before drafting |
+| Windows ARM64 GNU/MSVC | No cross-build | SDK cross-build and consumer link checks for both ABIs; the MSVC SDK is packaged and then run on `windows-11-arm`; all required before drafting |
 
-Windows ARM64 is not a native runtime test or supported CLI release unit:
-there is no ARM64 Windows TinyKG bundle. Lightweight manifest and installer
+Windows ARM64 is an AgentCore target, not a CLI release unit, and the full
+suite does not run on it. Lightweight manifest and installer
 fixture tests stay in PR CI; they do not build every target. Formal release
 builds remain cold and tied to the release ref.
 

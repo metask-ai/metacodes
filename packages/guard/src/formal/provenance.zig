@@ -291,11 +291,27 @@ pub fn expectedHostOs() ?[]const u8 {
 }
 
 pub fn expectedHostArch() ?[]const u8 {
-    return switch (builtin.cpu.arch) {
+    return kernelBuildArch(builtin.os.tag, builtin.cpu.arch);
+}
+
+fn kernelBuildArch(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) ?[]const u8 {
+    return switch (arch) {
         .x86_64 => "x86_64",
-        .aarch64 => if (builtin.os.tag == .macos) "arm64" else "aarch64",
+        .aarch64 => switch (os) {
+            .macos => "arm64",
+            .windows => "x86_64",
+            else => "aarch64",
+        },
         else => null,
     };
+}
+
+test "Windows on ARM64 expects the x86_64 Lean kernel" {
+    try std.testing.expectEqualStrings("x86_64", kernelBuildArch(.windows, .aarch64).?);
+    try std.testing.expectEqualStrings("x86_64", kernelBuildArch(.windows, .x86_64).?);
+    try std.testing.expectEqualStrings("aarch64", kernelBuildArch(.linux, .aarch64).?);
+    try std.testing.expectEqualStrings("arm64", kernelBuildArch(.macos, .aarch64).?);
+    try std.testing.expect(kernelBuildArch(.linux, .riscv64) == null);
 }
 
 fn validUtcTimestamp(raw: []const u8) bool {

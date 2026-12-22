@@ -522,10 +522,12 @@ jobs:
         shell: cmd
         run: python scripts\verify_tinykg_binary.py && python scripts\verify_ripgrep_binary.py && python scripts\verify_busybox_binary.py
       # See build-posix: the Windows unit ships both Lean kernels too.
-      - name: Install pinned elan
+      - &install-windows-elan
+        name: Install pinned elan
         shell: bash
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernel and its pin
+      - &build-windows-kernel
+        name: Build the Lean kernel and its pin
         shell: cmd
         run: |
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" || exit /b 1
@@ -607,11 +609,13 @@ jobs:
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
         run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_PINS%
-      - name: Node-API headers
+      - &install-node-api-headers
+        name: Node-API headers
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
         run: call npm install --no-save --prefix "%RUNNER_TEMP%\node-api-headers" node-api-headers@1.9.0 && echo NODE_INCLUDE_DIR=%RUNNER_TEMP%\node-api-headers\node_modules\node-api-headers\include>> "%GITHUB_ENV%"
-      - name: Language packages (Python wheel, Node package)
+      - &package-windows-languages
+        name: Language packages (Python wheel, Node package)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
         run: python scripts\agentcore_release.py package-languages --sdk-prefix "%RUNNER_TEMP%\sdk" --dist "%RUNNER_TEMP%\dist" --node
@@ -646,16 +650,58 @@ jobs:
           version: 0.16.0
           use-cache: false
       # Compile and link consumers; never try to execute ARM64 code on X64.
-      # This is SDK coverage, not an ARM64 CLI release unit: TinyKG does not
-      # have an ARM64 Windows bundle. No unsupported unit is published.
+      # This is SDK coverage, not an ARM64 CLI release unit.
       - name: Windows ARM64 SDK compiles and links
         shell: cmd
         run: zig build agentcore:sdk-check -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe
 
+  build-windows-arm:
+    name: Release (Windows ARM64 SDK)
+    needs: release-source
+    if: needs.release-source.outputs.product != 'metacodes'
+    timeout-minutes: 90
+    runs-on: windows-latest
+    env:
+      RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - *setup-release-zig
+      - *install-windows-elan
+      - *build-windows-kernel
+      - *check-release-tree
+      - name: Archive (AgentCore SDK)
+        shell: cmd
+        run: zig build agentcore:archive -Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_PINS%
+      - *install-node-api-headers
+      - *package-windows-languages
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archives-Windows-ARM64
+          path: ${{ runner.temp }}\dist\*
+          if-no-files-found: error
+          retention-days: 7
+
+  test-windows-arm:
+    name: Release tests (Windows ARM64 SDK)
+    needs: [release-source, build-windows-arm]
+    timeout-minutes: 30
+    runs-on: windows-11-arm
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: archives-Windows-ARM64
+          path: ${{ runner.temp }}/dist
+      - name: The packaged SDK runs on Windows ARM64
+        shell: bash
+        run: scripts/ci_windows_sdk_archives.sh "$RUNNER_TEMP/dist"
+
   npm-stage:
     name: npm packages
-    needs: [release-source, build-posix, build-windows]
-    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' }}
+    needs: [release-source, build-posix, build-windows, build-windows-arm]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' && (needs.build-windows-arm.result == 'success' || needs.release-source.outputs.product == 'metacodes') }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
@@ -685,8 +731,8 @@ jobs:
 
   publish:
     name: Draft release
-    needs: [release-source, build-posix, test-macos-intel, build-windows, windows-arm-cross]
-    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.test-macos-intel.result == 'success' && needs.build-windows.result == 'success' && needs.windows-arm-cross.result == 'success' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
+    needs: [release-source, build-posix, test-macos-intel, build-windows, windows-arm-cross, test-windows-arm]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.test-macos-intel.result == 'success' && needs.build-windows.result == 'success' && needs.windows-arm-cross.result == 'success' && (needs.test-windows-arm.result == 'success' || needs.release-source.outputs.product == 'metacodes') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)) }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     # The only job that can write to the repository, and only through the
@@ -720,12 +766,12 @@ jobs:
           set -euo pipefail
           if [ "$RELEASE_PRODUCT" = agentcore ]; then
             prefix="metask-agentcore-${RELEASE_REF#agentcore-v}"
-            windows_unit=x86_64-windows-msvc.zip
+            windows_units="x86_64-windows-msvc.zip aarch64-windows-msvc.zip"
           else
             prefix="metacodes-$RELEASE_REF"
-            windows_unit=x86_64-windows-gnu.zip
+            windows_units=x86_64-windows-gnu.zip
           fi
-          units="x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz $windows_unit"
+          units="x86_64-linux-gnu.tar.gz aarch64-linux-gnu.tar.gz x86_64-macos.tar.gz aarch64-macos.tar.gz $windows_units"
           if [ "$RELEASE_PRODUCT" != agentcore ]; then
             units="$units x86_64-linux-gnu.tar.xz aarch64-linux-gnu.tar.xz x86_64-macos.tar.xz aarch64-macos.tar.xz"
           fi

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
-// Build the native addon for this platform and stage it with an AgentCore bundle:
+// Build the native addon for this platform, or on Windows for the bundle's
+// architecture, and stage it with an AgentCore bundle:
 //
 //   zig build agentcore:bundle -Dtarget=<target> -Doptimize=ReleaseSafe
 //   node sdk/node/scripts/build.js --bundle zig-out/agentcore/<resolved-target>
@@ -46,17 +47,30 @@ function hostApiHeader(source) {
   ].join('\n');
 }
 
+function addonTarget(manifest) {
+  if (!manifest) return { platform: process.platform, arch: process.arch };
+  const platform = { linux: 'linux', macos: 'darwin', windows: 'win32' }[manifest.target.os];
+  const arch = { aarch64: 'arm64', x86_64: 'x64' }[manifest.target.architecture];
+  if (platform !== process.platform || (platform !== 'win32' && arch !== process.arch)) {
+    throw new Error(`the bundle is for ${manifest.target.id}, which this ${process.platform}-${process.arch} host cannot build the addon for`);
+  }
+  return { platform, arch };
+}
+
 const bundle = argument('--bundle');
+let manifest = null;
+let addonFor = addonTarget(null);
 if (bundle) {
   const { verifyBundle } = require('./verify_bundle.js');
   try {
-    verifyBundle(bundle, { release: process.argv.includes('--release') });
+    manifest = verifyBundle(bundle, { release: process.argv.includes('--release') });
+    addonFor = addonTarget(manifest);
   } catch (error) {
     console.error(`metacodes: cannot package ${bundle}: ${error.message}`);
     process.exit(1);
   }
 }
-const out = path.resolve(argument('--out') || path.join(here, 'prebuilds', `${process.platform}-${process.arch}`));
+const out = path.resolve(argument('--out') || path.join(here, 'prebuilds', `${addonFor.platform}-${addonFor.arch}`));
 const zig = process.env.ZIG || 'zig';
 const nodeInclude = process.env.NODE_INCLUDE_DIR || path.join(path.dirname(process.execPath), '..', 'include', 'node');
 if (!fs.existsSync(path.join(nodeInclude, 'node_api.h'))) {
@@ -78,7 +92,8 @@ let generated = null;
 if (process.platform === 'win32') {
   generated = fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-addon-'));
   fs.writeFileSync(path.join(generated, 'host_api.h'), hostApiHeader(fs.readFileSync(addon, 'utf8')));
-  args.push('-target', 'native-windows-msvc', '-I', generated);
+  args.push('-target', addonFor.arch === process.arch ? 'native-windows-msvc' : `${manifest.target.architecture}-windows-msvc`, '-I', generated);
+  if (addonFor.arch === 'arm64') args.push('-fdata-sections');
 } else {
   args.push('-fPIC', '-pthread');
   if (process.platform === 'darwin') args.push('-Wl,-undefined,dynamic_lookup');
@@ -93,7 +108,6 @@ for (const name of ['addon.lib', 'metacodes.lib', 'metacodes.pdb']) fs.rmSync(pa
 fs.copyFileSync(path.join(repo, 'LICENSE'), path.join(out, 'metacodes-LICENSE'));
 
 if (bundle) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json'), 'utf8'));
   const library = path.join(bundle, manifest.shared_library.path);
   fs.copyFileSync(library, path.join(out, path.basename(library)));
   const bin = path.join(bundle, 'bin');

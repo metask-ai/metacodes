@@ -937,6 +937,12 @@ fn addLeanSourceInputs(b: *std.Build, run: *std.Build.Step.Run) void {
     }
 }
 
+fn leanKernelRunsOn(target: std.Target, host: std.Target) bool {
+    if (target.os.tag != host.os.tag) return false;
+    if (target.cpu.arch == host.cpu.arch) return true;
+    return target.os.tag == .windows and target.cpu.arch == .aarch64 and host.cpu.arch == .x86_64;
+}
+
 /// Builds both kernels with their own scripts (axiom audit + native smoke +
 /// provenance sidecar) into cached outputs and installs them, sidecars
 /// included, at `<prefix>/libexec/metacodes` — the layout the executable
@@ -953,7 +959,7 @@ fn stageLeanKernels(
         return .{ .unavailable_reason = "disabled by -Dlean-kernels=off" };
     }
     const host = b.graph.host.result;
-    const unavailable: ?[]const u8 = if (target.result.os.tag != host.os.tag or target.result.cpu.arch != host.cpu.arch)
+    const unavailable: ?[]const u8 = if (!leanKernelRunsOn(target.result, host))
         "Lean kernels are native host executables; this build targets another platform"
     else if (findLake(b) == null)
         "no Lean toolchain: set LAKE, put lake on PATH, or install elan (~/.elan/bin/lake)"

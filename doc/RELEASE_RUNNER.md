@@ -24,7 +24,7 @@ job.
 
 | Property | Value |
 |---|---|
-| Runners | `ubuntu-latest` (x86_64 Linux), `ubuntu-24.04-arm` (aarch64 Linux), `macos-latest` (aarch64 macOS), `macos-15-intel` (x86_64 macOS), `windows-latest`. Each unit builds on its native target. Intel macOS uses a second native runner for the full test suite. `publish` runs on `ubuntu-latest`. |
+| Runners | `ubuntu-latest` (x86_64 Linux), `ubuntu-24.04-arm` (aarch64 Linux), `macos-latest` (aarch64 macOS), `macos-15-intel` (x86_64 macOS), `windows-latest`, `windows-11-arm` (runs the ARM64 Windows SDK that `windows-latest` cross-builds). Each unit builds on its native target. Intel macOS uses a second native runner for the full test suite. `publish` runs on `ubuntu-latest`. |
 | CLI target | An explicit Zig target per unit, never the runner's own: `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`, `aarch64-macos.13.0`, `x86_64-macos.13.0`, `x86_64-windows-gnu` (`cli_target` in the matrix, passed to `release:verify` and `release:archive`). It means the baseline CPU and the oldest glibc or macOS the unit supports; `scripts/check_binary_baseline.py` fails a unit whose executable needs more |
 | Trigger | `workflow_dispatch`, inputs `tag` (bare `X.Y.Z` for the stable channel, a branch or full 40-hex commit SHA for `0.x.y-dev` pre-releases; `actions/checkout` rejects short SHAs) and `dry_run` (default `true`: build, verify, archive and upload artifacts, no draft); a bare `X.Y.Z` tag push; and a nightly `schedule` (17:00 UTC) that rehearses the pre channel on `main` and never reaches `publish` |
 | Toolchain | Zig 0.16.0 from `mlugg/setup-zig` (no cache); the images' Python and Rust stable (`cargo`); for the test suite's Glob and Grep tests the image's `rg`, or where the image has none (the arm64 Linux runner) the vendored, attested binary the unit ships (`stage_ripgrep_binary.py`); `bindgen` 0.72.1 installed by `cargo install bindgen-cli --locked` in the job for the AgentCore gate's bindings-regen check; PyYAML from `requirements-dev.txt`; elan 4.2.4 from its pinned release asset (`scripts/ci/install-elan.sh`, Git Bash on Windows) and the Lean toolchain `control-plane/lean/lean-toolchain` names, to build both kernels the unit ships (`zig build kernels:stage`, then `scripts/kernel_pins.py`) |
@@ -93,8 +93,11 @@ data; the check fails unless every such range came back as data. The macOS
 `release` leg of `ci.yml` checks only the native ARM64 target on PRs. Intel
 macOS and ARM64 Linux run their full suites natively at release time; the
 release-only Windows ARM64 GNU/MSVC job cross-builds and link-checks SDK
-consumers and must pass before drafting. It does not execute ARM64 code or
-publish an ARM64 Windows CLI unit. Every native unit (Linux, macOS and
+consumers and must pass before drafting. `build-windows-arm` cross-builds the
+AgentCore SDK archive, wheel and Node package for `aarch64-windows-msvc`, and
+`test-windows-arm` runs them on `windows-11-arm`
+(`scripts/ci_windows_sdk_archives.sh`). Neither publishes an ARM64 Windows CLI
+unit. Every native unit (Linux, macOS and
 Windows) installs its own archive with `scripts/install.sh` or
 `scripts/install.ps1` and runs `bin/metacodes doctor --strict`, then starts
 the installed `bin/metacodes --version`: the job fails unless it exits 0
