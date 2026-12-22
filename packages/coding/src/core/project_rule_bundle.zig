@@ -16,6 +16,7 @@ const evaluation = @import("rule_evaluation.zig");
 const build_bundle = @import("rule_build_bundle.zig");
 const spec_mod = @import("metacodes-guard").core.project_rule_spec;
 const kernel = @import("metacodes-guard").formal.project_harness_runtime;
+const lean_trigger = @import("../formal/lean_trigger.zig");
 
 pub const BUNDLE_SCHEMA = "metacodes-project-rule-bundle-v2";
 pub const ACTIVE_SCHEMA = "metacodes-project-rule-active-v2";
@@ -132,6 +133,46 @@ const OptionalActive = union(enum) {
     missing,
     loaded: LoadedActive,
 };
+
+pub const PromoteEnsuringKernelInput = struct {
+    evidence_dir: []const u8,
+    evaluation_dir: ?[]const u8 = null,
+    project_rules_dir: []const u8,
+    candidate_id: [64]u8,
+    project_sha256: [64]u8,
+    shadow_receipt_id: [64]u8,
+    promoter_sha256: [64]u8,
+    trusted_build_files: build_bundle.TrustedFiles,
+    abort: ?*const @import("metacodes-base").util.abort.AbortSignal = null,
+};
+
+pub fn promoteEnsuringKernel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    input: PromoteEnsuringKernelInput,
+    lean_opts: lean_trigger.EnsureOptions,
+) !PromoteResult {
+    var opts = lean_opts;
+    if (opts.abort == null) opts.abort = input.abort;
+    _ = try lean_trigger.ensureProjectKernel(allocator, io, opts);
+    const config = switch (kernel.loadConfig()) {
+        .configured => |value| value,
+        .missing => return error.ProjectKernelConfigurationMissing,
+        .invalid => return error.ProjectKernelConfigurationInvalid,
+    };
+    return promote(allocator, .{
+        .evidence_dir = input.evidence_dir,
+        .evaluation_dir = input.evaluation_dir,
+        .project_rules_dir = input.project_rules_dir,
+        .candidate_id = input.candidate_id,
+        .project_sha256 = input.project_sha256,
+        .shadow_receipt_id = input.shadow_receipt_id,
+        .promoter_sha256 = input.promoter_sha256,
+        .trusted_build_files = input.trusted_build_files,
+        .config = config,
+        .abort = input.abort,
+    });
+}
 
 pub fn promote(allocator: std.mem.Allocator, input: PromoteInput) !PromoteResult {
     try validatePromoteInput(input);
@@ -962,4 +1003,43 @@ test "active promotion lease serializes the whole state-dependent transition" {
     first.deinit();
     var after_release = try ActiveLease.acquire(root);
     after_release.deinit();
+}
+
+test "promoteEnsuringKernel fails closed when auto_download is disabled" {
+    const ppaths = @import("platform").paths;
+    const lean_config = @import("../formal/lean_config.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const res = promoteEnsuringKernel(std.testing.allocator, std.testing.io, .{
+        .evidence_dir = root,
+        .project_rules_dir = root,
+        .candidate_id = ZERO_SHA,
+        .project_sha256 = ZERO_SHA,
+        .shadow_receipt_id = ZERO_SHA,
+        .promoter_sha256 = ZERO_SHA,
+        .trusted_build_files = .{
+            .toolchain_path = root,
+            .sdk_source_path = root,
+            .sdk_olean_path = root,
+        },
+    }, .{
+        .prefix_dir = root,
+        .state_root = root,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    try std.testing.expectError(error.AutoDownloadDisabled, res);
 }

@@ -32,6 +32,8 @@ const protocol = @import("../tools/project_rule_gate.zig");
 const provider_mod = @import("metacodes-ai").api.provider;
 const activation_mod = @import("project_rule_activation.zig");
 const transcript_mod = @import("transcript.zig");
+const lean_trigger = @import("../formal/lean_trigger.zig");
+const platform_signal = @import("platform").signal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const log = @import("metacodes-base").util.log;
 
@@ -420,18 +422,68 @@ pub fn loadProvisionalGate(
     base: ?*const bundle_mod.LoadedActive,
     project_root: []const u8,
     session_dir: []const u8,
+    state_root: ?[]const u8,
     abort: ?*const AbortSignal,
     observation_sink: ?observation.Sink,
 ) ?*ProvisionalGate {
+    return loadProvisionalGateWithLeanOptions(
+        allocator,
+        kg,
+        base,
+        project_root,
+        session_dir,
+        state_root,
+        abort,
+        observation_sink,
+        null,
+    );
+}
+
+pub fn loadProvisionalGateWithLeanOptions(
+    allocator: std.mem.Allocator,
+    kg: *kg_client_mod.KgClient,
+    base: ?*const bundle_mod.LoadedActive,
+    project_root: []const u8,
+    session_dir: []const u8,
+    state_root: ?[]const u8,
+    abort: ?*const AbortSignal,
+    observation_sink: ?observation.Sink,
+    lean_opts_override: ?lean_trigger.EnsureOptions,
+) ?*ProvisionalGate {
     if (observation_sink == null) return null;
-    const config = switch (kernel.loadConfig()) {
-        .configured => |value| value,
-        else => return null, // 无 kernel 身份 = 无法裁决 = 不装临时规则
-    };
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const envelopes = collectEnvelopes(arena.allocator(), kg) catch return null;
     if (envelopes.len == 0) return null;
+    const config = switch (kernel.loadConfig()) {
+        .configured => |value| value,
+        .invalid => return null,
+        .missing => blk: {
+            const explicit_state: []const u8 = if (state_root) |sr| sr else "";
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var opts = lean_opts_override orelse lean_trigger.EnsureOptions{
+                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                .state_root = explicit_state,
+                .abort = abort,
+            };
+            if (opts.state_root.len == 0) opts.state_root = explicit_state;
+            if (opts.state_root.len == 0) {
+                log.warn("self-evolution", "state_root unavailable for provisional gate lean download", .{});
+                return null;
+            }
+            if (opts.abort == null) opts.abort = abort;
+            var threaded = platform_signal.threadedIo(allocator, .{});
+            defer threaded.deinit();
+            _ = lean_trigger.ensureProjectKernel(allocator, threaded.io(), opts) catch |err| {
+                log.warn("self-evolution", "lean kernel unavailable for provisional gate: {s}", .{@errorName(err)});
+                return null;
+            };
+            break :blk switch (kernel.loadConfig()) {
+                .configured => |value| value,
+                else => return null,
+            };
+        },
+    };
     const project_sha = if (base) |b| b.project_sha256 else bundle_mod.projectIdentity(project_root);
     const active = buildMergedActive(
         allocator,
@@ -728,6 +780,7 @@ pub const EndOfRunDeps = struct {
     session_dir: []const u8,
     project_root: []const u8,
     state_root: ?[]const u8 = null,
+    lean_opts_override: ?lean_trigger.EnsureOptions = null,
     provider: provider_mod.Provider,
     /// actor provider 的身份串(base_url+model 即可);author 身份由它
     /// 加角色后缀派生——这是防同角色误配的辨识,不是端点来源证明。
@@ -850,7 +903,30 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     var source = evolution.KgClientSource.init(deps.kg);
     const kernel_config: ?kernel.Config = switch (kernel.loadConfig()) {
         .configured => |value| value,
-        else => null,
+        .invalid => null,
+        .missing => blk: {
+            if (!bundle_mod.hasActive(rules_dir)) break :blk null;
+            const explicit_state: []const u8 = if (deps.state_root) |sr| sr else "";
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var opts = deps.lean_opts_override orelse lean_trigger.EnsureOptions{
+                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                .state_root = explicit_state,
+                .abort = deps.abort,
+            };
+            if (opts.state_root.len == 0) opts.state_root = explicit_state;
+            if (opts.state_root.len == 0) break :blk null;
+            if (opts.abort == null) opts.abort = deps.abort;
+            var threaded = platform_signal.threadedIo(allocator, .{});
+            defer threaded.deinit();
+            _ = lean_trigger.ensureForResolvedRules(allocator, threaded.io(), rules_dir, opts) catch |err| {
+                log.warn("self-evolution", "lean kernel unavailable for endOfRun: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+            break :blk switch (kernel.loadConfig()) {
+                .configured => |value| value,
+                else => null,
+            };
+        },
     };
 
     // 防泄漏框架的臂内实例化:生成窗 = 本 Run 的认证 journal 区间

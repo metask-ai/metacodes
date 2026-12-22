@@ -292,9 +292,15 @@ fn buildRequest(arena: std.mem.Allocator, options: Options) !types.Request {
     if (conversation.compact_summary) |summary| if (summary.len != 0) {
         const content = try arena.alloc(ai.ApiContent, 1);
         content[0] = .{ .text = summary };
-        try request.messages.append(arena, .{ .role = .assistant, .content = content });
+        try request.messages.append(arena, .{ .role = .user, .content = content });
     };
-    for (conversation.activeMessages()) |item| try appendHistoryMessage(&request.messages, arena, item);
+    const active = conversation.activeMessages();
+    if (request.messages.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
+        const content = try arena.alloc(ai.ApiContent, 1);
+        content[0] = .{ .text = "[Earlier conversation history was compacted.]" };
+        try request.messages.append(arena, .{ .role = .user, .content = content });
+    }
+    for (active) |item| try appendHistoryMessage(&request.messages, arena, item);
     for (options.tools) |tool| {
         try request.tools.append(arena, .{ .name = tool.name, .description = tool.description, .input_schema = tool.input_schema });
     }
