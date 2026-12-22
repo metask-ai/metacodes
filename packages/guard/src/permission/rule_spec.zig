@@ -28,6 +28,7 @@ const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路
 const pfs = @import("platform").fs;
 const mcp_naming = @import("../mcp/naming.zig");
 const path_mod = @import("metacodes-base").util.path;
+const path_fold = @import("path_fold.zig");
 
 const host_windows = @import("builtin").os.tag == .windows;
 
@@ -246,7 +247,8 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
     };
 
     const fold = mode != .allow or host_windows;
-    const orig_match = matchesPathCandidate(gpa, pp, mctx, file_path, fold) catch return fail_closed;
+    const names = mode != .allow;
+    const orig_match = matchesPathCandidate(gpa, pp, mctx, file_path, fold, names) catch return fail_closed;
     switch (mode) {
         .allow => if (!orig_match) return false,
         .deny, .ask => if (orig_match) return true,
@@ -265,7 +267,7 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
     const direct_match = if (std.mem.eql(u8, phys, file_path))
         orig_match
     else
-        matchesPathCandidate(gpa, pp, mctx, phys, fold) catch return fail_closed;
+        matchesPathCandidate(gpa, pp, mctx, phys, fold, names) catch return fail_closed;
     if (direct_match) return true;
 
     return matchesPhysicalAnchor(gpa, pp, mctx, file_path, phys, mode, fold) catch return fail_closed;
@@ -277,12 +279,45 @@ fn matchesPathCandidate(
     mctx: *const MatchContext,
     file_path: []const u8,
     fold: bool,
+    names: bool,
+) error{OutOfMemory}!bool {
+    if (try matchesPathSpellings(gpa, pp, mctx, file_path, fold)) return true;
+    if (!names or !hasNonAscii(&.{ file_path, pp.glob, mctx.cwd, mctx.project_root, mctx.home })) return false;
+    const path_key = try path_fold.keyAlloc(gpa, file_path);
+    defer gpa.free(path_key);
+    const glob_key = try path_fold.keyAlloc(gpa, pp.glob);
+    defer gpa.free(glob_key);
+    const cwd_key = try path_fold.keyAlloc(gpa, mctx.cwd);
+    defer gpa.free(cwd_key);
+    const project_key = try path_fold.keyAlloc(gpa, mctx.project_root);
+    defer gpa.free(project_key);
+    const home_key = try path_fold.keyAlloc(gpa, mctx.home);
+    defer gpa.free(home_key);
+    var keyed_mctx = mctx.*;
+    keyed_mctx.cwd = cwd_key;
+    keyed_mctx.project_root = project_key;
+    keyed_mctx.home = home_key;
+    const keyed_pp = PathPattern{ .anchor = pp.anchor, .glob = glob_key };
+    return matchesPathSpellings(gpa, keyed_pp, &keyed_mctx, path_key, fold);
+}
+
+fn matchesPathSpellings(
+    gpa: std.mem.Allocator,
+    pp: PathPattern,
+    mctx: *const MatchContext,
+    file_path: []const u8,
+    fold: bool,
 ) error{OutOfMemory}!bool {
     if (matchesPathPattern(pp, mctx, file_path, fold)) return true;
     if (!fold) return false;
     const opened = (try openedSpelling(gpa, file_path)) orelse return false;
     defer gpa.free(opened);
     return matchesPathPattern(pp, mctx, opened, fold);
+}
+
+fn hasNonAscii(parts: []const []const u8) bool {
+    for (parts) |part| if (!path_fold.isAscii(part)) return true;
+    return false;
 }
 
 fn matchesPhysicalAnchor(
@@ -314,7 +349,7 @@ fn matchesPhysicalAnchor(
         .home => phys_mctx.home = anchor_norm,
         .absolute => unreachable,
     }
-    return matchesPathCandidate(gpa, pp, &phys_mctx, phys, fold);
+    return matchesPathCandidate(gpa, pp, &phys_mctx, phys, fold, mode != .allow);
 }
 
 const AbsolutePrefixSplit = struct {
@@ -382,7 +417,7 @@ fn matchesPhysicalAbsoluteAnchor(
     const prefix_norm = normalizeLexical(&phys_norm_buf, prefix_phys) orelse return false;
     if (std.mem.eql(u8, prefix_norm, literal_norm)) return false;
 
-    return matchesUnderPrefixCandidate(gpa, phys, prefix_norm, split.rem_glob, folding);
+    return matchesUnderPrefixCandidate(gpa, phys, prefix_norm, split.rem_glob, folding, mode != .allow);
 }
 
 fn matchesAbsoluteUnderTrustedRoot(
@@ -417,10 +452,29 @@ fn matchesAbsoluteUnderTrustedRoot(
     var rewritten_buf: [std.fs.max_path_bytes]u8 = undefined;
     const rewritten_norm = normalizeLexical(&rewritten_buf, rewritten_raw) orelse return false;
 
-    return matchesUnderPrefixCandidate(gpa, phys, rewritten_norm, rem_glob, folding);
+    return matchesUnderPrefixCandidate(gpa, phys, rewritten_norm, rem_glob, folding, false);
 }
 
 fn matchesUnderPrefixCandidate(
+    gpa: std.mem.Allocator,
+    phys: []const u8,
+    base: []const u8,
+    rem_glob: []const u8,
+    folding: bool,
+    names: bool,
+) error{OutOfMemory}!bool {
+    if (try matchesUnderPrefixSpellings(gpa, phys, base, rem_glob, folding)) return true;
+    if (!names or !hasNonAscii(&.{ phys, base, rem_glob })) return false;
+    const phys_key = try path_fold.keyAlloc(gpa, phys);
+    defer gpa.free(phys_key);
+    const base_key = try path_fold.keyAlloc(gpa, base);
+    defer gpa.free(base_key);
+    const glob_key = try path_fold.keyAlloc(gpa, rem_glob);
+    defer gpa.free(glob_key);
+    return matchesUnderPrefixSpellings(gpa, phys_key, base_key, glob_key, folding);
+}
+
+fn matchesUnderPrefixSpellings(
     gpa: std.mem.Allocator,
     phys: []const u8,
     base: []const u8,

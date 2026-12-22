@@ -41,6 +41,7 @@ const std = @import("std");
 const Decision = @import("decision.zig").Decision;
 const util_json = @import("metacodes-base").util.json;
 const rule_spec = @import("rule_spec.zig");
+const path_fold = @import("path_fold.zig");
 const bash_parser = @import("bash_parser.zig");
 
 pub const Rule = struct {
@@ -157,7 +158,13 @@ pub const RuleSet = struct {
         const fold = decision != .allow or host_windows;
         const canon = canonicalizeForGlob(self.allocator, path_raw, fold);
         defer if (canon.owned) |o| self.allocator.free(o);
-        return globMatchFolded(pattern, canon.path, fold);
+        if (globMatchFolded(pattern, canon.path, fold)) return true;
+        if (decision == .allow or (path_fold.isAscii(pattern) and path_fold.isAscii(canon.path))) return false;
+        const pattern_key = path_fold.keyAlloc(self.allocator, pattern) catch return true;
+        defer self.allocator.free(pattern_key);
+        const path_key = path_fold.keyAlloc(self.allocator, canon.path) catch return true;
+        defer self.allocator.free(path_key);
+        return globMatchFolded(pattern_key, path_key, fold);
     }
 };
 

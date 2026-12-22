@@ -55,6 +55,7 @@ pub const permission = struct {
     pub const lent = @import("permission/lent.zig");
     pub const loader = @import("permission/loader.zig");
     pub const mode = @import("permission/mode.zig");
+    pub const path_fold = @import("permission/path_fold.zig");
     pub const powershell_readonly = @import("permission/powershell_readonly.zig");
     pub const prompt = @import("permission/prompt.zig");
     pub const rule = @import("permission/rule.zig");

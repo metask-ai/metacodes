@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const rule_spec = @import("rule_spec.zig");
+const path_fold = @import("path_fold.zig");
 const mode_mod = @import("mode.zig");
 
 // ============================================================================
@@ -400,48 +401,7 @@ fn segmentNames(segment: []const u8, name: []const u8) bool {
 fn openedNameMatches(segment: []const u8, name: []const u8) bool {
     const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
     const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
-    var index: usize = 0;
-    var matched: usize = 0;
-    while (index < opened.len) {
-        const folded = foldedLetters(opened[index..]);
-        if (folded.ascii.len > name.len - matched) return false;
-        for (folded.ascii, name[matched..][0..folded.ascii.len]) |got, expected| {
-            if (got != std.ascii.toLower(expected)) return false;
-        }
-        matched += folded.ascii.len;
-        index += folded.len;
-    }
-    return matched == name.len;
-}
-
-const FoldedLetters = struct { ascii: []const u8, len: usize };
-
-const lowered_bytes: [256]u8 = blk: {
-    var table: [256]u8 = undefined;
-    for (&table, 0..) |*byte, value| byte.* = std.ascii.toLower(@intCast(value));
-    break :blk table;
-};
-
-fn foldedLetters(rest: []const u8) FoldedLetters {
-    const lookalikes = [_]struct { utf8: []const u8, ascii: []const u8 }{
-        .{ .utf8 = "\u{130}", .ascii = "i" },
-        .{ .utf8 = "\u{131}", .ascii = "i" },
-        .{ .utf8 = "\u{17F}", .ascii = "s" },
-        .{ .utf8 = "\u{212A}", .ascii = "k" },
-        .{ .utf8 = "\u{DF}", .ascii = "ss" },
-        .{ .utf8 = "\u{1E9E}", .ascii = "ss" },
-        .{ .utf8 = "\u{FB00}", .ascii = "ff" },
-        .{ .utf8 = "\u{FB01}", .ascii = "fi" },
-        .{ .utf8 = "\u{FB02}", .ascii = "fl" },
-        .{ .utf8 = "\u{FB03}", .ascii = "ffi" },
-        .{ .utf8 = "\u{FB04}", .ascii = "ffl" },
-        .{ .utf8 = "\u{FB05}", .ascii = "st" },
-        .{ .utf8 = "\u{FB06}", .ascii = "st" },
-    };
-    for (lookalikes) |lookalike| {
-        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .ascii = lookalike.ascii, .len = lookalike.utf8.len };
-    }
-    return .{ .ascii = lowered_bytes[rest[0]..][0..1], .len = 1 };
+    return path_fold.eqlFolded(opened, name);
 }
 
 // ============================================================================
