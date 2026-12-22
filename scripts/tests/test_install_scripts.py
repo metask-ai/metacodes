@@ -1336,20 +1336,30 @@ class InstallPs1Test(unittest.TestCase):
                 self.assertEqual(answer, str(older))
 
 
-    @unittest.skipUnless(os.name == "posix", "the stand-in units are shell scripts")
     def test_install_ps1_stops_when_the_units_help_crashes_or_prints_nothing_and_accepts_an_older_unit(self):
         text = INSTALL_PS1.read_text(encoding="utf-8")
         match = re.search(r"^function Get-UnitHelp\(.*?^\}$", text, re.S | re.M)
         self.assertIsNotNone(match)
+        if os.name == "nt":
+            suffix = ".cmd"
+            bodies = (
+                ("failure", "@echo oops 1>&2\r\n@exit /b 3\r\n"),
+                ("empty", "@exit /b 0\r\n"),
+                ("older", "@echo usage: metacodes install --prefix ^<dir^> [--upgrade] [--allow-downgrade]\r\n@exit /b 0\r\n"),
+            )
+        else:
+            suffix = ""
+            bodies = (
+                ("crash", "#!/bin/sh\nkill -SEGV $$\n"),
+                ("failure", "#!/bin/sh\necho oops >&2\nexit 3\n"),
+                ("empty", "#!/bin/sh\nexit 0\n"),
+                ("older", "#!/bin/sh\necho 'usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]'\nexit 0\n"),
+            )
         with tempfile.TemporaryDirectory() as directory:
             units = {}
-            for name, body in (
-                ("crash", "kill -SEGV $$\n"),
-                ("empty", "exit 0\n"),
-                ("older", "echo 'usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]'\nexit 0\n"),
-            ):
-                exe = Path(directory) / name
-                exe.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            for name, body in bodies:
+                exe = Path(directory) / (name + suffix)
+                exe.write_text(body, encoding="utf-8")
                 exe.chmod(0o755)
                 units[name] = exe
             script = match.group(0) + "\n" + "".join(
@@ -1369,10 +1379,11 @@ class InstallPs1Test(unittest.TestCase):
             )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         lines = {line.split(":", 1)[0]: line for line in completed.stdout.splitlines() if ":" in line}
-        for name in ("crash", "empty"):
+        for name in [name for name, _ in bodies if name != "older"]:
             self.assertIn("cannot run on this machine", lines[name])
             self.assertIn("nothing was changed", lines[name])
         self.assertIn("exit 0 with no output", lines["empty"])
+        self.assertIn("exit code 3", lines["failure"])
         self.assertEqual(lines["older"], "older: ok True")
 
 
