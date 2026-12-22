@@ -11,6 +11,7 @@ use metacodes_tui::app::Event;
 use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::CompactOutcome;
 use metacodes_tui::kernel::CompactReport;
+use metacodes_tui::kernel::Slot;
 use metacodes_tui::transcript::CellKind;
 
 const CHAT: &str = "user hello there\nassistant first answer\nend\n";
@@ -52,8 +53,42 @@ fn compacted() -> CompactReport {
     }
 }
 
+const OFFERS: &str = r#"{"offers":[
+{"offer_id":"o1","offer_revision":3,"provider":"openrouter","channel":"main","model":"google/gemini-3","display_name":"Gemini 3","protocol":"openai_chat","region":"main","limits":{"context_window":200000},"controls":[]},
+{"offer_id":"o2","offer_revision":3,"provider":"openrouter","channel":"main","model":"deepseek/v4","display_name":"DeepSeek V4","protocol":"openai_chat","region":"main","limits":{"context_window":200000},"controls":[]}]}"#;
+
+const SKILL_LIST: &str = r#"{"schema":"metask.skill-catalog/v1","health":"healthy","skills":[{"invocation_name":"tidy","description":"Tidies files","source":{"source_scope":"workspace"},"user_invocable":true},{"invocation_name":"release","description":"Cuts a release","source":{"source_scope":"user"},"user_invocable":true}],"issues":[]}"#;
+
+fn last_text(d: &Driver) -> String {
+    d.state.transcript.cells().last().unwrap().text.clone()
+}
+
+fn json_calls(d: &Driver, slot: Slot) -> Vec<String> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(s, request) if *s == slot => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn override_writes(d: &Driver) -> Vec<serde_json::Value> {
+    json_calls(d, Slot::SkillOverrides)
+        .iter()
+        .filter_map(|request| {
+            let v: serde_json::Value = serde_json::from_str(request).unwrap();
+            v["changes"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+                .then(|| v["changes"].clone())
+        })
+        .collect()
+}
+
 fn held_compaction() -> Driver {
-    let mut d = Driver::new(CHAT, 80, 24, Path::new("/work/project"));
+    let mut d = Driver::new(CHAT, 100, 30, Path::new("/work/project"));
     send(&mut d, "hello there");
     d.advance(3);
     assert!(!d.state.is_generating(), "{}", screen(&d));
@@ -172,4 +207,98 @@ fn a_failed_compaction_names_the_reason_and_keeps_the_history() {
         d.kernel.inputs[sent.len()..],
         ["after the failure".to_string()]
     );
+}
+
+#[test]
+fn effort_set_during_compaction_applies_and_the_queued_message_follows() {
+    let mut d = held_compaction();
+    d.kernel
+        .json
+        .insert(Slot::SetReasoningEffort, Ok("{}".into()));
+    let sent = d.kernel.inputs.clone();
+    send(&mut d, "/effort high");
+    assert_eq!(
+        last_text(&d),
+        "→ reasoning effort high once this reply finishes"
+    );
+    send(&mut d, "after the effort");
+    assert!(json_calls(&d, Slot::SetReasoningEffort).is_empty());
+    assert_eq!(d.kernel.inputs, sent);
+    d.kernel.release_compact();
+    d.event(Event::Tick);
+    assert_eq!(
+        json_calls(&d, Slot::SetReasoningEffort),
+        vec![r#"{"reasoning_effort":"high"}"#.to_string()]
+    );
+    assert_eq!(d.state.effort.as_deref(), Some("high"));
+    assert!(d.state.pending_effort.is_none());
+    assert_eq!(d.kernel.inputs[..sent.len()], sent[..]);
+    assert_eq!(
+        d.kernel.inputs[sent.len()..],
+        ["after the effort".to_string()]
+    );
+    assert!(d.state.queued.is_empty());
+}
+
+#[test]
+fn a_model_chosen_during_compaction_is_committed_when_it_ends() {
+    let mut d = held_compaction();
+    d.kernel.offers = Some(OFFERS.into());
+    d.kernel.offer_in_use = Some("o1".into());
+    d.state.offer_in_use = Some("o1".into());
+    send(&mut d, "/model");
+    assert!(d.state.picker.is_some());
+    d.event(Event::Paste("deep".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.picker.is_none());
+    assert!(d.state.is_compacting());
+    assert!(d.kernel.selections.is_empty());
+    assert_eq!(last_text(&d), "→ DeepSeek V4 once this reply finishes");
+    d.kernel.release_compact();
+    d.event(Event::Tick);
+    assert_eq!(d.kernel.selections.len(), 1);
+    assert_eq!(d.kernel.selections[0].offer_id, "o2");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o2"));
+}
+
+#[test]
+fn skill_changes_made_during_compaction_are_saved_when_it_ends() {
+    let mut d = held_compaction();
+    d.kernel
+        .json
+        .insert(Slot::SkillCatalog, Ok(SKILL_LIST.into()));
+    d.kernel.json.insert(
+        Slot::SkillOverrides,
+        Ok(r#"{"settings_path":"/work/project/.claude/settings.local.json","states":[{"name":"tidy","state":"on"},{"name":"release","state":"on"}]}"#.into()),
+    );
+    send(&mut d, "/skills");
+    assert!(d.state.skills_dialog.is_some());
+    d.event(key(KeyCode::Enter));
+    d.event(key(KeyCode::Esc));
+    assert!(d.state.skills_dialog.is_none());
+    assert!(d.state.is_compacting());
+    assert!(override_writes(&d).is_empty());
+    assert_eq!(last_text(&d), "→ 1 skill override once this reply finishes");
+    d.kernel.release_compact();
+    d.event(Event::Tick);
+    assert_eq!(
+        override_writes(&d),
+        vec![serde_json::json!([{"name":"tidy","state":"name-only"}])]
+    );
+    assert!(d.state.pending_skill_changes.is_empty());
+}
+
+#[test]
+fn permission_rules_left_unsent_are_sent_when_compaction_ends() {
+    let mut d = held_compaction();
+    d.state.session_rules.allow.push("Bash".into());
+    d.state.rules_dirty = true;
+    let before = d.kernel.rule_updates.len();
+    d.event(Event::Tick);
+    assert_eq!(d.kernel.rule_updates.len(), before);
+    d.kernel.release_compact();
+    d.event(Event::Tick);
+    let rules = d.kernel.rule_updates.last().expect("rules sent");
+    assert!(rules.allow.contains(&"Bash".to_string()), "{rules:?}");
+    assert!(!d.state.rules_dirty);
 }

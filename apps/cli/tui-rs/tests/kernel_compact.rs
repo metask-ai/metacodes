@@ -101,6 +101,55 @@ fn compact_returns_while_the_summary_request_is_held_and_abort_keeps_the_convers
             .run_input("after the abort")
             .expect("run after abort");
         ended(&mut inbox);
+        let after = provider.bodies().last().unwrap().to_string();
+        assert!(after.contains("line 0 of an early message"), "{after}");
+        for i in 0..TURNS {
+            assert!(after.contains(&format!("ANSWER-{i}")), "{after}");
+        }
+        assert!(after.contains("after the abort"), "{after}");
+    });
+}
+
+#[test]
+fn an_abort_sent_as_the_compaction_starts_is_not_lost() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let gate = Gate::new();
+        let mut steps = turns(0);
+        steps.push(held_summary(&gate, Step::Text("SUMMARY".into())));
+        let provider = MockProvider::start(steps);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        converse(&mut kernel, &mut inbox);
+        let before = messages(&mut kernel);
+        assert_eq!(kernel.call(&Call::Compact), Ok(Reply::Done));
+        kernel.abort();
+        let report = compacted(&mut inbox).expect("compact");
+        assert_eq!(report.outcome, CompactOutcome::Aborted, "{report:?}");
+        assert!(!gate.released());
+        kernel.compact_finished();
+        assert_eq!(messages(&mut kernel), before);
+    });
+}
+
+#[test]
+fn dropping_the_kernel_as_the_compaction_starts_does_not_wait_for_the_summary() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let gate = Gate::new();
+        let mut steps = turns(0);
+        steps.push(held_summary(&gate, Step::Text("SUMMARY".into())));
+        let provider = MockProvider::start(steps);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        converse(&mut kernel, &mut inbox);
+        assert_eq!(kernel.call(&Call::Compact), Ok(Reply::Done));
+        drop(kernel);
+        assert!(!gate.released());
+        let report = compacted(&mut inbox).expect("compact");
+        assert_eq!(report.outcome, CompactOutcome::Aborted, "{report:?}");
     });
 }
 

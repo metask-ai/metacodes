@@ -1267,32 +1267,55 @@ fn converse_until_compactable(s: &mut Session) {
     assert!(s.footer().contains("? for shortcuts"), "{}", s.dump());
 }
 
+fn keeps_the_whole_conversation(body: &serde_json::Value) -> bool {
+    let text = body.to_string();
+    text.contains("line 0 of an early message")
+        && (0..COMPACT_TURNS).all(|i| text.contains(&format!("ANSWER-{i}")))
+}
+
 #[test]
 fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
-    let provider = MockProvider::start(compactable_steps(Step::After(
-        std::time::Duration::from_secs(2),
+    let gate = kernel_support::Gate::new();
+    let mut steps = compactable_steps(Step::Gated(
+        gate.clone(),
         Box::new(Step::Text("SUMMARY".into())),
-    )));
+    ));
+    steps.push(Step::Text("AFTER-COMPACT".into()));
+    let provider = MockProvider::start(steps);
     let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
     converse_until_compactable(&mut s);
 
     type_line(&mut s, "/compact");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while provider.bodies().len() <= COMPACT_TURNS {
-        assert!(std::time::Instant::now() < deadline, "{}", s.dump());
-        s.settle(std::time::Duration::from_millis(20));
-    }
+    gate.wait_arrived();
+    s.wait_for("compacting status", |s| {
+        screen_has(s, "Compacting conversation…")
+    });
     s.send(b"\x1b[Z");
-    s.wait_for("compacted", |s| screen_has(s, "Compacted the conversation"));
-    s.wait_for("mode in force", |s| s.footer().contains("accept edits on"));
-    s.settle(std::time::Duration::from_millis(300));
-    let footer = s.footer();
-    assert!(footer.contains("accept edits on"), "{}", s.dump());
-    assert!(!footer.contains("once this turn ends"), "{}", s.dump());
-    quit(&mut s);
+    s.wait_for("mode waits for the compaction", |s| {
+        s.footer().contains("once this turn ends")
+    });
+    s.send(b"queued");
+    s.wait_for("typed while compacting", |s| {
+        s.draft_lines().concat() == "queued"
+    });
+    s.send(ENTER);
+    s.wait_for("queued below", |s| screen_has(s, "⏳ queued"));
     assert_eq!(provider.bodies().len(), COMPACT_TURNS + 1);
+    gate.open();
+    s.wait_for("compacted", |s| screen_has(s, "Compacted the conversation"));
+    s.wait_for("queued input sent", |s| screen_has(s, "⏺ AFTER-COMPACT"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    s.wait_for("mode in force", |s| {
+        s.footer().contains("accept edits on") && !s.footer().contains("once this turn ends")
+    });
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), COMPACT_TURNS + 2);
+    let after = bodies.last().unwrap();
+    assert!(after.to_string().contains("queued"), "{after}");
+    assert!(!keeps_the_whole_conversation(after), "{after}");
+    quit(&mut s);
 }
 
 #[test]
@@ -1329,7 +1352,11 @@ fn the_screen_answers_during_compact_and_escape_cancels_it() {
     s.wait_for("run ended", |s| s.status().contains("input"));
     assert!(!screen_has(&s, "Compacting conversation"), "{}", s.dump());
     quit(&mut s);
-    assert_eq!(provider.bodies().len(), COMPACT_TURNS + 2);
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), COMPACT_TURNS + 2);
+    let after = bodies.last().unwrap();
+    assert!(after.to_string().contains("queued"), "{after}");
+    assert!(keeps_the_whole_conversation(after), "{after}");
 }
 
 fn has_session_id(text: &str) -> bool {

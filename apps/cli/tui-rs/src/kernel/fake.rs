@@ -1044,7 +1044,7 @@ impl Kernel for FakeKernel {
         use super::Call;
         use super::Reply;
         self.calls.push(call.clone());
-        if self.run_active && !call.overlaps_run() {
+        if (self.run_active || self.compacting) && !call.overlaps_run() {
             return Err("Busy".into());
         }
         match call {
@@ -1326,6 +1326,9 @@ impl Kernel for FakeKernel {
     }
 
     fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        if self.compacting {
+            return Err("Busy".to_string());
+        }
         if let Some(why) = &self.refuse_selection {
             return Err(why.clone());
         }
@@ -1423,7 +1426,7 @@ impl Kernel for FakeKernel {
     }
 
     fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
-        if self.run_active {
+        if self.run_active || self.compacting {
             return Err("Busy".to_string());
         }
         self.rule_updates.push(rules.clone());

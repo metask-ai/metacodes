@@ -2354,6 +2354,9 @@ fn compaction_ended(
     if aborted {
         cancel_held_commands(state);
     }
+    if let Some(applied) = apply_queued_effort(state) {
+        fx.extend(applied);
+    }
     if takes_queued(state) {
         fx.extend(submit_next_queued(state));
     }
@@ -2393,29 +2396,8 @@ fn run_reverted(
         }
         _ => {
             let mut fx = Vec::new();
-            if let Some(PendingEffort::Queued(raw)) = state
-                .pending_effort
-                .take_if(|p| matches!(p, PendingEffort::Queued(_)))
-            {
-                let effort_fx = commands::effort::apply(state, &raw, true);
-                let sent_effort = effort_fx.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Kernel(calls::Ask::Slot {
-                            slot: crate::kernel::Slot::SetReasoningEffort,
-                            ..
-                        })
-                    )
-                });
-                fx.extend(effort_fx);
-                if !state.queued_switch_pending
-                    && !sent_effort
-                    && state.effort.is_none()
-                    && let Some(offer_id) = state.stale_kernel_offer.clone()
-                {
-                    fx.push(reports::reconcile_effort_clear_request(offer_id, None));
-                }
-                fx.extend(finish_post_switch_turn(state));
+            if let Some(applied) = apply_queued_effort(state) {
+                fx.extend(applied);
             } else if !state.queued_switch_pending
                 && !state.is_generating()
                 && state.effort.is_none()
@@ -2433,6 +2415,34 @@ fn run_reverted(
         fx.push(Effect::Redraw);
     }
     fx
+}
+
+fn apply_queued_effort(state: &mut UiState) -> Option<Vec<Effect>> {
+    let Some(PendingEffort::Queued(raw)) = state
+        .pending_effort
+        .take_if(|p| matches!(p, PendingEffort::Queued(_)))
+    else {
+        return None;
+    };
+    let mut fx = commands::effort::apply(state, &raw, true);
+    let sent_effort = fx.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Kernel(calls::Ask::Slot {
+                slot: crate::kernel::Slot::SetReasoningEffort,
+                ..
+            })
+        )
+    });
+    if !state.queued_switch_pending
+        && !sent_effort
+        && state.effort.is_none()
+        && let Some(offer_id) = state.stale_kernel_offer.clone()
+    {
+        fx.push(reports::reconcile_effort_clear_request(offer_id, None));
+    }
+    fx.extend(finish_post_switch_turn(state));
+    Some(fx)
 }
 
 pub const HELD_COMMAND_NOTE: &str =

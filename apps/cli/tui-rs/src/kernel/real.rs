@@ -822,6 +822,8 @@ struct Worker {
     run_id: u64,
 }
 
+const COMPACT_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+
 struct Compaction {
     id: u64,
     handle: JoinHandle<bool>,
@@ -3985,8 +3987,14 @@ impl RealKernel {
         let Some(abort) = self.api.session_control().abort_compact() else {
             return;
         };
-        let mut diagnostic = self.api.owned_buffer();
-        let _ = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
+        loop {
+            let mut diagnostic = self.api.owned_buffer();
+            let status = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
+            if status != raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT || job.handle.is_finished() {
+                return;
+            }
+            std::thread::sleep(COMPACT_ABORT_RETRY);
+        }
     }
 
     fn finish_compaction(&mut self) {
