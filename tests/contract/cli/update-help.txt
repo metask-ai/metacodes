@@ -4,6 +4,7 @@ exit: 0
 usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
                  [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
                  [--verbose]
+                 [--skip-lean]
 
 Brings this install up to date from CloudBase (https://metacode.metask-ai.com/metacodes):
 every install, a development (checkout) install included, moves to the latest
@@ -16,6 +17,10 @@ sums: using one trusts it. There is no fallback to another base when CloudBase
 is unreachable or behind. Never moves an install backwards unless --allow-downgrade.
 Refuses while sessions run from the install (--ignore-running overrides
 that, except on Windows) and stops this install's TinyKG service.
+The new version's Lean component is downloaded when the install had one or
+any project has active project rules, unless --skip-lean or
+lean_kernel.auto_download is false; when that download fails the update
+still succeeds and warns how to repair it. Otherwise nothing is downloaded.
 --check reports and changes nothing: exit 0 when there is nothing to do,
 3 when there is. --json prints the result as one JSON document.
 A release update prints the new version and how to run it, and the

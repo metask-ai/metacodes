@@ -4055,6 +4055,7 @@ metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) pro
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
 metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
 metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
+metacodes-core.project_rule_activation.anyActiveRules: fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8) error{OutOfMemory}!bool
 metacodes-core.project_rule_activation.resolveActiveRulesDirectory: fn resolveActiveRulesDirectory( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, ) !?[]u8
 metacodes-core.message_repair: file
 metacodes-core.message_repair.isValidJson: fn isValidJson(data: []const u8) bool
