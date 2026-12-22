@@ -1599,7 +1599,7 @@ test "headless ensureRunControlLeanFor names the other active rules it does not 
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
 
     const Lines = struct {
-        items: [4][320]u8 = undefined,
+        items: [4][2048]u8 = undefined,
         lens: [4]usize = .{ 0, 0, 0, 0 },
         count: usize = 0,
         fn write(ctx: ?*anyopaque, line: []const u8) void {
