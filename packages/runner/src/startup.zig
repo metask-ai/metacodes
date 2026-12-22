@@ -991,7 +991,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 if (session_query.formatResumingNotice(allocator, label)) |notice| {
                     std.debug.print("{s}\n", .{notice});
                 } else |_| {
-                    std.debug.print("Resuming: {s}\n", .{label});
+                    std.debug.print("Resuming: (untitled session)\n", .{});
                 }
             }
         }
@@ -1039,8 +1039,20 @@ fn sessionFailure(app: *app_mod.App, operation: []const u8, reason: []const u8) 
     platform_term.exitProcess(1);
 }
 
+pub fn formatResumeFailure(allocator: std.mem.Allocator, display_label: []const u8, reason: []const u8) error{OutOfMemory}![]u8 {
+    const clean = try session_query.sanitizeTerminalDisplay(allocator, display_label);
+    defer allocator.free(clean);
+    const shown = if (clean.len > 0) clean else "(untitled session)";
+    return std.fmt.allocPrint(allocator, "error: cannot resume session '{s}': {s}", .{ shown, reason });
+}
+
 fn resumeFailure(app: *app_mod.App, display_label: []const u8, reason: []const u8) noreturn {
-    std.debug.print("error: cannot resume session '{s}': {s}\n", .{ display_label, reason });
+    if (formatResumeFailure(app.allocator, display_label, reason)) |line| {
+        defer app.allocator.free(line);
+        std.debug.print("{s}\n", .{line});
+    } else |_| {
+        std.debug.print("error: cannot resume session: {s}\n", .{reason});
+    }
     app.deinit();
     platform_term.exitProcess(1);
 }
@@ -1602,10 +1614,16 @@ fn resolveResumeSession(
         std.debug.print("error: --resume: out of memory\n", .{});
         return error.ResumeTargetNotFound;
     };
-    const label = if (matched.display_label.len > 0) matched.display_label else "(untitled session)";
-    const owned_label = allocator.dupe(u8, label) catch {
+    const clean_label = session_query.sanitizeTerminalDisplay(allocator, matched.display_label) catch {
         std.debug.print("error: --resume: out of memory\n", .{});
         return error.ResumeTargetNotFound;
+    };
+    const owned_label = if (clean_label.len > 0) clean_label else blk: {
+        allocator.free(clean_label);
+        break :blk allocator.dupe(u8, "(untitled session)") catch {
+            std.debug.print("error: --resume: out of memory\n", .{});
+            return error.ResumeTargetNotFound;
+        };
     };
     return .{
         .session_id = owned_id,
@@ -2039,4 +2057,30 @@ test "the line a start on a listed DeepSeek model prints names the model with it
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("No model was chosen; started on DeepSeek-V3. /model chooses another.\n", try listedDefaultNotice(arena, "DeepSeek-V3"));
     try std.testing.expectEqualStrings("No model was chosen; started on deepseek-\u{FFFD}[2J\u{FFFD}x. /model chooses another.\n", try listedDefaultNotice(arena, "deepseek-\x1b[2J\xc2\x9bx"));
+}
+
+test "formatResumeFailure strips terminal escape sequences and control characters from display labels" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/fixtures/terminal_title_sanitize_vectors.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+
+    for (parsed.value.array.items) |vec_v| {
+        const obj = vec_v.object;
+        const input = obj.get("input").?.string;
+        const expected = obj.get("expected").?.string;
+        const line = try formatResumeFailure(a, input, "locked");
+        defer a.free(line);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x07) == null);
+        const want = try std.fmt.allocPrint(a, "error: cannot resume session '{s}': locked", .{expected});
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, line);
+    }
+
+    const empty_only = try formatResumeFailure(a, "\x1b]0;pwn\x07", "locked");
+    defer a.free(empty_only);
+    try std.testing.expectEqualStrings("error: cannot resume session '(untitled session)': locked", empty_only);
 }

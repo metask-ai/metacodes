@@ -27,6 +27,7 @@ test "install names the next step while the state root has neither a sign-in nor
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, out.written());
 
+    // Signed in, or configured: nothing to say.
     for ([_][]const u8{ "auth.json", ".env" }) |name| {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "{}" });
         var quiet: std.Io.Writer.Allocating = .init(a);
@@ -61,6 +62,13 @@ test "--resume parses optional query, value-less latest, and A1-A14 vectors whil
         try std.testing.expect(c.parse_error == null);
         try std.testing.expect(c.resume_session.? == .latest);
         try std.testing.expectEqualStrings("hi", c.prompt.?);
+    }
+
+    {
+        const c = cli_args.parseWithStdin(&[_][*:0]const u8{ "metacodes", "--resume", "-" }, a, "hello from stdin\n");
+        try std.testing.expect(c.parse_error == null);
+        try std.testing.expect(c.resume_session.? == .latest);
+        try std.testing.expectEqualStrings("hello from stdin\n", c.prompt.?);
     }
 
     {
@@ -372,11 +380,13 @@ test "L2 -p --resume: value-less latest, stdin A4, exact title, cross-source D20
 
     const bad_num = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "-p", "ping", "--resume", "1" }, null);
     try std.testing.expectEqual(@as(i32, 1), bad_num.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, bad_num.stderr, "no session matching") != null);
     try std.testing.expect(!containsAnyHex24Id(bad_num.stderr));
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 
     const bad_prefix = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "-p", "ping", "--resume", "000001a25100" }, null);
     try std.testing.expectEqual(@as(i32, 1), bad_prefix.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, bad_prefix.stderr, "no session matching") != null);
     try std.testing.expect(!containsAnyHex24Id(bad_prefix.stderr));
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 
@@ -400,4 +410,57 @@ test "L2 -p --resume: value-less latest, stdin A4, exact title, cross-source D20
     try std.testing.expect(!containsAnyHex24Id(silent_id_run.stderr));
     try std.testing.expectEqual(@as(usize, 6), server.requestCount());
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(5).?.body(), "mc-shared-marker") != null);
+}
+
+test "L2 B1 -p --resume: strips ESC/OSC/CSI/BEL in Resuming:, ambiguity errors, and round-trips sanitized title" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    for ([_][]const u8{ "state", "work" }) |dir| try tmp.dir.createDirPath(std.testing.io, dir);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    const work = try std.fs.path.join(a, &.{ root, "work" });
+    const cli = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, std.mem.span(raw_cli), a);
+
+    var server = try harness.MockServer.startCassette(&.{
+        RESUME_TURN2_SSE,
+        RESUME_TURN2_SSE,
+    }, 0);
+    defer server.stop();
+    const base_url = try server.urlOwned(a);
+
+    try seedHeadlessSession(a, state, work, "000001a251000000000000d1", "fix\x1b]0;pwn\x07\x1b[2J the build", "sanitized-unique-marker", 1_797_760_800_000, 900, "metacodes", "metacodes");
+    try seedHeadlessSession(a, state, work, "000001a251000000000000d2", "esc\x1b]0;pwn\x07dup", "esc-mc-marker", 1_797_760_900_000, 800, "metacodes", "metacodes");
+    try seedHeadlessSession(a, state, work, "000001a251000000000000d3", "esc\x1b[31mdup", "esc-mw-marker", 1_797_761_000_000, 700, "metawork", "metawork");
+
+    const latest_run = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "--resume", "-p", "via-latest" }, null);
+    try std.testing.expectEqual(@as(i32, 0), latest_run.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, latest_run.stderr, "Resuming: fix the build") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, latest_run.stderr, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, latest_run.stderr, 0x07) == null);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(0).?.body(), "sanitized-unique-marker") != null);
+
+    const roundtrip_run = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "--resume", "fix the build", "-p", "via-sanitized" }, null);
+    try std.testing.expectEqual(@as(i32, 0), roundtrip_run.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, roundtrip_run.stderr, "Resuming: fix the build") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, roundtrip_run.stderr, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, roundtrip_run.stderr, 0x07) == null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "sanitized-unique-marker") != null);
+
+    const amb_run = try runCliHeadless(a, cli, root, state, work, base_url, &.{ "--resume", "escdup", "-p", "ping" }, null);
+    try std.testing.expectEqual(@as(i32, 1), amb_run.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, amb_run.stderr, "escdup [metacodes]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_run.stderr, "escdup [metawork]") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, amb_run.stderr, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, amb_run.stderr, 0x07) == null);
+    try std.testing.expect(!containsAnyHex24Id(amb_run.stderr));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }

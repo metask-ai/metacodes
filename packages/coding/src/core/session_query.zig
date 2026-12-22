@@ -3,6 +3,7 @@ const platform_timezone = @import("platform").timezone;
 const pfs = @import("platform").fs;
 const util_time = @import("metacodes-base").util.time;
 const transcript = @import("transcript.zig");
+const session_autotitle = @import("session_autotitle.zig");
 
 const SessionId = transcript.SessionId;
 
@@ -93,49 +94,17 @@ pub fn localDateTime(unix_seconds: i64, offset_minutes: i32) LocalDateTime {
     };
 }
 
+pub fn sanitizeTerminalDisplay(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    return session_autotitle.stripTerminalUnsafe(allocator, text);
+}
+
 pub fn normalizeText(allocator: std.mem.Allocator, input: []const u8) error{OutOfMemory}![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    var pending_space = false;
-    var i: usize = 0;
-    while (i < input.len) {
-        const b = input[i];
-        if (b < 0x80) {
-            i += 1;
-            if (b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0b or b == 0x0c) {
-                if (out.items.len > 0) pending_space = true;
-                continue;
-            }
-            if (b < 0x20 or b == 0x7f) continue;
-            if (pending_space) {
-                try out.append(allocator, ' ');
-                pending_space = false;
-            }
-            try out.append(allocator, std.ascii.toLower(b));
-            continue;
-        }
-        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
-            i += 1;
-            continue;
-        };
-        if (i + seq_len > input.len) {
-            i += 1;
-            continue;
-        }
-        const slice = input[i .. i + seq_len];
-        const cp = std.unicode.utf8Decode(slice) catch {
-            i += 1;
-            continue;
-        };
-        i += seq_len;
-        if (cp >= 0x80 and cp <= 0x9f) continue;
-        if (pending_space) {
-            try out.append(allocator, ' ');
-            pending_space = false;
-        }
-        try out.appendSlice(allocator, slice);
+    const clean = try sanitizeTerminalDisplay(allocator, input);
+    errdefer allocator.free(clean);
+    for (clean) |*b| {
+        if (b.* < 0x80) b.* = std.ascii.toLower(b.*);
     }
-    return out.toOwnedSlice(allocator);
+    return clean;
 }
 
 pub const DisplayLabelInfo = struct {
@@ -185,7 +154,8 @@ fn buildPreparedItems(
     for (entries, 0..) |entry, idx| {
         if (!include_archived and entry.archived) continue;
         const eff = entryEffectiveTitle(entry);
-        const norm_title = try normalizeText(arena, eff.text);
+        const clean_title = try sanitizeTerminalDisplay(arena, eff.text);
+        const norm_title = try normalizeText(arena, clean_title);
         const src = effectiveSource(entry.creator_product, entry.writer_product);
         const created_ms = effectiveCreatedAtMs(entry);
         const created_s = @divFloor(created_ms, 1000);
@@ -194,7 +164,7 @@ fn buildPreparedItems(
         try items.append(arena, .{
             .entry_index = idx,
             .entry = entry,
-            .effective_title = eff.text,
+            .effective_title = clean_title,
             .title_source = eff.source,
             .norm_title = norm_title,
             .source = src,
@@ -627,25 +597,36 @@ pub fn formatResolveError(
         .one => return null,
         .empty_query => return try allocator.dupe(u8, "error: --resume: query must not be empty"),
         .no_sessions => return try allocator.dupe(u8, "error: --resume: no saved sessions in this directory."),
-        .not_found => |nf| return try std.fmt.allocPrint(
-            allocator,
-            "error: --resume: no session matching '{s}' ({d} sessions in this directory). Run --resume in a terminal to pick one.",
-            .{ query, nf.total },
-        ),
+        .not_found => |nf| {
+            const clean_query = try sanitizeTerminalDisplay(allocator, query);
+            defer allocator.free(clean_query);
+            return try std.fmt.allocPrint(
+                allocator,
+                "error: --resume: no session matching '{s}' ({d} sessions in this directory). Run --resume in a terminal to pick one.",
+                .{ clean_query, nf.total },
+            );
+        },
         .ambiguous => |amb| {
+            const clean_query = try sanitizeTerminalDisplay(allocator, query);
+            defer allocator.free(clean_query);
             var aw: std.Io.Writer.Allocating = .init(allocator);
             errdefer aw.deinit();
             const w = &aw.writer;
-            w.print("error: --resume: {d} sessions match '{s}':\n", .{ amb.total_matches, query }) catch return error.OutOfMemory;
+            w.print("error: --resume: {d} sessions match '{s}':\n", .{ amb.total_matches, clean_query }) catch return error.OutOfMemory;
             const mixed_reason = hasMixedReasonCollision(amb.candidates);
             var all_same_second = amb.candidates.len > 0;
             for (amb.candidates) |cand| {
                 const shares_second = candidateSharesSecond(amb.candidates, cand);
                 if (!shares_second) all_same_second = false;
+                const clean_label = try sanitizeTerminalDisplay(allocator, cand.display_label);
+                defer allocator.free(clean_label);
+                const shown_label = if (clean_label.len > 0) clean_label else "(untitled session)";
                 w.writeAll("  ") catch return error.OutOfMemory;
-                w.writeAll(cand.display_label) catch return error.OutOfMemory;
+                w.writeAll(shown_label) catch return error.OutOfMemory;
                 if (amb.cross_source) {
-                    w.print(" [{s}]", .{cand.source}) catch return error.OutOfMemory;
+                    const clean_source = try sanitizeTerminalDisplay(allocator, cand.source);
+                    defer allocator.free(clean_source);
+                    w.print(" [{s}]", .{clean_source}) catch return error.OutOfMemory;
                 }
                 if (shares_second) {
                     w.writeAll(" (same second \xe2\x80\x94 run /resume to pick or rename one)") catch return error.OutOfMemory;
@@ -678,7 +659,10 @@ pub fn formatResolveError(
 }
 
 pub fn formatResumingNotice(allocator: std.mem.Allocator, display_label: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(allocator, "Resuming: {s}", .{display_label});
+    const clean = try sanitizeTerminalDisplay(allocator, display_label);
+    defer allocator.free(clean);
+    const shown = if (clean.len > 0) clean else "(untitled session)";
+    return std.fmt.allocPrint(allocator, "Resuming: {s}", .{shown});
 }
 
 pub const MatchMode = enum {
@@ -1331,4 +1315,290 @@ test "formatResolveError tailors guidance for normal, same-second, and mixed-rea
     defer a.free(normal_msg);
     try std.testing.expect(std.mem.indexOf(u8, normal_msg, "Copy one line above") != null);
     try std.testing.expect(std.mem.indexOf(u8, normal_msg, "000001a287d8000000000004") == null);
+
+    const partial_entries = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d8000000000011",
+            .path = "pp1",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000012",
+            .path = "pp2",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 290,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000013",
+            .path = "pp3",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 280,
+            .created_at_ms = 1_797_784_500_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+    var partial_sec = try resolve(a, &partial_entries, .{ .query = "deploy", .time_context = tc });
+    defer partial_sec.deinit(a);
+    const partial_sec_msg = (try formatResolveError(a, "deploy", partial_sec)).?;
+    defer a.free(partial_sec_msg);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "Copy an unambiguous line above") != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "same second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "These sessions were created in the same second") == null);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "000001a287d8000000000011") == null);
+
+    const mixed_sec_entries = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d8000000000021",
+            .path = "ms1",
+            .title = "meeting \xc2\xb7 12-19 16:56:00",
+            .title_guess = "meeting \xc2\xb7 12-19 16:56:00",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_728_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000022",
+            .path = "ms2",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 290,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000023",
+            .path = "ms3",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 280,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+    var mixed_sec = try resolve(a, &mixed_sec_entries, .{ .query = "meeting \xc2\xb7 12-19 16:56:00", .time_context = tc });
+    defer mixed_sec.deinit(a);
+    const mixed_sec_msg = (try formatResolveError(a, "meeting \xc2\xb7 12-19 16:56:00", mixed_sec)).?;
+    defer a.free(mixed_sec_msg);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "Some candidates share the same label") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "(raw title)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "same second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "000001a287d8000000000021") == null);
+}
+
+test "resolve replaces findSession: full 24-hex id and latest succeed while short prefixes, empty, unknown, and overlong queries fail" {
+    const a = std.testing.allocator;
+    const entry = struct {
+        fn of(id: []const u8, modified: i128) transcript.SessionListEntry {
+            return .{
+                .id = id,
+                .path = id,
+                .title = "",
+                .last_modified_ns = modified,
+                .message_count = 0,
+                .model = "",
+            };
+        }
+    }.of;
+    const entries = [_]transcript.SessionListEntry{
+        entry("019a2b3c4d5e6f7a8b9c0d1e", 300),
+        entry("019a2b3c4d5e000000000000", 200),
+        entry("0188ffffffffffffffffffff", 100),
+    };
+
+    var exact = try resolve(a, &entries, .{ .query = "0188ffffffffffffffffffff" });
+    defer exact.deinit(a);
+    try std.testing.expect(exact == .one);
+    try std.testing.expectEqualStrings("0188ffffffffffffffffffff", exact.one.entry.id);
+    try std.testing.expectEqual(MatchReason.session_id, exact.one.match_reason);
+
+    var short_shared = try resolve(a, &entries, .{ .query = "019a2b3c4d5e" });
+    defer short_shared.deinit(a);
+    try std.testing.expect(short_shared == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), short_shared.not_found.total);
+
+    var latest_res = try resolve(a, &entries, .{ .latest = true });
+    defer latest_res.deinit(a);
+    try std.testing.expect(latest_res == .one);
+    try std.testing.expectEqualStrings("019a2b3c4d5e6f7a8b9c0d1e", latest_res.one.entry.id);
+
+    var short_unique = try resolve(a, &entries, .{ .query = "019a2b3c4d5e0" });
+    defer short_unique.deinit(a);
+    try std.testing.expect(short_unique == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), short_unique.not_found.total);
+
+    var exact_mid = try resolve(a, &entries, .{ .query = "019a2b3c4d5e000000000000" });
+    defer exact_mid.deinit(a);
+    try std.testing.expect(exact_mid == .one);
+    try std.testing.expectEqualStrings("019a2b3c4d5e000000000000", exact_mid.one.entry.id);
+
+    var empty_res = try resolve(a, &entries, .{ .query = "" });
+    defer empty_res.deinit(a);
+    try std.testing.expect(empty_res == .empty_query);
+
+    var unknown_res = try resolve(a, &entries, .{ .query = "zzz" });
+    defer unknown_res.deinit(a);
+    try std.testing.expect(unknown_res == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), unknown_res.not_found.total);
+
+    var overlong_res = try resolve(a, &entries, .{ .query = "0188ffffffffffffffffffff0" });
+    defer overlong_res.deinit(a);
+    try std.testing.expect(overlong_res == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), overlong_res.not_found.total);
+}
+
+test "B1 sanitizeTerminalDisplay matches terminal_title_sanitize_vectors.json across formatResumingNotice, formatResolveError, and resolve round-trip" {
+    const a = std.testing.allocator;
+    const bytes = try readFixtureBytes(a, "tests/fixtures/terminal_title_sanitize_vectors.json");
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const vectors = parsed.value.array.items;
+    try std.testing.expect(vectors.len >= 20);
+
+    const tc: TimeContext = .{ .now_unix_seconds = 1_797_818_400, .fixed_offset_minutes = 480 };
+
+    for (vectors) |vec_v| {
+        const obj = vec_v.object;
+        const input = obj.get("input").?.string;
+        const expected = obj.get("expected").?.string;
+
+        const clean = try sanitizeTerminalDisplay(a, input);
+        defer a.free(clean);
+        try std.testing.expectEqualStrings(expected, clean);
+
+        const notice = try formatResumingNotice(a, input);
+        defer a.free(notice);
+        const want_notice = try std.fmt.allocPrint(a, "Resuming: {s}", .{if (expected.len > 0) expected else "(untitled session)"});
+        defer a.free(want_notice);
+        try std.testing.expectEqualStrings(want_notice, notice);
+        try std.testing.expect(std.mem.indexOfScalar(u8, notice, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, notice, 0x07) == null);
+
+        const single = [_]transcript.SessionListEntry{.{
+            .id = "000001a287d8000000000099",
+            .path = "p99",
+            .title = input,
+            .title_guess = input,
+            .last_modified_ns = 500,
+            .created_at_ms = 1_797_728_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        }};
+        if (expected.len > 0) {
+            var rt = try resolve(a, &single, .{ .query = clean, .time_context = tc });
+            defer rt.deinit(a);
+            try std.testing.expect(rt == .one);
+            try std.testing.expectEqualStrings("000001a287d8000000000099", rt.one.entry.id);
+        }
+
+        const nf_msg = (try formatResolveError(a, input, .{ .not_found = .{ .total = 1 } })).?;
+        defer a.free(nf_msg);
+        try std.testing.expect(std.mem.indexOfScalar(u8, nf_msg, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, nf_msg, 0x07) == null);
+        try std.testing.expect(std.mem.indexOf(u8, nf_msg, expected) != null);
+    }
+
+    const colliding = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d80000000000a1",
+            .path = "pa1",
+            .title = "ok\x1b]0;pwned payload",
+            .title_guess = "ok\x1b]0;pwned payload",
+            .last_modified_ns = 400,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d80000000000a2",
+            .path = "pa2",
+            .title = "ok\x1b[2J",
+            .title_guess = "ok\x1b[2J",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_671_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+    var amb = try resolve(a, &colliding, .{ .query = "ok\x1b]0;pwn\x07", .time_context = tc });
+    defer amb.deinit(a);
+    try std.testing.expect(amb == .ambiguous);
+    const amb_msg = (try formatResolveError(a, "ok\x1b]0;pwn\x07", amb)).?;
+    defer a.free(amb_msg);
+    try std.testing.expect(std.mem.indexOfScalar(u8, amb_msg, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, amb_msg, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_msg, "ok \xc2\xb7 12-19 16:56") != null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_msg, "ok \xc2\xb7 12-19 17:10") != null);
+
+    var rt_colliding = try resolve(a, &colliding, .{ .query = "ok \xc2\xb7 12-19 16:56", .time_context = tc });
+    defer rt_colliding.deinit(a);
+    try std.testing.expect(rt_colliding == .one);
+    try std.testing.expectEqualStrings("000001a287d80000000000a1", rt_colliding.one.entry.id);
+
+    const raw_cand = [_]Candidate{
+        .{
+            .entry_index = 0,
+            .entry = colliding[0],
+            .display_label = "a\x1b]0;pwn\x07b",
+            .has_time_suffix = false,
+            .source = "meta\x1b[31mcodes",
+            .title_source = .guess,
+            .match_reason = .raw_title,
+        },
+        .{
+            .entry_index = 1,
+            .entry = colliding[1],
+            .display_label = "\x1b]0;only-escape\x07",
+            .has_time_suffix = false,
+            .source = "metawork",
+            .title_source = .guess,
+            .match_reason = .raw_title,
+        },
+    };
+    const manual_msg = (try formatResolveError(a, "a\x1b]0;q\x07b", .{ .ambiguous = .{
+        .candidates = @constCast(&raw_cand),
+        .cross_source = true,
+        .same_second_collision = false,
+        .total_matches = 2,
+        .truncated_count = 0,
+        .total_sessions = 2,
+    } })).?;
+    defer a.free(manual_msg);
+    try std.testing.expect(std.mem.indexOfScalar(u8, manual_msg, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, manual_msg, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, manual_msg, "  ab [metacodes]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manual_msg, "  (untitled session) [metawork]\n") != null);
 }

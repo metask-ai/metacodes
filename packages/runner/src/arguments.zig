@@ -34,6 +34,15 @@ pub const HelpPrinters = struct {
 /// 传入 argv(含 argv[0] 占位),返回解析后的 Config。
 /// 注意:不要传 --help(会 std.process.exit 杀测试)。
 pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator, print_help: *const fn () void) types.Config {
+    return parseArgsForTestWithStdin(argv, allocator, print_help, null);
+}
+
+pub fn parseArgsForTestWithStdin(
+    argv: []const [*:0]const u8,
+    allocator: std.mem.Allocator,
+    print_help: *const fn () void,
+    stdin_override: ?[]const u8,
+) types.Config {
     var config = types.Config{ .managed_settings_path = "" };
     const help: HelpPrinters = .{ .short = print_help, .all = print_help };
     if (builtin.os.tag == .windows) {
@@ -49,10 +58,10 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
         var args = std.process.Args.iterateAllocator(.{ .vector = cmdline_w }, allocator) catch
             @panic("args iterate failed");
         defer args.deinit();
-        parseArgsInto(&config, &args, allocator, help);
+        parseArgsIntoWithStdin(&config, &args, allocator, help, stdin_override);
     } else {
         var args = std.process.Args.iterate(.{ .vector = argv });
-        parseArgsInto(&config, &args, allocator, help);
+        parseArgsIntoWithStdin(&config, &args, allocator, help, stdin_override);
     }
     return config;
 }
@@ -61,7 +70,7 @@ pub fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator, help: Hel
     var config = types.Config{};
     var args = argsIter(init);
     defer args.deinit();
-    parseArgsInto(&config, &args, allocator, help);
+    parseArgsIntoWithStdin(&config, &args, allocator, help, null);
     return config;
 }
 
@@ -141,7 +150,13 @@ fn peekArg(args: *std.process.Args.Iterator, peeked: *?[:0]const u8) ?[:0]const 
     return peeked.*;
 }
 
-fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, help: HelpPrinters) void {
+fn parseArgsIntoWithStdin(
+    config: *types.Config,
+    args: *std.process.Args.Iterator,
+    allocator: std.mem.Allocator,
+    help: HelpPrinters,
+    stdin_override: ?[]const u8,
+) void {
     // argv[0] 是程序名,显式消费。旧实现靠"未匹配即忽略"让它混过循环——
     // 那个静默 else 同时也吞掉了所有拼错的 flag(评估 treatment 参数
     // 拼错 → 无声降级),所以这里改为显式跳过 + 尾部 fail-closed。
@@ -704,12 +719,15 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "-")) {
             // 从 stdin 读全部作为 prompt（headless pipe 模式）。读失败显式落
             // parse_error——静默 null 会掉进 TUI(或触发误导的 --image 组合报错)。
-            config.prompt = readAllStdin(allocator) catch {
-                // 与其它 setParseError 站点一致地立即返回:继续解析会让后续错误覆盖
-                // 本条(泄漏 allocPrint 串),第二个 `-` 还会对已失败的 stdin 重读。
-                setParseError(config, allocator, "failed to read stdin prompt for '-'", .{});
-                return;
-            };
+            config.prompt = if (stdin_override) |injected|
+                allocator.dupe(u8, injected) catch injected
+            else
+                readAllStdin(allocator) catch {
+                    // 与其它 setParseError 站点一致地立即返回:继续解析会让后续错误覆盖
+                    // 本条(泄漏 allocPrint 串),第二个 `-` 还会对已失败的 stdin 重读。
+                    setParseError(config, allocator, "failed to read stdin prompt for '-'", .{});
+                    return;
+                };
         } else {
             // 未识别参数一律 fail-closed:记录后停止解析,由 main 报错退出。
             // 绝不静默忽略——flag 面是外部契约(评估 harness 靠它传 treatment)。

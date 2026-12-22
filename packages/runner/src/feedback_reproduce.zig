@@ -1,6 +1,8 @@
 const std = @import("std");
 const transcript = @import("metacodes-internal").core.transcript;
+const session_query = @import("metacodes-internal").core.session_query;
 const session_bundle = @import("metacodes-internal").core.session_bundle;
+const state_root_mod = @import("metacodes-base").util.state_root;
 const util_fs = @import("metacodes-internal").util.fs;
 const util_time = @import("metacodes-internal").util.time;
 const platform = @import("metacodes-internal").platform;
@@ -102,7 +104,11 @@ pub fn runWithOutcome(
         return .{ .exit = 1 };
     };
     std.debug.print("{s}", .{restored.summary});
-    std.debug.print("Restored '{s}' in {s}\n", .{ restored.display_label, restored.cwd });
+    if (formatRestoredNotice(arena, restored.display_label, restored.cwd)) |notice| {
+        std.debug.print("{s}\n", .{notice});
+    } else |_| {
+        std.debug.print("Restored session in {s}\n", .{restored.cwd});
+    }
     if (resume_when_done and restored_json == null) {
         const session_id = gpa.dupe(u8, restored.session_id) catch return .{ .exit = 1 };
         const display_label = gpa.dupe(u8, restored.display_label) catch return .{ .exit = 1 };
@@ -122,10 +128,10 @@ pub fn runWithOutcome(
     const json_path = restored_json orelse {
         var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hint_buf);
-        resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, restored.hint_target, null) catch {
+        resume_hint.writeResumeCommand(arena, &w, command_name, explicit_state_dir, explicit_sessions_dir, restored.hint_target, null) catch {
             var fallback_buf: [512]u8 = undefined;
             var fw: std.Io.Writer = .fixed(&fallback_buf);
-            resume_hint.writeResumeCommand(&fw, command_name, null, null, restored.hint_target, null) catch {
+            resume_hint.writeResumeCommand(arena, &fw, command_name, null, null, restored.hint_target, null) catch {
                 std.debug.print("Resume it with: {s} --resume\n", .{command_name});
                 return .{ .exit = 0 };
             };
@@ -195,6 +201,13 @@ const Restored = struct {
     summary: []const u8,
 };
 
+pub fn formatRestoredNotice(allocator: std.mem.Allocator, display_label: []const u8, cwd: []const u8) error{OutOfMemory}![]u8 {
+    const clean = try session_query.sanitizeTerminalDisplay(allocator, display_label);
+    defer allocator.free(clean);
+    const shown = if (clean.len > 0) clean else "(untitled session)";
+    return std.fmt.allocPrint(allocator, "Restored '{s}' in {s}", .{ shown, cwd });
+}
+
 fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessions_root: []const u8, target: []const u8) !Restored {
     const work = try workDir(arena, state_root);
     const zip_path = if (isExistingFile(io, target))
@@ -212,7 +225,8 @@ fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessi
     const report_id = reportId(arena, report) orelse std.fs.path.stem(target);
     const sessions: transcript.StateRoot = .{ .path = sessions_root };
     const restored = try session_bundle.restore(arena, sessions, cwd, transcript_path, report_id);
-    const display = try resume_hint.resolveSessionDisplay(arena, sessions_root, null, raw_cwd, &restored.id.bytes);
+    const legacy_root: ?transcript.StateRoot = if (state_root_mod.legacySessionsRoot()) |p| .{ .path = p } else null;
+    const display = try resume_hint.resolveSessionDisplay(arena, sessions_root, legacy_root, raw_cwd, &restored.id.bytes);
     return .{
         .model = reportedModel(arena, report),
         .session_id = try arena.dupe(u8, &restored.id.bytes),
@@ -398,4 +412,29 @@ test "the summary shows the version, model and diagnostics of the report" {
         "Feedback report FB-1\n  kind: bug\n  version: 0.15.1\n  model: m\n  diagnostics:\n    http_status: 429\n  description:\n    a\n    b\n",
         text,
     );
+}
+
+test "formatRestoredNotice strips terminal escape sequences from display labels" {
+    const a = testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "tests/fixtures/terminal_title_sanitize_vectors.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+
+    for (parsed.value.array.items) |vec_v| {
+        const obj = vec_v.object;
+        const input = obj.get("input").?.string;
+        const expected = obj.get("expected").?.string;
+        const notice = try formatRestoredNotice(a, input, "/work");
+        defer a.free(notice);
+        try testing.expect(std.mem.indexOfScalar(u8, notice, 0x1b) == null);
+        try testing.expect(std.mem.indexOfScalar(u8, notice, 0x07) == null);
+        const want = try std.fmt.allocPrint(a, "Restored '{s}' in /work", .{expected});
+        defer a.free(want);
+        try testing.expectEqualStrings(want, notice);
+    }
+
+    const empty_only = try formatRestoredNotice(a, "\x1b]0;pwn\x07", "/work");
+    defer a.free(empty_only);
+    try testing.expectEqualStrings("Restored '(untitled session)' in /work", empty_only);
 }

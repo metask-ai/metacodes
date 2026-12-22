@@ -61,7 +61,7 @@ pub fn reproduceThenOpen(arena: std.mem.Allocator, restored: feedback_reproduce.
     const self = paths.selfExePath(&exe_buf) orelse {
         var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&hint_buf);
-        writeFallbackResumeHint(&w, command_name, restored) catch {
+        writeFallbackResumeHint(arena, &w, command_name, restored) catch {
             std.debug.print("Resume it with: {s} --resume\n", .{command_name});
             exitProcess(1);
         };
@@ -106,14 +106,14 @@ pub fn buildResumeArgs(arena: std.mem.Allocator, restored: feedback_reproduce.Re
     return resume_args.items;
 }
 
-pub fn writeFallbackResumeHint(w: *std.Io.Writer, command_name: []const u8, restored: feedback_reproduce.RestoredSession) std.Io.Writer.Error!void {
-    const target = if (restored.hint_target.len > 0) restored.hint_target else restored.display_label;
+pub fn writeFallbackResumeHint(allocator: std.mem.Allocator, w: *std.Io.Writer, command_name: []const u8, restored: feedback_reproduce.RestoredSession) resume_hint.WriteError!void {
     try resume_hint.writeResumeCommand(
+        allocator,
         w,
         command_name,
         if (restored.state_root.len > 0) restored.state_root else null,
         if (restored.sessions_root.len > 0) restored.sessions_root else null,
-        target,
+        restored.hint_target,
         restored.model,
     );
 }
@@ -170,9 +170,10 @@ test "buildResumeArgs preserves --sessions-dir even when sessions_root equals st
 }
 
 test "writeFallbackResumeHint preserves flags and shell-quotes paths with spaces and apostrophes" {
+    const a = std.testing.allocator;
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeFallbackResumeHint(&w, "mc", .{
+    try writeFallbackResumeHint(a, &w, "mc", .{
         .session_id = "000001a287d8000000000002",
         .display_label = "fix the build",
         .hint_target = "fix the build",
@@ -185,6 +186,34 @@ test "writeFallbackResumeHint preserves flags and shell-quotes paths with spaces
         w.buffered(),
     );
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "000001a287d8000000000002") == null);
+}
+
+test "writeFallbackResumeHint strips terminal escapes and falls back to bare --resume when hint_target is empty" {
+    const a = std.testing.allocator;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFallbackResumeHint(a, &w, "metacodes", .{
+        .session_id = "000001a287d8000000000002",
+        .display_label = "fix\x1b]0;pwn\x07 build",
+        .hint_target = "fix\x1b]0;pwn\x07\x1b[2J build",
+        .state_root = "",
+        .sessions_root = "",
+        .model = null,
+    });
+    try std.testing.expectEqualStrings("metacodes --resume 'fix build'", w.buffered());
+    try std.testing.expect(std.mem.indexOfScalar(u8, w.buffered(), 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, w.buffered(), 0x07) == null);
+
+    w = .fixed(&buf);
+    try writeFallbackResumeHint(a, &w, "metacodes", .{
+        .session_id = "000001a287d8000000000003",
+        .display_label = "ambiguous label",
+        .hint_target = "",
+        .state_root = "",
+        .sessions_root = "",
+        .model = null,
+    });
+    try std.testing.expectEqualStrings("metacodes --resume", w.buffered());
 }
 
 test "stripRunnerSubcommand removes only the runner token after leading directory flags" {

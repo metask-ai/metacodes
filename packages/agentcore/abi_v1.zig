@@ -2272,12 +2272,9 @@ const AbiSession = struct {
             transcript_admin.legacyRoot(),
             arena,
         ) catch return fallback;
-        const labels = core.session_query.computeDisplayLabels(arena, sessions, true, null) catch return fallback;
         const sid = self.core_session.session_id.asSlice();
-        for (labels) |info| {
-            if (std.mem.eql(u8, sessions[info.entry_index].id, sid)) return info.display_label;
-        }
-        return fallback;
+        const label_info = (transcript_admin.findDisplayLabelForSession(arena, sessions, sid) catch return fallback) orelse return fallback;
+        return label_info.display_label;
     }
 
     fn encodeSessionTitleUpdatedJson(
@@ -2324,7 +2321,9 @@ const AbiSession = struct {
             defer teamwork_session.ProgressQueue.release(&items);
             for (items.items) |item| try self.deliverTeamwork(item.json);
         }
-        try self.deliverPendingTitleUpdate();
+        if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) != 0) {
+            try self.deliverPendingTitleUpdate();
+        }
         var ledger = try self.core_session.tasks.snapshotLedger(allocator);
         defer ledger.deinit();
         const encoded = try std.json.Stringify.valueAlloc(allocator, ledger.tasks, .{});
@@ -8096,7 +8095,7 @@ const SessionBuildConfig = struct {
     new_session_id: ?core.session_id.SessionId = null,
     initial_goal: ?*const core.goal.Goal = null,
     lock_holder_out: ?*core.session_lock.LockHolder = null,
-    auto_title_override: ?bool = null,
+    auto_title_enabled: bool = false,
 };
 
 const RestoredTranscript = struct {
@@ -8205,7 +8204,6 @@ const RestoreHostConfig = struct {
     transcript: ?TranscriptPersistence = null,
     initial_goal: ?*const core.goal.Goal = null,
     lock_holder_out: ?*core.session_lock.LockHolder = null,
-    auto_title_override: ?bool = null,
 };
 
 const InternalRestoreResult = struct {
@@ -8607,7 +8605,7 @@ fn buildAbiSession(
         else
             0,
         .prompt_checkpoint_section = prompt_section,
-        .auto_title_enabled = config.transcript != null,
+        .auto_title_enabled = config.auto_title_enabled and config.transcript != null and config.restored == null,
     };
     keep_permission_state = true;
     keep_permission_audit = true;
@@ -8684,7 +8682,6 @@ fn buildAbiSession(
         .prompt_profile = config.prompt_profile,
         .model_capabilities = config.model_capabilities,
         .team = config.team,
-        .auto_title_override = config.auto_title_override,
     };
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
@@ -9572,8 +9569,8 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         !allZero(callbacks.reserved) or (callbacks.flags & ~wire.CALLBACK_FLAGS_ALL) != 0 or callbacks.on_event == null or
         (callbacks.on_ui_request != null and callbacks.release_response == null))
         return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error);
-    const auto_title_override: ?bool = switch (config.auto_title_code) {
-        wire.AUTO_TITLE_DEFAULT => null,
+    const auto_title_enabled: bool = switch (config.auto_title_code) {
+        wire.AUTO_TITLE_DEFAULT => false,
         wire.AUTO_TITLE_ON => true,
         wire.AUTO_TITLE_OFF => false,
         else => return fail(wire.STATUS_INVALID_ARGUMENT, "invalid Session create, Host, or callback config", out_error),
@@ -9724,7 +9721,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .new_session_id = new_session_id,
         .initial_goal = initial_goal,
         .lock_holder_out = &lock_holder,
-        .auto_title_override = auto_title_override,
+        .auto_title_enabled = auto_title_enabled,
     }) catch |err| {
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [256]u8 = undefined;
@@ -10943,23 +10940,38 @@ fn sessionRunInputImpl(
     if (self.auto_title_enabled and
         result.stop_reason == .end_turn and
         !self.facade_poisoned.load(.acquire) and
-        !self.auto_title.isAttempted() and
-        self.core_session.agent_depth == 0 and
-        !self.core_session.isTeammateSession() and
-        self.core_session.auto_title_override != false)
+        !self.auto_title.isAttempted())
     {
-        if (self.transcript_writer) |*w| {
-            if (!w.hasExistingTitle()) {
-                const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
-                if (profile_opt) |profile| {
-                    profile.deinit(allocator);
-                    if (constraints) |owned| {
-                        if (owned.native().request_gate) |gate| {
-                            if (!gate.allowsRequest(.{
-                                .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
-                                .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
-                            })) {
-                                autotitle_gate_allowed = false;
+        var config_auto_title: ?bool = null;
+        if (self.core_session.workspace.state_root.len > 0) {
+            const cfg = core.file_config.loadFromHome(allocator, self.core_session.workspace.state_root) catch core.file_config.FileConfig{};
+            defer cfg.deinit(allocator);
+            config_auto_title = cfg.auto_title;
+        }
+        const auto_title_will_run = core.session_autotitle.resolveEnabled(.{
+            .persist_transcript = self.transcript_writer != null,
+            .is_headless = false,
+            .agent_depth = self.core_session.agent_depth,
+            .is_teammate = self.core_session.isTeammateSession(),
+            .tty_skip_model = core.file_config.isTtySkipModelEnv(),
+            .explicit_override = self.core_session.auto_title_override,
+            .env_override = core.file_config.autoTitleEnvOverride(),
+            .config_auto_title = config_auto_title,
+        });
+        if (auto_title_will_run) {
+            if (self.transcript_writer) |*w| {
+                if (!w.hasExistingTitle()) {
+                    const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
+                    if (profile_opt) |profile| {
+                        profile.deinit(allocator);
+                        if (constraints) |owned| {
+                            if (owned.native().request_gate) |gate| {
+                                if (!gate.allowsRequest(.{
+                                    .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
+                                    .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
+                                })) {
+                                    autotitle_gate_allowed = false;
+                                }
                             }
                         }
                     }

@@ -155,10 +155,12 @@ AgentCore ABI revision 37 extends `TranscriptApiV1` (80 bytes) with
 `rename_session`, `set_archived`, and `migrate_sessions`, extends
 `SessionControlApiV1` (184 bytes) with `rename_session` for active sessions,
 extends `SessionCreateConfigV1` (88 bytes) with `auto_title_code`
-(`DEFAULT = 0`, `ON = 1`, `OFF = 2`) and `reserved1`, adds the
+(`DEFAULT = 0` off when the Host does not opt in, `ON = 1` opt in subject to
+`config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost
+provider matrix, `OFF = 2` off) and `reserved1`, adds the
 `session_title_updated` observation event delivered via `poll_events` or Run
-(never from a background thread while idle), and activates background
-auto-title for persisted interactive ABI sessions. `list_sessions` and
+(never from a background thread while idle), and supports background auto-title
+for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_sessions` and
 `resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
 `custom_title`, `title_source`, `creator_product`, `created_at_ms`,
 `byte_size`, and `archived`; duplicate titles within the same
@@ -413,14 +415,22 @@ side-channel cost accounting. Lock edges are strictly acyclic:
 `Writer.flush_mutex`, and independent `AutoTitleRunner.sink_mutex` ->
 `AutoTitleRunner.pending_title_mutex`.
 
-Configuration precedence: `TTY_SKIP_MODEL=1` (force off) >
-AgentCore ABI `SessionCreateConfigV1.auto_title_code` (`ON` / `OFF`) >
-`METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
+Host opt-in and configuration precedence: in AgentCore ABI revision 37,
+`SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
+background auto-title off until a Host explicitly opts in with `ON` (1)
+(`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
+When a Host opts in with `ON` (1), precedence is `TTY_SKIP_MODEL=1` (force off)
+> `METACODES_AUTO_TITLE` (`1`/`true` or `0`/`false`; empty/invalid treated as
 unset) > root `"auto_title"` boolean in `<state root>/config.json` > default
-`true`. Headless `-p`, subagents (`agent_depth > 0`), and teammates/swarm
-members never trigger title generation. Active in AgentCore ABI revision 37
-persisted interactive sessions; title updates are delivered via
-`session_title_updated` on `poll_events` or Run.
+`true`, still subject to `cost_budget_usd`/`request_gate` and the low-cost
+provider matrix. Headless `-p`, subagents (`agent_depth > 0`), and
+teammates/swarm members never trigger title generation. Title updates are
+delivered via `session_title_updated` on `poll_events` or Run (when
+`CALLBACK_FLAG_EXTENDED_EVENTS` is set). `metacodes-tui` opts in with `ON` for
+every session that persists its transcript, so `"auto_title": false`,
+`METACODES_AUTO_TITLE=0` and the limits above still turn it off there; while
+idle after the first reply it polls `poll_events` every 300 ms for at most 7
+seconds.
 
 Display labels (`display_label`) disambiguate duplicate effective titles within
 the same `(cwd_hash, effective_source)` group using the local timezone (UTC
@@ -1104,13 +1114,15 @@ removable by running uninstall again), and 2 means a usage error.
   `--progress-updates-observe`, `--host-check`, `--check-gate*`,
   `--learning-turn*`, `--verifier*`, `--test-integrity*`). `--team-name`,
   `--parent-session-id`, `--teammate-lease-id` and `--teammate-cwd` without
-  `--agent-name` exit 2 in every mode. `metacodes --resume [<title>]` and
-  `metacodes-tui --resume [<title>]` resolve saved sessions of the working
-  directory by exact title or full `display_label` (without numeric indices,
-  short ID prefixes, or partial-substring guessing; a full 24-hex session ID is
-  accepted silently for script compatibility and is omitted from help and
-  user-facing messages), and stop with an ID-free error when none matches or
-  when multiple sessions match. `metacodes-tui` exits 2
+  `--agent-name` exit 2 in every mode. Non-interactive
+  `metacodes -p --resume [<title>]` (and stdin `-`) resolves saved sessions of
+  the working directory by exact title or full `display_label` (without numeric
+  indices, short ID prefixes, or partial-substring guessing; a full 24-hex
+  session ID is accepted silently for script compatibility and is omitted from
+  help and user-facing messages), and stops with an ID-free error when none
+  matches or when multiple sessions match. `metacodes-tui --resume [<title>]`
+  resolves a title the same way and without one opens its session picker (or
+  resumes the latest session when it has no full-screen terminal). `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
@@ -1191,9 +1203,9 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <title>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` without arguments (lists; `metacodes-tui` opens its session picker, and a session chosen there during a reply waits as `/resume <id>` does), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
-  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/resume <title>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
@@ -1223,18 +1235,21 @@ removable by running uninstall again), and 2 means a usage error.
   waiting commands run.
 `metacodes --resume [<title>]` (or `--resume=<title>`) resumes a stored
 session of the working directory with its conversation, goal and model route
-restored, appending to the same transcript. Session identifiers are internal
-only and are never printed in picker rows, ambiguity lists, help text, or
-exit/import/reproduce hints; a full 24-character lowercase hexadecimal session
-ID is accepted silently for script compatibility and is omitted from help text.
+restored, appending to the same transcript. In headless `-p`/`-`, `import`, and
+`feedback reproduce`, session identifiers are internal only and are never
+printed in ambiguity lists, help text, or import/reproduce hints; a full
+24-character lowercase hexadecimal session ID is accepted silently for script
+compatibility and is omitted from help text.
 
 - **Value-less `--resume`:** omitting `<title>` (at end of argv or before a
-  flag starting with `-`, including `-p` or `-`) opens the interactive picker
-  with the most recently updated unarchived session selected, or in
-  non-interactive `-p`/`-` mode resumes the most recently updated unarchived
-  session directly, printing `Resuming: <display_label>` to stderr (without an
-  ID) or exiting non-zero if the directory has no saved sessions. Explicit
-  `--resume=` or `--resume ""` exits 2 with `empty value for --resume`.
+  flag starting with `-`, including `-p` or `-`) opens the `metacodes-tui`
+  session picker with the most recently updated unarchived session selected,
+  or, in non-interactive `-p`/`-` mode and in `metacodes-tui` without a
+  full-screen terminal (piped input or `TERM=dumb`), resumes the most recently
+  updated unarchived session directly, printing `Resuming: <display_label>` to
+  stderr (without an ID) or exiting non-zero if the directory has no saved
+  sessions. Explicit `--resume=` or `--resume ""` exits 2 with
+  `empty value for --resume`.
 - **Exact title and `display_label` matching:** `--resume <title>` /
   `--resume=<title>` (use `=` for titles starting with `-`) matches the
   effective title (`custom_title > auto_title > title_guess`) or full
@@ -1252,9 +1267,9 @@ ID is accepted silently for script compatibility and is omitted from help text.
   returns only the current timezone offset, so historical sessions across a DST
   boundary on Windows may differ by one hour, and moving across machines or
   timezones can change `display_label`.
-- **Mode combinations:** `--resume` works both interactively and with `-p` /
-  `--print` or stdin `-` (printing `Resuming: <display_label>` to stderr before
-  running the prompt). `--resume` beside `serve`, `--resume-response`,
+- **Mode combinations:** `--resume` works with `-p` / `--print` or stdin `-`
+  (printing `Resuming: <display_label>` to stderr before running the prompt) as
+  well as interactively. `--resume` beside `serve`, `--resume-response`,
   `--session`, `--agent-name`, `--dump-prompt`, or `--dump-plugins` is a usage
   error (exit 2). A query that matches no session or matches multiple sessions
   exits 1 before calling the model.
@@ -1285,15 +1300,13 @@ session while a reply or compact runs says `Cannot rename active session while
 a run or compact is in progress.`, and a session open in another process or
 written in a newer transcript format gets its own one-line hint. A session in a
 newer format is marked `[v<N> read-only]` and `Enter` only says to upgrade.
-`metacodes-tui --resume` without a title opens the same picker at startup on
-the most recent session. The terminal tab title follows the open session as
-`<title> · metacodes` (`✳ ` while a reply runs, `● ` while it waits for you): it
-shows the generated title a few seconds after the first reply of a new session
-and the new name right after a rename. Without a full-screen terminal (piped
-input or `TERM=dumb`), `/resume` lists saved sessions without IDs or numeric
-indices. When an interactive
-session whose transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice,
-EOF), the CLI prints, dim, `Resume this session with:` and
+The terminal tab title follows the open session as `<title> · metacodes`
+(`✳ ` while a reply runs, `● ` while it waits for you): it shows the generated
+title a few seconds after the first reply of a new session and the new name
+right after a rename. Without a full-screen terminal (piped input or
+`TERM=dumb`), `/resume` lists saved sessions without IDs or numeric indices.
+When an interactive session whose transcript is on disk exits (`/exit`, Ctrl+C
+or Ctrl+D twice, EOF), the CLI prints, dim, `Resume this session with:` and
 `metacodes --resume '<display_label>'` (with `--state-dir <dir>` and/or
 `--sessions-dir <dir>` when those flags chose the state or saved-session root,
 or bare `--resume` if the label cannot be targeted uniquely); a session that

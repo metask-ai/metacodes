@@ -184,3 +184,36 @@ test "metacodes doctor runs standalone without metacodes-runner beside it" {
     const report = try std.json.parseFromSliceLeaky(std.json.Value, a, out.stdout, .{});
     try testing.expect(report.object.get("checks").?.array.items.len > 0);
 }
+
+test "L2 B1: metacodes import codex strips ESC/OSC/CSI/BEL from stdout and sanitized resume hint round-trips to the imported session" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+    const malicious_rollout =
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"x\",\"cwd\":\"/elsewhere\"}}\n" ++
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"fix\\u001b]0;pwn\\u0007 \\u001b[2J\\u001b[31mthe\\u001b[0m build\"}]}}\n" ++
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n";
+    try case.tmp.dir.writeFile(testing.io, .{ .sub_path = "malicious.jsonl", .data = malicious_rollout });
+    const rollout = try std.fs.path.join(a, &.{ case.root, "malicious.jsonl" });
+
+    const out = try case.run(&.{ "import", "codex", rollout });
+    testing.expectEqual(@as(i32, 0), out.exit_code) catch |err| {
+        std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ out.stdout, out.stderr });
+        return err;
+    };
+
+    try testing.expect(std.mem.indexOfScalar(u8, out.stdout, 0x1b) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, out.stdout, 0x07) == null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, "imported 2 messages as 'fix the build'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, "--resume 'fix the build'\n") != null);
+
+    const list = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
+    try testing.expectEqual(@as(usize, 1), list.len);
+    try testing.expect(std.mem.indexOf(u8, out.stdout, list[0].id) == null);
+
+    var resolved = try core.session_query.resolve(a, list, .{ .query = "fix the build" });
+    defer resolved.deinit(a);
+    try testing.expect(resolved == .one);
+    try testing.expectEqualStrings(list[0].id, resolved.one.entry.id);
+}

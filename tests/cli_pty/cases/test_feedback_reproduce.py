@@ -134,3 +134,32 @@ def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(
         for conn in held:
             conn.close()
         listener.close()
+
+
+def test_reproduce_sanitizes_malicious_terminal_title_and_hint(bin_path):
+    state = case_tmpdir("cc-cli-feedback-malicious-")
+    project = case_tmpdir("cc-cli-feedback-malicious-project-")
+    bundle = os.path.join(state, "FB-TEST-ESC.zip")
+    transcript = (
+        '{"role":"user","blocks":[{"type":"text","text":"fix\\u001b]0;pwn\\u0007 \\u001b[2Jthe build"}]}\n'
+        '{"role":"assistant","blocks":[{"type":"text","text":"noted"}]}\n'
+    )
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("report.json", json.dumps({
+            "id": "FB-TEST-ESC", "kind": "bug", "description": "escape check",
+            "client": {"product": "metacodes", "version": "9.9.9", "model": "reported-model"},
+        }))
+        archive.writestr("files/transcript.jsonl", transcript)
+        archive.writestr("files/meta.json", json.dumps({
+            "model": "reported-model",
+            "title_guess": "fix\x1b]0;pwn\x07 \x1b[2Jthe build",
+        }))
+    env = dict(os.environ, METACODES_HOME=state, HOME=state)
+    done = subprocess.run([os.path.abspath(bin_path), "feedback", "reproduce", bundle, "--no-resume"],
+                          cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "\x1b" not in done.stderr and "\x07" not in done.stderr, repr(done.stderr)
+    assert "\x1b" not in done.stdout and "\x07" not in done.stdout, repr(done.stdout)
+    assert "Restored '[FB-TEST-ESC] fix the build' in " in done.stderr, done.stderr
+    assert "--resume '[FB-TEST-ESC] fix the build'" in done.stderr, done.stderr
+    assert not re.search(r"\b[0-9a-f]{24}\b", done.stderr), done.stderr

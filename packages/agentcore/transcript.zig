@@ -124,16 +124,13 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
     const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const labels = session_query.computeDisplayLabels(arena, sessions, true, null) catch return auth.outOfMemory(failure);
-    for (labels) |label_info| {
-        const entry = sessions[label_info.entry_index];
-        if (!std.mem.eql(u8, entry.id, imported.id.bytes[0..])) continue;
-        var out = Writer.init();
-        defer out.deinit();
-        writeSessionEntry(&out, entry, label_info.display_label, label_info.title_source) catch return auth.outOfMemory(failure);
-        return out.finish() catch auth.outOfMemory(failure);
-    }
-    return unreadable(failure);
+    const label_info = (findDisplayLabelForSession(arena, sessions, imported.id.bytes[0..]) catch return auth.outOfMemory(failure)) orelse
+        return unreadable(failure);
+    const entry = sessions[label_info.entry_index];
+    var out = Writer.init();
+    defer out.deinit();
+    writeSessionEntry(&out, entry, label_info.display_label, label_info.title_source) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
 }
 
 fn importRefused(failure: *Failure, text: []const u8, kind: []const u8, request: ImportRequest) Error {
@@ -404,17 +401,14 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     };
 
     const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const labels = session_query.computeDisplayLabels(arena, sessions, true, null) catch return auth.outOfMemory(failure);
-    for (labels) |label_info| {
-        const entry = sessions[label_info.entry_index];
-        if (!std.mem.eql(u8, entry.id, request.session_id)) continue;
-        const eff = session_query.entryEffectiveTitle(entry);
-        var out = Writer.init();
-        defer out.deinit();
-        writeRenamed(&out, entry.id, eff.text, entry.custom_title, entry.auto_title, eff.source, label_info.display_label) catch return auth.outOfMemory(failure);
-        return out.finish() catch auth.outOfMemory(failure);
-    }
-    return unreadable(failure);
+    const label_info = (findDisplayLabelForSession(arena, sessions, request.session_id) catch return auth.outOfMemory(failure)) orelse
+        return unreadable(failure);
+    const entry = sessions[label_info.entry_index];
+    const eff = session_query.entryEffectiveTitle(entry);
+    var out = Writer.init();
+    defer out.deinit();
+    writeRenamed(&out, entry.id, eff.text, entry.custom_title, entry.auto_title, eff.source, label_info.display_label) catch return auth.outOfMemory(failure);
+    return out.finish() catch auth.outOfMemory(failure);
 }
 
 pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failure: *Failure) Error![]u8 {
@@ -674,6 +668,25 @@ fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
 pub fn legacyRoot() ?transcript.StateRoot {
     const legacy = state_root_mod.legacySessionsRoot() orelse return null;
     return .{ .path = legacy };
+}
+
+pub fn findDisplayLabelForSession(
+    arena: std.mem.Allocator,
+    sessions: []const transcript.SessionListEntry,
+    target_id: []const u8,
+) error{OutOfMemory}!?session_query.DisplayLabelInfo {
+    var target_archived = false;
+    for (sessions) |entry| {
+        if (std.mem.eql(u8, entry.id, target_id)) {
+            target_archived = entry.archived;
+            break;
+        }
+    }
+    const labels = try session_query.computeDisplayLabels(arena, sessions, target_archived, null);
+    for (labels) |info| {
+        if (std.mem.eql(u8, sessions[info.entry_index].id, target_id)) return info;
+    }
+    return null;
 }
 
 const CwdPair = struct {
