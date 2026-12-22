@@ -1533,7 +1533,8 @@ test "L2 #933 SessionHost suspend mode: a request recorded without its Run's set
     const state_root = try subdir(&dirs.tmp, "state", &state_buf);
     const journal_root = try std.fmt.allocPrint(a, "{s}/sessions", .{state_root});
     defer a.free(journal_root);
-    const rules_dir = try std.fmt.allocPrint(a, "{s}/project-rules", .{state_root});
+    const ws_hash = try cc.transcript.sessionCwdHash(a, dirs.workspace);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, ws_hash[0..] });
     defer a.free(rules_dir);
     const active = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ rules_dir, cc.project_rule_bundle.ACTIVE_FILE }, 0);
     defer a.free(active);
@@ -1550,6 +1551,7 @@ test "L2 #933 SessionHost suspend mode: a request recorded without its Run's set
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &TOOLS });
     defer runtime.destroy() catch unreachable;
     var config = baseConfig(url, dirs.workspace, dirs.home);
+    config.rules_state_root = state_root;
     config.run_journal = .{ .exact_root = journal_root };
     config.run_control = .{ .project_rules = .enforced };
 

@@ -376,7 +376,8 @@ pub fn resolveActiveRulesDirectory(
 ) !?[]u8 {
     const project_dir = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
     if (state_root_opt) |state_root| {
-        if (state_root.len > 0 and project_root.len > 0) {
+        if (state_root.len > 0) {
+            if (project_root.len == 0) return null;
             const hashes = try transcript.sessionCwdHashes(allocator, project_root);
             const canonical_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hashes.canonical[0..] });
             if (bundle.hasActive(canonical_dir)) return canonical_dir;
@@ -387,6 +388,7 @@ pub fn resolveActiveRulesDirectory(
                 if (bundle.hasActive(legacy_dir)) return legacy_dir;
                 allocator.free(legacy_dir);
             }
+            return null;
         }
     }
 
@@ -548,6 +550,52 @@ test "resolveActiveRulesDirectory prefers explicit different state_root over sta
     const fallback = (try resolveActiveRulesDirectory(allocator, session_dir, null, project_root)).?;
     defer allocator.free(fallback);
     try std.testing.expectEqualStrings(stale_dir, fallback);
+}
+
+test "resolveActiveRulesDirectory does not fall back to beside_session when explicit state_root has no active rules" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const project_root = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(project_root);
+    const empty_state_root = try std.fmt.allocPrint(allocator, "{s}/empty-state", .{base});
+    defer allocator.free(empty_state_root);
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/sessions", .{base});
+    defer allocator.free(sessions_root);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+    try @import("metacodes-base").util.fs.mkdirParents(empty_state_root);
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef0123456b").?;
+    const session_dir = try transcript.sessionDir(allocator, .{ .path = sessions_root }, project_root, sid);
+    defer allocator.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const pfs = @import("platform").fs;
+    const stale_dir = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?});
+    defer allocator.free(stale_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(stale_dir);
+    const stale_active = try std.fmt.allocPrintSentinel(allocator, "{s}/active.json", .{stale_dir}, 0);
+    defer allocator.free(stale_active);
+    {
+        const fd = pfs.open(stale_active.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{}\n"));
+    }
+
+    const with_explicit_state = try resolveActiveRulesDirectory(allocator, session_dir, empty_state_root, project_root);
+    try std.testing.expect(with_explicit_state == null);
+
+    const with_null_state = (try resolveActiveRulesDirectory(allocator, session_dir, null, project_root)).?;
+    defer allocator.free(with_null_state);
+    try std.testing.expectEqualStrings(stale_dir, with_null_state);
+
+    const with_empty_state = (try resolveActiveRulesDirectory(allocator, session_dir, "", project_root)).?;
+    defer allocator.free(with_empty_state);
+    try std.testing.expectEqualStrings(stale_dir, with_empty_state);
 }
 
 test "RunControl and RunGate fail closed when require_state_root is set without state_root" {

@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 36u || \
+#if METASK_AGENTCORE_ABI_REVISION != 37u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -957,7 +957,8 @@ int main(int argc, char **argv) {
         raw_api->session_control->initialize == NULL ||
         raw_api->session_control->export_state == NULL ||
         raw_api->session_control->rollback_for_retry == NULL ||
-        raw_api->session_control->export_increment == NULL) {
+        raw_api->session_control->export_increment == NULL ||
+        raw_api->session_control->rename_session == NULL) {
         return 10;
     }
     if (raw_api != api || api->buffer_release != raw_api->buffer_release ||
@@ -980,6 +981,9 @@ int main(int argc, char **argv) {
         api->transcript->import_session != raw_api->transcript->import_session ||
         api->transcript->delete_session != raw_api->transcript->delete_session ||
         api->transcript->export_session != raw_api->transcript->export_session ||
+        api->transcript->rename_session != raw_api->transcript->rename_session ||
+        api->transcript->set_archived != raw_api->transcript->set_archived ||
+        api->transcript->migrate_sessions != raw_api->transcript->migrate_sessions ||
         api->jobs != raw_api->jobs ||
         api->jobs->cancel != raw_api->jobs->cancel ||
         api->kg != raw_api->kg ||

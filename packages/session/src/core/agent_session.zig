@@ -1020,7 +1020,7 @@ pub const SessionConfig = struct {
     kg_service_executable: []const u8 = "",
     sessions_root: []const u8 = "",
     rules_state_root: []const u8 = "",
-    require_rules_state_root: bool = false,
+    require_rules_state_root: bool = true,
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a

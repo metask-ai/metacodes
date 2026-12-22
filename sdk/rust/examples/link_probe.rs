@@ -18,6 +18,7 @@ fn main() {
     let mcp = unsafe { &*raw.mcp };
     let goal = unsafe { &*raw.goal };
     let team = unsafe { &*raw.team };
+    let transcript = unsafe { &*raw.transcript };
 
     macro_rules! assert_slot {
         ($safe:expr, $raw:expr) => {
@@ -67,6 +68,16 @@ fn main() {
     assert_slot!(api.goal().clear(), goal.clear);
     assert_slot!(api.team().describe(), team.describe);
     assert_slot!(api.team().poll(), team.poll);
+    assert_slot!(
+        api.session_control().rename_session(),
+        session_control.rename_session
+    );
+    assert_slot!(api.transcript().rename_session(), transcript.rename_session);
+    assert_slot!(api.transcript().set_archived(), transcript.set_archived);
+    assert_slot!(
+        api.transcript().migrate_sessions(),
+        transcript.migrate_sessions
+    );
     assert!(unsafe {
         metask_agentcore_sys::metask_agentcore_get_api(
             metask_agentcore_sys::METASK_AGENTCORE_ABI_V1 + 1,
