@@ -172,6 +172,7 @@ pub fn adoptsTitleStop(stop: ai.api.stream.StopReason) bool {
         .content_filtered,
         .context_window_exceeded,
         .malformed_tool_call,
+        .malformed_output,
         .cancelled,
         => false,
     };
@@ -1221,6 +1222,7 @@ test "T11: adoptsTitleStop keeps only a normally finished title response" {
     try std.testing.expect(!adoptsTitleStop(.refusal));
     try std.testing.expect(!adoptsTitleStop(.content_filtered));
     try std.testing.expect(!adoptsTitleStop(.malformed_tool_call));
+    try std.testing.expect(!adoptsTitleStop(.malformed_output));
     try std.testing.expect(!adoptsTitleStop(.max_tokens));
 }
 
