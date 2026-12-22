@@ -3348,6 +3348,8 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     }
 }
 
+const MCP_MODEL_NAME_MAX: usize = 64;
+
 fn session_rule_name(tool: &crate::kernel::event::PermissionTool) -> Option<String> {
     if tool.namespace != "mcp" {
         return Some(tool.name.clone());
@@ -3358,10 +3360,15 @@ fn session_rule_name(tool: &crate::kernel::event::PermissionTool) -> Option<Stri
             && !part.contains("__")
             && part
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     };
-    (plain(server) && plain(&tool.name) && !server.ends_with('_') && !tool.name.starts_with('_'))
-        .then(|| format!("mcp__{server}__{}", tool.name))
+    let rule = format!("mcp__{server}__{}", tool.name);
+    (plain(server)
+        && plain(&tool.name)
+        && !server.ends_with('_')
+        && !tool.name.starts_with('_')
+        && rule.len() <= MCP_MODEL_NAME_MAX)
+        .then_some(rule)
 }
 
 fn remember_session_rule(
