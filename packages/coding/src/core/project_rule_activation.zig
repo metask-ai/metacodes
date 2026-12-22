@@ -1586,3 +1586,72 @@ test "lookupActiveRules on Windows finds rules beside the session under the back
     defer found.deinit(allocator);
     try std.testing.expectEqualStrings(rules_dir, found.found.directory);
 }
+
+test "lookupActiveRules refuses when it cannot tell whether an ancestor of cwd is the repository root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const repo = try std.fmt.allocPrintSentinel(arena, "{s}/repo", .{base}, 0);
+    const sub = try std.fmt.allocPrint(arena, "{s}/sub", .{repo});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(try std.fmt.allocPrint(arena, "{s}/.git", .{repo}));
+    try @import("metacodes-base").util.fs.mkdirParents(sub);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234618").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, sub, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+    const repo_hash = try transcript.sessionCwdHash(arena, repo);
+    try writeActivePointerFile(arena, try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, repo_hash[0..] }));
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(repo.ptr, 0o600));
+    defer _ = pfs.chmod(repo.ptr, 0o755);
+    var found = try lookupActiveRules(allocator, testLookup(session_dir, state_root, sub));
+    defer found.deinit(allocator);
+    try std.testing.expect(found == .unavailable);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/.git", .{sub}), found.unavailable);
+    try std.testing.expectError(error.ProjectRulesLookupUnavailable, RunGate.loadWithOptions(allocator, session_dir, sub, null, null, .{ .state_root = state_root, .cwd = sub }));
+}
+
+test "lookupActiveRules enforces the first active rules and reports a later candidate it cannot look up" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const project_root = try std.fmt.allocPrint(arena, "{s}/work", .{base});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234619").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project_root, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+    const hash = try transcript.sessionCwdHash(arena, project_root);
+    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    try writeActivePointerFile(arena, state_rules_dir);
+    const beside = try std.fmt.allocPrintSentinel(arena, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?}, 0);
+    try writeActivePointerFile(arena, beside);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(beside.ptr, 0));
+    defer _ = pfs.chmod(beside.ptr, 0o700);
+    var found = try lookupActiveRules(allocator, testLookup(session_dir, state_root, project_root));
+    defer found.deinit(allocator);
+    try std.testing.expect(found == .found);
+    try std.testing.expectEqualStrings(state_rules_dir, found.found.directory);
+    try std.testing.expectEqualStrings(beside, found.found.shadowed.?);
+}

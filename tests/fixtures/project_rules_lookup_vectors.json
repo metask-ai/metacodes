@@ -4,7 +4,7 @@
     "path_prefix": "A path starting with @ is under the test's temporary base directory; '@' is replaced by that base.",
     "location": "{\"root\": R, \"hash_input\": H} is R/projects/<hashCwd(H)>/project-rules; {\"beside_session\": true} is dirname(session_dir)/project-rules.",
     "session_dir": "{\"root\": R, \"hash_input\": H, \"sid\": S} is R/projects/<hashCwd(H)>/S; {\"exact\": P} is P.",
-    "hash_style": "host hashes project_root and cwd as the running platform does (materialized directories, skipped on Windows); windows and posix hash the given strings in that style on every platform.",
+    "hash_style": "host hashes project_root and cwd as the running platform does (materialized directories); windows and posix hash the given strings in that style on every platform.",
     "expected": "The first candidate that has an active.json, or null.",
     "materialize": "dirs, git_dirs (a .git directory inside), git_files (a .git file inside, as in a worktree or submodule) and symlinks are created before the lookup; host-style project_root and cwd are created too.",
     "hash_input": "hash_input is hashed in its canonical form for host style (as the product does, symlinks resolved) and as given otherwise; raw_hash_input is always hashed as given.",
@@ -822,6 +822,34 @@
         }
       ],
       "expected": null
+    },
+    {
+      "name": "tui_in_repo_subdir_keeps_repo_identity_of_0182_p_subdir_rules",
+      "hash_style": "host",
+      "state_root": "@/state",
+      "legacy_root": null,
+      "git_dirs": [
+        "@/repo"
+      ],
+      "project_root": "@/repo/sub",
+      "cwd": "@/repo/sub",
+      "session_dir": {
+        "root": "@/sessions",
+        "hash_input": "@/repo/sub",
+        "sid": "0123456789abcdef01234733"
+      },
+      "active": [
+        {
+          "root": "@/state",
+          "hash_input": "@/repo/sub",
+          "identity_of": "@/repo"
+        }
+      ],
+      "expected": {
+        "root": "@/state",
+        "hash_input": "@/repo/sub"
+      },
+      "expected_identity": "@/repo"
     }
   ]
 }
