@@ -326,6 +326,8 @@ pub fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8 {
     };
 }
 pub const lookup_unavailable_format = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules";
+pub const isolated_run_refused_format = "error: ProjectRulesUnsupportedForIsolatedRun: the project rules at {s} are active, and a fork Skill runs outside their gate";
+pub const teamwork_refused_format = "error: ProjectRulesUnsupportedForTeamwork: the project rules at {s} are active, and Teamwork seats run outside their gate";
 
 pub fn prefetchActiveRules(
     prefetcher: *lean_trigger.Prefetcher,

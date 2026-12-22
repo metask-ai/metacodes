@@ -2142,7 +2142,7 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -11709,10 +11709,28 @@ fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_log
     return run_controls.reloadHooks(self.core_session, failure);
 }
 
+fn refuseTeamworkUnderProjectRules(self: *AbiSession, failure: *auth_login.Failure) auth_login.Error!void {
+    if (self.core_session.run_control.project_rules != .enforced) return;
+    var found = self.core_session.activeProjectRules(allocator) catch |err| switch (err) {
+        error.OutOfMemory => return auth_login.outOfMemory(failure),
+        else => return auth_login.refuse(failure, wire.STATUS_INVALID_STATE, @errorName(err)),
+    };
+    defer found.deinit(allocator);
+    const message = switch (found) {
+        .none => return,
+        .found => |rules| std.fmt.allocPrint(allocator, core.project_rule_activation.teamwork_refused_format, .{rules.directory}),
+        .unavailable => |path| std.fmt.allocPrint(allocator, core.project_rule_activation.lookup_unavailable_format, .{path}),
+    } catch return auth_login.outOfMemory(failure);
+    const refused = auth_login.refuse(failure, wire.STATUS_INVALID_STATE, message);
+    failure.owned_message = message;
+    return refused;
+}
+
 fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
         self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
@@ -11729,6 +11747,7 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
@@ -11744,6 +11763,7 @@ fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     return teamwork_session.start(&self.teamwork, request, failure);
 }

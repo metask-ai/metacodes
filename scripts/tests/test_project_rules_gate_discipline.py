@@ -20,8 +20,9 @@ FORWARDER = Path("packages/coding/src/core/subagent.zig")
 UNGATED = {
     "packages/agentcore/abi_v1.zig": (
         1,
-        "the fork executor of AgentSession.runIsolated, which refuses a Run whose project rules "
-        "are enforced (ProjectRulesUnsupportedForIsolatedRun) before this child exists",
+        "the fork executor of AgentSession.runIsolated, which runs only when no project rules are "
+        "active: a Run with active rules is refused (ProjectRulesUnsupportedForIsolatedRun) before "
+        "this child exists",
     ),
     "packages/coding/src/core/agent_job_registry.zig": (
         1,

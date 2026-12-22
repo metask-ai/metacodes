@@ -267,10 +267,17 @@ object in `<state root>/config.json`:
   stops the loop with the reason and leaves the goal active. Headless (`-p`)
   refuses a Run before any request when the project has active rules and its
   session directory cannot be opened, since the rule checks could not be
-  recorded. Two gaps remain for now: in the interactive interface a
-  `context: fork` Skill the user invokes directly is refused
-  (`ProjectRulesUnsupportedForIsolatedRun`) even when the project has no
-  active rules, and Teamwork (preview) seats run outside the project rules.
+  recorded. A `context: fork` Skill the user invokes directly runs its own
+  loop outside the gate, so it is checked first: with no active project
+  rules it runs; with active rules it is refused
+  (`ProjectRulesUnsupportedForIsolatedRun`) and the refusal names the rules
+  directory; a location the lookup cannot check refuses it with
+  `ProjectRulesLookupUnavailable` and that path. Teamwork (preview) seats
+  also run outside the gate, so on a Session that enforces project rules
+  Teamwork refuses to prepare, interview or start while the project has
+  active rules (`ProjectRulesUnsupportedForTeamwork`, naming the rules
+  directory) or while the lookup cannot check a location (the path is in
+  the refusal); this covers `/teamwork` in the interactive interface.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The TUI shows a transient single-line
   `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean

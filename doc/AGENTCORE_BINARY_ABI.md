@@ -5239,7 +5239,12 @@ with `decision` `reject` records the decision and starts nothing (`outcome`
 `rejected`); with `approve` it starts the run on the proposal, or on `text`
 when the user edited it, and returns `outcome` `started`. A `run_id` that is
 not the pending proposal's is `run_id_mismatch`, no pending proposal
-`no_proposal`, `start` before `interview` `not_interviewed`.
+`no_proposal`, `start` before `interview` `not_interviewed`. Teamwork seats
+run outside the project rule gate, so on a Session whose `project_rules` is
+enforced, `prepare`, `interview` and `start` return `INVALID_STATE` while the
+project has active rules (the message names
+`ProjectRulesUnsupportedForTeamwork` and the rules directory) or while the
+rules lookup cannot check a location (the message names that path).
 
 With the `teamwork` preview and `CALLBACK_FLAG_EXTENDED_EVENTS`, a Session
 publishes two additional single-key JSON observations through `on_event`.

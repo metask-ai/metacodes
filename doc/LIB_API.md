@@ -300,8 +300,11 @@ suspended Run 续跑（`resumeWithResults`）同样不 poison，答案不进入 
 `TeamCreate` 返回 `ProjectRulesRequireSynchronousAgent`，后台 `Bash` 和 `Monitor` 返回
 `ProjectRulesRequireSynchronousExecution`。默认 `.ignored` 不读 bundle。ephemeral Session 上设置
 非默认值在 create 时被拒（`error.RunControlRequiresRunJournal`）；启用 project rules 的
-Session 拒绝 `runIsolated`（`error.ProjectRulesUnsupportedForIsolatedRun`），因为 executor
-自己的 loop 不在 gate 之内。C ABI 的 `SessionConfigV1` 没有这个字段。
+Session 在 `runIsolated` 前先查一次激活规则（`AgentSession.activeProjectRules`）：没有激活规则就照常
+运行；有激活规则就拒绝（`error.ProjectRulesUnsupportedForIsolatedRun`，`run_refusal_notice` 写明规则
+目录），因为 executor 自己的 loop 不在 gate 之内；查不了的位置按
+`error.ProjectRulesLookupUnavailable` 拒绝并给出路径，取不到 state root 时按
+`error.ProjectRulesStateRootUnavailable` 拒绝。C ABI 的 `SessionConfigV1` 没有这个字段。
 
 新 lease 先以 `<lock>.<run_id>.<attempt>` 写好记录再用不覆盖的 link（Windows：move）发布，所以
 锁文件名下永远不会出现空文件；不支持硬链接的文件系统退回原地创建。产品宿主在 Run

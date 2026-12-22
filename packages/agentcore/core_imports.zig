@@ -39,6 +39,7 @@ pub const permission_session_rules = @import("metacodes-guard").permission.sessi
 pub const permission_settings = @import("metacodes-guard").permission.settings;
 pub const plugin = @import("metacodes-coding").plugin.root;
 pub const prompt_sections = @import("metacodes-guard").core.prompt_sections;
+pub const project_rule_activation = @import("metacodes-coding").core.project_rule_activation;
 pub const protocol = struct {
     pub const ui_backend = @import("metacodes-guard").core.protocol.ui_backend;
     pub const ui_event = @import("metacodes-guard").core.protocol.ui_event;

@@ -1115,6 +1115,7 @@ metacodes-core.agent_session.AgentSession.submitInput: fn submitInput(self: *Age
 metacodes-core.agent_session.AgentSession.lastAdmittedRunId: fn lastAdmittedRunId(self: *AgentSession) u64
 metacodes-core.agent_session.AgentSession.runInputReconciliation: fn runInputReconciliation(self: *AgentSession, run_id: u64) ?run_input.Reconciliation
 metacodes-core.agent_session.AgentSession.admitRun: fn admitRun( self: *AgentSession, run_id: u64, sink: EventSink, ) LifecycleError!AdmittedRun
+metacodes-core.agent_session.AgentSession.activeProjectRules: fn activeProjectRules(self: *const AgentSession, allocator: std.mem.Allocator) !project_rule_activation.RulesLookupResult
 metacodes-core.agent_session.AgentSession.abort: fn abort(self: *AgentSession, run_id: u64, reason: AbortReason) LifecycleError!void
 metacodes-core.agent_session.AgentSession.emitLifecycleEvent: fn emitLifecycleEvent(self: *AgentSession, event: CoreEvent) void
 metacodes-core.agent_session.AgentSession.noteCallbackFailure: fn noteCallbackFailure(self: *AgentSession) void
@@ -4063,6 +4064,8 @@ metacodes-core.project_rule_activation.shadowed_rules_format: const = "note: enf
 metacodes-core.project_rule_activation.shadowed_unavailable_format: const = "note: enforcing the project rules at {s}; {s} could not be checked for other active project rules"
 metacodes-core.project_rule_activation.shadowNotice: fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8
 metacodes-core.project_rule_activation.lookup_unavailable_format: const = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules"
+metacodes-core.project_rule_activation.isolated_run_refused_format: const = "error: ProjectRulesUnsupportedForIsolatedRun: the project rules at {s} are active, and a fork Skill runs outside their gate"
+metacodes-core.project_rule_activation.teamwork_refused_format: const = "error: ProjectRulesUnsupportedForTeamwork: the project rules at {s} are active, and Teamwork seats run outside their gate"
 metacodes-core.project_rule_activation.prefetchActiveRules: fn prefetchActiveRules( prefetcher: *lean_trigger.Prefetcher, allocator: std.mem.Allocator, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) bool
 metacodes-core.project_rule_activation.ensureActiveRulesLean: fn ensureActiveRulesLean( allocator: std.mem.Allocator, io: std.Io, lookup: RulesLookup, require_state_root: bool, lean_opts: lean_trigger.EnsureOptions, ) (error{ ProjectRulesStateRootUnavailable, ProjectRulesLookupUnavailable, InvalidSessionDirectory } || lean_trigger.Error)!lean_trigger.EnsureResult
 metacodes-core.project_rule_activation.RulesLookup: struct
