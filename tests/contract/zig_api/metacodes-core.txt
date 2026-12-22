@@ -1225,6 +1225,16 @@ metacodes-core.conversation.MessagePosition.ordinal: fn ordinal(self: MessagePos
 metacodes-core.conversation.MessagePosition.index: fn index(self: MessagePosition) usize
 metacodes-core.conversation.RewindError: const = error{ PositionOutOfRange, NotUserMessage, PositionCompacted, }
 metacodes-core.conversation.isUserPrompt: fn isUserPrompt(m: msg.Message) bool
+metacodes-core.conversation.SignedReplays: struct
+metacodes-core.conversation.SignedReplays.entries: [16]Entry = @splat(.{})
+metacodes-core.conversation.SignedReplays.next: usize = 0
+metacodes-core.conversation.SignedReplays.Route: enum(u64)
+metacodes-core.conversation.SignedReplays.Route.none = 0
+metacodes-core.conversation.SignedReplays.Route._
+metacodes-core.conversation.SignedReplays.Route.of: fn of(endpoint: []const u8, model: []const u8) Route
+metacodes-core.conversation.SignedReplays.noteRefused: fn noteRefused(self: *SignedReplays, route: Route) void
+metacodes-core.conversation.SignedReplays.noteAccepted: fn noteAccepted(self: *SignedReplays, route: Route) void
+metacodes-core.conversation.SignedReplays.stopped: fn stopped(self: *const SignedReplays, route: Route) bool
 metacodes-core.conversation.Conversation: struct
 metacodes-core.conversation.Conversation.allocator: std.mem.Allocator
 metacodes-core.conversation.Conversation.messages: std.ArrayList(msg.Message)
@@ -1234,6 +1244,7 @@ metacodes-core.conversation.Conversation.compact_summary: ?[]u8 = null
 metacodes-core.conversation.Conversation.mutation_version: u64 = 0
 metacodes-core.conversation.Conversation.shrink_epoch: u64 = 0
 metacodes-core.conversation.Conversation.usage_anchor: ?UsageAnchor = null
+metacodes-core.conversation.Conversation.signed_replays: SignedReplays = .{}
 metacodes-core.conversation.Conversation.snapshot_mutex: sync.Mutex = .{}
 metacodes-core.conversation.Conversation.init: fn init(allocator: std.mem.Allocator) Conversation
 metacodes-core.conversation.Conversation.deinit: fn deinit(self: *Conversation) void
@@ -8613,6 +8624,7 @@ metacodes-core.client.StreamResponse.done: bool = false
 metacodes-core.client.StreamResponse.user_query: []const u8 = ""
 metacodes-core.client.StreamResponse.image_placeholder_ids: ?[]const []const u8 = null
 metacodes-core.client.StreamResponse.request_prefix: ?api_reasoning_item.Digest = null
+metacodes-core.client.StreamResponse.signed_thinking_sent: bool = false
 metacodes-core.client.StreamResponse.id: log.RequestId
 metacodes-core.client.StreamResponse.http_status: u16 = 0
 metacodes-core.client.StreamResponse.retry_attempt: u32 = 0
@@ -8726,6 +8738,7 @@ metacodes-core.api_stream.ApiResponse = metacodes-core.client.ApiResponse
 metacodes-core.api_stream.StreamHandle: struct
 metacodes-core.api_stream.StreamHandle.ctx: *anyopaque
 metacodes-core.api_stream.StreamHandle.image_placeholder_ids: ?[]const []const u8 = null
+metacodes-core.api_stream.StreamHandle.signed_thinking_sent: bool = false
 metacodes-core.api_stream.StreamHandle.nextFn: *const fn (ctx: *anyopaque) anyerror!?StreamEvent
 metacodes-core.api_stream.StreamHandle.deinitFn: *const fn (ctx: *anyopaque) void
 metacodes-core.api_stream.StreamHandle.stopReasonFn: *const fn (ctx: *anyopaque) StopReason
@@ -9830,6 +9843,7 @@ metacodes-core.api_request.SerializationReport.image_results: usize = 0
 metacodes-core.api_request.SerializationReport.image_placeholders: usize = 0
 metacodes-core.api_request.SerializationReport.placeholder_ids: std.ArrayList([]const u8) = .empty
 metacodes-core.api_request.SerializationReport.request_prefix: ?reasoning_item.Digest = null
+metacodes-core.api_request.SerializationReport.signed_thinking_sent: bool = false
 metacodes-core.api_request.SerializationReport.deinit: fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void
 metacodes-core.api_request.SerializationReport.notePlaceholder: fn notePlaceholder(self: *SerializationReport, allocator: std.mem.Allocator, tool_use_id: []const u8) !void
 metacodes-core.api_request.SerializationReport.imagesNative: fn imagesNative(self: SerializationReport) bool

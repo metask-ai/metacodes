@@ -1243,6 +1243,7 @@ pub const Client = struct {
                 errdefer sr.deinit();
                 sr.image_placeholder_ids = try report.placeholder_ids.toOwnedSlice(client.allocator);
                 sr.request_prefix = report.request_prefix;
+                sr.signed_thinking_sent = report.signed_thinking_sent;
                 return sr;
             },
             .full_body => unreachable,
@@ -1960,6 +1961,7 @@ pub const StreamResponse = struct {
     /// 序列化时走占位的图像 tool_result id(owned 切片,元素借用),随 StreamHandle 回传给 agent_loop。
     image_placeholder_ids: ?[]const []const u8 = null,
     request_prefix: ?api_reasoning_item.Digest = null,
+    signed_thinking_sent: bool = false,
     /// 本次流式请求的 request_id，所有下游（stream event、agent loop、工具调用）
     /// 用它把日志串起来。
     id: log.RequestId,
@@ -2004,6 +2006,7 @@ pub const StreamResponse = struct {
         return .{
             .ctx = @ptrCast(self),
             .image_placeholder_ids = self.image_placeholder_ids,
+            .signed_thinking_sent = self.signed_thinking_sent,
             .nextFn = &hNext,
             .deinitFn = &hDeinit,
             .stopReasonFn = &hStopReason,

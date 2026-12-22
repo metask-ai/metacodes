@@ -117,6 +117,78 @@ pub fn isUserPrompt(m: msg.Message) bool {
     return has_prompt_content;
 }
 
+pub const SignedReplays = struct {
+    entries: [16]Entry = @splat(.{}),
+    next: usize = 0,
+
+    pub const Route = enum(u64) {
+        none = 0,
+        _,
+
+        pub fn of(endpoint: []const u8, model: []const u8) Route {
+            var hash = std.hash.Wyhash.init(endpoint.len);
+            hash.update(endpoint);
+            hash.update(model);
+            return @enumFromInt(hash.final() | 1);
+        }
+    };
+
+    const Entry = struct { route: Route = .none, consecutive: u8 = 0, total: u8 = 0 };
+    const max_consecutive = 2;
+    const max_total = 4;
+
+    pub fn noteRefused(self: *SignedReplays, route: Route) void {
+        const entry = self.find(route) orelse blk: {
+            const slot = &self.entries[self.next];
+            self.next = (self.next + 1) % self.entries.len;
+            slot.* = .{ .route = route };
+            break :blk slot;
+        };
+        entry.consecutive +|= 1;
+        entry.total +|= 1;
+    }
+
+    pub fn noteAccepted(self: *SignedReplays, route: Route) void {
+        const entry = self.find(route) orelse return;
+        entry.consecutive = 0;
+    }
+
+    pub fn stopped(self: *const SignedReplays, route: Route) bool {
+        for (self.entries) |entry| {
+            if (entry.route == route) return entry.consecutive >= max_consecutive or entry.total >= max_total;
+        }
+        return false;
+    }
+
+    fn find(self: *SignedReplays, route: Route) ?*Entry {
+        for (&self.entries) |*entry| if (entry.route == route) return entry;
+        return null;
+    }
+};
+
+test "SignedReplays stops a route after two refusals in a row or four in all, and no other route" {
+    var replays: SignedReplays = .{};
+    const first = SignedReplays.Route.of("e1", "m");
+    const second = SignedReplays.Route.of("e2", "m");
+    try std.testing.expect(!replays.stopped(first));
+    replays.noteRefused(first);
+    try std.testing.expect(!replays.stopped(first));
+    replays.noteAccepted(first);
+    replays.noteRefused(first);
+    try std.testing.expect(!replays.stopped(first));
+    replays.noteRefused(first);
+    try std.testing.expect(replays.stopped(first));
+    try std.testing.expect(!replays.stopped(.of("e1", "n")));
+    try std.testing.expect(!replays.stopped(.of("e", "1m")));
+
+    for (0..4) |_| {
+        try std.testing.expect(!replays.stopped(second));
+        replays.noteRefused(second);
+        replays.noteAccepted(second);
+    }
+    try std.testing.expect(replays.stopped(second));
+}
+
 pub const Conversation = struct {
     allocator: std.mem.Allocator,
     messages: std.ArrayList(msg.Message),
@@ -143,6 +215,7 @@ pub const Conversation = struct {
     /// auto-compact 的 token 估算以它为基准,只对锚点之后新 append 的消息做本地估算,
     /// 避免估算器与各家 tokenizer 的偏差随会话长度放大(对齐 cc 用 usage 算 context%)。
     usage_anchor: ?UsageAnchor = null,
+    signed_replays: SignedReplays = .{},
     // 快照锁:保护 messages.items 的结构性改动(append → 可能 realloc)与 transcript 快照
     // 遍历的互斥。生成期 watcher 线程按 Ctrl+O 调 transcript_viewer 遍历 messages.items,
     // 与主线程 agent_loop 的 append 并发——append 触发 ArrayList realloc 会使遍历中的旧
@@ -445,6 +518,7 @@ pub const Conversation = struct {
         // 无摘要 → 爆 context/丢压缩。summary dupe 到 dst;errdefer out.deinit() 失败时释放。
         out.compact_boundary = self.compact_boundary;
         if (self.compact_summary) |s| out.compact_summary = try dst.dupe(u8, s);
+        out.signed_replays = self.signed_replays;
         return out;
     }
 

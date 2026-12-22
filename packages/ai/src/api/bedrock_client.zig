@@ -284,7 +284,9 @@ pub const BedrockClient = struct {
         errdefer self.allocator.free(placeholder_ids);
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |handle| {
+            if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {
+                var handle = opened;
+                handle.signed_thinking_sent = report.signed_thinking_sent;
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -628,6 +630,7 @@ fn serializeContent(
             if (!std.mem.eql(u8, item.model, req.model)) continue;
             if (!std.mem.startsWith(u8, item.json, REASONING_ITEM_PREFIX)) continue;
             try out.appendSlice(allocator, item.json);
+            report.signed_thinking_sent = true;
             try out.append(allocator, ',');
         },
         .text => |t| {

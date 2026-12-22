@@ -389,6 +389,7 @@ pub const SerializationReport = struct {
     /// 发原生块、一部分占位,单个布尔表达不了。
     placeholder_ids: std.ArrayList([]const u8) = .empty,
     request_prefix: ?reasoning_item.Digest = null,
+    signed_thinking_sent: bool = false,
 
     pub fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void {
         self.placeholder_ids.deinit(allocator);
@@ -659,6 +660,7 @@ fn serializeContent(
                 const entries = reasoning_item.anthropicContent(item, gate orelse continue) orelse continue;
                 placed = try appendSignedThinking(entries, answerOf(content[i + 1 ..]), first, buf, allocator) orelse continue;
                 signed = true;
+                report.signed_thinking_sent = true;
                 first = false;
                 continue;
             },

@@ -389,9 +389,11 @@ pub const OpenAIClient = struct {
         errdefer self.allocator.free(placeholder_ids);
         while (true) {
             var retry_hint = client_mod.RetryHint{};
-            if (self.doStreamWithAuthReplay(body, abort, dialect, content_chunks, placeholder_ids, generation_tokens, &retry_hint)) |handle| {
+            if (self.doStreamWithAuthReplay(body, abort, dialect, content_chunks, placeholder_ids, generation_tokens, &retry_hint)) |opened| {
+                var handle = opened;
                 const stream: *OpenAIStream = @ptrCast(@alignCast(handle.ctx));
                 if (report.request_prefix) |prefix| stream.reasoning_details = .init(self.allocator, prefix);
+                handle.signed_thinking_sent = report.signed_thinking_sent;
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -2108,6 +2110,7 @@ fn serializeOpenAIMessage(
     // 把 assistant 消息的 thinking 块按序拼成 `reasoning_content`。无思考且无 tool_use 的普通
     // 历史文本消息仍省略该键,保持跨普通对话轮次的既有请求形态。
     const details_sent = if (gate) |g| m.role == .assistant and try appendReasoningDetails(allocator, out, m.content, g) else false;
+    if (details_sent) report.signed_thinking_sent = true;
     if (m.role == .assistant and profile.echoes_reasoning_content and !echo_think_chunks and !details_sent) {
         var reasoning: std.ArrayList(u8) = .empty;
         defer reasoning.deinit(allocator);

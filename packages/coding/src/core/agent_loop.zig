@@ -3510,6 +3510,9 @@ const TurnDriver = struct {
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
+            if (conversation.signed_replays.stopped(signed_route))
+                try rejected_thinking.withholdSigned(allocator, api_messages.items);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
                     allocator,
@@ -3729,7 +3732,7 @@ const TurnDriver = struct {
                             };
                         }
                         if (request_thinking_retries == 0) {
-                            const removed = try rejected_thinking.recover(conversation);
+                            const removed = try rejected_thinking.recover(conversation, signed_route);
                             if (removed > 0) {
                                 request_thinking_retries += 1;
                                 log.warn("agent", "provider rejected replayed thinking turn={d}: removed {d} signed item(s), retrying once", .{ turns + 1, removed });
@@ -4013,6 +4016,7 @@ const TurnDriver = struct {
             else
                 .succeeded;
             if (provider_outcome == .succeeded) {
+                if (stream.signed_thinking_sent) conversation.signed_replays.noteAccepted(signed_route);
                 counters.saw_successful_provider_response = true;
                 if (!response_usage.reported) counters.usage_unknown = true;
             }
@@ -4192,7 +4196,7 @@ const TurnDriver = struct {
                     continue :request_recovery;
                 }
                 if (request_thinking_retries == 0 and !showed_output and !tool_call_started) {
-                    const removed = try rejected_thinking.recover(conversation);
+                    const removed = try rejected_thinking.recover(conversation, signed_route);
                     if (removed > 0) {
                         request_thinking_retries += 1;
                         log.warnId("agent", rid_for_turn, "provider rejected replayed thinking in the stream: removed {d} signed item(s), retrying once", .{removed});
@@ -6020,6 +6024,8 @@ fn estimateNextRequestTokens(
     // 冷路径(首轮/后端不报 usage/前缀被 compact 改写):序列化真实下一请求做全量估算。
     var api_messages = try buildApiMessages(conversation, allocator, inject_user_context, synthetic_user_input);
     defer freeApiMessages(&api_messages, allocator);
+    if (conversation.signed_replays.stopped(.of(provider.endpointId(), model_override orelse provider.model())))
+        try rejected_thinking.withholdSigned(allocator, api_messages.items);
     return estimateApiRequestTokens(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override);
 }
 

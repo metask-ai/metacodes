@@ -1420,6 +1420,7 @@ const StreamWrapper = struct {
             .ctx = self,
             // The serialization decision belongs to the base stream; pass it through untouched.
             .image_placeholder_ids = self.base.image_placeholder_ids,
+            .signed_thinking_sent = self.base.signed_thinking_sent,
             .nextFn = next,
             .deinitFn = deinit,
             .stopReasonFn = stopReason,

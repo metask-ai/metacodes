@@ -1950,8 +1950,14 @@ or call in between was changed since is withheld as well.
 When a provider refuses a signature all the same (`is bound to a different
 conversation`, `Invalid signature in thinking block`), the agent loop removes
 every signed item from the conversation and sends the request once more; the
-later requests of that session no longer carry them. This covers Bedrock's
-items too.
+later requests of that session no longer carry them. Blocks signed after that
+are sent again, so a refusal over one changed prefix costs no continuity. An
+endpoint that refuses the same model twice in a row, or four times in all, gets
+no signed item from that conversation again: its requests keep the shape they
+had before items existed. A completed response to a request that carried signed
+items ends a row. The count lives in memory with the conversation, per endpoint
+and model. Compaction and a copy of the conversation keep it; a sub-agent and a
+resumed session start without it. This covers Bedrock's items too.
 
 Each item counts as 2,048 tokens in the conversation's own estimate, like the
 Responses items. The estimate and the AgentCore byte budget that serialize the

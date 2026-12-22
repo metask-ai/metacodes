@@ -638,6 +638,96 @@ test "L2 a refused signature is removed from the session and the request sent on
     }
 }
 
+const REFUSED_SIGNATURE = harness.MockServer.RejectRule{
+    .needle = "\"signature\":\"SIG-",
+    .status_line = "HTTP/1.1 400 Bad Request",
+    .body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" ++ BOUND_ELSEWHERE ++ "\"}}",
+};
+
+fn expectRuns(server: *harness.MockServer, session: *Session, provider: cc.api_provider.Provider, counts: []const usize) !void {
+    for (counts) |count| {
+        try testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.run(provider, "what time is it", "sys"));
+        try testing.expectEqual(count, server.requestCount());
+    }
+}
+
+fn carriesSignature(server: *harness.MockServer, index: usize) bool {
+    return has(server.requestAt(index).?.body(), REFUSED_SIGNATURE.needle);
+}
+
+test "L2 an endpoint that refuses every signature costs two extra requests in all, and another model or endpoint still gets its own" {
+    const a = testing.allocator;
+    const other = "claude-opus-5-5";
+    const answers = [_][]const u8{ANTHROPIC_TOOL_TURN} ++ [_][]const u8{ANTHROPIC_FINAL_TURN} ** 7;
+    var server = try harness.MockServer.startCassetteRejecting(&answers, REFUSED_SIGNATURE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, CLAUDE, url, null);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    try expectRuns(server, &session, owned.provider(), &.{ 3, 5, 6, 7 });
+    for ([_]bool{ false, true, false, true, false, false, false }, 0..) |sent, i| try testing.expectEqual(sent, carriesSignature(server, i));
+    try testing.expect(session.signedItems() > 0);
+
+    var switched = try anthropicProvider(a, other, url, null);
+    defer switched.deinit();
+    try expectRuns(server, &session, switched.provider(), &.{ 8, 10 });
+    try testing.expect(!carriesSignature(server, 7));
+    try testing.expect(carriesSignature(server, 8));
+    try testing.expect(!carriesSignature(server, 9));
+
+    try expectRuns(server, &session, owned.provider(), &.{11});
+    try testing.expect(!carriesSignature(server, 10));
+
+    var elsewhere = try harness.MockServer.startCassette(&.{ANTHROPIC_FINAL_TURN}, 0);
+    defer elsewhere.stop();
+    const elsewhere_url = try elsewhere.urlOwned(a);
+    defer a.free(elsewhere_url);
+    var moved = try anthropicProvider(a, CLAUDE, elsewhere_url, null);
+    defer moved.deinit();
+    try expectRuns(elsewhere, &session, moved.provider(), &.{1});
+    try testing.expect(carriesSignature(elsewhere, 0));
+}
+
+test "L2 one refusal does not stop the signatures made after it" {
+    const a = testing.allocator;
+    var rule = REFUSED_SIGNATURE;
+    rule.needle = "SIG-1/+=";
+    var server = try harness.MockServer.startCassetteRejecting(&.{ ANTHROPIC_TOOL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_TOOL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN }, rule);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, CLAUDE, url, null);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    try expectRuns(server, &session, owned.provider(), &.{ 3, 4, 7, 8 });
+    for ([_]usize{ 3, 4, 7 }) |i| try testing.expect(has(server.requestAt(i).?.body(), "\"signature\":\"SIG-3\""));
+}
+
+test "L2 OpenRouter: signatures refused inside an accepted stream stop after two as well" {
+    const a = testing.allocator;
+    const answers = [_][]const u8{ OPENROUTER_TOOL_TURN, OPENROUTER_FINAL_TURN } ** 3;
+    var server = try harness.MockServer.startCassetteRejecting(&answers, .{
+        .needle = REFUSED_SIGNATURE.needle,
+        .status_line = "HTTP/1.1 200 OK",
+        .body = "data: {\"error\":{\"message\":\"" ++ BOUND_ELSEWHERE ++ "\",\"code\":400},\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n",
+    });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try openRouterProvider(a, "anthropic/claude-opus-5.6", url);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    try expectRuns(server, &session, owned.provider(), &.{ 3, 6, 8 });
+    const last = server.requestAt(7).?.body();
+    try testing.expect(!has(last, "reasoning_details"));
+    try testing.expect(has(last, "\"reasoning_content\":\"plan it\""));
+}
+
 test "L2 a refusal that comes back without any signed block ends the run instead of looping" {
     const a = testing.allocator;
     var server = try harness.MockServer.startCassetteRejecting(&.{ ANTHROPIC_TOOL_TURN, ANTHROPIC_FINAL_TURN }, .{

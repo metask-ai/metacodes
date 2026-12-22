@@ -1006,6 +1006,7 @@ pub const StreamHandle = struct {
     /// 原生发出。切片由流对象拥有、随其 deinit 释放;元素借用请求消息里的 id 字节,只在
     /// agent_loop 紧接请求之后做送达判断时读取。
     image_placeholder_ids: ?[]const []const u8 = null,
+    signed_thinking_sent: bool = false,
     nextFn: *const fn (ctx: *anyopaque) anyerror!?StreamEvent,
     deinitFn: *const fn (ctx: *anyopaque) void,
     stopReasonFn: *const fn (ctx: *anyopaque) StopReason,

@@ -333,7 +333,7 @@ test "L2 bedrock: a refused signature is removed from the session and the reques
     defer a.free(first);
     const second = try endTurn(a);
     defer a.free(second);
-    var server = try harness.MockServer.startCassetteRejecting(&.{ first, second, second }, .{
+    var server = try harness.MockServer.startCassetteRejecting(&.{ first, second, second, first, second, first, second }, .{
         .needle = "SIG-1",
         .status_line = "HTTP/1.1 400 Bad Request",
         .body = "{\"message\":\"The model returned the following errors: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \\\"drop_block\\\".\"}",
@@ -356,6 +356,12 @@ test "L2 bedrock: a refused signature is removed from the session and the reques
     _ = try runLoop(a, &conv, owned.provider(), root);
     try std.testing.expectEqual(@as(usize, 4), server.requestCount());
     try std.testing.expect(!has(server.requestAt(3).?.body(), "reasoningContent"));
+    for ([_]usize{ 7, 9 }) |count| {
+        try conv.appendText(.user, "again");
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, (try runLoop(a, &conv, owned.provider(), root)).stop_reason);
+        try std.testing.expectEqual(count, server.requestCount());
+    }
+    try std.testing.expect(!has(server.requestAt(8).?.body(), "reasoningContent"));
 }
 
 fn exceptionBody(a: std.mem.Allocator, exception_type: []const u8, payload: []const u8) ![]u8 {

@@ -1,14 +1,39 @@
 const std = @import("std");
 const kernel = @import("metacodes-kernel");
 const Conversation = kernel.conversation.Conversation;
+const SignedReplays = kernel.conversation.SignedReplays;
 const msg = kernel.message;
 const ai = @import("metacodes-ai");
 const model_error = ai.api.model_error;
+const types = ai.types;
 const reasoning_item = ai.api.request.reasoning_item;
 
-pub fn recover(conversation: *Conversation) error{OutOfMemory}!usize {
+pub fn recover(conversation: *Conversation, route: SignedReplays.Route) error{OutOfMemory}!usize {
     if (!model_error.failureRejectsThinking()) return 0;
-    return removeSigned(conversation);
+    const removed = try removeSigned(conversation);
+    if (removed > 0) conversation.signed_replays.noteRefused(route);
+    return removed;
+}
+
+pub fn withholdSigned(allocator: std.mem.Allocator, messages: []types.ApiMessage) error{OutOfMemory}!void {
+    for (messages) |*m| {
+        var signed: usize = 0;
+        for (m.content) |part| signed += @intFromBool(isSignedPart(part));
+        if (signed == 0) continue;
+        const kept = try allocator.alloc(types.ApiContent, m.content.len - signed);
+        var next: usize = 0;
+        for (m.content) |part| {
+            if (isSignedPart(part)) continue;
+            kept[next] = part;
+            next += 1;
+        }
+        allocator.free(m.content);
+        m.content = kept;
+    }
+}
+
+fn isSignedPart(part: types.ApiContent) bool {
+    return part == .reasoning_item and reasoning_item.wireOf(part.reasoning_item.json).carriesClaudeSignature();
 }
 
 pub fn removeSigned(conversation: *Conversation) error{OutOfMemory}!usize {
@@ -162,12 +187,60 @@ test "recover acts on a refused signature only" {
     var c = Conversation.init(testing.allocator);
     defer c.deinit();
     try appendAssistant(&c, &.{SIGNED}, "one");
-    try testing.expectEqual(@as(usize, 0), try recover(&c));
+    try testing.expectEqual(@as(usize, 0), try recover(&c, .of("e", "m")));
     model_error.noteHttpFailure(400, "{\"error\":{\"message\":\"max_tokens is too large\"}}");
-    try testing.expectEqual(@as(usize, 0), try recover(&c));
+    try testing.expectEqual(@as(usize, 0), try recover(&c, .of("e", "m")));
     model_error.noteHttpFailure(500, "{\"error\":{\"message\":\"Invalid `signature` in `thinking` block\"}}");
-    try testing.expectEqual(@as(usize, 0), try recover(&c));
+    try testing.expectEqual(@as(usize, 0), try recover(&c, .of("e", "m")));
     model_error.noteHttpFailure(400, "{\"message\":\"The model returned the following errors: messages.1.content.0: Invalid `signature` in `thinking` block\"}");
-    try testing.expectEqual(@as(usize, 1), try recover(&c));
-    try testing.expectEqual(@as(usize, 0), try recover(&c));
+    try testing.expectEqual(@as(usize, 1), try recover(&c, .of("e", "m")));
+    try testing.expectEqual(@as(usize, 0), try recover(&c, .of("e", "m")));
+}
+
+test "recover counts a refusal against its route only once something was removed" {
+    var capture = model_error.Capture{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    var c = Conversation.init(testing.allocator);
+    defer c.deinit();
+    model_error.noteHttpFailure(400, "{\"error\":{\"message\":\"Invalid `signature` in `thinking` block\"}}");
+    for (0..3) |_| try testing.expectEqual(@as(usize, 0), try recover(&c, .of("e", "m")));
+    try testing.expect(!c.signed_replays.stopped(.of("e", "m")));
+    for (0..2) |_| {
+        try testing.expect(!c.signed_replays.stopped(.of("e", "m")));
+        try appendAssistant(&c, &.{SIGNED}, "one");
+        try testing.expectEqual(@as(usize, 1), try recover(&c, .of("e", "m")));
+    }
+    try testing.expect(c.signed_replays.stopped(.of("e", "m")));
+
+    var copy = try c.cloneInto(testing.allocator);
+    defer copy.deinit();
+    try testing.expect(copy.signed_replays.stopped(.of("e", "m")));
+    var preview = try c.cloneForCompactPreview(testing.allocator, 1);
+    defer preview.deinit();
+    try testing.expect(c.replaceWithOwnedIfSuffixUnchanged(&preview.suffix, &preview.conversation));
+    try testing.expect(c.signed_replays.stopped(.of("e", "m")));
+}
+
+fn withholdUnderPressure(allocator: std.mem.Allocator) !void {
+    const answer = [_]types.ApiContent{
+        .{ .reasoning_item = .{ .model = "m", .json = SIGNED } },
+        .{ .reasoning_item = .{ .model = "m", .json = RESPONSES } },
+        .{ .text = "answer" },
+    };
+    var messages: [2]types.ApiMessage = undefined;
+    messages[0] = .{ .role = .assistant, .content = try allocator.dupe(types.ApiContent, &answer) };
+    defer allocator.free(messages[0].content);
+    messages[1] = .{ .role = .assistant, .content = try allocator.dupe(types.ApiContent, &answer) };
+    defer allocator.free(messages[1].content);
+    try withholdSigned(allocator, &messages);
+    for (messages) |m| {
+        try testing.expectEqual(@as(usize, 2), m.content.len);
+        try testing.expectEqualStrings(RESPONSES, m.content[0].reasoning_item.json);
+        try testing.expectEqualStrings("answer", m.content[1].text);
+    }
+}
+
+test "withholdSigned leaves the signed items out of the request alone, and frees everything when an allocation fails" {
+    try testing.checkAllAllocationFailures(testing.allocator, withholdUnderPressure, .{});
 }
