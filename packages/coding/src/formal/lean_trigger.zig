@@ -595,6 +595,19 @@ fn clearKernelEnv() void {
     platform_paths.setEnvUtf8(lean_installer.env_fallback_base, null) catch {};
 }
 
+fn ensureForStateRootRulesForTest(allocator: std.mem.Allocator, io: std.Io, opts: EnsureOptions) Error!EnsureResult {
+    const rules_dir = std.fs.path.join(allocator, &.{ opts.state_root, "project-rules" }) catch return error.OutOfMemory;
+    defer allocator.free(rules_dir);
+    return ensureForResolvedRules(allocator, io, rules_dir, opts);
+}
+
+fn startForStateRootRulesForTest(prefetcher: *Prefetcher, opts: EnsureOptions) bool {
+    if (opts.state_root.len == 0) return false;
+    const rules_dir = std.fs.path.join(testing.allocator, &.{ opts.state_root, "project-rules" }) catch return false;
+    defer testing.allocator.free(rules_dir);
+    return prefetcher.startForResolvedRules(rules_dir, opts);
+}
+
 fn writeActivePointer(io: std.Io, tmp: *testing.TmpDir) !void {
     try tmp.dir.createDirPath(io, "project-rules");
     try tmp.dir.writeFile(io, .{ .sub_path = "project-rules/active.json", .data = "{}" });
@@ -629,11 +642,10 @@ test "no active project rules performs zero requests and spawns no prefetch" {
         .inject_fallback_path = false,
     };
 
-    const rules_dir = try std.fs.path.join(arena, &.{ root, "project-rules" });
-    try testing.expectEqual(EnsureResult.not_needed, try ensureForResolvedRules(testing.allocator, testing.io, rules_dir, opts));
+    try testing.expectEqual(EnsureResult.not_needed, try ensureForStateRootRulesForTest(testing.allocator, testing.io, opts));
     var prefetcher = Prefetcher{};
     defer prefetcher.deinit();
-    try testing.expect(!prefetcher.startForResolvedRules(rules_dir, opts));
+    try testing.expect(!startForStateRootRulesForTest(&prefetcher, opts));
     try testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
 }
 
@@ -666,7 +678,7 @@ test "active rules trigger silent prefetch and blocking wait downloads cleanly" 
     const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
 
     var prefetcher = Prefetcher{};
-    const started = prefetcher.startForResolvedRules(rules_dir, .{
+    const started = startForStateRootRulesForTest(&prefetcher, .{
         .prefix_dir = prefix,
         .state_root = state,
         .pin_override = test_bundle.pin,
@@ -714,8 +726,7 @@ test "auto_download false and missing archive pin fail closed with zero requests
         .use_env_overrides = false,
         .inject_fallback_path = false,
     };
-    const rules_dir = try std.fs.path.join(arena, &.{ root, "project-rules" });
-    try testing.expectError(error.AutoDownloadDisabled, ensureForResolvedRules(testing.allocator, testing.io, rules_dir, disabled_opts));
+    try testing.expectError(error.AutoDownloadDisabled, ensureForStateRootRulesForTest(testing.allocator, testing.io, disabled_opts));
     var msg_buf: [256]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, formatFailure(&msg_buf, error.AutoDownloadDisabled), "lean install --from") != null);
 
@@ -756,14 +767,13 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
     const test_bundle = try buildTestBundle(arena, base_version.semver, "lean-trigger-fail-closed");
-    const rules_dir = try std.fs.path.join(arena, &.{ root, "project-rules" });
 
     {
         var server = TriggerTestServer{ .listener = undefined, .mode = .slow, .bytes = test_bundle.archive_bytes };
         try server.start();
         defer server.deinit();
         const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
-        const err = ensureForResolvedRules(testing.allocator, testing.io, rules_dir, .{
+        const err = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -795,7 +805,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         var cancel_ctx = CancelCtx{ .srv = &server, .abort_sig = &sig };
         const canceller = try thread.spawn(.waiter, CancelCtx.run, .{&cancel_ctx});
         defer canceller.join();
-        const err = ensureForResolvedRules(testing.allocator, testing.io, rules_dir, .{
+        const err = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -815,7 +825,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         try server.start();
         defer server.deinit();
         const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
-        const res = ensureForResolvedRules(testing.allocator, testing.io, rules_dir, .{
+        const res = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
@@ -834,7 +844,7 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
         try server.start();
         defer server.deinit();
         const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
-        const res = ensureForResolvedRules(testing.allocator, testing.io, rules_dir, .{
+        const res = ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
             .prefix_dir = root,
             .state_root = root,
             .pin_override = test_bundle.pin,
