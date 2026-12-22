@@ -251,12 +251,12 @@
       "active": [
         {
           "root": "@/sessions",
-          "hash_input": "@/repo/"
+          "raw_hash_input": "@/repo/"
         }
       ],
       "expected": {
         "root": "@/sessions",
-        "hash_input": "@/repo/"
+        "raw_hash_input": "@/repo/"
       }
     },
     {
@@ -274,12 +274,12 @@
       "active": [
         {
           "root": "@/legacy",
-          "hash_input": "@/repo/"
+          "raw_hash_input": "@/repo/"
         }
       ],
       "expected": {
         "root": "@/legacy",
-        "hash_input": "@/repo/"
+        "raw_hash_input": "@/repo/"
       }
     },
     {
