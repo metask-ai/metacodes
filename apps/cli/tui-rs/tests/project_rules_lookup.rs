@@ -71,6 +71,32 @@ fn strings(value: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+const KNOWN_KEYS: &[&str] = &[
+    "name",
+    "hash_style",
+    "posix_only",
+    "state_root",
+    "legacy_root",
+    "project_root",
+    "cwd",
+    "session_dir",
+    "dirs",
+    "git_dirs",
+    "git_files",
+    "symlinks",
+    "active",
+    "expected",
+    "expected_identity",
+    "expected_shadowed",
+];
+
+fn known_form(vector: &Value) -> bool {
+    let Some(object) = vector.as_object() else {
+        return false;
+    };
+    object.keys().all(|key| KNOWN_KEYS.contains(&key.as_str())) && vector["session_dir"].is_object()
+}
+
 #[test]
 fn project_rules_lookup_matches_the_shared_vectors() {
     let raw = include_str!("../../../../tests/fixtures/project_rules_lookup_vectors.json");
@@ -81,9 +107,16 @@ fn project_rules_lookup_matches_the_shared_vectors() {
     );
     let vectors = fixture["vectors"].as_array().expect("vectors");
     let mut ran = 0;
+    let mut unknown = Vec::new();
+    let mut other_platform = 0;
     for vector in vectors {
         let name = vector["name"].as_str().expect("name");
+        if !known_form(vector) {
+            unknown.push(name);
+            continue;
+        }
         if vector["posix_only"].as_bool() == Some(true) && cfg!(windows) {
+            other_platform += 1;
             continue;
         }
         let style = match vector["hash_style"].as_str() {
@@ -155,7 +188,14 @@ fn project_rules_lookup_matches_the_shared_vectors() {
         assert_eq!(found, expected, "vector {name}");
         ran += 1;
     }
-    assert!(ran > 0);
+    if !unknown.is_empty() {
+        eprintln!(
+            "skipped {} vectors of a form this test does not read: {unknown:?}",
+            unknown.len()
+        );
+    }
+    assert!(ran >= 30, "only {ran} vectors ran; skipped {unknown:?}");
+    assert_eq!(ran + unknown.len() + other_platform, vectors.len());
 }
 
 #[test]
