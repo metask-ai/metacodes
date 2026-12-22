@@ -3349,7 +3349,19 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
 }
 
 fn session_rule_name(tool: &crate::kernel::event::PermissionTool) -> Option<String> {
-    (tool.namespace != "mcp").then(|| tool.name.clone())
+    if tool.namespace != "mcp" {
+        return Some(tool.name.clone());
+    }
+    let server = tool.server.as_deref()?;
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.contains("__")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    (plain(server) && plain(&tool.name) && !server.ends_with('_') && !tool.name.starts_with('_'))
+        .then(|| format!("mcp__{server}__{}", tool.name))
 }
 
 fn remember_session_rule(
