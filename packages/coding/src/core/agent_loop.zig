@@ -3871,7 +3871,8 @@ const TurnDriver = struct {
                         // P0.6 弱模型健壮性:tool input 非法 JSON(markdown 围栏/trailing comma/括号不
                         // 配平/前置噪声)→ 尽力 salvage,兜底 {}。单一 choke point 覆盖所有 provider。
                         // tu.input_json 是 owned(stream 转移),修复则 free 旧、换 owned repaired。
-                        if (!message_repair_mod.isValidJson(tu.input_json)) {
+                        const arrived_whole = message_repair_mod.isValidJson(tu.input_json);
+                        if (!arrived_whole) {
                             if (message_repair_mod.repairToolArgs(allocator, tu.input_json)) |repaired| {
                                 log.warnId("agent", rid, "tool input repaired name={s}: {s} → {s}", .{ tu.name, tu.input_json, repaired });
                                 allocator.free(tu.input_json);
@@ -3916,7 +3917,7 @@ const TurnDriver = struct {
                         // started here it would run before the user answered.
                         const id_valid = tools_common.validToolCallId(tu.id);
                         const needs_confirm = id_valid and if (permission_ctx.confirm_gate) |gate| gate.requires(tu.id, tu.name) else false;
-                        if (id_valid and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
+                        if (id_valid and arrived_whole and prefetch_enabled and not_aborted and activation_allows_prefetch and !after_root_move and !needs_confirm and sp.isStreamable(tu.name) and
                             prefetch_ctx.isPrefetchSafe(tu.name))
                         prefetch: {
                             // The same argument admission as the authoritative path
@@ -10839,5 +10840,89 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
                 try std.testing.expectEqualSlices(output_semantics.Disposition, &.{.partial}, segments.dispositions.items);
             }
         }
+    }
+}
+
+test "a call whose arguments arrived cut is not prefetched before the stream says how it stopped" {
+    const a = std.testing.allocator;
+    const RefusedRead = struct {
+        input: []const u8,
+        done: bool = false,
+
+        fn state(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self = state(ctx);
+            if (self.done) return null;
+            self.done = true;
+            const gpa = std.testing.allocator;
+            const id = try gpa.dupe(u8, "call_r");
+            errdefer gpa.free(id);
+            const name = try gpa.dupe(u8, "Read");
+            errdefer gpa.free(name);
+            return .{ .tool_use_start = .{ .id = id, .name = name, .input_json = try gpa.dupe(u8, self.input) } };
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(_: *anyopaque) api_stream.StopReason {
+            return .refusal;
+        }
+        fn requestId(_: *anyopaque) log.RequestId {
+            return log.genRequestId();
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return .{ .ctx = ctx, .nextFn = next, .deinitFn = streamDeinit, .stopReasonFn = stop, .requestIdFn = requestId };
+        }
+        fn sendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "refused-read-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "r.txt", .data = "hello\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPathFile(std.testing.io, ".", &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "r.txt" });
+    defer a.free(path);
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    try input.appendSlice(a, "{\"file_path\":");
+    try @import("metacodes-base").util.json.serializeString(path, &input, a);
+    try input.append(a, '}');
+    for ([_]bool{ true, false }) |whole| {
+        var conversation = Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "hello");
+        var fake = RefusedRead{ .input = if (whole) input.items else input.items[0 .. input.items.len - 1] };
+        var reads = ReadState.init(a);
+        defer reads.deinit();
+        var segments = CandidateSegments{ .allocator = a };
+        defer segments.deinit();
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const perm = permission_mod.createContext(.bypass_permissions, a);
+        const result = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &reads }, &backend, a);
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(whole, reads.get(path) != null);
     }
 }
