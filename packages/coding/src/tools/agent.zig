@@ -109,7 +109,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const memory_dir = if (memory_dir_owned) |p| p else "";
 
     var effective_perm = perm.scopedDerive(null);
-    if (memory_dir.len > 0) effective_perm.memdir_abs = memory_dir;
+    if (memory_dir.len > 0) {
+        effective_perm.memdir_abs = memory_dir;
+        @import("metacodes-guard").core.memory.memdir.pinRoot(memory_dir);
+    }
 
     var additional_dirs_owned: ?[][]const u8 = null;
     defer if (additional_dirs_owned) |dirs| ctx.allocator.free(dirs);

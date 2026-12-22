@@ -103,8 +103,8 @@ fn realpathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
     var out: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved = pfs.realpath(@ptrCast(&path_z), &out) orelse return error.AgentMemoryBaseUnavailable;
-    return allocator.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(resolved))));
+    const resolved = pfs.finalPathAnyVolume(@ptrCast(&path_z), &out) orelse return error.AgentMemoryBaseUnavailable;
+    return allocator.dupe(u8, resolved);
 }
 
 fn nearestExistingAncestor(allocator: std.mem.Allocator, path: []const u8) ![]u8 {

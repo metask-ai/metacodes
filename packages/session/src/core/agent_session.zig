@@ -2904,7 +2904,10 @@ pub const AgentSession = struct {
             return;
         };
         self.kg = kg;
-        if (kg.memdir_abs.len > 0) self.permission_ctx.memdir_abs = kg.memdir_abs;
+        if (kg.memdir_abs.len > 0) {
+            self.permission_ctx.memdir_abs = kg.memdir_abs;
+            @import("metacodes-guard").core.memory.memdir.pinRoot(kg.memdir_abs);
+        }
     }
 
     pub const KgRunInputs = struct {

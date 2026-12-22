@@ -820,6 +820,14 @@ fn basenameMatchesAnyDepth(pattern: []const u8, rel: []const u8, fold: bool) boo
     return matchGitignoreGlob(pattern, rel[cut..], fold);
 }
 
+pub fn physicalWithin(path: []const u8, root: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_norm = normalizeLexical(&path_buf, path) orelse return false;
+    const root_norm = normalizeLexical(&root_buf, root) orelse return false;
+    return isUnder(path_norm, root_norm, false);
+}
+
 fn isUnder(path: []const u8, base: []const u8, fold: bool) bool {
     if (path.len < base.len) return false;
     if (fold) {
