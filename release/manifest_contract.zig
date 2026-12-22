@@ -923,7 +923,7 @@ test "file rules each have their own error" {
     try testing.expectError(error.FilesNotSorted, validateFiles(&files, paths));
 
     files = linux_files;
-    files[8].path = "share/doc/EXTRA.md";
+    files[5].path = "share/doc/EXTRA.md";
     try testing.expectError(error.UnexpectedFile, validateFiles(&files, paths));
 
     try testing.expectError(error.MissingFile, validateFiles(linux_files[0 .. linux_files.len - 2], paths));
