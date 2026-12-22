@@ -1,7 +1,7 @@
 # @metask-labs/agentcore
 
-Install the Node.js API and native SDK together for macOS or glibc Linux
-(x64 and arm64) or Windows x64 (MSVC).
+Install the Node.js API and native SDK together for macOS, glibc Linux or
+Windows (MSVC), on x64 and arm64.
 
 ```sh
 npm install @metask-labs/agentcore
