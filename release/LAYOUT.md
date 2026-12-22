@@ -7,9 +7,14 @@ manifest (#47 §5.2, stage 5 / #80). `zig build release:stage -Drelease-layout=t
 also runs the executables. Nothing outside this tree is part of the unit, and a
 file inside it that the manifest does not name fails `release:check`.
 
-The unit is complete on every release target (manifest `schema_version` 2,
-doc/INSTALL_DESIGN.md): the TUI, the full TinyKG (CLI and daemon) and both Lean
-governance kernels, with nothing to install beside it.
+The unit is self-contained on every release target (manifest `schema_version` 2,
+doc/INSTALL_DESIGN.md): the embedded TUI and the full TinyKG (CLI and daemon)
+ship inside the main archive, while the Lean governance kernel
+(`metacodes-lean-kernel[.exe]`) ships as a separate verified archive downloaded
+on demand when project rules or formal verification need it. Keeping
+`schema_version` at `2` with optional `components[].delivery` and `archive`
+fields lets released `0.18.x` `metacodes update` and `install.sh` upgrade
+directly (`ignore_unknown_fields`).
 
 Documents and licences are declared in `release/documents.json`. The full
 release and `zig build release:docs` share these exact copy steps.
@@ -25,9 +30,6 @@ metacodes-<version>-<target-id>/
 │   ├── metacodes-fs-helper             trusted native filesystem executor (Linux and macOS units only)
 │   ├── busybox[.exe]                   role=runtime_asset (fallback shell; Linux and Windows units only)
 │   └── rg[.exe]                        role=runtime_asset (ripgrep, Glob/Grep)
-├── libexec/metacodes/
-│   └── metacodes-lean-kernel[.exe]     role=runtime_asset (lean_kernel)
-│       + .provenance.json, .build-receipt.json
 ├── vendor/tinykg/
 │   ├── tinykg[.exe]                    role=runtime_asset (memory / task control plane)
 │   ├── tinykg.provenance.json          staging receipt (scripts/stage_tinykg_binary.py)
@@ -39,8 +41,6 @@ metacodes-<version>-<target-id>/
 │   ├── busybox-LICENSE                 vendor/busybox/LICENSE (GPL-2.0-only; Linux and Windows units only)
 │   ├── tinykg-LICENSE                  vendor/tinykg/LICENSE (Apache-2.0)
 │   ├── metacodes-tui-NOTICES.md        apps/cli/tui-rs/scripts/notices.py (only when build.tui="embedded")
-│   ├── lean4-LICENSE, gmp-COPYING.LESSERv3, gmp-COPYINGv3, gmp-COPYINGv2,
-│   │   libuv-LICENSE, libuv-LICENSE-extra   vendor/lean-runtime/ (runtime linked into the kernels)
 │   └── THIRD_PARTY_NOTICES.md          rendered by scripts/gen_third_party_notices.py
 ├── share/doc/
 │   ├── README.md                       the repository README
@@ -48,9 +48,26 @@ metacodes-<version>-<target-id>/
 └── manifest.json                       release/manifest.schema.json; not listed in its own files[]
 ```
 
+Standalone Lean kernel archive (downloaded on demand, verified against compile-time pins in the main executable and `components[lean_kernel]` in `manifest.json`):
+
+```
+metacodes-lean-kernel-<version>-<target-id>/
+├── libexec/metacodes/
+│   ├── metacodes-lean-kernel[.exe]
+│   ├── metacodes-lean-kernel[.exe].provenance.json
+│   └── metacodes-lean-kernel[.exe].build-receipt.json
+└── share/licenses/
+    ├── lean4-LICENSE
+    ├── gmp-COPYING.LESSERv3
+    ├── gmp-COPYINGv3
+    ├── gmp-COPYINGv2
+    ├── libuv-LICENSE
+    └── libuv-LICENSE-extra
+```
+
 | Path | Role | Where it comes from | Who checks it |
 |---|---|---|---|
-| `bin/metacodes[.exe]` | the product | `zig build` (the release executable is always `ReleaseSafe`, see `build.zig`; `-Doptimize` only affects the test binaries). With `-Dtui-lib` and `-Dtui-notices`, the Rust terminal interface is statically linked in-process (`build.tui = "embedded"`); with `-Dtui=off` (or without `-Dtui-lib`), no terminal interface is linked (`build.tui = "off"`) | `--version --json` must be a strict subset of the manifest (`release:verify`); `manifest.build.tui` is explicitly required (`"embedded"` or `"off"`); upgrading from `0.18.x` removes any legacy `bin/metacodes-tui[.exe]` |
+| `bin/metacodes[.exe]` | the product | `zig build` (the release executable is always `ReleaseSafe`, see `build.zig`; `-Doptimize` only affects the test binaries). With `-Dtui-lib` and `-Dtui-notices`, the Rust terminal interface is statically linked in-process (`build.tui = "embedded"`); with `-Dtui=off` (or without `-Dtui-lib`), no terminal interface is linked (`build.tui = "off"`) | `--version --json` must be a strict subset of the manifest (`release:verify`); `manifest.build.tui` is explicitly required (`"embedded"` or `"off"`) from `0.18.3` on, while `metacodes install` and `metacodes update` accept a unit older than `0.18.3` without it so `update --version 0.18.2 --allow-downgrade` works (any value other than `"embedded"` or `"off"` is refused at every version); upgrading from `0.18.x` removes any legacy `bin/metacodes-tui[.exe]` |
 | `bin/metacodes-fs-helper` | native sandbox executor, Linux and macOS units only (Windows has no sandbox backend) | built stripped from the same source revision with `zig build sandbox:helper` | required by the file whitelist and digest in `files[]`; `scripts/verify_install_prefix.py` names it `unstripped` when it carries ELF `.debug_*` or `.symtab` sections or Mach-O debugging symbols, and `unexpected` in a Windows prefix; native tool L2 tests exercise the real helper |
 | `share/licenses/metacodes-tui-NOTICES.md` | third-party notices for the statically linked Rust terminal interface | generated by `apps/cli/tui-rs/scripts/release-build.sh --staticlib` (via `apps/cli/tui-rs/scripts/notices.py`) and passed with `-Dtui-notices` alongside `-Dtui-lib` | required on disk and in `files[]` when `build.tui = "embedded"`, forbidden on disk and in `files[]` when `build.tui = "off"` (`release/manifest_contract.zig`, `scripts/release_manifest.zig`, `scripts/verify_release_bundle.py`, `scripts/verify_install_prefix.py`); no separate `bin/metacodes-tui[.exe]` is shipped in either layout |
 | `bin/rg[.exe]` | runtime asset | `scripts/stage_ripgrep_binary.py` from `vendor/ripgrep/manifest.json` | digest in `files[]` and `components[]`; `doctor --strict` resolves it here under the release layout |
@@ -58,31 +75,37 @@ metacodes-<version>-<target-id>/
 | `vendor/tinykg/tinykg[.exe]` | runtime asset | `scripts/stage_tinykg_binary.py` from `vendor/tinykg/manifest.json` | digest; `doctor --strict`; `tinykg version` equals `components[tinykg].version` (`release:verify`) |
 | `vendor/tinykg/tinykg.provenance.json` | staging receipt | same script | listed in `files[]`; `components[tinykg].provenance_path` |
 | `vendor/tinykg/tinykgd[.exe]` + receipt | runtime asset | the same bundle, role `daemon` | digest pinned by the executable under the release layout; `doctor --strict`; same version and source commit as `tinykg` (`release/manifest_contract.zig`) |
-| `libexec/metacodes/metacodes-{formal,project}-kernel[.exe]` + sidecars | runtime assets | `zig build kernels:stage` (scripts/build-{formal,project-harness}-kernel.sh: axiom audit, native smoke, `check_kernel_self_contained.py`) | digest pinned by the executable (`-D{formal,project}-kernel-sha256`); `doctor --strict` resolves each adjacent and its own loader accepts the sidecar |
+| `libexec/metacodes/metacodes-lean-kernel[.exe]` + sidecars (separate archive) | on-demand runtime asset (`delivery: "on_demand"`) | `scripts/build-lean-kernel.sh` (`--no-finalize`, then `--finalize`: axiom audit, native smoke, `check_kernel_self_contained.py`, 26-vector check) + `zig build lean:archive` / `scripts/release_archive.py --kind lean-kernel` | binary and archive digests pinned into the executable (`-Dlean-kernel-sha256`, `-Dlean-kernel-archive-name`, `-Dlean-kernel-archive-sha256`, `-Dlean-kernel-archive-bytes`) and recorded in `manifest.json` `components[lean_kernel]`; `verify_release_bundle.py --lean-archive` verifies contents, sidecars, strip, and macOS codesign |
 | `share/licenses/*` | licence texts and notices | repository files, `THIRD_PARTY_NOTICES.md` generated | every `components[].license_path` exists and is non-empty; the notices name every runtime asset |
 | `share/doc/*` | operator documentation | repository files | listed in `files[]` |
 | `manifest.json` | the contract | `scripts/release_manifest.zig` | `release/manifest_contract.zig` (schema, identity, files, components, compatibility) |
 
-The Lean kernels are built natively on each release runner, linked
-self-contained (only OS libraries; the Lean runtime, GMP and libuv are static,
-their licences ship under `share/licenses/`), and pinned into the executable,
-so a release build is two invocations:
+The Lean kernel is built natively on each release runner in two phases
+(`--no-finalize` for reproducible build/strip/ad-hoc check, `--finalize` for
+optional formal signing/notarization, verification, and sidecar generation),
+linked self-contained (only OS libraries; the Lean runtime, GMP and libuv are
+static, their licences ship inside the Lean archive under `share/licenses/`),
+packaged separately, and pinned into the main executable:
 
 ```
-zig build kernels:stage --prefix <dir>
-zig build release:verify -Drelease-layout=true --prefix <dir> $(python3 scripts/kernel_pins.py <dir>)
+bash scripts/build-lean-kernel.sh --no-finalize <lean-prefix>/libexec/metacodes/metacodes-lean-kernel
+bash scripts/build-lean-kernel.sh --finalize <lean-prefix>/libexec/metacodes/metacodes-lean-kernel
+python3 scripts/release_archive.py --kind lean-kernel <lean-prefix> <dist> --version <version> --target-id <target-id> --os <os>
+zig build release:verify -Drelease-layout=true --prefix <dir> $(python3 scripts/kernel_pins.py <lean-prefix> --archive <lean-archive>)
 ```
 
-`release:stage` refuses to run without both pins, and `release:verify` /
-`verify_install_prefix.py --release --doctor` fail unless every runtime asset
-resolves inside the unit and matches what the executable pins.
+`release:stage` refuses to run without both binary and archive pins, and
+`release:verify` / `verify_install_prefix.py --release --doctor` fail unless
+every bundled runtime asset resolves inside the unit and matches what the
+executable pins (an un-downloaded Lean kernel reports `not_installed` and is
+accepted).
 
 The relative position of `bin/` and `vendor/tinykg/` is load-bearing: the
 executable resolves TinyKG at `../vendor/tinykg/` from its own directory and, under
 the release layout, ripgrep beside itself before `PATH` (#78, #79). "Its own
 directory" is the physical one: the self-executable path is passed through
 `realpath` before any adjacent lookup, so `ln -s <prefix>/bin/metacodes
-~/bin/metacodes` keeps rg, both Lean kernels and TinyKG resolving inside
+~/bin/metacodes` keeps rg, an installed Lean kernel and TinyKG resolving inside
 `<prefix>` rather than beside the symlink. When rg resolves there, its
 directory is appended to the `PATH` of Bash tool commands, so the shell finds
 the bundled tools after the user's own. On Windows the same holds for an

@@ -159,7 +159,7 @@ def make_dist(root: Path) -> Path:
     dist = root / "dist"
     dist.mkdir(parents=True)
     entries = []
-    for name in cdn.release_archives(VERSION):
+    for name in cdn.all_release_archives(VERSION):
         payload = f"archive {name}\n".encode("ascii")
         (dist / name).write_bytes(payload)
         digest = sha(payload)
@@ -215,7 +215,7 @@ class StageTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), (self.tmp / "two" / relative).read_bytes(), str(relative))
         names = sorted(path.name for path in (self.tmp / "one" / f"v{VERSION}").iterdir())
         self.assertEqual(names, sorted(cdn.bundle_files(VERSION)))
-        self.assertEqual(len(names), 21)
+        self.assertEqual(len(names), 39)
         latest = (self.tmp / "one" / "metacodes" / "latest.txt").read_text(encoding="utf-8")
         self.assertEqual(cdn.render_latest(VERSION, CI_PUBLISHED, second.digests), latest)
 
@@ -239,8 +239,25 @@ class StageTests(unittest.TestCase):
         ])
         for (_, address, digest) in rows:
             self.assertEqual(digest, sha((self.tmp / "out" / f"v{VERSION}" / address.rsplit("/", 1)[1]).read_bytes()))
+        self.assertEqual(lines[0], "format=1")
         sums = (self.tmp / "out" / f"v{VERSION}" / cdn.sums_name(VERSION)).read_text(encoding="ascii")
         self.assertIn(f"  metacodes-{VERSION}-x86_64-linux-gnu.tar.xz\n", sums)
+        self.assertIn(f"  metacodes-lean-kernel-{VERSION}-x86_64-linux-gnu.tar.xz\n", sums)
+        self.assertNotIn("metacodes-lean-kernel-", "\n".join(lines))
+
+    def test_stage_refuses_missing_or_tampered_lean_archive(self) -> None:
+        lean_xz = cdn.lean_xz_archive_name(VERSION, "x86_64-linux-gnu")
+        for label, mutate in (
+            ("missing-lean-xz", lambda dist: (dist / lean_xz).unlink()),
+            ("tampered-lean-xz", lambda dist: (dist / lean_xz).write_bytes(b"tampered")),
+            ("tampered-lean-sidecar", lambda dist: (dist / (lean_xz + ".sha256")).write_bytes(f"{'0' * 64}  {lean_xz}\n".encode("ascii"))),
+        ):
+            with self.subTest(label):
+                root = self.tmp / label
+                dist = make_dist(root)
+                mutate(dist)
+                with self.assertRaises(cdn.PublishError):
+                    cdn.stage_bundle(VERSION, dist, INSTALLERS, root / "out", CI_PUBLISHED)
 
     def test_stage_refuses_each_bad_input(self) -> None:
         archive = cdn.archive_name(VERSION, "aarch64-macos")
@@ -427,6 +444,48 @@ class RehearseTests(unittest.TestCase):
             (dist / name).write_bytes(payload)
             (dist / f"{name}.sha256").write_bytes(f"{sha(payload)}  {name}\n".encode("ascii"))
 
+    def add_lean_archives(self, dist: Path, coordinate: str) -> None:
+        from scripts import agentcore_release as acr
+
+        for target in cdn.ARCHIVE_TARGETS:
+            is_windows = target == "x86_64-windows-gnu"
+            suffix = ".exe" if is_windows else ""
+            rel_bin = f"libexec/metacodes/metacodes-lean-kernel{suffix}"
+            binary = f"lean-{target}".encode("ascii")
+            bin_sha = sha(binary)
+            prov = json.dumps({"binary_sha256": bin_sha, "binary_bytes": len(binary)}).encode("utf-8")
+            receipt = json.dumps({
+                "binary_sha256": bin_sha,
+                "artifact_manifest_sha256": sha(prov),
+            }).encode("utf-8")
+            coord = f"metacodes-lean-kernel-{coordinate}-{target}"
+            members = {
+                f"{coord}/{rel_bin}": binary,
+                f"{coord}/{rel_bin}.provenance.json": prov,
+                f"{coord}/{rel_bin}.build-receipt.json": receipt,
+            }
+            for lic in acr.LEAN_RUNTIME_LICENSES:
+                members[f"{coord}/share/licenses/{Path(lic).name}"] = lic.encode("ascii")
+            if is_windows:
+                name = cdn.lean_archive_name(coordinate, target)
+                arc_path = dist / name
+                with zipfile.ZipFile(arc_path, "w", zipfile.ZIP_DEFLATED) as arc:
+                    for member_name, data in sorted(members.items()):
+                        arc.writestr(member_name, data)
+                (dist / f"{name}.sha256").write_bytes(f"{cdn.sha256_file(arc_path)}  {name}\n".encode("ascii"))
+            else:
+                for arc_name, mode in (
+                    (cdn.lean_archive_name(coordinate, target), "w:gz"),
+                    (cdn.lean_xz_archive_name(coordinate, target), "w:xz"),
+                ):
+                    arc_path = dist / arc_name
+                    with tarfile.open(arc_path, mode) as arc:
+                        for member_name, data in sorted(members.items()):
+                            info = tarfile.TarInfo(member_name)
+                            info.size = len(data)
+                            arc.addfile(info, io.BytesIO(data))
+                    (dist / f"{arc_name}.sha256").write_bytes(f"{cdn.sha256_file(arc_path)}  {arc_name}\n".encode("ascii"))
+
     def run_rehearse(self, dist: Path, work: Path) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -445,6 +504,7 @@ class RehearseTests(unittest.TestCase):
         coord = f"{VERSION}-dev+0123456789ab"
         for target in cdn.ARCHIVE_TARGETS:
             write_cli_archive(dist, coord, target)
+        self.add_lean_archives(dist, coord)
         self.add_non_cli_assets(dist, coord)
         before_dist = sorted(path.name for path in dist.iterdir())
         work = self.tmp / "work-dev"
@@ -454,8 +514,8 @@ class RehearseTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in dist.iterdir()), before_dist)
         cdn_dist_names = sorted(path.name for path in (work / "cdn-dist").iterdir())
         expected_dist = sorted(
-            cdn.release_archives(VERSION)
-            + [name + ".sha256" for name in cdn.release_archives(VERSION)]
+            cdn.all_release_archives(VERSION)
+            + [name + ".sha256" for name in cdn.all_release_archives(VERSION)]
             + [cdn.sums_name(VERSION)]
         )
         self.assertEqual(cdn_dist_names, expected_dist)
@@ -470,6 +530,7 @@ class RehearseTests(unittest.TestCase):
         dist.mkdir()
         for target in cdn.ARCHIVE_TARGETS:
             write_cli_archive(dist, VERSION, target, abi_revision=26)
+        self.add_lean_archives(dist, VERSION)
         self.add_non_cli_assets(dist, VERSION)
         bindir = self.tmp / "bin"
         bindir.mkdir()

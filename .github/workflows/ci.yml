@@ -687,9 +687,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          zig build kernels:stage -Dlean-kernels=on --prefix "$RELEASE_WORK_DIR/release-prefix"
-          pins=$(python3 scripts/kernel_pins.py "$RELEASE_WORK_DIR/release-prefix")
-          echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
+          zig build kernels:stage -Dlean-kernels=on --prefix "$RELEASE_WORK_DIR/lean-prefix"
+          lean_ver=$(python3 scripts/release_version.py)
+          lean_arch=$(uname -m)
+          case "$lean_arch" in arm64|aarch64) lean_arch=aarch64 ;; x86_64) lean_arch=x86_64 ;; esac
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            lean_os=macos
+            lean_tid="${lean_arch}-macos"
+          else
+            lean_os=linux
+            lean_tid="${lean_arch}-linux-gnu"
+          fi
+          python3 scripts/release_archive.py --kind lean-kernel "$RELEASE_WORK_DIR/lean-prefix" "$RELEASE_WORK_DIR/lean-dist" --version "$lean_ver" --target-id "$lean_tid" --os "$lean_os"
+          for lean_arc in "$RELEASE_WORK_DIR"/lean-dist/metacodes-lean-kernel-*-"$lean_tid".tar.xz; do
+            python3 scripts/verify_release_bundle.py --lean-archive "$lean_arc"
+            pins=$(python3 scripts/kernel_pins.py "$RELEASE_WORK_DIR/lean-prefix" --archive "$lean_arc")
+            echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
+          done
       - name: Release layout prefix
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         run: zig build release:verify -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS && python3 scripts/verify_install_prefix.py "$RELEASE_WORK_DIR/release-prefix" --release --doctor
@@ -839,7 +853,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_lint -v
       - name: Verify install prefix unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_verify_install_prefix -v
+        run: python3 -m unittest scripts.tests.test_verify_install_prefix scripts.tests.test_verify_release_bundle scripts.tests.test_release_version scripts.tests.test_verify_lean_install -v
       - name: Install script unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_install_scripts -v
@@ -1596,9 +1610,15 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: |
-          zig build kernels:stage -Dlean-kernels=on --prefix "%RELEASE_WORK_DIR%\release-prefix" || exit /b 1
-          python scripts\verify_lean_kernel_vectors.py "%RELEASE_WORK_DIR%\release-prefix\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
-          for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RELEASE_WORK_DIR%\release-prefix"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
+          zig build kernels:stage -Dlean-kernels=on --prefix "%RELEASE_WORK_DIR%\lean-prefix" || exit /b 1
+          python scripts\verify_lean_kernel_vectors.py "%RELEASE_WORK_DIR%\lean-prefix\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
+          for /f "delims=" %%V in ('python scripts\release_version.py') do set "LEAN_VER=%%V"
+          if not defined LEAN_VER exit /b 1
+          python scripts\release_archive.py --kind lean-kernel "%RELEASE_WORK_DIR%\lean-prefix" "%RELEASE_WORK_DIR%\lean-dist" --version "%LEAN_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
+          for %%A in ("%RELEASE_WORK_DIR%\lean-dist\metacodes-lean-kernel-*-x86_64-windows-gnu.zip") do (
+            python scripts\verify_release_bundle.py --lean-archive "%%A" || exit /b 1
+            for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RELEASE_WORK_DIR%\lean-prefix" --archive "%%A"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
+          )
           findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
       - name: Default install prefix
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
@@ -1665,7 +1685,7 @@ jobs:
       - name: Verify install prefix unit tests
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
-        run: python -m unittest scripts.tests.test_verify_install_prefix -v
+        run: python -m unittest scripts.tests.test_verify_install_prefix scripts.tests.test_verify_release_bundle scripts.tests.test_release_version scripts.tests.test_verify_lean_install -v
       - name: Install script unit tests
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd

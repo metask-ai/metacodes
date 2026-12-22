@@ -286,14 +286,24 @@ jobs:
       - &install-release-elan
         name: Install pinned elan
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernel and its pin
+      - name: Build, archive, and pin the Lean kernel
         shell: bash
         run: |
           set -euo pipefail
-          zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release"
-          python3 scripts/verify_lean_kernel_vectors.py "$RUNNER_TEMP/release/libexec/metacodes/metacodes-lean-kernel"
-          pins=$(python3 scripts/kernel_pins.py "$RUNNER_TEMP/release")
-          echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
+          lean_prefix="$RUNNER_TEMP/lean-prefix"
+          zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$lean_prefix"
+          if [ "$RELEASE_PRODUCT" != agentcore ]; then
+            version=$(python3 scripts/release_version.py)
+            lean_os=$(printf '%s' "${{ matrix.os }}" | tr 'A-Z' 'a-z')
+            python3 scripts/release_archive.py --kind lean-kernel "$lean_prefix" "$RUNNER_TEMP/dist" --version "$version" --target-id "${{ matrix.zig_target }}" --os "$lean_os"
+            for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-${{ matrix.zig_target }}.tar.xz; do
+              python3 scripts/verify_release_bundle.py --lean-archive "$archive"
+              pins=$(python3 scripts/kernel_pins.py "$lean_prefix" --archive "$archive")
+              echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
+            done
+          fi
+          bin_pin=$(python3 scripts/kernel_pins.py "$lean_prefix")
+          echo "KERNEL_BIN_PIN=$bin_pin" >> "$GITHUB_ENV"
       # Same test watchdog as ci.yml: the build runner's one-minute default
       # is what the Windows dry runs tripped (a few I/O-bound unit tests sit
       # near a minute on that box).
@@ -346,7 +356,7 @@ jobs:
           zig build tinykg:stage -Dtarget=aarch64-linux-musl
           zig build install -Dtarget=aarch64-linux-musl -Drelease-layout=true --prefix "$RUNNER_TEMP/stage-aarch64-linux"
       - name: AgentCore gate for the native target
-        run: zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_PINS
+        run: zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_BIN_PIN
       - *check-release-tree
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -357,9 +367,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.gz
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"])' "$RUNNER_TEMP/release/manifest.json")
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP/dist/metacodes-$version-${{ matrix.zig_target }}.tar.gz"
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
-          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.xz
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP/dist/metacodes-$version-${{ matrix.zig_target }}.tar.xz"
           "$RUNNER_TEMP/installed-xz/bin/metacodes" doctor --strict
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -389,11 +400,19 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
           apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes"
+      - name: The Lean kernel archive installs and passes the rule vectors
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-${{ matrix.zig_target }}.tar.xz; do
+            python3 scripts/verify_lean_install.py "$RUNNER_TEMP/installed" "$archive"
+          done
       # AgentCore is released under its own agentcore-vX.Y.Z tag
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
-        run: zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_PINS
+        run: zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_BIN_PIN
       - name: Language packages (Python wheel, Node package)
         if: env.RELEASE_PRODUCT != 'metacodes'
         run: python3 scripts/agentcore_release.py package-languages --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --node
@@ -406,7 +425,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          version=$(python3 scripts/release_version.py)
+          lean_os=$(printf '%s' "${{ matrix.os }}" | tr 'A-Z' 'a-z')
           zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/release" $KERNEL_PINS $TUI_OPTIONS -Dtarget=${{ matrix.cli_target }} $RELEASE_SYMBOLS -Drelease-archive-dir="$RUNNER_TEMP/dist-again"
+          python3 scripts/release_archive.py --kind lean-kernel "$RUNNER_TEMP/lean-prefix" "$RUNNER_TEMP/dist-again" --version "$version" --target-id "${{ matrix.zig_target }}" --os "$lean_os"
           for archive in "$RUNNER_TEMP"/dist/metacodes-*.tar.gz "$RUNNER_TEMP"/dist/metacodes-*.tar.xz; do cmp "$archive" "$RUNNER_TEMP/dist-again/$(basename "$archive")"; echo "reproducible: $(basename "$archive")"; done
           if [ -n "$RELEASE_SYMBOLS" ]; then ls "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}-debug.tar.gz; fi
       # What `curl … install.sh | sh` does on this machine: no archive named,
@@ -525,13 +547,24 @@ jobs:
       - name: Install pinned elan
         shell: bash
         run: bash scripts/ci/install-elan.sh
-      - name: Build the Lean kernel and its pin
+      - name: Build the Lean kernel
+        shell: cmd
+        run: zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\lean-prefix"
+      - name: Archive and pin the Lean kernel
         shell: cmd
         run: |
-          zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" || exit /b 1
-          python scripts\verify_lean_kernel_vectors.py "%RUNNER_TEMP%\release\libexec\metacodes\metacodes-lean-kernel.exe" || exit /b 1
-          for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RUNNER_TEMP%\release"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
-          findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
+          for /f "delims=" %%V in ('python scripts\release_version.py') do set "REL_VER=%%V"
+          if not defined REL_VER exit /b 1
+          if not "%RELEASE_PRODUCT%"=="agentcore" (
+            python scripts\release_archive.py --kind lean-kernel "%RUNNER_TEMP%\lean-prefix" "%RUNNER_TEMP%\dist" --version "%REL_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
+            for %%A in ("%RUNNER_TEMP%\dist\metacodes-lean-kernel-*-x86_64-windows-gnu.zip") do (
+              python scripts\verify_release_bundle.py --lean-archive "%%A" || exit /b 1
+              for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RUNNER_TEMP%\lean-prefix" --archive "%%A"') do echo KERNEL_PINS=%%P>> "%GITHUB_ENV%"
+            )
+            findstr /B KERNEL_PINS= "%GITHUB_ENV%" || exit /b 1
+          )
+          for /f "delims=" %%P in ('python scripts\kernel_pins.py "%RUNNER_TEMP%\lean-prefix"') do echo KERNEL_BIN_PIN=%%P>> "%GITHUB_ENV%"
+          findstr /B KERNEL_BIN_PIN= "%GITHUB_ENV%" || exit /b 1
       - name: Fetch the Rust terminal interface
         if: env.RELEASE_PRODUCT != 'agentcore'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -568,7 +601,7 @@ jobs:
         run: python scripts\verify_install_prefix.py "%RUNNER_TEMP%\release" --release --doctor
       - name: AgentCore gate for the native target
         shell: cmd
-        run: zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_PINS%
+        run: zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_BIN_PIN%
       - *check-release-tree
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -576,8 +609,15 @@ jobs:
         run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist"
       - name: The archive installs
         if: env.RELEASE_PRODUCT != 'agentcore'
-        shell: cmd
-        run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'release\manifest.json') | ConvertFrom-Json).release.version
+          $archive = Join-Path $env:RUNNER_TEMP "dist\metacodes-$version-x86_64-windows-gnu.zip"
+          $prefix = Join-Path $env:RUNNER_TEMP 'installed'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 $archive -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::install.ps1 $archive exited with $LASTEXITCODE"; exit 1 }
+          & (Join-Path $prefix 'bin\metacodes.exe') doctor --strict
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::doctor --strict exited with $LASTEXITCODE"; exit 1 }
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: pwsh
@@ -603,10 +643,18 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
           apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes.exe"
+      - name: The Lean kernel archive installs and passes the rule vectors
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-x86_64-windows-gnu.zip; do
+            python scripts/verify_lean_install.py "$RUNNER_TEMP/installed" "$archive"
+          done
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
-        run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_PINS%
+        run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_BIN_PIN%
       - name: Node-API headers
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
@@ -618,7 +666,12 @@ jobs:
       - name: Archives are reproducible
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: cmd
-        run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" && for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul
+        run: |
+          for /f "delims=" %%V in ('python scripts\release_version.py') do set "REL_VER=%%V"
+          if not defined REL_VER exit /b 1
+          zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist-again" || exit /b 1
+          python scripts\release_archive.py --kind lean-kernel "%RUNNER_TEMP%\lean-prefix" "%RUNNER_TEMP%\dist-again" --version "%REL_VER%" --target-id x86_64-windows-gnu --os windows || exit /b 1
+          for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do fc /b "%%F" "%RUNNER_TEMP%\dist-again\%%~nxF" > nul || exit /b 1
       - name: Full suite in release configuration
         shell: cmd
         run: zig build test -Doptimize=ReleaseSafe --test-timeout 5m -Dlean-kernels=on
@@ -734,6 +787,13 @@ jobs:
             if [[ ! -f "$RUNNER_TEMP/dist/$archive" ]]; then
               echo "::error::Missing release archive: $archive"
               exit 1
+            fi
+            if [ "$RELEASE_PRODUCT" != agentcore ]; then
+              lean_archive="metacodes-lean-kernel-$RELEASE_REF-$unit"
+              if [[ ! -f "$RUNNER_TEMP/dist/$lean_archive" ]]; then
+                echo "::error::Missing Lean kernel archive: $lean_archive"
+                exit 1
+              fi
             fi
           done
           if [ "$RELEASE_PRODUCT" = agentcore ]; then

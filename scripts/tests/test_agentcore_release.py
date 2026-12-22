@@ -1119,18 +1119,67 @@ class MainDoorTest(Tree):
         self.dist.mkdir()
         self.make_unit()
 
-    def make_unit(self, revision: int = 26) -> None:
+    def make_unit(self, revision: int = 26, include_lean: bool = True) -> None:
         where = Path(tempfile.mkdtemp(dir=self._tmp.name))
         bundle = release_archive._cli_fixture(where, "linux", TARGET, "0.10.0", "stable")
         manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
         manifest["contract"] = {"binary_abi_revision": revision}
         (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         release_archive.write_archive(bundle, self.dist, "cli", release_archive.GitFacts(head_tag="0.10.0"))
+        if include_lean:
+            self.make_lean_archive()
+
+    def make_lean_archive(self, version: str = "0.10.0", target: str = TARGET, target_os: str = "linux") -> None:
+        lean_prefix = Path(tempfile.mkdtemp(dir=self._tmp.name))
+        suffix = ".exe" if target_os == "windows" else ""
+        bin_path = lean_prefix / "libexec" / "metacodes" / f"metacodes-lean-kernel{suffix}"
+        bin_path.parent.mkdir(parents=True, exist_ok=True)
+        binary = b"lean-kernel-fixture"
+        bin_path.write_bytes(binary)
+        bin_sha = hashlib.sha256(binary).hexdigest()
+        prov_bytes = json.dumps({"binary_sha256": bin_sha, "binary_bytes": len(binary)}).encode("utf-8")
+        prov_path = bin_path.with_name(bin_path.name + ".provenance.json")
+        prov_path.write_bytes(prov_bytes)
+        receipt_bytes = json.dumps({
+            "binary_sha256": bin_sha,
+            "artifact_manifest_sha256": hashlib.sha256(prov_bytes).hexdigest(),
+        }).encode("utf-8")
+        bin_path.with_name(bin_path.name + ".build-receipt.json").write_bytes(receipt_bytes)
+        release_archive.write_lean_kernel_archive(lean_prefix, self.dist, version, target, target_os, Path(__file__).resolve().parents[2])
 
     def findings(self, version: str = "0.10.0", published=()) -> str:
         return "\n".join(release.verify_main_dist(self.root, self.dist, version, published))
 
     def test_a_release_of_units_passes(self) -> None:
+        self.assertEqual(self.findings(), "")
+
+    def test_missing_lean_archive_is_refused(self) -> None:
+        for path in self.dist.glob("metacodes-lean-kernel-0.10.0-*"):
+            path.unlink()
+        self.assertIn("missing Lean kernel archive", self.findings())
+
+    def test_lean_archive_tar_xz_mismatch_and_bad_sidecar_are_refused(self) -> None:
+        xz = self.dist / f"metacodes-lean-kernel-0.10.0-{TARGET}.tar.xz"
+        gz = self.dist / f"metacodes-lean-kernel-0.10.0-{TARGET}.tar.gz"
+        with tarfile.open(gz, "r:gz") as source, tarfile.open(xz, "w:xz") as rewritten:
+            for member in source.getmembers():
+                data = source.extractfile(member).read() if member.isfile() else None
+                if data is not None and member.name.endswith("metacodes-lean-kernel"):
+                    data += b"tampered"
+                    member.size = len(data)
+                rewritten.addfile(member, io.BytesIO(data) if data is not None else None)
+        found = self.findings()
+        self.assertIn(f"{xz.name} does not hold the files of {gz.name}", found)
+        self.assertIn("lean archive provenance mismatch", found)
+
+    def test_extra_lean_archive_without_matching_unit_is_refused(self) -> None:
+        self.make_lean_archive("0.10.0", "aarch64-linux-gnu", "linux")
+        self.assertIn("unexpected Lean kernel archive with no matching CLI unit: metacodes-lean-kernel-0.10.0-aarch64-linux-gnu.tar.gz", self.findings())
+
+    def test_lean_archive_does_not_require_manifest_json(self) -> None:
+        xz = self.dist / f"metacodes-lean-kernel-0.10.0-{TARGET}.tar.xz"
+        members = release.read_archive(xz)
+        self.assertFalse(any(name.endswith("/manifest.json") for name in members))
         self.assertEqual(self.findings(), "")
 
     def test_a_development_version_is_refused(self) -> None:
@@ -1139,7 +1188,7 @@ class MainDoorTest(Tree):
     def test_a_unit_of_another_abi_is_refused(self) -> None:
         for path in self.dist.glob("metacodes-0.10.0-*"):
             path.unlink()
-        self.make_unit(revision=25)
+        self.make_unit(revision=25, include_lean=False)
         self.assertIn("states ABI revision 25", self.findings())
 
     def test_a_tar_xz_holds_the_files_of_the_tar_gz_beside_it(self) -> None:
@@ -1588,10 +1637,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 0)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
-        self.assertIn("zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_PINS", self.text)
-        self.assertIn('zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_PINS', self.text)
-        self.assertIn("zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_PINS%", self.text)
-        self.assertIn('zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\\dist" %KERNEL_PINS%', self.text)
+        self.assertIn("zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_BIN_PIN", self.text)
+        self.assertIn('zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_BIN_PIN', self.text)
+        self.assertIn("zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_BIN_PIN%", self.text)
+        self.assertIn('zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\\dist" %KERNEL_BIN_PIN%', self.text)
         self.assertIn('npm_publish.py stage --product "$RELEASE_PRODUCT"', self.text)
 
     def test_an_agentcore_draft_never_becomes_the_latest_release(self) -> None:
@@ -2208,6 +2257,11 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                     archives += [dist / f"{prefix}-{target[: -len('.tar.gz')]}.tar.xz" for target in targets]
                 abi = "msvc" if product == "agentcore" else "gnu"
                 archives.append(dist / f"{prefix}-x86_64-windows-{abi}.zip")
+                if product == "metacodes":
+                    lean_prefix = f"metacodes-lean-kernel-{ref}"
+                    archives += [dist / f"{lean_prefix}-{target}" for target in targets]
+                    archives += [dist / f"{lean_prefix}-{target[: -len('.tar.gz')]}.tar.xz" for target in targets]
+                    archives.append(dist / f"{lean_prefix}-x86_64-windows-gnu.zip")
                 if product == "agentcore":
                     archives.append(dist / "metacodes_base-0.19.0.tar.gz")
                 for archive in archives:
