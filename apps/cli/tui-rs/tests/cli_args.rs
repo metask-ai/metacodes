@@ -925,6 +925,16 @@ fn a_resume_the_engine_refuses_at_startup_is_reported_once_with_the_cli_exit_cod
         )
     );
     assert_eq!(
+        start_refusal(
+            "error: cannot resume session 'fix the build': session is already open in another process (pid 42)"
+        ),
+        (
+            "error: cannot resume session 'fix the build': session is already open in another process (pid 42)\n"
+                .to_string(),
+            EXIT_FAILURE
+        )
+    );
+    assert_eq!(
         start_refusal("unknown provider 'x'"),
         ("error: unknown provider 'x'\n".to_string(), EXIT_USAGE)
     );

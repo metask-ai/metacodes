@@ -72,6 +72,8 @@ fn strings(value: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
+const EXPECTED_UNKNOWN_FORMS: &[&str] = &[];
+
 const KNOWN_KEYS: &[&str] = &[
     "name",
     "hash_style",
@@ -189,13 +191,11 @@ fn project_rules_lookup_matches_the_shared_vectors() {
         assert_eq!(found, expected, "vector {name}");
         ran += 1;
     }
-    if !unknown.is_empty() {
-        eprintln!(
-            "skipped {} vectors of a form this test does not read: {unknown:?}",
-            unknown.len()
-        );
-    }
-    assert!(ran >= 30, "only {ran} vectors ran; skipped {unknown:?}");
+    assert_eq!(
+        unknown, EXPECTED_UNKNOWN_FORMS,
+        "vectors of a form this test does not read"
+    );
+    assert!(ran >= 30, "only {ran} vectors ran");
     assert_eq!(ran + unknown.len() + other_platform, vectors.len());
 }
 

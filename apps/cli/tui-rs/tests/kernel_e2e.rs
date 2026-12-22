@@ -1757,3 +1757,56 @@ fn a_resumed_session_without_a_title_asks_once_after_its_next_turn_and_a_titled_
     );
     assert!(!is_title_request(&bodies[3]), "{}", bodies[3]);
 }
+
+#[test]
+fn a_resume_that_cannot_open_the_session_names_it_once_and_exits_1() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("first reply".into())]);
+    let first = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &[],
+        b"fix the build\n",
+    );
+    assert!(first.status.success(), "{first:?}");
+    let meta = files_named(state.path(), "meta.json")
+        .into_iter()
+        .next()
+        .expect("saved meta.json");
+    let text = std::fs::read_to_string(&meta).expect("read meta");
+    assert!(text.contains("\"format_version\":1"), "{text}");
+    std::fs::write(
+        &meta,
+        text.replace("\"format_version\":1", "\"format_version\":2"),
+    )
+    .expect("write meta");
+
+    let out = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume", "fix the build"],
+        b"again\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("error: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        line.starts_with("error: cannot resume session 'fix the build': "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("error: error:"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    assert_eq!(provider.bodies().len(), 1);
+}
