@@ -23094,13 +23094,25 @@ const ConcurrentAdd = struct {
     fixture: *AuthFixture,
     request: []const u8,
     code: u32 = wire.STATUS_INTERNAL_ERROR,
+    answer: [1024]u8 = undefined,
+    answer_len: usize = 0,
 
     fn run(self: *ConcurrentAdd) void {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         self.code = self.fixture.api.provider().addCustom()(self.fixture.runtime, sdk.bytesView(self.request), sdk.bytesView(""), &out, &diagnostic);
+        const json = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else "";
+        const kept = json[0..@min(json.len, self.answer.len)];
+        @memcpy(self.answer[0..kept.len], kept);
+        self.answer_len = kept.len;
         self.fixture.api.bufferRelease()(&out);
         self.fixture.api.bufferRelease()(&diagnostic);
+    }
+
+    fn expectLanded(self: *const ConcurrentAdd) !void {
+        if (self.code == wire.STATUS_OK) return;
+        std.debug.print("concurrent add_custom refused ({d}): {s}\n", .{ self.code, self.answer[0..self.answer_len] });
+        return error.ProviderCallRefused;
     }
 };
 
@@ -23116,8 +23128,8 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     const thread_b = try std.Thread.spawn(.{}, ConcurrentAdd.run, .{&second});
     thread_a.join();
     thread_b.join();
-    try std.testing.expectEqual(wire.STATUS_OK, first.code);
-    try std.testing.expectEqual(wire.STATUS_OK, second.code);
+    try first.expectLanded();
+    try second.expectLanded();
     const both = try providerList(&fixture);
     try std.testing.expect(listedProvider(both, "relay-a") != null);
     try std.testing.expect(listedProvider(both, "relay-b") != null);
@@ -23146,6 +23158,35 @@ test "L2 provider: concurrent writers both land, a stale expected_revision is CO
     try std.testing.expect(std.mem.indexOf(u8, text, "x_hand_note") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "kept") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "relay-a") != null and std.mem.indexOf(u8, text, "relay-b") != null and std.mem.indexOf(u8, text, "relay-c") != null);
+}
+
+test "L2 provider: add_custom lands while another reader holds config.json open, and that reader keeps the bytes it opened" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-a\",\"channels\":[{\"protocol\":\"openai_chat\",\"base_url\":\"https://a.example.com/v1\"}],\"models\":[{\"id\":\"a\"}]}", ""));
+    const opened = try configText(&fixture);
+    const config_path = try std.fs.path.joinZ(a, &.{ fixture.settings.root, "config.json" });
+    const reader = core.util_fs.openPrivateRead(config_path);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+
+    _ = try expectProviderOk(&fixture, try providerKeyed(&fixture, .add_custom, "{\"id\":\"relay-b\",\"channels\":[{\"protocol\":\"anthropic_messages\",\"base_url\":\"https://b.example.com\"}],\"models\":[{\"id\":\"b\"}]}", ""));
+    const listed = try providerList(&fixture);
+    try std.testing.expect(listedProvider(listed, "relay-a") != null);
+    try std.testing.expect(listedProvider(listed, "relay-b") != null);
+
+    var held: std.ArrayList(u8) = .empty;
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const read = pfs.read(reader, &buffer);
+        try std.testing.expect(read >= 0);
+        if (read == 0) break;
+        try held.appendSlice(a, buffer[0..@intCast(read)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
 }
 
 test "L2 provider: probe asks a custom provider's endpoint with its stored key, an address without one, and refuses a built-in provider and a key sent to a new origin" {
@@ -31804,32 +31845,86 @@ test "L2 task tools: while a background sub-agent runs, permission rules, hooks 
     try std.testing.expectEqual(@as(usize, 1), probe.idle_done);
 }
 
+const BackgroundJobGate = struct {
+    path: [:0]u8,
+    opened: bool = false,
+
+    fn init(gpa: std.mem.Allocator, dir: []const u8, name: []const u8) !BackgroundJobGate {
+        const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+        errdefer gpa.free(path);
+        if (pfs.makeFifo(path.ptr, 0o600) != 0) return error.MakeFifoFailed;
+        return .{ .path = path };
+    }
+
+    fn deinit(self: *BackgroundJobGate, gpa: std.mem.Allocator) void {
+        gpa.free(self.path);
+    }
+
+    fn open(self: *BackgroundJobGate) !void {
+        if (self.opened) return;
+        const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY }, 0);
+        if (fd < 0) return error.OpenFifoFailed;
+        defer pfs.close(fd);
+        if (!pfs.writeAll(fd, "\n")) return error.WriteFifoFailed;
+        self.opened = true;
+    }
+
+    fn openWhileRunWaits(raw: ?*anyopaque, _: ?*const wire.RunContextV1) callconv(.c) u32 {
+        const self: *BackgroundJobGate = @ptrCast(@alignCast(raw.?));
+        self.open() catch return 2;
+        return 0;
+    }
+};
+
 test "L2 run policy: background_job_notifications makes the Run wait for a background shell job and tells the model it ended; off, the Run ends at once" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const bash_bg = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"sleep 0.3; printf finished\\\",\\\"run_in_background\\\":true}");
-    const bodies = [_][]const u8{ bash_bg, FINAL_SSE, bash_bg, FINAL_SSE, FINAL_SSE };
+    const first_job = teamToolSse("b1", "Bash", "{\\\"command\\\":\\\"read line < first.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const second_job = teamToolSse("b2", "Bash", "{\\\"command\\\":\\\"read line < second.gate; printf finished\\\",\\\"run_in_background\\\":true}");
+    const bodies = [_][]const u8{ first_job, FINAL_SSE, second_job, FINAL_SSE, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
+    var first_gate = try BackgroundJobGate.init(a, fixture.settings.root, "first.gate");
+    defer first_gate.deinit(a);
+    var second_gate = try BackgroundJobGate.init(a, fixture.settings.root, "second.gate");
+    defer second_gate.deinit(a);
     const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
-    const callbacks = eventCallbacks(null, acceptEvent);
+    var callbacks = eventCallbacks(&second_gate, acceptEvent);
+    callbacks.on_pending_input = BackgroundJobGate.openWhileRunWaits;
     var host: SessionHost = undefined;
     try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
     defer host.deinit();
 
     _ = try host.run("start it");
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const started = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+    try std.testing.expectEqualStrings("running", started.get("shell").?.array.items[0].object.get("status").?.string);
+    try std.testing.expect(!second_gate.opened);
+
+    try first_gate.open();
+    const deadline = core.util_time.nowMs() + 3000;
+    while (true) {
+        const jobs = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.jobs().list(), host.session, "{}"));
+        if (!std.mem.eql(u8, jobs.get("shell").?.array.items[0].object.get("status").?.string, "running")) break;
+        if (core.util_time.nowMs() >= deadline) return error.BackgroundJobDidNotFinish;
+        core.util_time.sleepMs(10);
+    }
 
     _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), host.session, "{\"background_job_notifications\":true}"));
     const waited = try host.run("start it and wait");
     try std.testing.expectEqual(wire.STOP_END_TURN, waited.stop_reason_code);
+    try std.testing.expect(second_gate.opened);
     try std.testing.expectEqual(@as(usize, 5), server.requestCount());
-    try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 4), "task-notification") != null);
+    const tag = "<task-notification>";
+    const before = std.mem.count(u8, try requestBody(server, 1), tag);
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 2), tag));
+    try std.testing.expectEqual(before + 1, std.mem.count(u8, try requestBody(server, 3), tag));
+    try std.testing.expectEqual(before + 2, std.mem.count(u8, try requestBody(server, 4), tag));
 }
 
 test "L2 jobs: describe stays readable while a background shell runs and checkpoint export stays busy" {
@@ -36160,6 +36255,334 @@ test "L2 project_rules upgrade repo_root: ABI blocks Write by the rules under th
     try expectAbiUpgradeRulesBlockWrite(.repo_root, "e595e595e595e595e5950044");
 }
 
+const RulesGateRun = struct { status: u32, file_written: bool, requests: usize, diagnostic: []const u8 = "" };
+
+const RulesGateEvents = struct {
+    events: std.ArrayList([]u8) = .empty,
+
+    fn onEvent(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, payload: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        const raw = sdk.borrowedBytes(payload) catch return wire.EVENT_FATAL;
+        const copy = std.testing.allocator.dupe(u8, raw) catch return wire.EVENT_FATAL;
+        self.events.append(std.testing.allocator, copy) catch {
+            std.testing.allocator.free(copy);
+            return wire.EVENT_FATAL;
+        };
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn notificationWith(self: *const @This(), needle: []const u8) bool {
+        return self.notificationCount(needle) > 0;
+    }
+
+    fn notificationCount(self: *const @This(), needle: []const u8) usize {
+        var count: usize = 0;
+        for (self.events.items) |event| {
+            if (std.mem.indexOf(u8, event, "\"notification\"") != null and std.mem.indexOf(u8, event, needle) != null) count += 1;
+        }
+        return count;
+    }
+
+    fn deinit(self: *@This()) void {
+        for (self.events.items) |event| std.testing.allocator.free(event);
+        self.events.deinit(std.testing.allocator);
+    }
+};
+
+const TUI_PROMPT_CONSTRAINTS = "{\"journal\":true,\"project_rules\":true,\"policy\":{\"stall_gate\":{\"mode\":\"enforce\"}}}";
+const TUI_SKILL_AND_MACRO_CONSTRAINTS = "{\"journal\":true,\"project_rules\":true,\"policy\":{\"stall_gate\":null}}";
+const UNGATED_MACRO_CONSTRAINTS = "{\"journal\":false,\"project_rules\":false,\"policy\":{\"stall_gate\":null}}";
+
+fn rulesGateWriteSse(arena: std.mem.Allocator, target_file: []const u8) ![]u8 {
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "gated\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    return std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gate_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_gate_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+}
+
+fn rulesGateRun(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    workspace: []const u8,
+    sid_text: []const u8,
+    file_name: []const u8,
+    constraints_json: ?[]const u8,
+    fork_skill: bool,
+) !RulesGateRun {
+    return rulesGateRunWithEvents(fixture, rt, workspace, sid_text, file_name, constraints_json, fork_skill, null, 1);
+}
+
+fn rulesGateRunWithEvents(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    workspace: []const u8,
+    sid_text: []const u8,
+    file_name: []const u8,
+    constraints_json: ?[]const u8,
+    fork_skill: bool,
+    events: ?*RulesGateEvents,
+    runs: u64,
+) !RulesGateRun {
+    const a = std.testing.allocator;
+    const arena = fixture.arena();
+    const target_file = try std.fs.path.join(arena, &.{ workspace, file_name });
+    const write_sse = try rulesGateWriteSse(arena, target_file);
+    const direct = [_][]const u8{ write_sse, FINAL_SSE, write_sse, FINAL_SSE, FINAL_SSE };
+    const forked = [_][]const u8{ FORK_SKILL_SSE, write_sse, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(if (fork_skill) &forked else &direct, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(workspace),
+        .workspace_home = sdk.bytesView(workspace),
+        .workspace_epoch = sdk.bytesView("rules-gate-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &diagnostic);
+    };
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    var decoded_policy: ?DecodedSkillPolicy = null;
+    defer if (decoded_policy) |*policy| policy.deinit();
+    if (fork_skill) {
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(rt, &query, &catalog, &descriptor, &diagnostic));
+        decoded_policy = try DecodedSkillPolicy.init(a, try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len }));
+    }
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    if (decoded_policy) |*policy| {
+        host_config.skill_catalog = catalog;
+        host_config.skill_policy = &policy.policy;
+    }
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ALL;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    if (events) |sink| {
+        callbacks.ctx = sink;
+        callbacks.on_event = RulesGateEvents.onEvent;
+    }
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(rt, &create_cfg, &callbacks, &session, &diagnostic));
+    defer destroyTranscriptSession(fixture, &session);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_err = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_err);
+    const status = if (constraints_json) |json| status: {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_TEXT;
+        input.text = sdk.bytesView("write the file");
+        var constraints = std.mem.zeroes(wire.RunConstraintsV1);
+        constraints.struct_size = @sizeOf(wire.RunConstraintsV1);
+        constraints.policy_json = sdk.bytesView(json);
+        break :status fixture.api.session().runInputConstrained().?(session, 1, &input, &options, &constraints, &result, &run_err);
+    } else status: {
+        var run_id: u64 = 1;
+        while (run_id < runs) : (run_id += 1) {
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, run_id, sdk.bytesView("write the file"), &options, &result, &run_err));
+        }
+        break :status fixture.api.session().runText(session, runs, sdk.bytesView("use the forked skill"), &options, &result, &run_err);
+    };
+    const run_diagnostic = if (run_err.ptr) |ptr| try arena.dupe(u8, ptr[0..@intCast(run_err.len)]) else "";
+    return .{ .status = status, .file_written = pathExists(target_file), .requests = server.requestCount(), .diagnostic = run_diagnostic };
+}
+
+const RulesGateHome = struct {
+    home: EnvOverride,
+    metacodes_home: EnvOverride,
+    sessions_dir: EnvOverride,
+    metask_home: EnvOverride,
+    auto_download: EnvOverride,
+    kernel_path: EnvOverride,
+    kernel_sha: EnvOverride,
+    state_root: []const u8,
+    sessions_root: []const u8,
+
+    fn enter(self: *RulesGateHome, fixture: *AuthFixture, kernel_path: [:0]const u8, kernel_sha: [:0]const u8) !void {
+        const arena = fixture.arena();
+        const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "rules-gate-home" });
+        self.state_root = try std.fs.path.join(arena, &.{ isolated_home, ".metacodes" });
+        self.sessions_root = try std.fs.path.join(arena, &.{ isolated_home, ".metask", "sessions" });
+        try core.util_fs.mkdirParents(self.state_root);
+        self.home = try EnvOverride.set("HOME", (try arena.dupeZ(u8, isolated_home)).ptr);
+        self.metacodes_home = try EnvOverride.clear("METACODES_HOME");
+        self.sessions_dir = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+        self.metask_home = try EnvOverride.clear("METASK_HOME");
+        self.auto_download = try EnvOverride.set("METACODES_LEAN_KERNEL_AUTO_DOWNLOAD", "0");
+        self.kernel_path = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", kernel_path.ptr);
+        self.kernel_sha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", kernel_sha.ptr);
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    fn leave(self: *RulesGateHome) void {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        self.kernel_sha.restore();
+        self.kernel_path.restore();
+        self.auto_download.restore();
+        self.metask_home.restore();
+        self.sessions_dir.restore();
+        self.metacodes_home.restore();
+        self.home.restore();
+    }
+};
+
+test "L2 project_rules: a model-invoked fork Skill's child runs under the parent Run's rule gate, and every TUI run source's constraints keep the gate" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, checker.path), try arena.dupeZ(u8, &checker.sha256));
+    defer env.leave();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.state_root, hash[0..] });
+    try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+    try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const fork = try rulesGateRun(&fixture, rt, workspace, "a1b2a1b2a1b2a1b2a1b20001", "fork-child.txt", null, true);
+    try std.testing.expectEqual(wire.STATUS_OK, fork.status);
+    try std.testing.expectEqual(@as(usize, 4), fork.requests);
+    try std.testing.expect(!fork.file_written);
+
+    for ([_][]const u8{ TUI_PROMPT_CONSTRAINTS, TUI_SKILL_AND_MACRO_CONSTRAINTS }, [_][]const u8{ "a1b2a1b2a1b2a1b2a1b20002", "a1b2a1b2a1b2a1b2a1b20003" }, [_][]const u8{ "tui-prompt.txt", "tui-macro.txt" }) |json, sid, name| {
+        const run = try rulesGateRun(&fixture, rt, workspace, sid, name, json, false);
+        try std.testing.expectEqual(wire.STATUS_OK, run.status);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expect(!run.file_written);
+    }
+}
+
+test "L2 project_rules: without active rules, every TUI run source's constraints run unchanged and consult no Lean kernel" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const missing_kernel = try std.fs.path.join(arena, &.{ fixture.settings.root, "no-lean-kernel-here" });
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, missing_kernel), "0000000000000000000000000000000000000000000000000000000000000000");
+    defer env.leave();
+    try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const constraints = [_][]const u8{ TUI_PROMPT_CONSTRAINTS, TUI_SKILL_AND_MACRO_CONSTRAINTS, UNGATED_MACRO_CONSTRAINTS };
+    const sids = [_][]const u8{ "b2c3b2c3b2c3b2c3b2c30001", "b2c3b2c3b2c3b2c3b2c30002", "b2c3b2c3b2c3b2c3b2c30003" };
+    const names = [_][]const u8{ "plain-prompt.txt", "plain-macro.txt", "plain-ungated.txt" };
+    for (constraints, sids, names) |json, sid, name| {
+        const run = try rulesGateRun(&fixture, rt, workspace, sid, name, json, false);
+        try std.testing.expectEqual(wire.STATUS_OK, run.status);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expect(run.file_written);
+    }
+    const fork = try rulesGateRun(&fixture, rt, workspace, "b2c3b2c3b2c3b2c3b2c30004", "plain-fork-child.txt", null, true);
+    try std.testing.expectEqual(wire.STATUS_OK, fork.status);
+    try std.testing.expectEqual(@as(usize, 4), fork.requests);
+    try std.testing.expect(fork.file_written);
+    try std.testing.expect(!pathExists(missing_kernel));
+}
+
+test "L2 project_rules: a Host sees which rules a Run enforces when another active bundle is not enforced, and the path a refused lookup could not check" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    var env: RulesGateHome = undefined;
+    try env.enter(&fixture, try arena.dupeZ(u8, checker.path), try arena.dupeZ(u8, &checker.sha256));
+    defer env.leave();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const state_project = try std.fmt.allocPrintSentinel(arena, "{s}/projects/{s}", .{ env.state_root, hash[0..] }, 0);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/project-rules", .{state_project});
+    try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+    const beside = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.sessions_root, hash[0..] });
+    try core.util_fs.mkdirParents(beside);
+    try abiWriteFile(arena, beside, "active.json", "{\"other\":true}\n");
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    var shadow_events: RulesGateEvents = .{};
+    defer shadow_events.deinit();
+    const shadowed = try rulesGateRunWithEvents(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40001", "shadowed.txt", null, false, &shadow_events, 2);
+    try std.testing.expectEqual(wire.STATUS_OK, shadowed.status);
+    try std.testing.expectEqual(@as(usize, 4), shadowed.requests);
+    try std.testing.expect(!shadowed.file_written);
+    try std.testing.expectEqual(@as(usize, 1), shadow_events.notificationCount("are not enforced"));
+    try std.testing.expect(shadow_events.notificationWith(beside));
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(state_project.ptr, 0));
+    defer _ = pfs.chmod(state_project.ptr, 0o700);
+    const refused = try rulesGateRun(&fixture, rt, workspace, "c3d4c3d4c3d4c3d4c3d40002", "unchecked.txt", null, false);
+    try std.testing.expect(refused.status != wire.STATUS_OK);
+    try std.testing.expectEqual(@as(usize, 0), refused.requests);
+    try std.testing.expect(!refused.file_written);
+    try std.testing.expect(std.mem.indexOf(u8, refused.diagnostic, "cannot check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused.diagnostic, rules_dir) != null);
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {
@@ -38811,6 +39234,106 @@ test "L2 rev 37 display_label matches across rename_session, session_title_updat
     try std.testing.expectEqualStrings("Shared Title", inactive_renamed.get("display_label").?.string);
 }
 
+test "L2 rev 37 an untitled session carries the (untitled session) display_label in list_sessions, resolve_session_id and both rename_session calls" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+
+    const sid_untitled = "000001a25100000000000301";
+    _ = try writeRawMetaAndTranscript(
+        arena,
+        fixture.settings.root,
+        cwd,
+        sid_untitled,
+        "{\"format_version\":1,\"writer_product\":\"metacodes-agentcore\",\"creator_product\":\"metacodes-agentcore\",\"kernel_version\":\"0.23.0\",\"model\":\"m\",\"created_at_ms\":1767225600000,\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"\",\"auto_title\":\"\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n",
+        "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n",
+    );
+
+    const t_api = fixture.api.transcript();
+    const list_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqualStrings("(untitled session)", sessions[0].object.get("display_label").?.string);
+    try std.testing.expectEqualStrings("", sessions[0].object.get("title").?.string);
+
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"{s}\"}}", .{ cwd_json, sid_untitled });
+    const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.resolveSessionId(), resolve_req));
+    try std.testing.expectEqualStrings("(untitled session)", resolved.get("display_label").?.string);
+
+    const rename_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"custom_title\":\"\"}}", .{ cwd_json, sid_untitled });
+    const inactive_renamed = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.renameSession(), rename_req));
+    try std.testing.expectEqualStrings("(untitled session)", inactive_renamed.get("display_label").?.string);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_OFF;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    const Ignore = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = Ignore.onEvent;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    const rename_fn = fixture.api.sessionControl().renameSession().?;
+    const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
+    const active_label = active_renamed.get("display_label").?.string;
+    const active_id = active_renamed.get("session_id").?.string;
+    const relisted = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const relisted_items = relisted.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), relisted_items.len);
+    const sq = core.session_query;
+    const tc = sq.TimeContext.systemNow();
+    const now_year = sq.localDateTime(tc.now_unix_seconds, tc.offsetMinutesAt(tc.now_unix_seconds)).year;
+    var dts: [2]sq.LocalDateTime = undefined;
+    var active_index: ?usize = null;
+    var listed_label: ?[]const u8 = null;
+    for (relisted_items, 0..) |item, i| {
+        const created_s = @divFloor(item.object.get("created_at_ms").?.integer, 1000);
+        dts[i] = sq.localDateTime(created_s, tc.offsetMinutesAt(created_s));
+        if (std.mem.eql(u8, item.object.get("session_id").?.string, active_id)) {
+            active_index = i;
+            listed_label = item.object.get("display_label").?.string;
+        }
+    }
+    const with_year = dts[0].year != now_year or dts[1].year != now_year;
+    const with_seconds = dts[0].year == dts[1].year and dts[0].month == dts[1].month and dts[0].day == dts[1].day and dts[0].hour == dts[1].hour and dts[0].minute == dts[1].minute;
+    const suffix = try sq.formatTimeSuffix(arena, dts[active_index orelse return error.TestUnexpectedResult], with_year, with_seconds);
+    const expected = try std.fmt.allocPrint(arena, "(untitled session) \xc2\xb7 {s}", .{suffix});
+    try std.testing.expectEqualStrings(expected, active_label);
+    try std.testing.expectEqualStrings(active_label, listed_label orelse return error.TestUnexpectedResult);
+}
+
 fn expectFormatUnsupportedSession(
     fixture: *AuthFixture,
     answer: ProviderAnswer,
@@ -39069,6 +39592,146 @@ test "L2 rev 37 request_gate preflight skips auto-title check when disabled by c
         try std.testing.expectEqual(c.expected_gate_calls, gate.calls.load(.acquire));
         try std.testing.expectEqual(c.expected_requests, server.requestCount());
     }
+}
+
+test "L2 rev 37 auto-title start uses the preflight decision when config.json turns auto_title on after the preflight" {
+    const a = std.testing.allocator;
+    const saved_skip = try SavedAbiEnv.save(a, "TTY_SKIP_MODEL");
+    defer saved_skip.restore(a);
+    const saved_auto = try SavedAbiEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_auto.restore(a);
+    try @import("platform").paths.setEnvUtf8("TTY_SKIP_MODEL", null);
+    try @import("platform").paths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const title_sse =
+        "event: message_start\n" ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":20,\"output_tokens\":0}}}\n\n" ++
+        "event: content_block_start\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "event: content_block_delta\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Raced Title\"}}\n\n" ++
+        "event: content_block_stop\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "event: message_delta\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "event: message_stop\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const GateCounter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn retain(_: ?*anyopaque) callconv(.c) u32 {
+            return wire.STATUS_OK;
+        }
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+        fn onRequest(raw: ?*anyopaque, _: ?*const wire.RunContextV1, _: ?*const wire.RequestBoundV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return 1;
+        }
+        fn descriptor(self: *@This()) wire.RunConstraintsV1 {
+            var d = std.mem.zeroes(wire.RunConstraintsV1);
+            d.struct_size = @sizeOf(wire.RunConstraintsV1);
+            d.ctx = self;
+            d.on_request = onRequest;
+            d.retain = retain;
+            d.release = release;
+            return d;
+        }
+    };
+
+    const ConfigFlip = struct {
+        path: [:0]const u8,
+        flips: usize = 0,
+        fn hook(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const fd = pfs.open(self.path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+            if (fd < 0) return;
+            defer pfs.close(fd);
+            if (pfs.writeAll(fd, "{\"auto_title\":true}\n")) self.flips += 1;
+        }
+    };
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cfg_path = try std.fmt.allocPrintSentinel(fixture.arena(), "{s}/config.json", .{fixture.settings.root}, 0);
+    {
+        const fd = pfs.open(cfg_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{\"auto_title\":false}\n"));
+    }
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, title_sse }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var host_cfg = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_cfg.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_cfg.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_cfg.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_cfg.shell_policy_code = wire.SHELL_DISABLED;
+    host_cfg.api_key = sdk.bytesView("test-key");
+    host_cfg.base_url = sdk.bytesView(url);
+    host_cfg.workspace_root = sdk.bytesView(cwd);
+    host_cfg.workspace_home = sdk.bytesView(fixture.settings.root);
+
+    const NoopCb = struct {
+        fn onEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+            return wire.EVENT_CONTINUE;
+        }
+    };
+
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = NoopCb.onEvent;
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+
+    var create_cfg = std.mem.zeroes(wire.SessionCreateConfigV1);
+    create_cfg.struct_size = @sizeOf(wire.SessionCreateConfigV1);
+    create_cfg.host = &host_cfg;
+    create_cfg.model = sdk.bytesView("claude-sonnet-4-6");
+    create_cfg.persist_transcript = 1;
+    create_cfg.auto_title_code = wire.AUTO_TITLE_ON;
+
+    var session: ?*wire.SessionHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &create_cfg, &callbacks, &session, &diag));
+    defer destroyTranscriptSession(&fixture, &session);
+    try configureMetaskLoopbackRoute(&fixture, session, url, "claude-sonnet-4-6");
+
+    var flip = ConfigFlip{ .path = cfg_path };
+    abi.setTestEpilogueHook(.{ .ctx = &flip, .runFn = ConfigFlip.hook });
+    defer abi.setTestEpilogueHook(null);
+
+    var gate = GateCounter{};
+    const desc = gate.descriptor();
+    var input = std.mem.zeroes(wire.RunInputV1);
+    input.struct_size = @sizeOf(wire.RunInputV1);
+    input.kind_code = wire.RUN_INPUT_TEXT;
+    input.text = sdk.bytesView("check the preflight decision is final");
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 1;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var run_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_diag);
+    const run_fn = fixture.api.session().runInputConstrained().?;
+    try std.testing.expectEqual(wire.STATUS_OK, run_fn(session.?, 1, &input, &options, &desc, &result, &run_diag));
+    abi.setTestEpilogueHook(null);
+    try std.testing.expectEqual(@as(usize, 1), flip.flips);
+
+    const deadline = core.util_time.nowMs() + 2_000;
+    while (server.requestCount() < 2 and core.util_time.nowMs() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(@as(usize, 1), gate.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 
 test "L2 rev 37 checkpoint-restored session never triggers auto-title requests" {

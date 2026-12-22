@@ -492,7 +492,7 @@ pub const SessionFactory = struct {
     pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
         var config = self.config;
         config.session_id = id.asSlice();
-        if (restore) config.resume_session = id.asSlice();
+        if (restore) config.resume_session = .{ .query = id.asSlice() };
         return App.init(gpa, io, config, self.api_key);
     }
 };
@@ -5276,7 +5276,7 @@ pub const App = struct {
     /// `POST /sessions/create {"resume":true}`). The same steps as `/resume`:
     /// `transcript.loadTranscript`, a writer reopened past the restored
     /// messages (App.init opened one at zero, which would append them a second
-    /// time), the session's goal and its own model route (`--resume <id>`
+    /// time), the session's goal and its own model route (`--resume`
     /// prints the result, as `/resume` does). Leaves the App unchanged on error.
     pub fn resumePersistedConversation(app: *App) !session_host.ResumedConversation {
         std.debug.assert(app.conversation.len() == 0);

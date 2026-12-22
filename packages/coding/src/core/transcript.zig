@@ -1491,6 +1491,10 @@ fn prepareMetaBytes(
     return aw.toOwnedSlice();
 }
 
+fn openSessionFile(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadShared(path);
+}
+
 fn writePreparedMetaFile(dir: []const u8, bytes: []const u8) !void {
     if (bytes.len > MAX_META_BYTES) return error.MetaTooLarge;
     var tpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -1576,7 +1580,7 @@ pub const Claim = struct {
         try checkRestorableFormat(self.dir, allocator);
         var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{self.dir});
-        const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = openSessionFile(@ptrCast(path.ptr));
         if (fd < 0) {
             if (pfs.lastErrnoIs(.NOENT)) return .absent;
             return error.OpenFailed;
@@ -1939,7 +1943,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     }
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return error.OpenFailed;
     var source_open = true;
     defer {
@@ -2709,7 +2713,7 @@ fn parseFormatVersionValue(v: ?std.json.Value) error{InvalidMeta}!u32 {
 fn readMetaBytes(session_dir: []const u8, allocator: std.mem.Allocator) ![]u8 {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return if (isNotFoundErrno()) error.NotFound else error.OpenFailed;
     defer _ = pfs.close(fd);
 
@@ -3028,7 +3032,7 @@ pub fn readSessionMeta(session_dir: []const u8, allocator: std.mem.Allocator) !S
 fn rederivedTitle(session_dir: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{session_dir}) catch return null;
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return null;
     defer _ = pfs.close(fd);
 
@@ -3080,7 +3084,7 @@ fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_r
 fn readMetaJsonWithSize(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !MetaJsonWithSize {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = openSessionFile(@ptrCast(path.ptr));
     if (fd < 0) return if (isNotFoundErrno()) error.NotFound else error.OpenFailed;
     var source_open = true;
     defer {
@@ -3329,17 +3333,6 @@ pub fn setArchived(
     try mutateInactiveSessionDir(allocator, dir, .{ .set_archived = archived });
 }
 
-/// The session `/resume <id>` and `--resume <id>` name: the first entry of
-/// `list` (newest first, as `listSessions` returns it) whose id is `query` or
-/// starts with it. null when none does or `query` is empty.
-pub fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry {
-    if (query.len == 0) return null;
-    for (list) |*entry| {
-        if (std.mem.startsWith(u8, entry.id, query)) return entry;
-    }
-    return null;
-}
-
 pub fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void {
     for (list) |e| freeSessionEntryFields(e, allocator);
     allocator.free(list);
@@ -3461,6 +3454,48 @@ test "hashCwd deterministic" {
     try std.testing.expectEqualSlices(u8, &a, &b);
     const c = hashCwd("/other");
     try std.testing.expect(!std.mem.eql(u8, &a, &c));
+}
+
+test "a flush replaces meta.json while a session reader still holds it open, and that reader keeps the bytes it opened" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var tmp_buf: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-held-meta-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&tmp_buf), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = tmp_home }, "claude-sonnet-4-20250514", genSessionId());
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hello");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    const opened = try readMetaForTest(a, writer.dir);
+    defer a.free(opened);
+
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, "{s}/meta.json", .{writer.dir});
+    const reader = openSessionFile(path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    try conv.appendText(.assistant, "hi there");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    var held: std.ArrayList(u8) = .empty;
+    defer held.deinit(a);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(reader, &buf);
+        try std.testing.expect(n >= 0);
+        if (n == 0) break;
+        try held.appendSlice(a, buf[0..@intCast(n)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
+    const landed = try readMetaForTest(a, writer.dir);
+    defer a.free(landed);
+    try std.testing.expect(!std.mem.eql(u8, opened, landed));
 }
 
 test "write then load roundtrip" {
@@ -3592,6 +3627,45 @@ test "A:compact 投影状态 round-trip(flush 存 meta → load 恢复 boundary/
     try std.testing.expect(conv2.compact_summary != null);
     try std.testing.expectEqualStrings("PROJECTED_SUMMARY_XYZ", conv2.compact_summary.?);
     try std.testing.expectEqual(@as(usize, 2), conv2.activeMessages().len); // 活跃窗口=最后 2
+}
+
+test "firstUserPromptExcerpt takes the earliest real user prompt of a resumed long or compacted session" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var _tb: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-first-prompt-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&_tb), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = tmp_home }, "claude-sonnet", genSessionId());
+    defer writer.deinit();
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendHostText("host injected line");
+    try conv.appendText(.user, "investigate the build failure in CI");
+    try conv.appendText(.assistant, "first answer");
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        try conv.appendText(.user, "a later prompt");
+        try conv.appendText(.assistant, "a later answer");
+    }
+    conv.compact_boundary = conv.len() - 4;
+    conv.compact_summary = try a.dupe(u8, "SUMMARY_OF_EARLIER_TURNS");
+    writer.flush(&conv);
+
+    var resumed = Conversation.init(a);
+    defer resumed.deinit();
+    try loadTranscript(&resumed, writer.dir, a);
+    try std.testing.expect(resumed.compact_boundary > 0);
+    try std.testing.expect(resumed.activeMessages().len < resumed.len());
+    try resumed.appendText(.user, "the prompt typed after resuming");
+
+    const excerpt = (try firstUserPromptExcerpt(a, resumed.messages.items, 1_000)).?;
+    defer a.free(excerpt);
+    try std.testing.expectEqualStrings("investigate the build failure in CI", excerpt);
 }
 
 test "A:未压缩 session 兼容(meta 无投影字段 → boundary=0/summary=null,不崩)" {
@@ -4079,24 +4153,6 @@ test "transcript.jsonl 读失败(EISDIR)→ 明确 ReadFailed,不当 EOF 静默�
     defer conv.deinit();
     try std.testing.expectError(error.ReadFailed, loadTranscript(&conv, session_dir, a));
     try std.testing.expectEqual(@as(usize, 0), conv.len());
-}
-
-test "findSession: an exact id or a prefix, newest match first; nothing for an empty or unknown query" {
-    const entry = struct {
-        fn of(id: []const u8) SessionListEntry {
-            return .{ .id = id, .path = id, .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
-        }
-    }.of;
-    // Newest first, as listSessions returns them.
-    const list = [_]SessionListEntry{ entry("019a2b3c4d5e6f7a8b9c0d1e"), entry("019a2b3c4d5e000000000000"), entry("0188ffffffffffffffffffff") };
-    try std.testing.expectEqualStrings("0188ffffffffffffffffffff", findSession(&list, "0188ffffffffffffffffffff").?.id);
-    // A prefix two sessions share names the newer one.
-    try std.testing.expectEqualStrings("019a2b3c4d5e6f7a8b9c0d1e", findSession(&list, "019a2b3c4d5e").?.id);
-    try std.testing.expectEqualStrings("019a2b3c4d5e000000000000", findSession(&list, "019a2b3c4d5e0").?.id);
-    try std.testing.expect(findSession(&list, "") == null);
-    try std.testing.expect(findSession(&list, "zzz") == null);
-    // A query longer than every id matches nothing, not a truncated id.
-    try std.testing.expect(findSession(&list, "0188ffffffffffffffffffff0") == null);
 }
 
 test "oversized meta.json fails closed across writable paths with zero disk mutations and read-only skips lock" {

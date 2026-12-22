@@ -368,6 +368,76 @@ def validate_symbols(bundle_root: Path, name: str, debug_file: Path) -> None:
         raise ValueError(f"{debug_file.name} CRC-32 {actual_crc:08x} is not the {link_crc:08x} bin/{name} links to")
 
 
+LEAN_DOCUMENTS_KEY = "lean_kernel_files"
+
+
+def load_lean_license_members(repo_root: Path) -> list[tuple[Path, str]]:
+    docs = json.loads((repo_root / "release" / "documents.json").read_text(encoding="utf-8"))
+    rows = docs.get(LEAN_DOCUMENTS_KEY)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("release/documents.json lacks lean_kernel_files")
+    members: list[tuple[Path, str]] = []
+    for row in rows:
+        src = repo_root.joinpath(*PurePosixPath(row["source"]).parts)
+        dst = row["destination"]
+        if src.is_symlink() or not src.is_file():
+            raise ValueError(f"Lean license source is missing or not a regular file: {row['source']}")
+        members.append((src, dst))
+    return members
+
+
+def write_lean_kernel_archive(
+    lean_prefix: Path,
+    output_dir: Path,
+    version: str,
+    target_id: str,
+    target_os: str,
+    repo_root: Path,
+) -> tuple[Path, Path]:
+    lean_prefix = lean_prefix.resolve()
+    output_dir = output_dir.resolve()
+    if output_dir == lean_prefix or lean_prefix in output_dir.parents:
+        raise ValueError("archive output directory must not be inside the Lean prefix")
+    for field_name, value in (("version", version), ("target_id", target_id)):
+        if not SAFE_COORDINATE.fullmatch(value):
+            raise ValueError(f"Lean archive {field_name} is not archive-name safe: {value!r}")
+    if target_os not in ("windows", "linux", "macos"):
+        raise ValueError(f"unsupported Lean archive OS: {target_os}")
+    suffix = ".exe" if target_os == "windows" else ""
+    rel_bin = f"libexec/metacodes/metacodes-lean-kernel{suffix}"
+    rel_prov = f"{rel_bin}.provenance.json"
+    rel_receipt = f"{rel_bin}.build-receipt.json"
+    bin_path = lean_prefix / rel_bin
+    prov_path = lean_prefix / rel_prov
+    receipt_path = lean_prefix / rel_receipt
+    for label, path in (("binary", bin_path), ("provenance", prov_path), ("build receipt", receipt_path)):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Lean {label} is missing or not a regular file: {path}")
+    prov_bytes = prov_path.read_bytes()
+    receipt_bytes = receipt_path.read_bytes()
+    try:
+        prov = json.loads(prov_bytes.decode("utf-8"))
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+    except ValueError as error:
+        raise ValueError(f"invalid Lean sidecar JSON: {error}") from error
+    actual_sha = sha256_file(bin_path)
+    actual_bytes = bin_path.stat().st_size
+    if prov.get("binary_sha256") != actual_sha or prov.get("binary_bytes") != actual_bytes:
+        raise ValueError("Lean provenance sidecar does not match the staged binary")
+    manifest_sha = hashlib.sha256(prov_bytes).hexdigest()
+    if receipt.get("binary_sha256") != actual_sha or receipt.get("artifact_manifest_sha256") != manifest_sha:
+        raise ValueError("Lean build receipt does not match the provenance sidecar or binary")
+    members: list[tuple[Path, str]] = [
+        (bin_path, rel_bin),
+        (prov_path, rel_prov),
+        (receipt_path, rel_receipt),
+    ]
+    members.extend(load_lean_license_members(repo_root))
+    members.sort(key=lambda item: item[1])
+    coordinate = f"metacodes-lean-kernel-{version}-{target_id}"
+    return write_immutable(output_dir, coordinate, members, as_zip=target_os == "windows", also_xz=True)
+
+
 def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool,
                     file_mode: int | None = None, also_xz: bool = False) -> tuple[Path, Path]:
     """`<coordinate>.zip|.tar.gz` holding each (file, path) under
@@ -881,8 +951,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("bundle_root", nargs="?", type=Path)
     parser.add_argument("output_dir", nargs="?", type=Path)
-    parser.add_argument("--kind", choices=KINDS + ("symbols",), default="cli")
+    parser.add_argument("--kind", choices=KINDS + ("symbols", "lean-kernel"), default="cli")
     parser.add_argument("--debug-file", type=Path, help="--kind symbols: the unit's split symbol file (metacodes.debug)")
+    parser.add_argument("--version", help="--kind lean-kernel: release version coordinate")
+    parser.add_argument("--resolve-version", action="store_true", help="--kind lean-kernel: compute version coordinate from build.zig.zon and git HEAD")
+    parser.add_argument("--target-id", help="--kind lean-kernel: target id (e.g. aarch64-macos, x86_64-linux-gnu)")
+    parser.add_argument("--os", dest="target_os", choices=("linux", "macos", "windows"), help="--kind lean-kernel: target OS")
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1], help="repository the channel gate asks git about")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
@@ -893,6 +967,33 @@ def main() -> int:
         parser.error("bundle_root and output_dir are required")
     if (args.kind == "symbols") != (args.debug_file is not None):
         parser.error("--debug-file goes with --kind symbols, and only with it")
+    if args.kind == "lean-kernel":
+        if bool(args.version) == args.resolve_version or not args.target_id or not args.target_os:
+            parser.error("--kind lean-kernel requires exactly one of --version or --resolve-version, plus --target-id and --os")
+        try:
+            version = args.version
+            if args.resolve_version:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import release_version
+                version = release_version.resolve_version(args.repo_root.resolve())
+            archive, checksum = write_lean_kernel_archive(
+                args.bundle_root.resolve(),
+                args.output_dir.resolve(),
+                version,
+                args.target_id,
+                args.target_os,
+                args.repo_root.resolve(),
+            )
+        except (FileExistsError, OSError, ValueError) as error:
+            print(f"release archive: {error}", file=sys.stderr)
+            return 1
+        print(archive)
+        print(checksum)
+        if archive.name.endswith(".tar.gz"):
+            xz = archive.with_name(archive.name[: -len(".tar.gz")] + ".tar.xz")
+            print(xz)
+            print(xz.with_name(f"{xz.name}.sha256"))
+        return 0
     try:
         bundle = load_bundle(args.bundle_root.resolve(), "cli" if args.kind == "symbols" else args.kind)
         git_facts = collect_git_facts(args.repo_root, bundle.version if args.kind == "agentcore" and bundle.channel == "stable" else None)

@@ -185,7 +185,7 @@ pub fn change(gpa: std.mem.Allocator, path: []const u8, name: []const u8, reques
 
 fn readDocument(scratch: std.mem.Allocator, path: []const u8) EditError![]const u8 {
     const path_z = try scratch.dupeZ(u8, path);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    const fd = mcp_config.openConfigFile(path_z.ptr);
     if (fd < 0) {
         if (pfs.lastErrnoIs(.NOENT)) return "";
         return error.ReadFailed;
@@ -341,6 +341,36 @@ test "change: creates the document 0600, refuses a known name unless replacing, 
     const removed = try change(testing.allocator, path, "suno", .remove);
     try testing.expect(removed.written and removed.before.servers);
     try testing.expect(std.mem.indexOf(u8, try readBack(a, path), "suno") == null);
+}
+
+test "change: an edit lands while the MCP loader still holds the document open, and that reader keeps the bytes it opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpConfigPath(&tmp, &path_buffer);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try change(testing.allocator, path, "suno", .{ .put = .{ .entry_json = "{\"type\":\"http\",\"url\":\"https://a/mcp\"}", .replace = false } });
+    const opened = try readBack(a, path);
+    const path_z = try a.dupeZ(u8, path);
+    const reader = mcp_config.openConfigFile(path_z.ptr);
+    try testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    const replaced = try change(testing.allocator, path, "suno", .{ .put = .{ .entry_json = "{\"type\":\"http\",\"url\":\"https://b/mcp\"}", .replace = true } });
+    try testing.expect(replaced.written);
+
+    var held: std.ArrayList(u8) = .empty;
+    var buffer: [4096]u8 = undefined;
+    while (true) {
+        const count = pfs.read(reader, &buffer);
+        try testing.expect(count >= 0);
+        if (count == 0) break;
+        try held.appendSlice(a, buffer[0..@intCast(count)]);
+    }
+    try testing.expectEqualStrings(opened, held.items);
+    try testing.expect(std.mem.indexOf(u8, try readBack(a, path), "https://b/mcp") != null);
 }
 
 test "change: a document that is not JSON is left as it was" {

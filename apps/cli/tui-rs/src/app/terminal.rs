@@ -271,10 +271,17 @@ pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Joint {
-    pub row: u16,
-    pub skip: u16,
-    pub gap: String,
+pub enum Joint {
+    Wrap { row: u16, skip: u16, gap: String },
+    Tab { row: u16, col: u16, width: u16 },
+}
+
+impl Joint {
+    pub fn row(&self) -> u16 {
+        match self {
+            Joint::Wrap { row, .. } | Joint::Tab { row, .. } => *row,
+        }
+    }
 }
 
 pub fn selected_text(buffer: &Buffer, sel: &Selection, joints: &[Joint]) -> String {
@@ -283,10 +290,23 @@ pub fn selected_text(buffer: &Buffer, sel: &Selection, joints: &[Joint]) -> Stri
     let ((sc, sr), (ec, er)) = sel.ordered();
     let mut out = String::new();
     for row in sr..=er.min(area.bottom().saturating_sub(1)) {
-        let joint = joints.iter().find(|j| j.row == row).filter(|_| row > sr);
-        let from = match (row == sr, joint) {
+        let wrap = joints
+            .iter()
+            .find_map(|j| match j {
+                Joint::Wrap { row: r, skip, gap } if *r == row => Some((*skip, gap.as_str())),
+                _ => None,
+            })
+            .filter(|_| row > sr);
+        let tabs: Vec<(u16, u16)> = joints
+            .iter()
+            .filter_map(|j| match j {
+                Joint::Tab { row: r, col, width } if *r == row => Some((*col, *width)),
+                _ => None,
+            })
+            .collect();
+        let from = match (row == sr, wrap) {
             (true, _) => sc,
-            (false, Some(j)) => j.skip,
+            (false, Some((skip, _))) => skip,
             (false, None) => 0,
         };
         let to = if row == er {
@@ -297,6 +317,17 @@ pub fn selected_text(buffer: &Buffer, sel: &Selection, joints: &[Joint]) -> Stri
         let mut line = String::new();
         let mut col = 0u16;
         while col < area.right() {
+            if let Some(&(start, width)) = tabs
+                .iter()
+                .find(|(start, width)| col >= *start && col < start.saturating_add(*width))
+            {
+                let end = start.saturating_add(width);
+                if start <= to && end > from {
+                    line.push('\t');
+                }
+                col = end;
+                continue;
+            }
             let cell = &buffer[(col, row)];
             if col >= from && col <= to {
                 line.push_str(crate::term::backend::visible_symbol(cell.symbol()));
@@ -304,12 +335,12 @@ pub fn selected_text(buffer: &Buffer, sel: &Selection, joints: &[Joint]) -> Stri
             col += cell.cell_width().max(1);
         }
         if row > sr {
-            match joint {
-                Some(j) => out.push_str(&j.gap),
+            match wrap {
+                Some((_, gap)) => out.push_str(gap),
                 None => out.push('\n'),
             }
         }
-        out.push_str(line.trim_end());
+        out.push_str(line.trim_end_matches(|c: char| c.is_whitespace() && c != '\t'));
     }
     out
 }

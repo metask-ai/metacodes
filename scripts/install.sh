@@ -346,8 +346,10 @@ build_from_source() { # <checkout> <unit-dir> <target>
   if [ "$want_tui" = 1 ]; then
     plain_checkout_dir "$1" "$tui" || die "$tui is not a plain directory of this checkout (it is a symlink or a file), and --dev builds the terminal interface into it; make it a plain directory, or remove it, and rerun"
   fi
+  lean_prefix="$2-lean"
+  plain_checkout_dir "$1" "$lean_prefix" || die "$lean_prefix is not a plain directory of this checkout (it is a symlink or a file), and --dev builds the Lean kernel into it; make it a plain directory, or remove it, and rerun"
   build_log="$2.log"
-  rm -rf "$2" "$build_log"
+  rm -rf "$2" "$lean_prefix" "$build_log"
   building="building $1 ($(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo '?')) into $2"
   if [ "$verbose" = 1 ]; then
     note "$building"
@@ -355,15 +357,24 @@ build_from_source() { # <checkout> <unit-dir> <target>
     : > "$build_log"
     note "$building; build log: $build_log"
   fi
-  build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
-  pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
+  lean_os=${3#*-}; lean_os=${lean_os%%-*}
+  dev_version=$(python3 "$1/scripts/release_version.py" --repo-root "$1")
+  mkdir -p "$work/lean-dist"
+  build_step "building the Lean kernels" "$1" sh -c 'zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$1" && python3 scripts/release_archive.py --kind lean-kernel "$1" "$2" --version "$3" --target-id "$4" --os "$5"' sh "$lean_prefix" "$work/lean-dist" "$dev_version" "$3" "$lean_os"
+  lean_archive=""
+  for candidate in "$work"/lean-dist/metacodes-lean-kernel-*-"$3".tar.xz; do
+    [ -f "$candidate" ] && lean_archive=$candidate
+  done
+  [ -n "$lean_archive" ] || die "lean-kernel archive was not created for $3"
+  pins=$(cd "$1" && python3 scripts/kernel_pins.py "$lean_prefix" --archive "$lean_archive" </dev/null)
+  bin_pin=$(cd "$1" && python3 scripts/kernel_pins.py "$lean_prefix" </dev/null)
   build_sdk=0
   if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then build_sdk=1; fi
   sdk_stage="$work/sdk-stage"
   if [ "$build_sdk" = 1 ]; then
     mkdir -p "$work/sdk-dist"
     # shellcheck disable=SC2086
-    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist" $pins
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist" $bin_pin
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
       [ -f "$candidate" ] && sdk=$candidate
     done

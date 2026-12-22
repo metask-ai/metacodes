@@ -1,0 +1,1 @@
+- Support value-less `--resume` (resuming the most recently updated unarchived session in headless runs), `--resume=<title>` (for titles starting with `-`), and combining `-p` / `--print` or stdin `-` with `--resume`.

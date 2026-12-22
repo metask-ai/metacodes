@@ -1434,18 +1434,33 @@ fn commands_this_interface_does_not_list_go_to_the_model_with_a_hint() {
 }
 
 #[test]
-fn resume_lists_at_most_ten_sessions_without_a_terminal() {
+fn resume_lists_at_most_fifty_sessions_without_a_terminal() {
     let mut d = driver("");
-    let sessions: Vec<serde_json::Value> = (1..=12)
-        .map(|i| serde_json::json!({"session_id": format!("s-{i:02}"), "title": format!("t{i}")}))
+    let sessions: Vec<serde_json::Value> = (1..=55)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": format!("aaaa000000000000000000{i:02}"),
+                "display_label": format!("session-title-{i:02}"),
+                "title": format!("session-title-{i:02}"),
+                "creator_product": "metacodes",
+                "message_count": i,
+            })
+        })
         .collect();
     let json = serde_json::json!({ "sessions": sessions }).to_string();
     metacodes_tui::app::sessions::listed(&mut d.state, "", &json);
     let picker = d.state.resume_picker.as_ref().expect("picker");
-    assert_eq!(picker.sessions.len(), 12);
+    assert_eq!(picker.sessions.len(), 55);
     let text = metacodes_tui::app::sessions::report(picker);
-    assert!(text.contains("10) "), "{text}");
-    assert!(!text.contains("11) "), "{text}");
+    assert!(text.contains("session-title-01"), "{text}");
+    assert!(text.contains("session-title-50"), "{text}");
+    assert!(!text.contains("session-title-51"), "{text}");
+    assert!(text.contains("and 5 more (55 total)"), "{text}");
+    assert!(!text.contains("1) "), "{text}");
+    assert!(!text.contains("10) "), "{text}");
+    assert!(!text.contains("aaaa00000000000000000001"), "{text}");
+    assert!(!text.contains("<id>"), "{text}");
+    assert!(!text.contains("<N>"), "{text}");
 }
 
 #[test]

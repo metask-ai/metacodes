@@ -2072,7 +2072,7 @@ const core_help =
     \\  --max-tokens <n>          Override max output tokens per request
     \\  --api-key <key>           API key (overrides stored credentials)
     \\  --base-url <url>          Override API endpoint (must end with /v1/messages)
-    \\  --resume <id>             Resume a stored session of this directory in the REPL
+    \\  --resume [<title>]        Resume a stored session (latest or picker if omitted)
     \\  --add-dir <path>          Extra read/write directory (repeatable)
     \\  --permission <mode>       default|acceptEdits|auto|dontAsk|bypassPermissions|full_access (default: bypassPermissions, or settings defaultMode)
     \\  --allowedTools <list>     Comma-separated allow rules, e.g. "Bash(git *),Read"

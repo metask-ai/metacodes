@@ -694,6 +694,9 @@ impl Driver {
                 return;
             }
             for msg in msgs {
+                if !metacodes_tui::app::calls::for_current_session(&self.kernel, &msg) {
+                    continue;
+                }
                 let now = self.state.clock;
                 let effects = metacodes_tui::app::dispatch(
                     &mut self.state,
@@ -857,6 +860,7 @@ impl Driver {
                     }
                 }
                 Effect::InterviewFinished => self.kernel.interview_finished(),
+                Effect::CompactFinished => self.kernel.compact_finished(),
                 Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
                 Effect::RefreshOpenRouter(trigger) => {
                     let started = self.kernel.refresh_openrouter(trigger.when());
@@ -964,6 +968,9 @@ impl Driver {
                         now,
                     );
                     self.apply(fx);
+                }
+                Effect::PollEvents => {
+                    let _ = self.kernel.poll_events();
                 }
                 Effect::KernelAdvance => {
                     self.kernel.debug_advance();

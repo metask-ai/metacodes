@@ -140,6 +140,7 @@ fn is_disallowed(c: char) -> bool {
             | 0xFE00..=0xFE0F
             | 0xFEFF
             | 0xFFF9..=0xFFFB
+            | 0xFFFD
             | 0x1BCA0..=0x1BCA3
             | 0xE0000..=0xE007F
             | 0xE0100..=0xE01EF
