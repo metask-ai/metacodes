@@ -897,7 +897,7 @@ test "StderrProgress formats single-line output and throttles updates" {
     StderrProgress.callback(&prog, 700 * 1024, 2048 * 1024);
     try testing.expectEqual(@as(usize, 1), cap.count);
     Clock.now_ms = 11_000;
-    StderrProgress.callback(&prog, 700 * 1024, 2048 * 1024);
+    StderrProgress.callback(&prog, 512 * 1024, 2048 * 1024);
     try testing.expectEqual(@as(usize, 1), cap.count);
     StderrProgress.callback(&prog, 1024 * 1024, 2048 * 1024);
     try testing.expectEqual(@as(usize, 2), cap.count);
