@@ -172,7 +172,7 @@ fn runWithSharedHomes(
             log.note("removed the launcher {s}", .{path});
         }
     }
-    if (try removeOwned(arena, io, options.prefix, owned, log)) return error.RemovalIncomplete;
+    if (try removeOwned(arena, io, options.prefix, owned, log) or owned.kept_unchecked) return error.RemovalIncomplete;
     const foreign = try foreignEntries(arena, io, options.prefix, held_until_exit);
     if (foreign.len > 0) {
         log.note("left these in {s}: the installer did not put them there", .{options.prefix});
@@ -227,6 +227,7 @@ const Owned = struct {
     files: []const []const u8,
     trees: []const []const u8,
     dirs: []const []const u8,
+    kept_unchecked: bool = false,
 };
 
 fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_state_root: ?[]const u8, log: update.Log) !Owned {
@@ -252,13 +253,14 @@ fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_s
     } else |_| {}
     try trees.append(arena, try joinRel(arena, prefix, &.{".update"}));
     try appendLeanPaths(arena, io, prefix, &files, &trees);
+    var kept_unchecked = false;
     if (inside_state_root) |root| {
-        if (!samePath(root, prefix)) try appendStateRoot(arena, io, root, &files, &trees, log);
+        if (!samePath(root, prefix)) kept_unchecked = try appendStateRoot(arena, io, root, &files, &trees, log);
     }
     try anchors.append(arena, try joinRel(arena, prefix, &.{ "state", "x" }));
     try anchors.appendSlice(arena, files.items);
     try anchors.appendSlice(arena, trees.items);
-    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items) };
+    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items), .kept_unchecked = kept_unchecked };
 }
 
 const lean_kernel_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
@@ -289,52 +291,103 @@ fn appendLeftovers(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, rel
     }
 }
 
-fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), log: update.Log) !void {
+fn isAbsent(err: anyerror) bool {
+    return err == error.FileNotFound or err == error.NotDir;
+}
+
+fn keepUnchecked(log: update.Log, path: []const u8, err: anyerror) void {
+    log.note("kept {s}: it could not be checked for project rules ({s}); remove it yourself once you have checked it", .{ path, @errorName(err) });
+}
+
+fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), log: update.Log) !bool {
     const projects = try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir });
     var kept: std.ArrayList([]const u8) = .empty;
+    var unchecked = false;
     var removable: std.ArrayList([]const u8) = .empty;
     var removable_dirs: std.ArrayList([]const u8) = .empty;
     if (std.Io.Dir.cwd().openDir(io, projects, .{ .iterate = true })) |opened| {
         var projects_dir = opened;
         defer projects_dir.close(io);
         var it = projects_dir.iterate();
-        while (try it.next(io)) |entry| {
+        while (it.next(io) catch |err| {
+            keepUnchecked(log, root, err);
+            return true;
+        }) |entry| {
             const project = try std.fs.path.join(arena, &.{ projects, entry.name });
+            if (entry.kind != .directory) {
+                try removable.append(arena, project);
+                continue;
+            }
             const rules = try std.fs.path.join(arena, &.{ project, rules_layout.rules_dir });
-            const has_rules = entry.kind == .directory and if (std.Io.Dir.cwd().access(io, rules, .{})) |_| true else |_| false;
-            if (!has_rules) {
-                try (if (entry.kind == .directory) &removable_dirs else &removable).append(arena, project);
+            std.Io.Dir.cwd().access(io, rules, .{}) catch |err| {
+                if (isAbsent(err)) {
+                    try removable_dirs.append(arena, project);
+                } else {
+                    keepUnchecked(log, project, err);
+                    unchecked = true;
+                }
+                continue;
+            };
+            var project_dir = std.Io.Dir.cwd().openDir(io, project, .{ .iterate = true }) catch |err| {
+                keepUnchecked(log, project, err);
+                unchecked = true;
+                continue;
+            };
+            defer project_dir.close(io);
+            var project_items: std.ArrayList([]const u8) = .empty;
+            var project_dirs: std.ArrayList([]const u8) = .empty;
+            var inner = project_dir.iterate();
+            var listed = true;
+            while (true) {
+                const item = inner.next(io) catch |err| {
+                    keepUnchecked(log, project, err);
+                    listed = false;
+                    break;
+                } orelse break;
+                if (sameName(item.name, rules_layout.rules_dir)) continue;
+                const path = try std.fs.path.join(arena, &.{ project, item.name });
+                try (if (item.kind == .directory) &project_dirs else &project_items).append(arena, path);
+            }
+            if (!listed) {
+                unchecked = true;
                 continue;
             }
             try kept.append(arena, rules);
-            var project_dir = try std.Io.Dir.cwd().openDir(io, project, .{ .iterate = true });
-            defer project_dir.close(io);
-            var inner = project_dir.iterate();
-            while (try inner.next(io)) |item| {
-                if (sameName(item.name, rules_layout.rules_dir)) continue;
-                const path = try std.fs.path.join(arena, &.{ project, item.name });
-                try (if (item.kind == .directory) &removable_dirs else &removable).append(arena, path);
-            }
+            try removable.appendSlice(arena, project_items.items);
+            try removable_dirs.appendSlice(arena, project_dirs.items);
         }
-    } else |_| {}
-    if (kept.items.len == 0) {
-        try trees.append(arena, root);
-        return;
+    } else |err| {
+        if (!isAbsent(err)) {
+            keepUnchecked(log, root, err);
+            return true;
+        }
     }
-    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch {
+    if (kept.items.len == 0 and !unchecked) {
         try trees.append(arena, root);
-        return;
+        return false;
+    }
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| {
+        keepUnchecked(log, root, err);
+        return true;
     };
     defer dir.close(io);
+    var root_items: std.ArrayList([]const u8) = .empty;
+    var root_dirs: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
+    while (it.next(io) catch |err| {
+        keepUnchecked(log, root, err);
+        return true;
+    }) |entry| {
         if (sameName(entry.name, rules_layout.projects_dir)) continue;
         const path = try std.fs.path.join(arena, &.{ root, entry.name });
-        try (if (entry.kind == .directory) trees else files).append(arena, path);
+        try (if (entry.kind == .directory) &root_dirs else &root_items).append(arena, path);
     }
+    try files.appendSlice(arena, root_items.items);
+    try trees.appendSlice(arena, root_dirs.items);
     try files.appendSlice(arena, removable.items);
     try trees.appendSlice(arena, removable_dirs.items);
     for (kept.items) |rules| log.note("kept {s}: your project rules and their evidence", .{rules});
+    return unchecked;
 }
 
 fn joinListed(arena: std.mem.Allocator, prefix: []const u8, base: RelPath, listed: []const u8, log: update.Log) ![]const u8 {
@@ -1288,4 +1341,65 @@ test "uninstall logs a single clear kept message when preserving a shared metask
     try std.testing.expect(outcome.kept_state_root != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out_buf.written(), "kept shared metask directory"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out_buf.written(), "kept the outside state root"));
+}
+
+fn containsPath(list: []const []const u8, path: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, path)) return true;
+    return false;
+}
+
+test "uninstall keeps a project it cannot check for project rules and reports the removal incomplete" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const root = try std.fs.path.join(arena, &.{ base, "state" });
+    const sealed = try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir, "0123456789abcdef" });
+    const plain = try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir, "fedcba9876543210" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fs.path.join(arena, &.{ sealed, rules_layout.rules_dir }));
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, plain);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ root, "config.json" }), .data = "{}" });
+    const sealed_z = try arena.dupeZ(u8, sealed);
+    _ = platform.fs.chmod(sealed_z.ptr, 0o000);
+    defer _ = platform.fs.chmod(sealed_z.ptr, 0o755);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var files: std.ArrayList([]const u8) = .empty;
+    var trees: std.ArrayList([]const u8) = .empty;
+    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, .{ .w = &out.writer, .label = "uninstall" }));
+    try std.testing.expect(!containsPath(trees.items, root));
+    try std.testing.expect(!containsPath(trees.items, sealed));
+    try std.testing.expect(containsPath(trees.items, plain));
+    try std.testing.expect(containsPath(files.items, try std.fs.path.join(arena, &.{ root, "config.json" })));
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "could not be checked for project rules") != null);
+}
+
+test "uninstall never deletes a state root it cannot list once project rules were found in it" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const root = try std.fs.path.join(arena, &.{ base, "state" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir, "0123456789abcdef", rules_layout.rules_dir }));
+    const root_z = try arena.dupeZ(u8, root);
+    _ = platform.fs.chmod(root_z.ptr, 0o311);
+    defer _ = platform.fs.chmod(root_z.ptr, 0o755);
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var files: std.ArrayList([]const u8) = .empty;
+    var trees: std.ArrayList([]const u8) = .empty;
+    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, .{ .w = &out.writer, .label = "uninstall" }));
+    try std.testing.expect(!containsPath(trees.items, root));
+    try std.testing.expectEqual(@as(usize, 0), files.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "could not be checked for project rules") != null);
 }
