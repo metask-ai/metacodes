@@ -141,7 +141,7 @@ fn spawn_lean_wait_watcher(
     prefix_dir: Option<PathBuf>,
     state_dir: PathBuf,
     workspace_root: PathBuf,
-    bridge: Bridge,
+    bridge: Arc<Bridge>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("lean-wait-watch".into())

@@ -266,6 +266,7 @@ mod tests {
         assert!(has_active_project_rules(&state, &current));
         assert!(lean_wait_active(Some(&prefix), &state, &current));
 
+        holder.unlock().expect("unlock lock");
         drop(holder);
         assert!(!lean_wait_active(Some(&prefix), &state, &current));
 
