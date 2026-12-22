@@ -8804,6 +8804,7 @@ metacodes-core.api_error_class: file
 metacodes-core.api_error_class.isContextWindowExceeded: fn isContextWindowExceeded(body: []const u8) bool
 metacodes-core.api_error_class.isImageRejected: fn isImageRejected(message: []const u8) bool
 metacodes-core.api_error_class.isImageRejection: fn isImageRejection(status_code: u16, body: []const u8) bool
+metacodes-core.api_error_class.isThinkingRejected: fn isThinkingRejected(message: []const u8) bool
 metacodes-core.api_error_class.ContextWindowNumbers: struct
 metacodes-core.api_error_class.ContextWindowNumbers.input_limit: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.total_limit: ?u64 = null
@@ -8890,6 +8891,7 @@ metacodes-core.api_model_error.Capture.attempts: u32 = 0
 metacodes-core.api_model_error.Capture.credential: ?SecretPrint = null
 metacodes-core.api_model_error.Capture.sends: SendLog = .{}
 metacodes-core.api_model_error.Capture.image_rejected: bool = false
+metacodes-core.api_model_error.Capture.thinking_rejected: bool = false
 metacodes-core.api_model_error.Capture.finish: fn finish(self: *const Capture, out: *Detail) void
 metacodes-core.api_model_error.Scope: struct
 metacodes-core.api_model_error.Scope.previous: ?*Capture
@@ -8907,6 +8909,7 @@ metacodes-core.api_model_error.noteHttpFailure: fn noteHttpFailure(status: u16, 
 metacodes-core.api_model_error.failureRejectsImage: fn failureRejectsImage() bool
 metacodes-core.api_model_error.failureCode: fn failureCode() ?[]const u8
 metacodes-core.api_model_error.rejectedImageMessage: fn rejectedImageMessage() ?[]const u8
+metacodes-core.api_model_error.failureRejectsThinking: fn failureRejectsThinking() bool
 metacodes-core.api_model_error.restateFailureMessage: fn restateFailureMessage(message: []const u8) void
 metacodes-core.api_model_error.noteRetryAfterInBody: fn noteRetryAfterInBody(ms: u64) void
 metacodes-core.api_model_error.noteRedirect: fn noteRedirect(status: u16, location: []const u8) void

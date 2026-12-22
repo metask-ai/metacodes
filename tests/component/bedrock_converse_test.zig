@@ -323,6 +323,41 @@ test "L2 bedrock: the signed reasoning of a tool turn travels in the conversatio
     try std.testing.expect(std.mem.startsWith(u8, resumed, followup[0..prefix_end]));
 }
 
+test "L2 bedrock: a refused signature is removed from the session and the request sent once more" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const first = try toolTurn(a);
+    defer a.free(first);
+    const second = try endTurn(a);
+    defer a.free(second);
+    var server = try harness.MockServer.startCassetteRejecting(&.{ first, second, second }, .{
+        .needle = "SIG-1",
+        .status_line = "HTTP/1.1 400 Bad Request",
+        .body = "{\"message\":\"The model returned the following errors: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \\\"drop_block\\\".\"}",
+    });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
+    defer owned.deinit();
+    var conv = core.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "list the text files");
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, (try runLoop(a, &conv, owned.provider(), root)).stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expect(has(server.requestAt(1).?.body(), SIGNED_REASONING));
+    const retried = server.requestAt(2).?.body();
+    try std.testing.expect(!has(retried, "reasoningContent"));
+    try std.testing.expect(has(retried, "\"toolUseId\":\"tooluse_1\""));
+    try conv.appendText(.user, "again");
+    _ = try runLoop(a, &conv, owned.provider(), root);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+    try std.testing.expect(!has(server.requestAt(3).?.body(), "reasoningContent"));
+}
+
 fn exceptionBody(a: std.mem.Allocator, exception_type: []const u8, payload: []const u8) ![]u8 {
     var body: std.ArrayList(u8) = .empty;
     errdefer body.deinit(a);

@@ -40,6 +40,7 @@ const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
 const result_projection = @import("result_projection.zig");
 const rejected_image = @import("rejected_image.zig");
+const rejected_thinking = @import("rejected_thinking.zig");
 const result_budget_mod = @import("metacodes-kernel").result_budget;
 const verification_progress_mod = @import("verification_progress.zig");
 const requirement_ledger_mod = @import("requirement_ledger.zig");
@@ -3369,6 +3370,7 @@ const TurnDriver = struct {
         var request_stream_retries: u8 = 0;
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
+        var request_thinking_retries: u8 = 0;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
         // The Run's count when this request started: the Run allowance this
@@ -3567,7 +3569,8 @@ const TurnDriver = struct {
             // discriminator the second attempt's id collides with the first's
             // — and a later resume's journal validation rejects the duplicate.
             // Fold every same-turn re-issue (context recovery, bounded
-            // mid-stream retry, overload retry and the rejected-image retry)
+            // mid-stream retry, overload retry and the rejected-image and
+            // rejected-thinking retries)
             // into the recorded generation; each outer
             // `continue :request_recovery` advances exactly one of these
             // counters, so the sum strictly increases per turn.
@@ -3575,7 +3578,8 @@ const TurnDriver = struct {
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
                 @as(usize, request_overload_retries) +
-                @as(usize, request_image_retries);
+                @as(usize, request_image_retries) +
+                @as(usize, request_thinking_retries);
             if (!retry_ui.prepare(
                 request_sha256,
                 turns + 1,
@@ -3721,6 +3725,14 @@ const TurnDriver = struct {
                                 },
                                 .stop => log.warn("agent", "provider rejected an undelivered user image turn={d}: replaced with a stub", .{turns + 1}),
                             };
+                        }
+                        if (request_thinking_retries == 0) {
+                            const removed = try rejected_thinking.recover(conversation);
+                            if (removed > 0) {
+                                request_thinking_retries += 1;
+                                log.warn("agent", "provider rejected replayed thinking turn={d}: removed {d} signed item(s), retrying once", .{ turns + 1, removed });
+                                continue :request_recovery;
+                            }
                         }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
@@ -4173,6 +4185,14 @@ const TurnDriver = struct {
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns + 1, .tool_calls = total_tool_calls }) };
                     }
                     continue :request_recovery;
+                }
+                if (request_thinking_retries == 0 and !showed_output and !tool_call_started) {
+                    const removed = try rejected_thinking.recover(conversation);
+                    if (removed > 0) {
+                        request_thinking_retries += 1;
+                        log.warnId("agent", rid_for_turn, "provider rejected replayed thinking in the stream: removed {d} signed item(s), retrying once", .{removed});
+                        continue :request_recovery;
+                    }
                 }
                 // Mid-stream transient (connection drop, malformed tail):
                 // the partial turn was fully discarded above, so a bounded

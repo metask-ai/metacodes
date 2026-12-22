@@ -196,6 +196,7 @@ pub const Capture = struct {
     credential: ?SecretPrint = null,
     sends: SendLog = .{},
     image_rejected: bool = false,
+    thinking_rejected: bool = false,
 
     /// The Run's failure into `out`; `unknownFailure` when none was recorded.
     pub fn finish(self: *const Capture, out: *Detail) void {
@@ -206,6 +207,7 @@ pub const Capture = struct {
     fn fresh(self: *Capture) *Detail {
         self.has_failure = true;
         self.image_rejected = false;
+        self.thinking_rejected = false;
         self.failure = .{};
         return &self.failure;
     }
@@ -304,6 +306,7 @@ pub fn noteHttpFailure(status: u16, body: []const u8) void {
     capture.sends.noteCode(parsed, secret);
     const detail = capture.fresh();
     capture.image_rejected = error_class.isImageRejection(status, body);
+    capture.thinking_rejected = status == 400 and error_class.isThinkingRejected(body);
     capture.withHead(detail);
     detail.http_status = status;
     detail.retry_after_ms = capture.head.retry_after_ms;
@@ -341,6 +344,11 @@ pub fn rejectedImageMessage() ?[]const u8 {
     const capture = active orelse return null;
     if (!capture.has_failure or !capture.image_rejected) return null;
     return capture.failure.message.slice();
+}
+
+pub fn failureRejectsThinking() bool {
+    const capture = active orelse return false;
+    return capture.has_failure and capture.thinking_rejected;
 }
 
 pub fn restateFailureMessage(message: []const u8) void {
@@ -535,6 +543,7 @@ pub fn noteStreamError(payload: []const u8) void {
     const parsed = parseErrorPayload(&scratch, payload);
     capture.sends.noteCode(parsed, capture.credential);
     const detail = capture.fresh();
+    capture.thinking_rejected = error_class.isThinkingRejected(payload);
     capture.withHead(detail);
     fillUpstream(detail, parsed, capture.credential);
     if (detail.request_id.len == 0) if (parsed.request_id) |id| detail.request_id.set(id, capture.credential);
