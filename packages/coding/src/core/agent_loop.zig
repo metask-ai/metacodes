@@ -3846,6 +3846,7 @@ const TurnDriver = struct {
                 const ev = ev_opt orelse break;
                 switch (ev) {
                     .text => |text| {
+                        defer allocator.free(text);
                         backend.emitEvent(sess, .{ .text_chunk = text });
                         output_channel.note(text.len);
                         try draft.appendText(text);
@@ -3856,8 +3857,6 @@ const TurnDriver = struct {
                             candidate,
                             .{ .text = text },
                         );
-                        // text bytes 是 stream 分配的 owned——用完必须 free，否则泄漏
-                        allocator.free(text);
                         if (admission == .reject) {
                             candidate_rejected = true;
                             break;
@@ -3867,6 +3866,7 @@ const TurnDriver = struct {
                         // 思考过程:不混入 assistant_text(最终回答),单独 emit 给 UI 折叠显示。
                         // preserved thinking:累加进 thinking_text,turn 末存入 thinking block,
                         // 下轮请求 serializeContent 回传给模型。
+                        defer allocator.free(text);
                         backend.emitEvent(sess, .{ .thinking_chunk = text });
                         try draft.appendThinking(text);
                         log.debugId("agent", rid, "thinking chunk bytes={d}", .{text.len});
@@ -3875,7 +3875,6 @@ const TurnDriver = struct {
                             candidate,
                             .{ .thinking = text },
                         );
-                        allocator.free(text);
                         if (admission == .reject) {
                             candidate_rejected = true;
                             break;
@@ -3954,11 +3953,13 @@ const TurnDriver = struct {
                         // 主对话:照打 UI 装饰(⏺ Web Search ...),TUI 字节与旧版一致。
                         // ui_text 是预渲染的可见 assistant 内容(例外:含 ANSI 但属"可见输出")。
                         // content_json(结构化结果)主对话不消费(仅 web_search.zig 子请求用)。
+                        defer {
+                            allocator.free(w.ui_text);
+                            allocator.free(w.content_json);
+                        }
                         backend.emitEvent(sess, .{ .text_chunk = w.ui_text });
                         output_channel.note(w.ui_text.len);
                         try draft.appendText(w.ui_text);
-                        allocator.free(w.ui_text);
-                        allocator.free(w.content_json);
                     },
                     .web_search_query => |q| {
                         // 主对话不消费 query_update 进度(仅 web_search.zig 子请求驱动 TUI);释放。
@@ -4294,6 +4295,7 @@ const TurnDriver = struct {
                 // text),绝不 commit 进 Conversation 污染后续轮次,也不触发后置宿主门控(#1731)。
                 output_channel.close(.partial, assistant_text.items);
                 prefetch.joinAll();
+                const partial_bytes = assistant_text.items.len;
                 draft.clear();
                 visible_model_text_bytes = 0;
                 model_error.ensureAbnormalStop(
@@ -4301,7 +4303,7 @@ const TurnDriver = struct {
                     if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
                     if (malformed_unexplained_stop) MALFORMED_UNEXPLAINED_STOP else "",
                 );
-                log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, assistant_text.items.len });
+                log.warnId("agent", rid, "provider stopped abnormally with {s} at turn {d} ({d} partial bytes)", .{ @tagName(turn_stop_reason), turns + 1, partial_bytes });
                 backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
@@ -11143,4 +11145,40 @@ test "an unrecognized stop reason with valid tool arguments still runs the call"
     });
     try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
     try std.testing.expect(fixture.wrote());
+}
+
+test "a run that ends on an abnormal stop leaks nothing when any allocation fails" {
+    const script = [_]ScriptedStopFake.Ev{
+        .{ .thinking = "think" },
+        .{ .reasoning = "{\"type\":\"reasoning\",\"id\":\"r\"}" },
+        .{ .text = "text" },
+        .{ .tool = .{ .id = "call_w", .name = "Write", .input = "{\"file_path\":\"/nonexistent/x\",\"content\":\"half\"" } },
+        .{ .usage = 10 },
+    };
+    var exhausted = false;
+    for (0..4096) |fail_after| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{});
+        const a = failing.allocator();
+        {
+            var conversation = Conversation.init(a);
+            defer conversation.deinit();
+            try conversation.appendText(.user, "hello");
+            var segments = CandidateSegments{ .allocator = std.testing.allocator };
+            defer segments.deinit();
+            var fake = ScriptedStopFake{ .allocator = a, .script = &script, .stop_reason = .refusal };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const perm = permission_mod.createContext(.bypass_permissions, a);
+            failing.fail_index = failing.alloc_index + fail_after;
+            if (run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .stream_retry_backoff_ms = 0 }, &backend, a)) |result| {
+                try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            for (conversation.messages.items) |message| try std.testing.expect(message.role == .user);
+            exhausted = !failing.has_induced_failure;
+        }
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (exhausted) return;
+    }
+    return error.TestUnexpectedResult;
 }
