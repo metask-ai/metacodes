@@ -262,7 +262,10 @@ pub const RunGate = struct {
             .found => |value| value,
         };
         errdefer rules.deinit(allocator);
-        if (rules.shadowed) |other| log.warn("project-rules", shadowed_rules_format, .{ rules.directory, other });
+        if (rules.shadowed) |other| switch (rules.shadow_kind) {
+            .different => log.warn("project-rules", shadowed_rules_format, .{ rules.directory, other }),
+            .unavailable => log.warn("project-rules", shadowed_unavailable_format, .{ rules.directory, other }),
+        };
         if (observation_sink == null) return error.ProjectObservationSinkMissing;
         const config = switch (kernel.loadConfig()) {
             .configured => |value| value,
@@ -313,6 +316,15 @@ pub const RunGate = struct {
 };
 
 pub const shadowed_rules_format = "note: enforcing the project rules at {s}; the different active project rules at {s} are not enforced";
+pub const shadowed_unavailable_format = "note: enforcing the project rules at {s}; {s} could not be checked for other active project rules";
+
+pub fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8 {
+    const other = rules.shadowed orelse return null;
+    return switch (rules.shadow_kind) {
+        .different => try std.fmt.allocPrint(allocator, shadowed_rules_format, .{ rules.directory, other }),
+        .unavailable => try std.fmt.allocPrint(allocator, shadowed_unavailable_format, .{ rules.directory, other }),
+    };
+}
 pub const lookup_unavailable_format = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules";
 
 pub fn prefetchActiveRules(
@@ -368,10 +380,13 @@ pub const RulesLookup = struct {
 
 pub const HashStyle = enum { host, posix, windows };
 
+pub const ShadowKind = enum { different, unavailable };
+
 pub const ActiveRules = struct {
     directory: []u8,
     identity_root: []u8,
     shadowed: ?[]u8,
+    shadow_kind: ShadowKind = .different,
 
     pub fn deinit(self: *ActiveRules, allocator: std.mem.Allocator) void {
         allocator.free(self.directory);
@@ -417,12 +432,14 @@ pub fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLook
     const plan = try rulesPlan(arena, lookup, style);
     var first: ?RulesCandidate = null;
     var shadowed: ?[]const u8 = null;
+    var shadow_kind: ShadowKind = .different;
     for (plan.candidates) |candidate| {
         switch (probeActive(candidate.directory)) {
             .absent => continue,
             .unknown => {
                 if (first == null) return .{ .unavailable = try allocator.dupe(u8, candidate.directory) };
                 shadowed = candidate.directory;
+                shadow_kind = .unavailable;
                 break;
             },
             .present => {
@@ -443,7 +460,7 @@ pub fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLook
     const identity_root = try allocator.dupe(u8, identityRootFor(arena, plan.roots, hit));
     errdefer allocator.free(identity_root);
     const shadowed_owned: ?[]u8 = if (shadowed) |other| try allocator.dupe(u8, other) else null;
-    return .{ .found = .{ .directory = directory, .identity_root = identity_root, .shadowed = shadowed_owned } };
+    return .{ .found = .{ .directory = directory, .identity_root = identity_root, .shadowed = shadowed_owned, .shadow_kind = shadow_kind } };
 }
 
 const Probe = enum { absent, present, unknown };
