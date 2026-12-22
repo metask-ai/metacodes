@@ -719,6 +719,8 @@ metacodes-core.agent_session.SessionConfig.workspace: WorkspaceConfig
 metacodes-core.agent_session.SessionConfig.kg_state_root: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.kg_service_executable: []const u8 = ""
 metacodes-core.agent_session.SessionConfig.sessions_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.rules_state_root: []const u8 = ""
+metacodes-core.agent_session.SessionConfig.require_rules_state_root: bool = false
 metacodes-core.agent_session.SessionConfig.metask_ledger: bool = false
 metacodes-core.agent_session.SessionConfig.artifact_store: ArtifactStoreConfig = .disabled
 metacodes-core.agent_session.SessionConfig.run_journal: RunJournalConfig = .ephemeral
@@ -887,6 +889,8 @@ metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(Worktree
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_artifact_root: []u8
 metacodes-core.agent_session.AgentSession.sessions_root_abs: []u8
+metacodes-core.agent_session.AgentSession.rules_state_root: []u8
+metacodes-core.agent_session.AgentSession.require_rules_state_root: bool
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
@@ -3999,6 +4003,7 @@ metacodes-core.project_rule_activation.RunControl: struct
 metacodes-core.project_rule_activation.RunControl.allocator: std.mem.Allocator
 metacodes-core.project_rule_activation.RunControl.session_dir: []u8
 metacodes-core.project_rule_activation.RunControl.state_root: ?[]u8 = null
+metacodes-core.project_rule_activation.RunControl.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunControl.journal: journal_mod.Journal
 metacodes-core.project_rule_activation.RunControl.project_gate: ?*RunGate
 metacodes-core.project_rule_activation.RunControl.operational_observation_id: ?[64]u8
@@ -4009,6 +4014,7 @@ metacodes-core.project_rule_activation.RunControl.Options.prompt: ?@import("prom
 metacodes-core.project_rule_activation.RunControl.Options.abort: ?*const @import("abort.zig").AbortSignal = null
 metacodes-core.project_rule_activation.RunControl.Options.report: ?*journal_mod.OpenReport = null
 metacodes-core.project_rule_activation.RunControl.Options.state_root: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunControl.Options.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunControl.init: fn init( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, report: ?*journal_mod.OpenReport, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.initWithOptions: fn initWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, session_id: session_id_mod.SessionId, options: Options, ) !*RunControl
 metacodes-core.project_rule_activation.RunControl.loadProjectGate: fn loadProjectGate( self: *RunControl, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, ) !void
@@ -4025,9 +4031,14 @@ metacodes-core.project_rule_activation.RunGate.directory: []u8
 metacodes-core.project_rule_activation.RunGate.active: bundle.LoadedActive
 metacodes-core.project_rule_activation.RunGate.runtime: runtime_gate.RuntimeGate
 metacodes-core.project_rule_activation.RunGate.load: fn load( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.LoadOptions: struct
+metacodes-core.project_rule_activation.RunGate.LoadOptions.state_root: ?[]const u8 = null
+metacodes-core.project_rule_activation.RunGate.LoadOptions.require_state_root: bool = false
 metacodes-core.project_rule_activation.RunGate.loadWithStateRoot: fn loadWithStateRoot( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, ) !?*RunGate
+metacodes-core.project_rule_activation.RunGate.loadWithOptions: fn loadWithOptions( allocator: std.mem.Allocator, session_dir: []const u8, project_root: []const u8, abort: ?*const @import("abort.zig").AbortSignal, observation_sink: ?@import("observation.zig").Sink, options: LoadOptions, ) !?*RunGate
 metacodes-core.project_rule_activation.RunGate.gate: fn gate(self: *RunGate) protocol.Gate
 metacodes-core.project_rule_activation.RunGate.deinit: fn deinit(self: *RunGate) void
+metacodes-core.project_rule_activation.resolveActiveRulesDirectory: fn resolveActiveRulesDirectory( allocator: std.mem.Allocator, session_dir: []const u8, state_root_opt: ?[]const u8, project_root: []const u8, ) !?[]u8
 metacodes-core.message_repair: file
 metacodes-core.message_repair.isValidJson: fn isValidJson(data: []const u8) bool
 metacodes-core.message_repair.repairToolArgs: fn repairToolArgs(allocator: std.mem.Allocator, raw: []const u8) ![]u8

@@ -32,6 +32,7 @@ pub const RunControl = struct {
     allocator: std.mem.Allocator,
     session_dir: []u8,
     state_root: ?[]u8 = null,
+    require_state_root: bool = false,
     journal: journal_mod.Journal,
     project_gate: ?*RunGate,
     operational_observation_id: ?[64]u8,
@@ -48,6 +49,7 @@ pub const RunControl = struct {
         abort: ?*const @import("metacodes-base").util.abort.AbortSignal = null,
         report: ?*journal_mod.OpenReport = null,
         state_root: ?[]const u8 = null,
+        require_state_root: bool = false,
     };
 
     /// A product session: a Run whose process died is closed as abandoned
@@ -96,6 +98,7 @@ pub const RunControl = struct {
             .allocator = allocator,
             .session_dir = owned_session_dir,
             .state_root = owned_state_root,
+            .require_state_root = options.require_state_root,
             .journal = journal,
             .project_gate = null,
             .operational_observation_id = null,
@@ -118,13 +121,16 @@ pub const RunControl = struct {
         abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
     ) !void {
         std.debug.assert(self.project_gate == null);
-        self.project_gate = RunGate.loadWithStateRoot(
+        self.project_gate = RunGate.loadWithOptions(
             self.allocator,
             self.session_dir,
-            self.state_root,
             project_root,
             abort,
             self.journal.sink(),
+            .{
+                .state_root = self.state_root,
+                .require_state_root = self.require_state_root,
+            },
         ) catch |err| {
             // No provider request or tool action can occur before RunControl
             // returns. A gate configuration/artifact failure is therefore a
@@ -230,6 +236,11 @@ pub const RunGate = struct {
         return loadWithStateRoot(allocator, session_dir, null, project_root, abort, observation_sink);
     }
 
+    pub const LoadOptions = struct {
+        state_root: ?[]const u8 = null,
+        require_state_root: bool = false,
+    };
+
     pub fn loadWithStateRoot(
         allocator: std.mem.Allocator,
         session_dir: []const u8,
@@ -238,7 +249,24 @@ pub const RunGate = struct {
         abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
         observation_sink: ?@import("metacodes-guard").tools.observation.Sink,
     ) !?*RunGate {
-        const directory = (try resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root)) orelse return null;
+        return loadWithOptions(allocator, session_dir, project_root, abort, observation_sink, .{
+            .state_root = state_root_opt,
+        });
+    }
+
+    pub fn loadWithOptions(
+        allocator: std.mem.Allocator,
+        session_dir: []const u8,
+        project_root: []const u8,
+        abort: ?*const @import("metacodes-base").util.abort.AbortSignal,
+        observation_sink: ?@import("metacodes-guard").tools.observation.Sink,
+        options: LoadOptions,
+    ) !?*RunGate {
+        if (options.require_state_root) {
+            const sr = options.state_root orelse return error.ProjectRulesStateRootUnavailable;
+            if (sr.len == 0) return error.ProjectRulesStateRootUnavailable;
+        }
+        const directory = (try resolveActiveRulesDirectory(allocator, session_dir, options.state_root, project_root)) orelse return null;
         errdefer allocator.free(directory);
         // A production formal decision without a durable host journal is not
         // an auditable control loop. Direct RuntimeGate construction remains
@@ -291,30 +319,31 @@ pub const RunGate = struct {
     }
 };
 
-fn resolveActiveRulesDirectory(
+pub fn resolveActiveRulesDirectory(
     allocator: std.mem.Allocator,
     session_dir: []const u8,
     state_root_opt: ?[]const u8,
     project_root: []const u8,
 ) !?[]u8 {
     const project_dir = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
+    if (state_root_opt) |state_root| {
+        if (state_root.len > 0 and project_root.len > 0) {
+            const hashes = try transcript.sessionCwdHashes(allocator, project_root);
+            const canonical_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hashes.canonical[0..] });
+            if (bundle.hasActive(canonical_dir)) return canonical_dir;
+            allocator.free(canonical_dir);
+
+            for (hashes.legacySlice()) |legacy_hash| {
+                const legacy_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, legacy_hash[0..] });
+                if (bundle.hasActive(legacy_dir)) return legacy_dir;
+                allocator.free(legacy_dir);
+            }
+        }
+    }
+
     const beside_session = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{project_dir});
     if (bundle.hasActive(beside_session)) return beside_session;
     allocator.free(beside_session);
-
-    const state_root = state_root_opt orelse return null;
-    if (state_root.len == 0 or project_root.len == 0) return null;
-
-    const hashes = try transcript.sessionCwdHashes(allocator, project_root);
-    const canonical_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hashes.canonical[0..] });
-    if (bundle.hasActive(canonical_dir)) return canonical_dir;
-    allocator.free(canonical_dir);
-
-    for (hashes.legacySlice()) |legacy_hash| {
-        const legacy_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, legacy_hash[0..] });
-        if (bundle.hasActive(legacy_dir)) return legacy_dir;
-        allocator.free(legacy_dir);
-    }
     return null;
 }
 
@@ -415,4 +444,443 @@ test "RunControl keeps the returned journal sink address stable" {
     var loaded = try journal_mod.loadRunDispatches(std.testing.allocator, session_dir, binding);
     defer loaded.deinit();
     try std.testing.expectEqual(@as(usize, 1), loaded.dispatches.len);
+}
+
+test "resolveActiveRulesDirectory prefers explicit different state_root over stale beside_session" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const project_root = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(project_root);
+    const state_root = try std.fmt.allocPrint(allocator, "{s}/state", .{base});
+    defer allocator.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/sessions", .{base});
+    defer allocator.free(sessions_root);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234568").?;
+    const session_dir = try transcript.sessionDir(allocator, .{ .path = sessions_root }, project_root, sid);
+    defer allocator.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const pfs = @import("platform").fs;
+    const stale_dir = try std.fmt.allocPrint(allocator, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?});
+    defer allocator.free(stale_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(stale_dir);
+    const stale_active = try std.fmt.allocPrintSentinel(allocator, "{s}/active.json", .{stale_dir}, 0);
+    defer allocator.free(stale_active);
+    {
+        const fd = pfs.open(stale_active.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{}\n"));
+    }
+
+    const hash = try transcript.sessionCwdHash(allocator, project_root);
+    const state_rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(state_rules_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(state_rules_dir);
+    const state_active = try std.fmt.allocPrintSentinel(allocator, "{s}/active.json", .{state_rules_dir}, 0);
+    defer allocator.free(state_active);
+    {
+        const fd = pfs.open(state_active.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{}\n"));
+    }
+
+    const chosen = (try resolveActiveRulesDirectory(allocator, session_dir, state_root, project_root)).?;
+    defer allocator.free(chosen);
+    try std.testing.expectEqualStrings(state_rules_dir, chosen);
+
+    const fallback = (try resolveActiveRulesDirectory(allocator, session_dir, null, project_root)).?;
+    defer allocator.free(fallback);
+    try std.testing.expectEqualStrings(stale_dir, fallback);
+}
+
+test "RunControl and RunGate fail closed when require_state_root is set without state_root" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const project_root = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(project_root);
+    const session_dir = try std.fmt.allocPrint(allocator, "{s}/sessions/projects/abcd/0123456789abcdef01234569", .{base});
+    defer allocator.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    try std.testing.expectError(
+        error.ProjectRulesStateRootUnavailable,
+        RunGate.loadWithOptions(allocator, session_dir, project_root, null, null, .{
+            .state_root = null,
+            .require_state_root = true,
+        }),
+    );
+    try std.testing.expectError(
+        error.ProjectRulesStateRootUnavailable,
+        RunGate.loadWithOptions(allocator, session_dir, project_root, null, null, .{
+            .state_root = "",
+            .require_state_root = true,
+        }),
+    );
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234569").?;
+    try std.testing.expectError(
+        error.ProjectRulesStateRootUnavailable,
+        RunControl.initWithOptions(allocator, session_dir, sid, .{
+            .project_root = project_root,
+            .abandoned_run = .record_abandoned,
+            .state_root = null,
+            .require_state_root = true,
+        }),
+    );
+
+    var report: journal_mod.OpenReport = .{};
+    var buf: [512]u8 = undefined;
+    const notice = journal_mod.describeRefusal(&buf, error.ProjectRulesStateRootUnavailable, &report);
+    try std.testing.expect(notice != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice.?, "state root") != null);
+}
+
+fn writeTestFile(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    const pfs = @import("platform").fs;
+    if (std.fs.path.dirname(path)) |parent| try @import("metacodes-base").util.fs.mkdirParents(parent);
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    if (!pfs.writeAll(fd, bytes)) return error.TestWriteFailed;
+}
+
+fn installDeterministicWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
+    const pfs = @import("platform").fs;
+    const checker_path = try std.fmt.allocPrint(allocator, "{s}/write-deny-checker.py", .{dir});
+    errdefer allocator.free(checker_path);
+    const script =
+        "#!/usr/bin/env python3\n" ++
+        "import json, sys\n" ++
+        "req = json.load(sys.stdin)\n" ++
+        "def mk(r):\n" ++
+        "    op = r['operation']\n" ++
+        "    blk = op == 'pre_decision' and r.get('payload', {}).get('pre', {}).get('tool') == 'Write'\n" ++
+        "    adm = not blk\n" ++
+        "    return {\n" ++
+        "        'schema_version': 'metacodes-project-harness-verdict-v3',\n" ++
+        "        'checker_version': 'metacodes-project-harness-kernel-v3',\n" ++
+        "        'request_id': r['request_id'],\n" ++
+        "        'operation': op,\n" ++
+        "        'kernel_sha256': r['kernel_sha256'],\n" ++
+        "        'candidate_id': r['candidate_id'],\n" ++
+        "        'project_sha256': r['project_sha256'],\n" ++
+        "        'bundle_sha256': r['bundle_sha256'],\n" ++
+        "        'bundle_revision': r['bundle_revision'],\n" ++
+        "        'decision': 'admit' if adm else 'block',\n" ++
+        "        'admitted': adm,\n" ++
+        "        'reason_codes': [] if adm else ['rule_precondition_blocked'],\n" ++
+        "        'checks': {'request_valid': True, 'rule_valid': True, 'lifecycle_valid': True, 'decision_valid': True},\n" ++
+        "    }\n" ++
+        "if req.get('schema_version') == 'metacodes-project-harness-batch-request-v3':\n" ++
+        "    out = {'schema_version': 'metacodes-project-harness-batch-verdict-v3', 'checker_version': 'metacodes-project-harness-kernel-v3', 'verdicts': [mk(r) for r in req['requests']]}\n" ++
+        "else:\n" ++
+        "    out = mk(req)\n" ++
+        "sys.stdout.write(json.dumps(out, separators=(',', ':')) + '\\n')\n";
+    try writeTestFile(allocator, checker_path, script);
+    const checker_z = try allocator.dupeZ(u8, checker_path);
+    defer allocator.free(checker_z);
+    if (pfs.chmod(checker_z.ptr, 0o700) != 0) return error.TestChmodFailed;
+    return .{ .path = checker_path, .sha256 = observation.sha256Hex(script) };
+}
+
+fn promoteWriteDenyBundle(
+    allocator: std.mem.Allocator,
+    evidence_dir: []const u8,
+    rules_dir: []const u8,
+    project_root: []const u8,
+    config: kernel.Config,
+) !void {
+    const candidate_mod = @import("rule_candidate.zig");
+    const build_bundle = @import("rule_build_bundle.zig");
+    const evaluation = @import("rule_evaluation.zig");
+    const spec_mod = @import("metacodes-guard").core.project_rule_spec;
+
+    try @import("metacodes-base").util.fs.mkdirParents(evidence_dir);
+    const project = bundle.projectIdentity(project_root);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234560").?;
+    var journal = try journal_mod.Journal.init(evidence_dir, sid);
+    const sink = journal.sink();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 2,
+        .input_sha256 = observation.sha256Hex("{}"),
+    } }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = observation.sha256Hex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try journal.finishRun("end_turn");
+    const binding = try journal.runBinding();
+    journal.deinit();
+
+    const proposer = [_]u8{'b'} ** 64;
+    const candidate = try candidate_mod.persist(evidence_dir, .{
+        .project_sha256 = project,
+        .proposer_sha256 = proposer,
+        .invariant = "Project policy denies Write before dispatch.",
+        .rule_spec = .{
+            .target = .{ .tool = "Write" },
+            .deny_target = true,
+            .max_input_bytes = 8192,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+        .lean_source = "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+        .source = .{ .agent_reflection = .{
+            .observation = binding,
+            .reflector_sha256 = proposer,
+            .falsifier = "A Write reaches the dispatcher while this bundle is active.",
+        } },
+    });
+
+    const source_dir = try std.fmt.allocPrint(allocator, "{s}/build-source", .{evidence_dir});
+    defer allocator.free(source_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(source_dir);
+
+    var loaded_cand = try candidate_mod.load(allocator, evidence_dir, candidate.candidate_id);
+    defer loaded_cand.deinit();
+    const spec = try spec_mod.renderCanonical(allocator, loaded_cand.rule_spec);
+    defer allocator.free(spec);
+    const export_output = try std.fmt.allocPrint(allocator, "{s}\n", .{spec});
+    defer allocator.free(export_output);
+    const audit = "'CandidateRule.spec_valid' does not depend on any axioms\n";
+
+    const trusted_names = [_][]const u8{ "trusted-lake", "trusted-sdk.lean", "trusted-sdk.olean" };
+    const trusted_contents = [_][]const u8{ "lake-binary", "sdk-source", "sdk-olean" };
+    var trusted_paths: [3][]u8 = undefined;
+    var owned_count: usize = 0;
+    defer for (trusted_paths[0..owned_count]) |p| allocator.free(p);
+    for (trusted_names, trusted_contents, 0..) |name, bytes, index| {
+        trusted_paths[index] = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ evidence_dir, name });
+        owned_count += 1;
+        try writeTestFile(allocator, trusted_paths[index], bytes);
+    }
+    const trusted = build_bundle.TrustedFiles{
+        .toolchain_path = trusted_paths[0],
+        .sdk_source_path = trusted_paths[1],
+        .sdk_olean_path = trusted_paths[2],
+    };
+
+    const authoritative_path = try std.fmt.allocPrint(allocator, "{s}/{s}{s}.json", .{ evidence_dir, candidate_mod.FILE_PREFIX, candidate.candidate_id[0..] });
+    defer allocator.free(authoritative_path);
+    const authoritative = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, authoritative_path, allocator, .limited(256 * 1024));
+    defer allocator.free(authoritative);
+
+    const artifact_contents = [_][]const u8{ authoritative, spec, "olean-evidence", "", "", export_output, "", audit, "" };
+    var artifact_hashes: [build_bundle.ARTIFACT_NAMES.len][64]u8 = undefined;
+    var records: [build_bundle.ARTIFACT_NAMES.len]build_bundle.FileRecord = undefined;
+    for (build_bundle.ARTIFACT_NAMES, artifact_contents, 0..) |name, bytes, index| {
+        const p = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ source_dir, name });
+        defer allocator.free(p);
+        try writeTestFile(allocator, p, bytes);
+        artifact_hashes[index] = observation.sha256Hex(bytes);
+        records[index] = .{ .name = name, .bytes = bytes.len, .sha256 = artifact_hashes[index][0..] };
+    }
+
+    const spec_sha = observation.sha256Hex(spec);
+    const compiled_sha = observation.sha256Hex(artifact_contents[2]);
+    const toolchain_sha = observation.sha256Hex(trusted_contents[0]);
+    const sdk_sha = observation.sha256Hex(trusted_contents[1]);
+    const sdk_olean_sha = observation.sha256Hex(trusted_contents[2]);
+    const manifest = build_bundle.Manifest{
+        .schema_version = build_bundle.MANIFEST_SCHEMA,
+        .candidate_id = candidate.candidate_id[0..],
+        .project_sha256 = project[0..],
+        .lean_source_sha256 = loaded_cand.lean_source_sha256[0..],
+        .rule_spec_sha256 = spec_sha[0..],
+        .compiled_artifact_sha256 = compiled_sha[0..],
+        .compiled_artifact_bytes = artifact_contents[2].len,
+        .toolchain_sha256 = toolchain_sha[0..],
+        .toolchain_bytes = trusted_contents[0].len,
+        .sdk_sha256 = sdk_sha[0..],
+        .sdk_bytes = trusted_contents[1].len,
+        .sdk_olean_sha256 = sdk_olean_sha[0..],
+        .sdk_olean_bytes = trusted_contents[2].len,
+        .axiom_policy = "empty",
+        .forbidden_declaration_count = 0,
+        .unexpected_axiom_count = 0,
+        .network_disabled = true,
+        .secrets_absent = true,
+        .source_bounded = true,
+        .output_bounded = true,
+        .isolation_backend = "macos-seatbelt-v1",
+        .compile_elapsed_ns = 1,
+        .export_elapsed_ns = 1,
+        .axiom_elapsed_ns = 1,
+        .files = &records,
+        .completion_marker = true,
+    };
+    const manifest_bytes = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+    defer allocator.free(manifest_bytes);
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/manifest.json", .{source_dir});
+    defer allocator.free(manifest_path);
+    try writeTestFile(allocator, manifest_path, manifest_bytes);
+    const recorded = try build_bundle.verifyAndRecord(allocator, evidence_dir, source_dir, candidate.candidate_id, project, trusted, .{
+        .builder_sha256 = .{'c'} ** 64,
+        .build_checker_sha256 = .{'1'} ** 64,
+        .auditor_sha256 = .{'d'} ** 64,
+        .axiom_checker_sha256 = .{'2'} ** 64,
+    });
+
+    const replay_cases = [_]evaluation.ReplayCase{
+        .{ .case_id = "read-admit", .expected_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+        .{ .case_id = "write-deny", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+    };
+    const replay = try evaluation.evaluateAndRecordReplay(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, recorded.axiom_receipt_id, .{'e'} ** 64, config, &replay_cases);
+    const shadow_decisions = [_]evaluation.ShadowDecision{.{
+        .decision_id = "shadow-read-pre",
+        .dispatch_id = "seed-read",
+        .observed_admit = true,
+        .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } },
+    }};
+    const shadow = try evaluation.evaluateAndRecordShadow(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, replay.receipt_id, .{'f'} ** 64, config, binding, &shadow_decisions);
+
+    const promoted = try bundle.promote(allocator, .{
+        .evidence_dir = evidence_dir,
+        .project_rules_dir = rules_dir,
+        .candidate_id = candidate.candidate_id,
+        .project_sha256 = project,
+        .shadow_receipt_id = shadow.receipt_id,
+        .promoter_sha256 = .{'7'} ** 64,
+        .trusted_build_files = trusted,
+        .config = config,
+    });
+    try std.testing.expectEqual(@as(u64, 1), promoted.revision);
+}
+
+test "RunControl and RunGate load real active bundle from separate state_root and block Write" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const project_root = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(project_root);
+    const state_root = try std.fmt.allocPrint(allocator, "{s}/state", .{base});
+    defer allocator.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/sessions", .{base});
+    defer allocator.free(sessions_root);
+    const evidence_dir = try std.fmt.allocPrint(allocator, "{s}/evidence", .{base});
+    defer allocator.free(evidence_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    const checker = try installDeterministicWriteDenyChecker(allocator, base);
+    defer allocator.free(checker.path);
+    const checker_z = try allocator.dupeZ(u8, checker.path);
+    defer allocator.free(checker_z);
+    const sha_z = try allocator.dupeZ(u8, &checker.sha256);
+    defer allocator.free(sha_z);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+
+    const hash = try transcript.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try promoteWriteDenyBundle(allocator, evidence_dir, rules_dir, project_root, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef0123456a").?;
+    const session_dir = try transcript.sessionDir(allocator, .{ .path = sessions_root }, project_root, sid);
+    defer allocator.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const control = try RunControl.initWithOptions(allocator, session_dir, sid, .{
+        .project_root = project_root,
+        .abandoned_run = .record_abandoned,
+        .state_root = state_root,
+        .require_state_root = true,
+    });
+    defer control.deinit();
+
+    const gate = control.formalGate() orelse return error.MissingFormalGate;
+    const write_pre = gate.pre(.{
+        .dispatch_id = "d-write-1",
+        .tool = "Write",
+        .input_bytes = 32,
+        .agent_depth = 0,
+        .authoritative = true,
+    });
+    try std.testing.expect(write_pre == .block);
+
+    const read_signal = protocol.PreSignal{
+        .dispatch_id = "d-read-1",
+        .tool = "Read",
+        .input_bytes = 8,
+        .agent_depth = 0,
+        .authoritative = true,
+    };
+    const read_pre = gate.pre(read_signal);
+    try std.testing.expect(read_pre == .admit);
+    const sink = control.observer();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "d-read-1",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 8,
+        .input_sha256 = observation.sha256Hex("{}"),
+    } }));
+    try std.testing.expectEqual(protocol.Result.admit, gate.post(.{
+        .pre = read_signal,
+        .outcome = .succeeded,
+        .effect = null,
+        .effect_valid = true,
+    }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "d-read-1",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = observation.sha256Hex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try control.finishRun("end_turn");
+    try std.testing.expect(control.operationalObservationId() != null);
 }

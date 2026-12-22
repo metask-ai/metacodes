@@ -504,6 +504,7 @@ pub fn run(
             .kg = known_graph,
             .session_dir = control.session_dir,
             .project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
+            .state_root = if (app.stateRoot().len > 0) app.stateRoot() else null,
             .provider = app.provider(),
             .actor_identity = actor_identity,
             .model = app.activeModel(),
@@ -886,6 +887,7 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
             .abort = &app.abort,
             .report = &report,
             .state_root = if (app.stateRoot().len > 0) app.stateRoot() else null,
+            .require_state_root = true,
         },
     ) catch |err| {
         std.debug.print("error: {s}\n", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)});

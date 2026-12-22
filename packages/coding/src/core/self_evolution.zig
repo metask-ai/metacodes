@@ -31,6 +31,7 @@ const observation = @import("metacodes-guard").tools.observation;
 const protocol = @import("../tools/project_rule_gate.zig");
 const provider_mod = @import("metacodes-ai").api.provider;
 const activation_mod = @import("project_rule_activation.zig");
+const transcript_mod = @import("transcript.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const log = @import("metacodes-base").util.log;
 
@@ -726,6 +727,7 @@ pub const EndOfRunDeps = struct {
     kg: *kg_client_mod.KgClient,
     session_dir: []const u8,
     project_root: []const u8,
+    state_root: ?[]const u8 = null,
     provider: provider_mod.Provider,
     /// actor provider 的身份串(base_url+model 即可);author 身份由它
     /// 加角色后缀派生——这是防同角色误配的辨识,不是端点来源证明。
@@ -800,6 +802,25 @@ fn finish(
     return outcome;
 }
 
+pub fn resolveRulesDir(
+    allocator: std.mem.Allocator,
+    session_dir: []const u8,
+    state_root_opt: ?[]const u8,
+    project_root: []const u8,
+) ![]u8 {
+    if (try activation_mod.resolveActiveRulesDirectory(allocator, session_dir, state_root_opt, project_root)) |active_dir| {
+        return active_dir;
+    }
+    if (state_root_opt) |state_root| {
+        if (state_root.len > 0 and project_root.len > 0) {
+            const hash = try transcript_mod.sessionCwdHash(allocator, project_root);
+            return std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+        }
+    }
+    const rules_root = std.fs.path.dirname(session_dir) orelse return error.InvalidSessionDirectory;
+    return std.fmt.allocPrint(allocator, "{s}/project-rules", .{rules_root});
+}
+
 pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     // S3:每 Run 过程战绩写回本体(规则效果计数 + formal_faults 等过程
     // 信号)。不 gate 在 provisional_active_count 上:无规则时计数照样是
@@ -822,13 +843,9 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
         .{deps.run_binding.run_id.asSlice()},
     ) catch return finish(allocator, deps, .degraded, "unspecified");
 
-    const rules_root = std.fs.path.dirname(deps.session_dir) orelse return finish(allocator, deps, .degraded, "unspecified");
-    var rules_dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const rules_dir = std.fmt.bufPrint(
-        &rules_dir_buffer,
-        "{s}/project-rules",
-        .{rules_root},
-    ) catch return finish(allocator, deps, .degraded, "unspecified");
+    const rules_dir = resolveRulesDir(allocator, deps.session_dir, deps.state_root, deps.project_root) catch
+        return finish(allocator, deps, .degraded, "unspecified");
+    defer allocator.free(rules_dir);
 
     var source = evolution.KgClientSource.init(deps.kg);
     const kernel_config: ?kernel.Config = switch (kernel.loadConfig()) {
@@ -1290,4 +1307,64 @@ test "verifierToken: a qualifier only on a host_run row, unknown text dropped" {
     try std.testing.expectEqualStrings("", verifierToken("external_oracle", "fail"));
     try std.testing.expectEqualStrings("", verifierToken("host_run", "promote"));
     try std.testing.expectEqualStrings("", verifierToken("host_run", ""));
+}
+
+test "resolveRulesDir prefers state_root over separate sessions_root" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const project_root = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(project_root);
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    const sid = @import("metacodes-kernel").session_id.SessionId.fromSlice("0123456789abcdef0123456b").?;
+    const session_dir = try transcript_mod.sessionDir(a, .{ .path = sessions_root }, project_root, sid);
+    defer a.free(session_dir);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const hash = try transcript_mod.sessionCwdHash(a, project_root);
+    const expected_state_rules = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer a.free(expected_state_rules);
+
+    const no_active_dir = try resolveRulesDir(a, session_dir, state_root, project_root);
+    defer a.free(no_active_dir);
+    try std.testing.expectEqualStrings(expected_state_rules, no_active_dir);
+
+    const pfs = @import("platform").fs;
+    const stale_session_rules = try std.fmt.allocPrint(a, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?});
+    defer a.free(stale_session_rules);
+    try @import("metacodes-base").util.fs.mkdirParents(stale_session_rules);
+    const stale_active = try std.fmt.allocPrintSentinel(a, "{s}/active.json", .{stale_session_rules}, 0);
+    defer a.free(stale_active);
+    {
+        const fd = pfs.open(stale_active.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{}\n"));
+    }
+
+    try @import("metacodes-base").util.fs.mkdirParents(expected_state_rules);
+    const state_active = try std.fmt.allocPrintSentinel(a, "{s}/active.json", .{expected_state_rules}, 0);
+    defer a.free(state_active);
+    {
+        const fd = pfs.open(state_active.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, "{}\n"));
+    }
+
+    const with_both = try resolveRulesDir(a, session_dir, state_root, project_root);
+    defer a.free(with_both);
+    try std.testing.expectEqualStrings(expected_state_rules, with_both);
+
+    const fallback = try resolveRulesDir(a, session_dir, null, project_root);
+    defer a.free(fallback);
+    try std.testing.expectEqualStrings(stale_session_rules, fallback);
 }

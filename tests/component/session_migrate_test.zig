@@ -937,3 +937,462 @@ test "L2 session_migrate: next startup cleans SIGKILL-leftover empty target dir 
     defer a.free(preserved_again);
     try std.testing.expectEqualStrings(meta_new_nonempty, preserved_again);
 }
+
+const RULE_FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_fin\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}}\n\n";
+
+fn writeToolUseSse(allocator: std.mem.Allocator, file_path: []const u8) ![]u8 {
+    const args_json = try std.json.Stringify.valueAlloc(allocator, .{ .file_path = file_path, .content = "should-be-blocked\n" }, .{});
+    defer allocator.free(args_json);
+    const quoted_args = try std.json.Stringify.valueAlloc(allocator, args_json, .{});
+    defer allocator.free(quoted_args);
+    return std.fmt.allocPrint(
+        allocator,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_write_1\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+}
+
+fn installWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
+    const script =
+        "#!/usr/bin/env python3\n" ++
+        "import json, sys\n" ++
+        "req = json.load(sys.stdin)\n" ++
+        "def mk(r):\n" ++
+        "    op = r['operation']\n" ++
+        "    blk = op == 'pre_decision' and r.get('payload', {}).get('pre', {}).get('tool') == 'Write'\n" ++
+        "    adm = not blk\n" ++
+        "    return {\n" ++
+        "        'schema_version': 'metacodes-project-harness-verdict-v3',\n" ++
+        "        'checker_version': 'metacodes-project-harness-kernel-v3',\n" ++
+        "        'request_id': r['request_id'],\n" ++
+        "        'operation': op,\n" ++
+        "        'kernel_sha256': r['kernel_sha256'],\n" ++
+        "        'candidate_id': r['candidate_id'],\n" ++
+        "        'project_sha256': r['project_sha256'],\n" ++
+        "        'bundle_sha256': r['bundle_sha256'],\n" ++
+        "        'bundle_revision': r['bundle_revision'],\n" ++
+        "        'decision': 'admit' if adm else 'block',\n" ++
+        "        'admitted': adm,\n" ++
+        "        'reason_codes': [] if adm else ['rule_precondition_blocked'],\n" ++
+        "        'checks': {'request_valid': True, 'rule_valid': True, 'lifecycle_valid': True, 'decision_valid': True},\n" ++
+        "    }\n" ++
+        "if req.get('schema_version') == 'metacodes-project-harness-batch-request-v3':\n" ++
+        "    out = {'schema_version': 'metacodes-project-harness-batch-verdict-v3', 'checker_version': 'metacodes-project-harness-kernel-v3', 'verdicts': [mk(r) for r in req['requests']]}\n" ++
+        "else:\n" ++
+        "    out = mk(req)\n" ++
+        "sys.stdout.write(json.dumps(out, separators=(',', ':')) + '\\n')\n";
+    try writeFile(allocator, dir, "write-deny-checker.py", script);
+    const checker_path = try std.fmt.allocPrint(allocator, "{s}/write-deny-checker.py", .{dir});
+    errdefer allocator.free(checker_path);
+    const checker_z = try allocator.dupeZ(u8, checker_path);
+    defer allocator.free(checker_z);
+    if (pfs.chmod(checker_z.ptr, 0o700) != 0) return error.TestChmodFailed;
+    return .{ .path = checker_path, .sha256 = sha256Hex(script) };
+}
+
+fn promoteWriteDenyBundle(
+    allocator: std.mem.Allocator,
+    evidence_dir: []const u8,
+    rules_dir: []const u8,
+    project_root: []const u8,
+    config: core.project_harness_runtime.Config,
+) !void {
+    try util_fs.mkdirParents(evidence_dir);
+    const project = core.project_rule_bundle.projectIdentity(project_root);
+    const sid = SessionId.fromSlice("0123456789abcdef01234570").?;
+    var journal = try core.tool_observation_journal.Journal.init(evidence_dir, sid);
+    const sink = journal.sink();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 2,
+        .input_sha256 = sha256Hex("{}"),
+    } }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = sha256Hex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try journal.finishRun("end_turn");
+    const binding = try journal.runBinding();
+    journal.deinit();
+
+    const proposer = [_]u8{'b'} ** 64;
+    const candidate = try core.rule_candidate.persist(evidence_dir, .{
+        .project_sha256 = project,
+        .proposer_sha256 = proposer,
+        .invariant = "Project policy denies Write before dispatch.",
+        .rule_spec = .{
+            .target = .{ .tool = "Write" },
+            .deny_target = true,
+            .max_input_bytes = 8192,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+        .lean_source = "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+        .source = .{ .agent_reflection = .{
+            .observation = binding,
+            .reflector_sha256 = proposer,
+            .falsifier = "A Write reaches the dispatcher while this bundle is active.",
+        } },
+    });
+
+    const source_dir = try std.fmt.allocPrint(allocator, "{s}/build-source", .{evidence_dir});
+    defer allocator.free(source_dir);
+    try util_fs.mkdirParents(source_dir);
+
+    var loaded_cand = try core.rule_candidate.load(allocator, evidence_dir, candidate.candidate_id);
+    defer loaded_cand.deinit();
+    const spec = try core.project_rule_spec.renderCanonical(allocator, loaded_cand.rule_spec);
+    defer allocator.free(spec);
+    const export_output = try std.fmt.allocPrint(allocator, "{s}\n", .{spec});
+    defer allocator.free(export_output);
+    const audit = "'CandidateRule.spec_valid' does not depend on any axioms\n";
+
+    const trusted_names = [_][]const u8{ "trusted-lake", "trusted-sdk.lean", "trusted-sdk.olean" };
+    const trusted_contents = [_][]const u8{ "lake-binary", "sdk-source", "sdk-olean" };
+    var trusted_paths: [3][]u8 = undefined;
+    var owned_count: usize = 0;
+    defer for (trusted_paths[0..owned_count]) |p| allocator.free(p);
+    for (trusted_names, trusted_contents, 0..) |name, bytes, index| {
+        try writeFile(allocator, evidence_dir, name, bytes);
+        trusted_paths[index] = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ evidence_dir, name });
+        owned_count += 1;
+    }
+    const trusted = core.rule_build_bundle.TrustedFiles{
+        .toolchain_path = trusted_paths[0],
+        .sdk_source_path = trusted_paths[1],
+        .sdk_olean_path = trusted_paths[2],
+    };
+
+    const authoritative_name = try std.fmt.allocPrint(allocator, "{s}{s}.json", .{ core.rule_candidate.FILE_PREFIX, candidate.candidate_id[0..] });
+    defer allocator.free(authoritative_name);
+    const authoritative = try readFile(allocator, evidence_dir, authoritative_name);
+    defer allocator.free(authoritative);
+
+    const artifact_contents = [_][]const u8{ authoritative, spec, "olean-evidence", "", "", export_output, "", audit, "" };
+    var artifact_hashes: [core.rule_build_bundle.ARTIFACT_NAMES.len][64]u8 = undefined;
+    var records: [core.rule_build_bundle.ARTIFACT_NAMES.len]core.rule_build_bundle.FileRecord = undefined;
+    for (core.rule_build_bundle.ARTIFACT_NAMES, artifact_contents, 0..) |name, bytes, index| {
+        try writeFile(allocator, source_dir, name, bytes);
+        artifact_hashes[index] = sha256Hex(bytes);
+        records[index] = .{ .name = name, .bytes = bytes.len, .sha256 = artifact_hashes[index][0..] };
+    }
+
+    const spec_sha = sha256Hex(spec);
+    const compiled_sha = sha256Hex(artifact_contents[2]);
+    const toolchain_sha = sha256Hex(trusted_contents[0]);
+    const sdk_sha = sha256Hex(trusted_contents[1]);
+    const sdk_olean_sha = sha256Hex(trusted_contents[2]);
+    const manifest = core.rule_build_bundle.Manifest{
+        .schema_version = core.rule_build_bundle.MANIFEST_SCHEMA,
+        .candidate_id = candidate.candidate_id[0..],
+        .project_sha256 = project[0..],
+        .lean_source_sha256 = loaded_cand.lean_source_sha256[0..],
+        .rule_spec_sha256 = spec_sha[0..],
+        .compiled_artifact_sha256 = compiled_sha[0..],
+        .compiled_artifact_bytes = artifact_contents[2].len,
+        .toolchain_sha256 = toolchain_sha[0..],
+        .toolchain_bytes = trusted_contents[0].len,
+        .sdk_sha256 = sdk_sha[0..],
+        .sdk_bytes = trusted_contents[1].len,
+        .sdk_olean_sha256 = sdk_olean_sha[0..],
+        .sdk_olean_bytes = trusted_contents[2].len,
+        .axiom_policy = "empty",
+        .forbidden_declaration_count = 0,
+        .unexpected_axiom_count = 0,
+        .network_disabled = true,
+        .secrets_absent = true,
+        .source_bounded = true,
+        .output_bounded = true,
+        .isolation_backend = "macos-seatbelt-v1",
+        .compile_elapsed_ns = 1,
+        .export_elapsed_ns = 1,
+        .axiom_elapsed_ns = 1,
+        .files = &records,
+        .completion_marker = true,
+    };
+    const manifest_bytes = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+    defer allocator.free(manifest_bytes);
+    try writeFile(allocator, source_dir, "manifest.json", manifest_bytes);
+    const recorded = try core.rule_build_bundle.verifyAndRecord(allocator, evidence_dir, source_dir, candidate.candidate_id, project, trusted, .{
+        .builder_sha256 = .{'c'} ** 64,
+        .build_checker_sha256 = .{'1'} ** 64,
+        .auditor_sha256 = .{'d'} ** 64,
+        .axiom_checker_sha256 = .{'2'} ** 64,
+    });
+
+    const replay_cases = [_]core.rule_evaluation.ReplayCase{
+        .{ .case_id = "read-admit", .expected_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+        .{ .case_id = "write-deny", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+    };
+    const replay = try core.rule_evaluation.evaluateAndRecordReplay(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, recorded.axiom_receipt_id, .{'e'} ** 64, config, &replay_cases);
+    const shadow_decisions = [_]core.rule_evaluation.ShadowDecision{.{
+        .decision_id = "shadow-read-pre",
+        .dispatch_id = "seed-read",
+        .observed_admit = true,
+        .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } },
+    }};
+    const shadow = try core.rule_evaluation.evaluateAndRecordShadow(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, replay.receipt_id, .{'f'} ** 64, config, binding, &shadow_decisions);
+
+    const promoted = try core.project_rule_bundle.promote(allocator, .{
+        .evidence_dir = evidence_dir,
+        .project_rules_dir = rules_dir,
+        .candidate_id = candidate.candidate_id,
+        .project_sha256 = project,
+        .shadow_receipt_id = shadow.receipt_id,
+        .promoter_sha256 = .{'7'} ** 64,
+        .trusted_build_files = trusted,
+        .config = config,
+    });
+    try std.testing.expectEqual(@as(u64, 1), promoted.revision);
+}
+
+fn noHelpText() void {}
+
+test "L2 project_rules: AgentSession enforces real active bundle from state_root when sessions_root is separate and blocks Write" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const work_git_dir = try std.fmt.allocPrint(a, "{s}/.git", .{work_dir});
+    defer a.free(work_git_dir);
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    const evidence_dir = try std.fmt.allocPrint(a, "{s}/evidence", .{base});
+    defer a.free(evidence_dir);
+    try util_fs.mkdirParents(work_git_dir);
+    try util_fs.mkdirParents(state_root);
+    try util_fs.mkdirParents(sessions_root);
+
+    const checker = try installWriteDenyChecker(a, base);
+    defer a.free(checker.path);
+    const checker_z = try a.dupeZ(u8, checker.path);
+    defer a.free(checker_z);
+    const sha_z = try a.dupeZ(u8, &checker.sha256);
+    defer a.free(sha_z);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+
+    const hash = try transcript.sessionCwdHash(a, work_dir);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer a.free(rules_dir);
+    try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/agent-session-blocked.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{"Write"} });
+    defer runtime.destroy() catch unreachable;
+    var host = SessionHost.init(a, runtime, .{ .transcripts = true });
+    defer host.deinit();
+
+    const hosted = try host.open(.{
+        .config = .{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .base_url = url,
+            .permission_mode = .accept_edits,
+            .workspace = .{ .root = work_dir, .home = work_dir, .state_root = state_root },
+            .sessions_root = sessions_root,
+            .rules_state_root = state_root,
+            .require_rules_state_root = true,
+            .run_journal = .{ .saved_session = .{ .state_root = .{ .path = sessions_root }, .cwd = work_dir } },
+            .run_control = .{ .project_rules = .enforced },
+            .allowed_tools = &.{"Write"},
+        },
+    });
+    defer host.release(hosted);
+
+    try hosted.submit(.{ .text = "write a file" });
+    var cursor: usize = 0;
+    var done = false;
+    var attempts: usize = 0;
+    while (!done and attempts < 64) : (attempts += 1) {
+        var start: usize = 0;
+        if (try hosted.journal.waitSinceFrom(a, cursor, 5000, &start)) |lines| {
+            defer {
+                for (lines) |line| a.free(line);
+                a.free(lines);
+            }
+            for (lines) |line| {
+                if (std.mem.indexOf(u8, line, "\"type\":\"run_done\"") != null) {
+                    done = true;
+                    break;
+                }
+            }
+            cursor = start + lines.len;
+        } else break;
+    }
+    try std.testing.expect(done);
+
+    try std.testing.expect(!try pathExists(a, target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const second_req = server.requestAt(1).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, second_req, "Project rule") != null or std.mem.indexOf(u8, second_req, "project_rule_blocked") != null or std.mem.indexOf(u8, second_req, "blocked") != null);
+
+    const sdir = try transcript.sessionDir(a, .{ .path = sessions_root }, work_dir, hosted.id);
+    defer a.free(sdir);
+    const journal_text = try readFile(a, sdir, core.tool_observation_journal.FILE_NAME);
+    defer a.free(journal_text);
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
+
+test "L2 project_rules: headless -p enforces real active bundle from state_root when sessions_root is separate and blocks Write" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const work_dir = try std.fmt.allocPrint(a, "{s}/work", .{base});
+    defer a.free(work_dir);
+    const work_git_dir = try std.fmt.allocPrint(a, "{s}/.git", .{work_dir});
+    defer a.free(work_git_dir);
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+    const evidence_dir = try std.fmt.allocPrint(a, "{s}/evidence", .{base});
+    defer a.free(evidence_dir);
+    try util_fs.mkdirParents(work_git_dir);
+    try util_fs.mkdirParents(state_root);
+    try util_fs.mkdirParents(sessions_root);
+
+    const checker = try installWriteDenyChecker(a, base);
+    defer a.free(checker.path);
+    const checker_z = try a.dupeZ(u8, checker.path);
+    defer a.free(checker_z);
+    const sha_z = try a.dupeZ(u8, &checker.sha256);
+    defer a.free(sha_z);
+
+    const ppaths = @import("platform").paths;
+    ppaths.setEnv("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    ppaths.setEnv("METACODES_NO_PROBE", "1");
+    ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
+    defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    defer ppaths.unsetEnv("METACODES_NO_PROBE");
+    defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
+
+    const hash = try transcript.sessionCwdHash(a, work_dir);
+    const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer a.free(rules_dir);
+    try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const target_file = try std.fmt.allocPrint(a, "{s}/headless-blocked.txt", .{work_dir});
+    defer a.free(target_file);
+    const write_sse = try writeToolUseSse(a, target_file);
+    defer a.free(write_sse);
+
+    const harness = @import("harness");
+    var server = try harness.MockServer.startCassette(&.{ write_sse, RULE_FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const url_z = try a.dupeZ(u8, url);
+    defer a.free(url_z);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var config = runner.startup.parseArgsForTest(
+        &.{ "metacodes", "-p", "write a file", "--permission", "acceptEdits", "--base-url", url_z.ptr, "--model", "test-model" },
+        arena,
+        noHelpText,
+    );
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = state_root;
+    config.sessions_root = sessions_root;
+
+    const prev_cwd = try util_fs.getCwd(a);
+    defer a.free(prev_cwd);
+    const work_z = try a.dupeZ(u8, work_dir);
+    defer a.free(work_z);
+    const prev_z = try a.dupeZ(u8, prev_cwd);
+    defer a.free(prev_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(work_z.ptr));
+    defer _ = pfs.chdir(prev_z.ptr);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+
+    const code = if (comptime !is_windows) blk: {
+        const saved_stdout = std.c.dup(1);
+        try std.testing.expect(saved_stdout >= 0);
+        defer {
+            _ = std.c.dup2(saved_stdout, 1);
+            pfs.close(saved_stdout);
+        }
+        const devnull = pfs.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
+        try std.testing.expect(devnull >= 0);
+        defer pfs.close(devnull);
+        try std.testing.expect(std.c.dup2(devnull, 1) >= 0);
+        break :blk try runner.repl_headless.run(app, arena, "write a file", null, false, null);
+    } else unreachable;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(!try pathExists(a, target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+
+    const sdir = app.sessionDir() orelse return error.MissingSessionDir;
+    try std.testing.expect(std.mem.startsWith(u8, sdir, sessions_root));
+    const journal_text = try readFile(a, sdir, core.tool_observation_journal.FILE_NAME);
+    defer a.free(journal_text);
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
