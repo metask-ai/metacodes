@@ -403,10 +403,6 @@ pub fn compact_report(r: &CompactReport) -> String {
     }
 }
 
-fn error_name(err: &str) -> &str {
-    err.split(':').next().unwrap_or(err).trim()
-}
-
 fn result(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
     state.transcript.push(kind, text);
     state.transcript.scroll_to_bottom();
@@ -495,7 +491,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 CellKind::CommandResult,
                 &format!(
                     "load failed: {} (session state unchanged)",
-                    error_name(&err)
+                    super::sessions::shown(&err)
                 ),
             ),
         },

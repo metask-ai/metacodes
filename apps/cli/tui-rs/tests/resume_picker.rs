@@ -1354,3 +1354,36 @@ fn resume_with_text_during_a_reply_opens_the_prefilled_picker_at_once() {
     );
     assert!(d.state.queued.is_empty(), "{:#?}", d.state.queued);
 }
+
+#[test]
+fn a_resume_the_engine_refuses_shows_its_reason() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(listing("fix the build"));
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![FIRST.to_string()]);
+    assert!(
+        d.state.transcript.cells().iter().any(|c| c.text
+            == "load failed: InvalidArgument: session_not_found (session state unchanged)"),
+        "{}",
+        screen(&d)
+    );
+}
+
+#[test]
+fn a_bare_resume_at_startup_whose_listing_fails_says_why() {
+    let mut d = driver("");
+    d.kernel.open_resume_picker = true;
+    start_up(&mut d);
+    assert!(d.state.resume_picker.is_none());
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.kind == CellKind::ResultDanger
+                && c.text == "Could not list saved sessions: Unsupported"),
+        "{}",
+        screen(&d)
+    );
+}

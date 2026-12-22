@@ -707,11 +707,20 @@ pub fn hint_target(
 
 pub fn open_initial_picker<K: crate::kernel::Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
     let query = SessionListQuery::default();
-    if let Ok(crate::kernel::Reply::Json(json)) =
-        kernel.call(&crate::kernel::Call::ListSessionsQuery(query))
-        && let Ok(list) = parse(&json)
-    {
-        state.resume_picker = Some(Picker::new(list, now_ns()));
+    let listed = match kernel.call(&crate::kernel::Call::ListSessionsQuery(query)) {
+        Ok(crate::kernel::Reply::Json(json)) => parse(&json),
+        Ok(_) => Err("no session list".to_string()),
+        Err(err) => Err(err),
+    };
+    match listed {
+        Ok(list) => state.resume_picker = Some(Picker::new(list, now_ns())),
+        Err(err) => {
+            state.transcript.push(
+                CellKind::ResultDanger,
+                &format!("Could not list saved sessions: {}", shown(&err)),
+            );
+            state.transcript.scroll_to_bottom();
+        }
     }
 }
 

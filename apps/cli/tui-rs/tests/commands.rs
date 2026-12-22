@@ -452,7 +452,7 @@ fn resume_with_text_opens_the_filtered_picker_and_enter_loads_the_highlighted_se
     d.event(key(KeyCode::Enter));
     assert_eq!(
         last(&d).1,
-        "load failed: InvalidArgument (session state unchanged)"
+        "load failed: InvalidArgument: session_not_found (session state unchanged)"
     );
 }
 
@@ -489,7 +489,7 @@ fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it()
     expected.push((CellKind::User, "/resume fix the build".into()));
     expected.push((
         CellKind::CommandResult,
-        "load failed: InvalidArgument (session state unchanged)".into(),
+        "load failed: InvalidArgument: session_not_found (session state unchanged)".into(),
     ));
     assert_eq!(shown(&d), expected);
     assert_eq!(d.state.loop_remaining, Some(3));
@@ -505,7 +505,7 @@ fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it()
     let asked = row("pineapple");
     let answered = row("记住了");
     let command = row("/resume fix the build");
-    let reason = row("load failed: InvalidArgument (session state unchanged)");
+    let reason = row("load failed: InvalidArgument: session_not_found (session state unchanged)");
     assert!(
         asked < answered && answered < command && command < reason,
         "{rows:#?}"
