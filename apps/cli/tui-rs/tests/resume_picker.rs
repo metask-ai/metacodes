@@ -1217,3 +1217,54 @@ fn the_exit_hint_target_falls_back_to_a_bare_resume_when_the_label_cannot_be_use
         ""
     );
 }
+
+#[test]
+fn a_message_typed_while_the_resume_waits_for_the_reply_is_not_sent_into_the_resumed_session() {
+    let mut d = with_two_sessions("assistant working\nend\nawait-input\nassistant next\nend\n");
+    send(&mut d, "go");
+    assert!(d.state.is_generating());
+    send(&mut d, "/resume");
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Enter));
+    assert!(resumed(&d).is_empty());
+    send(&mut d, "meant for the old session");
+    assert_eq!(
+        d.state
+            .queued
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/resume (no title)", "meant for the old session"]
+    );
+    d.advance(4);
+    assert!(!d.state.is_generating());
+    assert_eq!(resumed(&d), vec![SECOND.to_string()]);
+    d.event(Event::Tick);
+    d.advance(4);
+    assert!(d.state.queued.is_empty(), "{:#?}", d.state.queued);
+    assert!(
+        !d.kernel
+            .inputs
+            .iter()
+            .any(|t| t.contains("meant for the old session")),
+        "{:#?}",
+        d.kernel.inputs
+    );
+    assert!(
+        !d.kernel
+            .submitted
+            .iter()
+            .any(|(_, t)| t.contains("meant for the old session")),
+        "{:#?}",
+        d.kernel.submitted
+    );
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text == "meant for the old session was cancelled"),
+        "{}",
+        screen(&d)
+    );
+}

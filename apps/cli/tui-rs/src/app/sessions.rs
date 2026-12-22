@@ -886,6 +886,9 @@ pub fn renamed(
 }
 
 pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Vec<Effect> {
+    let dropped = std::mem::take(&mut state.queued);
+    state.pending_resume = None;
+    state.pending_skill_changes.clear();
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
@@ -909,6 +912,11 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
         CellKind::CommandResult,
         &super::resumed_summary(messages.len()),
     );
+    for q in dropped {
+        state
+            .transcript
+            .push(CellKind::Notice, &super::cancelled_note(&q.text));
+    }
     state.transcript.scroll_to_bottom();
     let mut fx = super::feedback::new_session(state);
     fx.push(Effect::Kernel(Ask::GoalRefresh {

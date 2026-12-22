@@ -2431,11 +2431,14 @@ fn cancel_held_commands(state: &mut UiState) {
         state.pending_resume = None;
     }
     for q in held {
-        state.transcript.push(
-            CellKind::Notice,
-            &format!("{} was cancelled", command_label(&q.text)),
-        );
+        state
+            .transcript
+            .push(CellKind::Notice, &cancelled_note(&q.text));
     }
+}
+
+pub fn cancelled_note(text: &str) -> String {
+    format!("{} was cancelled", command_label(text))
 }
 
 fn runs_alone(state: &UiState, text: &str) -> bool {
