@@ -313,7 +313,9 @@ object in `<state root>/config.json`:
   directory, the legacy root, and, as there is no session directory, the
   location beside a session derived from the sessions root and the working
   directory's canonical and legacy hashes; a sessions root that does not
-  exist holds no rules) and exit 1 with the same messages
+  exist holds no rules) and exit 1 with the same messages; `resume` also
+  checks the repository of the saved run, so resuming from another
+  directory is refused the same way. They exit
   before any model request; `metacodes teamwork status` keeps working, so a
   run that is already going can still be inspected.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr

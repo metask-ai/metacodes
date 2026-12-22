@@ -20,6 +20,7 @@ use metacodes_tui::kernel::real::RealKernel;
 use metacodes_tui::transcript::CellKind;
 
 const FORK_SENTINEL: &str = "FORK_SKILL_RULES_SENTINEL";
+const RULES_ENTRIES: &str = "the fork Skill and Teamwork project rules checks";
 
 fn workspace_hash(sandbox: &kernel_support::Sandbox) -> String {
     metacodes_tui::kernel::lean_wait::session_cwd_hash(
@@ -150,6 +151,9 @@ fn run_fork_skill<H>(prepare: impl FnOnce(&kernel_support::Sandbox) -> Option<H>
 
 #[test]
 fn a_fork_skill_runs_when_the_project_has_no_active_rules() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), RULES_ENTRIES) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let run = run_fork_skill(|_| None::<()>);
         assert_eq!(run.end.outcome, RunOutcome::Completed, "{:?}", run.end);
@@ -160,6 +164,9 @@ fn a_fork_skill_runs_when_the_project_has_no_active_rules() {
 
 #[test]
 fn a_fork_skill_is_refused_under_active_project_rules_and_the_refusal_names_them() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), RULES_ENTRIES) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let mut rules = String::new();
         let run = run_fork_skill(|sandbox| {
@@ -180,6 +187,9 @@ fn a_fork_skill_is_refused_under_active_project_rules_and_the_refusal_names_them
 #[cfg(unix)]
 #[test]
 fn a_fork_skill_is_refused_when_the_rules_lookup_cannot_check_a_location() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), RULES_ENTRIES) {
+        return;
+    }
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
@@ -231,6 +241,9 @@ fn last_cell(state: &UiState) -> (CellKind, String) {
 
 #[test]
 fn teamwork_refuses_to_start_under_active_project_rules_from_the_interview_entry() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), RULES_ENTRIES) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let (mut kernel, mut state, provider, mut inbox) = teamwork_kernel(&sandbox);
@@ -274,6 +287,9 @@ fn teamwork_refuses_to_start_under_active_project_rules_from_the_interview_entry
 #[cfg(unix)]
 #[test]
 fn teamwork_refuses_to_start_when_the_rules_lookup_cannot_check_a_location() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), RULES_ENTRIES) {
+        return;
+    }
     if unsafe { libc::geteuid() } == 0 {
         return;
     }

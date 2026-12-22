@@ -649,6 +649,12 @@ pub fn skip_below_kernel_version(min: (u32, u32, u32), needs: &str) -> bool {
     if matches!(parts.as_slice(), [maj, minor, patch] if (*maj, *minor, *patch) >= min) {
         return false;
     }
+    let tree = include_str!("../../../../../sdk/VERSION").trim();
+    let linked = version.split('+').next().unwrap_or(version);
+    assert_ne!(
+        linked, tree,
+        "AgentCore {version} is this tree's own kernel; a test that needs {needs} must run on it, not skip"
+    );
     eprintln!("skipped: AgentCore {version} predates {needs}");
     true
 }

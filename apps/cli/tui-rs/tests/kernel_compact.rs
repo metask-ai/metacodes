@@ -215,6 +215,12 @@ fn a_session_switch_waits_for_the_compaction_and_then_takes_over() {
 
 #[test]
 fn a_failed_summary_request_keeps_history_and_says_why() {
+    if kernel_support::skip_below_kernel_version(
+        (0, 23, 1),
+        "a manual compact that keeps history when its summary fails",
+    ) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let gate = Gate::new();
