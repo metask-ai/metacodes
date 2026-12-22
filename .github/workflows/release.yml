@@ -291,10 +291,7 @@ jobs:
         run: |
           set -euo pipefail
           lean_prefix="$RUNNER_TEMP/lean-prefix"
-          lean_bin="$lean_prefix/libexec/metacodes/metacodes-lean-kernel"
-          mkdir -p "$(dirname "$lean_bin")"
-          bash scripts/build-lean-kernel.sh --no-finalize "$lean_bin"
-          bash scripts/build-lean-kernel.sh --finalize "$lean_bin"
+          zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$lean_prefix"
           if [ "$RELEASE_PRODUCT" != agentcore ]; then
             version=$(python3 scripts/release_version.py)
             lean_os=$(printf '%s' "${{ matrix.os }}" | tr 'A-Z' 'a-z')
@@ -370,9 +367,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.gz
+          version=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["release"]["version"])' "$RUNNER_TEMP/release/manifest.json")
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed" "$RUNNER_TEMP/dist/metacodes-$version-${{ matrix.zig_target }}.tar.gz"
           "$RUNNER_TEMP/installed/bin/metacodes" doctor --strict
-          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP"/dist/metacodes-*-${{ matrix.zig_target }}.tar.xz
+          sh scripts/install.sh --no-link --prefix "$RUNNER_TEMP/installed-xz" "$RUNNER_TEMP/dist/metacodes-$version-${{ matrix.zig_target }}.tar.xz"
           "$RUNNER_TEMP/installed-xz/bin/metacodes" doctor --strict
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -402,6 +400,14 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
           apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes"
+      - name: The Lean kernel archive installs and passes the rule vectors
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-${{ matrix.zig_target }}.tar.xz; do
+            python3 scripts/verify_lean_install.py "$RUNNER_TEMP/installed" "$archive"
+          done
       # AgentCore is released under its own agentcore-vX.Y.Z tag
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
@@ -541,15 +547,9 @@ jobs:
       - name: Install pinned elan
         shell: bash
         run: bash scripts/ci/install-elan.sh
-      - name: Build and finalize the Lean kernel
-        shell: bash
-        run: |
-          set -euo pipefail
-          lean_prefix="$RUNNER_TEMP/lean-prefix"
-          lean_bin="$lean_prefix/libexec/metacodes/metacodes-lean-kernel.exe"
-          mkdir -p "$(dirname "$lean_bin")"
-          bash scripts/build-lean-kernel.sh --no-finalize "$lean_bin"
-          bash scripts/build-lean-kernel.sh --finalize "$lean_bin"
+      - name: Build the Lean kernel
+        shell: cmd
+        run: zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\lean-prefix"
       - name: Archive and pin the Lean kernel
         shell: cmd
         run: |
@@ -609,8 +609,15 @@ jobs:
         run: zig build release:archive -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\release" %KERNEL_PINS% %TUI_OPTIONS% -Dtarget=x86_64-windows-gnu -Drelease-archive-dir="%RUNNER_TEMP%\dist"
       - name: The archive installs
         if: env.RELEASE_PRODUCT != 'agentcore'
-        shell: cmd
-        run: for %%F in ("%RUNNER_TEMP%\dist\metacodes-*.zip") do powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 "%%F" -Prefix "%RUNNER_TEMP%\installed" -NoPath && "%RUNNER_TEMP%\installed\bin\metacodes.exe" doctor --strict
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -LiteralPath (Join-Path $env:RUNNER_TEMP 'release\manifest.json') | ConvertFrom-Json).release.version
+          $archive = Join-Path $env:RUNNER_TEMP "dist\metacodes-$version-x86_64-windows-gnu.zip"
+          $prefix = Join-Path $env:RUNNER_TEMP 'installed'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 $archive -Prefix $prefix -NoPath
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::install.ps1 $archive exited with $LASTEXITCODE"; exit 1 }
+          & (Join-Path $prefix 'bin\metacodes.exe') doctor --strict
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::doctor --strict exited with $LASTEXITCODE"; exit 1 }
       - name: The installed terminal interface starts
         if: env.RELEASE_PRODUCT != 'agentcore'
         shell: pwsh
@@ -636,6 +643,14 @@ jobs:
           set -euo pipefail
           rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal
           apps/cli/tui-rs/scripts/first-frame.sh "$RUNNER_TEMP/installed/bin/metacodes.exe"
+      - name: The Lean kernel archive installs and passes the rule vectors
+        if: env.RELEASE_PRODUCT != 'agentcore'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in "$RUNNER_TEMP"/dist/metacodes-lean-kernel-*-x86_64-windows-gnu.zip; do
+            python scripts/verify_lean_install.py "$RUNNER_TEMP/installed" "$archive"
+          done
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd

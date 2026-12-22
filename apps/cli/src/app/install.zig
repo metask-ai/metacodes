@@ -626,6 +626,14 @@ fn chooseStateRoot(arena: std.mem.Allocator, options: Options, previous_root: ?[
     return state_root.legacyDefault(arena, home_dir);
 }
 
+const first_tui_manifest_version: std.SemanticVersion = .{ .major = 0, .minor = 18, .patch = 3 };
+
+fn predatesTuiManifest(version: []const u8) bool {
+    const parsed = std.SemanticVersion.parse(version) catch return false;
+    const core: std.SemanticVersion = .{ .major = parsed.major, .minor = parsed.minor, .patch = parsed.patch };
+    return core.order(first_tui_manifest_version) == .lt;
+}
+
 /// The release manifest of the unit (or install) at `root`.
 fn readUnitManifestMode(arena: std.mem.Allocator, io: std.Io, root: []const u8, require_tui: bool) !UnitManifest {
     const path = try std.fs.path.join(arena, &.{ root, "manifest.json" });
@@ -635,7 +643,7 @@ fn readUnitManifestMode(arena: std.mem.Allocator, io: std.Io, root: []const u8, 
     if (!std.mem.eql(u8, manifest.name, unit_name) or manifest.schema_version != unit_schema) return error.UnsupportedManifest;
     if (manifest.build.tui) |tui| {
         if (!std.mem.eql(u8, tui, "embedded") and !std.mem.eql(u8, tui, "off")) return error.UnsupportedManifest;
-    } else if (require_tui) {
+    } else if (require_tui and !predatesTuiManifest(manifest.release.version)) {
         return error.UnsupportedManifest;
     }
     return manifest;
@@ -4440,6 +4448,12 @@ test "readUnitManifest requires build.tui while readInstalledUnitManifest accept
     });
     const old = try readInstalledUnitManifest(a, testing.io, root);
     try testing.expect(old.build.tui == null);
+    try testing.expect((try readUnitManifest(a, testing.io, root)).build.tui == null);
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "manifest.json",
+        .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.19.0\",\"channel\":\"stable\"},\"files\":[]}",
+    });
     try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
     var install_log: std.Io.Writer.Allocating = .init(a);
     try testing.expectError(error.UnsupportedManifest, run(a, testing.io, root, .{ .prefix = try std.fs.path.join(a, &.{ root, "dst" }), .self_check = false }, &install_log.writer));
@@ -4464,6 +4478,61 @@ test "readUnitManifest requires build.tui while readInstalledUnitManifest accept
     });
     try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
     try testing.expectError(error.UnsupportedManifest, readInstalledUnitManifest(a, testing.io, root));
+}
+
+test "readUnitManifest accepts a unit older than 0.18.3 without build.tui so update can downgrade to it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    inline for (.{ "0.18.2", "0.18.0", "0.17.9", "0.18.2-rc.1" }) |version| {
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "manifest.json",
+            .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"" ++ version ++ "\",\"channel\":\"stable\"},\"target\":{\"id\":\"aarch64-macos\"},\"files\":[]}",
+        });
+        const manifest = try readUnitManifest(a, testing.io, root);
+        try testing.expectEqualStrings(version, manifest.release.version);
+        try testing.expect(manifest.build.tui == null);
+    }
+
+    inline for (.{ "separate", "", "EMBEDDED" }) |bad| {
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "manifest.json",
+            .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.18.2\",\"channel\":\"stable\"},\"build\":{\"tui\":\"" ++ bad ++ "\"},\"files\":[]}",
+        });
+        try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+    }
+}
+
+test "readUnitManifest still requires build.tui from 0.18.3 on and for versions it cannot read" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    inline for (.{ "0.18.3", "0.18.3-dev", "0.18.3-dev+0123456789ab", "0.19.0", "1.0.0", "not-a-version", "" }) |version| {
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "manifest.json",
+            .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"" ++ version ++ "\",\"channel\":\"stable\"},\"files\":[]}",
+        });
+        try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
+        try testing.expect((try readInstalledUnitManifest(a, testing.io, root)).build.tui == null);
+    }
+
+    inline for (.{ "embedded", "off" }) |tui| {
+        try tmp.dir.writeFile(testing.io, .{
+            .sub_path = "manifest.json",
+            .data = "{\"schema_version\":2,\"name\":\"metacodes-cli\",\"release\":{\"version\":\"0.18.3\",\"channel\":\"stable\"},\"build\":{\"tui\":\"" ++ tui ++ "\"},\"files\":[]}",
+        });
+        try testing.expectEqualStrings(tui, (try readUnitManifest(a, testing.io, root)).build.tui.?);
+    }
 }
 
 test "readUnitManifest accepts schema 2 with optional Lean fields and rejects unknown versions" {

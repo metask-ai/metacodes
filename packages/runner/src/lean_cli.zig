@@ -6,6 +6,7 @@ const lean_config = @import("metacodes-internal").formal.lean_config;
 const lean_installer = @import("metacodes-internal").formal.lean_installer;
 const project_rule_activation = @import("metacodes-internal").core.project_rule_activation;
 const version_mod = @import("metacodes-internal").version;
+const build_options = @import("build_info");
 
 pub const help =
     \\usage: metacodes lean <status|install|remove> [options]
@@ -80,6 +81,39 @@ fn parseHex64(raw: ?[]const u8) ?[64]u8 {
     return text[0..64].*;
 }
 
+pub const BuildPins = struct {
+    binary_sha256: ?[]const u8 = null,
+    archive_name: ?[]const u8 = null,
+    archive_sha256: ?[]const u8 = null,
+    archive_bytes: ?u64 = null,
+};
+
+pub const build_pins: BuildPins = .{
+    .binary_sha256 = build_options.lean_kernel_expected_sha256,
+    .archive_name = build_options.lean_kernel_archive_name,
+    .archive_sha256 = build_options.lean_kernel_archive_sha256,
+    .archive_bytes = build_options.lean_kernel_archive_bytes,
+};
+
+pub fn archivePin(pins: BuildPins) ?lean_installer.ArchivePin {
+    const name = pins.archive_name orelse return null;
+    const sha256 = parseHex64(pins.archive_sha256) orelse return null;
+    const bytes = pins.archive_bytes orelse return null;
+    if (bytes == 0) return null;
+    return .{ .name = name, .sha256 = sha256, .bytes = bytes };
+}
+
+pub fn configFor(prefix_dir: ?[]const u8, state_dir: []const u8, pins: BuildPins) Config {
+    return .{
+        .prefix_dir = prefix_dir,
+        .state_root = state_dir,
+        .version = version_mod.semver,
+        .binary_sha256 = pins.binary_sha256,
+        .archive = archivePin(pins),
+        .inject_fallback_path = true,
+    };
+}
+
 fn detectPrefixDir(buf: *[std.fs.max_path_bytes]u8) ?[]const u8 {
     const exe = platform_paths.selfExeRealPath(buf) orelse return null;
     return state_root_mod.prefixOf(exe);
@@ -91,7 +125,6 @@ pub fn run(
     io: std.Io,
     state_dir: []const u8,
     sessions_dir: []const u8,
-    expected_sha256: ?[]const u8,
 ) u8 {
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const prefix = detectPrefixDir(&exe_buf);
@@ -109,18 +142,13 @@ pub fn run(
         };
     }
 
+    var cfg = configFor(prefix, state_dir, build_pins);
+    cfg.sessions_root = sessions_dir;
     const code = runWithWriters(
         allocator,
         io,
         arg_list.items,
-        .{
-            .prefix_dir = prefix,
-            .state_root = state_dir,
-            .sessions_root = sessions_dir,
-            .version = version_mod.semver,
-            .binary_sha256 = expected_sha256,
-            .inject_fallback_path = true,
-        },
+        cfg,
         &stdout.writer,
         &stderr.writer,
     );
@@ -673,6 +701,81 @@ test "lean_cli online install accepts alt_archive when primary archive is null" 
     out.clearRetainingCapacity();
     err_out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
+    try testing.expect(server.hits.load(.monotonic) >= 1);
+}
+
+test "lean_cli build_pins carries every Lean pin the build was given" {
+    try testing.expectEqual(build_options.lean_kernel_expected_sha256, build_pins.binary_sha256);
+    try testing.expectEqual(build_options.lean_kernel_archive_name, build_pins.archive_name);
+    try testing.expectEqual(build_options.lean_kernel_archive_sha256, build_pins.archive_sha256);
+    try testing.expectEqual(build_options.lean_kernel_archive_bytes, build_pins.archive_bytes);
+    const pinned_archive = build_options.lean_kernel_archive_name != null and build_options.lean_kernel_archive_sha256 != null and build_options.lean_kernel_archive_bytes != null;
+    try testing.expectEqual(pinned_archive, configFor(null, "state", build_pins).archive != null);
+}
+
+test "lean_cli configFor with build archive pins installs from the pinned archive and from a loopback source" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (@import("metacodes-internal").platform.exe_lookup.lookup(if (@import("builtin").os.tag == .windows) "curl.exe" else "curl", &buf) == null) {
+        return error.SkipZigTest;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+
+    const bundle = try buildBundle(arena, version_mod.semver, "lean-cli-build-pins-binary");
+    const archive_path = try std.fs.path.join(arena, &.{ root, bundle.archive_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = archive_path, .data = bundle.archive_bytes });
+    var server: LocalServer = .{ .listener = undefined, .body = bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    var cfg = configFor(prefix, state, .{
+        .binary_sha256 = &bundle.binary_sha,
+        .archive_name = bundle.archive_pin.name,
+        .archive_sha256 = &bundle.archive_pin.sha256,
+        .archive_bytes = bundle.archive_pin.bytes,
+    });
+    try testing.expect(cfg.archive != null);
+    cfg.primary_base_override = base_url;
+    cfg.fallback_base_override = base_url;
+    cfg.use_env_overrides = false;
+    cfg.inject_fallback_path = false;
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var err_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err_out.deinit();
+
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{ "status", "--json" }, cfg, &out.writer, &err_out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"archive_pin\":true") != null);
+
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    const from_code = runWithWriters(testing.allocator, testing.io, &.{ "install", "--from", archive_path }, cfg, &out.writer, &err_out.writer);
+    errdefer std.debug.print("install --from stderr: {s}\n", .{err_out.written()});
+    try testing.expectEqual(@as(u8, 0), from_code);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "source: local") != null);
+    try testing.expectEqual(@as(u32, 0), server.hits.load(.monotonic));
+
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"remove"}, cfg, &out.writer, &err_out.writer));
+
+    out.clearRetainingCapacity();
+    err_out.clearRetainingCapacity();
+    const online_code = runWithWriters(testing.allocator, testing.io, &.{"install"}, cfg, &out.writer, &err_out.writer);
+    errdefer std.debug.print("install stderr: {s}\n", .{err_out.written()});
+    try testing.expectEqual(@as(u8, 0), online_code);
     try testing.expect(std.mem.indexOf(u8, out.written(), "status: installed") != null);
     try testing.expect(server.hits.load(.monotonic) >= 1);
 }
