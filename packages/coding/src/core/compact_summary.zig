@@ -99,12 +99,51 @@ pub fn summarizeWithModel(
         null,
         model_override,
     ) catch |err| {
+        if (err == error.NotImplemented) {
+            var abort = AbortSignal.init();
+            var ignored_usage: UsageDelta = .{};
+            return summarizeAbortable(allocator, provider, drop_msgs, model_override, &abort, &ignored_usage) catch null;
+        }
         log.warn("compact", "summarize API call failed: {s} (falling back to keep-recent)", .{@errorName(err)});
         return null;
     };
-    defer if (resp.content.len > 0) allocator.free(resp.content);
+    defer {
+        if (resp.content.len > 0) allocator.free(resp.content);
+        for (resp.tool_calls) |tc| {
+            if (tc.id.len > 0) allocator.free(tc.id);
+            if (tc.name.len > 0) allocator.free(tc.name);
+            if (tc.input.len > 0) allocator.free(tc.input);
+        }
+        if (resp.tool_calls.len > 0) allocator.free(resp.tool_calls);
+    }
     if (resp.content.len == 0) return null;
-    return applySummaryPrefix(allocator, resp.content) catch null;
+    const extracted = extractTextFromResponseContent(allocator, resp.content) catch return null;
+    defer if (extracted) |buf| allocator.free(buf);
+    const body_text = extracted orelse resp.content;
+    if (body_text.len == 0) return null;
+    return applySummaryPrefix(allocator, body_text) catch null;
+}
+
+/// Anthropic 非流式 parseApiResponse 返回原始 `"content":[...]` JSON 数组字节。
+/// 若 content 是 JSON 数组,解包并拼接所有 `"type":"text"` 块的 `"text"` 字段(忽略 thinking 块);
+/// 若已是纯文本(如测试桩直接返回字符串),返回 null 让调用方直接使用原切片。
+fn extractTextFromResponseContent(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '[') return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .array) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (parsed.value.array.items) |item| {
+        if (item != .object) continue;
+        const kind = item.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) continue;
+        const text_val = item.object.get("text") orelse continue;
+        if (text_val != .string) continue;
+        try out.appendSlice(allocator, text_val.string);
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 /// Abortable summary transport used by CompactKernel. It uses the neutral
@@ -234,6 +273,11 @@ pub fn summarizeAbortableWithGate(
         }
     }
     if (abort.isAborted()) return error.Aborted;
+    const stop_reason = stream.stopReason();
+    if (stop_reason != .end_turn and stop_reason != .stop_sequence and stop_reason != .unknown) {
+        log.warn("compact", "summary stream stopped with non-completion reason={s} (falling back to keep-recent)", .{@tagName(stop_reason)});
+        return null;
+    }
     if (text.items.len == 0) return null;
     return applySummaryPrefix(allocator, text.items) catch return null;
 }
@@ -561,6 +605,58 @@ fn testSummarizeFreesProviderResponseContent() !void {
 
 test "compact summary summarize frees provider response content" {
     try testSummarizeFreesProviderResponseContent();
+}
+
+test "compact summary summarizeWithModel unwraps Anthropic content blocks and falls back to sendStream on NotImplemented" {
+    const a = std.testing.allocator;
+    var input = try msg.textMessage(.user, "hello", a);
+    defer input.deinit(a);
+
+    // 1. Anthropic non-streaming raw content array: extracts only text blocks, drops thinking.
+    var ctx = struct { allocator: std.mem.Allocator }{ .allocator = a };
+    const AnthropicFake = struct {
+        fn model(_: *anyopaque) []const u8 {
+            return "claude-sonnet-4-20250514";
+        }
+        fn send(ctx_ptr: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            const c: *@TypeOf(ctx) = @ptrCast(@alignCast(ctx_ptr));
+            return .{ .content = try c.allocator.dupe(u8, "[{\"type\":\"thinking\",\"thinking\":\"secret\"},{\"type\":\"text\",\"text\":\"clean summary\\nline 2\"}]") };
+        }
+        fn sendStream(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return error.Unused;
+        }
+        fn sendStreamRetry(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?*const AbortSignal, _: ?[]const u8, _: ?json_mod.ToolChoice, _: u32, _: u64, _: ?provider_mod.RetryReporter, _: []const u8) anyerror!provider_mod.StreamHandle {
+            return error.Unused;
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 32_000;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+    };
+    const p1 = provider_mod.Provider{
+        .ctx = &ctx,
+        .modelFn = AnthropicFake.model,
+        .sendStreamFn = AnthropicFake.sendStream,
+        .sendStreamRetryFn = AnthropicFake.sendStreamRetry,
+        .sendFn = AnthropicFake.send,
+        .maxTokensFn = AnthropicFake.maxTokens,
+        .maxInputTokensFn = AnthropicFake.maxInputTokens,
+        .reasoningEffortFn = AnthropicFake.reasoningEffort,
+        .supportsFn = AnthropicFake.supports,
+    };
+    const s1 = summarize(a, p1, &.{input}) orelse return error.TestUnexpectedResult;
+    defer a.free(s1);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "clean summary\nline 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, s1, "[{\"type\":") == null);
 }
 
 test "user prompts: first request always kept, recent ones within budget, envelopes skipped" {

@@ -571,8 +571,8 @@ const GeminiStream = struct {
     }
     fn deinit(self: *GeminiStream) void {
         self.allocator.free(self.image_placeholder_ids);
-        // 未 drain 的并行 functionCall 事件持 owned id/name/input_json → 释放防泄漏。
-        for (self.fc_queue.items[self.fc_pos..]) |ev| freeToolUseStart(self.allocator, ev);
+        // 未 drain 的排队事件(text/thinking/tool_use_start)持 owned 内存 → 释放防泄漏。
+        for (self.fc_queue.items[self.fc_pos..]) |ev| freeQueuedEvent(self.allocator, ev);
         self.fc_queue.deinit(self.allocator);
         if (self.abort_registry) |registry| registry.unregister(self.request);
         self.request.deinit();
@@ -598,10 +598,14 @@ const GeminiStream = struct {
     }
 
     fn next(self: *GeminiStream) anyerror!?StreamEvent {
-        // 并行 functionCall 队列优先 drain(一个 chunk 多个 functionCall 的其余)。
+        // 同 chunk 多 part 事件队列优先 drain(thinking/text/functionCall 按原始顺序吐出)。
         if (self.fc_pos < self.fc_queue.items.len) {
             const ev = self.fc_queue.items[self.fc_pos];
             self.fc_pos += 1;
+            if (self.fc_pos == self.fc_queue.items.len) {
+                self.fc_queue.clearRetainingCapacity();
+                self.fc_pos = 0;
+            }
             return ev;
         }
         if (self.done) return null;
@@ -675,9 +679,15 @@ const GeminiStream = struct {
         if (report.finish_reason) |fr| {
             self.last_stop = mapGeminiFinish(fr);
             self.stop_reported = true;
+            if (self.last_stop.isAbnormalTerminal()) {
+                model_error.noteAbnormalStop(.unknown, fr, "");
+            }
+        } else if (report.block_reason) |br| {
+            // 整条 prompt 被拒:没有候选、也就没有 finishReason,但流确实说清了它为什么停。
+            self.last_stop = .content_filtered;
+            self.stop_reported = true;
+            model_error.noteAbnormalStop(.unknown, br, "");
         }
-        // 整条 prompt 被拒:没有候选、也就没有 finishReason,但流确实说清了它为什么停。
-        if (report.blocked) self.stop_reported = true;
 
         // usageMetadata → 中立 UsageDelta(含 cachedContentTokenCount → cache_read,经 cache.zig)。
         // **关键(E 修复)**:Gemini 常把 usageMetadata 与末 content chunk(text+finishReason)合并。
@@ -689,76 +699,95 @@ const GeminiStream = struct {
         // (同 OpenAI issue #258 的判定错误)。
         if (util_json.topLevelObjectField(data, "usageMetadata")) |usage_obj| {
             const cu = cache.parseGeminiCacheUsage(usage_obj);
+            const prompt_tokens = util_json.extractIntField(usage_obj, "promptTokenCount") +|
+                util_json.extractIntField(usage_obj, "toolUsePromptTokenCount");
+            const output_tokens = util_json.extractIntField(usage_obj, "candidatesTokenCount") +|
+                util_json.extractIntField(usage_obj, "thoughtsTokenCount");
             self.usage_reports.record(.{
-                .input_tokens = util_json.extractIntField(usage_obj, "promptTokenCount") -| cu.read_tokens,
-                .output_tokens = util_json.extractIntField(usage_obj, "candidatesTokenCount"),
+                .input_tokens = prompt_tokens -| cu.read_tokens,
+                .output_tokens = output_tokens,
                 .cache_read_input_tokens = cu.read_tokens,
                 .cache_creation_input_tokens = cu.creation_tokens,
             });
         }
 
-        // functionCall → 中立 tool_use_start。Gemini: parts:[{functionCall:{name,args:{...}}}]
-        // P0.1 并行:一个 chunk 的 parts 可含多个 functionCall,**全部** emit(首个返回、其余排队)。
-        if (std.mem.indexOf(u8, data, "\"functionCall\"") != null) {
-            var first_ev: ?StreamEvent = null;
-            // OOM 时释放已建首事件(未入队、未返回)——不留孤儿 owned 分配(Linus #2)。
-            errdefer if (first_ev) |ev| freeToolUseStart(self.allocator, ev);
-            // The k-th signature belongs to the k-th functionCall of this chunk.
+        // 按结构遍历 `candidates[0].content.parts[]`:
+        // 1. 保持同 chunk 内 thinking(`"thought":true`)、普通 `text` 与多个 `functionCall` 的线序,不丢弃前导文本;
+        // 2. `"thought":true` 归入 `.thinking`,不泄漏进可见回答 `.text`;
+        // 3. `functionCall.name` / `args` 仅读 `functionCall` 顶层成员,避免被 `args.name` 劫持工具名。
+        if (firstCandidateParts(data)) |parts| {
             const chunk_signatures: ?[]?[]u8 = if (self.signatures != null and std.mem.indexOf(u8, data, "\"thoughtSignature\"") != null)
                 try gemini_signatures.chunkSignatures(self.allocator, data)
             else
                 null;
             defer if (chunk_signatures) |list| gemini_signatures.freeChunkSignatures(self.allocator, list);
             var call_index: usize = 0;
-            var search: usize = 0;
-            while (std.mem.indexOfPos(u8, data, search, "\"functionCall\":")) |fc_at| {
-                // 取 "functionCall": 后的 {...} 对象(括号配平),拿到对象文本 + 结束偏移。
-                const bo = braceObject(data, fc_at + "\"functionCall\":".len) orelse {
-                    search = fc_at + 1;
-                    continue;
-                };
-                search = bo.end; // 跳过本对象继续找下一个 functionCall
-                const obj = bo.obj;
-                const name = util_json.extractStringField(obj, "name") orelse continue;
-                const args = extractArgsObject(obj) orelse "{}";
-                self.fc_counter += 1;
-                // dispatch_id 是观察日志/规则门/审计的全局身份,重复 = trace
-                // fail-closed + journal 封死(2026-08-17 harness review 发射侧 #1)。
-                // GeminiStream 每请求新建,fc_counter 每轮归零,裸 call_N 跨轮必撞;
-                // RequestId 只含 seq 低 16 位,65536 次请求后也会 wrap(生成器自述
-                // "够 grep 用,不是密码学 ID")。唯一性由进程级单调 u64 承担
-                // (2^64 不 wrap);rid 仍掺入,供与请求日志对账。
-                const serial = g_call_serial.fetchAdd(1, .monotonic);
-                var id_buf: [64]u8 = undefined;
-                const id_str = std.fmt.bufPrint(
-                    &id_buf,
-                    "call_{s}_{d}_{d}",
-                    .{ self.id.asSlice(), serial, self.fc_counter },
-                ) catch unreachable; // 5+12+1+20+1+10 = 49 < 64,编译期可证
+            var pos: usize = 1; // 跳过 '['
+            while (pos < parts.len) {
+                while (pos < parts.len and (parts[pos] == ',' or parts[pos] == ' ' or
+                    parts[pos] == '\t' or parts[pos] == '\n' or parts[pos] == '\r')) : (pos += 1)
+                {}
+                if (pos >= parts.len or parts[pos] == ']') break;
+                const part = braceObject(parts, pos) orelse break;
+                pos = part.end;
 
-                // 逐段 dupe + 逐段 errdefer:任一 dupe/append 失败都释放本迭代已 owned 的段(无泄漏)。
-                const id_dup = try self.allocator.dupe(u8, id_str);
-                errdefer self.allocator.free(id_dup);
-                const name_dup = try self.allocator.dupe(u8, name);
-                errdefer self.allocator.free(name_dup);
-                const args_dup = try self.allocator.dupe(u8, args);
-                errdefer self.allocator.free(args_dup);
-                if (chunk_signatures) |list| {
-                    if (call_index < list.len) if (list[call_index]) |signature| try self.signatures.?.put(id_dup, signature);
+                if (util_json.topLevelStringField(part.obj, "text")) |raw_text| {
+                    if (raw_text.len > 0) {
+                        const owned = try util_json.unescapeString(raw_text, self.allocator);
+                        if (owned.len == 0) {
+                            self.allocator.free(owned);
+                        } else {
+                            errdefer self.allocator.free(owned);
+                            const is_thought = util_json.topLevelBoolField(part.obj, "thought") orelse false;
+                            try self.fc_queue.append(
+                                self.allocator,
+                                if (is_thought) .{ .thinking = owned } else .{ .text = owned },
+                            );
+                        }
+                    }
                 }
-                call_index += 1;
-                const ev = StreamEvent{ .tool_use_start = .{ .id = id_dup, .name = name_dup, .input_json = args_dup } };
-                if (first_ev == null) first_ev = ev else try self.fc_queue.append(self.allocator, ev);
+
+                if (util_json.topLevelObjectField(part.obj, "functionCall")) |fc_obj| {
+                    const raw_name = util_json.topLevelStringField(fc_obj, "name") orelse continue;
+                    const name_dup = try util_json.unescapeString(raw_name, self.allocator);
+                    if (name_dup.len == 0) {
+                        self.allocator.free(name_dup);
+                        continue;
+                    }
+                    errdefer self.allocator.free(name_dup);
+                    const args = util_json.topLevelObjectField(fc_obj, "args") orelse extractArgsObject(fc_obj) orelse "{}";
+                    self.fc_counter += 1;
+                    const serial = g_call_serial.fetchAdd(1, .monotonic);
+                    var id_buf: [64]u8 = undefined;
+                    const id_str = std.fmt.bufPrint(
+                        &id_buf,
+                        "call_{s}_{d}_{d}",
+                        .{ self.id.asSlice(), serial, self.fc_counter },
+                    ) catch unreachable;
+
+                    const id_dup = try self.allocator.dupe(u8, id_str);
+                    errdefer self.allocator.free(id_dup);
+                    const args_dup = try self.allocator.dupe(u8, args);
+                    errdefer self.allocator.free(args_dup);
+                    if (chunk_signatures) |list| {
+                        if (call_index < list.len) if (list[call_index]) |signature| try self.signatures.?.put(id_dup, signature);
+                    }
+                    call_index += 1;
+                    try self.fc_queue.append(
+                        self.allocator,
+                        .{ .tool_use_start = .{ .id = id_dup, .name = name_dup, .input_json = args_dup } },
+                    );
+                }
             }
-            if (first_ev) |ev| return ev;
         }
-        // text part → 中立 text。Gemini: parts:[{text:"..."}]
-        if (util_json.extractStringField(data, "text")) |text| {
-            if (text.len > 0) {
-                // text 是 raw escaped(JSON 内层)→ 反转义成真文本(对齐 Anthropic/OpenAI 的 owned text)。
-                const owned = try util_json.unescapeString(text, self.allocator);
-                return StreamEvent{ .text = owned };
+        if (self.fc_pos < self.fc_queue.items.len) {
+            const ev = self.fc_queue.items[self.fc_pos];
+            self.fc_pos += 1;
+            if (self.fc_pos == self.fc_queue.items.len) {
+                self.fc_queue.clearRetainingCapacity();
+                self.fc_pos = 0;
             }
+            return ev;
         }
         return null;
     }
@@ -777,20 +806,55 @@ fn mapGeminiFinish(fr: []const u8) StopReason {
     // complete"——同样是被截断的回答。归 unknown 会把它当完成交上去(issue #269 同类);
     // 归 max_tokens 让 agent_loop 的续写安全网接着要(不依赖 continuationToken)。
     if (std.mem.eql(u8, fr, "CONTINUATION")) return .max_tokens;
-    // 其余(SAFETY/RECITATION/MALFORMED_FUNCTION_CALL/…)是报告过的终止,只是本端不细分。
+    if (std.mem.eql(u8, fr, "SAFETY") or
+        std.mem.eql(u8, fr, "RECITATION") or
+        std.mem.eql(u8, fr, "BLOCKLIST") or
+        std.mem.eql(u8, fr, "PROHIBITED_CONTENT") or
+        std.mem.eql(u8, fr, "SPII") or
+        std.mem.eql(u8, fr, "IMAGE_SAFETY") or
+        std.mem.eql(u8, fr, "LANGUAGE")) return .content_filtered;
+    if (std.mem.eql(u8, fr, "MALFORMED_FUNCTION_CALL") or
+        std.mem.eql(u8, fr, "UNEXPECTED_TOOL_CALL") or
+        std.mem.eql(u8, fr, "TOO_MANY_TOOL_CALLS")) return .malformed_tool_call;
+    if (std.mem.eql(u8, fr, "OTHER")) return .refusal;
     return .unknown;
 }
 
-/// 释放一个 tool_use_start 事件的 owned 字段(id/name/input_json)。其它变体 no-op。
-fn freeToolUseStart(allocator: std.mem.Allocator, ev: StreamEvent) void {
+fn freeQueuedEvent(allocator: std.mem.Allocator, ev: StreamEvent) void {
     switch (ev) {
+        .text, .thinking, .reasoning_item, .web_search_query => |bytes| allocator.free(bytes),
         .tool_use_start => |tu| {
             allocator.free(tu.id);
             allocator.free(tu.name);
             allocator.free(tu.input_json);
         },
+        .web_search_result => |w| {
+            allocator.free(w.ui_text);
+            allocator.free(w.content_json);
+        },
+        .usage, .done => {},
+    }
+}
+
+/// 释放一个 tool_use_start 事件的 owned 字段(id/name/input_json)。其它变体 no-op。
+fn freeToolUseStart(allocator: std.mem.Allocator, ev: StreamEvent) void {
+    switch (ev) {
+        .tool_use_start => freeQueuedEvent(allocator, ev),
         else => {},
     }
+}
+
+fn firstCandidateParts(data: []const u8) ?[]const u8 {
+    const candidates = util_json.topLevelField(data, "candidates") orelse return null;
+    if (candidates.len == 0 or candidates[0] != '[') return null;
+    var pos: usize = 1;
+    while (pos < candidates.len and (candidates[pos] == ' ' or candidates[pos] == '\t' or
+        candidates[pos] == '\n' or candidates[pos] == '\r')) : (pos += 1)
+    {}
+    const first = braceObject(candidates, pos) orelse return null;
+    const content = util_json.topLevelObjectField(first.obj, "content") orelse return null;
+    const parts = util_json.topLevelField(content, "parts") orelse return null;
+    return if (parts.len > 0 and parts[0] == '[') parts else null;
 }
 
 /// 一个 chunk 里的停止报告,**按结构读**:候选级 `candidates[i].finishReason`(首个有值的
@@ -800,7 +864,7 @@ fn freeToolUseStart(allocator: std.mem.Allocator, ev: StreamEvent) void {
 /// unused.")都不算:规范写明 finishReason 为空即"模型还没停"。
 const StopReport = struct {
     finish_reason: ?[]const u8 = null,
-    blocked: bool = false,
+    block_reason: ?[]const u8 = null,
 };
 
 fn stopReport(data: []const u8) StopReport {
@@ -821,7 +885,9 @@ fn stopReport(data: []const u8) StopReport {
         }
     };
     if (util_json.topLevelObjectField(data, "promptFeedback")) |feedback| {
-        if (jsonString(util_json.topLevelField(feedback, "blockReason"))) |reason| report.blocked = reason.len != 0;
+        if (jsonString(util_json.topLevelField(feedback, "blockReason"))) |reason| {
+            if (reason.len != 0) report.block_reason = reason;
+        }
     }
     return report;
 }
@@ -1650,7 +1716,7 @@ fn replayGemini(a: std.mem.Allocator, sse: []const u8, stop: *StopReason) ![]u8 
         .credential = null,
     };
     defer {
-        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeToolUseStart(a, ev);
+        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeQueuedEvent(a, ev);
         stream.fc_queue.deinit(a);
     }
     var body = std.Io.Reader.fixed(sse);
@@ -1687,7 +1753,7 @@ fn replayGeminiUsage(a: std.mem.Allocator, sse: []const u8, out: []UsageDelta) !
         .credential = null,
     };
     defer {
-        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeToolUseStart(a, ev);
+        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeQueuedEvent(a, ev);
         stream.fc_queue.deinit(a);
     }
     var body = std.Io.Reader.fixed(sse);
@@ -1760,11 +1826,48 @@ test "issue #269 Gemini: a finishReason key inside functionCall.args is not a st
 }
 
 test "issue #269 Gemini: a blocked prompt reports why it stopped without any candidate" {
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    model_error.noteResponseHead(200, null, null, "");
+
     var stop: StopReason = .unknown;
     const text = try replayGemini(std.testing.allocator, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":3}}\n\n", &stop);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("", text);
-    try std.testing.expectEqual(StopReason.unknown, stop);
+    try std.testing.expectEqual(StopReason.content_filtered, stop);
+    try std.testing.expect(capture.has_failure);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings("SAFETY", detail.view().code.?);
+}
+
+test "Gemini finishReason maps safety filters and malformed function calls to abnormal stops (#1731)" {
+    for ([_]struct { fr: []const u8, expected: StopReason }{
+        .{ .fr = "SAFETY", .expected = .content_filtered },
+        .{ .fr = "RECITATION", .expected = .content_filtered },
+        .{ .fr = "PROHIBITED_CONTENT", .expected = .content_filtered },
+        .{ .fr = "MALFORMED_FUNCTION_CALL", .expected = .malformed_tool_call },
+        .{ .fr = "UNEXPECTED_TOOL_CALL", .expected = .malformed_tool_call },
+    }) |case| {
+        var capture: model_error.Capture = .{};
+        const scope = model_error.Scope.enter(&capture);
+        defer scope.exit();
+        var sse_buf: [256]u8 = undefined;
+        const sse = try std.fmt.bufPrint(
+            &sse_buf,
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"cut\"}}]}},\"finishReason\":\"{s}\"}}]}}\n\n",
+            .{case.fr},
+        );
+        var stop: StopReason = .unknown;
+        const text = try replayGemini(std.testing.allocator, sse, &stop);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(case.expected, stop);
+        try std.testing.expect(capture.has_failure);
+        var detail: model_error.Detail = .{};
+        capture.finish(&detail);
+        try std.testing.expectEqualStrings(case.fr, detail.view().code.?);
+    }
 }
 
 test "GeminiClient: catalog then Host declarations answer image input, Host first (issue #273)" {
@@ -1848,4 +1951,79 @@ test "GeminiClient: aborting during stalled DNS resolution returns Aborted promp
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+test "GeminiStream usageMetadata includes thoughtsTokenCount and toolUsePromptTokenCount" {
+    var buf: [4]UsageDelta = undefined;
+    try std.testing.expectEqualSlices(UsageDelta, &.{
+        .{ .input_tokens = 95, .output_tokens = 252, .cache_read_input_tokens = 30 },
+    }, try replayGeminiUsage(
+        std.testing.allocator,
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]," ++
+            "\"usageMetadata\":{\"promptTokenCount\":100,\"toolUsePromptTokenCount\":25,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":12,\"thoughtsTokenCount\":240}}\n\n",
+        &buf,
+    ));
+}
+
+test "GeminiStream separates thought parts, keeps text alongside functionCall, and reads top-level functionCall.name" {
+    const a = std.testing.allocator;
+    const sse =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[" ++
+        "{\"thought\":true,\"text\":\"hidden reasoning\"}," ++
+        "{\"text\":\"visible intro \"}," ++
+        "{\"text\":\"part two\"}," ++
+        "{\"functionCall\":{\"args\":{\"name\":\"nested_arg_file.txt\"},\"name\":\"Read\"}}" ++
+        "],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}]}\n\n";
+
+    var stream = GeminiStream{
+        .allocator = a,
+        .request = undefined,
+        .response = undefined,
+        .id = .{ .bytes = .{0} ** 12 },
+        .credential = null,
+    };
+    defer {
+        for (stream.fc_queue.items[stream.fc_pos..]) |ev| freeQueuedEvent(a, ev);
+        stream.fc_queue.deinit(a);
+    }
+    var body = std.Io.Reader.fixed(sse);
+    stream.reader = &body;
+
+    var kinds: std.ArrayList(std.meta.Tag(StreamEvent)) = .empty;
+    defer kinds.deinit(a);
+    var thinking: std.ArrayList(u8) = .empty;
+    defer thinking.deinit(a);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    var tool_name: ?[]u8 = null;
+    defer if (tool_name) |n| a.free(n);
+    var tool_args: ?[]u8 = null;
+    defer if (tool_args) |ar| a.free(ar);
+
+    while (try stream.next()) |ev| {
+        try kinds.append(a, std.meta.activeTag(ev));
+        switch (ev) {
+            .thinking => |t| {
+                defer a.free(t);
+                try thinking.appendSlice(a, t);
+            },
+            .text => |t| {
+                defer a.free(t);
+                try text.appendSlice(a, t);
+            },
+            .tool_use_start => |tu| {
+                a.free(tu.id);
+                tool_name = @constCast(tu.name);
+                tool_args = @constCast(tu.input_json);
+            },
+            else => freeQueuedEvent(a, ev),
+        }
+    }
+
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .thinking, .text, .text, .tool_use_start }, kinds.items);
+    try std.testing.expectEqualStrings("hidden reasoning", thinking.items);
+    try std.testing.expectEqualStrings("visible intro part two", text.items);
+    try std.testing.expectEqualStrings("Read", tool_name.?);
+    try std.testing.expectEqualStrings("{\"name\":\"nested_arg_file.txt\"}", tool_args.?);
+    try std.testing.expectEqual(StopReason.end_turn, stream.last_stop);
 }

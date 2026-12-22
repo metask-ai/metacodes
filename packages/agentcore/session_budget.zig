@@ -1722,6 +1722,11 @@ fn deinitApiResponse(
 ) void {
     if (response.content.len != 0)
         response_allocator.free(@constCast(response.content));
+    for (response.tool_calls) |tc| {
+        if (tc.id.len != 0) response_allocator.free(@constCast(tc.id));
+        if (tc.name.len != 0) response_allocator.free(@constCast(tc.name));
+        if (tc.input.len != 0) response_allocator.free(@constCast(tc.input));
+    }
     if (response.tool_calls.len != 0)
         response_allocator.free(@constCast(response.tool_calls));
 }
