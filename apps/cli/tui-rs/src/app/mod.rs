@@ -2886,7 +2886,7 @@ pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
 
-pub const LEAN_WAIT_VERB: &str = "正在准备 Lean 组件";
+pub const LEAN_WAIT_VERB: &str = "Preparing the Lean component…";
 
 pub const KG_WAIT_VERB: &str = "Starting TinyKG";
 

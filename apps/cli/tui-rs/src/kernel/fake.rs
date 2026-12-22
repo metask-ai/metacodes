@@ -69,6 +69,7 @@ pub enum Step {
     Tasks(String),
     Event(CoreEvent),
     PollEvent(CoreEvent),
+    LeanWait(bool),
     Stderr(String),
     Panic,
 }
@@ -201,6 +202,11 @@ impl Script {
                 "tasks" => Step::Tasks(rest.to_string()),
                 "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
                 "poll-event" => Step::PollEvent(CoreEvent::decode(rest).map_err(|e| err(&e))?),
+                "lean-wait" => match rest.trim() {
+                    "on" => Step::LeanWait(true),
+                    "off" => Step::LeanWait(false),
+                    _ => return Err(err("lean-wait takes on or off")),
+                },
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
                 other => return Err(err(&format!("unknown step `{other}`"))),
@@ -812,6 +818,7 @@ impl FakeKernel {
             }
             Step::Event(event) => self.send(KernelMsg::Event(event)),
             Step::PollEvent(event) => self.pending_poll_events.push_back(event),
+            Step::LeanWait(on) => self.send(KernelMsg::LeanWait(on)),
             Step::Tasks(json) => {
                 self.tasks_json = Some(json);
                 self.send(KernelMsg::Event(CoreEvent::TasksChanged(

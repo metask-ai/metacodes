@@ -250,9 +250,10 @@ object in `<state root>/config.json`:
   degrades gracefully on failure. Projects without active project rules perform
   zero network requests.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
-  only, keeping stdout and `--json` clean. The TUI shows a transient single-line
-  `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean
-  installation (never during silent idle prefetch).
+  only, keeping stdout and `--json` clean. The full-screen TUI shows a transient
+  single-line `Preparing the Lean component…` indicator only while a Run is
+  actively waiting on Lean installation (never during silent idle prefetch), and
+  line mode prints the same words as a line in the transcript.
 
 Offline management commands:
 

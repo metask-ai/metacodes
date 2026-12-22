@@ -1111,3 +1111,26 @@ fn memory_edit_in_line_mode_names_the_agents_md_a_project_keeps() {
     );
     assert!(!out.contains("CLAUDE.md"), "{out:?}");
 }
+
+#[test]
+fn a_run_waiting_on_lean_says_so_in_line_mode_in_the_same_words_as_the_full_screen() {
+    let (out, _) = line_mode_with(
+        "await-input\nlean-wait on\nlean-wait off\nassistant done\nend\n",
+        "check the proof\n",
+        |_| {},
+    );
+    assert_eq!(
+        metacodes_tui::app::LEAN_WAIT_VERB,
+        "Preparing the Lean component…"
+    );
+    let note = out
+        .find("Preparing the Lean component…")
+        .unwrap_or_else(|| panic!("{out}"));
+    let reply = out.find("done").unwrap_or_else(|| panic!("{out}"));
+    assert!(note < reply, "{out}");
+    assert_eq!(
+        out.matches("Preparing the Lean component…").count(),
+        1,
+        "{out}"
+    );
+}
