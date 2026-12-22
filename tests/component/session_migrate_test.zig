@@ -2819,6 +2819,7 @@ test "PR-3b F4 L2 session_migrate: a completed migration records its state so la
 }
 
 fn setMtimeSeconds(a: std.mem.Allocator, path: []const u8, seconds: i64) !void {
+    if (is_windows) return error.SkipZigTest;
     const z = try a.dupeZ(u8, path);
     defer a.free(z);
     const fd = pfs.open(z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
@@ -3186,6 +3187,7 @@ fn chmodPath(a: std.mem.Allocator, path: []const u8, mode: c_uint) !void {
 }
 
 fn touchWriteOnly(a: std.mem.Allocator, path: []const u8, seconds: i64) !void {
+    if (is_windows) return error.SkipZigTest;
     const z = try a.dupeZ(u8, path);
     defer a.free(z);
     const fd = pfs.open(z.ptr, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true }, 0);

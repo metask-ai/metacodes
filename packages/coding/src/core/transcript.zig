@@ -5814,7 +5814,13 @@ test "canonical CWD writes and legacy-hash fallback read/list/rename/archive/del
     }
 
     try deleteSession(a, root, link_dir, legacy_sid);
-    try deleteSession(a, root, link_dir, legacy_sid);
+    const dup_canon_z = try a.dupeZ(u8, dup_canon_dir);
+    defer a.free(dup_canon_z);
+    const legacy_dir_z = try a.dupeZ(u8, legacy_dir);
+    defer a.free(legacy_dir_z);
+    try std.testing.expect(!pfs.exists(dup_canon_z.ptr));
+    try std.testing.expect(!pfs.exists(legacy_dir_z.ptr));
+    try std.testing.expectError(error.NotFound, deleteSession(a, root, link_dir, legacy_sid));
     try std.testing.expect((try resolveExistingSessionDir(a, root, link_dir, legacy_sid)) == null);
 }
 
