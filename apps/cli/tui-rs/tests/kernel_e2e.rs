@@ -149,9 +149,29 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         main_screen.contains("Resume this session with:"),
         "{main_screen}"
     );
+    let hint_line = main_screen
+        .lines()
+        .find(|line| line.contains("--resume"))
+        .expect("resume hint line");
+    let target = if metacodes_tui::kernel::real::ABI_REVISION < 37 {
+        ""
+    } else if cfg!(windows) {
+        " \"hi\""
+    } else {
+        " 'hi'"
+    };
     assert!(
-        main_screen.contains("metacodes --state-dir ") && main_screen.contains(" --resume "),
+        main_screen.contains("metacodes --state-dir ")
+            && hint_line
+                .trim_end()
+                .ends_with(&format!(" --resume{target}")),
         "{main_screen}"
+    );
+    assert!(
+        !hint_line
+            .split_whitespace()
+            .any(|tok| tok.len() == 24 && tok.bytes().all(|b| b.is_ascii_hexdigit())),
+        "resume hint must not expose 24-hex session id: {hint_line}"
     );
     assert_eq!(provider.bodies().len(), 3);
 }
@@ -1019,6 +1039,18 @@ fn signalled_mid_run(
         signal != libc::SIGHUP,
         "{screen}"
     );
+    if signal != libc::SIGHUP {
+        let hint_line = screen
+            .lines()
+            .find(|line| line.contains("--resume"))
+            .expect("resume hint line");
+        assert!(
+            !hint_line
+                .split_whitespace()
+                .any(|tok| tok.len() == 24 && tok.bytes().all(|b| b.is_ascii_hexdigit())),
+            "resume hint must not expose 24-hex session id: {hint_line}"
+        );
+    }
     let events = journal_kinds(&session);
     let kinds: Vec<String> = events.iter().map(kind).collect();
     assert_eq!(
@@ -1205,21 +1237,18 @@ fn no_resume_hint_for_a_session_without_a_transcript() {
     assert_eq!(provider.bodies().len(), 1);
 }
 
-#[test]
-fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
-    const TURNS: usize = 6;
-    let state = tempfile::tempdir().expect("state");
-    let dir = tempfile::tempdir().expect("workspace");
-    let mut steps: Vec<Step> = (0..TURNS)
+const COMPACT_TURNS: usize = 6;
+
+fn compactable_steps(summary: Step) -> Vec<Step> {
+    let mut steps: Vec<Step> = (0..COMPACT_TURNS)
         .map(|i| Step::Text(format!("ANSWER-{i}")))
         .collect();
-    steps.push(Step::After(
-        std::time::Duration::from_secs(2),
-        Box::new(Step::Text("SUMMARY".into())),
-    ));
-    steps[TURNS - 1] = Step::Usage(120_000, format!("ANSWER-{}", TURNS - 1));
-    let provider = MockProvider::start(steps);
-    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    steps[COMPACT_TURNS - 1] = Step::Usage(120_000, format!("ANSWER-{}", COMPACT_TURNS - 1));
+    steps.push(summary);
+    steps
+}
+
+fn converse_until_compactable(s: &mut Session) {
     s.wait_for("first frame", |s| s.status().contains("input"));
     let long = (0..120)
         .map(|i| format!("line {i} of an early message that is long enough to be worth compacting"))
@@ -1234,27 +1263,550 @@ fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
     s.send(ENTER);
     s.wait_for("first answer", |s| screen_has(s, "⏺ ANSWER-0"));
     s.wait_for("run ended", |s| s.status().contains("input"));
-    for i in 1..TURNS {
-        type_line(&mut s, &format!("q{i}"));
+    for i in 1..COMPACT_TURNS {
+        type_line(s, &format!("q{i}"));
         let answer = format!("⏺ ANSWER-{i}");
         s.wait_for("answer", move |s| screen_has(s, &answer));
         s.wait_for("run ended", |s| s.status().contains("input"));
     }
     assert!(s.footer().contains("? for shortcuts"), "{}", s.dump());
+}
+
+fn keeps_the_whole_conversation(body: &serde_json::Value) -> bool {
+    let text = body.to_string();
+    text.contains("line 0 of an early message")
+        && (0..COMPACT_TURNS).all(|i| text.contains(&format!("ANSWER-{i}")))
+}
+
+#[test]
+fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let gate = kernel_support::Gate::new();
+    let mut steps = compactable_steps(Step::Gated(
+        gate.clone(),
+        Box::new(Step::Text("SUMMARY".into())),
+    ));
+    steps.push(Step::Text("AFTER-COMPACT".into()));
+    let provider = MockProvider::start(steps);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    converse_until_compactable(&mut s);
 
     type_line(&mut s, "/compact");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while provider.bodies().len() <= TURNS {
-        assert!(std::time::Instant::now() < deadline, "{}", s.dump());
-        s.settle(std::time::Duration::from_millis(20));
-    }
+    gate.wait_arrived();
+    s.wait_for("compacting status", |s| {
+        screen_has(s, "Compacting conversation…")
+    });
     s.send(b"\x1b[Z");
+    s.wait_for("mode waits for the compaction", |s| {
+        s.footer().contains("once this turn ends")
+    });
+    s.send(b"queued");
+    s.wait_for("typed while compacting", |s| {
+        s.draft_lines().concat() == "queued"
+    });
+    s.send(ENTER);
+    s.wait_for("queued below", |s| screen_has(s, "⏳ queued"));
+    assert_eq!(provider.bodies().len(), COMPACT_TURNS + 1);
+    gate.open();
     s.wait_for("compacted", |s| screen_has(s, "Compacted the conversation"));
-    s.wait_for("mode in force", |s| s.footer().contains("accept edits on"));
-    s.settle(std::time::Duration::from_millis(300));
-    let footer = s.footer();
-    assert!(footer.contains("accept edits on"), "{}", s.dump());
-    assert!(!footer.contains("once this turn ends"), "{}", s.dump());
+    s.wait_for("queued input sent", |s| screen_has(s, "⏺ AFTER-COMPACT"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    s.wait_for("mode in force", |s| {
+        s.footer().contains("accept edits on") && !s.footer().contains("once this turn ends")
+    });
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), COMPACT_TURNS + 2);
+    let after = bodies.last().unwrap();
+    assert!(after.to_string().contains("queued"), "{after}");
+    assert!(!keeps_the_whole_conversation(after), "{after}");
     quit(&mut s);
-    assert_eq!(provider.bodies().len(), TURNS + 1);
+}
+
+#[test]
+fn the_screen_answers_during_compact_and_escape_cancels_it() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let gate = kernel_support::Gate::new();
+    let mut steps = compactable_steps(Step::Gated(
+        gate.clone(),
+        Box::new(Step::Text("SUMMARY".into())),
+    ));
+    steps.push(Step::Text("AFTER-CANCEL".into()));
+    let provider = MockProvider::start(steps);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    converse_until_compactable(&mut s);
+
+    type_line(&mut s, "/compact");
+    gate.wait_arrived();
+    s.wait_for("compacting status", |s| {
+        screen_has(s, "Compacting conversation…") && s.footer().contains("esc to interrupt")
+    });
+    s.send(b"queued");
+    s.wait_for("typed while compacting", |s| {
+        s.draft_lines().concat() == "queued"
+    });
+    s.send(ENTER);
+    s.wait_for("queued below", |s| screen_has(s, "⏳ queued"));
+    s.send(b"\x1b");
+    s.wait_for("cancelled", |s| {
+        screen_has(s, "Compaction was interrupted; nothing changed.")
+    });
+    assert!(!gate.released());
+    s.wait_for("queued input sent", |s| screen_has(s, "⏺ AFTER-CANCEL"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "Compacting conversation"), "{}", s.dump());
+    quit(&mut s);
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), COMPACT_TURNS + 2);
+    let after = bodies.last().unwrap();
+    assert!(after.to_string().contains("queued"), "{after}");
+    assert!(keeps_the_whole_conversation(after), "{after}");
+}
+
+fn has_session_id(text: &str) -> bool {
+    text.as_bytes().windows(24).any(|w| {
+        w.iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    })
+}
+
+fn piped_run(
+    provider: &MockProvider,
+    state: &std::path::Path,
+    home: &std::path::Path,
+    work: &std::path::Path,
+    extra: &[&str],
+    stdin: &[u8],
+) -> std::process::Output {
+    use std::io::Write;
+    let mut args = vec![
+        "--provider".to_string(),
+        "anthropic".to_string(),
+        "--base-url".to_string(),
+        provider.url.clone(),
+        "--model".to_string(),
+        "mock-model".to_string(),
+        "--api-key".to_string(),
+        "test-key".to_string(),
+        "--state-dir".to_string(),
+        state.display().to_string(),
+    ];
+    args.extend(extra.iter().map(|a| a.to_string()));
+    let mut child = std::process::Command::new(BIN)
+        .args(&args)
+        .env_clear()
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .envs(kernel_support::bundle_tools_env())
+        .current_dir(work)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("write");
+    child.wait_with_output().expect("run")
+}
+
+#[test]
+fn a_bare_resume_without_a_terminal_resumes_the_latest_session_and_names_it_without_an_id() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Text("older reply".into()),
+        Step::Text("latest reply".into()),
+        Step::Text("resumed reply".into()),
+        Step::Text("titled reply".into()),
+    ]);
+    let older = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &[],
+        b"older notes\n",
+    );
+    assert!(older.status.success(), "{older:?}");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let latest = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &[],
+        b"fix the build\n",
+    );
+    assert!(latest.status.success(), "{latest:?}");
+
+    let resumed = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume"],
+        b"and now?\n",
+    );
+    let stderr = String::from_utf8_lossy(&resumed.stderr);
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(resumed.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("Resuming: fix the build\n"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    assert!(!has_session_id(&stdout), "{stdout}");
+    assert!(stdout.contains("resumed reply"), "{stdout}");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 3, "{stdout}{stderr}");
+    let texts = kernel_support::user_texts(&bodies[2]);
+    assert!(texts.iter().any(|t| t == "fix the build"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t == "older notes"), "{texts:#?}");
+
+    let titled = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume", "older notes"],
+        b"back to it\n",
+    );
+    let stderr = String::from_utf8_lossy(&titled.stderr);
+    assert!(titled.status.success(), "{stderr}");
+    assert!(stderr.contains("Resuming: older notes\n"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 4, "{stderr}");
+    let texts = kernel_support::user_texts(&bodies[3]);
+    assert!(texts.iter().any(|t| t == "older notes"), "{texts:#?}");
+}
+
+#[test]
+fn a_bare_resume_without_a_terminal_in_an_empty_directory_fails_without_an_id() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("never".into())]);
+    let out = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume"],
+        b"hi\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(
+        stderr,
+        "error: --resume: no saved sessions in this directory.\n"
+    );
+    assert!(provider.bodies().is_empty());
+}
+
+fn metask_spawn(provider: &MockProvider, state: &std::path::Path) -> Spawn<'static> {
+    let mut spec = kernel_spawn(provider, state, None);
+    let at = |spec: &Spawn<'static>, flag: &str| {
+        spec.args
+            .iter()
+            .position(|a| a == flag)
+            .expect("flag in kernel_spawn")
+            + 1
+    };
+    let provider_at = at(&spec, "--provider");
+    spec.args[provider_at] = "metask".to_string();
+    let model_at = at(&spec, "--model");
+    spec.args[model_at] = "claude-sonnet-4-6".to_string();
+    spec
+}
+
+fn is_title_request(body: &serde_json::Value) -> bool {
+    body["tools"].as_array().is_none_or(|t| t.is_empty()) && body["max_tokens"].as_u64() == Some(64)
+}
+
+fn first_turn_then_second(s: &mut Session, first_reply: &str, second_reply: &str) {
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(s, "please investigate the build failure in CI");
+    s.wait_for("first reply", |s| {
+        screen_has(s, &format!("⏺ {first_reply}"))
+    });
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    type_line(s, "and the second step");
+    s.wait_for("second reply", |s| {
+        screen_has(s, &format!("⏺ {second_reply}"))
+    });
+    s.wait_for("second turn ended", |s| s.status().contains("input"));
+}
+
+#[test]
+fn a_new_interactive_session_asks_once_for_an_auto_title_and_the_window_title_shows_it() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("排查构建失败".into()),
+        Step::Text("second reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut s = Session::start(metask_spawn(&provider, state.path()), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "please investigate the build failure in CI");
+    s.wait_for("first reply", |s| screen_has(s, "⏺ first reply"));
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    s.wait_for("auto title in the window title", |s| {
+        s.count("\x1b]0;排查构建失败 · metacodes\x07".as_bytes()) == 1
+    });
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{}", s.dump());
+    assert!(!is_title_request(&bodies[0]), "{}", bodies[0]);
+    assert!(is_title_request(&bodies[1]), "{}", bodies[1]);
+
+    type_line(&mut s, "and the second step");
+    s.wait_for("second reply", |s| screen_has(s, "⏺ second reply"));
+    s.wait_for("second turn ended", |s| s.status().contains("input"));
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 3, "{}", s.dump());
+    assert!(!is_title_request(&bodies[2]), "{}", bodies[2]);
+    quit(&mut s);
+}
+
+#[test]
+fn auto_title_false_in_config_json_keeps_the_session_to_its_own_requests() {
+    let state = tempfile::tempdir().expect("state");
+    std::fs::write(state.path().join("config.json"), "{\"auto_title\":false}\n")
+        .expect("config.json");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("second reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut s = Session::start(metask_spawn(&provider, state.path()), dir);
+    first_turn_then_second(&mut s, "first reply", "second reply");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{}", s.dump());
+    assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
+    let texts = kernel_support::user_texts(&bodies[1]);
+    assert!(
+        texts.iter().any(|t| t == "and the second step"),
+        "{texts:#?}"
+    );
+    quit(&mut s);
+}
+
+#[test]
+fn metacodes_auto_title_0_keeps_the_session_to_its_own_requests() {
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("second reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut spec = metask_spawn(&provider, state.path());
+    spec.env
+        .push(("METACODES_AUTO_TITLE".to_string(), "0".to_string()));
+    let mut s = Session::start(spec, dir);
+    first_turn_then_second(&mut s, "first reply", "second reply");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2, "{}", s.dump());
+    assert!(bodies.iter().all(|b| !is_title_request(b)), "{bodies:#?}");
+    quit(&mut s);
+}
+
+#[test]
+fn a_bare_resume_in_a_terminal_lists_the_real_saved_sessions_and_enter_resumes_the_latest() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("older reply".into()),
+        Step::Text("latest reply".into()),
+        Step::Text("resumed reply".into()),
+    ]);
+    let mut dir = tempfile::tempdir().expect("workspace");
+    for prompt in ["older notes", "fix the build"] {
+        let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+        s.wait_for("first frame", |s| s.status().contains("input"));
+        type_line(&mut s, prompt);
+        s.wait_for("run ended", |s| {
+            s.status().contains("input") && !provider.bodies().is_empty()
+        });
+        s.wait_for("answer", |s| {
+            screen_has(s, "⏺ older reply") || screen_has(s, "⏺ latest reply")
+        });
+        dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+        quit(&mut s);
+    }
+    assert_eq!(provider.bodies().len(), 2);
+
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    spec.args.push("--resume".to_string());
+    let mut s = Session::start(spec, dir);
+    s.wait_for("picker at startup", |s| screen_has(s, "Resume a session"));
+    s.wait_for("latest row highlighted", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains('❯') && l.contains("fix the build"))
+    });
+    assert!(screen_has(&s, "older notes"), "{}", s.dump());
+    assert!(
+        !s.lines().iter().any(|l| l
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|tok| tok.len() == 24)),
+        "{}",
+        s.dump()
+    );
+    s.send(ENTER);
+    s.wait_for("picker closed", |s| !screen_has(s, "Resume a session"));
+    s.wait_for("resumed history", |s| screen_has(s, "⏺ latest reply"));
+    type_line(&mut s, "and now?");
+    s.wait_for("answer", |s| screen_has(s, "⏺ resumed reply"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+    let texts = kernel_support::user_texts(&provider.bodies()[2]);
+    assert!(texts.iter().any(|t| t == "fix the build"), "{texts:#?}");
+    assert!(!texts.iter().any(|t| t == "older notes"), "{texts:#?}");
+}
+
+fn metask_resume_spawn(
+    provider: &MockProvider,
+    state: &std::path::Path,
+    title: &str,
+) -> Spawn<'static> {
+    let mut spec = metask_spawn(provider, state);
+    spec.args.push(format!("--resume={title}"));
+    spec
+}
+
+#[test]
+fn a_resumed_session_without_a_title_asks_once_after_its_next_turn_and_a_titled_one_never_does() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let provider = MockProvider::start(vec![
+        Step::Text("first reply".into()),
+        Step::Text("second reply".into()),
+        Step::Text("构建失败排查".into()),
+        Step::Text("third reply".into()),
+    ]);
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut spec = metask_spawn(&provider, state.path());
+    spec.env
+        .push(("METACODES_AUTO_TITLE".to_string(), "0".to_string()));
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "please investigate the build failure in CI");
+    s.wait_for("first reply", |s| screen_has(s, "⏺ first reply"));
+    s.wait_for("first turn ended", |s| s.status().contains("input"));
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    quit(&mut s);
+    assert_eq!(provider.bodies().len(), 1);
+
+    let mut s = Session::start(
+        metask_resume_spawn(
+            &provider,
+            state.path(),
+            "please investigate the build failure in CI",
+        ),
+        dir,
+    );
+    s.wait_for("resumed", |s| screen_has(s, "⏺ first reply"));
+    type_line(&mut s, "and the second step");
+    s.wait_for("second reply", |s| screen_has(s, "⏺ second reply"));
+    s.wait_for("auto title in the window title", |s| {
+        s.count("\x1b]0;构建失败排查 · metacodes\x07".as_bytes()) == 1
+    });
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 3, "{}", s.dump());
+    assert!(is_title_request(&bodies[2]), "{}", bodies[2]);
+    let excerpt = bodies[2].to_string();
+    assert!(
+        excerpt.contains("please investigate the build failure in CI"),
+        "{excerpt}"
+    );
+    assert!(!excerpt.contains("and the second step"), "{excerpt}");
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    quit(&mut s);
+
+    let mut s = Session::start(
+        metask_resume_spawn(&provider, state.path(), "构建失败排查"),
+        dir,
+    );
+    s.wait_for("resumed", |s| screen_has(s, "⏺ second reply"));
+    type_line(&mut s, "one more step");
+    s.wait_for("third reply", |s| screen_has(s, "⏺ third reply"));
+    s.wait_for("third turn ended", |s| s.status().contains("input"));
+    quit(&mut s);
+    let bodies = provider.bodies();
+    assert_eq!(
+        bodies.len(),
+        4,
+        "a titled resumed session asked for a title"
+    );
+    assert!(!is_title_request(&bodies[3]), "{}", bodies[3]);
+}
+
+#[test]
+fn a_resume_that_cannot_open_the_session_names_it_once_and_exits_1() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("first reply".into())]);
+    let first = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &[],
+        b"fix the build\n",
+    );
+    assert!(first.status.success(), "{first:?}");
+    let meta = files_named(state.path(), "meta.json")
+        .into_iter()
+        .next()
+        .expect("saved meta.json");
+    let text = std::fs::read_to_string(&meta).expect("read meta");
+    assert!(text.contains("\"format_version\":1"), "{text}");
+    std::fs::write(
+        &meta,
+        text.replace("\"format_version\":1", "\"format_version\":2"),
+    )
+    .expect("write meta");
+
+    let out = piped_run(
+        &provider,
+        state.path(),
+        home.path(),
+        work.path(),
+        &["--resume", "fix the build"],
+        b"again\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("error: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        line.starts_with("error: cannot resume session 'fix the build': "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("error: error:"), "{stderr}");
+    assert!(!has_session_id(&stderr), "{stderr}");
+    assert_eq!(provider.bodies().len(), 1);
 }

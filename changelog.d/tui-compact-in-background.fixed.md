@@ -1,0 +1,1 @@
+- `/compact` in `metacodes-tui` no longer freezes the screen while the summary is made: the line above the prompt reads `Compacting conversation…`, the prompt keeps taking input and sends it once compaction ends, and Esc cancels it with the conversation left as it was.

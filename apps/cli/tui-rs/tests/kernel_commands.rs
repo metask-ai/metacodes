@@ -116,8 +116,9 @@ fn compact_reports_an_outcome() {
             RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
         kernel.run_input("question").expect("run");
         ended(&mut inbox);
-        match kernel.call(&Call::Compact).expect("compact") {
-            Reply::Compact(report) => {
+        assert_eq!(kernel.call(&Call::Compact), Ok(Reply::Done));
+        match inbox.wait_for(|m| matches!(m, KernelMsg::Compacted(_))) {
+            KernelMsg::Compacted(Ok(report)) => {
                 assert!(report.before_tokens > 0, "{report:?}");
                 assert_eq!(report.outcome, CompactOutcome::NoChange, "{report:?}");
                 assert_eq!(report.messages, 2, "{report:?}");
@@ -136,6 +137,9 @@ fn compact_reports_an_outcome() {
 
 #[test]
 fn resume_switches_to_a_listed_session() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let provider = MockProvider::start(vec![
@@ -159,8 +163,40 @@ fn resume_switches_to_a_listed_session() {
         let list = sessions::parse(&json).expect("parse");
         assert_eq!(list.len(), 2, "{json}");
         assert!(list.iter().any(|e| e.session_id == old_id));
-        let found = sessions::find(&list, &old_id[..old_id.len() - 1]).expect("prefix");
-        assert_eq!(found.session_id, old_id);
+        assert!(
+            kernel
+                .call(&Call::ResolveSession {
+                    query: old_id[..old_id.len() - 1].to_string(),
+                    latest: false,
+                    include_archived: false,
+                })
+                .is_err()
+        );
+        let Reply::Json(resolved_json) = kernel
+            .call(&Call::ResolveSession {
+                query: "old question".into(),
+                latest: false,
+                include_archived: false,
+            })
+            .expect("resolve by title")
+        else {
+            panic!()
+        };
+        let resolved: sessions::SessionEntry =
+            serde_json::from_str(&resolved_json).expect("resolved entry");
+        assert_eq!(resolved.session_id, old_id);
+        let Reply::Json(by_id_json) = kernel
+            .call(&Call::ResolveSession {
+                query: old_id.clone(),
+                latest: false,
+                include_archived: false,
+            })
+            .expect("resolve by full id")
+        else {
+            panic!()
+        };
+        let by_id: sessions::SessionEntry = serde_json::from_str(&by_id_json).expect("by id");
+        assert_eq!(by_id.session_id, old_id);
 
         let Reply::Messages(messages) = kernel.call(&Call::Resume(old_id.clone())).expect("resume")
         else {

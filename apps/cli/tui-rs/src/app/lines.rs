@@ -507,6 +507,16 @@ impl<'a, K: Kernel> LineMode<'a, K> {
                 return pending.quit;
             }
             let fx = match recv(WAIT) {
+                Recv::Msg(KernelMsg::LeanWait(true)) => {
+                    self.state
+                        .transcript
+                        .push(CellKind::Notice, super::LEAN_WAIT_VERB);
+                    dispatch(
+                        self.state,
+                        Event::Kernel(KernelMsg::LeanWait(true)),
+                        Instant::now(),
+                    )
+                }
                 Recv::Msg(msg) => dispatch(self.state, Event::Kernel(msg), Instant::now()),
                 Recv::Timeout => dispatch(self.state, Event::Tick, Instant::now()),
                 Recv::Interrupted => vec![super::Effect::Abort],

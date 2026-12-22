@@ -9,6 +9,7 @@ use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -40,6 +41,58 @@ pub enum Step {
     Cut(String),
     Thinking(String, String),
     After(std::time::Duration, Box<Step>),
+    Gated(Gate, Box<Step>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Gate(Arc<(Mutex<GateState>, Condvar)>);
+
+#[derive(Debug, Default)]
+struct GateState {
+    arrived: bool,
+    open: bool,
+    released: bool,
+}
+
+impl Gate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open(&self) {
+        let (state, changed) = &*self.0;
+        state.lock().unwrap().open = true;
+        changed.notify_all();
+    }
+
+    pub fn released(&self) -> bool {
+        self.0.0.lock().unwrap().released
+    }
+
+    pub fn wait_arrived(&self) {
+        let (state, changed) = &*self.0;
+        let guard = state.lock().unwrap();
+        let (_guard, waited) = changed
+            .wait_timeout_while(guard, TIMEOUT, |s| !s.arrived)
+            .unwrap();
+        assert!(!waited.timed_out(), "no request reached the gate");
+    }
+
+    fn pass(&self, stop: &AtomicBool) {
+        let (state, changed) = &*self.0;
+        let mut guard = state.lock().unwrap();
+        guard.arrived = true;
+        changed.notify_all();
+        let deadline = Instant::now() + TIMEOUT;
+        while !guard.open && !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+            guard = changed
+                .wait_timeout(guard, Duration::from_millis(20))
+                .unwrap()
+                .0;
+        }
+        guard.released = true;
+        changed.notify_all();
+    }
 }
 
 pub struct MockProvider {
@@ -143,10 +196,14 @@ fn serve(
                 std::thread::sleep(delay);
                 *step
             }
+            Step::Gated(gate, step) => {
+                gate.pass(&stop);
+                *step
+            }
             step => step,
         };
         match step {
-            Step::After(..) => {}
+            Step::After(..) | Step::Gated(..) => {}
             Step::Usage(input, text) => {
                 write_sse(&mut writer, &usage_text_events(index, input, &text));
             }
@@ -679,8 +736,8 @@ pub fn skill_constraints() -> serde_json::Value {
 
 pub fn macro_constraints() -> serde_json::Value {
     serde_json::json!({
-        "journal": false,
-        "project_rules": false,
+        "journal": true,
+        "project_rules": true,
         "policy": { "stall_gate": null },
     })
 }

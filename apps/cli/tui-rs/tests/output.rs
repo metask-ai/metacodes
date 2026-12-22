@@ -775,24 +775,123 @@ fn terminal_title_truncation_keeps_zwj_emoji_intact() {
 
 #[test]
 fn resume_hint_matches_the_zig_exit_lines() {
-    use metacodes_tui::app::run::resume_hint;
-    let id = "019a2b3c4d5e6f7a8b9c0d1e";
+    use metacodes_tui::app::run::HintShell;
+    use metacodes_tui::app::run::resume_hint_for;
+    let label = "fix the build";
     assert_eq!(
-        resume_hint(id, None, None, true),
-        "\n\x1b[2mResume this session with:\x1b[0m\n\x1b[2mmetacodes --resume 019a2b3c4d5e6f7a8b9c0d1e\x1b[0m\n"
+        resume_hint_for(HintShell::Posix, label, None, None, true),
+        "\n\x1b[2mResume this session with:\x1b[0m\n\x1b[2mmetacodes --resume 'fix the build'\x1b[0m\n"
     );
     assert_eq!(
-        resume_hint(id, Some("/srv/state"), None, false),
-        "\nResume this session with:\nmetacodes --state-dir /srv/state --resume 019a2b3c4d5e6f7a8b9c0d1e\n"
+        resume_hint_for(HintShell::Posix, label, Some("/srv/state"), None, false),
+        "\nResume this session with:\nmetacodes --state-dir /srv/state --resume 'fix the build'\n"
     );
     assert_eq!(
-        resume_hint(id, Some("/srv/state"), Some("/srv/shared sessions"), false),
-        "\nResume this session with:\nmetacodes --state-dir /srv/state --sessions-dir '/srv/shared sessions' --resume 019a2b3c4d5e6f7a8b9c0d1e\n"
+        resume_hint_for(
+            HintShell::Posix,
+            "it's broken · 12-19 16:56",
+            Some("/srv/state"),
+            Some("/srv/shared sessions"),
+            false,
+        ),
+        "\nResume this session with:\nmetacodes --state-dir /srv/state --sessions-dir '/srv/shared sessions' --resume 'it'\\''s broken · 12-19 16:56'\n"
     );
     assert_eq!(
-        resume_hint(id, Some("/home/a b/it's $HOME"), None, false),
-        "\nResume this session with:\nmetacodes --state-dir '/home/a b/it'\\''s $HOME' --resume 019a2b3c4d5e6f7a8b9c0d1e\n"
+        resume_hint_for(HintShell::Posix, "-leading-dash", None, None, false),
+        "\nResume this session with:\nmetacodes --resume='-leading-dash'\n"
     );
+    assert_eq!(
+        resume_hint_for(
+            HintShell::Posix,
+            "",
+            Some("/home/a b/it's $HOME"),
+            None,
+            false
+        ),
+        "\nResume this session with:\nmetacodes --state-dir '/home/a b/it'\\''s $HOME' --resume\n"
+    );
+    assert_eq!(
+        resume_hint_for(HintShell::Windows, "it's broken", None, None, true),
+        "\n\x1b[2mResume this session with:\x1b[0m\n\x1b[2mmetacodes --resume \"it's broken\"\x1b[0m\n"
+    );
+    assert_eq!(
+        resume_hint_for(HintShell::Windows, "100% done", None, None, false),
+        format!(
+            "\nResume this session with:\nmetacodes --resume\n{}\n",
+            metacodes_tui::app::run::RESUME_FALLBACK_NOTE
+        )
+    );
+    assert_eq!(
+        resume_hint_for(HintShell::Windows, "x", Some("C:\\a%b c"), None, false),
+        ""
+    );
+    for curly in ["say \u{201C}hi\u{201D}", "low \u{201E}quote"] {
+        assert_eq!(
+            resume_hint_for(HintShell::Windows, curly, None, None, false),
+            format!(
+                "\nResume this session with:\nmetacodes --resume\n{}\n",
+                metacodes_tui::app::run::RESUME_FALLBACK_NOTE
+            ),
+            "{curly}"
+        );
+        assert!(
+            resume_hint_for(HintShell::Posix, curly, None, None, false)
+                .contains(&format!("--resume '{curly}'")),
+            "{curly}"
+        );
+    }
+}
+
+#[test]
+fn resume_hint_quoting_matches_the_shared_vectors() {
+    use metacodes_tui::app::run::HintShell;
+    use metacodes_tui::app::run::RESUME_FALLBACK_NOTE;
+    use metacodes_tui::app::run::resume_command;
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        platform: String,
+        label: String,
+        state_dir: Option<String>,
+        sessions_dir: Option<String>,
+        command: Option<String>,
+        fallback: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Vectors {
+        fallback_note: String,
+        cases: Vec<Case>,
+    }
+    let raw = include_str!("../../../../tests/fixtures/resume_hint_quote_vectors.json");
+    let vectors: Vectors = serde_json::from_str(raw).expect("parse resume hint vectors");
+    assert_eq!(vectors.fallback_note, RESUME_FALLBACK_NOTE);
+    assert!(vectors.cases.iter().any(|c| c.platform == "posix"));
+    assert!(vectors.cases.iter().any(|c| c.platform == "windows"));
+    for case in vectors.cases {
+        let shell = match case.platform.as_str() {
+            "posix" => HintShell::Posix,
+            "windows" => HintShell::Windows,
+            other => panic!("unknown platform {other} in {}", case.name),
+        };
+        let got = resume_command(
+            shell,
+            &case.label,
+            case.state_dir.as_deref(),
+            case.sessions_dir.as_deref(),
+        );
+        assert_eq!(
+            got.as_ref().map(|r| r.command.as_str()),
+            case.command.as_deref(),
+            "vector {}",
+            case.name
+        );
+        assert_eq!(
+            got.is_some_and(|r| r.fallback),
+            case.fallback,
+            "vector {}",
+            case.name
+        );
+    }
 }
 
 fn body(name: &str, input: &str, content: &str, is_error: bool, o: tool_card::Opts) -> String {

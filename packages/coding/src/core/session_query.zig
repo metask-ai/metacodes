@@ -3,12 +3,18 @@ const platform_timezone = @import("platform").timezone;
 const pfs = @import("platform").fs;
 const util_time = @import("metacodes-base").util.time;
 const transcript = @import("transcript.zig");
+const session_autotitle = @import("session_autotitle.zig");
 
 const SessionId = transcript.SessionId;
 
 pub const MAX_AMBIGUOUS_CANDIDATES: usize = 20;
 pub const DISPLAY_SEPARATOR: []const u8 = " \xc2\xb7 ";
+pub const untitled_session_label: []const u8 = "(untitled session)";
 const MIDDLE_DOT_UTF8: []const u8 = "\xc2\xb7";
+
+pub fn displayLabelOrUntitled(label: []const u8) []const u8 {
+    return if (label.len > 0) label else untitled_session_label;
+}
 
 pub const TitleSource = enum {
     user,
@@ -93,49 +99,17 @@ pub fn localDateTime(unix_seconds: i64, offset_minutes: i32) LocalDateTime {
     };
 }
 
+pub fn sanitizeTerminalDisplay(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    return session_autotitle.stripTerminalUnsafe(allocator, text);
+}
+
 pub fn normalizeText(allocator: std.mem.Allocator, input: []const u8) error{OutOfMemory}![]u8 {
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    var pending_space = false;
-    var i: usize = 0;
-    while (i < input.len) {
-        const b = input[i];
-        if (b < 0x80) {
-            i += 1;
-            if (b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0b or b == 0x0c) {
-                if (out.items.len > 0) pending_space = true;
-                continue;
-            }
-            if (b < 0x20 or b == 0x7f) continue;
-            if (pending_space) {
-                try out.append(allocator, ' ');
-                pending_space = false;
-            }
-            try out.append(allocator, std.ascii.toLower(b));
-            continue;
-        }
-        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
-            i += 1;
-            continue;
-        };
-        if (i + seq_len > input.len) {
-            i += 1;
-            continue;
-        }
-        const slice = input[i .. i + seq_len];
-        const cp = std.unicode.utf8Decode(slice) catch {
-            i += 1;
-            continue;
-        };
-        i += seq_len;
-        if (cp >= 0x80 and cp <= 0x9f) continue;
-        if (pending_space) {
-            try out.append(allocator, ' ');
-            pending_space = false;
-        }
-        try out.appendSlice(allocator, slice);
+    const clean = try sanitizeTerminalDisplay(allocator, input);
+    errdefer allocator.free(clean);
+    for (clean) |*b| {
+        if (b.* < 0x80) b.* = std.ascii.toLower(b.*);
     }
-    return out.toOwnedSlice(allocator);
+    return clean;
 }
 
 pub const DisplayLabelInfo = struct {
@@ -161,6 +135,8 @@ const PreparedItem = struct {
     effective_title: []const u8,
     title_source: TitleSource,
     norm_title: []const u8,
+    norm_title_guess: []const u8 = "",
+    norm_auto_title: []const u8 = "",
     source: []const u8,
     created_at_ms: i64,
     local_dt: LocalDateTime,
@@ -185,7 +161,11 @@ fn buildPreparedItems(
     for (entries, 0..) |entry, idx| {
         if (!include_archived and entry.archived) continue;
         const eff = entryEffectiveTitle(entry);
-        const norm_title = try normalizeText(arena, eff.text);
+        const clean_title = try sanitizeTerminalDisplay(arena, eff.text);
+        const norm_title = try normalizeText(arena, clean_title);
+        const raw_guess = if (entry.title_guess.len > 0) entry.title_guess else entry.title;
+        const norm_guess = if (eff.source != .guess and raw_guess.len > 0) try normalizeText(arena, raw_guess) else "";
+        const norm_auto = if (eff.source == .user and entry.auto_title.len > 0) try normalizeText(arena, entry.auto_title) else "";
         const src = effectiveSource(entry.creator_product, entry.writer_product);
         const created_ms = effectiveCreatedAtMs(entry);
         const created_s = @divFloor(created_ms, 1000);
@@ -194,9 +174,11 @@ fn buildPreparedItems(
         try items.append(arena, .{
             .entry_index = idx,
             .entry = entry,
-            .effective_title = eff.text,
+            .effective_title = clean_title,
             .title_source = eff.source,
             .norm_title = norm_title,
+            .norm_title_guess = norm_guess,
+            .norm_auto_title = norm_auto,
             .source = src,
             .created_at_ms = created_ms,
             .local_dt = dt,
@@ -244,18 +226,10 @@ fn buildPreparedItems(
         }
 
         for (indices.items) |idx| {
-            const dt = items.items[idx].local_dt;
-            const year_u: u32 = @intCast(@max(0, dt.year));
-            const suffix = if (needs_year and needs_seconds)
-                try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute, dt.second })
-            else if (needs_year)
-                try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute })
-            else if (needs_seconds)
-                try std.fmt.allocPrint(arena, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute, dt.second })
-            else
-                try std.fmt.allocPrint(arena, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute });
+            const suffix = try formatTimeSuffix(arena, items.items[idx].local_dt, needs_year, needs_seconds);
 
-            const label = try std.fmt.allocPrint(arena, "{s}" ++ DISPLAY_SEPARATOR ++ "{s}", .{ items.items[idx].effective_title, suffix });
+            const base = if (items.items[idx].effective_title.len > 0) items.items[idx].effective_title else untitled_session_label;
+            const label = try std.fmt.allocPrint(arena, "{s}" ++ DISPLAY_SEPARATOR ++ "{s}", .{ base, suffix });
             const norm_label = try normalizeText(arena, label);
             const norm_space = if (items.items[idx].norm_title.len > 0)
                 try std.fmt.allocPrint(arena, "{s} {s}", .{ items.items[idx].norm_title, suffix })
@@ -271,6 +245,18 @@ fn buildPreparedItems(
     }
 
     return items.toOwnedSlice(arena);
+}
+
+pub fn formatTimeSuffix(allocator: std.mem.Allocator, dt: LocalDateTime, with_year: bool, with_seconds: bool) error{OutOfMemory}![]u8 {
+    const year_u: u32 = @intCast(@max(0, dt.year));
+    return if (with_year and with_seconds)
+        std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute, dt.second })
+    else if (with_year)
+        std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute })
+    else if (with_seconds)
+        std.fmt.allocPrint(allocator, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute, dt.second })
+    else
+        std.fmt.allocPrint(allocator, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute });
 }
 
 pub fn computeDisplayLabels(
@@ -439,6 +425,33 @@ fn collectExactMatches(
     return matches.toOwnedSlice(arena);
 }
 
+fn collectHistoricalExactMatches(
+    arena: std.mem.Allocator,
+    prepared: []const PreparedItem,
+    q_norm: []const u8,
+    source_filter: ?[]const u8,
+) error{OutOfMemory}![]MatchedPrepared {
+    var matches = std.ArrayList(MatchedPrepared).empty;
+    if (q_norm.len == 0) return matches.toOwnedSlice(arena);
+
+    var seen_ids = std.StringHashMap(void).init(arena);
+    for (prepared) |item| {
+        if (source_filter) |src| {
+            if (!std.mem.eql(u8, item.source, src)) continue;
+        }
+        const guess_match = item.norm_title_guess.len > 0 and std.mem.eql(u8, item.norm_title_guess, q_norm);
+        const auto_match = item.norm_auto_title.len > 0 and std.mem.eql(u8, item.norm_auto_title, q_norm);
+        if (!guess_match and !auto_match) continue;
+        const gop = try seen_ids.getOrPut(item.entry.id);
+        if (gop.found_existing) continue;
+        try matches.append(arena, .{
+            .item = item,
+            .reason = .raw_title,
+        });
+    }
+    return matches.toOwnedSlice(arena);
+}
+
 fn isKnownSourceQualifier(prepared: []const PreparedItem, candidate: []const u8) bool {
     if (candidate.len == 0) return false;
     if (std.mem.eql(u8, candidate, "metacodes") or std.mem.eql(u8, candidate, "metawork")) return true;
@@ -583,11 +596,25 @@ pub fn resolve(
         return buildResolveOutcome(allocator, direct_matches, prepared.len);
     }
 
-    if (splitSourceQualifier(prepared, q)) |split| {
+    const source_split = splitSourceQualifier(prepared, q);
+    if (source_split) |split| {
         const base_norm = try normalizeText(arena, split.base_query);
         const scoped_matches = try collectExactMatches(arena, prepared, base_norm, split.source);
         if (scoped_matches.len > 0) {
             return buildResolveOutcome(allocator, scoped_matches, prepared.len);
+        }
+    }
+
+    const historical_direct = try collectHistoricalExactMatches(arena, prepared, q_norm, null);
+    if (historical_direct.len > 0) {
+        return buildResolveOutcome(allocator, historical_direct, prepared.len);
+    }
+
+    if (source_split) |split| {
+        const base_norm = try normalizeText(arena, split.base_query);
+        const historical_scoped = try collectHistoricalExactMatches(arena, prepared, base_norm, split.source);
+        if (historical_scoped.len > 0) {
+            return buildResolveOutcome(allocator, historical_scoped, prepared.len);
         }
     }
 
@@ -627,24 +654,38 @@ pub fn formatResolveError(
         .one => return null,
         .empty_query => return try allocator.dupe(u8, "error: --resume: query must not be empty"),
         .no_sessions => return try allocator.dupe(u8, "error: --resume: no saved sessions in this directory."),
-        .not_found => |nf| return try std.fmt.allocPrint(
-            allocator,
-            "error: --resume: no session matching '{s}' ({d} sessions in this directory). Run --resume in a terminal to pick one.",
-            .{ query, nf.total },
-        ),
+        .not_found => |nf| {
+            const clean_query = try sanitizeTerminalDisplay(allocator, query);
+            defer allocator.free(clean_query);
+            return try std.fmt.allocPrint(
+                allocator,
+                "error: --resume: no session matching '{s}' ({d} sessions in this directory). Run --resume in a terminal to pick one.",
+                .{ clean_query, nf.total },
+            );
+        },
         .ambiguous => |amb| {
+            const clean_query = try sanitizeTerminalDisplay(allocator, query);
+            defer allocator.free(clean_query);
             var aw: std.Io.Writer.Allocating = .init(allocator);
             errdefer aw.deinit();
             const w = &aw.writer;
-            w.print("error: --resume: {d} sessions match '{s}':\n", .{ amb.total_matches, query }) catch return error.OutOfMemory;
+            w.print("error: --resume: {d} sessions match '{s}':\n", .{ amb.total_matches, clean_query }) catch return error.OutOfMemory;
             const mixed_reason = hasMixedReasonCollision(amb.candidates);
+            var all_same_second = amb.candidates.len > 0;
             for (amb.candidates) |cand| {
+                const shares_second = candidateSharesSecond(amb.candidates, cand);
+                if (!shares_second) all_same_second = false;
+                const clean_label = try sanitizeTerminalDisplay(allocator, cand.display_label);
+                defer allocator.free(clean_label);
+                const shown_label = displayLabelOrUntitled(clean_label);
                 w.writeAll("  ") catch return error.OutOfMemory;
-                w.writeAll(cand.display_label) catch return error.OutOfMemory;
+                w.writeAll(shown_label) catch return error.OutOfMemory;
                 if (amb.cross_source) {
-                    w.print(" [{s}]", .{cand.source}) catch return error.OutOfMemory;
+                    const clean_source = try sanitizeTerminalDisplay(allocator, cand.source);
+                    defer allocator.free(clean_source);
+                    w.print(" [{s}]", .{clean_source}) catch return error.OutOfMemory;
                 }
-                if (candidateSharesSecond(amb.candidates, cand)) {
+                if (shares_second) {
                     w.writeAll(" (same second \xe2\x80\x94 run /resume to pick or rename one)") catch return error.OutOfMemory;
                 } else if (mixed_reason) {
                     if (cand.match_reason == .raw_title) {
@@ -658,14 +699,27 @@ pub fn formatResolveError(
             if (amb.truncated_count > 0) {
                 w.print("  ... and {d} more\n", .{amb.truncated_count}) catch return error.OutOfMemory;
             }
-            w.writeAll("Copy one line above to --resume \"<line>\", or run /resume to pick or rename.") catch return error.OutOfMemory;
+            if (mixed_reason and amb.same_second_collision) {
+                w.writeAll("Some candidates share the same label; run `metacodes --resume` in a terminal to pick or rename one.") catch return error.OutOfMemory;
+            } else if (mixed_reason) {
+                w.writeAll("A raw session title collides with a timestamped label; run `metacodes --resume` in a terminal to pick or rename one.") catch return error.OutOfMemory;
+            } else if (amb.same_second_collision and all_same_second) {
+                w.writeAll("These sessions were created in the same second; run `metacodes --resume` in a terminal to pick or rename one.") catch return error.OutOfMemory;
+            } else if (amb.same_second_collision) {
+                w.writeAll("Copy an unambiguous line above to --resume \"<line>\", or run `metacodes --resume` in a terminal to pick or rename.") catch return error.OutOfMemory;
+            } else {
+                w.writeAll("Copy one line above to --resume \"<line>\", or run `metacodes --resume` in a terminal to pick or rename.") catch return error.OutOfMemory;
+            }
             return try aw.toOwnedSlice();
         },
     }
 }
 
 pub fn formatResumingNotice(allocator: std.mem.Allocator, display_label: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(allocator, "Resuming: {s}", .{display_label});
+    const clean = try sanitizeTerminalDisplay(allocator, display_label);
+    defer allocator.free(clean);
+    const shown = displayLabelOrUntitled(clean);
+    return std.fmt.allocPrint(allocator, "Resuming: {s}", .{shown});
 }
 
 pub const MatchMode = enum {
@@ -815,6 +869,46 @@ test "effectiveTitle priority user > auto > guess" {
     const t4 = effectiveTitle("", "", "");
     try std.testing.expectEqualStrings("", t4.text);
     try std.testing.expectEqual(TitleSource.guess, t4.source);
+}
+
+test "untitled sessions that collide get the untitled label before their time suffix" {
+    const a = std.testing.allocator;
+    const entries = [_]transcript.SessionListEntry{
+        .{ .id = "000001a25100000000000301", .path = "a", .title = "", .last_modified_ns = 1, .message_count = 1, .model = "m", .created_at_ms = 1797670567000, .creator_product = "metacodes" },
+        .{ .id = "000001a25100000000000302", .path = "b", .title = "", .last_modified_ns = 2, .message_count = 1, .model = "m", .created_at_ms = 1797674167000, .creator_product = "metacodes" },
+    };
+    const labels = try computeDisplayLabels(a, &entries, false, .{ .now_unix_seconds = 1797818400, .fixed_offset_minutes = 0 });
+    defer freeDisplayLabels(a, labels);
+    try std.testing.expectEqual(@as(usize, 2), labels.len);
+    for (labels) |label| {
+        try std.testing.expect(label.has_time_suffix);
+        try std.testing.expect(std.mem.startsWith(u8, label.display_label, untitled_session_label ++ DISPLAY_SEPARATOR));
+    }
+    try std.testing.expect(!std.mem.eql(u8, labels[0].display_label, labels[1].display_label));
+}
+
+test "colliding untitled sessions in the current year are labelled MM-DD HH:MM" {
+    const a = std.testing.allocator;
+    const entries = [_]transcript.SessionListEntry{
+        .{ .id = "000001a25100000000000311", .path = "a", .title = "", .last_modified_ns = 1, .message_count = 1, .model = "m", .created_at_ms = 1797670567000, .creator_product = "metacodes" },
+        .{ .id = "000001a25100000000000312", .path = "b", .title = "", .last_modified_ns = 2, .message_count = 1, .model = "m", .created_at_ms = 1797674167000, .creator_product = "metacodes" },
+    };
+    const labels = try computeDisplayLabels(a, &entries, false, .{ .now_unix_seconds = 1797818400, .fixed_offset_minutes = 0 });
+    defer freeDisplayLabels(a, labels);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 12-19 08:56", labels[0].display_label);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 12-19 09:56", labels[1].display_label);
+}
+
+test "colliding untitled sessions from another year are labelled YYYY-MM-DD HH:MM" {
+    const a = std.testing.allocator;
+    const entries = [_]transcript.SessionListEntry{
+        .{ .id = "000001a25100000000000321", .path = "a", .title = "", .last_modified_ns = 1, .message_count = 1, .model = "m", .created_at_ms = 1767225600000, .creator_product = "metacodes" },
+        .{ .id = "000001a25100000000000322", .path = "b", .title = "", .last_modified_ns = 2, .message_count = 1, .model = "m", .created_at_ms = 1797670567000, .creator_product = "metacodes" },
+    };
+    const labels = try computeDisplayLabels(a, &entries, false, .{ .now_unix_seconds = 1830297600, .fixed_offset_minutes = 0 });
+    defer freeDisplayLabels(a, labels);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 2026-01-01 00:00", labels[0].display_label);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 2026-12-19 08:56", labels[1].display_label);
 }
 
 test "resume_resolve_vectors.json full suite" {
@@ -1226,5 +1320,477 @@ test "resume_resolve_vectors.json supplemental control-only empty_query vectors"
         const formatted = (try formatResolveError(a, query, res)).?;
         defer a.free(formatted);
         try std.testing.expect(std.mem.indexOf(u8, formatted, "query must not be empty") != null);
+    }
+}
+
+test "formatResolveError tailors guidance for normal, same-second, and mixed-reason collisions without IDs" {
+    const a = std.testing.allocator;
+    const tc: TimeContext = .{ .now_unix_seconds = 1_797_818_400, .fixed_offset_minutes = 480 };
+    const entries = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d8000000000001",
+            .path = "p1",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000002",
+            .path = "p2",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 290,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000003",
+            .path = "p3",
+            .title = "meeting \xc2\xb7 12-19 16:56",
+            .title_guess = "meeting \xc2\xb7 12-19 16:56",
+            .last_modified_ns = 250,
+            .created_at_ms = 1_797_728_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000004",
+            .path = "p4",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 240,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000005",
+            .path = "p5",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 230,
+            .created_at_ms = 1_797_671_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+
+    var same_sec = try resolve(a, &entries, .{ .query = "deploy \xc2\xb7 12-21 00:30:00", .time_context = tc });
+    defer same_sec.deinit(a);
+    const same_sec_msg = (try formatResolveError(a, "deploy \xc2\xb7 12-21 00:30:00", same_sec)).?;
+    defer a.free(same_sec_msg);
+    try std.testing.expect(std.mem.indexOf(u8, same_sec_msg, "same second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, same_sec_msg, "Copy one line above") == null);
+    try std.testing.expect(std.mem.indexOf(u8, same_sec_msg, "000001a287d8000000000001") == null);
+
+    var mixed = try resolve(a, &entries, .{ .query = "meeting \xc2\xb7 12-19 16:56", .time_context = tc });
+    defer mixed.deinit(a);
+    const mixed_msg = (try formatResolveError(a, "meeting \xc2\xb7 12-19 16:56", mixed)).?;
+    defer a.free(mixed_msg);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "(raw title)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "(timestamped)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "Copy one line above") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_msg, "000001a287d8000000000003") == null);
+
+    var normal = try resolve(a, &entries, .{ .query = "meeting", .time_context = tc });
+    defer normal.deinit(a);
+    const normal_msg = (try formatResolveError(a, "meeting", normal)).?;
+    defer a.free(normal_msg);
+    try std.testing.expect(std.mem.indexOf(u8, normal_msg, "Copy one line above") != null);
+    try std.testing.expect(std.mem.indexOf(u8, normal_msg, "000001a287d8000000000004") == null);
+
+    const partial_entries = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d8000000000011",
+            .path = "pp1",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000012",
+            .path = "pp2",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 290,
+            .created_at_ms = 1_797_784_200_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000013",
+            .path = "pp3",
+            .title = "deploy",
+            .title_guess = "deploy",
+            .last_modified_ns = 280,
+            .created_at_ms = 1_797_784_500_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+    var partial_sec = try resolve(a, &partial_entries, .{ .query = "deploy", .time_context = tc });
+    defer partial_sec.deinit(a);
+    const partial_sec_msg = (try formatResolveError(a, "deploy", partial_sec)).?;
+    defer a.free(partial_sec_msg);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "Copy an unambiguous line above") != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "same second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "These sessions were created in the same second") == null);
+    try std.testing.expect(std.mem.indexOf(u8, partial_sec_msg, "000001a287d8000000000011") == null);
+
+    const mixed_sec_entries = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d8000000000021",
+            .path = "ms1",
+            .title = "meeting \xc2\xb7 12-19 16:56:00",
+            .title_guess = "meeting \xc2\xb7 12-19 16:56:00",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_728_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000022",
+            .path = "ms2",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 290,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d8000000000023",
+            .path = "ms3",
+            .title = "meeting",
+            .title_guess = "meeting",
+            .last_modified_ns = 280,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+    var mixed_sec = try resolve(a, &mixed_sec_entries, .{ .query = "meeting \xc2\xb7 12-19 16:56:00", .time_context = tc });
+    defer mixed_sec.deinit(a);
+    const mixed_sec_msg = (try formatResolveError(a, "meeting \xc2\xb7 12-19 16:56:00", mixed_sec)).?;
+    defer a.free(mixed_sec_msg);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "Some candidates share the same label") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "(raw title)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "same second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed_sec_msg, "000001a287d8000000000021") == null);
+}
+
+test "resolve replaces findSession: full 24-hex id and latest succeed while short prefixes, empty, unknown, and overlong queries fail" {
+    const a = std.testing.allocator;
+    const entry = struct {
+        fn of(id: []const u8, modified: i128) transcript.SessionListEntry {
+            return .{
+                .id = id,
+                .path = id,
+                .title = "",
+                .last_modified_ns = modified,
+                .message_count = 0,
+                .model = "",
+            };
+        }
+    }.of;
+    const entries = [_]transcript.SessionListEntry{
+        entry("019a2b3c4d5e6f7a8b9c0d1e", 300),
+        entry("019a2b3c4d5e000000000000", 200),
+        entry("0188ffffffffffffffffffff", 100),
+    };
+
+    var exact = try resolve(a, &entries, .{ .query = "0188ffffffffffffffffffff" });
+    defer exact.deinit(a);
+    try std.testing.expect(exact == .one);
+    try std.testing.expectEqualStrings("0188ffffffffffffffffffff", exact.one.entry.id);
+    try std.testing.expectEqual(MatchReason.session_id, exact.one.match_reason);
+
+    var short_shared = try resolve(a, &entries, .{ .query = "019a2b3c4d5e" });
+    defer short_shared.deinit(a);
+    try std.testing.expect(short_shared == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), short_shared.not_found.total);
+
+    var latest_res = try resolve(a, &entries, .{ .latest = true });
+    defer latest_res.deinit(a);
+    try std.testing.expect(latest_res == .one);
+    try std.testing.expectEqualStrings("019a2b3c4d5e6f7a8b9c0d1e", latest_res.one.entry.id);
+
+    var short_unique = try resolve(a, &entries, .{ .query = "019a2b3c4d5e0" });
+    defer short_unique.deinit(a);
+    try std.testing.expect(short_unique == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), short_unique.not_found.total);
+
+    var exact_mid = try resolve(a, &entries, .{ .query = "019a2b3c4d5e000000000000" });
+    defer exact_mid.deinit(a);
+    try std.testing.expect(exact_mid == .one);
+    try std.testing.expectEqualStrings("019a2b3c4d5e000000000000", exact_mid.one.entry.id);
+
+    var empty_res = try resolve(a, &entries, .{ .query = "" });
+    defer empty_res.deinit(a);
+    try std.testing.expect(empty_res == .empty_query);
+
+    var unknown_res = try resolve(a, &entries, .{ .query = "zzz" });
+    defer unknown_res.deinit(a);
+    try std.testing.expect(unknown_res == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), unknown_res.not_found.total);
+
+    var overlong_res = try resolve(a, &entries, .{ .query = "0188ffffffffffffffffffff0" });
+    defer overlong_res.deinit(a);
+    try std.testing.expect(overlong_res == .not_found);
+    try std.testing.expectEqual(@as(usize, 3), overlong_res.not_found.total);
+}
+
+test "B1 sanitizeTerminalDisplay matches terminal_title_sanitize_vectors.json across formatResumingNotice, formatResolveError, and resolve round-trip" {
+    const a = std.testing.allocator;
+    const bytes = try readFixtureBytes(a, "tests/fixtures/terminal_title_sanitize_vectors.json");
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const vectors = parsed.value.array.items;
+    try std.testing.expect(vectors.len >= 20);
+
+    const tc: TimeContext = .{ .now_unix_seconds = 1_797_818_400, .fixed_offset_minutes = 480 };
+
+    for (vectors) |vec_v| {
+        const obj = vec_v.object;
+        const input = obj.get("input").?.string;
+        const expected = obj.get("expected").?.string;
+
+        const clean = try sanitizeTerminalDisplay(a, input);
+        defer a.free(clean);
+        try std.testing.expectEqualStrings(expected, clean);
+
+        const notice = try formatResumingNotice(a, input);
+        defer a.free(notice);
+        const want_notice = try std.fmt.allocPrint(a, "Resuming: {s}", .{if (expected.len > 0) expected else "(untitled session)"});
+        defer a.free(want_notice);
+        try std.testing.expectEqualStrings(want_notice, notice);
+        try std.testing.expect(std.mem.indexOfScalar(u8, notice, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, notice, 0x07) == null);
+
+        const single = [_]transcript.SessionListEntry{.{
+            .id = "000001a287d8000000000099",
+            .path = "p99",
+            .title = input,
+            .title_guess = input,
+            .last_modified_ns = 500,
+            .created_at_ms = 1_797_728_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        }};
+        if (expected.len > 0) {
+            var rt = try resolve(a, &single, .{ .query = clean, .time_context = tc });
+            defer rt.deinit(a);
+            try std.testing.expect(rt == .one);
+            try std.testing.expectEqualStrings("000001a287d8000000000099", rt.one.entry.id);
+        }
+
+        const nf_msg = (try formatResolveError(a, input, .{ .not_found = .{ .total = 1 } })).?;
+        defer a.free(nf_msg);
+        try std.testing.expect(std.mem.indexOfScalar(u8, nf_msg, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, nf_msg, 0x07) == null);
+        try std.testing.expect(std.mem.indexOf(u8, nf_msg, expected) != null);
+    }
+
+    const colliding = [_]transcript.SessionListEntry{
+        .{
+            .id = "000001a287d80000000000a1",
+            .path = "pa1",
+            .title = "ok\x1b]0;pwned payload",
+            .title_guess = "ok\x1b]0;pwned payload",
+            .last_modified_ns = 400,
+            .created_at_ms = 1_797_670_560_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+        .{
+            .id = "000001a287d80000000000a2",
+            .path = "pa2",
+            .title = "ok\x1b[2J",
+            .title_guess = "ok\x1b[2J",
+            .last_modified_ns = 300,
+            .created_at_ms = 1_797_671_400_000,
+            .message_count = 1,
+            .model = "m",
+            .creator_product = "metacodes",
+            .writer_product = "metacodes",
+        },
+    };
+    var amb = try resolve(a, &colliding, .{ .query = "ok\x1b]0;pwn\x07", .time_context = tc });
+    defer amb.deinit(a);
+    try std.testing.expect(amb == .ambiguous);
+    const amb_msg = (try formatResolveError(a, "ok\x1b]0;pwn\x07", amb)).?;
+    defer a.free(amb_msg);
+    try std.testing.expect(std.mem.indexOfScalar(u8, amb_msg, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, amb_msg, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_msg, "ok \xc2\xb7 12-19 16:56") != null);
+    try std.testing.expect(std.mem.indexOf(u8, amb_msg, "ok \xc2\xb7 12-19 17:10") != null);
+
+    var rt_colliding = try resolve(a, &colliding, .{ .query = "ok \xc2\xb7 12-19 16:56", .time_context = tc });
+    defer rt_colliding.deinit(a);
+    try std.testing.expect(rt_colliding == .one);
+    try std.testing.expectEqualStrings("000001a287d80000000000a1", rt_colliding.one.entry.id);
+
+    const raw_cand = [_]Candidate{
+        .{
+            .entry_index = 0,
+            .entry = colliding[0],
+            .display_label = "a\x1b]0;pwn\x07b",
+            .has_time_suffix = false,
+            .source = "meta\x1b[31mcodes",
+            .title_source = .guess,
+            .match_reason = .raw_title,
+        },
+        .{
+            .entry_index = 1,
+            .entry = colliding[1],
+            .display_label = "\x1b]0;only-escape\x07",
+            .has_time_suffix = false,
+            .source = "metawork",
+            .title_source = .guess,
+            .match_reason = .raw_title,
+        },
+    };
+    const manual_msg = (try formatResolveError(a, "a\x1b]0;q\x07b", .{ .ambiguous = .{
+        .candidates = @constCast(&raw_cand),
+        .cross_source = true,
+        .same_second_collision = false,
+        .total_matches = 2,
+        .truncated_count = 0,
+        .total_sessions = 2,
+    } })).?;
+    defer a.free(manual_msg);
+    try std.testing.expect(std.mem.indexOfScalar(u8, manual_msg, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, manual_msg, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, manual_msg, "  ab [metacodes]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manual_msg, "  (untitled session) [metawork]\n") != null);
+}
+
+test "resume_resolve_vectors.json supplemental R1 two-tier exact matching vectors" {
+    const a = std.testing.allocator;
+    const bytes = try readFixtureBytes(a, "tests/fixtures/resume_resolve_vectors.json");
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const now_unix_s: i64 = @intCast(root.get("now_unix_s").?.integer);
+
+    const groups = root.get("supplemental_r1_two_tier_vectors").?.array.items;
+    try std.testing.expect(groups.len >= 4);
+
+    for (groups) |group_v| {
+        const gobj = group_v.object;
+        const tz_offset: i32 = @intCast(gobj.get("tz_offset_minutes").?.integer);
+        const dataset_arr = gobj.get("entries").?.array.items;
+        var entries = try a.alloc(transcript.SessionListEntry, dataset_arr.len);
+        defer a.free(entries);
+        var names = try a.alloc([]const u8, dataset_arr.len);
+        defer a.free(names);
+
+        for (dataset_arr, 0..) |ev, idx| {
+            const eo = ev.object;
+            names[idx] = eo.get("name").?.string;
+            const tg = eo.get("title_guess").?.string;
+            const at = eo.get("auto_title").?.string;
+            const ct = eo.get("custom_title").?.string;
+            const eff = effectiveTitle(ct, at, tg);
+            entries[idx] = .{
+                .id = eo.get("session_id").?.string,
+                .path = eo.get("session_id").?.string,
+                .title = eff.text,
+                .title_guess = tg,
+                .auto_title = at,
+                .custom_title = ct,
+                .created_at_ms = @intCast(eo.get("created_at_ms").?.integer),
+                .last_modified_ns = @as(i128, eo.get("updated_ns").?.integer),
+                .message_count = 1,
+                .model = "test-model",
+                .creator_product = eo.get("creator_product").?.string,
+                .writer_product = eo.get("writer_product").?.string,
+                .archived = eo.get("archived").?.bool,
+            };
+        }
+
+        for (gobj.get("checks").?.array.items) |cv| {
+            const co = cv.object;
+            const query = co.get("query").?.string;
+            const include_archived = if (co.get("include_archived")) |v| v.bool else false;
+            var res = try resolve(a, entries, .{
+                .query = query,
+                .include_archived = include_archived,
+                .time_context = .{
+                    .now_unix_seconds = now_unix_s,
+                    .fixed_offset_minutes = tz_offset,
+                },
+            });
+            defer res.deinit(a);
+
+            const want_kind = co.get("expect_kind").?.string;
+            if (std.mem.eql(u8, want_kind, "one")) {
+                try std.testing.expect(res == .one);
+                try std.testing.expectEqualStrings(co.get("expect_name").?.string, names[res.one.entry_index]);
+            } else if (std.mem.eql(u8, want_kind, "ambiguous")) {
+                try std.testing.expect(res == .ambiguous);
+                const want_names = co.get("expect_names").?.array.items;
+                try std.testing.expectEqual(want_names.len, res.ambiguous.candidates.len);
+                for (want_names, 0..) |wn, i| {
+                    try std.testing.expectEqualStrings(wn.string, names[res.ambiguous.candidates[i].entry_index]);
+                }
+                if (co.get("expect_cross_source")) |cs| {
+                    try std.testing.expectEqual(cs.bool, res.ambiguous.cross_source);
+                }
+                const formatted = (try formatResolveError(a, query, res)).?;
+                defer a.free(formatted);
+                for (entries) |e| {
+                    try std.testing.expect(std.mem.indexOf(u8, formatted, e.id) == null);
+                }
+                if (co.get("expect_error_contains")) |subs| {
+                    for (subs.array.items) |sub| {
+                        try std.testing.expect(std.mem.indexOf(u8, formatted, sub.string) != null);
+                    }
+                }
+            } else if (std.mem.eql(u8, want_kind, "not_found")) {
+                try std.testing.expect(res == .not_found);
+            } else if (std.mem.eql(u8, want_kind, "empty_query")) {
+                try std.testing.expect(res == .empty_query);
+            } else {
+                return error.InvalidVectorKind;
+            }
+        }
     }
 }

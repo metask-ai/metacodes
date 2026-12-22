@@ -117,12 +117,12 @@ To resume an old session that was not moved (still in `<prefix>/state`), run
 the following from the session's working directory.
 
 ```sh
-metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>
+metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume "<title>"
 ```
 
 On Windows, use the original `%LOCALAPPDATA%\Programs\metacodes\state`
 path with the same leading flag. Use the flag with an interactive start to find
-the ID with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
+the session with `/resume`. On macOS/Linux, `install.sh --uninstall` refuses to remove
 a prefix that still contains old state after switching to an outside root.
 Move the old directory outside the prefix first. An explicit install-time
 `--state-dir` is kept on subsequent upgrades, so rerunning the script with
@@ -194,23 +194,41 @@ HarnessMM and RSI have their own switches, `--harnessmm` and
 
 ## Session auto-title
 
-Interactive persisted sessions automatically generate a concise session title
-once after the first completed assistant turn and save it as `auto_title` in
-`meta.json`. Headless `-p`, subagents (`agent_depth > 0`), teammates/swarm
-members, and `TTY_SKIP_MODEL=1` never generate titles.
-
-In AgentCore ABI revision 37, Hosts opt in per session by setting
-`SessionCreateConfigV1.auto_title_code` to `METASK_AGENTCORE_AUTO_TITLE_ON` (1);
+A persisted session generates a concise session title only when its Host asks
+for one: in AgentCore ABI revision 37 the Host sets
+`SessionCreateConfigV1.auto_title_code` to `METASK_AGENTCORE_AUTO_TITLE_ON` (1).
 `METASK_AGENTCORE_AUTO_TITLE_DEFAULT` (0) and `OFF` (2) leave auto-title off.
-Even when a Host opts in with `ON` (1), user configuration remains authoritative.
+When the Host asks with `ON` (1), the title is generated once after the first
+completed assistant turn and saved as `auto_title` in `meta.json`. Headless
+`-p`, subagents (`agent_depth > 0`), teammates/swarm members, and
+`TTY_SKIP_MODEL=1` never generate titles.
 
-Set the top-level `"auto_title": false` boolean in `<state root>/config.json`
-to turn it off (nested `"auto_title"` keys are ignored). `METACODES_AUTO_TITLE`
-overrides `config.json` bidirectionally (`1`/`true` enables, `0`/`false`
-disables; empty or invalid values are treated as unset and fall back to
-`config.json` and the default `true`). Precedence is `TTY_SKIP_MODEL=1` >
-`METACODES_AUTO_TITLE` > `config.json` `"auto_title"` > default `true`. See
-[doc/API.md](API.md#session-auto-title) for the per-provider low-cost matrix.
+Even when the Host asks with `ON` (1), user configuration can turn it off. Set
+the top-level `"auto_title": false` boolean in `<state root>/config.json`
+(nested `"auto_title"` keys are ignored), or set `METACODES_AUTO_TITLE` to
+`0`/`false`. `METACODES_AUTO_TITLE=1`/`true` takes precedence over a
+`config.json` `"auto_title": false` for a Host that asked with `ON` (1), but it
+cannot turn auto-title on for a Host that left `DEFAULT` (0) or chose `OFF`
+(2). Empty or invalid values are treated as unset. For a Host that asked with
+`ON` (1), precedence is `TTY_SKIP_MODEL=1`, then `METACODES_AUTO_TITLE`, then
+`config.json` `"auto_title"`, then the default `true`.
+
+A title is generated only on a low-cost model whose thinking can be turned
+off; otherwise the session keeps the first thing you typed as its title. With
+Metask, that is decided from the model list of your Metask gateway: the model
+you are using is used when the list says it works on the gateway's Messages
+endpoint and its thinking can be turned off or it does not think (the default
+DeepSeek model qualifies); otherwise a lightweight model of the same vendor
+that qualifies is used; otherwise no title is generated. A model of another
+vendor is never used for the title. When the model list is not available
+(for example on a first start without network), Metask generates titles only
+for Claude 3 and 4 models. Without Metask, titles are generated on Gemini, DeepSeek,
+Qwen, MiniMax, Z.ai Coding Plan, Bedrock Claude models and Kimi K2. They are
+not generated on OpenAI, ChatGPT Codex, OpenRouter, Kimi Code, other Kimi
+models, or a provider you defined yourself. A title response that the model
+refuses, that a content filter stops, or that is cut short is discarded too.
+See [doc/API.md](API.md#session-auto-title) for the per-provider low-cost
+matrix.
 
 ## Lean kernel
 
@@ -248,7 +266,12 @@ object in `<state root>/config.json`:
   another project is refused); a later location with a different pointer is
   named in a one-line note and not enforced. A location that cannot be
   checked (permission or IO error) refuses the Run with
-  `ProjectRulesLookupUnavailable` and its path. When
+  `ProjectRulesLookupUnavailable` and its path; so does a parent of the
+  working directory whose `.git` cannot be checked while looking for the
+  repository root. `-p` writes the note and the path to stderr; the
+  interactive interface, `serve` and AgentCore hosts get the note as a
+  `notification` event, once per session for the same pair of locations,
+  and the path in the refused Run's error. When
   `require_state_root` is set and `state_root` is unavailable, lookup fails
   closed with `ProjectRulesStateRootUnavailable` and performs zero network
   requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`
@@ -260,10 +283,22 @@ object in `<state root>/config.json`:
   checks `collectEnvelopes()` first so an empty KG triggers zero requests and
   degrades gracefully on failure. Projects without active project rules perform
   zero network requests.
+- Every Run the TUI starts takes the project rules the same way, whatever
+  started it: a typed prompt, a Skill, `/init`, `/commit`, `/review`,
+  `/retry`, a `/goal` continuation or a scheduled prompt. Each waits for Lean
+  and is refused like a typed prompt; a `/goal` continuation that fails
+  stops the loop with the reason and leaves the goal active. Headless (`-p`)
+  refuses a Run before any request when the project has active rules and its
+  session directory cannot be opened, since the rule checks could not be
+  recorded. Two gaps remain for now: in the interactive interface a
+  `context: fork` Skill the user invokes directly is refused
+  (`ProjectRulesUnsupportedForIsolatedRun`) even when the project has no
+  active rules, and Teamwork (preview) seats run outside the project rules.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
-  only, keeping stdout and `--json` clean. The TUI shows a transient single-line
-  `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean
-  installation (never during silent idle prefetch).
+  only, keeping stdout and `--json` clean. The full-screen TUI shows a transient
+  single-line `Preparing the Lean component…` indicator only while a Run is
+  actively waiting on Lean installation (never during silent idle prefetch), and
+  line mode prints the same words as a line in the transcript.
 
 Offline management commands:
 

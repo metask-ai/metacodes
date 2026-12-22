@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -10,6 +11,20 @@ import zipfile
 from pty_cli import IS_WINDOWS, case_tmpdir, cli, isolated_env, screen_text
 
 EXE = ".exe" if IS_WINDOWS else ""
+
+
+QUOTE_VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "fixtures", "resume_hint_quote_vectors.json")
+
+
+def _resume_flag(label):
+    with open(QUOTE_VECTORS, encoding="utf-8") as handle:
+        cases = json.load(handle)["cases"]
+    platform = "windows" if IS_WINDOWS else "posix"
+    spaces = next(case for case in cases if case["name"] == f"{platform}_spaces")
+    assert not spaces["fallback"], spaces
+    flag = spaces["command"].removeprefix("metacodes ")
+    assert flag.count(spaces["label"]) == 1, spaces
+    return flag.replace(spaces["label"], label)
 
 
 def _install_with_stub(bin_path):
@@ -43,9 +58,14 @@ def test_reproduce_restores_a_reported_session_and_hands_it_to_the_interface(bin
     assert done.returncode == 0, done.stderr
     for expected in ("Feedback report FB-TEST-REPRO", "version: 9.9.9", "model: reported-model", "http_status: 429"):
         assert expected in done.stderr, done.stderr
-    session_id = done.stderr.split("Restored as session ", 1)[1].split(" ", 1)[0]
-    restored = glob.glob(os.path.join(state, "projects", "*", session_id, "transcript.jsonl"))
+    assert "Restored '[FB-TEST-REPRO] remember HERON-42' in " in done.stderr, done.stderr
+    assert "Resume it with: " in done.stderr and _resume_flag("[FB-TEST-REPRO] remember HERON-42") in done.stderr, done.stderr
+    restored = glob.glob(os.path.join(state, "projects", "*", "*", "transcript.jsonl"))
     assert len(restored) == 1, done.stderr
+    session_id = os.path.basename(os.path.dirname(restored[0]))
+    assert len(session_id) == 24, session_id
+    assert session_id not in done.stderr, done.stderr
+    assert not re.search(r"\b[0-9a-f]{24}\b", done.stderr), done.stderr
     with open(restored[0], encoding="utf-8") as handle:
         assert handle.read() == transcript
 
@@ -128,3 +148,33 @@ def test_ctrl_c_while_reproduce_downloads_stops_everything_and_restores_nothing(
         for conn in held:
             conn.close()
         listener.close()
+
+
+def test_reproduce_sanitizes_malicious_terminal_title_and_hint(bin_path):
+    state = case_tmpdir("cc-cli-feedback-malicious-")
+    project = case_tmpdir("cc-cli-feedback-malicious-project-")
+    bundle = os.path.join(state, "FB-TEST-ESC.zip")
+    transcript = (
+        '{"role":"user","blocks":[{"type":"text","text":"fix\\u001b]0;pwn\\u0007 \\u001b[2Jthe build"}]}\n'
+        '{"role":"assistant","blocks":[{"type":"text","text":"noted"}]}\n'
+    )
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("report.json", json.dumps({
+            "id": "FB-TEST-ESC", "kind": "bug", "description": "escape\x1b]0;pwn\x07 check\x1b[2J",
+            "client": {"product": "metacodes", "version": "9.9.9", "model": "reported-model"},
+        }))
+        archive.writestr("files/transcript.jsonl", transcript)
+        archive.writestr("files/meta.json", json.dumps({
+            "model": "reported-model",
+            "title_guess": "fix\x1b]0;pwn\x07 \x1b[2Jthe build",
+        }))
+    env = dict(os.environ, METACODES_HOME=state, HOME=state)
+    done = subprocess.run([os.path.abspath(bin_path), "feedback", "reproduce", bundle, "--no-resume"],
+                          cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "\x1b" not in done.stderr and "\x07" not in done.stderr, repr(done.stderr)
+    assert "\x1b" not in done.stdout and "\x07" not in done.stdout, repr(done.stdout)
+    assert "    escape check\n" in done.stderr, repr(done.stderr)
+    assert "Restored '[FB-TEST-ESC] fix the build' in " in done.stderr, done.stderr
+    assert _resume_flag("[FB-TEST-ESC] fix the build") in done.stderr, done.stderr
+    assert not re.search(r"\b[0-9a-f]{24}\b", done.stderr), done.stderr
