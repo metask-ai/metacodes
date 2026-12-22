@@ -39293,3 +39293,50 @@ test "L2 #1742 a compacted Session sends the same leading user summary live, res
     try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 8)));
     try std.testing.expectEqualStrings(live, try firstMessageJson(arena, try requestBody(server, 9)));
 }
+
+fn signedAnswerSse(comptime signature: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"" ++ signature ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"signed answer\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 #1740 thinking signed after a compaction still matches its request prefix live, restored, and restored again" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const signed = comptime [_][]const u8{ signedAnswerSse("SIGNED-7"), signedAnswerSse("SIGNED-8"), signedAnswerSse("SIGNED-9"), FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&([_][]const u8{FINAL_SSE} ** 5 ++ [_][]const u8{FULL_CONTEXT_SSE} ++ [_][]const u8{FINAL_SSE} ++ signed), 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** 8192;
+    _ = try fixture.runText(1, &old_context, 1);
+    for (2..7) |id| _ = try fixture.runText(id, "recent context", 1);
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(fixture.session, 1, &compact_result, &fixture.diagnostic));
+    try std.testing.expectEqual(wire.COMPACT_COMPACTED, compact_result.outcome_code);
+
+    _ = try fixture.runText(7, "first after compact", 1);
+    _ = try fixture.runText(8, "live", 1);
+    try fixture.reopen();
+    _ = try fixture.runText(9, "restored", 1);
+    try fixture.reopen();
+    _ = try fixture.runText(10, "restored again", 1);
+
+    const produced = [_][]const u8{ "\"signature\":\"SIGNED-7\"", "\"signature\":\"SIGNED-8\"", "\"signature\":\"SIGNED-9\"" };
+    for (8..11, 1..) |request, expected| {
+        const body = try requestBody(server, request);
+        try std.testing.expect(contains(body, "Another language model started"));
+        for (produced, 1..) |signature, n| try std.testing.expectEqual(n <= expected, contains(body, signature));
+    }
+}

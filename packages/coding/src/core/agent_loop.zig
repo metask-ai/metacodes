@@ -11430,3 +11430,27 @@ test "projecting compacted history releases everything when an allocation fails"
     with_summary.compact_summary = try a.dupe(u8, "SUMMARY");
     try std.testing.checkAllAllocationFailures(a, projectCompacted, .{&with_summary});
 }
+
+test "a signed reasoning item goes with the turn when an unrecognized stop meets malformed arguments, and stays with a kept one" {
+    const signed = "{\"anthropic_messages\":{\"prefix\":\"p\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG\"}]}}";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]bool{ true, false }) |malformed| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const cut = try fixture.input(arena, MALFORMED_READ);
+        const input = if (malformed) cut else try std.mem.concat(arena, u8, &.{ cut, "}" });
+        _ = try fixture.go(.unknown, &.{
+            .{ .tool = .{ .id = "call_r", .name = "Read", .input = input } },
+            .{ .reasoning = signed },
+        });
+        var kept: usize = 0;
+        for (fixture.conversation.messages.items) |m| for (m.blocks) |block| {
+            if (block == .reasoning_item) kept += 1;
+        };
+        try std.testing.expectEqual(@as(usize, @intFromBool(!malformed)), kept);
+        if (malformed) try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
+    }
+}
