@@ -1781,6 +1781,7 @@ pub const App = struct {
             }
         }
         if (app.abort.isAborted()) return error.Aborted;
+        if (stream.stopReason().isAbnormalTerminal()) return error.AnswerIncomplete;
         return try text.toOwnedSlice(allocator);
     }
 

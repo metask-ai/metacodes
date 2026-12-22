@@ -164,6 +164,33 @@ test "L2: WebSearch paused before any result is an error, not an empty search" {
     try std.testing.expect(std.mem.indexOf(u8, out, "No search results found") == null);
 }
 
+test "L2 #1742: WebSearch stopped by a refusal or a full window is never reported as an empty or finished search" {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{ .{ "refusal", "refusal" }, .{ "model_context_window_exceeded", "context_window_exceeded" } }) |stop| {
+        const partial = try std.mem.replaceOwned(u8, a, WEB_SEARCH_PAUSED_PARTIAL_SSE, "pause_turn", stop[0]);
+        defer a.free(partial);
+        var kept = cc.tool_exec.Slot{ .decision = .run, .name = "WebSearch", .id = "ws-stopped", .input = "{\"query\":\"zig\"}" };
+        defer kept.deinit(a);
+        try runPausedSearch(a, partial, &kept);
+        try std.testing.expect(!kept.is_error);
+        const out = kept.content orelse return error.MissingToolResult;
+        const note = std.mem.indexOf(u8, out, "NOTE: The search service stopped this search before it finished") orelse return error.MissingStopNote;
+        try std.testing.expect(note < std.mem.indexOf(u8, out, "Partial summary.").?);
+        try std.testing.expect(std.mem.indexOf(u8, out, stop[1]) != null);
+
+        const empty = try std.mem.replaceOwned(u8, a, WEB_SEARCH_PAUSED_EMPTY_SSE, "pause_turn", stop[0]);
+        defer a.free(empty);
+        var failed = cc.tool_exec.Slot{ .decision = .run, .name = "WebSearch", .id = "ws-stopped-empty", .input = "{\"query\":\"zig\"}" };
+        defer failed.deinit(a);
+        try runPausedSearch(a, empty, &failed);
+        try std.testing.expect(failed.is_error);
+        const refused = failed.content orelse return error.MissingToolResult;
+        try std.testing.expect(std.mem.indexOf(u8, refused, "ended before it returned any result") != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused, stop[1]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, refused, "No search results found") == null);
+    }
+}
+
 test "L2: provider factory returns distinct WebSearch clients" {
     var registry = try cc.agent_job_registry.AgentJobRegistry.init(
         std.heap.c_allocator,
