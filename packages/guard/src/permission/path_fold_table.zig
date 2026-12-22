@@ -1,4 +1,5 @@
 pub const unicode_version = "16.0.0";
+pub const content_sha256 = "aca92fa7fcff00e6e7bdd7bba9a6ed920bef9f1cb87e4cb525a6d6b0eb503662";
 pub const source = "Unicode Character Database 16.0.0 (UnicodeData, CaseFolding, DerivedCoreProperties Default_Ignorable_Code_Point), read through Python unicodedata";
 pub const source_license = "Unicode License v3, https://www.unicode.org/license.txt";
 pub const generator = "scripts/gen_path_fold_table.py";

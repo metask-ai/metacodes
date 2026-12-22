@@ -280,3 +280,32 @@ test "names a volume keeps apart compare distinct, character by character" {
 test "the fold tables were generated from one Unicode version" {
     try testing.expectEqualStrings("16.0.0", table.unicode_version);
 }
+
+fn tableDigest(text: []const u8, out: *[std.crypto.hash.sha2.Sha256.digest_length * 2]u8) !void {
+    const digest_line = "pub const content_sha256 = \"";
+    const start = std.mem.indexOf(u8, text, "\n" ++ digest_line) orelse return error.TestUnexpectedResult;
+    const end = std.mem.indexOfScalarPos(u8, text, start + 1, '\n') orelse return error.TestUnexpectedResult;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(text[0..start]);
+    hasher.update(text[end..]);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    out.* = std.fmt.bytesToHex(digest, .lower);
+}
+
+test "the fold table bytes match the SHA-256 its generator recorded" {
+    var hex: [std.crypto.hash.sha2.Sha256.digest_length * 2]u8 = undefined;
+    try tableDigest(@embedFile("path_fold_table.zig"), &hex);
+    try testing.expectEqualStrings(table.content_sha256, &hex);
+}
+
+test "a changed byte anywhere in the fold table no longer matches its recorded SHA-256" {
+    const original = @embedFile("path_fold_table.zig");
+    const copy = try testing.allocator.dupe(u8, original);
+    defer testing.allocator.free(copy);
+    const decompositions_at = std.mem.indexOf(u8, copy, "0x00C0") orelse return error.TestUnexpectedResult;
+    copy[decompositions_at + 5] = '1';
+    var hex: [std.crypto.hash.sha2.Sha256.digest_length * 2]u8 = undefined;
+    try tableDigest(copy, &hex);
+    try testing.expect(!std.mem.eql(u8, table.content_sha256, &hex));
+}

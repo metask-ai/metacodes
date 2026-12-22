@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import re
 import sys
 import unicodedata
@@ -19,6 +20,19 @@ HANGUL_T_COUNT = 28
 FOLD_RUN_MAX = 1023
 SOURCE = "Unicode Character Database %s (UnicodeData, CaseFolding, DerivedCoreProperties Default_Ignorable_Code_Point), read through Python unicodedata"
 SOURCE_LICENSE = "Unicode License v3, https://www.unicode.org/license.txt"
+
+UPDATE_STEPS = """updating the table:
+  1. Run this script with a Python whose unicodedata reads the Unicode version
+     you want (python3 -c 'import unicodedata; print(unicodedata.unidata_version)').
+  2. If that version is not 16.0.0, update DEFAULT_IGNORABLE_CODE_POINTS_UNICODE_16
+     from that version's DerivedCoreProperties.txt and rename it to match, and
+     update the expected version in path_fold.zig's test.
+  3. The script checks the table and the runtime algorithm against unicodedata
+     before it writes, and records the table's SHA-256 in content_sha256; the
+     Zig tests recompute that digest on every platform.
+  4. Commit path_fold_table.zig together with any change to this script.
+  --check regenerates and compares byte for byte only when this Python reads
+  the table's Unicode version; otherwise it prints skipped and the reason."""
 
 DEFAULT_IGNORABLE_CODE_POINTS_UNICODE_16 = (
     (0x00AD, 0x00AD),
@@ -310,7 +324,16 @@ def zig_table(tables):
             "pub const FoldMulti = struct { cp: u21, to: [3]u21 };",
         ]
     )
-    return "\n".join(lines) + "\n"
+    return with_digest("\n".join(lines) + "\n")
+
+
+DIGEST_PREFIX = 'pub const content_sha256 = "'
+
+
+def with_digest(body):
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    first, rest = body.split("\n", 1)
+    return "%s\n%s%s\";\n%s" % (first, DIGEST_PREFIX, digest, rest)
 
 
 def recorded_unicode_version(text):
@@ -321,7 +344,9 @@ def recorded_unicode_version(text):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Write the path name fold tables (case folding and canonical decomposition) from this Python's unicodedata."
+        description="Write the path name fold tables (case folding and canonical decomposition) from this Python's unicodedata.",
+        epilog=UPDATE_STEPS,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--check", action="store_true", help="fail when the written table differs from what this Python generates")
     args = parser.parse_args()
@@ -329,8 +354,8 @@ def main():
         recorded = recorded_unicode_version(TABLE.read_text(encoding="utf-8"))
         if recorded is not None and recorded != unicodedata.unidata_version:
             print(
-                "skipped: this Python reads Unicode %s and %s was generated from Unicode %s; run the check with a Python that reads Unicode %s"
-                % (unicodedata.unidata_version, TABLE.relative_to(ROOT), recorded, recorded)
+                "skipped: byte-for-byte regeneration of %s needs a Python that reads Unicode %s, and this one reads Unicode %s; the Zig tests still check the table's recorded SHA-256"
+                % (TABLE.relative_to(ROOT), recorded, unicodedata.unidata_version)
             )
             return 0
     tables = Tables()
