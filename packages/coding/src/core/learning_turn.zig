@@ -466,7 +466,7 @@ test "labelled names the run by its journal's run id, and by nothing without a j
     defer testing.allocator.free(session_dir);
     try @import("metacodes-base").util.fs.mkdirParents(session_dir);
     const session = @import("metacodes-kernel").session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
-    const control = try project_rule_activation.RunControl.init(testing.allocator, session_dir, session, root, null, null);
+    const control = try project_rule_activation.RunControl.initWithOptions(testing.allocator, session_dir, session, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = null, .report = null });
     defer control.deinit();
     const journaled = labelled(.{ .mode = .enforce }, control).?;
     try testing.expectEqualStrings(control.journal.runId(), journaled.run_label);

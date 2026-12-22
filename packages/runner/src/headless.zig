@@ -1558,3 +1558,75 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
     try std.testing.expectEqual(@as(usize, 1), split_cap.lines);
     try std.testing.expect(std.mem.indexOf(u8, split_cap.last[0..split_cap.last_len], "metacodes lean install --from") != null);
 }
+
+test "headless ensureRunControlLeanFor names the other active rules it does not enforce" {
+    const a = std.testing.allocator;
+    const ppaths = @import("metacodes-internal").platform.paths;
+    const lean_config = @import("metacodes-internal").formal.lean_config;
+    const transcript = @import("metacodes-internal").core.transcript;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+    ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    defer {
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+        ppaths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+        ppaths.setEnvUtf8(lean_config.env_auto_download, null) catch {};
+    }
+
+    const repo = try std.fs.path.join(arena, &.{ root, "repo" });
+    const sub = try std.fs.path.join(arena, &.{ repo, "sub" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try @import("metacodes-internal").util.fs.mkdirParents(try std.fs.path.join(arena, &.{ repo, ".git" }));
+    try @import("metacodes-internal").util.fs.mkdirParents(sub);
+    const session_dir = try transcript.sessionDir(arena, .{ .path = try std.fs.path.join(arena, &.{ root, "sessions" }) }, sub, @import("metacodes-internal").core.session_id.SessionId.fromSlice("0123456789abcdef0123456d").?);
+    try @import("metacodes-internal").util.fs.mkdirParents(session_dir);
+    const repo_hash = try transcript.sessionCwdHash(arena, repo);
+    const sub_hash = try transcript.sessionCwdHash(arena, sub);
+    const repo_rules = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state, repo_hash[0..] });
+    const sub_rules = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state, sub_hash[0..] });
+    for ([_][]const u8{ repo_rules, sub_rules }, [_][]const u8{ "{\"revision\":1}", "{\"revision\":2}" }) |dir, body| {
+        try @import("metacodes-internal").util.fs.mkdirParents(dir);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir, "active.json" }), .data = body });
+    }
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+
+    const Lines = struct {
+        items: [4][320]u8 = undefined,
+        lens: [4]usize = .{ 0, 0, 0, 0 },
+        count: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count == self.items.len) return;
+            const n = @min(line.len, self.items[self.count].len);
+            @memcpy(self.items[self.count][0..n], line[0..n]);
+            self.lens[self.count] = n;
+            self.count += 1;
+        }
+    };
+    var lines = Lines{};
+    _ = ensureRunControlLeanFor(a, .{
+        .session_dir = session_dir,
+        .state_root = state,
+        .project_root = repo,
+        .cwd = sub,
+        .legacy_root = null,
+    }, true, null, .{
+        .prefix_dir = root,
+        .state_root = state,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    }, &lines, Lines.write);
+    try std.testing.expect(lines.count >= 1);
+    const notice = lines.items[0][0..lines.lens[0]];
+    try std.testing.expect(std.mem.indexOf(u8, notice, "not enforced") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, repo_hash[0..]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, sub_hash[0..]) != null);
+}
