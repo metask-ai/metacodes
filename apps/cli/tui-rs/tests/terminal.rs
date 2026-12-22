@@ -603,6 +603,49 @@ fn assert_box_at_bottom(d: &Driver) {
 }
 
 #[test]
+fn a_tab_in_the_draft_draws_four_columns_and_a_selection_over_it_copies_the_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nassistant hi there\nend\n", 80, 24, dir.path());
+    d.event(Event::Paste("col1\tcol2 end".into()));
+    let buf = drawn(&d);
+    let areas = metacodes_tui::view::layout(&d.state);
+    let joints = metacodes_tui::view::soft_wraps(&d.state);
+    let start = find_cell(&buf, "col1");
+    let end = find_cell(&buf, "end");
+    assert_eq!(start, (areas.input.x, areas.input.y));
+    assert_eq!(find_cell(&buf, "col2"), (start.0 + 8, start.1));
+    assert!(joints.contains(&metacodes_tui::app::terminal::Joint::Tab {
+        row: start.1,
+        col: start.0 + 4,
+        width: 4,
+    }));
+    let whole = Selection {
+        anchor: start,
+        focus: (end.0 + 2, end.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &whole, &joints),
+        "col1\tcol2 end"
+    );
+    let from_inside = Selection {
+        anchor: (start.0 + 6, start.1),
+        focus: (start.0 + 11, start.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &from_inside, &joints),
+        "\tcol2"
+    );
+    let before = Selection {
+        anchor: start,
+        focus: (start.0 + 3, start.1),
+    };
+    assert_eq!(
+        metacodes_tui::app::terminal::selected_text(&buf, &before, &joints),
+        "col1"
+    );
+}
+
+#[test]
 fn a_short_transcript_puts_the_input_right_after_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("await-input\nassistant hi there\nend\n", 80, 24, dir.path());
@@ -684,7 +727,7 @@ fn selection_and_soft_wrap_joints_follow_the_moved_box() {
     assert!(
         joints
             .iter()
-            .all(|j| j.row > areas.transcript.y && j.row < areas.transcript.bottom())
+            .all(|j| j.row() > areas.transcript.y && j.row() < areas.transcript.bottom())
     );
     let buf = drawn(&d);
     let start = find_cell(&buf, "alpha");
