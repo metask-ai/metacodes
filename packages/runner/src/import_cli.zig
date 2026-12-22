@@ -1,6 +1,7 @@
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
 const util_fs = @import("metacodes-internal").util.fs;
+const transcript = @import("metacodes-internal").core.transcript;
 const session_import = @import("metacodes-internal").core.session_import;
 const resume_hint = @import("resume_hint.zig");
 
@@ -53,13 +54,15 @@ pub fn run(
         return 2;
     }
 
-    const cwd = util_fs.getCwd(allocator) catch {
+    const raw_cwd = util_fs.getCwd(allocator) catch {
         std.debug.print("error: cannot read the current directory\n", .{});
         return 1;
     };
-    defer allocator.free(cwd);
+    defer allocator.free(raw_cwd);
+    const canon_cwd = transcript.canonicalSessionCwd(allocator, raw_cwd) catch null;
+    defer if (canon_cwd) |c| allocator.free(c);
 
-    const imported = session_import.importFile(allocator, .{ .path = sessions_dir }, cwd, source, path) catch |err| {
+    const imported = session_import.importFile(allocator, .{ .path = sessions_dir }, canon_cwd orelse raw_cwd, source, path) catch |err| {
         const why = switch (err) {
             error.FileNotReadable => "the file cannot be read",
             error.SessionFileTooLarge => "the file is larger than 256 MiB",

@@ -35489,6 +35489,515 @@ test "L2 sessions_dir migration: cross-product runtime with different state_dir 
     try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "ArtifactNotFound") != null);
 }
 
+test "L2 saved-session: ABI resume on migration failure keeps transcript, artifact_store, and run_journal unified on legacy dir without splitting, and SessionLocked returns conflict" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950020";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_saved_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const canonical_new_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+
+    const payload = "b3-unified-legacy-fallback-artifact-content\n";
+    const receipt = try core.tool_result_artifact.persist(arena, legacy_saved_dir, payload);
+
+    const read_blob_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_b3\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"b3_1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_blob_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("ReadArtifact")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    {
+        const seed_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, "", "metacodes", &.{});
+        defer destroyRuntimeHandle(fixture.api, seed_rt);
+
+        var seed_session: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, seed_rt, url, workspace, 1, "", sid_text, &tools, &seed_session),
+        );
+        defer destroyTranscriptSession(&fixture, &seed_session);
+        try runTranscriptText(&fixture, seed_session, 1, "seed-b3-legacy");
+        destroyTranscriptSession(&fixture, &seed_session);
+    }
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    {
+        var held = try core.session_lock.SessionLock.acquire(legacy_saved_dir);
+        defer held.release();
+        var conflicted: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &tools, &conflicted),
+        );
+        try std.testing.expect(conflicted == null);
+        try std.testing.expect(!pathExists(canonical_new_dir));
+    }
+
+    const mig_lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ shared_sessions_dir, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
+    const mig_lock_fd = pfs.open(mig_lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mig_lock_fd >= 0);
+    defer pfs.close(mig_lock_fd);
+    try pfs.tryLockExclusive(mig_lock_fd);
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.saved_session_id = sdk.bytesView(sid_text);
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var resumed: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(shared_rt, &create_cfg, &callbacks, &resumed, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &resumed);
+    try runTranscriptText(&fixture, resumed, 2, "resume-under-b3-fallback");
+    destroyTranscriptSession(&fixture, &resumed);
+
+    try std.testing.expect(!pathExists(canonical_new_dir));
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "b3-unified-legacy-fallback-artifact-content") != null);
+    const legacy_tr = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ legacy_saved_dir, "transcript.jsonl" }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, legacy_tr, "resume-under-b3-fallback") != null);
+}
+
+fn abiSha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn abiWriteFile(allocator: std.mem.Allocator, dir: []const u8, name: []const u8, bytes: []const u8) !void {
+    try core.util_fs.mkdirParents(dir);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, name }, 0);
+    defer allocator.free(path);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    if (!pfs.writeAll(fd, bytes)) return error.TestWriteFailed;
+}
+
+fn abiInstallWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
+    const script =
+        "#!/usr/bin/env python3\n" ++
+        "import json, sys\n" ++
+        "req = json.load(sys.stdin)\n" ++
+        "def mk(r):\n" ++
+        "    op = r['operation']\n" ++
+        "    blk = op == 'pre_decision' and r.get('payload', {}).get('pre', {}).get('tool') == 'Write'\n" ++
+        "    adm = not blk\n" ++
+        "    return {\n" ++
+        "        'schema_version': 'metacodes-project-harness-verdict-v3',\n" ++
+        "        'checker_version': 'metacodes-project-harness-kernel-v3',\n" ++
+        "        'request_id': r['request_id'],\n" ++
+        "        'operation': op,\n" ++
+        "        'kernel_sha256': r['kernel_sha256'],\n" ++
+        "        'candidate_id': r['candidate_id'],\n" ++
+        "        'project_sha256': r['project_sha256'],\n" ++
+        "        'bundle_sha256': r['bundle_sha256'],\n" ++
+        "        'bundle_revision': r['bundle_revision'],\n" ++
+        "        'decision': 'admit' if adm else 'block',\n" ++
+        "        'admitted': adm,\n" ++
+        "        'reason_codes': [] if adm else ['rule_precondition_blocked'],\n" ++
+        "        'checks': {'request_valid': True, 'rule_valid': True, 'lifecycle_valid': True, 'decision_valid': True},\n" ++
+        "    }\n" ++
+        "if req.get('schema_version') == 'metacodes-project-harness-batch-request-v3':\n" ++
+        "    out = {'schema_version': 'metacodes-project-harness-batch-verdict-v3', 'checker_version': 'metacodes-project-harness-kernel-v3', 'verdicts': [mk(r) for r in req['requests']]}\n" ++
+        "else:\n" ++
+        "    out = mk(req)\n" ++
+        "sys.stdout.write(json.dumps(out, separators=(',', ':')) + '\\n')\n";
+    try abiWriteFile(allocator, dir, "abi-write-deny-checker.py", script);
+    const checker_path = try std.fmt.allocPrint(allocator, "{s}/abi-write-deny-checker.py", .{dir});
+    errdefer allocator.free(checker_path);
+    const checker_z = try allocator.dupeZ(u8, checker_path);
+    defer allocator.free(checker_z);
+    if (pfs.chmod(checker_z.ptr, 0o700) != 0) return error.TestChmodFailed;
+    return .{ .path = checker_path, .sha256 = abiSha256Hex(script) };
+}
+
+fn abiPromoteWriteDenyBundle(
+    allocator: std.mem.Allocator,
+    evidence_dir: []const u8,
+    rules_dir: []const u8,
+    project_root: []const u8,
+    config: core.project_harness_runtime.Config,
+) !void {
+    try core.util_fs.mkdirParents(evidence_dir);
+    const project = core.project_rule_bundle.projectIdentity(project_root);
+    const sid = core.session_id.SessionId.fromSlice("0123456789abcdef01234580").?;
+    var journal = try core.tool_observation_journal.Journal.init(evidence_dir, sid);
+    const sink = journal.sink();
+    try std.testing.expect(sink.emit(.{ .dispatch_started = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .input_bytes = 2,
+        .input_sha256 = abiSha256Hex("{}"),
+    } }));
+    try std.testing.expect(sink.emit(.{ .dispatch_finished = .{
+        .id = "seed-read",
+        .requested_name = "Read",
+        .dispatched_name = "Read",
+        .origin = .authoritative,
+        .agent_depth = 0,
+        .outcome = .succeeded,
+        .error_code = null,
+        .elapsed_ms = 1,
+        .result_present = true,
+        .result_bytes = 2,
+        .result_sha256 = abiSha256Hex("ok"),
+        .effect = null,
+        .effect_valid = true,
+    } }));
+    try journal.finishRun("end_turn");
+    const binding = try journal.runBinding();
+    journal.deinit();
+
+    const proposer = [_]u8{'b'} ** 64;
+    const candidate = try core.rule_candidate.persist(evidence_dir, .{
+        .project_sha256 = project,
+        .proposer_sha256 = proposer,
+        .invariant = "Project policy denies Write before dispatch.",
+        .rule_spec = .{
+            .target = .{ .tool = "Write" },
+            .deny_target = true,
+            .max_input_bytes = 8192,
+            .max_agent_depth = 4,
+            .authoritative_only = true,
+            .effect_requirement = .none,
+        },
+        .lean_source = "def spec : RuleSpec := { targetTool := \"Write\", denyTarget := true, maxInputBytes := 8192, maxAgentDepth := 4, authoritativeOnly := true, effectRequirement := .none }; theorem spec_valid : valid spec = true := by rfl",
+        .source = .{ .agent_reflection = .{
+            .observation = binding,
+            .reflector_sha256 = proposer,
+            .falsifier = "A Write reaches the dispatcher while this bundle is active.",
+        } },
+    });
+
+    const source_dir = try std.fmt.allocPrint(allocator, "{s}/build-source", .{evidence_dir});
+    defer allocator.free(source_dir);
+    try core.util_fs.mkdirParents(source_dir);
+
+    var loaded_cand = try core.rule_candidate.load(allocator, evidence_dir, candidate.candidate_id);
+    defer loaded_cand.deinit();
+    const spec = try core.project_rule_spec.renderCanonical(allocator, loaded_cand.rule_spec);
+    defer allocator.free(spec);
+    const export_output = try std.fmt.allocPrint(allocator, "{s}\n", .{spec});
+    defer allocator.free(export_output);
+    const audit = "'CandidateRule.spec_valid' does not depend on any axioms\n";
+
+    const trusted_names = [_][]const u8{ "trusted-lake", "trusted-sdk.lean", "trusted-sdk.olean" };
+    const trusted_contents = [_][]const u8{ "lake-binary", "sdk-source", "sdk-olean" };
+    var trusted_paths: [3][]u8 = undefined;
+    var owned_count: usize = 0;
+    defer for (trusted_paths[0..owned_count]) |p| allocator.free(p);
+    for (trusted_names, trusted_contents, 0..) |name, bytes, index| {
+        try abiWriteFile(allocator, evidence_dir, name, bytes);
+        trusted_paths[index] = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ evidence_dir, name });
+        owned_count += 1;
+    }
+    const trusted = core.rule_build_bundle.TrustedFiles{
+        .toolchain_path = trusted_paths[0],
+        .sdk_source_path = trusted_paths[1],
+        .sdk_olean_path = trusted_paths[2],
+    };
+
+    const authoritative_path = try std.fmt.allocPrint(allocator, "{s}/{s}{s}.json", .{ evidence_dir, core.rule_candidate.FILE_PREFIX, candidate.candidate_id[0..] });
+    defer allocator.free(authoritative_path);
+    const authoritative = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, authoritative_path, allocator, .limited(256 * 1024));
+    defer allocator.free(authoritative);
+
+    const artifact_contents = [_][]const u8{ authoritative, spec, "olean-evidence", "", "", export_output, "", audit, "" };
+    var artifact_hashes: [core.rule_build_bundle.ARTIFACT_NAMES.len][64]u8 = undefined;
+    var records: [core.rule_build_bundle.ARTIFACT_NAMES.len]core.rule_build_bundle.FileRecord = undefined;
+    for (core.rule_build_bundle.ARTIFACT_NAMES, artifact_contents, 0..) |name, bytes, index| {
+        try abiWriteFile(allocator, source_dir, name, bytes);
+        artifact_hashes[index] = abiSha256Hex(bytes);
+        records[index] = .{ .name = name, .bytes = bytes.len, .sha256 = artifact_hashes[index][0..] };
+    }
+
+    const spec_sha = abiSha256Hex(spec);
+    const compiled_sha = abiSha256Hex(artifact_contents[2]);
+    const toolchain_sha = abiSha256Hex(trusted_contents[0]);
+    const sdk_sha = abiSha256Hex(trusted_contents[1]);
+    const sdk_olean_sha = abiSha256Hex(trusted_contents[2]);
+    const manifest = core.rule_build_bundle.Manifest{
+        .schema_version = core.rule_build_bundle.MANIFEST_SCHEMA,
+        .candidate_id = candidate.candidate_id[0..],
+        .project_sha256 = project[0..],
+        .lean_source_sha256 = loaded_cand.lean_source_sha256[0..],
+        .rule_spec_sha256 = spec_sha[0..],
+        .compiled_artifact_sha256 = compiled_sha[0..],
+        .compiled_artifact_bytes = artifact_contents[2].len,
+        .toolchain_sha256 = toolchain_sha[0..],
+        .toolchain_bytes = trusted_contents[0].len,
+        .sdk_sha256 = sdk_sha[0..],
+        .sdk_bytes = trusted_contents[1].len,
+        .sdk_olean_sha256 = sdk_olean_sha[0..],
+        .sdk_olean_bytes = trusted_contents[2].len,
+        .axiom_policy = "empty",
+        .forbidden_declaration_count = 0,
+        .unexpected_axiom_count = 0,
+        .network_disabled = true,
+        .secrets_absent = true,
+        .source_bounded = true,
+        .output_bounded = true,
+        .isolation_backend = "macos-seatbelt-v1",
+        .compile_elapsed_ns = 1,
+        .export_elapsed_ns = 1,
+        .axiom_elapsed_ns = 1,
+        .files = &records,
+        .completion_marker = true,
+    };
+    const manifest_bytes = try std.json.Stringify.valueAlloc(allocator, manifest, .{});
+    defer allocator.free(manifest_bytes);
+    try abiWriteFile(allocator, source_dir, "manifest.json", manifest_bytes);
+    const recorded = try core.rule_build_bundle.verifyAndRecord(allocator, evidence_dir, source_dir, candidate.candidate_id, project, trusted, .{
+        .builder_sha256 = .{'c'} ** 64,
+        .build_checker_sha256 = .{'1'} ** 64,
+        .auditor_sha256 = .{'d'} ** 64,
+        .axiom_checker_sha256 = .{'2'} ** 64,
+    });
+
+    const replay_cases = [_]core.rule_evaluation.ReplayCase{
+        .{ .case_id = "read-admit", .expected_admit = true, .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+        .{ .case_id = "write-deny", .expected_admit = false, .signal = .{ .pre = .{ .tool = "Write", .input_bytes = 2, .agent_depth = 0, .authoritative = true } } },
+    };
+    const replay = try core.rule_evaluation.evaluateAndRecordReplay(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, recorded.axiom_receipt_id, .{'e'} ** 64, config, &replay_cases);
+    const shadow_decisions = [_]core.rule_evaluation.ShadowDecision{.{
+        .decision_id = "shadow-read-pre",
+        .dispatch_id = "seed-read",
+        .observed_admit = true,
+        .signal = .{ .pre = .{ .tool = "Read", .input_bytes = 2, .agent_depth = 0, .authoritative = true } },
+    }};
+    const shadow = try core.rule_evaluation.evaluateAndRecordShadow(allocator, evidence_dir, evidence_dir, candidate.candidate_id, project, replay.receipt_id, .{'f'} ** 64, config, binding, &shadow_decisions);
+
+    const promoted = try core.project_rule_bundle.promote(allocator, .{
+        .evidence_dir = evidence_dir,
+        .project_rules_dir = rules_dir,
+        .candidate_id = candidate.candidate_id,
+        .project_sha256 = project,
+        .shadow_receipt_id = shadow.receipt_id,
+        .promoter_sha256 = .{'7'} ** 64,
+        .trusted_build_files = trusted,
+        .config = config,
+    });
+    try std.testing.expectEqual(@as(u64, 1), promoted.revision);
+}
+
+test "L2 project_rules: ABI default state_root enforces real active bundle from HOME/.metacodes when sessions_root is HOME/.metask/sessions and fails closed when state_root is unavailable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "isolated-home" });
+    const default_state_root = try std.fs.path.join(arena, &.{ isolated_home, ".metacodes" });
+    const default_sessions_root = try std.fs.path.join(arena, &.{ isolated_home, ".metask", "sessions" });
+    const evidence_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" });
+    try core.util_fs.mkdirParents(isolated_home);
+    const workspace = try transcriptWorkspace(&fixture);
+
+    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    const checker_z = try arena.dupeZ(u8, checker.path);
+    const sha_z = try arena.dupeZ(u8, &checker.sha256);
+    const home_z = try arena.dupeZ(u8, isolated_home);
+
+    var g_home = try EnvOverride.set("HOME", home_z.ptr);
+    defer g_home.restore();
+    var g_mc_home = try EnvOverride.clear("METACODES_HOME");
+    defer g_mc_home.restore();
+    var g_mc_sess = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer g_mc_sess.restore();
+    var g_metask_home = try EnvOverride.clear("METASK_HOME");
+    defer g_metask_home.restore();
+    var g_kpath = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", checker_z.ptr);
+    defer g_kpath.restore();
+    var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
+    defer g_ksha.restore();
+
+    const hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ default_state_root, hash[0..] });
+    try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, workspace, .{
+        .checker_path = checker.path,
+        .expected_sha256 = checker.sha256,
+    });
+
+    const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-default-root-blocked.txt" });
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "blocked-by-default-state-root\n" }, .{});
+    const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
+    const write_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_abi_w\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_abi_w\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{quoted_args},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{ write_sse, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Write")};
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+
+    const default_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, default_rt);
+
+    const sid_text = "e595e595e595e595e5950031";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(workspace);
+    host_config.workspace_home = sdk.bytesView(workspace);
+    host_config.run_journal_mode_code = wire.RUN_JOURNAL_DURABLE_WORKSPACE;
+    var create_cfg = sessionCreateConfig(&host_config, "test-model");
+    create_cfg.persist_transcript = 1;
+    create_cfg.new_session_id = sdk.bytesView(sid_text);
+    create_cfg.run_control_flags = wire.RUN_CONTROL_ENFORCE_PROJECT_RULES;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(default_rt, &create_cfg, &callbacks, &session, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "write via default state_root");
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expect(!pathExists(target_file));
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = default_sessions_root }, workspace, sid);
+    const journal_text = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        try std.fs.path.join(arena, &.{ expected_session_dir, core.tool_observation_journal.FILE_NAME }),
+        arena,
+        .limited(1024 * 1024),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+
+    const standalone_sessions = try std.fs.path.join(arena, &.{ fixture.settings.root, "standalone-sessions" });
+    try core.util_fs.mkdirParents(standalone_sessions);
+    const standalone_z = try arena.dupeZ(u8, standalone_sessions);
+    var g_no_home = try EnvOverride.clear("HOME");
+    defer g_no_home.restore();
+    var g_only_sess = try EnvOverride.set("METACODES_SESSIONS_DIR", standalone_z.ptr);
+    defer g_only_sess.restore();
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const unresolvable_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, "", "", "metacodes", &tools);
+    defer destroyRuntimeHandle(fixture.api, unresolvable_rt);
+
+    var fail_cfg = sessionCreateConfig(&host_config, "test-model");
+    fail_cfg.persist_transcript = 1;
+    fail_cfg.new_session_id = sdk.bytesView("e595e595e595e595e5950032");
+    fail_cfg.run_control_flags = wire.RUN_CONTROL_ENFORCE_PROJECT_RULES;
+    var fail_session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        fixture.api.session().create()(unresolvable_rt, &fail_cfg, &callbacks, &fail_session, &diagnostic),
+    );
+    defer destroyTranscriptSession(&fixture, &fail_session);
+
+    var run_options = std.mem.zeroes(wire.RunOptionsV1);
+    run_options.struct_size = @sizeOf(wire.RunOptionsV1);
+    run_options.max_turns = 2;
+    var run_result = std.mem.zeroes(wire.RunResultV1);
+    var run_err = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&run_err);
+    const run_status = fixture.api.session().runText(fail_session, 2, sdk.bytesView("must fail closed"), &run_options, &run_result, &run_err);
+    try std.testing.expect(run_status != wire.STATUS_OK);
+    const err_msg = if (run_err.ptr) |ptr| ptr[0..@intCast(run_err.len)] else "";
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "state root") != null or std.mem.indexOf(u8, err_msg, "ProjectRulesStateRootUnavailable") != null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {

@@ -130,6 +130,8 @@ const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const MessagePosition = @import("metacodes-kernel").conversation.MessagePosition;
 const transcript = @import("metacodes-coding").core.transcript;
 const session_lock = @import("metacodes-coding").core.session_lock;
+const session_migrate = @import("metacodes-coding").core.session_migrate;
+const state_root_mod = @import("metacodes-base").util.state_root;
 const workspace_policy = @import("metacodes-guard").core.workspace_policy;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const wire = @import("metacodes-coding").core.protocol.wire;
@@ -903,7 +905,52 @@ pub const SessionHost = struct {
             .permission = config.permission_mode,
         };
         defer if (restore.session_lock) |*lock| lock.release();
-        if (spec.id) |id| hosted.id = id;
+        const sessions_root: transcript.StateRoot = if (config.sessions_root.len > 0)
+            .{ .path = config.sessions_root }
+        else
+            policy.stateRoot();
+        const legacy_root: ?transcript.StateRoot = if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, policy.stateRoot().path))
+            policy.stateRoot()
+        else if (state_root_mod.legacySessionsRoot()) |p|
+            .{ .path = p }
+        else
+            null;
+        if (spec.id) |id| {
+            hosted.id = id;
+            if (spec.mode == .@"resume") {
+                const session_cwd = transcript.canonicalSessionCwd(request_arena.allocator(), policy.root) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidCwd => policy.root,
+                };
+                const found = try transcript.resolveExistingSessionDirWithLegacyRoot(request_arena.allocator(), sessions_root, legacy_root, policy.root, id);
+                var dir: []const u8 = if (found) |f| f.path else try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id);
+                if (found) |f| {
+                    if ((f.is_legacy_root or f.is_legacy_hash) and self.options.transcripts) {
+                        try transcript.checkWritableFormat(f.path, self.gpa);
+                        const canonical_hash = try transcript.sessionCwdHash(request_arena.allocator(), session_cwd);
+                        if (session_migrate.migrateSingleSession(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id)) |_| {
+                            dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id);
+                        } else |err| switch (err) {
+                            error.SessionLocked => return error.SessionAlreadyOpen,
+                            error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => {
+                                log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), f.path, @errorName(err) });
+                            },
+                        }
+                    }
+                }
+                restore.resolved_dir = dir;
+                switch (config.artifact_store) {
+                    .saved_session => |*s| s.exact_dir = dir,
+                    else => {},
+                }
+                switch (config.run_journal) {
+                    .saved_session => |*s| s.exact_dir = dir,
+                    else => {},
+                }
+            }
+        }
         const session = if (spec.id) |id|
             try self.runtime.createRestoredSession(config, .{
                 .session_id = id,
@@ -923,8 +970,12 @@ pub const SessionHost = struct {
         hosted.messages = conversation.len();
 
         if (self.options.transcripts) {
+            const session_cwd = transcript.canonicalSessionCwd(request_arena.allocator(), session.workspace.root) catch session.workspace.root;
             if (spec.mode == .@"resume") {
-                const dir = try transcript.sessionDir(self.gpa, session.workspace.stateRoot(), session.workspace.root, hosted.id);
+                const dir = if (restore.resolved_dir.len > 0)
+                    try self.gpa.dupe(u8, restore.resolved_dir)
+                else
+                    try transcript.sessionDir(self.gpa, sessions_root, session_cwd, hosted.id);
                 if (restore.session_lock) |held_lock| {
                     restore.session_lock = null;
                     hosted.writer = transcript.Writer.openExistingWithLock(self.gpa, dir, hosted.model, conversation.len(), held_lock);
@@ -933,7 +984,7 @@ pub const SessionHost = struct {
                     hosted.writer = try transcript.Writer.openExisting(self.gpa, dir, hosted.model, conversation.len());
                 }
             } else {
-                hosted.writer = try transcript.Writer.init(self.gpa, session.workspace.root, session.workspace.stateRoot(), hosted.model, hosted.id);
+                hosted.writer = try transcript.Writer.init(self.gpa, session_cwd, sessions_root, hosted.model, hosted.id);
                 // A fresh conversation under a reused id must not resume the
                 // old one: replace the file now rather than at the first Run.
                 hosted.writer.?.rewriteOnNextFlush();
@@ -1047,11 +1098,12 @@ const HostRestore = struct {
     permission: types.PermissionMode,
     record: ?ui_request_store.Suspended = null,
     session_lock: ?session_lock.SessionLock = null,
+    resolved_dir: []const u8 = "",
 
     fn read(ctx: *anyopaque, conversation: *Conversation) agent_session.RestoredSessionState.ReadError!void {
         const self: *HostRestore = @ptrCast(@alignCast(ctx));
         const hosted = self.hosted;
-        const dir = try transcript.sessionDir(self.arena, self.policy.stateRoot(), self.policy.root, hosted.id);
+        const dir = self.resolved_dir;
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;

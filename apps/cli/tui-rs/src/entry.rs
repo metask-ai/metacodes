@@ -456,11 +456,13 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|e| crate::kernel::real_path(&e).ok());
+    let home_inputs = crate::kernel::HomeInputs::from_env();
+    let state_env = std::env::var_os(crate::kernel::STATE_ENV);
     let state_dir = match crate::kernel::resolve_state_root(
         flag.as_deref(),
-        std::env::var_os(crate::kernel::STATE_ENV),
+        state_env.clone(),
         exe.as_deref(),
-        crate::kernel::HomeInputs::from_env(),
+        home_inputs.clone(),
     ) {
         Ok(dir) => dir,
         Err(err) => {
@@ -468,17 +470,26 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let sessions_dir = match crate::kernel::resolve_sessions_root(
+    let resolved_sessions = match crate::kernel::resolve_sessions_root_with_defaults(
         sessions_flag.as_deref(),
         std::env::var_os(crate::kernel::SESSIONS_ENV),
         std::env::var_os(crate::kernel::METASK_HOME_ENV),
+        flag.as_deref(),
+        state_env,
+        &state_dir,
+        home_inputs,
     ) {
-        Ok(dir) => dir,
+        Ok(resolved) => resolved,
         Err(err) => {
             write_stderr(&format!("{}\n", err.message()));
             return EXIT_USAGE;
         }
     };
+    let (sessions_dir, sessions_warning) =
+        crate::kernel::prepare_tui_sessions_dir(resolved_sessions, &state_dir);
+    if let Some(warning) = sessions_warning {
+        write_stderr(&warning);
+    }
     let add_dirs: Vec<String> = args
         .add_dirs
         .iter()

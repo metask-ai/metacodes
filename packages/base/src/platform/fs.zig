@@ -1199,6 +1199,36 @@ const posix_install = struct {
 
 pub const RenameNoReplaceError = error{ PathAlreadyExists, Unsupported, AccessDenied, RenameFailed };
 
+pub const RenameDirError = error{
+    PathAlreadyExists,
+    RetryableSharingError,
+    AccessDenied,
+    Unsupported,
+    RenameFailed,
+};
+
+pub fn renameDirNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameDirError!void {
+    if (is_windows) {
+        var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        var tbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const from_w = toWide(std.mem.span(from), &fbuf) catch return error.RenameFailed;
+        const to_w = toWide(std.mem.span(to), &tbuf) catch return error.RenameFailed;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        if (MoveFileExW(from_w.ptr, to_w.ptr, MOVEFILE_WRITE_THROUGH) != 0) return;
+        return switch (GetLastError()) {
+            80, 183 => error.PathAlreadyExists,
+            ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION => error.RetryableSharingError,
+            else => error.RenameFailed,
+        };
+    }
+    return renameNoReplace(from, to) catch |err| switch (err) {
+        error.PathAlreadyExists => error.PathAlreadyExists,
+        error.AccessDenied => error.AccessDenied,
+        error.Unsupported => error.Unsupported,
+        error.RenameFailed => error.RenameFailed,
+    };
+}
+
 pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceError!void {
     if (is_windows) {
         var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;

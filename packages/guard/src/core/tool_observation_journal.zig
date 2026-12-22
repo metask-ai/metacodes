@@ -136,6 +136,8 @@ pub fn describeRefusal(buf: []u8, err: anyerror, report: *const OpenReport) ?[]c
             null,
         error.RunPublicationPending => "This session's previous turn finished, but evidence derived from it was never written. " ++
             "The session stays closed rather than lose that evidence silently; start a new session to continue.",
+        error.ProjectRulesStateRootUnavailable => "Could not resolve the state root to check active project rules; refusing to run without project-rule verification. " ++
+            "Set METACODES_HOME or --state-dir and retry.",
         else => null,
     };
 }

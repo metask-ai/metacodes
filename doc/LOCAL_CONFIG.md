@@ -124,6 +124,20 @@ Move the old directory outside the prefix first. An explicit install-time
 `--state-dir "$HOME/.local/opt/metacodes/state"` (`-StateDir` on Windows)
 keeps the install on its old root.
 
+Saved sessions default to `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions`
+on Windows) whenever `--sessions-dir`, `METACODES_SESSIONS_DIR`, `METASK_HOME`,
+`--state-dir`, and `METACODES_HOME` are not explicitly set; explicit
+`--state-dir` or `METACODES_HOME` keeps sessions under that state root, while
+`METASK_HOME` selects `$METASK_HOME/sessions` and `--sessions-dir` /
+`METACODES_SESSIONS_DIR` select an explicit directory directly. On first startup
+under `~/.metask/sessions`, existing sessions from `<state root>/projects/` are
+copied read-only without deleting the originals, legacy-only sessions remain
+visible and migrate on resume, and an unwritable `~/.metask/sessions` falls back
+to `<state root>` with a warning. If you downgrade to an older binary that only
+reads `~/.metacodes/projects`, sessions written after migration are not visible
+there and continuing the same session ID on an older binary can diverge from the
+newer copy in `~/.metask/sessions`.
+
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line
 for every built-in provider; they rewrite the template on every install and
@@ -209,15 +223,22 @@ object in `<state root>/config.json`:
   `config.json` when set; invalid values are rejected.
 - `metacodes lean status` and `metacodes doctor` parse, validate, and report
   this setting.
-- When a project has active project rules (`<state root>/project-rules/active.json`),
-  opening a session starts a silent background prefetch without prompting.
-  Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask` (`task_audit`),
-  and the `promoteEnsuringKernel` / `rule_evaluation` ensure helpers wait up to
-  60 seconds (cancellable via `Esc` in the TUI) for Lean to become ready, then
-  fail closed with a `metacodes lean install` hint if download fails, times out,
-  is cancelled, is disabled via `auto_download: false`, or lacks a compile-time
-  archive pin. Projects without active project rules perform zero network
-  requests.
+- When a project has active project rules (resolved via
+  `project_rule_activation.resolveActiveRulesDirectory` across
+  `<state root>/projects/<cwd hash>/project-rules/active.json`, legacy hash
+  paths, and `<dirname(session_dir)>/project-rules/active.json`), opening a
+  session starts a silent background prefetch without prompting. When
+  `require_state_root` is set and `state_root` is unavailable, lookup fails
+  closed with `ProjectRulesStateRootUnavailable` and performs zero network
+  requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`
+  (`task_audit`), and the `promoteEnsuringKernel` / `rule_evaluation` ensure
+  helpers wait up to 60 seconds (cancellable via `Esc` in the TUI) for Lean to
+  become ready, then fail closed with a `metacodes lean install` hint if
+  download fails, times out, is cancelled, is disabled via `auto_download: false`,
+  or lacks a compile-time archive pin. `self_evolution.loadProvisionalGate`
+  checks `collectEnvelopes()` first so an empty KG triggers zero requests and
+  degrades gracefully on failure. Projects without active project rules perform
+  zero network requests.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The TUI shows a transient single-line
   `正在准备 Lean 组件` indicator only while a Run is actively waiting on Lean

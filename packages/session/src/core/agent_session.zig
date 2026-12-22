@@ -859,7 +859,10 @@ pub const ArtifactStoreConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -890,6 +893,7 @@ pub const RunJournalConfig = union(enum) {
     pub const SavedSessionDir = struct {
         state_root: transcript_mod.StateRoot,
         cwd: []const u8,
+        exact_dir: ?[]const u8 = null,
     };
 
     pub fn enabled(self: RunJournalConfig) bool {
@@ -918,7 +922,10 @@ pub const RunJournalConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
-            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
+            .saved_session => |dir| if (dir.exact_dir) |exact|
+                allocator.dupe(u8, exact)
+            else
+                transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 
@@ -1012,6 +1019,8 @@ pub const SessionConfig = struct {
     kg_state_root: []const u8 = "",
     kg_service_executable: []const u8 = "",
     sessions_root: []const u8 = "",
+    rules_state_root: []const u8 = "",
+    require_rules_state_root: bool = false,
     metask_ledger: bool = false,
     /// Session-stable recoverable Tool Result storage. AgentCore uses
     /// `session_under_workspace_home`; CLI callers that already own a
@@ -2099,6 +2108,8 @@ pub const AgentSession = struct {
     artifact_root: []u8,
     earlier_artifact_root: []u8,
     sessions_root_abs: []u8,
+    rules_state_root: []u8,
+    require_rules_state_root: bool,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2719,6 +2730,8 @@ pub const AgentSession = struct {
         const sessions_root_src = if (config.sessions_root.len > 0) config.sessions_root else workspace.state_root;
         const sessions_root_abs = try allocator.dupe(u8, sessions_root_src);
         errdefer allocator.free(sessions_root_abs);
+        const rules_state_root = try allocator.dupe(u8, config.rules_state_root);
+        errdefer allocator.free(rules_state_root);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2763,6 +2776,8 @@ pub const AgentSession = struct {
             .artifact_root = artifact_root,
             .earlier_artifact_root = earlier_artifact_root,
             .sessions_root_abs = sessions_root_abs,
+            .rules_state_root = rules_state_root,
+            .require_rules_state_root = config.require_rules_state_root,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -2861,13 +2876,20 @@ pub const AgentSession = struct {
             }
         }
         if (self.run_control.project_rules == .enforced and self.run_journal_root.len > 0) {
-            if (std.fs.path.dirname(self.run_journal_root)) |state_root| {
-                var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
-                _ = self.lean_prefetch.startForActiveRules(.{
+            const effective_state_root = self.effectiveRulesStateRoot();
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            _ = project_rule_activation.prefetchActiveRules(
+                &self.lean_prefetch,
+                self.allocator,
+                self.run_journal_root,
+                if (effective_state_root.len > 0) effective_state_root else null,
+                self.workspace.root,
+                self.require_rules_state_root,
+                .{
                     .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
-                    .state_root = state_root,
-                });
-            }
+                    .state_root = effective_state_root,
+                },
+            );
         }
         return self;
     }
@@ -3150,6 +3172,7 @@ pub const AgentSession = struct {
         allocator.free(self.artifact_root);
         allocator.free(self.earlier_artifact_root);
         allocator.free(self.sessions_root_abs);
+        allocator.free(self.rules_state_root);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
@@ -5287,6 +5310,12 @@ pub const AgentSession = struct {
     /// still running, or a team). An error is a journal that cannot open;
     /// the project rules refusing the Run after it opened is `.refused`,
     /// the Run closed in the journal under the refusal's name.
+    fn effectiveRulesStateRoot(self: *const AgentSession) []const u8 {
+        if (self.rules_state_root.len > 0) return self.rules_state_root;
+        if (self.require_rules_state_root) return "";
+        return self.workspace.state_root;
+    }
+
     fn openRunControl(
         self: *AgentSession,
         identity: RunIdentity,
@@ -5296,6 +5325,8 @@ pub const AgentSession = struct {
         var report: tool_observation_journal.OpenReport = .{};
         self.clearRunRefusal();
         self.settleEarlierRunJournal(identity.session_id, &report) catch |err| return self.refuseOnBusyLease(err, &report);
+        const effective_state_root = self.effectiveRulesStateRoot();
+        const state_root_opt: ?[]const u8 = if (effective_state_root.len > 0) effective_state_root else null;
         const control = project_rule_activation.RunControl.initWithOptions(
             self.allocator,
             self.run_journal_root,
@@ -5305,35 +5336,65 @@ pub const AgentSession = struct {
                 .abandoned_run = self.run_control.abandoned_run,
                 .prompt = prompt,
                 .report = &report,
+                .state_root = state_root_opt,
+                .require_state_root = self.require_rules_state_root,
             },
         ) catch |err| return self.refuseOnBusyLease(err, &report);
         self.noteAbandonedRun(&report);
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
             .enforced => {
-                if (std.fs.path.dirname(self.run_journal_root)) |state_root| {
+                if (!self.require_rules_state_root or state_root_opt != null) {
                     var arena_state = std.heap.ArenaAllocator.init(self.allocator);
                     defer arena_state.deinit();
-                    if (lean_trigger.hasActiveRules(arena_state.allocator(), state_root)) {
+                    const maybe_rules_dir = project_rule_activation.resolveActiveRulesDirectory(
+                        arena_state.allocator(),
+                        self.run_journal_root,
+                        state_root_opt,
+                        self.workspace.root,
+                    ) catch null;
+                    if (maybe_rules_dir) |rules_dir| {
+                        arena_state.allocator().free(rules_dir);
                         var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
                         var threaded = @import("platform").signal.threadedIo(self.allocator, .{});
                         defer threaded.deinit();
-                        _ = lean_trigger.ensureForActiveRules(self.allocator, threaded.io(), .{
-                            .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
-                            .state_root = state_root,
-                            .abort = &self.abort_signal,
-                        }) catch |err| {
-                            if (err != error.KernelEnvInvalid) {
-                                var msg_buf: [256]u8 = undefined;
-                                self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, err));
-                                control.journal.finishRun("lean_kernel_unavailable") catch {};
+                        _ = project_rule_activation.ensureActiveRulesLean(
+                            self.allocator,
+                            threaded.io(),
+                            self.run_journal_root,
+                            state_root_opt,
+                            self.workspace.root,
+                            self.require_rules_state_root,
+                            .{
+                                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                                .state_root = effective_state_root,
+                                .abort = &self.abort_signal,
+                            },
+                        ) catch |err| switch (err) {
+                            error.KernelEnvInvalid => {},
+                            error.ProjectRulesStateRootUnavailable => {
+                                self.noteRunRefusal(err, &report);
+                                control.journal.finishRun("project_gate_load_failed") catch {};
                                 control.deinit();
                                 return .{ .refused = err };
-                            }
+                            },
+                            error.InvalidSessionDirectory => {
+                                control.journal.finishRun("project_gate_load_failed") catch {};
+                                control.deinit();
+                                return .{ .refused = err };
+                            },
+                            else => |lean_err| {
+                                var msg_buf: [256]u8 = undefined;
+                                self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, lean_err));
+                                control.journal.finishRun("lean_kernel_unavailable") catch {};
+                                control.deinit();
+                                return .{ .refused = lean_err };
+                            },
                         };
                     }
                 }
                 control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
+                    if (err == error.ProjectRulesStateRootUnavailable) self.noteRunRefusal(err, &report);
                     control.deinit();
                     return .{ .refused = err };
                 };

@@ -235,7 +235,17 @@ pub fn ensureForActiveRules(
 ) Error!EnsureResult {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    if (!hasActiveRules(arena_state.allocator(), opts.state_root)) return .not_needed;
+    const rules_dir = projectRulesDir(arena_state.allocator(), opts.state_root) catch return error.OutOfMemory;
+    return ensureForResolvedRules(allocator, io, rules_dir, opts);
+}
+
+pub fn ensureForResolvedRules(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    rules_dir: []const u8,
+    opts: EnsureOptions,
+) Error!EnsureResult {
+    if (!bundle.hasActive(rules_dir)) return .not_needed;
     return ensureKernel(allocator, io, .project, opts);
 }
 
@@ -330,7 +340,15 @@ pub const Prefetcher = struct {
     pub fn startForActiveRules(self: *Prefetcher, opts: EnsureOptions) bool {
         var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_state.deinit();
-        if (!hasActiveRules(arena_state.allocator(), opts.state_root)) return false;
+        if (opts.state_root.len == 0) return false;
+        const rules_dir = projectRulesDir(arena_state.allocator(), opts.state_root) catch return false;
+        return self.startForResolvedRules(rules_dir, opts);
+    }
+
+    pub fn startForResolvedRules(self: *Prefetcher, rules_dir: []const u8, opts: EnsureOptions) bool {
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena_state.deinit();
+        if (!bundle.hasActive(rules_dir)) return false;
         if (loadStatus(.project) != .missing) return false;
         const pin = checkPolicyAndPin(arena_state.allocator(), opts) catch return false;
 

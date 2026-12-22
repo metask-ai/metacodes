@@ -134,7 +134,16 @@ fn detect_prefix_dir() -> Option<PathBuf> {
 
 pub fn has_active_project_rules(state_dir: &Path) -> bool {
     let active = state_dir.join("project-rules").join("active.json");
-    std::fs::symlink_metadata(active).is_ok()
+    if std::fs::symlink_metadata(active).is_ok() {
+        return true;
+    }
+    let projects_dir = state_dir.join("projects");
+    let Ok(entries) = std::fs::read_dir(projects_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        std::fs::symlink_metadata(entry.path().join("project-rules").join("active.json")).is_ok()
+    })
 }
 
 pub fn lean_install_dir_active(dir: &Path) -> bool {
@@ -4222,5 +4231,14 @@ mod tests {
             r#"{"project_rules":false}"#
         ));
         assert!(!constraints_enforce_project_rules("{}"));
+
+        let split_state = tmp.path().join("split-state");
+        let split_rules = split_state
+            .join("projects")
+            .join("abc123")
+            .join("project-rules");
+        std::fs::create_dir_all(&split_rules).expect("mkdir split rules");
+        std::fs::write(split_rules.join("active.json"), "{}").expect("write split active");
+        assert!(has_active_project_rules(&split_state));
     }
 }
