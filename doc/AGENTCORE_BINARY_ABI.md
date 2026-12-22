@@ -114,8 +114,8 @@ while writable opens and `metacodes` bundle imports fail closed with status 36
 descriptor changes size in Revision 33. Revision 34 separates the saved-session
 directory root from the product state root (#1327): `RuntimeSettingsV1` grows
 from 120 to 136 bytes by appending `sessions_dir` (`BytesViewV1` at offset 120;
-empty resolves `METACODES_SESSIONS_DIR`, then falls back to the resolved state
-root), so multiple products with separate `state_dir` roots (credentials,
+empty resolves the root from the environment and the state root, in the order
+the `sessions_dir` row of the `RuntimeSettingsV1` table gives), so multiple products with separate `state_dir` roots (credentials,
 `config.json`, MCP configuration, `models.toml`, TinyKG, memdir) can share one
 saved-session root (`<sessions root>/projects/<cwd hash>/<session id>/`,
 including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`,
@@ -1022,7 +1022,7 @@ nothing. A create that fails on its settings applies none of them.
 | 84 | `telemetry_code` | `TELEMETRY_OFF` (0) records nothing. `TELEMETRY_ON` (1) does what the CLI does: each Run records its spans in the Session's transcript directory (`METACODES_SPANS=off` turns that off), and the process starts the OTLP exporter that the `OTEL_*` environment variables configure (no exporter when none is set) |
 | 88 | `kg_service_executable` | empty never starts a knowledge-graph service. Otherwise the absolute path of an executable that serves `<exe> --state-dir <root> kgd`, as the `metacodes` CLI does: a Session that selected a KG tool and finds the install's TinyKG service down provisions and starts it with this executable, as the CLI starts it with its own. `METACODES_KG_AUTOSTART=0` and an explicit `METACODES_KG_URL` still turn it off. A relative path is `INVALID_ARGUMENT` |
 | 104 | `writer_product` | empty defaults to `"metacodes-agentcore"`; otherwise UTF-8 product identifier of at most `MAX_WRITER_PRODUCT_BYTES_V1` (128) bytes without control characters, written to saved sessions' `meta.json` `writer_product` field ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)) |
-| 120 | `sessions_dir` | empty resolves `METACODES_SESSIONS_DIR` from the environment and falls back to the resolved state root; otherwise the absolute root for saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journals, and session `tool-results/` artifacts). A sessions root the process already resolved differently is `INVALID_ARGUMENT`. Product config, credentials, MCP settings, `models.toml`, learned context caps, TinyKG, and memdir remain under `state_dir` |
+| 120 | `sessions_dir` | empty resolves, in this order: `METACODES_SESSIONS_DIR`; `$METASK_HOME/sessions` when `METASK_HOME` is set (an absolute path; a relative or unsupported verbatim one leaves no sessions root); the state root when `state_dir` or `METACODES_HOME` names one; otherwise the shared default `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions` on Windows), into which `runtime_create` copies the sessions under `<state root>/projects/` once, leaving the originals in place, and which falls back to the state root with one warning when it cannot be written ([SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)). A non-empty value is the absolute root for saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journals, and session `tool-results/` artifacts). A sessions root the process already resolved differently is `INVALID_ARGUMENT`. Product config, credentials, MCP settings, `models.toml`, learned context caps, TinyKG, and memdir remain under `state_dir` |
 
 `ModelPriceV1` (72 bytes) is `{struct_size, reserved0, model, input_per_mtok,
 output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, reserved[2]}`
@@ -1610,7 +1610,7 @@ the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
 `SessionHostConfigV1` (create and restore), and the `workspace_root`, `cwd`, `directories`,
 `additional_directories`, `path` and `dest_dir` members of the JSON requests
 of the MCP, Skill override, agent, transcript, knowledge-graph and session
-control calls, and for a `METACODES_HOME` or `METACODES_SESSIONS_DIR` the library resolves the state
+control calls, and for a `METACODES_HOME`, `METACODES_SESSIONS_DIR` or `METASK_HOME` the library resolves the state
 or sessions root from. The rule is the same on every platform; outside Windows neither
 spelling is an absolute path.
 
@@ -2275,8 +2275,10 @@ wire contract and accepts only:
   when the process root was resolved from it; otherwise `<workspace_home>/.metacodes`. A saved Session
   (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
   session's own directory, `<sessions root>/projects/<hash>/<session_id>/`
-  (where `<sessions root>` is `RuntimeSettingsV1.sessions_dir`, else
-  `METACODES_SESSIONS_DIR`, else the resolved state root),
+  (where `<sessions root>` is resolved as the `sessions_dir` row of the
+  `RuntimeSettingsV1` table gives: `RuntimeSettingsV1.sessions_dir`, else
+  `METACODES_SESSIONS_DIR`, else `$METASK_HOME/sessions`, else an explicit
+  state root, else `~/.metask/sessions`),
   beside `transcript.jsonl`, where the CLI and `metacodes -p` keep theirs: one
   Run lease then guards a saved session whichever process runs it. A journal
   such a Session left at the earlier location is opened once more before its
@@ -3949,9 +3951,10 @@ the same sessions; anything else is `invalid_cwd`.
 A Session created through the ABI saves itself there when
 `SessionCreateConfigV1.persist_transcript` is 1: under its logical id and its
 canonical `workspace_root` as `cwd`, in the sessions root the Runtime resolved
-(`RuntimeSettingsV1.sessions_dir`, else `METACODES_SESSIONS_DIR`, else the
-resolved state root `RuntimeSettingsV1.state_dir` / `METACODES_HOME`; none is
-`INVALID_STATE`). Saved sessions also store their tool-result artifacts under
+(`RuntimeSettingsV1.sessions_dir`, else `METACODES_SESSIONS_DIR`, else
+`$METASK_HOME/sessions`, else the state root `RuntimeSettingsV1.state_dir` /
+`METACODES_HOME` names, else `~/.metask/sessions`, falling back to the state
+root when that cannot be written; none is `INVALID_STATE`). Saved sessions also store their tool-result artifacts under
 `<session dir>/tool-results/sha256/` so another product with a separate
 `state_dir` sharing the same `sessions_dir` can resume the session and read
 its tool-result artifacts via `ReadArtifact` and `Grep`. Sessions upgraded in
