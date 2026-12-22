@@ -1732,11 +1732,11 @@ const ToolAdmission = struct {
         const rule_spec = @import("metacodes-guard").permission.rule_spec;
         const saved_bound_paths = rule_spec.bound_paths;
         rule_spec.bound_paths = write_binding.boundPaths();
+        defer rule_spec.bound_paths = saved_bound_paths;
         var perm_result: permission_mod.PermissionResult = if (not_offered)
             .deny
         else
             permission_mod.checkPermissionClassified(&pc_nohooks, canonical_name, eff_input, classified);
-        rule_spec.bound_paths = saved_bound_paths;
         if (write_binding != .none) {
             var rebound = write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator) catch |err| {
                 write_binding.deinit(allocator);

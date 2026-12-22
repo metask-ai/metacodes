@@ -1234,8 +1234,15 @@ pub fn deriveFileTarget(
         return null;
     defer allocator.free(read);
     if (!std.mem.eql(u8, declared, read)) return null;
-    const path = (try core.tool_file_target.resolve(allocator, kind, arguments_json, context)) orelse
+    const lexical = (try core.tool_file_target.resolve(allocator, kind, arguments_json, context)) orelse
         return null;
+    const path = if (try core.permission_rule_spec.boundTarget(allocator, lexical)) |bound| blk: {
+        allocator.free(lexical);
+        break :blk switch (bound) {
+            .resolved => |physical| physical,
+            .unresolved, .dangling_link => return null,
+        };
+    } else lexical;
     // The Host receives the path inside the callback JSON, under the same
     // bound as the arguments it came from.
     if (path.len > DEFAULT_MAX_ARGUMENT_BYTES or !std.unicode.utf8ValidateSlice(path)) {
@@ -2312,6 +2319,36 @@ fn testFacts(
         .arguments_digest = try digestCanonicalArguments(allocator, arguments, .{}),
         .file_target = if (target) |value| value.digest else null,
     };
+}
+
+test "a file_target grant matches the bound physical target, so a path that now leads elsewhere through a link does not reuse it" {
+    const allocator = std.testing.allocator;
+    const rule_spec = core.permission_rule_spec;
+    const write = ToolIdentity{ .namespace = .builtin, .name = "Write" };
+    const fallback = Fallback{ .decision = .ask, .source = .mode_fallback };
+    const arguments = "{\"file_path\":\"/w/a/x.txt\",\"content\":\"one\"}";
+    defer rule_spec.bound_paths = &.{};
+
+    const inside = [_]rule_spec.BoundPath{.{ .path = "/w/a/x.txt", .follow_final_link = true, .physical = "/w/a/x.txt" }};
+    rule_spec.bound_paths = &inside;
+    var granted = (try deriveFileTarget(allocator, write, arguments, test_file_context)).?;
+    defer granted.deinit(allocator);
+    const candidate = (try deriveFileTargetCandidate(write, &granted)).?;
+    var state = try State.init(allocator, 1);
+    defer state.deinit();
+    try std.testing.expectEqual(RememberResult.added, try state.remember(.allow_session, candidate, 1));
+    try std.testing.expectEqual(Decision.allow, (try state.decide(write, try testFacts(allocator, write, arguments), .undecided, fallback)).decision);
+
+    const elsewhere = [_]rule_spec.BoundPath{.{ .path = "/w/a/x.txt", .follow_final_link = true, .physical = "/outside/x.txt" }};
+    rule_spec.bound_paths = &elsewhere;
+    var moved = (try deriveFileTarget(allocator, write, arguments, test_file_context)).?;
+    defer moved.deinit(allocator);
+    try std.testing.expectEqualStrings("/outside/x.txt", moved.path);
+    try std.testing.expectEqual(Decision.ask, (try state.decide(write, try testFacts(allocator, write, arguments), .undecided, fallback)).decision);
+
+    const dangling = [_]rule_spec.BoundPath{.{ .path = "/w/a/x.txt", .follow_final_link = true, .physical = null, .dangling_link = true }};
+    rule_spec.bound_paths = &dangling;
+    try std.testing.expect((try deriveFileTarget(allocator, write, arguments, test_file_context)) == null);
 }
 
 test "Revision 17 Permission file_target covers later edits of the same file and nothing else" {

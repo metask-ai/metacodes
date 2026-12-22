@@ -3354,8 +3354,12 @@ part in later decisions; `deny_session`/`allow_session` echo its `rule_id`.
 AgentCore derives `target` exactly as the tool derives the file it opens: the
 tool's own reading of its path argument (`file_path`; `Write` also accepts the
 historical `path`), JSON unescaping, `~` against the Workspace home, relative
-paths against the Workspace root, then lexical normalization (symlinks are not
-resolved). The tool reads only the top-level member, so a nested object or
+paths against the Workspace root, then lexical normalization. During a Run,
+when the call's target was resolved before its permission decision, `target`
+and the grant key are that resolved physical path instead (symlinks and Windows
+junctions followed), so a grant never covers a path that now leads to another
+file through a link; a target whose link has no existing file offers no
+`file_target`. The tool reads only the top-level member, so a nested object or
 an escaped key carrying a second `file_path` names nothing. It offers
 `file_target` only when a strict JSON parse of the arguments finds the same
 top-level path string; arguments that do not name a file the tool could open

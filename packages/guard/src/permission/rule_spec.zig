@@ -544,7 +544,7 @@ pub const BoundPath = struct {
 
 pub threadlocal var bound_paths: []const BoundPath = &.{};
 
-fn boundTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?PhysicalPath {
+pub fn boundTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?PhysicalPath {
     var want_buf: [std.fs.max_path_bytes]u8 = undefined;
     const want = normalizeLexical(&want_buf, path) orelse return null;
     for (bound_paths) |bound| {
