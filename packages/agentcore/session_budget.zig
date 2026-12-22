@@ -1782,6 +1782,7 @@ fn canonicalRequestBytes(
         .stream = true,
         .tools = tools,
         .tool_choice = tool_choice,
+        .signed_thinking = .measured_in_full,
     }, allocator);
     defer allocator.free(encoded);
     var payload_bytes: u64 = 0;

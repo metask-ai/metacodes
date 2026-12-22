@@ -67,6 +67,7 @@ const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const model_context_mod = @import("model_context.zig");
 const RequestProfile = @import("../provider/request_profile.zig").RequestProfile;
 const chatgpt_claims = @import("../provider/chatgpt_claims.zig");
+const reasoning_item = @import("request.zig").reasoning_item;
 const codex_usage = @import("codex_usage.zig");
 const last_error = @import("last_error.zig");
 
@@ -1799,11 +1800,22 @@ pub fn serializeOpenAIRequestWithOverridesAndDialectReport(
         try out.append(allocator, '}');
         first = false;
     }
+    var prefix: ?reasoning_item.RequestPrefix = if (profile.echoes_reasoning_details)
+        try openAIRequestPrefix(allocator, sys_buf.items, tools)
+    else
+        null;
     for (messages) |m| {
         if (!first) try out.append(allocator, ',');
         first = false;
-        try serializeOpenAIMessage(allocator, &out, m, dialect, profile, report);
+        const start = out.items.len;
+        const gate: ?reasoning_item.Gate = if (prefix) |p|
+            .{ .model = model, .prefix = if (profile.thinking_bound_to_prefix) p.digest() else null }
+        else
+            null;
+        try serializeOpenAIMessage(allocator, &out, m, dialect, profile, gate, report);
+        if (prefix) |*p| p.addMessage(out.items[start..]);
     }
+    if (prefix) |p| report.request_prefix = p.digest();
     try out.append(allocator, ']');
     // tools → OpenAI function 形态
     if (tools) |tl| {
@@ -1846,12 +1858,38 @@ pub fn serializeOpenAIRequestWithOverridesAndDialectReport(
     return out.toOwnedSlice(allocator);
 }
 
+fn openAIRequestPrefix(allocator: std.mem.Allocator, system: []const u8, tools: ?[]const json_mod.ToolDefinition) !reasoning_item.RequestPrefix {
+    var serialized: std.ArrayList(u8) = .empty;
+    defer serialized.deinit(allocator);
+    for (tools orelse &.{}) |t| try serializeOpenAITool(allocator, &serialized, t);
+    return .init(system, serialized.items);
+}
+
+fn appendReasoningDetails(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    content: []const types.ApiContent,
+    gate: reasoning_item.Gate,
+) !bool {
+    var any = false;
+    for (content) |c| {
+        if (c != .reasoning_item) continue;
+        const details = reasoning_item.openRouterDetails(c.reasoning_item, gate) orelse continue;
+        try out.appendSlice(allocator, if (any) "," else ",\"reasoning_details\":[");
+        any = true;
+        try out.appendSlice(allocator, std.mem.trim(u8, details[1 .. details.len - 1], " \t\r\n"));
+    }
+    if (any) try out.append(allocator, ']');
+    return any;
+}
+
 fn serializeOpenAIMessage(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     m: types.ApiMessage,
     dialect: dialect_mod.Dialect,
     profile: dialect_mod.ModelProfile,
+    gate: ?reasoning_item.Gate,
     report: *json_mod.SerializationReport,
 ) !void {
     // 收集 text / tool_use / tool_result。OpenAI:assistant 的 tool_use → tool_calls;
@@ -2014,7 +2052,8 @@ fn serializeOpenAIMessage(
     // 每条 assistant tool-call 消息都携带 `reasoning_content` 键,哪怕思考为空串 `""`,缺键直接 400)
     // 把 assistant 消息的 thinking 块按序拼成 `reasoning_content`。无思考且无 tool_use 的普通
     // 历史文本消息仍省略该键,保持跨普通对话轮次的既有请求形态。
-    if (m.role == .assistant and profile.echoes_reasoning_content and !echo_think_chunks) {
+    const details_sent = if (gate) |g| m.role == .assistant and try appendReasoningDetails(allocator, out, m.content, g) else false;
+    if (m.role == .assistant and profile.echoes_reasoning_content and !echo_think_chunks and !details_sent) {
         var reasoning: std.ArrayList(u8) = .empty;
         defer reasoning.deinit(allocator);
         for (m.content) |c| switch (c) {
@@ -2283,6 +2322,7 @@ fn serializeResponsesInputItems(
     for (m.content) |c| switch (c) {
         .reasoning_item => |item| {
             if (!std.mem.eql(u8, item.model, model)) continue;
+            if (reasoning_item.wireOf(item.json) != .openai_responses) continue;
             if (!first.*) try out.append(allocator, ',');
             first.* = false;
             try out.appendSlice(allocator, item.json);

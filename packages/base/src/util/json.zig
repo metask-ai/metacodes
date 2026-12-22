@@ -578,6 +578,78 @@ pub fn topLevelField(data: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
+pub const ArrayElements = struct {
+    data: []const u8,
+    index: usize = 0,
+
+    pub fn next(self: *ArrayElements) ?[]const u8 {
+        const separator: u8 = if (self.index == 0) '[' else ',';
+        const at = skipJsonWhitespace(self.data, self.index);
+        if (at >= self.data.len or self.data[at] != separator) return null;
+        const start = skipJsonWhitespace(self.data, at + 1);
+        self.index = jsonValueEnd(self.data, start) orelse return null;
+        return self.data[start..self.index];
+    }
+};
+
+pub fn arrayElements(data: []const u8) ArrayElements {
+    return .{ .data = data };
+}
+
+pub const ObjectMembers = struct {
+    data: []const u8,
+    index: usize = 0,
+
+    pub const Member = struct { key: []const u8, value: []const u8 };
+
+    pub fn next(self: *ObjectMembers) ?Member {
+        const separator: u8 = if (self.index == 0) '{' else ',';
+        const at = skipJsonWhitespace(self.data, self.index);
+        if (at >= self.data.len or self.data[at] != separator) return null;
+        const key_start = skipJsonWhitespace(self.data, at + 1);
+        if (key_start >= self.data.len or self.data[key_start] != '"') return null;
+        const key_end = jsonValueEnd(self.data, key_start) orelse return null;
+        const colon = skipJsonWhitespace(self.data, key_end);
+        if (colon >= self.data.len or self.data[colon] != ':') return null;
+        const value_start = skipJsonWhitespace(self.data, colon + 1);
+        self.index = jsonValueEnd(self.data, value_start) orelse return null;
+        return .{ .key = self.data[key_start + 1 .. key_end - 1], .value = self.data[value_start..self.index] };
+    }
+};
+
+pub fn objectMembers(data: []const u8) ObjectMembers {
+    return .{ .data = data };
+}
+
+test "objectMembers yields each raw member of a JSON object" {
+    var it = objectMembers("{ \"a\" : \"x\\\"\" ,\"b\":{\"a\":1}, \"c\":null}");
+    const first = it.next().?;
+    try std.testing.expectEqualStrings("a", first.key);
+    try std.testing.expectEqualStrings("\"x\\\"\"", first.value);
+    try std.testing.expectEqualStrings("{\"a\":1}", it.next().?.value);
+    try std.testing.expectEqualStrings("null", it.next().?.value);
+    try std.testing.expect(it.next() == null);
+    var empty = objectMembers("{}");
+    try std.testing.expect(empty.next() == null);
+    var truncated = objectMembers("{\"a\":\"x");
+    try std.testing.expect(truncated.next() == null);
+}
+
+test "arrayElements yields each raw element of a JSON array" {
+    var it = arrayElements(" [ {\"a\":[1,2]} , \"x,]\",3]");
+    try std.testing.expectEqualStrings("{\"a\":[1,2]}", it.next().?);
+    try std.testing.expectEqualStrings("\"x,]\"", it.next().?);
+    try std.testing.expectEqualStrings("3", it.next().?);
+    try std.testing.expect(it.next() == null);
+    var empty = arrayElements("[]");
+    try std.testing.expect(empty.next() == null);
+    var object = arrayElements("{\"a\":1}");
+    try std.testing.expect(object.next() == null);
+    var truncated = arrayElements("[{\"a\":1}, {\"b\"");
+    try std.testing.expect(truncated.next() != null);
+    try std.testing.expect(truncated.next() == null);
+}
+
 /// 顶层成员,且值是**完整闭合的 JSON object**(含两端花括号,借用 data)。键在但值是
 /// null/标量/数组 → null。"有无即语义"的字段(provider usage 等)必须用它判存在:
 /// OpenAI `stream_options.include_usage` 下每个普通 chunk 都带 `"usage":null`,

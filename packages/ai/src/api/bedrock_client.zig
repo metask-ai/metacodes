@@ -71,7 +71,7 @@ pub const DEFAULT_BEDROCK_BASE = "https://bedrock-runtime.us-east-1.amazonaws.co
 /// How a replayable reasoning block starts: the Converse content block, as the
 /// stream wrote it into a `reasoning_item`. Anything else in a `reasoning_item`
 /// (an OpenAI Responses item, say) is not this wire's and is never sent.
-pub const REASONING_ITEM_PREFIX = "{\"reasoningContent\":";
+pub const REASONING_ITEM_PREFIX = @import("request.zig").reasoning_item.BEDROCK_PREFIX;
 
 pub const BedrockClient = struct {
     allocator: std.mem.Allocator,

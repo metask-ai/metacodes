@@ -3,6 +3,219 @@ const types = @import("../types.zig");
 const util_json = @import("metacodes-base").util.json;
 const dialect_mod = @import("dialect.zig");
 
+pub const reasoning_item = struct {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+
+    pub const BEDROCK_PREFIX = "{\"reasoningContent\":";
+    const ANTHROPIC_PREFIX = "{\"anthropic_messages\":";
+    const OPENROUTER_PREFIX = "{\"openrouter_chat\":";
+
+    pub const Digest = [32]u8;
+
+    pub const Wire = enum {
+        anthropic_messages,
+        openrouter_chat,
+        bedrock_converse,
+        openai_responses,
+        unknown,
+
+        pub fn carriesClaudeSignature(self: Wire) bool {
+            return switch (self) {
+                .anthropic_messages, .openrouter_chat, .bedrock_converse => true,
+                .openai_responses, .unknown => false,
+            };
+        }
+    };
+
+    pub fn wireOf(json: []const u8) Wire {
+        if (std.mem.startsWith(u8, json, ANTHROPIC_PREFIX)) return .anthropic_messages;
+        if (std.mem.startsWith(u8, json, OPENROUTER_PREFIX)) return .openrouter_chat;
+        if (std.mem.startsWith(u8, json, BEDROCK_PREFIX)) return .bedrock_converse;
+        const kind = util_json.topLevelStringField(json, "type") orelse return .unknown;
+        return if (std.mem.eql(u8, kind, "reasoning")) .openai_responses else .unknown;
+    }
+
+    fn hexDigest(sha: Sha256) Digest {
+        var state = sha;
+        var full: [Sha256.digest_length]u8 = undefined;
+        state.final(&full);
+        return std.fmt.bytesToHex(full[0..16].*, .lower);
+    }
+
+    fn addPart(sha: *Sha256, bytes: []const u8) void {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, bytes.len, .little);
+        sha.update(&len);
+        sha.update(bytes);
+    }
+
+    fn digestParts(parts: []const []const u8) Digest {
+        var sha = Sha256.init(.{});
+        for (parts) |part| addPart(&sha, part);
+        return hexDigest(sha);
+    }
+
+    pub const RequestPrefix = struct {
+        sha: Sha256,
+
+        pub fn init(system: []const u8, tools: []const u8) RequestPrefix {
+            var self = RequestPrefix{ .sha = Sha256.init(.{}) };
+            addPart(&self.sha, system);
+            addPart(&self.sha, tools);
+            return self;
+        }
+
+        pub fn addMessage(self: *RequestPrefix, serialized: []const u8) void {
+            addPart(&self.sha, serialized);
+        }
+
+        pub fn digest(self: RequestPrefix) Digest {
+            return hexDigest(self.sha);
+        }
+    };
+
+    pub const Gate = struct {
+        model: []const u8,
+        prefix: ?Digest,
+
+        fn admits(self: Gate, model: []const u8, prefix: []const u8) bool {
+            if (!std.mem.eql(u8, model, self.model)) return false;
+            const current = self.prefix orelse return true;
+            return std.mem.eql(u8, prefix, &current);
+        }
+    };
+
+    fn anthropicContent(item: types.ReasoningItemBlock, gate: Gate) ?[]const u8 {
+        return admitted(item, gate, .anthropic_messages, "content");
+    }
+
+    pub fn openRouterDetails(item: types.ReasoningItemBlock, gate: Gate) ?[]const u8 {
+        return admitted(item, gate, .openrouter_chat, "reasoning_details");
+    }
+
+    fn admitted(item: types.ReasoningItemBlock, gate: Gate, comptime wire: Wire, comptime member: []const u8) ?[]const u8 {
+        if (wireOf(item.json) != wire) return null;
+        const envelope = util_json.topLevelObjectField(item.json, @tagName(wire)) orelse return null;
+        const prefix = util_json.topLevelStringField(envelope, "prefix") orelse return null;
+        if (!gate.admits(item.model, prefix)) return null;
+        const value = util_json.topLevelField(envelope, member) orelse return null;
+        var elements = util_json.arrayElements(value);
+        return if (elements.next() == null) null else value;
+    }
+
+    const Entry = union(enum) {
+        thinking: []const u8,
+        text: struct { bytes: usize, digest: []const u8 },
+        tool_use: struct { digest: []const u8 },
+
+        fn parse(element: []const u8) ?Entry {
+            const kind = util_json.topLevelStringField(element, "type") orelse return null;
+            if (std.mem.eql(u8, kind, "thinking") or std.mem.eql(u8, kind, "redacted_thinking")) return .{ .thinking = element };
+            const digest = util_json.topLevelStringField(element, "sha256") orelse return null;
+            if (std.mem.eql(u8, kind, TOOL_USE_REF)) return .{ .tool_use = .{ .digest = digest } };
+            if (!std.mem.eql(u8, kind, TEXT_REF)) return null;
+            const bytes = util_json.topLevelField(element, "bytes") orelse return null;
+            return .{ .text = .{ .bytes = std.fmt.parseInt(usize, bytes, 10) catch return null, .digest = digest } };
+        }
+    };
+
+    const TEXT_REF = "text_ref";
+    const TOOL_USE_REF = "tool_use_ref";
+
+    fn textDigest(text: []const u8) Digest {
+        return digestParts(&.{text});
+    }
+
+    fn toolUseDigest(id: []const u8, name: []const u8, input: []const u8) Digest {
+        return digestParts(&.{ id, name, input });
+    }
+
+    pub const AnthropicRecorder = struct {
+        allocator: std.mem.Allocator,
+        entries: std.ArrayList(u8) = .empty,
+        through_last_thinking: usize = 0,
+        gap: bool = false,
+        replayable: bool = true,
+
+        pub fn init(allocator: std.mem.Allocator) AnthropicRecorder {
+            return .{ .allocator = allocator };
+        }
+
+        pub fn deinit(self: *AnthropicRecorder) void {
+            self.entries.deinit(self.allocator);
+        }
+
+        pub fn thinking(self: *AnthropicRecorder, text_value: []const u8, signature: []const u8) !void {
+            if (signature.len == 0) {
+                self.replayable = false;
+                return;
+            }
+            try self.open("{\"type\":\"thinking\",\"thinking\":");
+            try util_json.serializeString(text_value, &self.entries, self.allocator);
+            try self.entries.appendSlice(self.allocator, ",\"signature\":");
+            try util_json.serializeString(signature, &self.entries, self.allocator);
+            try self.closeThinking();
+        }
+
+        pub fn redactedThinking(self: *AnthropicRecorder, data: []const u8) !void {
+            if (data.len == 0) {
+                self.replayable = false;
+                return;
+            }
+            try self.open("{\"type\":\"redacted_thinking\",\"data\":");
+            try util_json.serializeString(data, &self.entries, self.allocator);
+            try self.closeThinking();
+        }
+
+        pub fn text(self: *AnthropicRecorder, value: []const u8) !void {
+            if (value.len == 0) return self.otherBlock();
+            try self.open("{\"type\":\"" ++ TEXT_REF ++ "\",\"bytes\":");
+            var buf: [20]u8 = undefined;
+            try self.entries.appendSlice(self.allocator, std.fmt.bufPrint(&buf, "{d}", .{value.len}) catch unreachable);
+            try self.closeRef(textDigest(value));
+        }
+
+        pub fn toolUse(self: *AnthropicRecorder, id: []const u8, name: []const u8, input: []const u8) !void {
+            try self.open("{\"type\":\"" ++ TOOL_USE_REF ++ "\"");
+            try self.closeRef(toolUseDigest(id, name, input));
+        }
+
+        pub fn otherBlock(self: *AnthropicRecorder) void {
+            self.gap = true;
+        }
+
+        pub fn finish(self: *const AnthropicRecorder, prefix: Digest) !?[]u8 {
+            if (!self.replayable or self.through_last_thinking == 0) return null;
+            return try std.mem.concat(self.allocator, u8, &.{
+                ANTHROPIC_PREFIX, "{\"prefix\":\"", &prefix, "\",\"content\":[", self.entries.items[0..self.through_last_thinking], "]}}",
+            });
+        }
+
+        fn open(self: *AnthropicRecorder, head: []const u8) !void {
+            if (self.entries.items.len > 0) try self.entries.append(self.allocator, ',');
+            try self.entries.appendSlice(self.allocator, head);
+        }
+
+        fn closeThinking(self: *AnthropicRecorder) !void {
+            try self.entries.append(self.allocator, '}');
+            self.through_last_thinking = self.entries.items.len;
+            if (self.gap) self.replayable = false;
+        }
+
+        fn closeRef(self: *AnthropicRecorder, digest: Digest) !void {
+            try self.entries.appendSlice(self.allocator, ",\"sha256\":\"");
+            try self.entries.appendSlice(self.allocator, &digest);
+            try self.entries.appendSlice(self.allocator, "\"}");
+        }
+    };
+
+    pub fn wrapReasoningDetails(allocator: std.mem.Allocator, prefix: Digest, details: []const u8) ![]u8 {
+        return std.mem.concat(allocator, u8, &.{
+            OPENROUTER_PREFIX, "{\"prefix\":\"", &prefix, "\",\"reasoning_details\":", details, "}}",
+        });
+    }
+};
+
 /// Anthropic Messages API 请求体。
 pub const MessagesRequest = struct {
     model: []const u8,
@@ -27,7 +240,10 @@ pub const MessagesRequest = struct {
     /// 关键前提：prefix 不能含时间戳/UUID 等易变内容。本客户端的 system prompt 和
     /// tool schema 都是常量，天然满足。
     cache_control: ?CacheControl = .{ .type = "ephemeral" },
+    signed_thinking: SignedThinking = .prefix_checked,
 };
+
+pub const SignedThinking = enum { prefix_checked, measured_in_full };
 
 pub const CacheControl = struct {
     type: []const u8 = "ephemeral",
@@ -172,6 +388,7 @@ pub const SerializationReport = struct {
     /// 流句柄,送达水位据此只保护**模型没看到图**的那些消息——插件方言可能按 MIME 一部分
     /// 发原生块、一部分占位,单个布尔表达不了。
     placeholder_ids: std.ArrayList([]const u8) = .empty,
+    request_prefix: ?reasoning_item.Digest = null,
 
     pub fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void {
         self.placeholder_ids.deinit(allocator);
@@ -216,9 +433,6 @@ pub fn serializeMessagesRequestWithDialectReport(
 
     const profile = dialect.profileFor(.anthropic, req.model);
 
-    try result.appendSlice(allocator, ",\"messages\":");
-    try serializeMessages(req.messages, &result, allocator, dialect, profile, report);
-
     const visible_capabilities = @import("dialect.zig").visibleCapabilities(req.tools);
     var system_buf: std.ArrayList(u8) = .empty;
     defer system_buf.deinit(allocator);
@@ -235,6 +449,15 @@ pub fn serializeMessagesRequestWithDialectReport(
         &system_buf,
         allocator,
     );
+    var tools_buf: std.ArrayList(u8) = .empty;
+    defer tools_buf.deinit(allocator);
+    if (req.tools) |tools| try serializeTools(tools, &tools_buf, allocator);
+
+    try result.appendSlice(allocator, ",\"messages\":");
+    var prefix = reasoning_item.RequestPrefix.init(system_buf.items, tools_buf.items);
+    try serializeMessages(req, &prefix, &result, allocator, dialect, profile, report);
+    report.request_prefix = prefix.digest();
+
     if (system_buf.items.len != 0) {
         try result.appendSlice(allocator, ",\"system\":");
         try util_json.serializeString(system_buf.items, &result, allocator);
@@ -243,9 +466,9 @@ pub fn serializeMessagesRequestWithDialectReport(
     try result.appendSlice(allocator, ",\"stream\":");
     try result.appendSlice(allocator, if (req.stream) "true" else "false");
 
-    if (req.tools) |tools| {
+    if (req.tools != null) {
         try result.appendSlice(allocator, ",\"tools\":");
-        try serializeTools(tools, &result, allocator);
+        try result.appendSlice(allocator, tools_buf.items);
     }
 
     // tool_choice:{"type":"auto"} | {"type":"tool","name":"web_search"} 等。
@@ -291,7 +514,8 @@ pub fn serializeMessagesRequestWithDialectReport(
 }
 
 fn serializeMessages(
-    messages: []const types.ApiMessage,
+    req: MessagesRequest,
+    prefix: *reasoning_item.RequestPrefix,
     buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     dialect: @import("dialect.zig").Dialect,
@@ -299,8 +523,14 @@ fn serializeMessages(
     report: *SerializationReport,
 ) !void {
     try buf.append(allocator, '[');
-    for (messages, 0..) |msg, i| {
+    const check_prefix = profile.thinking_bound_to_prefix and req.signed_thinking == .prefix_checked;
+    for (req.messages, 0..) |msg, i| {
         if (i > 0) try buf.append(allocator, ',');
+        const start = buf.items.len;
+        const gate: ?reasoning_item.Gate = if (msg.role == .assistant and hasReasoningItem(msg.content))
+            .{ .model = req.model, .prefix = if (check_prefix) prefix.digest() else null }
+        else
+            null;
         try buf.append(allocator, '{');
         try buf.appendSlice(allocator, "\"role\":");
         try util_json.serializeString(switch (msg.role) {
@@ -308,14 +538,101 @@ fn serializeMessages(
             .assistant => "assistant",
         }, buf, allocator);
         try buf.appendSlice(allocator, ",\"content\":");
-        try serializeContent(msg.content, buf, allocator, dialect, profile, report);
+        try serializeContent(msg.content, gate, buf, allocator, dialect, profile, report);
         try buf.append(allocator, '}');
+        prefix.addMessage(buf.items[start..]);
     }
     try buf.append(allocator, ']');
 }
 
+fn hasReasoningItem(content: []const types.ApiContent) bool {
+    for (content) |block| if (block == .reasoning_item) return true;
+    return false;
+}
+
+fn writeTextBlock(text: []const u8, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+    try util_json.serializeString(text, buf, allocator);
+    try buf.append(allocator, '}');
+}
+
+fn writeToolUseBlock(tool_use: types.ToolUseBlock, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    try buf.appendSlice(allocator, "{\"type\":\"tool_use\",\"id\":");
+    try util_json.serializeString(tool_use.id, buf, allocator);
+    try buf.appendSlice(allocator, ",\"name\":");
+    try util_json.serializeString(tool_use.name, buf, allocator);
+    try buf.appendSlice(allocator, ",\"input\":");
+    try buf.appendSlice(allocator, tool_use.input);
+    try buf.append(allocator, '}');
+}
+
+const PlacedBlocks = struct { text_bytes: usize = 0, tool_uses: usize = 0 };
+
+fn appendSignedThinking(
+    entries: []const u8,
+    answer: []const types.ApiContent,
+    first: bool,
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+) !?PlacedBlocks {
+    const mark = buf.items.len;
+    errdefer buf.shrinkRetainingCapacity(mark);
+    var placed = PlacedBlocks{};
+    const text = firstText(answer);
+    var elements = util_json.arrayElements(entries);
+    while (elements.next()) |element| {
+        const entry = reasoning_item.Entry.parse(element) orelse return withdraw(buf, mark);
+        if (!first or buf.items.len > mark) try buf.append(allocator, ',');
+        switch (entry) {
+            .thinking => |block| try buf.appendSlice(allocator, block),
+            .text => |ref| {
+                if (ref.bytes == 0 or ref.bytes > text.len - placed.text_bytes) return withdraw(buf, mark);
+                const part = text[placed.text_bytes..][0..ref.bytes];
+                if (!std.mem.eql(u8, ref.digest, &reasoning_item.textDigest(part))) return withdraw(buf, mark);
+                try writeTextBlock(part, buf, allocator);
+                placed.text_bytes += ref.bytes;
+            },
+            .tool_use => |ref| {
+                const tool_use = nthToolUse(answer, placed.tool_uses) orelse return withdraw(buf, mark);
+                const digest = reasoning_item.toolUseDigest(tool_use.id, tool_use.name, tool_use.input);
+                if (!std.mem.eql(u8, ref.digest, &digest)) return withdraw(buf, mark);
+                try writeToolUseBlock(tool_use, buf, allocator);
+                placed.tool_uses += 1;
+            },
+        }
+    }
+    return placed;
+}
+
+fn withdraw(buf: *std.ArrayList(u8), mark: usize) ?PlacedBlocks {
+    buf.shrinkRetainingCapacity(mark);
+    return null;
+}
+
+fn answerOf(rest: []const types.ApiContent) []const types.ApiContent {
+    for (rest, 0..) |block, i| if (block == .reasoning_item) {
+        if (reasoning_item.wireOf(block.reasoning_item.json) == .anthropic_messages) return rest[0..i];
+    };
+    return rest;
+}
+
+fn firstText(answer: []const types.ApiContent) []const u8 {
+    for (answer) |block| if (block == .text) return block.text;
+    return "";
+}
+
+fn nthToolUse(answer: []const types.ApiContent, n: usize) ?types.ToolUseBlock {
+    var seen: usize = 0;
+    for (answer) |block| if (block == .tool_use) {
+        if (seen == n) return block.tool_use;
+        seen += 1;
+    };
+    return null;
+}
+
 fn serializeContent(
     content: []const types.ApiContent,
+    gate: ?reasoning_item.Gate,
     buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     dialect: @import("dialect.zig").Dialect,
@@ -323,30 +640,48 @@ fn serializeContent(
     report: *SerializationReport,
 ) !void {
     try buf.append(allocator, '[');
-    // `first` 而非下标控制逗号:`.reasoning_item` 在本方言里整块跳过(OpenAI
-    // Responses 私有的加密续传状态,Anthropic wire 无对应形态),用下标算逗号会
-    // 留下多余的 `,`。无 reasoning_item 时输出与旧实现逐字节相同(prompt-cache
-    // 前缀契约不变)。**不变式**(buildApiMessages 保证):含 reasoning_item 的
-    // 消息一定还有别的 block,故这里不会产出空 `[]`。
+    // `first` 而非下标控制逗号:本 wire 不回传的 `.reasoning_item`(别家协议、别的
+    // 模型、前缀已变)整条跳过,用下标算逗号会留下多余的 `,`。无 reasoning_item 时
+    // 输出与旧实现逐字节相同(prompt-cache 前缀契约不变)。**不变式**(buildApiMessages
+    // 保证):含 reasoning_item 的消息一定还有别的 block,故这里不会产出空 `[]`。
     var first = true;
     var tool_images: std.ArrayList(u8) = .empty;
     defer tool_images.deinit(allocator);
-    for (content) |block| {
-        if (block == .reasoning_item) continue;
-        // thinking 块只回传给声明了回传的方言(DeepSeek 的 Anthropic 端点收无签名的
-        // thinking 块);Claude 拒收没有签名的 thinking 块,而签名没有保存。不回传时
-        // 请求字节与投影 thinking 之前逐字节相同。空的 thinking 块不是推理,不发。
-        if (block == .thinking and (!profile.echoes_reasoning_content or block.thinking.len == 0)) continue;
+    var signed = false;
+    var placed = PlacedBlocks{};
+    for (content, 0..) |stored, i| {
+        var block = stored;
+        switch (stored) {
+            .reasoning_item => |item| {
+                if (reasoning_item.wireOf(item.json) != .anthropic_messages) continue;
+                signed = false;
+                placed = .{};
+                const entries = reasoning_item.anthropicContent(item, gate orelse continue) orelse continue;
+                placed = try appendSignedThinking(entries, answerOf(content[i + 1 ..]), first, buf, allocator) orelse continue;
+                signed = true;
+                first = false;
+                continue;
+            },
+            // 无签名的 thinking 块只回传给声明了回传的方言(DeepSeek 的 Anthropic 端点收);
+            // Claude 拒收。同一条消息已回传签名块时不再重复发。不回传时请求字节与投影
+            // thinking 之前逐字节相同。空的无签名 thinking 块不是推理,不发。
+            .thinking => |t| if (signed or !profile.echoes_reasoning_content or t.len == 0) continue,
+            .text => |t| if (placed.text_bytes > 0) {
+                block = .{ .text = t[placed.text_bytes..] };
+                placed.text_bytes = 0;
+                if (block.text.len == 0) continue;
+            },
+            .tool_use => if (placed.tool_uses > 0) {
+                placed.tool_uses -= 1;
+                continue;
+            },
+            else => {},
+        }
         if (!first) try buf.append(allocator, ',');
         first = false;
         switch (block) {
             .reasoning_item => unreachable, // 上面已 continue
-            .text => |t| {
-                try buf.append(allocator, '{');
-                try buf.appendSlice(allocator, "\"type\":\"text\",\"text\":");
-                try util_json.serializeString(t, buf, allocator);
-                try buf.append(allocator, '}');
-            },
+            .text => |t| try writeTextBlock(t, buf, allocator),
             .thinking => |t| {
                 // 只有声明了回传的方言走到这里(见上方 continue)。
                 try buf.append(allocator, '{');
@@ -354,16 +689,7 @@ fn serializeContent(
                 try util_json.serializeString(t, buf, allocator);
                 try buf.append(allocator, '}');
             },
-            .tool_use => |tu| {
-                try buf.append(allocator, '{');
-                try buf.appendSlice(allocator, "\"type\":\"tool_use\",\"id\":");
-                try util_json.serializeString(tu.id, buf, allocator);
-                try buf.appendSlice(allocator, ",\"name\":");
-                try util_json.serializeString(tu.name, buf, allocator);
-                try buf.appendSlice(allocator, ",\"input\":");
-                try buf.appendSlice(allocator, tu.input);
-                try buf.append(allocator, '}');
-            },
+            .tool_use => |tu| try writeToolUseBlock(tu, buf, allocator),
             .tool_result => |tr| {
                 try buf.append(allocator, '{');
                 try buf.appendSlice(allocator, "\"type\":\"tool_result\",\"tool_use_id\":");
@@ -1271,4 +1597,91 @@ test "SerializationReport: fail-closed 方言把图像结果计入占位,内建 
     try std.testing.expectEqual(@as(usize, 1), native.image_results);
     try std.testing.expectEqual(@as(usize, 0), native.image_placeholders);
     try std.testing.expect(native.imagesNative());
+}
+
+test "reasoning_item: wireOf names the wire each stored item belongs to" {
+    try std.testing.expectEqual(reasoning_item.Wire.anthropic_messages, reasoning_item.wireOf("{\"anthropic_messages\":{\"prefix\":\"p\",\"content\":[]}}"));
+    try std.testing.expectEqual(reasoning_item.Wire.openrouter_chat, reasoning_item.wireOf("{\"openrouter_chat\":{\"prefix\":\"p\",\"reasoning_details\":[]}}"));
+    try std.testing.expectEqual(reasoning_item.Wire.bedrock_converse, reasoning_item.wireOf("{\"reasoningContent\":{\"redactedContent\":\"x\"}}"));
+    try std.testing.expectEqual(reasoning_item.Wire.openai_responses, reasoning_item.wireOf("{\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\"}],\"type\":\"reasoning\"}"));
+    try std.testing.expectEqual(reasoning_item.Wire.unknown, reasoning_item.wireOf("{\"future_wire\":{\"type\":\"reasoning\"}}"));
+    try std.testing.expectEqual(reasoning_item.Wire.unknown, reasoning_item.wireOf("not json"));
+}
+
+test "AnthropicRecorder keeps an empty signed block and records only what precedes the last thinking block" {
+    var recorder = reasoning_item.AnthropicRecorder.init(std.testing.allocator);
+    defer recorder.deinit();
+    try recorder.thinking("", "sig-1");
+    try recorder.redactedThinking("opaque");
+    try recorder.text("answer");
+    try recorder.toolUse("tu_1", "Read", "{}");
+    const prefix = reasoning_item.digestParts(&.{"p"});
+    const json = (try recorder.finish(prefix)).?;
+    defer std.testing.allocator.free(json);
+    const content = reasoning_item.anthropicContent(.{ .model = "m", .json = json }, .{ .model = "m", .prefix = prefix }).?;
+    try std.testing.expectEqualStrings(
+        "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig-1\"},{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}]",
+        content,
+    );
+}
+
+test "AnthropicRecorder makes no item from a response it could not replay whole" {
+    const prefix = reasoning_item.digestParts(&.{"p"});
+    {
+        var unsigned = reasoning_item.AnthropicRecorder.init(std.testing.allocator);
+        defer unsigned.deinit();
+        try unsigned.thinking("a", "sig");
+        try unsigned.thinking("b", "");
+        try std.testing.expectEqual(@as(?[]u8, null), try unsigned.finish(prefix));
+    }
+    {
+        var none = reasoning_item.AnthropicRecorder.init(std.testing.allocator);
+        defer none.deinit();
+        try none.text("only text");
+        try std.testing.expectEqual(@as(?[]u8, null), try none.finish(prefix));
+    }
+    {
+        var gap = reasoning_item.AnthropicRecorder.init(std.testing.allocator);
+        defer gap.deinit();
+        try gap.thinking("a", "sig");
+        gap.otherBlock();
+        try gap.thinking("b", "sig-2");
+        try std.testing.expectEqual(@as(?[]u8, null), try gap.finish(prefix));
+    }
+    {
+        var trailing = reasoning_item.AnthropicRecorder.init(std.testing.allocator);
+        defer trailing.deinit();
+        try trailing.thinking("a", "sig");
+        trailing.otherBlock();
+        const json = (try trailing.finish(prefix)).?;
+        std.testing.allocator.free(json);
+    }
+}
+
+fn recordInterleaved(allocator: std.mem.Allocator) !void {
+    var recorder = reasoning_item.AnthropicRecorder.init(allocator);
+    defer recorder.deinit();
+    try recorder.thinking("one", "sig-1");
+    try recorder.text("between");
+    try recorder.toolUse("tu_1", "Read", "{}");
+    try recorder.redactedThinking("opaque");
+    const json = (try recorder.finish(reasoning_item.digestParts(&.{"p"}))).?;
+    allocator.free(json);
+}
+
+test "AnthropicRecorder releases everything when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, recordInterleaved, .{});
+}
+
+test "an item is admitted for its own wire, its own model and an unchanged prefix only" {
+    const prefix = reasoning_item.digestParts(&.{"p"});
+    const other = reasoning_item.digestParts(&.{"q"});
+    const json = try reasoning_item.wrapReasoningDetails(std.testing.allocator, prefix, "[{\"type\":\"reasoning.encrypted\",\"data\":\"x\"}]");
+    defer std.testing.allocator.free(json);
+    const item = types.ReasoningItemBlock{ .model = "m", .json = json };
+    try std.testing.expectEqualStrings("[{\"type\":\"reasoning.encrypted\",\"data\":\"x\"}]", reasoning_item.openRouterDetails(item, .{ .model = "m", .prefix = prefix }).?);
+    try std.testing.expect(reasoning_item.openRouterDetails(item, .{ .model = "m", .prefix = null }) != null);
+    try std.testing.expect(reasoning_item.openRouterDetails(item, .{ .model = "m", .prefix = other }) == null);
+    try std.testing.expect(reasoning_item.openRouterDetails(item, .{ .model = "n", .prefix = prefix }) == null);
+    try std.testing.expect(reasoning_item.anthropicContent(item, .{ .model = "m", .prefix = prefix }) == null);
 }

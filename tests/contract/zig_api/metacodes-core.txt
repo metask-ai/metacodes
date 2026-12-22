@@ -9616,6 +9616,8 @@ metacodes-core.api_dialect.ModelProfile.image_input_source: image_capability.Sou
 metacodes-core.api_dialect.ModelProfile.supports_multimodal_function_response: bool = false
 metacodes-core.api_dialect.ModelProfile.tool_result_images_as_blocks: bool = false
 metacodes-core.api_dialect.ModelProfile.thinking_switch: ThinkingSwitch = .family
+metacodes-core.api_dialect.ModelProfile.thinking_bound_to_prefix: bool = true
+metacodes-core.api_dialect.ModelProfile.echoes_reasoning_details: bool = false
 metacodes-core.api_dialect.ContentChunks: enum
 metacodes-core.api_dialect.ContentChunks.none
 metacodes-core.api_dialect.ContentChunks.read
@@ -9706,6 +9708,41 @@ metacodes-core.api_dialect.DialectRegistry.register: fn register(self: *DialectR
 metacodes-core.api_dialect.DialectRegistry.lookup: fn lookup(self: *DialectRegistry, kind: ProviderKind, model: []const u8) ?Dialect
 metacodes-core.api_dialect.registry: var DialectRegistry = .{}
 metacodes-core.api_request: file
+metacodes-core.api_request.reasoning_item: struct
+metacodes-core.api_request.reasoning_item.BEDROCK_PREFIX: const = "{\"reasoningContent\":"
+metacodes-core.api_request.reasoning_item.Digest: const = [32]u8
+metacodes-core.api_request.reasoning_item.Wire: enum
+metacodes-core.api_request.reasoning_item.Wire.anthropic_messages
+metacodes-core.api_request.reasoning_item.Wire.openrouter_chat
+metacodes-core.api_request.reasoning_item.Wire.bedrock_converse
+metacodes-core.api_request.reasoning_item.Wire.openai_responses
+metacodes-core.api_request.reasoning_item.Wire.unknown
+metacodes-core.api_request.reasoning_item.Wire.carriesClaudeSignature: fn carriesClaudeSignature(self: Wire) bool
+metacodes-core.api_request.reasoning_item.wireOf: fn wireOf(json: []const u8) Wire
+metacodes-core.api_request.reasoning_item.RequestPrefix: struct
+metacodes-core.api_request.reasoning_item.RequestPrefix.sha: Sha256
+metacodes-core.api_request.reasoning_item.RequestPrefix.init: fn init(system: []const u8, tools: []const u8) RequestPrefix
+metacodes-core.api_request.reasoning_item.RequestPrefix.addMessage: fn addMessage(self: *RequestPrefix, serialized: []const u8) void
+metacodes-core.api_request.reasoning_item.RequestPrefix.digest: fn digest(self: RequestPrefix) Digest
+metacodes-core.api_request.reasoning_item.Gate: struct
+metacodes-core.api_request.reasoning_item.Gate.model: []const u8
+metacodes-core.api_request.reasoning_item.Gate.prefix: ?Digest
+metacodes-core.api_request.reasoning_item.openRouterDetails: fn openRouterDetails(item: types.ReasoningItemBlock, gate: Gate) ?[]const u8
+metacodes-core.api_request.reasoning_item.AnthropicRecorder: struct
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.allocator: std.mem.Allocator
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.entries: std.ArrayList(u8) = .empty
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.through_last_thinking: usize = 0
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.gap: bool = false
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.replayable: bool = true
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.init: fn init(allocator: std.mem.Allocator) AnthropicRecorder
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.deinit: fn deinit(self: *AnthropicRecorder) void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.thinking: fn thinking(self: *AnthropicRecorder, text_value: []const u8, signature: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.redactedThinking: fn redactedThinking(self: *AnthropicRecorder, data: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.text: fn text(self: *AnthropicRecorder, value: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.toolUse: fn toolUse(self: *AnthropicRecorder, id: []const u8, name: []const u8, input: []const u8) !void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.otherBlock: fn otherBlock(self: *AnthropicRecorder) void
+metacodes-core.api_request.reasoning_item.AnthropicRecorder.finish: fn finish(self: *const AnthropicRecorder, prefix: Digest) !?[]u8
+metacodes-core.api_request.reasoning_item.wrapReasoningDetails: fn wrapReasoningDetails(allocator: std.mem.Allocator, prefix: Digest, details: []const u8) ![]u8
 metacodes-core.api_request.MessagesRequest: struct
 metacodes-core.api_request.MessagesRequest.model: []const u8
 metacodes-core.api_request.MessagesRequest.max_tokens: u32 = 16384
@@ -9716,6 +9753,10 @@ metacodes-core.api_request.MessagesRequest.tools: ?[]const ToolDefinition = null
 metacodes-core.api_request.MessagesRequest.tool_choice: ?ToolChoice = null
 metacodes-core.api_request.MessagesRequest.reasoning_effort: ?types.ReasoningEffort = null
 metacodes-core.api_request.MessagesRequest.cache_control: ?CacheControl = .{ .type = "ephemeral" }
+metacodes-core.api_request.MessagesRequest.signed_thinking: SignedThinking = .prefix_checked
+metacodes-core.api_request.SignedThinking: enum
+metacodes-core.api_request.SignedThinking.prefix_checked
+metacodes-core.api_request.SignedThinking.measured_in_full
 metacodes-core.api_request.CacheControl: struct
 metacodes-core.api_request.CacheControl.type: []const u8 = "ephemeral"
 metacodes-core.api_request.CacheControl.ttl: ?[]const u8 = null
@@ -9758,6 +9799,7 @@ metacodes-core.api_request.SerializationReport: struct
 metacodes-core.api_request.SerializationReport.image_results: usize = 0
 metacodes-core.api_request.SerializationReport.image_placeholders: usize = 0
 metacodes-core.api_request.SerializationReport.placeholder_ids: std.ArrayList([]const u8) = .empty
+metacodes-core.api_request.SerializationReport.request_prefix: ?reasoning_item.Digest = null
 metacodes-core.api_request.SerializationReport.deinit: fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void
 metacodes-core.api_request.SerializationReport.notePlaceholder: fn notePlaceholder(self: *SerializationReport, allocator: std.mem.Allocator, tool_use_id: []const u8) !void
 metacodes-core.api_request.SerializationReport.imagesNative: fn imagesNative(self: SerializationReport) bool
@@ -9843,6 +9885,7 @@ metacodes-core.model_adapter.ToolChoiceSupport.auto_only
 metacodes-core.model_adapter.ModelProfile = metacodes-core.api_dialect.ModelProfile
 metacodes-core.model_adapter.ProviderKind = metacodes-core.api_dialect.ProviderKind
 metacodes-core.model_adapter.profileFor: fn profileFor(kind: ProviderKind, model: []const u8) ModelProfile
+metacodes-core.model_adapter.knownNotClaude: fn knownNotClaude(model: []const u8) bool
 metacodes-core.model_adapter.familyImageInput: fn familyImageInput(model: []const u8) ?bool
 metacodes-core.model_adapter.knownVisionFamily: fn knownVisionFamily(model: []const u8) bool
 metacodes-core.model_adapter.glmVisionVariant: fn glmVisionVariant(model: []const u8) bool
@@ -14352,6 +14395,19 @@ metacodes-core.util_json.extractStringOrNumberField: fn extractStringOrNumberFie
 metacodes-core.util_json.extractBoolField: fn extractBoolField(data: []const u8, field: []const u8) ?bool
 metacodes-core.util_json.extractIntField: fn extractIntField(data: []const u8, field: []const u8) u64
 metacodes-core.util_json.topLevelField: fn topLevelField(data: []const u8, key: []const u8) ?[]const u8
+metacodes-core.util_json.ArrayElements: struct
+metacodes-core.util_json.ArrayElements.data: []const u8
+metacodes-core.util_json.ArrayElements.index: usize = 0
+metacodes-core.util_json.ArrayElements.next: fn next(self: *ArrayElements) ?[]const u8
+metacodes-core.util_json.arrayElements: fn arrayElements(data: []const u8) ArrayElements
+metacodes-core.util_json.ObjectMembers: struct
+metacodes-core.util_json.ObjectMembers.data: []const u8
+metacodes-core.util_json.ObjectMembers.index: usize = 0
+metacodes-core.util_json.ObjectMembers.Member: struct
+metacodes-core.util_json.ObjectMembers.Member.key: []const u8
+metacodes-core.util_json.ObjectMembers.Member.value: []const u8
+metacodes-core.util_json.ObjectMembers.next: fn next(self: *ObjectMembers) ?Member
+metacodes-core.util_json.objectMembers: fn objectMembers(data: []const u8) ObjectMembers
 metacodes-core.util_json.topLevelObjectField: fn topLevelObjectField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.topLevelStringField: fn topLevelStringField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.topLevelBoolField: fn topLevelBoolField(data: []const u8, key: []const u8) ?bool

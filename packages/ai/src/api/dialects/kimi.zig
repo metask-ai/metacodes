@@ -60,8 +60,8 @@
 //! - Kimi Code 的 Responses wire:reasoning item 由 OpenAI 通用序列化逐字节回传。
 //! - `prompt_cache_key`:profile 声明支持(`supports_prompt_cache_key`),请求覆盖里有 key
 //!   时才发;Kimi Code 订阅要求必发。
-//! - Anthropic wire 要求把响应里的 thinking 块(含 `signature`)原样带回;中立 IR 不保存
-//!   签名,本方言不回传 thinking 块(与 Claude 方言相同)。
+//! - Anthropic wire 要求把响应里的 thinking 块(含 `signature`)原样带回:带签名的块原样
+//!   回传,没有签名的不回传(与 Claude 方言相同)。
 //!
 //! ## 已知差异
 //!
@@ -272,9 +272,17 @@ const Messages = struct {
         try out.append(a, '}');
     }
 
+    fn messagesProfile(ctx: *anyopaque, kind: ProviderKind, model: []const u8) ModelProfile {
+        _ = ctx;
+        var p = model_adapter.profileFor(kind, model);
+        p.thinking_bound_to_prefix = false;
+        return p;
+    }
+
     const dialect = blk: {
         var d = claude.wire;
         d.serializeThinkingFn = serializeThinking;
+        d.profileFn = messagesProfile;
         break :blk d;
     };
 };

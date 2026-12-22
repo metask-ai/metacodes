@@ -6067,6 +6067,7 @@ fn serializeForEstimation(
         .stream = true,
         .tools = tool_defs,
         .reasoning_effort = provider.reasoningEffort(),
+        .signed_thinking = .measured_in_full,
     }, allocator);
     return .{ .body = body, .image_tokens = image_tokens };
 }
