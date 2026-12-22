@@ -106,6 +106,7 @@ pub const DivergedEntry = struct {
 pub const FailedEntry = struct {
     session_id: []const u8,
     reason: []const u8,
+    source_path: ?[]const u8 = null,
 };
 
 pub const AnomalousEntry = struct {
@@ -150,6 +151,7 @@ pub const MigrateReport = struct {
         for (self.failed) |e| {
             allocator.free(e.session_id);
             allocator.free(e.reason);
+            if (e.source_path) |p| allocator.free(p);
         }
         if (self.failed.len > 0) allocator.free(self.failed);
         for (self.refreshed) |r| allocator.free(r);
@@ -246,6 +248,7 @@ const ReportBuilder = struct {
         for (self.failed.items) |e| {
             self.allocator.free(e.session_id);
             self.allocator.free(e.reason);
+            if (e.source_path) |p| self.allocator.free(p);
         }
         self.failed.deinit(self.allocator);
         for (self.refreshed.items) |r| self.allocator.free(r);
@@ -294,6 +297,7 @@ const ReportBuilder = struct {
             for (failed) |e| {
                 self.allocator.free(e.session_id);
                 self.allocator.free(e.reason);
+                if (e.source_path) |p| self.allocator.free(p);
             }
             self.allocator.free(failed);
         }
@@ -403,13 +407,20 @@ const ReportBuilder = struct {
     }
 
     fn recordFailed(self: *ReportBuilder, sid: []const u8, reason: []const u8) error{OutOfMemory}!void {
+        return self.recordFailedAt(sid, reason, null);
+    }
+
+    fn recordFailedAt(self: *ReportBuilder, sid: []const u8, reason: []const u8, source_path: ?[]const u8) error{OutOfMemory}!void {
         const owned_sid = try self.allocator.dupe(u8, sid);
         errdefer self.allocator.free(owned_sid);
         const owned_reason = try self.allocator.dupe(u8, reason);
         errdefer self.allocator.free(owned_reason);
+        const owned_path: ?[]const u8 = if (source_path) |p| try self.allocator.dupe(u8, p) else null;
+        errdefer if (owned_path) |p| self.allocator.free(p);
         try self.failed.append(self.allocator, .{
             .session_id = owned_sid,
             .reason = owned_reason,
+            .source_path = owned_path,
         });
     }
 };
@@ -563,7 +574,7 @@ fn runStartupMigrationOnce(
     defer state.deinit(allocator);
     const same_legacy = if (state.legacy) |l| std.mem.eql(u8, l, legacy_state_root) else false;
 
-    if (same_legacy and state.fingerprint != 0 and state.fingerprint == fingerprint) {
+    if (same_legacy and state.fingerprint != 0 and state.fingerprint == fingerprint and retriesUnchanged(&state)) {
         var lock = MigrationLock.tryAcquire(allocator, target_sessions_root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WouldBlock => return .{ .effective_sessions_root = target_sessions_root, .skipped_unchanged = true },
@@ -607,6 +618,7 @@ fn runStartupMigrationOnce(
         .notified_unmoved = unmoved_digest,
         .notified_diverged = if (diverged_digest != 0) diverged_digest else state.notified_diverged,
         .signatures = report.signatures,
+        .failed = report.failed,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WriteFailed => log.warn("session_migrate", "cannot record the migration state under the shared sessions directory; the next start scans the legacy sessions again", .{}),
@@ -657,9 +669,32 @@ fn isPermanentFailure(reason: []const u8) bool {
     return false;
 }
 
+fn isUnreadableSourceFailure(entry: FailedEntry) bool {
+    if (entry.source_path == null) return false;
+    const reasons = [_][]const u8{ "open_failed", "read_failed", "stat_failed" };
+    for (reasons) |r| if (std.mem.eql(u8, r, entry.reason)) return true;
+    return false;
+}
+
 fn reportComplete(report: *const MigrateReport) bool {
     if (report.skipped_locked.len > 0 or report.compare_incomplete) return false;
-    for (report.failed) |f| if (!isPermanentFailure(f.reason)) return false;
+    for (report.failed) |f| if (!isPermanentFailure(f.reason) and !isUnreadableSourceFailure(f)) return false;
+    return true;
+}
+
+fn retrySignature(path: []const u8) u64 {
+    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return 0;
+    const st = pfs.statNoFollow(z.ptr) catch return 0;
+    var hasher = std.hash.Wyhash.init(0);
+    hashStat(&hasher, st);
+    return hasher.final() | 1;
+}
+
+fn retriesUnchanged(state: *const MigrationState) bool {
+    for (state.retries.items) |entry| {
+        if (retrySignature(entry.path) != entry.signature) return false;
+    }
     return true;
 }
 
@@ -831,14 +866,22 @@ const MigrationState = struct {
     notified_unmoved: u64 = 0,
     notified_diverged: u64 = 0,
     signatures: SignatureMap = .empty,
+    retries: std.ArrayList(RetryEntry) = .empty,
 
     fn deinit(self: *MigrationState, allocator: std.mem.Allocator) void {
         if (self.legacy) |l| allocator.free(l);
         self.legacy = null;
+        for (self.retries.items) |entry| allocator.free(entry.path);
+        self.retries.deinit(allocator);
         var it = self.signatures.keyIterator();
         while (it.next()) |key| allocator.free(key.*);
         self.signatures.deinit(allocator);
     }
+};
+
+const RetryEntry = struct {
+    signature: u64,
+    path: []u8,
 };
 
 const StateRecord = struct {
@@ -847,6 +890,7 @@ const StateRecord = struct {
     notified_unmoved: u64,
     notified_diverged: u64,
     signatures: []const SignatureEntry,
+    failed: []const FailedEntry = &.{},
 };
 
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -874,6 +918,8 @@ fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8) err
             state.notified_diverged = std.fmt.parseInt(u64, line["notified_diverged=".len..], 16) catch 0;
         } else if (std.mem.startsWith(u8, line, "sig=")) {
             try parseSignatureLine(allocator, &state.signatures, line["sig=".len..]);
+        } else if (std.mem.startsWith(u8, line, "retry=")) {
+            try parseRetryLine(allocator, &state.retries, line["retry=".len..]);
         }
     }
     return state;
@@ -892,6 +938,16 @@ fn parseSignatureLine(allocator: std.mem.Allocator, map: *SignatureMap, text: []
     try map.put(allocator, key, .{ .size = size, .tail = tail });
 }
 
+fn parseRetryLine(allocator: std.mem.Allocator, list: *std.ArrayList(RetryEntry), text: []const u8) error{OutOfMemory}!void {
+    const colon = std.mem.indexOfScalar(u8, text, ':') orelse return;
+    const signature = std.fmt.parseInt(u64, text[0..colon], 16) catch return;
+    const path = text[colon + 1 ..];
+    if (path.len == 0) return;
+    const owned = try allocator.dupe(u8, path);
+    errdefer allocator.free(owned);
+    try list.append(allocator, .{ .signature = signature, .path = owned });
+}
+
 fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, record: StateRecord) error{ OutOfMemory, WriteFailed }!void {
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
@@ -901,6 +957,12 @@ fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, re
     ) catch return error.OutOfMemory;
     for (record.signatures) |entry| {
         out.writer.print("sig={s}:{d}:{x:0>16}\n", .{ entry.session_id, entry.signature.size, entry.signature.tail }) catch return error.OutOfMemory;
+    }
+    for (record.failed) |entry| {
+        if (!isUnreadableSourceFailure(entry)) continue;
+        const path = entry.source_path.?;
+        if (std.mem.indexOfScalar(u8, path, '\n') != null) continue;
+        out.writer.print("retry={x:0>16}:{s}\n", .{ retrySignature(path), path }) catch return error.OutOfMemory;
     }
     const bytes = out.written();
     const final_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
@@ -1240,6 +1302,7 @@ const PlaceRequest = struct {
     dst_lock: *session_lock.SessionLock,
     hook_target_root: ?[]const u8 = null,
     tracker: ?*ProgressTracker = null,
+    failed_source: ?*FailedSource = null,
 };
 
 const PlaceError = CopyError || error{ TargetMkdirFailed, StagingMkdirFailed, StagingSyncFailed, TargetCleanupFailed };
@@ -1287,7 +1350,7 @@ fn placeSessionCopy(allocator: std.mem.Allocator, req: PlaceRequest) PlaceError!
         if (req.hook_target_root) |root| if (testing_hooks.after_staging_created) |hook| hook(staging_z, root);
     }
 
-    var stats: CopyStats = .{ .tracker = req.tracker };
+    var stats: CopyStats = .{ .tracker = req.tracker, .failed_source = req.failed_source };
     try copyTreeValidated(allocator, req.source_session_dir, staging_z, "", 0, false, &stats);
     if (req.heal) {
         if (builtin.is_test) if (testing_hooks.before_target_replace) |hook| hook(req.dst_session_z);
@@ -1550,6 +1613,7 @@ fn migrateCandidate(
         return;
     }
 
+    var failed_source: FailedSource = .{};
     var dst_lock: session_lock.SessionLock = .{};
     defer dst_lock.release();
     if (target_state == .no_payload) {
@@ -1567,9 +1631,10 @@ fn migrateCandidate(
         .heal = target_state == .no_payload,
         .dst_lock = &dst_lock,
         .tracker = tracker,
+        .failed_source = &failed_source,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return builder.recordFailed(name, placeErrorReason(err));
+        return builder.recordFailedAt(name, placeErrorReason(err), failed_source.get());
     };
     switch (placed) {
         .moved => |stats| {
@@ -2096,6 +2161,28 @@ const CopyStats = struct {
     bytes_copied: u64 = 0,
     files_cloned: usize = 0,
     tracker: ?*ProgressTracker = null,
+    failed_source: ?*FailedSource = null,
+
+    fn markSource(self: ?*CopyStats, path: []const u8) void {
+        const stats = self orelse return;
+        const site = stats.failed_source orelse return;
+        site.set(path);
+    }
+};
+
+const FailedSource = struct {
+    buf: [std.fs.max_path_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *FailedSource, path: []const u8) void {
+        if (path.len > self.buf.len) return;
+        @memcpy(self.buf[0..path.len], path);
+        self.len = path.len;
+    }
+
+    fn get(self: *const FailedSource) ?[]const u8 {
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
 };
 
 fn isSkippedSessionEntry(depth: u32, name: []const u8) bool {
@@ -2135,7 +2222,10 @@ fn copyTreeValidated(
             try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
         defer allocator.free(rel_path);
 
-        const st = pfs.statNoFollow(src_child_z.ptr) catch return error.StatFailed;
+        const st = pfs.statNoFollow(src_child_z.ptr) catch {
+            CopyStats.markSource(stats, src_child);
+            return error.StatFailed;
+        };
         switch (st.kind) {
             .symlink => return error.SymlinkRejected,
             .directory => {
@@ -2182,11 +2272,17 @@ fn copyAndVerifyRegularFile(
     stats: ?*CopyStats,
 ) CopyError!u64 {
     const src_fd = pfs.open(src_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (src_fd < 0) return error.OpenFailed;
+    if (src_fd < 0) {
+        CopyStats.markSource(stats, src_z);
+        return error.OpenFailed;
+    }
     defer pfs.close(src_fd);
     pfs.makeCloseOnExec(src_fd) catch return error.OpenFailed;
 
-    const src_info = pfs.fileInfo(src_fd) catch return error.StatFailed;
+    const src_info = pfs.fileInfo(src_fd) catch {
+        CopyStats.markSource(stats, src_z);
+        return error.StatFailed;
+    };
     if (!src_info.is_regular) return error.UnsupportedFileKind;
     if (src_info.link_count != 1) return error.HardlinkRejected;
 
@@ -2217,6 +2313,7 @@ fn copyAndVerifyRegularFile(
         const n = pfs.read(src_fd, &buf);
         if (n < 0) {
             if (!is_windows and pfs.lastErrnoIs(.INTR)) continue;
+            CopyStats.markSource(stats, src_z);
             return error.ReadFailed;
         }
         if (n == 0) break;

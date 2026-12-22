@@ -2523,3 +2523,170 @@ test "PR-3b T1 L2 session_migrate: a source file carrying a BSD immutable flag i
     defer a.free(dst_tr);
     try std.testing.expectEqual(@as(u32, 0), try Flags.of(a, dst_tr));
 }
+
+fn chmodPath(a: std.mem.Allocator, path: []const u8, mode: c_uint) !void {
+    const z = try a.dupeZ(u8, path);
+    defer a.free(z);
+    if (pfs.chmod(z.ptr, mode) != 0) return error.TestChmodFailed;
+}
+
+fn touchWriteOnly(a: std.mem.Allocator, path: []const u8, seconds: i64) !void {
+    const z = try a.dupeZ(u8, path);
+    defer a.free(z);
+    const fd = pfs.open(z.ptr, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true }, 0);
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    const times = [2]std.c.timespec{
+        .{ .sec = @intCast(seconds), .nsec = 0 },
+        .{ .sec = @intCast(seconds), .nsec = 0 },
+    };
+    if (std.c.futimens(fd, &times) != 0) return error.TestFutimensFailed;
+}
+
+test "PR-3b R1 L2 session_migrate: an unreadable source file does not force a rescan on every start, and a change to its time or permissions retries it" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var roots = try Pr3bRoots.init(a, try pr3bTmpBase(&tmp, &root_buf));
+    defer roots.deinit(a);
+    const sid = transcript.genSessionId();
+    const old_dir = try roots.oldDir(a, sid);
+    defer a.free(old_dir);
+    const new_dir = try roots.newDir(a, sid);
+    defer a.free(new_dir);
+    try writeFile(a, old_dir, "meta.json", pr3b_meta);
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr);
+    const meta_path = try std.fmt.allocPrint(a, "{s}/meta.json", .{old_dir});
+    defer a.free(meta_path);
+    try chmodPath(a, meta_path, 0o200);
+    defer chmodPath(a, meta_path, 0o600) catch {};
+
+    var first = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer first.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), first.report.failed.len);
+    try std.testing.expectEqualStrings("open_failed", first.report.failed[0].reason);
+    try std.testing.expectEqualStrings(meta_path, first.report.failed[0].source_path.?);
+    try std.testing.expect(first.notice != null);
+    try std.testing.expect(!try pathExists(a, new_dir));
+
+    var second = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer second.deinit(a);
+    try std.testing.expect(second.skipped_unchanged);
+
+    try touchWriteOnly(a, meta_path, try modifiedSeconds(a, old_dir) - 600);
+    var third = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer third.deinit(a);
+    try std.testing.expect(!third.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), third.report.failed.len);
+    try std.testing.expect(third.notice == null);
+
+    var fourth = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer fourth.deinit(a);
+    try std.testing.expect(fourth.skipped_unchanged);
+
+    try chmodPath(a, meta_path, 0o600);
+    var fifth = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer fifth.deinit(a);
+    try std.testing.expect(!fifth.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), fifth.report.migrated.len);
+    try expectFileBytes(a, new_dir, "meta.json", pr3b_meta);
+}
+
+test "PR-3b R2 L2 transcript: a second shared copy under a legacy cwd hash that cannot be removed is hidden by the deletion marker and reported as retained" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var roots = try Pr3bRoots.init(a, try pr3bTmpBase(&tmp, &root_buf));
+    defer roots.deinit(a);
+    const link_rel = "repo-link";
+    try tmp.dir.symLink(std.testing.io, roots.work, link_rel, .{});
+    const link_cwd = try std.fmt.allocPrint(a, "{s}/{s}", .{ roots.base, link_rel });
+    defer a.free(link_cwd);
+
+    const sid = transcript.genSessionId();
+    const canonical_dir = try transcript.sessionDir(a, .{ .path = roots.new_root }, roots.work, sid);
+    defer a.free(canonical_dir);
+    const raw_hash = transcript.hashCwd(link_cwd);
+    const raw_dir = try transcript.sessionDirForHash(a, .{ .path = roots.new_root }, raw_hash[0..], sid);
+    defer a.free(raw_dir);
+    try std.testing.expect(!std.mem.eql(u8, canonical_dir, raw_dir));
+    for ([_][]const u8{ canonical_dir, raw_dir }) |dir| {
+        try writeFile(a, dir, "meta.json", pr3b_meta);
+        try writeFile(a, dir, "transcript.jsonl", pr3b_tr);
+    }
+    const raw_project = std.fs.path.dirname(raw_dir).?;
+    try chmodPath(a, raw_project, 0o500);
+    defer chmodPath(a, raw_project, 0o700) catch {};
+
+    var outcome = try transcript.deleteSessionEverywhere(a, .{ .path = roots.new_root }, null, link_cwd, sid);
+    defer outcome.deinit(a);
+    try std.testing.expectEqualStrings(raw_dir, outcome.legacy_retained.?);
+    try std.testing.expect(!try pathExists(a, canonical_dir));
+    try expectFileBytes(a, raw_dir, "transcript.jsonl", pr3b_tr);
+    const markers = try std.fmt.allocPrint(a, "{s}/{s}", .{ roots.new_root, transcript.DELETED_MARKERS_DIR });
+    defer a.free(markers);
+    try expectEntries(a, markers, &.{sid.asSlice()});
+
+    const merged = try transcript.listSessionsMerged(link_cwd, .{ .path = roots.new_root }, null, a);
+    defer transcript.freeSessionList(merged, a);
+    try std.testing.expectEqual(@as(usize, 0), merged.len);
+    try std.testing.expect((try transcript.resolveExistingSessionDirWithLegacyRoot(a, .{ .path = roots.new_root }, null, link_cwd, sid)) == null);
+    try std.testing.expectError(error.NotFound, transcript.deleteSessionEverywhere(a, .{ .path = roots.new_root }, null, link_cwd, sid));
+}
+
+test "PR-3b N1 L2 session_migrate: a fallback run that rewrote the legacy meta with default title and archive flags does not undo a rename and archive made in the shared copy" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var roots = try Pr3bRoots.init(a, try pr3bTmpBase(&tmp, &root_buf));
+    defer roots.deinit(a);
+    const sid = transcript.genSessionId();
+    const old_dir = try roots.oldDir(a, sid);
+    defer a.free(old_dir);
+    const new_dir = try roots.newDir(a, sid);
+    defer a.free(new_dir);
+    try writeFile(a, old_dir, "meta.json", pr3b_meta);
+    try writeFile(a, old_dir, "transcript.jsonl", pr3b_tr);
+    var first = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    first.deinit(a);
+
+    try transcript.renameSessionDir(a, new_dir, "named in the shared copy");
+    try transcript.setArchivedDir(a, new_dir, true);
+    const shared_meta_path = try std.fmt.allocPrint(a, "{s}/meta.json", .{new_dir});
+    defer a.free(shared_meta_path);
+    try setMtimeSeconds(a, shared_meta_path, try modifiedSeconds(a, shared_meta_path) - 600);
+
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try transcript.loadTranscript(&conv, old_dir, a);
+        var writer = try transcript.Writer.openExisting(a, try a.dupe(u8, old_dir), "test-model", conv.len());
+        defer writer.deinit();
+        try conv.appendText(.user, "turn written during the fallback run");
+        writer.flush(&conv);
+    }
+    const legacy_meta = try readFile(a, old_dir, "meta.json");
+    defer a.free(legacy_meta);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_meta, "\"custom_title\":\"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_meta, "\"archived\":false") != null);
+
+    var second = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
+    defer second.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), second.report.refreshed.len);
+    const shared_tr = try readFile(a, new_dir, "transcript.jsonl");
+    defer a.free(shared_tr);
+    try std.testing.expect(std.mem.indexOf(u8, shared_tr, "during the fallback run") != null);
+    const merged_meta = try readFile(a, new_dir, "meta.json");
+    defer a.free(merged_meta);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, merged_meta, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("named in the shared copy", parsed.value.object.get("custom_title").?.string);
+    try std.testing.expect(parsed.value.object.get("archived").?.bool);
+    try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("message_count").?.integer);
+}

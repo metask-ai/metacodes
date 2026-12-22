@@ -139,8 +139,11 @@ sessions that cannot be copied are summed up in one `note:` line. If you
 downgrade to an older binary that only reads `~/.metacodes/projects`, sessions
 written after migration are not visible there. Turns the older binary adds to a
 session are picked up by the next newer start when the shared copy has not
-changed since; when both copies changed, the newer binary keeps its copy and
-prints where the older copy is.
+changed since; when both copies changed (including after the older binary
+compacted or retried, which rewrites its transcript), the newer binary keeps its
+copy and prints where the older copy is. `METASK_HOME` only moves the shared
+root: a test or script that sets it without its own `HOME` (`USERPROFILE` on
+Windows) migrates the real `~/.metacodes` sessions, so isolate `HOME` as well.
 
 `metacodes doctor` shows the state root and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line

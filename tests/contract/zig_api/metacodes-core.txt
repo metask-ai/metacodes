@@ -4909,6 +4909,7 @@ metacodes-core.session_migrate.DivergedEntry.legacy_path: []const u8
 metacodes-core.session_migrate.FailedEntry: struct
 metacodes-core.session_migrate.FailedEntry.session_id: []const u8
 metacodes-core.session_migrate.FailedEntry.reason: []const u8
+metacodes-core.session_migrate.FailedEntry.source_path: ?[]const u8 = null
 metacodes-core.session_migrate.AnomalousEntry: struct
 metacodes-core.session_migrate.AnomalousEntry.session_id: []const u8
 metacodes-core.session_migrate.AnomalousEntry.path: []const u8
