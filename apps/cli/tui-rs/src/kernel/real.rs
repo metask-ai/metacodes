@@ -124,7 +124,11 @@ pub const MCP_RECONNECT_COMMAND: &str = "/mcp reconnect";
 
 pub const MCP_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-pub const LEAN_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+pub use super::lean_wait::LEAN_WAIT_POLL;
+pub use super::lean_wait::constraints_enforce_project_rules;
+pub use super::lean_wait::has_active_project_rules;
+pub use super::lean_wait::lean_install_dir_active;
+pub use super::lean_wait::lean_wait_active;
 
 fn detect_prefix_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -132,54 +136,11 @@ fn detect_prefix_dir() -> Option<PathBuf> {
     Some(bin_dir.parent()?.to_path_buf())
 }
 
-pub fn has_active_project_rules(state_dir: &Path) -> bool {
-    let active = state_dir.join("project-rules").join("active.json");
-    if std::fs::symlink_metadata(active).is_ok() {
-        return true;
-    }
-    let projects_dir = state_dir.join("projects");
-    let Ok(entries) = std::fs::read_dir(projects_dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        std::fs::symlink_metadata(entry.path().join("project-rules").join("active.json")).is_ok()
-    })
-}
-
-pub fn lean_install_dir_active(dir: &Path) -> bool {
-    if !dir.join("staging").is_dir() && !dir.join("downloads").is_dir() {
-        return false;
-    }
-    let lock_path = dir.join("install.lock");
-    let Ok(file) = std::fs::OpenOptions::new().read(true).open(lock_path) else {
-        return false;
-    };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-}
-
-pub fn lean_wait_active(prefix_dir: Option<&Path>, state_dir: &Path) -> bool {
-    if !has_active_project_rules(state_dir) {
-        return false;
-    }
-    if let Some(prefix) = prefix_dir
-        && lean_install_dir_active(&prefix.join("libexec").join("metacodes"))
-    {
-        return true;
-    }
-    lean_install_dir_active(&state_dir.join("components").join("lean-kernel"))
-}
-
-pub fn constraints_enforce_project_rules(constraints: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(constraints)
-        .ok()
-        .and_then(|v| v.get("project_rules").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
-}
-
 fn spawn_lean_wait_watcher(
     done: Arc<AtomicBool>,
     prefix_dir: Option<PathBuf>,
     state_dir: PathBuf,
+    workspace_root: PathBuf,
     bridge: Bridge,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -187,7 +148,7 @@ fn spawn_lean_wait_watcher(
         .spawn(move || {
             let mut shown = false;
             while !done.load(Ordering::SeqCst) && !bridge.aborting.load(Ordering::SeqCst) {
-                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir);
+                let active = lean_wait_active(prefix_dir.as_deref(), &state_dir, &workspace_root);
                 if active && !shown {
                     shown = true;
                     (bridge.sink)(KernelMsg::LeanWait(true));
@@ -1882,8 +1843,9 @@ impl RealKernel {
             (run.skill_id, run.catalog_revision, arguments)
         });
         let watch_lean = constraints_enforce_project_rules(&constraints)
-            && has_active_project_rules(&self.config.state_dir);
+            && has_active_project_rules(&self.config.state_dir, &self.config.workspace_root);
         let lean_state_dir = self.config.state_dir.clone();
+        let lean_workspace_root = self.config.workspace_root.clone();
         let lean_prefix_dir = watch_lean.then(detect_prefix_dir).flatten();
         let max_turns = self.config.max_turns;
         let spawned = std::thread::Builder::new()
@@ -1909,6 +1871,7 @@ impl RealKernel {
                             lean_done.clone(),
                             lean_prefix_dir,
                             lean_state_dir,
+                            lean_workspace_root,
                             bridge.clone(),
                         )
                     })
@@ -4190,55 +4153,5 @@ mod tests {
 
         let none = build_metask_refresh_request(None, true);
         assert_eq!(none.expose(), OFFERS_REFRESH);
-    }
-
-    #[test]
-    fn lean_wait_active_requires_active_rules_staging_and_held_lock() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let state = tmp.path().join("state");
-        let prefix = tmp.path().join("prefix");
-        let target = prefix.join("libexec").join("metacodes");
-        std::fs::create_dir_all(&state).expect("mkdir state");
-        std::fs::create_dir_all(&target).expect("mkdir target");
-
-        assert!(!lean_wait_active(Some(&prefix), &state));
-
-        let rules_dir = state.join("project-rules");
-        std::fs::create_dir_all(&rules_dir).expect("mkdir rules");
-        std::fs::write(rules_dir.join("active.json"), "{}").expect("write active");
-        assert!(!lean_wait_active(Some(&prefix), &state));
-
-        std::fs::create_dir_all(target.join("staging")).expect("mkdir staging");
-        let lock_path = target.join("install.lock");
-        let holder = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open lock");
-        holder.try_lock().expect("acquire exclusive lock");
-
-        assert!(lean_wait_active(Some(&prefix), &state));
-
-        drop(holder);
-        assert!(!lean_wait_active(Some(&prefix), &state));
-
-        assert!(constraints_enforce_project_rules(
-            r#"{"project_rules":true}"#
-        ));
-        assert!(!constraints_enforce_project_rules(
-            r#"{"project_rules":false}"#
-        ));
-        assert!(!constraints_enforce_project_rules("{}"));
-
-        let split_state = tmp.path().join("split-state");
-        let split_rules = split_state
-            .join("projects")
-            .join("abc123")
-            .join("project-rules");
-        std::fs::create_dir_all(&split_rules).expect("mkdir split rules");
-        std::fs::write(split_rules.join("active.json"), "{}").expect("write split active");
-        assert!(has_active_project_rules(&split_state));
     }
 }

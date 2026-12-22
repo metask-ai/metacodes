@@ -422,6 +422,7 @@ pub fn loadProvisionalGate(
     base: ?*const bundle_mod.LoadedActive,
     project_root: []const u8,
     session_dir: []const u8,
+    state_root: ?[]const u8,
     abort: ?*const AbortSignal,
     observation_sink: ?observation.Sink,
 ) ?*ProvisionalGate {
@@ -431,6 +432,7 @@ pub fn loadProvisionalGate(
         base,
         project_root,
         session_dir,
+        state_root,
         abort,
         observation_sink,
         null,
@@ -443,6 +445,7 @@ pub fn loadProvisionalGateWithLeanOptions(
     base: ?*const bundle_mod.LoadedActive,
     project_root: []const u8,
     session_dir: []const u8,
+    state_root: ?[]const u8,
     abort: ?*const AbortSignal,
     observation_sink: ?observation.Sink,
     lean_opts_override: ?lean_trigger.EnsureOptions,
@@ -456,14 +459,18 @@ pub fn loadProvisionalGateWithLeanOptions(
         .configured => |value| value,
         .invalid => return null,
         .missing => blk: {
+            const explicit_state: []const u8 = if (state_root) |sr| sr else "";
             var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const fallback_state = std.fs.path.dirname(session_dir) orelse "";
             var opts = lean_opts_override orelse lean_trigger.EnsureOptions{
                 .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
-                .state_root = fallback_state,
+                .state_root = explicit_state,
                 .abort = abort,
             };
-            if (opts.state_root.len == 0) opts.state_root = fallback_state;
+            if (opts.state_root.len == 0) opts.state_root = explicit_state;
+            if (opts.state_root.len == 0) {
+                log.warn("self-evolution", "state_root unavailable for provisional gate lean download", .{});
+                return null;
+            }
             if (opts.abort == null) opts.abort = abort;
             var threaded = platform_signal.threadedIo(allocator, .{});
             defer threaded.deinit();
@@ -773,6 +780,7 @@ pub const EndOfRunDeps = struct {
     session_dir: []const u8,
     project_root: []const u8,
     state_root: ?[]const u8 = null,
+    lean_opts_override: ?lean_trigger.EnsureOptions = null,
     provider: provider_mod.Provider,
     /// actor provider 的身份串(base_url+model 即可);author 身份由它
     /// 加角色后缀派生——这是防同角色误配的辨识,不是端点来源证明。
@@ -895,7 +903,30 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     var source = evolution.KgClientSource.init(deps.kg);
     const kernel_config: ?kernel.Config = switch (kernel.loadConfig()) {
         .configured => |value| value,
-        else => null,
+        .invalid => null,
+        .missing => blk: {
+            if (!bundle_mod.hasActive(rules_dir)) break :blk null;
+            const explicit_state: []const u8 = if (deps.state_root) |sr| sr else "";
+            var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var opts = deps.lean_opts_override orelse lean_trigger.EnsureOptions{
+                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                .state_root = explicit_state,
+                .abort = deps.abort,
+            };
+            if (opts.state_root.len == 0) opts.state_root = explicit_state;
+            if (opts.state_root.len == 0) break :blk null;
+            if (opts.abort == null) opts.abort = deps.abort;
+            var threaded = platform_signal.threadedIo(allocator, .{});
+            defer threaded.deinit();
+            _ = lean_trigger.ensureForResolvedRules(allocator, threaded.io(), rules_dir, opts) catch |err| {
+                log.warn("self-evolution", "lean kernel unavailable for endOfRun: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+            break :blk switch (kernel.loadConfig()) {
+                .configured => |value| value,
+                else => null,
+            };
+        },
     };
 
     // 防泄漏框架的臂内实例化:生成窗 = 本 Run 的认证 journal 区间

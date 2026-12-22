@@ -5344,54 +5344,48 @@ pub const AgentSession = struct {
         switch (if (project_rules) |enabled| (if (enabled) ProjectRules.enforced else ProjectRules.ignored) else self.run_control.project_rules) {
             .ignored => {},
             .enforced => {
-                if (!self.require_rules_state_root or state_root_opt != null) {
-                    var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-                    defer arena_state.deinit();
-                    const maybe_rules_dir = project_rule_activation.resolveActiveRulesDirectory(
-                        arena_state.allocator(),
-                        self.run_journal_root,
-                        state_root_opt,
-                        self.workspace.root,
-                    ) catch null;
-                    if (maybe_rules_dir) |rules_dir| {
-                        arena_state.allocator().free(rules_dir);
-                        var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
-                        var threaded = @import("platform").signal.threadedIo(self.allocator, .{});
-                        defer threaded.deinit();
-                        _ = project_rule_activation.ensureActiveRulesLean(
-                            self.allocator,
-                            threaded.io(),
-                            self.run_journal_root,
-                            state_root_opt,
-                            self.workspace.root,
-                            self.require_rules_state_root,
-                            .{
-                                .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
-                                .state_root = effective_state_root,
-                                .abort = &self.abort_signal,
-                            },
-                        ) catch |err| switch (err) {
-                            error.KernelEnvInvalid => {},
-                            error.ProjectRulesStateRootUnavailable => {
-                                self.noteRunRefusal(err, &report);
-                                control.journal.finishRun("project_gate_load_failed") catch {};
-                                control.deinit();
-                                return .{ .refused = err };
-                            },
-                            error.InvalidSessionDirectory => {
-                                control.journal.finishRun("project_gate_load_failed") catch {};
-                                control.deinit();
-                                return .{ .refused = err };
-                            },
-                            else => |lean_err| {
-                                var msg_buf: [256]u8 = undefined;
-                                self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, lean_err));
-                                control.journal.finishRun("lean_kernel_unavailable") catch {};
-                                control.deinit();
-                                return .{ .refused = lean_err };
-                            },
-                        };
-                    }
+                if (self.require_rules_state_root and state_root_opt == null) {
+                    const err = error.ProjectRulesStateRootUnavailable;
+                    self.noteRunRefusal(err, &report);
+                    control.journal.finishRun("project_gate_load_failed") catch {};
+                    control.deinit();
+                    return .{ .refused = err };
+                }
+                var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena_state.deinit();
+                const maybe_rules_dir = project_rule_activation.resolveActiveRulesDirectory(
+                    arena_state.allocator(),
+                    self.run_journal_root,
+                    state_root_opt,
+                    self.workspace.root,
+                ) catch |err| {
+                    control.journal.finishRun("project_gate_load_failed") catch {};
+                    control.deinit();
+                    return .{ .refused = err };
+                };
+                if (maybe_rules_dir) |rules_dir| {
+                    var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+                    var threaded = @import("platform").signal.threadedIo(self.allocator, .{});
+                    defer threaded.deinit();
+                    _ = lean_trigger.ensureForResolvedRules(
+                        self.allocator,
+                        threaded.io(),
+                        rules_dir,
+                        .{
+                            .prefix_dir = lean_trigger.detectPrefixDir(&prefix_buf),
+                            .state_root = effective_state_root,
+                            .abort = &self.abort_signal,
+                        },
+                    ) catch |err| switch (err) {
+                        error.KernelEnvInvalid => {},
+                        else => |lean_err| {
+                            var msg_buf: [256]u8 = undefined;
+                            self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, lean_err));
+                            control.journal.finishRun("lean_kernel_unavailable") catch {};
+                            control.deinit();
+                            return .{ .refused = lean_err };
+                        },
+                    };
                 }
                 control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
                     if (err == error.ProjectRulesStateRootUnavailable) self.noteRunRefusal(err, &report);

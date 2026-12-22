@@ -285,6 +285,7 @@ pub fn run(
                     if (control.project_gate) |base_gate| &base_gate.active else null,
                     if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs(),
                     control.session_dir,
+                    if (app.stateRoot().len > 0) app.stateRoot() else null,
                     &app.abort,
                     control.observer(),
                 );
@@ -912,7 +913,6 @@ fn ensureRunControlLean(
         write_fn(write_ctx, msg);
         return false;
     }) orelse return true;
-    a.free(rules_dir);
 
     const state_root = state_root_opt orelse "";
     var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -934,22 +934,13 @@ fn ensureRunControlLean(
 
     var threaded = platform_signal.threadedIo(allocator, .{});
     defer threaded.deinit();
-    _ = project_activation.ensureActiveRulesLean(
+    _ = lean_trigger.ensureForResolvedRules(
         allocator,
         threaded.io(),
-        session_dir,
-        state_root_opt,
-        project_root,
-        require_state_root,
+        rules_dir,
         opts,
     ) catch |err| switch (err) {
         error.KernelEnvInvalid => return true,
-        error.ProjectRulesStateRootUnavailable, error.InvalidSessionDirectory => {
-            var line_buf: [280]u8 = undefined;
-            const msg = std.fmt.bufPrint(&line_buf, "error: {s}", .{@errorName(err)}) catch "error: project rules lookup failed";
-            write_fn(write_ctx, msg);
-            return false;
-        },
         else => |lean_err| {
             var msg_buf: [256]u8 = undefined;
             var line_buf: [280]u8 = undefined;

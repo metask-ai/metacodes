@@ -66,10 +66,12 @@ pub fn projectRulesDir(arena: std.mem.Allocator, state_root: []const u8) error{O
     return std.fs.path.join(arena, &.{ state_root, "project-rules" });
 }
 
-pub fn hasActiveRules(arena: std.mem.Allocator, state_root: []const u8) bool {
-    if (state_root.len == 0) return false;
-    const dir = projectRulesDir(arena, state_root) catch return true;
-    return bundle.hasActive(dir);
+pub fn isRefusalError(err: anyerror) bool {
+    if (err == error.OutOfMemory) return false;
+    inline for (@typeInfo(Error).error_set.?) |field| {
+        if (err == @field(Error, field.name)) return true;
+    }
+    return false;
 }
 
 pub fn formatFailure(buf: []u8, err: Error) []const u8 {
@@ -115,8 +117,11 @@ pub const StderrProgress = struct {
     write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void = defaultWrite,
     ctx: ?*anyopaque = null,
     announced: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     last_emit_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
-    min_interval_ms: i64 = 200,
+    last_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    min_interval_ms: i64 = 1_000,
+    now_ms_fn: *const fn () i64 = time.nowMs,
 
     fn defaultWrite(_: ?*anyopaque, line: []const u8) void {
         std.debug.print("{s}\n", .{line});
@@ -124,13 +129,24 @@ pub const StderrProgress = struct {
 
     pub fn callback(raw: ?*const anyopaque, received_bytes: u64, total_bytes: u64) void {
         const self: *StderrProgress = @ptrCast(@alignCast(@constCast(raw orelse return)));
-        const now = time.nowMs();
-        if (self.announced.swap(true, .acq_rel)) {
-            if (total_bytes == 0 or received_bytes < total_bytes) return;
-            const prev = self.last_emit_ms.load(.acquire);
-            if (now - prev < self.min_interval_ms) return;
+        const now = self.now_ms_fn();
+        const is_complete = total_bytes > 0 and received_bytes >= total_bytes;
+        if (!self.announced.swap(true, .acq_rel)) {
+            self.last_emit_ms.store(now, .release);
+            self.last_bytes.store(received_bytes, .release);
+            if (is_complete) self.finished.store(true, .release);
+        } else if (is_complete) {
+            if (self.finished.swap(true, .acq_rel)) return;
+            self.last_emit_ms.store(now, .release);
+            self.last_bytes.store(received_bytes, .release);
+        } else {
+            const prev_ms = self.last_emit_ms.load(.acquire);
+            if (now - prev_ms < self.min_interval_ms) return;
+            const prev_bytes = self.last_bytes.load(.acquire);
+            if (received_bytes <= prev_bytes) return;
+            self.last_emit_ms.store(now, .release);
+            self.last_bytes.store(received_bytes, .release);
         }
-        self.last_emit_ms.store(now, .release);
         var buf: [160]u8 = undefined;
         const line = formatProgressLine(&buf, received_bytes, total_bytes);
         self.write_fn(self.ctx, line);
@@ -854,6 +870,12 @@ test "timeout, abort, http failure, and tampered archive all fail closed" {
 }
 
 test "StderrProgress formats single-line output and throttles updates" {
+    const Clock = struct {
+        var now_ms: i64 = 10_000;
+        fn now() i64 {
+            return now_ms;
+        }
+    };
     const Capture = struct {
         count: usize = 0,
         last: [160]u8 = undefined,
@@ -866,12 +888,36 @@ test "StderrProgress formats single-line output and throttles updates" {
             self.last_len = n;
         }
     };
+    Clock.now_ms = 10_000;
     var cap = Capture{};
-    var prog = StderrProgress{ .write_fn = Capture.write, .ctx = &cap };
-    StderrProgress.callback(&prog, 512 * 1024, 1500 * 1024);
-    StderrProgress.callback(&prog, 700 * 1024, 1500 * 1024);
+    var prog = StderrProgress{ .write_fn = Capture.write, .ctx = &cap, .min_interval_ms = 1_000, .now_ms_fn = Clock.now };
+    StderrProgress.callback(&prog, 512 * 1024, 2048 * 1024);
     try testing.expectEqual(@as(usize, 1), cap.count);
+    Clock.now_ms = 10_500;
+    StderrProgress.callback(&prog, 700 * 1024, 2048 * 1024);
+    try testing.expectEqual(@as(usize, 1), cap.count);
+    Clock.now_ms = 11_000;
+    StderrProgress.callback(&prog, 700 * 1024, 2048 * 1024);
+    try testing.expectEqual(@as(usize, 1), cap.count);
+    StderrProgress.callback(&prog, 1024 * 1024, 2048 * 1024);
+    try testing.expectEqual(@as(usize, 2), cap.count);
+    Clock.now_ms = 11_200;
+    StderrProgress.callback(&prog, 2048 * 1024, 2048 * 1024);
+    try testing.expectEqual(@as(usize, 3), cap.count);
+    Clock.now_ms = 12_500;
+    StderrProgress.callback(&prog, 2048 * 1024, 2048 * 1024);
+    try testing.expectEqual(@as(usize, 3), cap.count);
     const line = cap.last[0..cap.last_len];
     try testing.expect(std.mem.indexOfScalar(u8, line, '\n') == null);
     try testing.expect(std.mem.indexOf(u8, line, "Preparing Lean component") != null);
+}
+
+test "isRefusalError matches Lean refusal errors and excludes OOM and unrelated errors" {
+    try testing.expect(isRefusalError(error.AutoDownloadDisabled));
+    try testing.expect(isRefusalError(error.ArchivePinMissing));
+    try testing.expect(isRefusalError(error.Timeout));
+    try testing.expect(isRefusalError(error.Aborted));
+    try testing.expect(isRefusalError(error.DigestMismatch));
+    try testing.expect(!isRefusalError(error.OutOfMemory));
+    try testing.expect(!isRefusalError(error.JournalBusy));
 }
