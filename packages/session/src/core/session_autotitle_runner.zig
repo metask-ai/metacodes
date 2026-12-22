@@ -373,6 +373,7 @@ pub const AutoTitleRunner = struct {
                 .model = selection.model,
                 .reasoning_effort = selection.reasoning_effort,
                 .max_tokens_override = selection.max_tokens_override,
+                .transport = selection.transport,
             },
             opts.stream_idle_timeout_ms,
         );

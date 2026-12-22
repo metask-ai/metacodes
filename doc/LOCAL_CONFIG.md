@@ -200,8 +200,24 @@ the top-level `"auto_title": false` boolean in `<state root>/config.json`
 cannot turn auto-title on for a Host that left `DEFAULT` (0) or chose `OFF`
 (2). Empty or invalid values are treated as unset. For a Host that asked with
 `ON` (1), precedence is `TTY_SKIP_MODEL=1`, then `METACODES_AUTO_TITLE`, then
-`config.json` `"auto_title"`, then the default `true`. See
-[doc/API.md](API.md#session-auto-title) for the per-provider low-cost matrix.
+`config.json` `"auto_title"`, then the default `true`.
+
+A title is generated only on a low-cost model whose thinking can be turned
+off; otherwise the session keeps the first thing you typed as its title. With
+Metask, that is decided from the model list of your Metask gateway: the model
+you are using is used when the list says it works on the gateway's Messages
+endpoint and its thinking can be turned off or it does not think (the default
+DeepSeek model qualifies); otherwise a lightweight model of the same vendor
+that qualifies is used; otherwise no title is generated. A model of another
+vendor is never used for the title. When the model list is not available
+(for example on a first start without network), Metask generates titles only
+for Claude 3 and 4 models. Without Metask, titles are generated on Gemini, DeepSeek,
+Qwen, MiniMax, Z.ai Coding Plan, Bedrock Claude models and Kimi K2. They are
+not generated on OpenAI, ChatGPT Codex, OpenRouter, Kimi Code, other Kimi
+models, or a provider you defined yourself. A title response that the model
+refuses, that a content filter stops, or that is cut short is discarded too.
+See [doc/API.md](API.md#session-auto-title) for the per-provider low-cost
+matrix.
 
 ## Lean kernel
 

@@ -52,13 +52,92 @@ pub const SelectionInput = struct {
     base_url: ?[]const u8 = null,
     custom_base_url: bool = false,
     catalog: ?*const ai.api.catalog.Catalog = null,
+    gateway_catalog: ?*const ai.api.catalog.Catalog = null,
+};
+
+pub const Transport = enum {
+    session_route,
+    metask_gateway_messages,
 };
 
 pub const Selection = struct {
     model: []const u8,
     reasoning_effort: ai.types.ReasoningEffort,
     max_tokens_override: ?u32,
+    transport: Transport = .session_route,
 };
+
+pub const metask_title_borrows_across_vendors = false;
+
+const METASK_CHAT_PATH = "/v1/chat/completions";
+const METASK_MESSAGES_PATH = "/v1/messages";
+const LIGHTWEIGHT_MARKERS = [_][]const u8{ "haiku", "flash", "lite", "mini", "nano" };
+
+pub fn metaskGatewayMessagesReachable(wire: Wire, base_url: ?[]const u8) bool {
+    return switch (wire) {
+        .anthropic_messages => true,
+        .openai_chat => if (base_url) |url| std.mem.endsWith(u8, std.mem.trimEnd(u8, url, "/"), METASK_CHAT_PATH) else false,
+        .openai_responses, .gemini_generate_content, .bedrock_converse => false,
+    };
+}
+
+pub fn metaskChatToMessagesUrl(allocator: std.mem.Allocator, base_url: ?[]const u8) error{OutOfMemory}!?[]u8 {
+    const url = std.mem.trimEnd(u8, base_url orelse return null, "/");
+    if (!std.mem.endsWith(u8, url, METASK_CHAT_PATH)) return null;
+    return try std.fmt.allocPrint(allocator, "{s}" ++ METASK_MESSAGES_PATH, .{url[0 .. url.len - METASK_CHAT_PATH.len]});
+}
+
+fn titleCapableEntry(entry: ai.api.catalog.Catalog.Entry) bool {
+    if (entry.messages != true) return false;
+    return switch (entry.reasoning_off) {
+        .can_disable, .no_reasoning => true,
+        .unknown => false,
+    };
+}
+
+fn modelVendorKey(model: []const u8) []const u8 {
+    var end: usize = 0;
+    while (end < model.len and std.ascii.isAlphabetic(model[end])) : (end += 1) {}
+    return model[0..end];
+}
+
+fn isLightweightModel(model: []const u8) bool {
+    for (LIGHTWEIGHT_MARKERS) |marker| {
+        if (std.ascii.indexOfIgnoreCase(model, marker) != null) return true;
+    }
+    return false;
+}
+
+fn gatewayTitleSelection(model: []const u8) Selection {
+    return .{
+        .model = model,
+        .reasoning_effort = .none,
+        .max_tokens_override = ANTHROPIC_MAX_TOKENS_OVERRIDE,
+        .transport = .metask_gateway_messages,
+    };
+}
+
+fn selectFromGatewayCatalog(catalog: *const ai.api.catalog.Catalog, current_model: []const u8) ?Selection {
+    for (catalog.entries.items) |entry| {
+        if (!model_name.eqlIgnoreCase(entry.model_id, current_model)) continue;
+        if (titleCapableEntry(entry)) return gatewayTitleSelection(entry.model_id);
+        break;
+    }
+    const vendor = modelVendorKey(current_model);
+    if (vendor.len > 0) {
+        for (catalog.entries.items) |entry| {
+            if (!titleCapableEntry(entry) or !isLightweightModel(entry.model_id)) continue;
+            if (!std.ascii.eqlIgnoreCase(modelVendorKey(entry.model_id), vendor)) continue;
+            return gatewayTitleSelection(entry.model_id);
+        }
+    }
+    if (metask_title_borrows_across_vendors) {
+        for (catalog.entries.items) |entry| {
+            if (titleCapableEntry(entry) and isLightweightModel(entry.model_id)) return gatewayTitleSelection(entry.model_id);
+        }
+    }
+    return null;
+}
 
 pub const EnablementInput = struct {
     persist_transcript: bool = true,
@@ -346,6 +425,10 @@ pub fn selectProfile(input: SelectionInput) ?Selection {
     }
 
     if (std.ascii.eqlIgnoreCase(provider_id, "metask")) {
+        if (input.gateway_catalog) |catalog| {
+            if (!metaskGatewayMessagesReachable(input.wire, input.base_url)) return null;
+            return selectFromGatewayCatalog(catalog, input.current_model);
+        }
         if (input.wire != .anthropic_messages) return null;
         if (!custom_url) {
             if (input.catalog) |cat| {
@@ -1272,6 +1355,70 @@ test "S4: inferProviderId rejects custom Anthropic endpoints and metask custom U
         .custom_base_url = true,
         .catalog = &cat,
     }) == null);
+}
+
+test "T13: a Metask session's own gateway catalog picks a title model by its capabilities, never by a fixed name" {
+    const a = testing.allocator;
+    var cat = ai.api.catalog.Catalog.init(a);
+    defer cat.deinit();
+    const Row = struct { id: []const u8, messages: ?bool, reasoning_off: ai.api.catalog.ReasoningOff };
+    const rows = [_]Row{
+        .{ .id = "deepseek-v4-pro", .messages = true, .reasoning_off = .unknown },
+        .{ .id = "DeepSeek-V4.1-Flash-1214", .messages = true, .reasoning_off = .can_disable },
+        .{ .id = "hy4-flash", .messages = false, .reasoning_off = .can_disable },
+        .{ .id = "glm-5.4", .messages = true, .reasoning_off = .unknown },
+        .{ .id = "glm-5.3-flash", .messages = true, .reasoning_off = .unknown },
+        .{ .id = "claude-sonnet-5", .messages = false, .reasoning_off = .no_reasoning },
+        .{ .id = "plain-no-reasoning", .messages = true, .reasoning_off = .no_reasoning },
+        .{ .id = "unsaid-model", .messages = null, .reasoning_off = .unknown },
+    };
+    for (rows) |row| {
+        try cat.entries.append(a, .{
+            .model_id = try a.dupe(u8, row.id),
+            .max_tokens = null,
+            .max_input_tokens = null,
+            .messages = row.messages,
+            .reasoning_off = row.reasoning_off,
+        });
+    }
+    const messages_url = "https://www.metask-ai.com/v1/messages";
+    const chat_url = "https://www.metask-ai.com/v1/chat/completions";
+
+    const own = selectProfile(.{ .provider_id = "metask", .wire = .anthropic_messages, .current_model = "DeepSeek-V4.1-Flash-1214", .base_url = messages_url, .catalog = &cat, .gateway_catalog = &cat }).?;
+    try testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", own.model);
+    try testing.expectEqual(ai.types.ReasoningEffort.none, own.reasoning_effort);
+    try testing.expectEqual(@as(?u32, 64), own.max_tokens_override);
+    try testing.expectEqual(Transport.metask_gateway_messages, own.transport);
+
+    const on_chat = selectProfile(.{ .provider_id = "metask", .wire = .openai_chat, .current_model = "DeepSeek-V4.1-Flash-1214", .base_url = chat_url, .catalog = &cat, .gateway_catalog = &cat }).?;
+    try testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", on_chat.model);
+    try testing.expectEqual(Transport.metask_gateway_messages, on_chat.transport);
+    try testing.expect(selectProfile(.{ .provider_id = "metask", .wire = .openai_chat, .current_model = "DeepSeek-V4.1-Flash-1214", .base_url = "https://www.metask-ai.com/relay", .catalog = &cat, .gateway_catalog = &cat }) == null);
+    try testing.expect(selectProfile(.{ .provider_id = "metask", .wire = .openai_responses, .current_model = "DeepSeek-V4.1-Flash-1214", .base_url = chat_url, .catalog = &cat, .gateway_catalog = &cat }) == null);
+
+    const same_vendor = selectProfile(.{ .provider_id = "metask", .wire = .anthropic_messages, .current_model = "deepseek-v4-pro", .base_url = messages_url, .catalog = &cat, .gateway_catalog = &cat }).?;
+    try testing.expectEqualStrings("DeepSeek-V4.1-Flash-1214", same_vendor.model);
+    try testing.expectEqual(Transport.metask_gateway_messages, same_vendor.transport);
+
+    const no_reasoning = selectProfile(.{ .provider_id = "metask", .wire = .anthropic_messages, .current_model = "plain-no-reasoning", .base_url = messages_url, .catalog = &cat, .gateway_catalog = &cat }).?;
+    try testing.expectEqualStrings("plain-no-reasoning", no_reasoning.model);
+
+    for ([_][]const u8{ "glm-5.4", "hy4-flash", "claude-sonnet-5", "unsaid-model", "gemini-4-neon" }) |model| {
+        try testing.expect(selectProfile(.{ .provider_id = "metask", .wire = .anthropic_messages, .current_model = model, .base_url = messages_url, .catalog = &cat, .gateway_catalog = &cat }) == null);
+    }
+    try testing.expect(!metask_title_borrows_across_vendors);
+
+    try testing.expect(selectProfile(.{ .provider_id = "metask", .wire = .anthropic_messages, .current_model = "DeepSeek-V4.1-Flash-1214", .base_url = messages_url, .catalog = &cat }) == null);
+    try testing.expect(selectProfile(.{ .provider_id = "metask", .wire = .anthropic_messages, .current_model = "DeepSeek-V4.1-Flash-1214", .base_url = messages_url }) == null);
+}
+
+test "T13: metaskChatToMessagesUrl moves a gateway chat endpoint to the same origin's messages endpoint" {
+    const a = testing.allocator;
+    const moved = (try metaskChatToMessagesUrl(a, "http://127.0.0.1:4100/v1/chat/completions/")).?;
+    defer a.free(moved);
+    try testing.expectEqualStrings("http://127.0.0.1:4100/v1/messages", moved);
+    try testing.expect((try metaskChatToMessagesUrl(a, "http://127.0.0.1:4100/v1/messages")) == null);
+    try testing.expect((try metaskChatToMessagesUrl(a, null)) == null);
 }
 
 test "S5: Claude whitelist rejects unknown future Claude names and allows only known controllable generations" {

@@ -776,6 +776,164 @@ test "T12: a vendor switch that lands between the end of the reply and the title
     try testing.expectEqualStrings("Vendor Switch Title", meta.auto_title);
 }
 
+test "T14: a Metask session whose own gateway catalog says its model serves Messages with reasoning that turns off sends the title to the same origin's /v1/messages with that model, its key, max_tokens 64 and thinking disabled" {
+    const a = testing.allocator;
+    const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_env.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    const openai_turn =
+        "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Turn 1 answer\"},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10}}\n\n" ++
+        "data: [DONE]\n\n";
+    const model = "DeepSeek-V4.1-Flash-1214";
+
+    const Case = struct { kind: cc.types_mod.ProviderKind, path: []const u8 };
+    const cases = [_]Case{
+        .{ .kind = .openai, .path = "/v1/chat/completions" },
+        .{ .kind = .anthropic, .path = "/v1/messages" },
+    };
+
+    for (cases) |c| {
+        var ws: WorkspaceFixture = undefined;
+        try ws.init();
+        defer ws.deinit();
+
+        const anthropic_turn = try anthropicSse(a, "Turn 1 answer", 20, 10);
+        defer a.free(anthropic_turn);
+        const title_body = try anthropicSse(a, "Gateway Title Route", 30, 6);
+        defer a.free(title_body);
+        const turn1: []const u8 = if (c.kind == .openai) openai_turn else anthropic_turn;
+        const bodies = [_][]const u8{ turn1, title_body };
+        var server = try harness.MockServer.startCassette(&bodies, 0);
+        defer server.stop();
+        const origin = try server.urlOwned(a);
+        defer a.free(origin);
+        const base_url = try std.fmt.allocPrint(a, "{s}{s}", .{ origin, c.path });
+        defer a.free(base_url);
+
+        const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+        defer runtime.destroy() catch unreachable;
+        const session = try runtime.createSession(.{
+            .provider_kind = c.kind,
+            .provider_id = "metask",
+            .dialect = .{ .route = .metask },
+            .api_key = "gateway-key-3333",
+            .model = model,
+            .base_url = base_url,
+            .workspace = ws.config(),
+            .allowed_tools = &.{},
+        });
+        defer session.destroy() catch unreachable;
+
+        var cat = cc.api_catalog.Catalog.init(a);
+        try cat.entries.append(a, .{
+            .model_id = try a.dupe(u8, model),
+            .max_tokens = 8192,
+            .max_input_tokens = 200_000,
+            .messages = true,
+            .chat_completions = true,
+            .thinking_switch = .off_or_levels,
+            .reasoning_off = .can_disable,
+        });
+        try session.setModelCatalog(cat);
+
+        var sink_state: u8 = 0;
+        const r1 = try session.runText(1, "Investigate flaky parser test", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+        try testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+        var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+        defer writer.deinit();
+        {
+            var lease = try session.snapshotCommitted();
+            defer lease.deinit();
+            writer.flush(lease.conversation);
+        }
+
+        var runner = AutoTitleRunner.init(a);
+        defer runner.deinit();
+        try testing.expect(runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+            .tty_skip_model_override = false,
+        }));
+        runner.waitIdle();
+
+        try testing.expectEqual(@as(usize, 2), server.requestCount());
+        const title_req = server.requestAt(1) orelse return error.TestMissingRequest;
+        try testing.expect(std.mem.startsWith(u8, title_req.raw, "POST /v1/messages "));
+        try testing.expect(std.mem.indexOf(u8, title_req.raw, "Bearer gateway-key-3333") != null);
+        const body = title_req.body();
+        try testing.expect(isTitleRequestBody(body));
+        try testing.expect(std.mem.indexOf(u8, body, "\"model\":\"" ++ model ++ "\"") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "\"max_tokens\":64") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "\"thinking\":{\"type\":\"disabled\"}") != null);
+        try testing.expect(std.mem.indexOf(u8, body, "\"tools\":") == null);
+
+        const meta = try cc.transcript.readSessionMeta(writer.dir, a);
+        defer meta.deinit(a);
+        try testing.expectEqualStrings("Gateway Title Route", meta.auto_title);
+    }
+}
+
+test "T14: a Metask session whose own gateway catalog cannot vouch for turning reasoning off sends no title request" {
+    const a = testing.allocator;
+    const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_env.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Turn 1 answer", 20, 10);
+    defer a.free(turn1);
+    const bodies = [_][]const u8{ turn1, turn1 };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const origin = try server.urlOwned(a);
+    defer a.free(origin);
+    const base_url = try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin});
+    defer a.free(base_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .provider_id = "metask",
+        .dialect = .{ .route = .metask },
+        .api_key = "gateway-key-3333",
+        .model = "glm-5.4",
+        .base_url = base_url,
+        .workspace = ws.config(),
+        .allowed_tools = &.{},
+    });
+    defer session.destroy() catch unreachable;
+
+    var cat = cc.api_catalog.Catalog.init(a);
+    try cat.entries.append(a, .{
+        .model_id = try a.dupe(u8, "glm-5.4"),
+        .max_tokens = 8192,
+        .max_input_tokens = 200_000,
+        .messages = true,
+    });
+    try session.setModelCatalog(cat);
+
+    var sink_state: u8 = 0;
+    const r1 = try session.runText(1, "Investigate flaky parser test", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+    defer writer.deinit();
+    {
+        var lease = try session.snapshotCommitted();
+        defer lease.deinit();
+        writer.flush(lease.conversation);
+    }
+
+    var runner = AutoTitleRunner.init(a);
+    defer runner.deinit();
+    try testing.expect(!runner.maybeStartAfterRun(session, &writer, r1.stop_reason, .{
+        .tty_skip_model_override = false,
+    }));
+    try testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
 test "T6: timeout abort, rapid destroy stopAndJoin under 500ms, and pre-aborted zero-connect exit with zero leaks" {
     const a = testing.allocator;
     const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
