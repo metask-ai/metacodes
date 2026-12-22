@@ -358,6 +358,11 @@ pub struct FakeKernel {
     pub pending_poll_events: std::collections::VecDeque<CoreEvent>,
     pub first_start: bool,
     pub compact_report: Option<super::CompactReport>,
+    pub compact_failure: Option<String>,
+    pub compact_held: bool,
+    compacting: bool,
+    pub compact_aborts: usize,
+    pub compact_finishes: usize,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
@@ -470,6 +475,11 @@ impl FakeKernel {
             pending_poll_events: std::collections::VecDeque::new(),
             first_start: false,
             compact_report: None,
+            compact_failure: None,
+            compact_held: false,
+            compacting: false,
+            compact_aborts: 0,
+            compact_finishes: 0,
             goal: None,
             refuse_goal: None,
             state_root: None,
@@ -492,6 +502,22 @@ impl FakeKernel {
 
     fn send(&self, msg: KernelMsg) {
         (self.sink)(msg);
+    }
+
+    fn compact_outcome(&self) -> Option<Result<super::CompactReport, String>> {
+        match (&self.compact_failure, self.compact_report) {
+            (Some(why), _) => Some(Err(why.clone())),
+            (None, report) => report.map(Ok),
+        }
+    }
+
+    pub fn release_compact(&mut self) {
+        if !std::mem::take(&mut self.compacting) {
+            return;
+        }
+        if let Some(outcome) = self.compact_outcome() {
+            self.send(KernelMsg::Compacted(outcome));
+        }
     }
 
     fn remaining(&self) -> bool {
@@ -833,6 +859,9 @@ impl FakeKernel {
 
 impl FakeKernel {
     fn start(&mut self, text: &str, source: super::protections::RunSource) -> Result<(), String> {
+        if self.compacting {
+            return Err("Busy".to_string());
+        }
         if let Some(why) = &self.refuse_run {
             return Err(why.clone());
         }
@@ -939,6 +968,14 @@ impl Kernel for FakeKernel {
     }
 
     fn abort(&mut self) {
+        if std::mem::take(&mut self.compacting) {
+            self.compact_aborts += 1;
+            self.send(KernelMsg::Compacted(Ok(super::CompactReport {
+                outcome: super::CompactOutcome::Aborted,
+                ..Default::default()
+            })));
+            return;
+        }
         if !self.run_active && self.blocked != Blocked::Answer {
             return;
         }
@@ -968,7 +1005,14 @@ impl Kernel for FakeKernel {
         }
     }
 
+    fn compact_finished(&mut self) {
+        self.compact_finishes += 1;
+    }
+
     fn new_session(&mut self) -> Result<(), String> {
+        if self.compacting {
+            return Err("Busy".to_string());
+        }
         if let Some(why) = &self.refuse_new_session {
             return Err(why.clone());
         }
@@ -1005,10 +1049,17 @@ impl Kernel for FakeKernel {
         }
         match call {
             Call::Conversation => Ok(Reply::Messages(self.history.clone())),
-            Call::Compact => self
-                .compact_report
-                .map(Reply::Compact)
-                .ok_or_else(|| "Unsupported".to_string()),
+            Call::Compact => {
+                let outcome = self
+                    .compact_outcome()
+                    .ok_or_else(|| "Unsupported".to_string())?;
+                if self.compact_held {
+                    self.compacting = true;
+                } else {
+                    self.send(KernelMsg::Compacted(outcome));
+                }
+                Ok(Reply::Done)
+            }
             Call::Retry => {
                 let Some(last) = self
                     .history

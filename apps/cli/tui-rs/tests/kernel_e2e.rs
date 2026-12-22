@@ -1232,21 +1232,18 @@ fn no_resume_hint_for_a_session_without_a_transcript() {
     assert_eq!(provider.bodies().len(), 1);
 }
 
-#[test]
-fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
-    const TURNS: usize = 6;
-    let state = tempfile::tempdir().expect("state");
-    let dir = tempfile::tempdir().expect("workspace");
-    let mut steps: Vec<Step> = (0..TURNS)
+const COMPACT_TURNS: usize = 6;
+
+fn compactable_steps(summary: Step) -> Vec<Step> {
+    let mut steps: Vec<Step> = (0..COMPACT_TURNS)
         .map(|i| Step::Text(format!("ANSWER-{i}")))
         .collect();
-    steps.push(Step::After(
-        std::time::Duration::from_secs(2),
-        Box::new(Step::Text("SUMMARY".into())),
-    ));
-    steps[TURNS - 1] = Step::Usage(120_000, format!("ANSWER-{}", TURNS - 1));
-    let provider = MockProvider::start(steps);
-    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    steps[COMPACT_TURNS - 1] = Step::Usage(120_000, format!("ANSWER-{}", COMPACT_TURNS - 1));
+    steps.push(summary);
+    steps
+}
+
+fn converse_until_compactable(s: &mut Session) {
     s.wait_for("first frame", |s| s.status().contains("input"));
     let long = (0..120)
         .map(|i| format!("line {i} of an early message that is long enough to be worth compacting"))
@@ -1261,17 +1258,29 @@ fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
     s.send(ENTER);
     s.wait_for("first answer", |s| screen_has(s, "⏺ ANSWER-0"));
     s.wait_for("run ended", |s| s.status().contains("input"));
-    for i in 1..TURNS {
-        type_line(&mut s, &format!("q{i}"));
+    for i in 1..COMPACT_TURNS {
+        type_line(s, &format!("q{i}"));
         let answer = format!("⏺ ANSWER-{i}");
         s.wait_for("answer", move |s| screen_has(s, &answer));
         s.wait_for("run ended", |s| s.status().contains("input"));
     }
     assert!(s.footer().contains("? for shortcuts"), "{}", s.dump());
+}
+
+#[test]
+fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(compactable_steps(Step::After(
+        std::time::Duration::from_secs(2),
+        Box::new(Step::Text("SUMMARY".into())),
+    )));
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    converse_until_compactable(&mut s);
 
     type_line(&mut s, "/compact");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while provider.bodies().len() <= TURNS {
+    while provider.bodies().len() <= COMPACT_TURNS {
         assert!(std::time::Instant::now() < deadline, "{}", s.dump());
         s.settle(std::time::Duration::from_millis(20));
     }
@@ -1283,7 +1292,44 @@ fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
     assert!(footer.contains("accept edits on"), "{}", s.dump());
     assert!(!footer.contains("once this turn ends"), "{}", s.dump());
     quit(&mut s);
-    assert_eq!(provider.bodies().len(), TURNS + 1);
+    assert_eq!(provider.bodies().len(), COMPACT_TURNS + 1);
+}
+
+#[test]
+fn the_screen_answers_during_compact_and_escape_cancels_it() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let gate = kernel_support::Gate::new();
+    let mut steps = compactable_steps(Step::Gated(
+        gate.clone(),
+        Box::new(Step::Text("SUMMARY".into())),
+    ));
+    steps.push(Step::Text("AFTER-CANCEL".into()));
+    let provider = MockProvider::start(steps);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    converse_until_compactable(&mut s);
+
+    type_line(&mut s, "/compact");
+    gate.wait_arrived();
+    s.wait_for("compacting status", |s| {
+        screen_has(s, "Compacting conversation…") && s.footer().contains("esc to interrupt")
+    });
+    s.send(b"queued");
+    s.wait_for("typed while compacting", |s| {
+        s.draft_lines().concat() == "queued"
+    });
+    s.send(ENTER);
+    s.wait_for("queued below", |s| screen_has(s, "⏳ queued"));
+    s.send(b"\x1b");
+    s.wait_for("cancelled", |s| {
+        screen_has(s, "Compaction was interrupted; nothing changed.")
+    });
+    assert!(!gate.released());
+    s.wait_for("queued input sent", |s| screen_has(s, "⏺ AFTER-CANCEL"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    assert!(!screen_has(&s, "Compacting conversation"), "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(provider.bodies().len(), COMPACT_TURNS + 2);
 }
 
 fn has_session_id(text: &str) -> bool {

@@ -860,6 +860,7 @@ impl Driver {
                     }
                 }
                 Effect::InterviewFinished => self.kernel.interview_finished(),
+                Effect::CompactFinished => self.kernel.compact_finished(),
                 Effect::MarkUnbound(why) => self.kernel.mark_unbound(&why),
                 Effect::RefreshOpenRouter(trigger) => {
                     let started = self.kernel.refresh_openrouter(trigger.when());

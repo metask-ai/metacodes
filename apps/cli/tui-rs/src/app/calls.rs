@@ -430,6 +430,10 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
         Ask::Compact => match outcome {
+            Ok(Reply::Done) => {
+                state.start_compacting();
+                vec![Effect::RedrawNow]
+            }
             Ok(Reply::Compact(report)) => {
                 match report.outcome {
                     CompactOutcome::Compacted | CompactOutcome::Degraded => {

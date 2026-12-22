@@ -127,6 +127,7 @@ pub enum KernelMsg {
     RunEnded(RunEnd),
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
+    Compacted(Result<CompactReport, String>),
     OffersRefreshed {
         ask: OffersAsk,
         listed: Result<String, String>,
@@ -539,6 +540,7 @@ pub trait Kernel {
         Vec::new()
     }
     fn interview_finished(&mut self) {}
+    fn compact_finished(&mut self) {}
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }

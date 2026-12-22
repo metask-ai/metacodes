@@ -205,12 +205,19 @@ pub struct LiveCard {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generating {
+    pub work: Work,
     pub started: Instant,
     pub verb: &'static str,
     pub waiting: Option<&'static str>,
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
     pub activity_reach: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Turn,
+    Compaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -383,6 +390,7 @@ pub enum Effect {
     OpenUrl(String),
     RunFinished,
     InterviewFinished,
+    CompactFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -798,6 +806,10 @@ impl UiState {
         matches!(self.phase, Phase::Generating(_))
     }
 
+    pub fn is_compacting(&self) -> bool {
+        matches!(&self.phase, Phase::Generating(g) if g.work == Work::Compaction)
+    }
+
     pub fn awaiting_post_switch_effort(&self) -> bool {
         !self.is_generating() && self.pending_effort.is_some()
     }
@@ -869,8 +881,21 @@ impl UiState {
         self.mcp.acknowledge();
         self.newline.first_message_sent = true;
         self.phase = Phase::Generating(Generating {
+            work: Work::Turn,
             started: self.clock,
             verb,
+            waiting: None,
+            thinking: None,
+            current_tool: None,
+            activity_reach: 0,
+        });
+    }
+
+    pub fn start_compacting(&mut self) {
+        self.phase = Phase::Generating(Generating {
+            work: Work::Compaction,
+            started: self.clock,
+            verb: COMPACTING_VERB,
             waiting: None,
             thinking: None,
             current_tool: None,
@@ -924,7 +949,7 @@ impl UiState {
     }
 
     pub fn is_steerable(&self, text: &str) -> bool {
-        steerable(text, |name| registered(self, name))
+        !self.is_compacting() && steerable(text, |name| registered(self, name))
     }
 
     fn collapse_thinking(&mut self) {
@@ -1770,6 +1795,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             fx.insert(0, Effect::InterviewFinished);
             fx
         }
+        KernelMsg::Compacted(outcome) => compaction_ended(state, outcome),
         KernelMsg::OffersRefreshed { ask, listed } => {
             if !state.offers_awaited.take_answer(ask) {
                 return Vec::new();
@@ -2234,6 +2260,37 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         }));
     }
     fx.extend(reported);
+    fx.extend(deferred_until_idle(state));
+    state.deferred_goal_after_run = None;
+    let aborted = end.outcome == RunOutcome::Aborted;
+    if aborted {
+        cancel_held_commands(state);
+    }
+    if state.awaiting_post_switch_effort() {
+        if aborted {
+            if state.queued.is_empty() {
+                fx.extend(goal::after_run(state, true));
+            } else {
+                state.loop_remaining = None;
+            }
+        } else if state.queued.is_empty() {
+            state.deferred_goal_after_run = Some(false);
+        } else {
+            state.loop_remaining = None;
+        }
+    } else {
+        if state.queued.is_empty() {
+            fx.extend(goal::after_run(state, aborted));
+        } else {
+            state.loop_remaining = None;
+        }
+        fx.extend(submit_next_queued(state));
+    }
+    fx
+}
+
+fn deferred_until_idle(state: &mut UiState) -> Vec<Effect> {
+    let mut fx = Vec::new();
     if let Some(commit) = state.queued_commit.take() {
         state.queued_switch_pending = true;
         fx.push(Effect::SelectOffer(commit));
@@ -2259,29 +2316,34 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if state.wakeup_stop_owed {
         fx.push(Effect::StopWakeup);
     }
-    state.deferred_goal_after_run = None;
-    let aborted = end.outcome == RunOutcome::Aborted;
+    fx
+}
+
+fn compaction_ended(
+    state: &mut UiState,
+    outcome: Result<crate::kernel::CompactReport, String>,
+) -> Vec<Effect> {
+    let mut fx = vec![Effect::CompactFinished, Effect::RedrawNow];
+    if state.is_compacting() {
+        state.phase = Phase::Input;
+    }
+    let aborted = matches!(
+        &outcome,
+        Ok(report) if report.outcome == crate::kernel::CompactOutcome::Aborted
+    );
+    fx.extend(calls::reply(
+        state,
+        calls::Ask::Compact,
+        outcome.map(crate::kernel::Reply::Compact),
+    ));
+    if state.is_generating() {
+        return fx;
+    }
+    fx.extend(deferred_until_idle(state));
     if aborted {
         cancel_held_commands(state);
     }
-    if state.awaiting_post_switch_effort() {
-        if aborted {
-            if state.queued.is_empty() {
-                fx.extend(goal::after_run(state, true));
-            } else {
-                state.loop_remaining = None;
-            }
-        } else if state.queued.is_empty() {
-            state.deferred_goal_after_run = Some(false);
-        } else {
-            state.loop_remaining = None;
-        }
-    } else {
-        if state.queued.is_empty() {
-            fx.extend(goal::after_run(state, aborted));
-        } else {
-            state.loop_remaining = None;
-        }
+    if takes_queued(state) {
         fx.extend(submit_next_queued(state));
     }
     fx
@@ -2874,6 +2936,7 @@ pub const CRON_POLL: Duration = Duration::from_secs(1);
 pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
+pub const COMPACTING_VERB: &str = "Compacting conversation";
 
 pub const KG_WAIT_VERB: &str = "Starting TinyKG";
 
