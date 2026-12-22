@@ -206,9 +206,8 @@ pub fn find_repo_root(start: &str) -> Option<String> {
     }
     while dir_len > 0 {
         let dir = &start[..dir_len];
-        if std::fs::symlink_metadata(format!("{dir}/.git")).is_ok()
-            || Path::new(&format!("{dir}/.git")).exists()
-        {
+        let git = Path::new(&native_separators(dir)).join(".git");
+        if std::fs::symlink_metadata(&git).is_ok() || git.exists() {
             return Some(dir.to_string());
         }
         if dir_len == 1 {
@@ -341,7 +340,7 @@ pub enum RulesFound {
 
 pub fn lookup_active_rules(lookup: &RulesLookup<'_>, style: HashStyle) -> RulesFound {
     for candidate in rules_candidates(lookup, style) {
-        match std::fs::symlink_metadata(format!("{candidate}/active.json")) {
+        match std::fs::symlink_metadata(Path::new(&candidate).join("active.json")) {
             Ok(_) => return RulesFound::Found(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return RulesFound::Unavailable(candidate),
@@ -375,10 +374,12 @@ impl RulesPlace {
         let state_root = state_dir.display().to_string();
         let sessions_root = sessions_dir.unwrap_or(state_dir).display().to_string();
         let workspace_root = workspace_root.display().to_string();
-        let session_dir = format!(
-            "{sessions_root}/projects/{}/{session_id}",
-            session_cwd_hash(&workspace_root)
-        );
+        let session_dir = Path::new(&sessions_root)
+            .join("projects")
+            .join(session_cwd_hash(&workspace_root))
+            .join(session_id)
+            .display()
+            .to_string();
         let legacy_root = (sessions_root != state_root).then(|| state_root.clone());
         Self {
             session_dir,
