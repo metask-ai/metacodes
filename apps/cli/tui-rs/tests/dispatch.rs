@@ -1152,21 +1152,24 @@ fn lean_wait_shows_single_line_prompt_clears_on_done_and_esc_aborts() {
     d.advance(2);
     assert!(d.state.is_generating());
     let verb = spinner_text(&d);
-    assert!(!verb.contains("正在准备 Lean 组件"));
+    assert!(!verb.contains("Preparing the Lean component…"));
 
     d.event(Event::Kernel(KernelMsg::LeanWait(true)));
     let waiting = spinner_text(&d);
-    assert!(waiting.contains("正在准备 Lean 组件"), "{waiting}");
+    assert!(
+        waiting.contains("Preparing the Lean component…"),
+        "{waiting}"
+    );
     assert!(!waiting.contains('\n'), "{waiting}");
 
     d.event(Event::Kernel(KernelMsg::McpWait(false)));
-    assert!(spinner_text(&d).contains("正在准备 Lean 组件"));
+    assert!(spinner_text(&d).contains("Preparing the Lean component…"));
 
     d.event(Event::Kernel(KernelMsg::LeanWait(false)));
     assert_eq!(spinner_text(&d), verb);
 
     d.event(Event::Kernel(KernelMsg::LeanWait(true)));
-    assert!(spinner_text(&d).contains("正在准备 Lean 组件"));
+    assert!(spinner_text(&d).contains("Preparing the Lean component…"));
     d.event(key(KeyCode::Esc));
     assert!(!d.state.is_generating());
     assert_eq!(d.state.phase, Phase::Input);

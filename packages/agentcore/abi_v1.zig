@@ -2142,7 +2142,7 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -2263,6 +2263,10 @@ const AbiSession = struct {
     }
 
     fn computeLiveDisplayLabel(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
+        return core.session_query.displayLabelOrUntitled(self.computeLiveDisplayLabelRaw(arena, fallback));
+    }
+
+    fn computeLiveDisplayLabelRaw(self: *AbiSession, arena: std.mem.Allocator, fallback: []const u8) []const u8 {
         var f: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
         const root_path = auth_login.resolvedSessionsRoot(&f) catch return fallback;
         if (root_path.len == 0) return fallback;
@@ -10634,7 +10638,7 @@ fn sessionRunInputImpl(
     // other call can admit a Run in between.
     const admitted_before = self.core_session.lastAdmittedRunId();
     var autotitle_stop_reason: ?core.agent_loop.StopReason = null;
-    var autotitle_gate_allowed = true;
+    var autotitle_cleared = false;
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
         if (admitted_here) {
@@ -10645,12 +10649,12 @@ fn sessionRunInputImpl(
             }
             if (self.auto_title_enabled) {
                 if (autotitle_stop_reason) |sr| {
-                    if (sr == .end_turn and autotitle_gate_allowed and !self.facade_poisoned.load(.acquire)) {
+                    if (sr == .end_turn and autotitle_cleared and !self.facade_poisoned.load(.acquire)) {
                         _ = self.auto_title.maybeStartAfterRun(
                             self.core_session,
                             if (self.transcript_writer) |*w| w else null,
                             sr,
-                            .{},
+                            .{ .resolved_enabled = true },
                         );
                     }
                 }
@@ -10959,6 +10963,7 @@ fn sessionRunInputImpl(
             .config_auto_title = config_auto_title,
         });
         if (auto_title_will_run) {
+            autotitle_cleared = true;
             if (self.transcript_writer) |*w| {
                 if (!w.hasExistingTitle()) {
                     const profile_opt = self.core_session.selectAutoTitleProfileOwned(allocator) catch null;
@@ -10970,7 +10975,7 @@ fn sessionRunInputImpl(
                                     .max_input_tokens = core.session_autotitle.ESTIMATED_INPUT_TOKENS,
                                     .max_output_tokens = core.session_autotitle.ESTIMATED_OUTPUT_TOKENS,
                                 })) {
-                                    autotitle_gate_allowed = false;
+                                    autotitle_cleared = false;
                                 }
                             }
                         }

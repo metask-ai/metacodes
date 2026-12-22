@@ -234,6 +234,16 @@ fn a_skill_call_reads_as_the_line_the_user_typed_in_ctrl_o_and_resume() {
         }
         let fx = metacodes_tui::app::submit(&mut state, format!("/resume {id}"));
         apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert!(state.resume_picker.is_some());
+        let fx = metacodes_tui::app::dispatch(
+            &mut state,
+            metacodes_tui::app::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            std::time::Instant::now(),
+        );
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
         let replayed = shown(state.transcript.cells());
         clean("/resume", &replayed);
         let users: Vec<&str> = state

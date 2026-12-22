@@ -95,11 +95,11 @@ pub fn formatProgressLine(buf: []u8, received_bytes: u64, total_bytes: u64) []co
         const tot_tenths = tenthsOfMb(total_bytes);
         return std.fmt.bufPrint(
             buf,
-            "Preparing Lean component ({d}.{d} / {d}.{d} MB)...",
+            "Preparing the Lean component ({d}.{d} / {d}.{d} MB)…",
             .{ rec_tenths / 10, rec_tenths % 10, tot_tenths / 10, tot_tenths % 10 },
-        ) catch "Preparing Lean component...";
+        ) catch "Preparing the Lean component…";
     }
-    return "Preparing Lean component...";
+    return "Preparing the Lean component…";
 }
 
 fn tenthsOfMb(bytes: u64) u64 {
@@ -929,7 +929,7 @@ test "StderrProgress formats single-line output and throttles updates" {
     try testing.expectEqual(@as(usize, 3), cap.count);
     const line = cap.last[0..cap.last_len];
     try testing.expect(std.mem.indexOfScalar(u8, line, '\n') == null);
-    try testing.expect(std.mem.indexOf(u8, line, "Preparing Lean component") != null);
+    try testing.expectEqualStrings("Preparing the Lean component (2.0 / 2.0 MB)…", line);
 }
 
 test "isRefusalError matches Lean refusal errors and excludes OOM and unrelated errors" {

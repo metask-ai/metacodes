@@ -897,8 +897,12 @@ fn readPath(allocator: std.mem.Allocator, path: []const u8, maximum: usize) ![]u
     return readPathZ(allocator, path_z.ptr, maximum);
 }
 
+fn openArtifact(path: [*:0]const u8) pfs.Fd {
+    return pfs.openReadSharedNoFollow(path);
+}
+
 fn readPathZ(allocator: std.mem.Allocator, path: [*:0]const u8, maximum: usize) ![]u8 {
-    const fd = pfs.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = openArtifact(path);
     if (fd < 0) return error.ArtifactOpenFailed;
     defer _ = pfs.close(fd);
     const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
@@ -1065,4 +1069,55 @@ test "promoteEnsuringKernel fails closed when auto_download is disabled" {
         .inject_fallback_path = false,
     });
     try std.testing.expectError(error.AutoDownloadDisabled, res);
+}
+
+test "a new active pointer replaces active.json while a reader still holds it open, and that reader keeps the bytes it opened" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const allocator = std.testing.allocator;
+    const project = [_]u8{'a'} ** 64;
+    const kernel_sha = [_]u8{'b'} ** 64;
+    const first_bundle = [_]u8{'c'} ** 64;
+    const second_bundle = [_]u8{'9'} ** 64;
+    var records: [2][]u8 = undefined;
+    for ([_]u64{ 1, 2 }, [_][64]u8{ first_bundle, second_bundle }, 0..) |revision, bundle_sha, index| {
+        const body = ActiveBody{
+            .project_sha256 = project[0..],
+            .bundle_sha256 = bundle_sha[0..],
+            .revision = revision,
+            .kernel_sha256 = kernel_sha[0..],
+            .promotion_receipt_id = ([_]u8{'d'} ** 64)[0..],
+            .promotion_request_sha256 = ([_]u8{'e'} ** 64)[0..],
+            .promotion_verdict_sha256 = ([_]u8{'f'} ** 64)[0..],
+        };
+        const body_json = try std.json.Stringify.valueAlloc(allocator, body, .{});
+        defer allocator.free(body_json);
+        const pointer_sha = observation.sha256Hex(body_json);
+        records[index] = try std.json.Stringify.valueAlloc(allocator, ActiveRecord{ .pointer_sha256 = pointer_sha[0..], .body = body }, .{});
+    }
+    defer for (records) |record| allocator.free(record);
+    try publishActiveCas(allocator, root, 0, ZERO_SHA, project, kernel_sha, records[0]);
+
+    const active_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, ACTIVE_FILE }, 0);
+    defer allocator.free(active_path);
+    const reader = openArtifact(active_path.ptr);
+    try std.testing.expect(reader >= 0);
+    defer _ = pfs.close(reader);
+    try publishActiveCas(allocator, root, 1, first_bundle, project, kernel_sha, records[1]);
+
+    const held = try allocator.alloc(u8, records[0].len + 1);
+    defer allocator.free(held);
+    var offset: usize = 0;
+    while (offset < held.len) {
+        const count = pfs.read(reader, held[offset..]);
+        if (count <= 0) break;
+        offset += @intCast(count);
+    }
+    try std.testing.expectEqualStrings(records[0], held[0..offset]);
+    const current = try loadActiveIdentity(allocator, root, project, kernel_sha);
+    try std.testing.expectEqual(@as(u64, 2), current.revision);
+    try std.testing.expectEqualSlices(u8, &second_bundle, &current.bundle_sha256);
 }

@@ -775,7 +775,11 @@ fn refresh_triggers_update_cached_context() {
                 .into(),
         ),
     );
-    send(&mut d, "/resume 1");
+    send(&mut d, "/resume old");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
     assert_eq!(d.state.context_tokens, 64_000);
     assert!(
         view::footer_line(&d.state)

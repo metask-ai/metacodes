@@ -2,4 +2,4 @@
 - Aligned active-rules lookup and prefetch with `project_rule_activation.resolveActiveRulesDirectory` and `require_state_root` fail-closed semantics so split `sessions_root` and `state_root` layouts find `<state_root>/projects/<cwd_hash>/project-rules/active.json` consistently.
 - Reordered `self_evolution.loadProvisionalGate` to check `collectEnvelopes()` before attempting Lean download so empty KG states perform zero network requests, and degrade gracefully on download failure without affecting the main Run.
 - Headless (`-p`) emits single-line Lean download progress and failure hints only to stderr, leaving stdout and `--json` clean.
-- TUI shows a transient single-line status (`正在准备 Lean 组件`) only while a Run is actively waiting on Lean installation (never during silent idle prefetch), clears it on completion, and supports `Esc` cancellation without ABI changes.
+- TUI shows a transient single-line status (`Preparing the Lean component…`) only while a Run is actively waiting on Lean installation (never during silent idle prefetch), clears it on completion, and supports `Esc` cancellation without ABI changes.

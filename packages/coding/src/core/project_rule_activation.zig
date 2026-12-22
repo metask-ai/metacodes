@@ -429,7 +429,12 @@ pub fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLook
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const plan = try rulesPlan(arena, lookup, style);
+    const repo_root = switch (try probeRepoRoot(arena, lookup, style)) {
+        .unknown => |path| return .{ .unavailable = try allocator.dupe(u8, path) },
+        .found => |root| root,
+        .none => null,
+    };
+    const plan = try planFor(arena, lookup, style, repo_root);
     var first: ?RulesCandidate = null;
     var shadowed: ?[]const u8 = null;
     var shadow_kind: ShadowKind = .different;
@@ -488,17 +493,89 @@ fn identityRootFor(arena: std.mem.Allocator, roots: []const []const u8, hit: Rul
     return if (roots.len > 0) roots[0] else "";
 }
 
+const RepoRootProbe = union(enum) { found: []const u8, none, unknown: []const u8 };
+
+fn probeRepoRoot(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RepoRootProbe {
+    if (style != .host) return .none;
+    const start = if (lookup.cwd.len > 0) lookup.cwd else lookup.project_root;
+    if (start.len == 0) return .none;
+    const windows_style = @import("builtin").os.tag == .windows;
+    var dir = trimRepoDir(start, windows_style);
+    while (true) {
+        const git = try repoMarkerPath(arena, dir, windows_style);
+        switch (@import("platform").fs.presence(git.ptr)) {
+            .present => return .{ .found = dir },
+            .unknown => return .{ .unknown = git },
+            .absent => {},
+        }
+        dir = parentRepoDir(dir, windows_style) orelse return .none;
+    }
+}
+
+fn isRepoSep(ch: u8, windows_style: bool) bool {
+    return ch == '/' or (windows_style and ch == '\\');
+}
+
+fn windowsVolumeLen(path: []const u8) usize {
+    var index: usize = 0;
+    if (path.len >= 4 and isRepoSep(path[0], true) and isRepoSep(path[1], true) and (path[2] == '?' or path[2] == '.') and isRepoSep(path[3], true)) {
+        index = 4;
+        if (path.len >= index + 4 and std.ascii.eqlIgnoreCase(path[index .. index + 3], "UNC") and isRepoSep(path[index + 3], true))
+            return skipWindowsComponents(path, index + 4, 2);
+    } else if (path.len >= 2 and isRepoSep(path[0], true) and isRepoSep(path[1], true)) {
+        return skipWindowsComponents(path, 2, 2);
+    }
+    if (path.len >= index + 2 and std.ascii.isAlphabetic(path[index]) and path[index + 1] == ':') return index + 2;
+    return index;
+}
+
+fn skipWindowsComponents(path: []const u8, start: usize, count: usize) usize {
+    var index = start;
+    var left = count;
+    while (left > 0) : (left -= 1) {
+        while (index < path.len and !isRepoSep(path[index], true)) index += 1;
+        if (left > 1 and index < path.len) index += 1;
+    }
+    return index;
+}
+
+fn trimRepoDir(dir: []const u8, windows_style: bool) []const u8 {
+    const floor: usize = if (windows_style) @max(windowsVolumeLen(dir), 1) else 1;
+    var end = dir.len;
+    while (end > floor and isRepoSep(dir[end - 1], windows_style)) end -= 1;
+    return dir[0..end];
+}
+
+fn repoMarkerPath(arena: std.mem.Allocator, dir: []const u8, windows_style: bool) ![:0]u8 {
+    const ends_with_sep = dir.len > 0 and isRepoSep(dir[dir.len - 1], windows_style);
+    const sep: []const u8 = if (ends_with_sep) "" else if (windows_style) "\\" else "/";
+    return std.fmt.allocPrintSentinel(arena, "{s}{s}.git", .{ dir, sep }, 0);
+}
+
+fn parentRepoDir(dir: []const u8, windows_style: bool) ?[]const u8 {
+    if (windows_style) {
+        const volume = windowsVolumeLen(dir);
+        if (dir.len <= volume) return null;
+        const parent = std.fs.path.dirnameWindows(dir) orelse return null;
+        if (parent.len < volume or parent.len >= dir.len) return null;
+        return trimRepoDir(parent, true);
+    }
+    const parent = std.fs.path.dirnamePosix(dir) orelse return null;
+    return if (parent.len < dir.len) parent else null;
+}
+
 pub fn rulesPlan(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle) !RulesPlan {
+    return switch (try probeRepoRoot(arena, lookup, style)) {
+        .unknown => error.ProjectRulesLookupUnavailable,
+        .found => |root| planFor(arena, lookup, style, root),
+        .none => planFor(arena, lookup, style, null),
+    };
+}
+
+fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo_root: ?[]const u8) !RulesPlan {
     const session_parent = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
     var roots: std.ArrayList([]const u8) = .empty;
-    if (style == .host) {
-        const start = if (lookup.cwd.len > 0) lookup.cwd else lookup.project_root;
-        if (start.len > 0) {
-            if (@import("metacodes-base").util.path.findRepoRoot(arena, start)) |repo_root| {
-                try appendUniqueRoot(arena, &roots, repo_root);
-            } else |_| {}
-        }
-    }
+    if (repo_root) |root| try appendUniqueRoot(arena, &roots, root);
     try appendUniqueRoot(arena, &roots, lookup.project_root);
     try appendUniqueRoot(arena, &roots, lookup.cwd);
 
@@ -1602,4 +1679,97 @@ test "lookupActiveRules on Windows finds rules beside the session under the back
     var found = try lookupActiveRules(allocator, testLookup(session_dir, state_root, project_root));
     defer found.deinit(allocator);
     try std.testing.expectEqualStrings(rules_dir, found.found.directory);
+}
+
+test "lookupActiveRules refuses when it cannot tell whether an ancestor of cwd is the repository root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const repo = try std.fmt.allocPrintSentinel(arena, "{s}/repo", .{base}, 0);
+    const sub = try std.fmt.allocPrint(arena, "{s}/sub", .{repo});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(try std.fmt.allocPrint(arena, "{s}/.git", .{repo}));
+    try @import("metacodes-base").util.fs.mkdirParents(sub);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234618").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, sub, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+    const repo_hash = try transcript.sessionCwdHash(arena, repo);
+    try writeActivePointerFile(arena, try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, repo_hash[0..] }));
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(repo.ptr, 0o600));
+    defer _ = pfs.chmod(repo.ptr, 0o755);
+    var found = try lookupActiveRules(allocator, testLookup(session_dir, state_root, sub));
+    defer found.deinit(allocator);
+    try std.testing.expect(found == .unavailable);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/.git", .{sub}), found.unavailable);
+    try std.testing.expectError(error.ProjectRulesLookupUnavailable, RunGate.loadWithOptions(allocator, session_dir, sub, null, null, .{ .state_root = state_root, .cwd = sub }));
+}
+
+test "lookupActiveRules enforces the first active rules and reports a later candidate it cannot look up" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const project_root = try std.fmt.allocPrint(arena, "{s}/work", .{base});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234619").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project_root, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+    const hash = try transcript.sessionCwdHash(arena, project_root);
+    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    try writeActivePointerFile(arena, state_rules_dir);
+    const beside = try std.fmt.allocPrintSentinel(arena, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?}, 0);
+    try writeActivePointerFile(arena, beside);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(beside.ptr, 0));
+    defer _ = pfs.chmod(beside.ptr, 0o700);
+    var found = try lookupActiveRules(allocator, testLookup(session_dir, state_root, project_root));
+    defer found.deinit(allocator);
+    try std.testing.expect(found == .found);
+    try std.testing.expectEqualStrings(state_rules_dir, found.found.directory);
+    try std.testing.expectEqualStrings(beside, found.found.shadowed.?);
+    try std.testing.expectEqual(ShadowKind.unavailable, found.found.shadow_kind);
+}
+
+fn expectRepoMarkers(start: []const u8, windows_style: bool, expected: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var markers: std.ArrayList([]const u8) = .empty;
+    var dir: ?[]const u8 = trimRepoDir(start, windows_style);
+    while (dir) |current| : (dir = parentRepoDir(current, windows_style)) {
+        try markers.append(arena, try repoMarkerPath(arena, current, windows_style));
+        try std.testing.expect(markers.items.len <= expected.len);
+    }
+    try std.testing.expectEqual(expected.len, markers.items.len);
+    for (expected, markers.items) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "the repository-root walk spells each .git probe with the platform separator and stops at the volume root" {
+    try expectRepoMarkers("\\\\?\\C:\\repo\\sub\\", true, &.{ "\\\\?\\C:\\repo\\sub\\.git", "\\\\?\\C:\\repo\\.git", "\\\\?\\C:\\.git" });
+    try expectRepoMarkers("\\\\?\\UNC\\server\\share\\repo", true, &.{ "\\\\?\\UNC\\server\\share\\repo\\.git", "\\\\?\\UNC\\server\\share\\.git" });
+    try expectRepoMarkers("\\\\server\\share\\repo", true, &.{ "\\\\server\\share\\repo\\.git", "\\\\server\\share\\.git" });
+    try expectRepoMarkers("C:\\repo\\sub", true, &.{ "C:\\repo\\sub\\.git", "C:\\repo\\.git", "C:\\.git" });
+    try expectRepoMarkers("C:/repo", true, &.{ "C:/repo\\.git", "C:\\.git" });
+    try expectRepoMarkers("/repo/sub/", false, &.{ "/repo/sub/.git", "/repo/.git", "/.git" });
 }

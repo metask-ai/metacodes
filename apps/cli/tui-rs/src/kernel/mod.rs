@@ -128,6 +128,7 @@ pub enum KernelMsg {
     RunEnded(RunEnd),
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
+    Compacted(Result<CompactReport, String>),
     OffersRefreshed {
         ask: OffersAsk,
         listed: Result<String, String>,
@@ -222,12 +223,41 @@ pub enum GoalAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionListQuery {
+    pub query: String,
+    pub source: String,
+    pub sort: String,
+    pub include_archived: bool,
+}
+
+impl Default for SessionListQuery {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            source: "all".into(),
+            sort: "updated_desc".into(),
+            include_archived: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Call {
     Conversation,
     Compact,
     Retry,
     Rewind(u64),
     ListSessions,
+    ListSessionsQuery(SessionListQuery),
+    ResolveSession {
+        query: String,
+        latest: bool,
+        include_archived: bool,
+    },
+    RenameSession {
+        session_id: String,
+        custom_title: String,
+    },
     Resume(String),
     Goal(GoalCall),
     GoalContinue,
@@ -246,7 +276,11 @@ fn changes_skill_overrides(request: &str) -> bool {
 impl Call {
     pub fn overlaps_run(&self) -> bool {
         match self {
-            Call::Conversation | Call::ListSessions => true,
+            Call::Conversation
+            | Call::ListSessions
+            | Call::ListSessionsQuery(_)
+            | Call::ResolveSession { .. }
+            | Call::RenameSession { .. } => true,
             Call::Json(Slot::SkillOverrides, request) => !changes_skill_overrides(request),
             Call::Json(slot, _) => slot.overlaps_run(),
             _ => false,
@@ -458,6 +492,15 @@ pub trait Kernel {
     fn resume_id(&self) -> Option<String> {
         None
     }
+    fn resume_hint_target(&mut self) -> Option<String> {
+        None
+    }
+    fn wants_resume_picker(&self) -> bool {
+        false
+    }
+    fn poll_events(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     fn list_tasks(&mut self) -> Option<String> {
         None
     }
@@ -499,6 +542,7 @@ pub trait Kernel {
         Vec::new()
     }
     fn interview_finished(&mut self) {}
+    fn compact_finished(&mut self) {}
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }

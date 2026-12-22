@@ -459,8 +459,8 @@
       "id": "V12a",
       "tz_offset_minutes": 480,
       "query": "old guess",
-      "expect_kind": "not_found",
-      "expect_total": 19
+      "expect_kind": "one",
+      "expect_name": "S9"
     },
     {
       "id": "V12b",
@@ -708,8 +708,8 @@
       "resolve_checks": [
         { "query": "user pinned", "expect_kind": "one", "expect_name": "A1" },
         { "query": "auto summary", "expect_kind": "one", "expect_name": "A2" },
-        { "query": "raw guess 2", "expect_kind": "not_found" },
-        { "query": "raw guess 1", "expect_kind": "not_found" },
+        { "query": "raw guess 2", "expect_kind": "one", "expect_name": "A2" },
+        { "query": "raw guess 1", "expect_kind": "one", "expect_name": "A1" },
         { "query": "raw guess 3", "expect_kind": "one", "expect_name": "A3" }
       ]
     },
@@ -747,7 +747,7 @@
       "resolve_checks": [
         { "query": "排查构建超时 · 12-19 16:56", "expect_kind": "one", "expect_name": "B1" },
         { "query": "排查构建超时 12-19 17:10", "expect_kind": "one", "expect_name": "B2" },
-        { "query": "first raw", "expect_kind": "not_found" }
+        { "query": "first raw", "expect_kind": "one", "expect_name": "B1" }
       ]
     }
   ],
@@ -769,6 +769,198 @@
       "tz_offset_minutes": 480,
       "query": "\u0085\u009b",
       "expect_kind": "empty_query"
+    }
+  ],
+  "supplemental_r1_two_tier_vectors": [
+    {
+      "id": "R1_tier2_ambiguous_current_labels",
+      "tz_offset_minutes": 480,
+      "entries": [
+        {
+          "name": "H1",
+          "session_id": "000001a29100000000000001",
+          "title_guess": "shared initial prompt",
+          "auto_title": "alpha current",
+          "custom_title": "",
+          "created_at_ms": 1797670567000,
+          "updated_ns": 300,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        },
+        {
+          "name": "H2",
+          "session_id": "000001a29100000000000002",
+          "title_guess": "shared initial prompt",
+          "auto_title": "beta current",
+          "custom_title": "",
+          "created_at_ms": 1797670568000,
+          "updated_ns": 200,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        }
+      ],
+      "checks": [
+        {
+          "query": "shared initial prompt",
+          "expect_kind": "ambiguous",
+          "expect_names": ["H1", "H2"],
+          "expect_error_contains": ["alpha current", "beta current"]
+        },
+        { "query": "shared initial", "expect_kind": "not_found" },
+        { "query": "initial prompt", "expect_kind": "not_found" }
+      ]
+    },
+    {
+      "id": "R1_tier1_wins_over_tier2",
+      "tz_offset_minutes": 480,
+      "entries": [
+        {
+          "name": "T1",
+          "session_id": "000001a29100000000000011",
+          "title_guess": "overlap title",
+          "auto_title": "",
+          "custom_title": "",
+          "created_at_ms": 1797670567000,
+          "updated_ns": 200,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        },
+        {
+          "name": "T2",
+          "session_id": "000001a29100000000000012",
+          "title_guess": "overlap title",
+          "auto_title": "newer auto",
+          "custom_title": "",
+          "created_at_ms": 1797670568000,
+          "updated_ns": 300,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        }
+      ],
+      "checks": [
+        { "query": "overlap title", "expect_kind": "one", "expect_name": "T1" }
+      ]
+    },
+    {
+      "id": "R1_custom_superseded_auto_and_guess_dedup",
+      "tz_offset_minutes": 480,
+      "entries": [
+        {
+          "name": "D1",
+          "session_id": "000001a29100000000000021",
+          "title_guess": "same historical title",
+          "auto_title": "same historical title",
+          "custom_title": "pinned final title",
+          "created_at_ms": 1797670567000,
+          "updated_ns": 300,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        },
+        {
+          "name": "D2",
+          "session_id": "000001a29100000000000022",
+          "title_guess": "original prompt",
+          "auto_title": "generated summary",
+          "custom_title": "renamed custom",
+          "created_at_ms": 1797670568000,
+          "updated_ns": 200,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        }
+      ],
+      "checks": [
+        { "query": "same historical title", "expect_kind": "one", "expect_name": "D1" },
+        { "query": "  SAME   historical   TITLE ", "expect_kind": "one", "expect_name": "D1" },
+        { "query": "generated summary", "expect_kind": "one", "expect_name": "D2" },
+        { "query": "original prompt", "expect_kind": "one", "expect_name": "D2" }
+      ]
+    },
+    {
+      "id": "R1_archived_source_24hex_and_untitled",
+      "tz_offset_minutes": 480,
+      "entries": [
+        {
+          "name": "ARC",
+          "session_id": "000001a29100000000000031",
+          "title_guess": "archived old guess",
+          "auto_title": "archived auto",
+          "custom_title": "",
+          "created_at_ms": 1797670567000,
+          "updated_ns": 500,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": true
+        },
+        {
+          "name": "SRC_MC",
+          "session_id": "000001a29100000000000032",
+          "title_guess": "cross historical",
+          "auto_title": "mc renamed",
+          "custom_title": "",
+          "created_at_ms": 1797670568000,
+          "updated_ns": 400,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        },
+        {
+          "name": "SRC_MW",
+          "session_id": "000001a29100000000000033",
+          "title_guess": "cross historical",
+          "auto_title": "mw renamed",
+          "custom_title": "",
+          "created_at_ms": 1797670569000,
+          "updated_ns": 300,
+          "creator_product": "metawork",
+          "writer_product": "metawork",
+          "archived": false
+        },
+        {
+          "name": "HEX_HIST",
+          "session_id": "000001a29100000000000034",
+          "title_guess": "000001a29100000000000032",
+          "auto_title": "hex renamed",
+          "custom_title": "",
+          "created_at_ms": 1797670570000,
+          "updated_ns": 200,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        },
+        {
+          "name": "UNTITLED",
+          "session_id": "000001a29100000000000035",
+          "title_guess": "",
+          "auto_title": "",
+          "custom_title": "",
+          "created_at_ms": 1797670571000,
+          "updated_ns": 100,
+          "creator_product": "metacodes",
+          "writer_product": "metacodes",
+          "archived": false
+        }
+      ],
+      "checks": [
+        { "query": "archived old guess", "include_archived": false, "expect_kind": "not_found" },
+        { "query": "archived old guess", "include_archived": true, "expect_kind": "one", "expect_name": "ARC" },
+        {
+          "query": "cross historical",
+          "expect_kind": "ambiguous",
+          "expect_names": ["SRC_MC", "SRC_MW"],
+          "expect_cross_source": true,
+          "expect_error_contains": ["mc renamed [metacodes]", "mw renamed [metawork]"]
+        },
+        { "query": "cross historical [metawork]", "expect_kind": "one", "expect_name": "SRC_MW" },
+        { "query": "000001a29100000000000032", "expect_kind": "one", "expect_name": "SRC_MC" },
+        { "query": "(untitled session)", "expect_kind": "not_found" },
+        { "query": "", "expect_kind": "empty_query" }
+      ]
     }
   ]
 }
