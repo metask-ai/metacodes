@@ -223,11 +223,21 @@ object in `<state root>/config.json`:
   `config.json` when set; invalid values are rejected.
 - `metacodes lean status` and `metacodes doctor` parse, validate, and report
   this setting.
-- When a project has active project rules (resolved via
-  `project_rule_activation.resolveActiveRulesDirectory` across
-  `<state root>/projects/<cwd hash>/project-rules/active.json`, legacy hash
-  paths, and `<dirname(session_dir)>/project-rules/active.json`), opening a
-  session starts a silent background prefetch without prompting. When
+- When a project has active project rules, opening a session starts a silent
+  background prefetch without prompting. `project_rule_activation.lookupActiveRules`
+  finds them by checking, in order, for `project-rules/active.json` under:
+  `<state root>/projects/<hash>/`; the session directory's parent (beside the
+  session); the sibling `<sessions root>/projects/<hash>/`; and the old
+  sessions root's `projects/<session hash>/` and `projects/<hash>/`. Each
+  `<hash>` runs over the canonical hash, then the legacy hashes (the path as
+  given and, on Windows, the backslash spelling) of the git repository root
+  found from the working directory, the project root and the working
+  directory. The first location with an active pointer is enforced, verified
+  against whichever of those roots its pointer records (a pointer recorded for
+  another project is refused); a later location with a different pointer is
+  named in a one-line note and not enforced. A location that cannot be
+  checked (permission or IO error) refuses the Run with
+  `ProjectRulesLookupUnavailable` and its path. When
   `require_state_root` is set and `state_root` is unavailable, lookup fails
   closed with `ProjectRulesStateRootUnavailable` and performs zero network
   requests. Headless (`-p`), enforced `agent_session` Runs, `FormalAuditTask`
