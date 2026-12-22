@@ -1044,12 +1044,10 @@ fn real_kernel_sets_writer_product_delegates_rename_and_resolves_id_free_hint() 
 fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
+        let gate = kernel_support::Gate::default();
         let provider = MockProvider::start(vec![
             Step::Text("first answer".into()),
-            Step::After(
-                std::time::Duration::from_secs(2),
-                Box::new(Step::Text("slow answer".into())),
-            ),
+            Step::Gated(gate.clone(), Box::new(Step::Text("slow answer".into()))),
         ]);
         let (sink, mut inbox) = kernel_support::channel_sink();
         let mut kernel =
@@ -1059,6 +1057,7 @@ fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
         let active = kernel.resume_id().expect("persisted session");
 
         kernel.run_input("slow task").expect("run 2");
+        gate.wait_reached();
         let refused = kernel
             .call(&Call::RenameSession {
                 session_id: active.clone(),
@@ -1066,6 +1065,7 @@ fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
             })
             .expect_err("rename during a run");
         assert!(refused.starts_with("Busy"), "{refused}");
+        gate.open();
         let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
         else {
             unreachable!()

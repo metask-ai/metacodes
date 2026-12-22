@@ -40,6 +40,46 @@ pub enum Step {
     Cut(String),
     Thinking(String, String),
     After(std::time::Duration, Box<Step>),
+    Gated(Gate, Box<Step>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Gate(Arc<(Mutex<GateState>, std::sync::Condvar)>);
+
+#[derive(Debug, Default)]
+struct GateState {
+    reached: bool,
+    open: bool,
+}
+
+impl Gate {
+    pub fn wait_reached(&self) {
+        let (lock, cvar) = &*self.0;
+        let state = lock.lock().unwrap();
+        let (state, timeout) = cvar
+            .wait_timeout_while(state, TIMEOUT, |s| !s.reached)
+            .unwrap();
+        assert!(
+            state.reached && !timeout.timed_out(),
+            "no request reached the gate"
+        );
+    }
+
+    pub fn open(&self) {
+        let (lock, cvar) = &*self.0;
+        lock.lock().unwrap().open = true;
+        cvar.notify_all();
+    }
+
+    fn hold(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut state = lock.lock().unwrap();
+        state.reached = true;
+        cvar.notify_all();
+        let _ = cvar
+            .wait_timeout_while(state, TIMEOUT, |s| !s.open)
+            .unwrap();
+    }
 }
 
 pub struct MockProvider {
@@ -143,10 +183,14 @@ fn serve(
                 std::thread::sleep(delay);
                 *step
             }
+            Step::Gated(gate, step) => {
+                gate.hold();
+                *step
+            }
             step => step,
         };
         match step {
-            Step::After(..) => {}
+            Step::After(..) | Step::Gated(..) => {}
             Step::Usage(input, text) => {
                 write_sse(&mut writer, &usage_text_events(index, input, &text));
             }

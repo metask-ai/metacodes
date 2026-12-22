@@ -244,7 +244,7 @@ fn is_cwd_hash(text: &str) -> bool {
 
 pub fn rules_candidates(lookup: &RulesLookup<'_>, style: HashStyle) -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
-    let mut add_root = |roots: &mut Vec<String>, root: &str| {
+    let add_root = |roots: &mut Vec<String>, root: &str| {
         if !root.is_empty() && !roots.iter().any(|r| r == root) {
             roots.push(root.to_string());
         }
