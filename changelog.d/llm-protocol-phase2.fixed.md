@@ -33,3 +33,6 @@
   stream (#1741).
 - A chat endpoint that streams `message` instead of `delta` shows its answer
   again (#1741).
+- On Anthropic Messages, a `"stop_reason": null` sent in the middle of an answer
+  no longer counts as its end, so a stream that breaks off after it is an
+  interrupted answer (#1741).

@@ -1433,10 +1433,11 @@ pub const EventIterator = struct {
     /// 最后一次 message_delta 报告的 stop_reason(枚举化,避免 owned 字符串)。
     /// agent_loop drain 完后读它判断是否 max_tokens 续写。
     last_stop_reason: StopReason = .unknown,
-    /// 某个 message_delta 报告过 stop_reason(含本枚举不认识的值)。与 last_stop_reason
+    /// 某个 message_delta 报告过 stop_reason(含本枚举不认识的值),或只报过 null 而 message_stop 已到。与 last_stop_reason
     /// 分开:`.unknown` 既可能是"报了个新值",也可能是"根本没报",而流是否完整只看后者。
     /// 没有它的 EOF 不是收尾——丢的那几个字节可能正是 `max_tokens`(issue #269)。
     stop_reported: bool = false,
+    null_stop_seen: bool = false,
     usage_reports: UsageReportCursor = .{},
     pending_done: bool = false,
 
@@ -1541,6 +1542,16 @@ pub const EventIterator = struct {
             .content_block_stop => try capture.closeBlock(),
             else => {},
         }
+    }
+
+    fn messageEnd(self: *EventIterator) Event {
+        if (self.usage_reports.finish()) |usage| {
+            self.pending_done = true;
+            return .{ .usage = usage };
+        }
+        self.pending_done = false;
+        self.done_flag = true;
+        return .{ .done = {} };
     }
 
     fn takeSignedThinking(self: *EventIterator) !?Event {
@@ -1655,11 +1666,7 @@ pub const EventIterator = struct {
     /// 读到下一个有语义的事件。跳过 ping / unknown / 空行 / 非 data 行。
     /// 遇到 message_stop 返回 .done（同时标记 done_flag）。之后所有调用返回 null。
     pub fn next(self: *EventIterator, allocator: std.mem.Allocator) !?Event {
-        if (self.pending_done) {
-            self.pending_done = false;
-            self.done_flag = true;
-            return Event{ .done = {} };
-        }
+        if (self.pending_done) return self.messageEnd();
         if (self.done_flag) return null;
         if (self.abort) |a| try a.throwIfAborted();
 
@@ -1807,22 +1814,22 @@ pub const EventIterator = struct {
                 },
                 .message_stop => {
                     @import("../core/recorder.zig").finishSse();
+                    if (self.null_stop_seen and self.pending_tool == null) self.stop_reported = true;
                     if (!self.finished()) {
                         self.done_flag = true;
                         self.logWarn("message_stop before the stream finished (stop_reason reported={}, tool_use block open={})", .{ self.stop_reported, self.pending_tool != null });
                         return error.StreamIncomplete;
                     }
                     self.logInfo("message_stop", .{});
-                    if (self.usage_reports.finish()) |usage| {
+                    if (try self.takeSignedThinking()) |ev| {
                         self.pending_done = true;
-                        return Event{ .usage = usage };
+                        return ev;
                     }
-                    self.done_flag = true;
-                    return Event{ .done = {} };
+                    return self.messageEnd();
                 },
                 .message_delta => {
                     if (findTopLevelObjectField(data, "delta")) |delta_obj| {
-                        if (findTopLevelStringField(delta_obj, "stop_reason")) |sr| {
+                        if (util_json.topLevelStringField(delta_obj, "stop_reason")) |sr| {
                             self.last_stop_reason = StopReason.fromStr(sr);
                             if (sr.len > 0) self.stop_reported = true;
                             if (self.last_stop_reason.isAbnormalTerminal()) {
@@ -1839,6 +1846,8 @@ pub const EventIterator = struct {
                             } else {
                                 self.logInfo("stop_reason: {s}", .{sr});
                             }
+                        } else if (util_json.topLevelField(delta_obj, "stop_reason")) |value| {
+                            if (std.mem.eql(u8, value, "null")) self.null_stop_seen = true;
                         }
                     }
                     if (findTopLevelObjectField(data, "usage")) |usage_obj| {
@@ -3234,6 +3243,45 @@ test "signed thinking: an abnormal stop keeps the item back, with the tool call 
         }
     }
     try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, SIGNED_TOOL_TURN ++ comptime stopWith("tool_use")));
+}
+
+test "signed thinking: a null stop_reason in the middle of the answer is no report, so later blocks stay in the item" {
+    const a = std.testing.allocator;
+    const null_stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":1}}\n\n";
+    const thinking = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"";
+    const answer = thinking ++ "SIG-1\"}}\n\n" ++ BLOCK_END ++ null_stop ++ thinking ++ "SIG-2\"}}\n\n" ++ BLOCK_END;
+    var got = try SignedRead.read(a, answer ++ comptime stopWith("end_turn"));
+    defer got.deinit(a);
+    const item = got.item.?;
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"signature\":\"SIG-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, item, "\"signature\":\"SIG-2\"") != null);
+    try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, answer));
+}
+
+test "signed thinking: message_stop after nothing but a null stop_reason ends the answer and makes the item once" {
+    const a = std.testing.allocator;
+    const null_stop = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":1}}\n\n";
+    const signed = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG-1\"}}\n\n" ++ BLOCK_END;
+    const message_stop = "data: {\"type\":\"message_stop\"}\n\n";
+    var got = try SignedRead.read(a, signed ++ null_stop ++ message_stop);
+    defer got.deinit(a);
+    try std.testing.expectEqualSlices(std.meta.Tag(Event), &.{ .reasoning_item, .usage, .done }, got.kinds.items);
+    try std.testing.expect(std.mem.indexOf(u8, got.item.?, "\"signature\":\"SIG-1\"") != null);
+    try std.testing.expectError(error.StreamIncomplete, SignedRead.read(a, signed ++ TOOL_OPEN ++ null_stop ++ message_stop));
+    try std.testing.checkAllAllocationFailures(a, SignedRead.readAndFree, .{@as([]const u8, signed ++ null_stop ++ message_stop)});
+}
+
+test "EventIterator: message_stop after nothing but a null stop_reason is a complete answer with an unknown stop" {
+    const a = std.testing.allocator;
+    var reader = std.Io.Reader.fixed("data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"x\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    var it = EventIterator.init(&reader);
+    const text = (try it.next(a)).?;
+    defer text.deinit(a);
+    try std.testing.expectEqualStrings("x", text.text_delta);
+    try std.testing.expectEqual(std.meta.Tag(Event).done, std.meta.activeTag((try it.next(a)).?));
+    try std.testing.expect(try it.next(a) == null);
+    try std.testing.expectEqual(StopReason.unknown, it.last_stop_reason);
 }
 
 test "signed thinking: allocation failures across held escapes, joined events and the item never leak" {

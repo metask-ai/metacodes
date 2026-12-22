@@ -8788,6 +8788,7 @@ metacodes-core.api_stream.EventIterator.req_id: ?log.RequestId = null
 metacodes-core.api_stream.EventIterator.credential: ?model_error.SecretPrint = null
 metacodes-core.api_stream.EventIterator.last_stop_reason: StopReason = .unknown
 metacodes-core.api_stream.EventIterator.stop_reported: bool = false
+metacodes-core.api_stream.EventIterator.null_stop_seen: bool = false
 metacodes-core.api_stream.EventIterator.usage_reports: UsageReportCursor = .{}
 metacodes-core.api_stream.EventIterator.pending_done: bool = false
 metacodes-core.api_stream.EventIterator.pending_tool: ?PendingTool = null
