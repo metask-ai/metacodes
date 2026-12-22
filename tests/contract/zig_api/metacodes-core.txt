@@ -14320,6 +14320,12 @@ metacodes-core.util_time.sleepMs: fn sleepMs(ms: u64) void
 metacodes-core.util_time.sleepAtLeast: fn sleepAtLeast(io: std.Io, duration: std.Io.Clock.Duration) std.Io.Cancelable!void
 metacodes-core.util_json: file
 metacodes-core.util_json.unescapeString: fn unescapeString(data: []const u8, allocator: std.mem.Allocator) ![]u8
+metacodes-core.util_json.FragmentDecoder: struct
+metacodes-core.util_json.FragmentDecoder.held: [max_held]u8 = undefined
+metacodes-core.util_json.FragmentDecoder.held_len: u8 = 0
+metacodes-core.util_json.FragmentDecoder.holding: fn holding(self: *const FragmentDecoder) bool
+metacodes-core.util_json.FragmentDecoder.decode: fn decode(self: *FragmentDecoder, raw: []const u8, allocator: std.mem.Allocator) ![]u8
+metacodes-core.util_json.FragmentDecoder.finish: fn finish(self: *FragmentDecoder, allocator: std.mem.Allocator) !?[]u8
 metacodes-core.util_json.serializeString: fn serializeString(s: []const u8, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
 metacodes-core.util_json.serializeStringContents: fn serializeStringContents(s: []const u8, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void
 metacodes-core.util_json.writeJsonString: fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void
