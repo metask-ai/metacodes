@@ -136,6 +136,9 @@ fn compact_reports_an_outcome() {
 
 #[test]
 fn resume_switches_to_a_listed_session() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let provider = MockProvider::start(vec![

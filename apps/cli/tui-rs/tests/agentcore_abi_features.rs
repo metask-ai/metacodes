@@ -40,3 +40,13 @@ fn this_tree_sdk_bindings_have_every_feature_a_release_build_needs() {
     let lib = include_str!("../../../../sdk/rust/src/lib.rs");
     assert_eq!(AbiFeatures::probe(raw, lib).release_gap(), None);
 }
+
+#[test]
+fn the_release_build_script_asks_for_the_release_check() {
+    let script = include_str!("../scripts/release-build.sh");
+    assert!(
+        script.contains(&format!("export {}=1\n", abi_features::RELEASE_ENV)),
+        "release-build.sh must export {}=1",
+        abi_features::RELEASE_ENV
+    );
+}

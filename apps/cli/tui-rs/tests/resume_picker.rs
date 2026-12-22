@@ -1509,3 +1509,33 @@ fn an_untitled_session_uses_the_engine_placeholder_in_the_picker_but_never_in_th
     d.event(Event::Tick);
     assert_eq!(d.state.session_title, None);
 }
+
+#[test]
+fn a_foreign_source_name_is_cleaned_before_it_reaches_the_terminal() {
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": "imported", "creator_product": "other\u{1b}]0;pwn\u{7}\u{1b}[31mtool", "model": "m1", "last_modified_ns": ns_ago(60), "message_count": 4},
+            ]
+        })
+        .to_string(),
+    );
+    send(&mut d, "/resume");
+    let rows = d.rows();
+    let row = row_with(&rows, "imported");
+    assert!(row.contains("othertool"), "{row:?}");
+    assert!(!row.contains("pwn") && !row.contains("[31m"), "{row:?}");
+    let listing =
+        metacodes_tui::app::sessions::parse(d.kernel.sessions_json.as_deref().unwrap()).unwrap();
+    assert_eq!(listing[0].effective_source(), "othertool");
+    let report = metacodes_tui::app::sessions::report(&metacodes_tui::app::sessions::Picker::new(
+        listing,
+        metacodes_tui::app::sessions::now_ns(),
+    ));
+    assert!(
+        !report.contains('\u{1b}') && !report.contains("pwn"),
+        "{report:?}"
+    );
+}

@@ -113,7 +113,7 @@ pub fn lines(picker: &Picker, cols: u16, rows: u16) -> Vec<Line<'static>> {
             RowMeta {
                 index: i,
                 age: d.age(e),
-                source: e.effective_source().to_string(),
+                source: e.effective_source(),
                 count,
                 model: clipped(&shown(&e.model), MODEL_MAX).0,
             }

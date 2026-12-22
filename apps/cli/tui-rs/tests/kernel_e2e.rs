@@ -149,19 +149,24 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         main_screen.contains("Resume this session with:"),
         "{main_screen}"
     );
-    assert!(
-        main_screen.contains("metacodes --state-dir ")
-            && main_screen.contains(if cfg!(windows) {
-                " --resume \"hi\""
-            } else {
-                " --resume 'hi'"
-            }),
-        "{main_screen}"
-    );
     let hint_line = main_screen
         .lines()
         .find(|line| line.contains("--resume"))
         .expect("resume hint line");
+    let target = if metacodes_tui::kernel::real::ABI_REVISION < 37 {
+        ""
+    } else if cfg!(windows) {
+        " \"hi\""
+    } else {
+        " 'hi'"
+    };
+    assert!(
+        main_screen.contains("metacodes --state-dir ")
+            && hint_line
+                .trim_end()
+                .ends_with(&format!(" --resume{target}")),
+        "{main_screen}"
+    );
     assert!(
         !hint_line
             .split_whitespace()
@@ -1338,6 +1343,9 @@ fn piped_run(
 
 #[test]
 fn a_bare_resume_without_a_terminal_resumes_the_latest_session_and_names_it_without_an_id() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("workspace");
@@ -1408,6 +1416,9 @@ fn a_bare_resume_without_a_terminal_resumes_the_latest_session_and_names_it_with
 
 #[test]
 fn a_bare_resume_without_a_terminal_in_an_empty_directory_fails_without_an_id() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("workspace");
@@ -1465,6 +1476,9 @@ fn first_turn_then_second(s: &mut Session, first_reply: &str, second_reply: &str
 
 #[test]
 fn a_new_interactive_session_asks_once_for_an_auto_title_and_the_window_title_shows_it() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     let state = tempfile::tempdir().expect("state");
     let provider = MockProvider::start(vec![
         Step::Text("first reply".into()),

@@ -3180,6 +3180,29 @@ impl RealKernel {
         })
     }
 
+    fn list_sessions(&self, q: &super::SessionListQuery) -> Result<super::Reply, KernelError> {
+        let call = self
+            .api
+            .transcript()
+            .list_sessions()
+            .ok_or_else(|| Self::missing("list_sessions"))?;
+        let cwd = self.config.workspace_root.display().to_string();
+        let request = if sys::ABI_REVISION < 37 {
+            serde_json::json!({ "cwd": cwd })
+        } else {
+            serde_json::json!({
+                "cwd": cwd,
+                "query": q.query,
+                "match_mode": "picker",
+                "source": q.source,
+                "sort": q.sort,
+                "include_archived": q.include_archived,
+            })
+        };
+        self.runtime_json(call, &request.to_string())
+            .map(super::Reply::Json)
+    }
+
     fn unsupported(what: &str) -> KernelError {
         KernelError {
             status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
@@ -3258,40 +3281,8 @@ impl RealKernel {
                 check(status, &error)?;
                 Ok(Reply::Done)
             }
-            Call::ListSessions => {
-                let call = self
-                    .api
-                    .transcript()
-                    .list_sessions()
-                    .ok_or_else(|| Self::missing("list_sessions"))?;
-                let request = serde_json::json!({
-                    "cwd": self.config.workspace_root.display().to_string(),
-                    "query": "",
-                    "match_mode": "picker",
-                    "source": "all",
-                    "sort": "updated_desc",
-                    "include_archived": false,
-                });
-                self.runtime_json(call, &request.to_string())
-                    .map(Reply::Json)
-            }
-            Call::ListSessionsQuery(q) => {
-                let call = self
-                    .api
-                    .transcript()
-                    .list_sessions()
-                    .ok_or_else(|| Self::missing("list_sessions"))?;
-                let request = serde_json::json!({
-                    "cwd": self.config.workspace_root.display().to_string(),
-                    "query": q.query,
-                    "match_mode": "picker",
-                    "source": q.source,
-                    "sort": q.sort,
-                    "include_archived": q.include_archived,
-                });
-                self.runtime_json(call, &request.to_string())
-                    .map(Reply::Json)
-            }
+            Call::ListSessions => self.list_sessions(&super::SessionListQuery::default()),
+            Call::ListSessionsQuery(q) => self.list_sessions(q),
             Call::ResolveSession {
                 query,
                 latest,

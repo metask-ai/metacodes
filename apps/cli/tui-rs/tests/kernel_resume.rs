@@ -116,7 +116,11 @@ fn a_resume_that_cannot_be_set_up_keeps_the_current_session() {
 }
 
 #[test]
-fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_start() {
+fn an_exact_title_resumes_the_stored_session_and_a_short_id_prefix_or_an_unknown_query_stops_the_start()
+ {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let provider = MockProvider::start(vec![
@@ -970,6 +974,9 @@ fn resumed_shell_records_replay_as_they_ran_live_whatever_their_output() {
 
 #[test]
 fn real_kernel_sets_writer_product_delegates_rename_and_resolves_id_free_hint() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     use metacodes_tui::app::sessions;
     use metacodes_tui::kernel::Reply;
     use metacodes_tui::kernel::SessionListQuery;
@@ -1042,6 +1049,9 @@ fn real_kernel_sets_writer_product_delegates_rename_and_resolves_id_free_hint() 
 
 #[test]
 fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let gate = kernel_support::Gate::default();
@@ -1138,16 +1148,12 @@ fn this_tree_kernel_never_skips_the_revision_37_tests() {
         eprintln!(
             "linked kernel revision {ABI_REVISION} is older than this tree's {tree_revision}; the revision 37 tests run in TUI kernel"
         );
-        assert!(!SUPPORTS_AUTO_TITLE || ABI_REVISION >= 37);
         return;
     }
-    assert!(
-        SUPPORTS_AUTO_TITLE,
-        "auto_title_code not detected in this tree's bindings"
-    );
-    assert!(
-        SUPPORTS_RENAME_SESSION,
-        "rename_session not detected in this tree's bindings"
+    assert_eq!(
+        (SUPPORTS_AUTO_TITLE, SUPPORTS_RENAME_SESSION),
+        (true, true),
+        "auto_title_code and rename_session must be detected in this tree's bindings"
     );
     assert!(!kernel_support::skip_below_abi_revision(37));
 }

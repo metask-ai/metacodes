@@ -51,18 +51,18 @@ pub struct SessionEntry {
 }
 
 impl SessionEntry {
-    pub fn effective_source(&self) -> &str {
+    pub fn effective_source(&self) -> String {
         let raw = if !self.creator_product.is_empty() {
             self.creator_product.as_str()
         } else {
             self.writer_product.as_str()
         };
         if raw == "metawork" {
-            "metawork"
+            "metawork".to_string()
         } else if raw.is_empty() || raw == "metacodes" || raw == "metacodes-agentcore" {
-            "metacodes"
+            "metacodes".to_string()
         } else {
-            raw
+            crate::term::title::sanitize(raw)
         }
     }
 
@@ -755,10 +755,7 @@ pub fn report(picker: &Picker) -> String {
     }
     let mut out = "Recent sessions (most recent first):\n".to_string();
     for e in picker.sessions.iter().take(LINE_LIST_MAX) {
-        let mut details = vec![
-            format!("{} msgs", e.message_count),
-            e.effective_source().to_string(),
-        ];
+        let mut details = vec![format!("{} msgs", e.message_count), e.effective_source()];
         let size = format_size(e.byte_size);
         if !size.is_empty() {
             details.push(size);
