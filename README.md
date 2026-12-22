@@ -261,6 +261,8 @@ uses `scripts\install.ps1` with the release zip. Then:
 metacodes login                            # sign in to Metask in the browser (or /login in the TUI)
 metacodes                                  # interactive TUI
 metacodes -p "explain src/main.zig" --json # headless, one NDJSON result
+metacodes --resume                         # pick a session of this directory to continue
+metacodes --resume "<title>" -p "go on"    # continue a session by its exact title, headless
 metacodes doctor                           # where every runtime asset resolves from
 metacodes update                           # move this install to the latest release
 metacodes uninstall                        # remove this install; keep an outside state root
@@ -289,6 +291,17 @@ doctor` prints the path) and start again:
 [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md). `metacodes` opens even with
 nothing set up, and says how to do either; `/logout` switches back from the
 Metask account to that key.
+
+Saved sessions live in `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions`
+on Windows); sign-in, `config.json` and the other settings stay in
+`~/.metacodes`. The first start after an upgrade from 0.18.2 or earlier copies
+the older sessions there from `~/.metacodes/projects` and leaves the originals
+in place, so 0.18.2 can still read them. Sessions are found by title, not by
+ID: `/resume` in the TUI opens a picker of this directory's sessions that you
+filter by typing, `metacodes --resume "<title>"` resumes one by its exact
+title, and `metacodes --resume` alone opens the picker on the latest session
+(with `-p`, or without a full-screen terminal, it continues the latest one
+directly). Leaving a session prints the `--resume` command that reopens it.
 
 [doc/GETTING_STARTED.md](doc/GETTING_STARTED.md) covers isolated installs,
 providers, Metask OAuth, Lean kernels and Windows.

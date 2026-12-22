@@ -362,7 +362,9 @@ Leaving a session that has run a turn prints the command that reopens it,
 `metacodes --resume '<title>'` on macOS/Linux or `metacodes --resume "<title>"`
 on Windows (falling back to bare `metacodes --resume` when a title cannot be
 safely quoted for all Windows shells); inside the TUI, `/resume` lists this
-directory's sessions. To continue a conversation started in Claude Code, Codex, WorkBuddy
+directory's sessions. A session archived in MetaWork is not listed there and
+`--resume` does not find it; metacodes cannot unarchive it, so unarchive it in
+MetaWork to continue it here. To continue a conversation started in Claude Code, Codex, WorkBuddy
 or DeepSeek Harness, run `metacodes import <claude-code|codex|workbuddy|dsh>
 <session-file>` in the project directory and resume the session title it prints;
 `metacodes import --help` lists where each agent keeps its sessions.

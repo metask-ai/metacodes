@@ -1364,6 +1364,12 @@ compatibility and is omitted from help text.
   exits 1 before calling the model. When `-p` / `-` is passed with `--session`
   naming an already-persisted session, headless startup likewise loads the
   prior persisted conversation before running the new turn.
+- **Archived sessions:** a session archived in MetaWork, or by another
+  AgentCore Host through `transcript->set_archived`, is left out of the
+  `/resume` picker and its line-mode list, value-less `--resume` never picks
+  it, and `--resume <title>` does not match it, not even by its full session
+  ID. metacodes has no command or key to archive a session, list archived
+  sessions or unarchive one; unarchive it in the product that archived it.
 
 Under the banner, a resumed interactive session writes the conversation back as
 its turns were shown live (at most the last 200 messages, opening at a typed
