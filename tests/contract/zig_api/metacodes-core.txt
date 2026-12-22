@@ -9647,6 +9647,7 @@ metacodes-core.api_dialect.Dialect.injectSystemModsFn: *const fn ( ctx: *anyopaq
 metacodes-core.api_dialect.Dialect.activateCapabilitiesFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, capabilities: VisibleCapabilities, system_buf: *std.ArrayList(u8), allocator: std.mem.Allocator, ) anyerror!void = defaultActivateCapabilities
 metacodes-core.api_dialect.Dialect.routeToolChoiceFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, capabilities: VisibleCapabilities, already_invoked: bool, requested: ?ToolChoice, ) ?ToolChoice = defaultRouteToolChoice
 metacodes-core.api_dialect.Dialect.extractThinkingDeltaFn: *const fn ( ctx: *anyopaque, raw_chunk: []const u8, allocator: std.mem.Allocator, ) anyerror!?[]u8 = defaultExtractThinkingDelta
+metacodes-core.api_dialect.Dialect.rawThinkingDeltaFn: ?*const fn (ctx: *anyopaque, raw_chunk: []const u8) ?[]const u8 = null
 metacodes-core.api_dialect.Dialect.supportsToolChoiceFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, kind: ToolChoiceKind, ) bool = defaultSupportsToolChoice
 metacodes-core.api_dialect.Dialect.supportsResponseFormatFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, kind: ResponseFormatKind, ) bool = defaultSupportsResponseFormat
 metacodes-core.api_dialect.Dialect.serializeToolChoiceFn: *const fn ( ctx: *anyopaque, profile: ModelProfile, tc: ?ToolChoice, out: *std.ArrayList(u8), allocator: std.mem.Allocator, ) anyerror!bool = defaultSerializeToolChoice

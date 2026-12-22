@@ -642,11 +642,17 @@ const OpenAIStream = struct {
     manager_client: ?*http.Client = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
-    /// 单行 SSE 超出 transfer_buf(8KB)时的溢出累积缓冲(port 自 stream.zig 的 takeLine
-    /// 慢路径,同一 16MB 硬上限)。Responses 终止事件(output_text.done / completed /
+    /// 单行 SSE 超出 transfer_buf(8KB)时的溢出累积缓冲(stream.zig 的 takeSseLine 慢路径,
+    /// 16MB 硬上限)。Responses 终止事件(output_text.done / completed /
     /// function_call_arguments.done)携带整段累积 payload——超 8KB 的行是常态而非异常。
     /// 复用同一 ArrayList,每次清空再用;deinit 时释放。
     line_overflow: std.ArrayList(u8) = .empty,
+    events: api_stream.SseEventAssembler = .{},
+    text_decoder: util_json.FragmentDecoder = .{},
+    thinking_decoder: util_json.FragmentDecoder = .{},
+    refusal_decoder: util_json.FragmentDecoder = .{},
+    terminal_usage: ?UsageDelta = null,
+    content_emitted: bool = false,
     reader: ?*std.Io.Reader = null,
     /// 字节级活性适配器(见 liveness_reader.zig):首次 next 时包在 body reader 外;heap 分配,地址稳定。
     liveness: liveness_reader.LivenessReader = undefined,
@@ -753,7 +759,7 @@ const OpenAIStream = struct {
                 self.allocator.free(tu.name);
                 self.allocator.free(tu.input_json);
             },
-            .reasoning_item => |bytes| self.allocator.free(bytes),
+            .text, .thinking, .reasoning_item => |bytes| self.allocator.free(bytes),
             else => {},
         };
         self.flush_q.deinit(self.allocator);
@@ -767,9 +773,10 @@ const OpenAIStream = struct {
         self.reasoning_keys.deinit(self.allocator);
         self.refusal_buf.deinit(self.allocator);
         self.line_overflow.deinit(self.allocator);
+        self.events.deinit(self.allocator);
     }
 
-    /// 读一行(到 '\n',不含)。port 自 stream.zig EventIterator.takeLine——同一机制、同一上限。
+    /// 读一行(到 '\n',不含)。与另外两个 SSE 客户端共用 stream.zig 的 takeSseLine。
     /// 快路径:takeDelimiter 直接借 reader buffer 里的 slice(短行,无分配)。
     /// 慢路径:行超出 transfer_buf(8KB)→ takeDelimiter 报 StreamTooLong,改用
     ///   streamDelimiterLimit 把整行累积到 line_overflow,并在读取过程中执行 16MB 硬上限。
@@ -778,41 +785,7 @@ const OpenAIStream = struct {
     /// StreamTooLong → agent_loop 丢弃整轮流式结果并重试(双计费)。chat 与 responses
     /// 协议同走本函数,两条路径一并覆盖。
     fn takeLine(self: *OpenAIStream, r: *std.Io.Reader) !?[]const u8 {
-        if (r.takeDelimiter('\n')) |line_opt| {
-            if (line_opt) |line| {
-                if (line.len > api_stream.MAX_SSE_LINE_BYTES) return error.StreamTooLong;
-            }
-            return line_opt; // 含 EOF→null 的快路径
-        } else |err| switch (err) {
-            error.StreamTooLong => {
-                // limit 取 max+1:允许恰好 max 字节后紧跟分隔符,同时保证无分隔符的
-                // 恶意流最多只累积 max+1(与 stream.zig 同一契约)。
-                self.line_overflow.clearRetainingCapacity();
-                var alloc_w: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &self.line_overflow);
-                const line_len = r.streamDelimiterLimit(
-                    &alloc_w.writer,
-                    '\n',
-                    .limited(api_stream.MAX_SSE_LINE_BYTES + 1),
-                ) catch |e| {
-                    self.line_overflow = alloc_w.toArrayList();
-                    log.warnId("openai", self.id, "streamDelimiterLimit failed: {s}", .{@errorName(e)});
-                    return switch (e) {
-                        error.StreamTooLong => error.StreamTooLong,
-                        error.ReadFailed => error.ReadFailed,
-                        // Allocating.writer 以 Writer.Error 报分配失败;还原 ArrayList
-                        // 所有权后,向调用方抛可行动的 allocator 错误。
-                        error.WriteFailed => error.OutOfMemory,
-                    };
-                };
-                // streamDelimiterLimit 停在分隔符处(buffer 首字节是 '\n')或 EOF(buffer 空)。
-                // 若还有分隔符,吞掉它,让下次从下一行开始。
-                if (r.bufferedLen() > 0) r.toss(1);
-                self.line_overflow = alloc_w.toArrayList(); // 取回所有权
-                if (line_len > api_stream.MAX_SSE_LINE_BYTES) return error.StreamTooLong;
-                return self.line_overflow.items;
-            },
-            else => return err,
-        }
+        return api_stream.takeSseLine(self.allocator, r, &self.line_overflow);
     }
 
     /// 注册表对这条请求的 stall 判定(null = 没被监视线程 shutdown 过,读错误另有原因)。
@@ -835,6 +808,10 @@ const OpenAIStream = struct {
 
     fn takeQueued(self: *OpenAIStream) ?StreamEvent {
         if (self.takeContent()) |ev| return ev;
+        if (self.terminal_usage) |usage| {
+            self.terminal_usage = null;
+            return StreamEvent{ .usage = usage };
+        }
         if (self.flush_pos < self.flush_q.items.len) {
             const ev = self.flush_q.items[self.flush_pos];
             self.flush_pos += 1;
@@ -899,14 +876,15 @@ const OpenAIStream = struct {
                 .keepalive => self.touchKeepalive(),
                 .separator => {},
             }
-            const trimmed = std.mem.trim(u8, line, " \r\n");
-            if (trimmed.len == 0) continue;
-            if (!std.mem.startsWith(u8, trimmed, "data:")) continue;
-            const data = std.mem.trim(u8, trimmed[5..], " ");
+            const data = (self.events.push(self.allocator, line) catch |err| {
+                self.done = true;
+                log.warnId("openai", self.id, "SSE event assembly failed: {s}", .{@errorName(err)});
+                return err;
+            }) orelse continue;
             if (std.mem.eql(u8, data, "[DONE]")) {
                 self.done = true;
                 if (!self.stop_reported) return self.incomplete();
-                if (self.finishFlush()) |ev| {
+                if (try self.finishFlush()) |ev| {
                     if (!self.tc_active) self.pending_done = true;
                     return ev;
                 }
@@ -934,22 +912,27 @@ const OpenAIStream = struct {
     fn parseChatDelta(self: *OpenAIStream, data: []const u8) !?StreamEvent {
         const has_choices = util_json.topLevelField(data, "choices") != null;
         const delta_scope: ?[]const u8 = chatFirstChoiceDelta(data) orelse
-            if (!has_choices) (util_json.topLevelObjectField(data, "delta") orelse data) else null;
+            if (!has_choices)
+                (util_json.topLevelObjectField(data, "delta") orelse data)
+            else if (!self.content_emitted and self.tcs.items.len == 0)
+                chatFirstChoiceMessage(data)
+            else
+                null;
 
         if (delta_scope) |delta_obj| {
             if (util_json.topLevelStringField(delta_obj, "refusal")) |raw_refusal| {
-                const unescaped = try util_json.unescapeString(raw_refusal, self.allocator);
-                defer self.allocator.free(unescaped);
-                if (unescaped.len > 0) {
+                if (raw_refusal.len > 0) {
                     self.saw_refusal = true;
-                    try self.refusal_buf.appendSlice(self.allocator, unescaped);
+                    try self.appendRefusal(raw_refusal);
                 }
             }
 
             // delta.reasoning_content → thinking(DeepSeek/Kimi/Qwen/GLM-5/OpenRouter)。
             // 先于 delta.content 入队:过渡 chunk 同时携带思考收尾与首段正文时保持"先思考后正文"的语义顺序,
             // 且不再提前 return 以免丢弃同 chunk 的 content 或 tool_calls。
-            if (try self.dialect.extractThinkingDelta(delta_obj, self.allocator)) |reasoning| {
+            if (self.dialect.rawThinkingDeltaFn) |rawThinkingDelta| {
+                if (rawThinkingDelta(self.dialect.ctx, delta_obj)) |raw| try self.queueFragment(.thinking, raw);
+            } else if (try self.dialect.extractThinkingDelta(delta_obj, self.allocator)) |reasoning| {
                 if (reasoning.len > 0) {
                     errdefer self.allocator.free(reasoning);
                     try self.content_q.append(self.allocator, .{ .thinking = reasoning });
@@ -968,10 +951,13 @@ const OpenAIStream = struct {
             // delta.tool_calls 增量(P0.1 并行):按 `index` 分槽累积。与 thinking/content 共存于同一 chunk
             // 时照常累积进槽,待流尾 finishFlush 统一吐出 tool_use_start。
             if (findToolCallsArray(delta_obj)) |arr| {
+                try self.settleHeld(.text);
+                try self.settleHeld(.thinking);
                 self.tc_active = true;
                 var it = ElemIter{ .s = arr };
-                while (it.next()) |elem| {
-                    const idx = util_json.extractIntField(elem, "index"); // OpenAI 恒发 index;缺失→0
+                var ordinal: u64 = 0;
+                while (it.next()) |elem| : (ordinal += 1) {
+                    const idx = if (util_json.topLevelField(elem, "index") != null) util_json.extractIntField(elem, "index") else ordinal;
                     const acc = self.accFor(idx) catch continue;
                     // id:整个 tool_call 只发一次;仅在本槽尚未填时写(防重复拼接)。
                     if (util_json.topLevelStringField(elem, "id") orelse util_json.extractStringField(elem, "id")) |id| {
@@ -1048,19 +1034,45 @@ const OpenAIStream = struct {
     }
 
     /// 一个 JSON string 原值(含两端引号)解码后排进 content_q。不是 string 或解码后为空 → 不排。
-    fn queueContent(self: *OpenAIStream, comptime kind: enum { text, thinking }, raw_value: ?[]const u8) !void {
+    fn queueContent(self: *OpenAIStream, comptime kind: Prose, raw_value: ?[]const u8) !void {
         const raw = raw_value orelse return;
         if (raw.len < 2 or raw[0] != '"') return;
-        const decoded = try util_json.unescapeString(raw[1 .. raw.len - 1], self.allocator);
-        if (decoded.len == 0) {
-            self.allocator.free(decoded);
-            return;
-        }
-        errdefer self.allocator.free(decoded);
-        try self.content_q.append(self.allocator, switch (kind) {
-            .text => .{ .text = decoded },
-            .thinking => .{ .thinking = decoded },
+        try self.queueFragment(kind, raw[1 .. raw.len - 1]);
+    }
+
+    const Prose = enum { text, thinking };
+
+    fn decoderFor(self: *OpenAIStream, comptime kind: Prose) *util_json.FragmentDecoder {
+        return switch (kind) {
+            .text => &self.text_decoder,
+            .thinking => &self.thinking_decoder,
+        };
+    }
+
+    fn queueFragment(self: *OpenAIStream, comptime kind: Prose, raw: []const u8) !void {
+        if (raw.len == 0) return;
+        try self.settleHeld(switch (kind) {
+            .text => .thinking,
+            .thinking => .text,
         });
+        try self.queueDecoded(kind, try self.decoderFor(kind).decode(raw, self.allocator));
+    }
+
+    fn settleHeld(self: *OpenAIStream, comptime kind: Prose) !void {
+        if (try self.decoderFor(kind).finish(self.allocator)) |decoded| try self.queueDecoded(kind, decoded);
+    }
+
+    fn queueDecoded(self: *OpenAIStream, comptime kind: Prose, decoded: []u8) !void {
+        errdefer self.allocator.free(decoded);
+        if (decoded.len == 0) return self.allocator.free(decoded);
+        try self.content_q.append(self.allocator, @unionInit(StreamEvent, @tagName(kind), decoded));
+        self.content_emitted = true;
+    }
+
+    fn appendRefusal(self: *OpenAIStream, raw: []const u8) !void {
+        const text = try self.refusal_decoder.decode(raw, self.allocator);
+        defer self.allocator.free(text);
+        try self.refusal_buf.appendSlice(self.allocator, text);
     }
 
     /// 解析一个 Responses API SSE data chunk(typed 事件:`"type":"response.xxx"`)。
@@ -1069,15 +1081,14 @@ const OpenAIStream = struct {
     fn parseResponsesChunk(self: *OpenAIStream, data: []const u8) !?StreamEvent {
         const ev_type = extractResponsesEventType(data) orelse return null;
         // 文本增量:{"type":"response.output_text.delta","delta":"..."}。
-        // delta 是 JSON string 片段 → 解除一层转义(同 chat content 分支);空片段 free 不发。
-        // 已知局限(同 chat content,review F3):逐片段解码,拆开的代理对会变 U+FFFD。
+        // delta 是 JSON string 片段 → 解除一层转义(同 chat content 分支);空片段不发。
         if (std.mem.eql(u8, ev_type, "response.output_text.delta")) {
-            if (util_json.topLevelStringField(data, "delta")) |raw_delta| {
-                const text = try util_json.unescapeString(raw_delta, self.allocator);
-                if (text.len > 0) return StreamEvent{ .text = text };
-                self.allocator.free(text);
-            }
-            return null;
+            if (util_json.topLevelStringField(data, "delta")) |raw_delta| try self.queueFragment(.text, raw_delta);
+            return self.takeContent();
+        }
+        if (std.mem.eql(u8, ev_type, "response.output_text.done")) {
+            try self.settleHeld(.text);
+            return self.takeContent();
         }
         // 新 output item:function_call item 携带完整 call_id + name(arguments 后续增量发)。
         // 按 output_index 分槽累积(对齐 chat 的 tool_calls index 分槽)。
@@ -1126,10 +1137,8 @@ const OpenAIStream = struct {
         }
         if (std.mem.eql(u8, ev_type, "response.refusal.delta")) {
             if (util_json.topLevelStringField(data, "delta")) |raw_delta| {
-                const text = try util_json.unescapeString(raw_delta, self.allocator);
-                defer self.allocator.free(text);
                 self.saw_refusal = true;
-                if (text.len > 0) try self.refusal_buf.appendSlice(self.allocator, text);
+                try self.appendRefusal(raw_delta);
             }
             return null;
         }
@@ -1207,7 +1216,8 @@ const OpenAIStream = struct {
 
     /// Responses 终止事件(completed/incomplete)公共尾:usage 归一 + flush + 排队 done。
     /// 事件顺序:usage(仅当 `response.usage` 是 object)→ reasoning_item → tool_use_start → done。
-    fn finishResponsesTerminal(self: *OpenAIStream, data: []const u8) ?StreamEvent {
+    fn finishResponsesTerminal(self: *OpenAIStream, data: []const u8) !?StreamEvent {
+        try self.settleHeld(.text);
         // 先排 reasoning item、后排 tool_use_start:next() 按入队顺序 drain,消费者
         // 因此在拿到工具调用之前就收齐了本轮的推理状态。
         self.queueTerminalReasoningItems(data);
@@ -1215,7 +1225,7 @@ const OpenAIStream = struct {
         self.flushed = true;
         self.pending_done = true;
         if (responsesUsageObject(data)) |usage_obj| self.usage_reports.record(responsesUsageReport(usage_obj));
-        if (self.usage_reports.finish()) |u| return StreamEvent{ .usage = u };
+        self.terminal_usage = self.usage_reports.finish();
         return self.takeQueued();
     }
 
@@ -1275,6 +1285,7 @@ const OpenAIStream = struct {
     /// next() 逐个 drain。**所有权契约(对齐 Anthropic stream)**:id/name/input_json 是 owned
     /// slice,agent_loop 接管(不 dupe,随 tool_uses 释放),故 toOwnedSlice 转移所有权。
     fn buildFlush(self: *OpenAIStream) void {
+        if (self.last_stop.isAbnormalTerminal()) return;
         const a = self.allocator;
         for (self.tcs.items) |*tc| {
             if (tc.name.items.len == 0) continue; // 无 name = 不完整,跳过
@@ -1331,8 +1342,10 @@ const OpenAIStream = struct {
         return error.StreamIncomplete;
     }
 
-    fn finishFlush(self: *OpenAIStream) ?StreamEvent {
+    fn finishFlush(self: *OpenAIStream) !?StreamEvent {
         if (!self.flushed) {
+            try self.settleHeld(.thinking);
+            try self.settleHeld(.text);
             if (self.saw_refusal and self.last_stop == .end_turn and !self.tc_active) {
                 self.last_stop = .refusal;
                 model_error.noteAbnormalStop(.unknown, "refusal", self.refusal_buf.items);
@@ -1343,6 +1356,7 @@ const OpenAIStream = struct {
             if (self.tc_active) self.buildFlush();
             self.flushed = true;
         }
+        if (self.takeContent()) |ev| return ev;
         if (self.flush_pos < self.flush_q.items.len) {
             const ev = self.flush_q.items[self.flush_pos];
             self.flush_pos += 1;
@@ -1582,6 +1596,11 @@ fn chatFirstChoiceObject(data: []const u8) ?[]const u8 {
 fn chatFirstChoiceDelta(data: []const u8) ?[]const u8 {
     const choice = chatFirstChoiceObject(data) orelse return null;
     return util_json.topLevelObjectField(choice, "delta");
+}
+
+fn chatFirstChoiceMessage(data: []const u8) ?[]const u8 {
+    const choice = chatFirstChoiceObject(data) orelse return null;
+    return util_json.topLevelObjectField(choice, "message");
 }
 
 fn chatFirstChoiceFinishReason(data: []const u8) ?[]const u8 {
@@ -3957,5 +3976,161 @@ test "DeepSeek and Kimi serialize empty reasoning_content on assistant tool_call
         try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning_content\":\"\",\"tool_calls\":[{\"id\":\"call_1\"") != null);
         // Plain assistant text message without tool_use still omits empty reasoning_content.
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"reasoning_content\":"));
+    }
+}
+
+const DONE_LINE = "data: [DONE]\n\n";
+const STOP_CHUNK = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++ DONE_LINE;
+
+const FragmentWire = struct {
+    model: []const u8,
+    protocol: types.OpenAIProtocol = .chat_completions,
+    before: []const u8,
+    after: []const u8,
+    end: []const u8 = STOP_CHUNK,
+    thinking: bool = false,
+
+    fn split(self: FragmentWire, a: std.mem.Allocator, raw: []const u8, cut: usize) ![]u8 {
+        return std.mem.concat(a, u8, &.{ "data: ", self.before, raw[0..cut], self.after, "\n\ndata: ", self.before, raw[cut..], self.after, "\n\n", self.end });
+    }
+};
+
+const COMPLETED = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}}\n\n";
+const FRAGMENT_WIRES = [_]FragmentWire{
+    .{ .model = "gpt-4o", .before = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"", .after = "\"}}]}" },
+    .{ .model = "deepseek-reasoner", .before = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"", .after = "\"}}]}", .thinking = true },
+    .{ .model = "magistral-medium-latest", .before = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"", .after = "\"}]}}]}" },
+    .{ .model = "magistral-medium-latest", .before = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"", .after = "\"}]}]}}]}", .thinking = true },
+    .{ .model = "gpt-5", .protocol = .responses, .before = "{\"type\":\"response.output_text.delta\",\"delta\":\"", .after = "\"}", .end = COMPLETED },
+};
+
+fn cutsAnEscape(part: []const u8) bool {
+    var run: usize = 0;
+    while (run < part.len and part[part.len - 1 - run] == '\\') run += 1;
+    return run % 2 == 1;
+}
+
+test "OpenAIStream: a surrogate pair cut at any byte arrives whole on every text and thinking wire" {
+    const a = std.testing.allocator;
+    const raw = "a\\n\\uD83D\\uDE00\\\\b";
+    for (FRAGMENT_WIRES) |wire| {
+        for (1..raw.len) |cut| {
+            if (cutsAnEscape(raw[0..cut])) continue;
+            const sse = try wire.split(a, raw, cut);
+            defer a.free(sse);
+            var got = try replaySse(a, wire.model, wire.protocol, sse);
+            defer got.deinit(a);
+            try std.testing.expectEqualStrings("a\n\u{1F600}\\b", if (wire.thinking) got.thinking.items else got.text.items);
+        }
+        const lone = try wire.split(a, "x\\uD83D", 1);
+        defer a.free(lone);
+        var got = try replaySse(a, wire.model, wire.protocol, lone);
+        defer got.deinit(a);
+        try std.testing.expectEqualStrings("x\u{FFFD}", if (wire.thinking) got.thinking.items else got.text.items);
+        try std.testing.expectEqual(StreamEvent.done, got.kinds.items[got.kinds.items.len - 1]);
+    }
+}
+
+test "OpenAIStream: a held high surrogate leaves before usage, the other kind and the tool calls" {
+    const a = std.testing.allocator;
+    var switched = try replaySse(a, "deepseek-reasoner", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\\uD83D\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"y\\uD83D\"}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"Read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n" ++ DONE_LINE);
+    defer switched.deinit(a);
+    try std.testing.expectEqualStrings("\u{FFFD}", switched.thinking.items);
+    try std.testing.expectEqualStrings("y\u{FFFD}", switched.text.items);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .thinking, .text, .text, .usage, .tool_use_start }, switched.kinds.items);
+
+    var ended = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\uD83D\"}\n\n" ++ COMPLETED);
+    defer ended.deinit(a);
+    try std.testing.expectEqualStrings("\u{FFFD}", ended.text.items);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .text, .usage, .done }, ended.kinds.items);
+}
+
+test "OpenAIStream: a surrogate pair cut inside a refusal reaches the model error whole" {
+    const a = std.testing.allocator;
+    var capture: model_error.Capture = .{};
+    const scope = model_error.Scope.enter(&capture);
+    defer scope.exit();
+    var got = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.refusal.delta\",\"delta\":\"no \\uD83D\"}\n\n" ++
+        "data: {\"type\":\"response.refusal.delta\",\"delta\":\"\\uDE00\"}\n\n" ++ COMPLETED);
+    defer got.deinit(a);
+    var detail: model_error.Detail = .{};
+    capture.finish(&detail);
+    try std.testing.expectEqualStrings("no \u{1F600}", detail.view().message);
+}
+
+const PRETTY_CHAT = "data: {\ndata:   \"id\": \"c\",\ndata:   \"choices\": [\ndata:     {\ndata:       \"index\": 0,\ndata:       \"delta\": {\ndata:         \"reasoning_content\": \"t\",\ndata:         \"content\": \"hi ]\",\ndata:         \"tool_calls\": [\ndata:           {\ndata:             \"index\": 0,\ndata:             \"id\": \"c0\",\ndata:             \"function\": {\ndata:               \"name\": \"Read\",\ndata:               \"arguments\": \"{\\\"p\\\":1}\"\ndata:             }\ndata:           }\ndata:         ]\ndata:       },\ndata:       \"finish_reason\": \"tool_calls\"\ndata:     }\ndata:   ],\ndata:   \"usage\": {\ndata:     \"prompt_tokens\": 10,\ndata:     \"completion_tokens\": 5\ndata:   }\ndata: }\n\n" ++ DONE_LINE;
+const PRETTY_RESPONSES = "event: response.output_text.delta\ndata: {\ndata:   \"type\": \"response.output_text.delta\",\n: keep-alive\ndata:   \"delta\": \"hi ]\"\ndata: }\n\n" ++
+    "data: {\ndata:   \"type\": \"response.completed\",\ndata:   \"response\": {\ndata:     \"id\": \"r\",\ndata:     \"usage\": {\ndata:       \"input_tokens\": 3,\ndata:       \"output_tokens\": 4\ndata:     }\ndata:   }\ndata: }";
+
+test "OpenAIStream: pretty-printed events over several data lines read like single-line ones" {
+    const a = std.testing.allocator;
+    var chat = try replaySse(a, "deepseek-reasoner", .chat_completions, PRETTY_CHAT);
+    defer chat.deinit(a);
+    try std.testing.expectEqualStrings("t", chat.thinking.items);
+    try std.testing.expectEqualStrings("hi ]", chat.text.items);
+    try std.testing.expectEqualStrings("{\"p\":1}", chat.tools.items[0].input);
+    try std.testing.expectEqual(StopReason.tool_use, chat.stop);
+    try std.testing.expectEqual(@as(u64, 5), chat.usages.items[0].output_tokens);
+
+    var responses = try replaySse(a, "gpt-5", .responses, PRETTY_RESPONSES);
+    defer responses.deinit(a);
+    try std.testing.expectEqualStrings("hi ]", responses.text.items);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{ .text, .usage, .done }, responses.kinds.items);
+
+    try std.testing.expectError(error.StreamIncomplete, replaySse(a, "gpt-4o", .chat_completions, "data: {\ndata: \"choices\":[{\"finish_reason\":\"stop\",\ndata: \"delta\":{"));
+}
+
+test "OpenAIStream: a filtered or cancelled answer flushes no half-built tool call" {
+    const a = std.testing.allocator;
+    var chat = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"p\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n" ++ DONE_LINE);
+    defer chat.deinit(a);
+    try std.testing.expectEqual(StopReason.content_filtered, chat.stop);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{.usage}, chat.kinds.items);
+
+    var responses = try replaySse(a, "gpt-5", .responses, "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"Read\"}}\n\n" ++
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"p\"}\n\n" ++
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n");
+    defer responses.deinit(a);
+    try std.testing.expectEqual(StopReason.content_filtered, responses.stop);
+    try std.testing.expectEqualSlices(std.meta.Tag(StreamEvent), &.{.done}, responses.kinds.items);
+}
+
+test "OpenAIStream: a choice that carries message instead of delta is read once" {
+    const a = std.testing.allocator;
+    const whole = "data: {\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"whole\"},\"finish_reason\":\"stop\"}]}\n\n" ++ DONE_LINE;
+    var only = try replaySse(a, "gpt-4o", .chat_completions, whole);
+    defer only.deinit(a);
+    try std.testing.expectEqualStrings("whole", only.text.items);
+    var repeated = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"whole\"}}]}\n\n" ++ whole);
+    defer repeated.deinit(a);
+    try std.testing.expectEqualStrings("whole", repeated.text.items);
+    var tools = try replaySse(a, "gpt-4o", .chat_completions, "data: {\"choices\":[{\"index\":0,\"message\":{\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"Read\",\"arguments\":\"{}\"}},{\"id\":\"b\",\"function\":{\"name\":\"Glob\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++ DONE_LINE);
+    defer tools.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), tools.tools.items.len);
+    try std.testing.expectEqualStrings("Read", tools.tools.items[0].name);
+    try std.testing.expectEqualStrings("Glob", tools.tools.items[1].name);
+}
+
+test "OpenAIStream: allocation failures anywhere in a joined, held or refused stream never leak" {
+    const Case = struct { model: []const u8, protocol: types.OpenAIProtocol, sse: []const u8 };
+    for ([_]Case{
+        .{ .model = "deepseek-reasoner", .protocol = .chat_completions, .sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"t\\uD83D\",\"content\":\"b\\uD83D\"}}]}\n\n" ++ PRETTY_CHAT },
+        .{ .model = "gpt-5", .protocol = .responses, .sse = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\\uD83D\"}\n\n" ++ PRETTY_RESPONSES },
+        .{ .model = "gpt-4o", .protocol = .chat_completions, .sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"p\\uD83D\",\"refusal\":\"no\\uD83D\"}}]}\n\n" ++ STOP_CHUNK },
+    }) |case| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+            const a = failing.allocator();
+            if (replaySse(a, case.model, case.protocol, case.sse)) |replayed| {
+                var got = replayed;
+                got.deinit(a);
+            } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            if (!failing.has_induced_failure) break;
+        }
     }
 }

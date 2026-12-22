@@ -128,10 +128,15 @@ const Chat = struct {
         return compat.extractStringDelta(raw, "reasoning_content", a);
     }
 
+    fn rawThinkingDelta(_: *anyopaque, raw: []const u8) ?[]const u8 {
+        return compat.rawStringDelta(raw, "reasoning") orelse compat.rawStringDelta(raw, "reasoning_content");
+    }
+
     const dialect = blk: {
         var d = compat.base;
         d.serializeThinkingFn = serializeThinking;
         d.extractThinkingDeltaFn = extractThinkingDelta;
+        d.rawThinkingDeltaFn = rawThinkingDelta;
         d.profileFn = profile;
         break :blk d;
     };
