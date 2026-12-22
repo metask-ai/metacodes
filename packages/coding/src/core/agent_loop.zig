@@ -8944,6 +8944,80 @@ test "writes admitted before the working root moves are checked again and land u
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/written.txt", .{}));
 }
 
+const WorktreeHost = struct {
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root_len: usize = 0,
+    pc: *permission_mod.PermissionContext,
+
+    fn current(raw: *anyopaque) []const u8 {
+        const self: *WorktreeHost = @ptrCast(@alignCast(raw));
+        return self.root_buf[0..self.root_len];
+    }
+
+    fn push(raw: *anyopaque, wt_path: []const u8, _: []const u8) anyerror!void {
+        const self: *WorktreeHost = @ptrCast(@alignCast(raw));
+        @memcpy(self.root_buf[0..wt_path.len], wt_path);
+        self.root_len = wt_path.len;
+        self.pc.match_ctx.cwd = self.root_buf[0..self.root_len];
+        self.pc.match_ctx.project_root = self.root_buf[0..self.root_len];
+    }
+
+    fn pop(_: *anyopaque, _: std.mem.Allocator) anyerror!?@import("../tools/worktree.zig").WorktreeEntry {
+        return null;
+    }
+};
+
+test "a write later in the same batch as EnterWorktree is checked again and lands in the worktree" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    var pc = permission_mod.createContext(.bypass_permissions, a);
+    pc.no_interactive_prompt = true;
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    var wt = WorktreeHost{ .pc = &pc };
+    try WorktreeHost.push(@ptrCast(&wt), ws, ws);
+    const host = tools_mod.HostServices{
+        .ctx = @ptrCast(&wt),
+        .worktree_scope = .session,
+        .worktreePushFn = WorktreeHost.push,
+        .worktreePopFn = WorktreeHost.pop,
+        .workingRootFn = WorktreeHost.current,
+    };
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true, .host_services = host }, &pc, &backend);
+    var slots: [2]tool_exec_mod.Slot = undefined;
+    slots[0] = try admission.admit(.{ .id = "e", .name = "EnterWorktree", .input = "{\"path\":\"checkout\"}" }, a);
+    defer slots[0].deinit(a);
+    slots[1] = try admission.admit(.{ .id = "w", .name = "Write", .input = "{\"file_path\":\"inside.txt\",\"content\":\"inside\"}" }, a);
+    defer slots[1].deinit(a);
+    var readmission = RootChangeReadmission{ .admission = &admission, .allocator = a };
+    const ctx = tools_mod.ToolContext{
+        .allocator = a,
+        .permission_ctx = &pc,
+        .cwd_abs = ws,
+        .resolve_relative_paths = true,
+        .host_services = host,
+        .readmit = .{ .ctx = @ptrCast(&readmission), .readmitFn = RootChangeReadmission.readmit },
+    };
+    try tool_exec_mod.executeSlots(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 });
+    for (slots) |slot| {
+        std.testing.expect(!slot.is_error) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ slot.name, slot.content orelse "" });
+            return err;
+        };
+    }
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("inside", try tmp.dir.readFile(io, "ws/checkout/inside.txt", &buf));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ws/inside.txt", .{}));
+}
+
 test "after the working root moves, a write through a link under the new root that leads outside is not written without asking" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

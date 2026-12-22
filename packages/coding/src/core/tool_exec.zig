@@ -1566,17 +1566,19 @@ const SlotDispatch = struct {
                 observeSuccessfulExecutions(batch, self.ctx);
             return;
         }
+        const parallel = execution_mode == .parallel and batch.len > 1;
         var readmitted_denial = false;
-        if (self.ctx.readmit) |readmit| {
+        if (parallel) if (self.ctx.readmit) |readmit| {
             for (batch) |*slot| {
                 try readmit.readmitFn(readmit.ctx, @ptrCast(slot));
                 if (slot.decision != .run) readmitted_denial = true;
             }
-        }
-        if (execution_mode == .parallel and batch.len > 1 and !readmitted_denial) {
+        };
+        if (parallel and !readmitted_denial) {
             try runConcurrentBatch(batch, self.ctx, self.allocator, self.rid);
         } else {
             for (batch) |*slot| {
+                if (!parallel) if (self.ctx.readmit) |readmit| try readmit.readmitFn(readmit.ctx, @ptrCast(slot));
                 if (slot.decision != .run) continue;
                 var job = Job{ .slot = slot, .ctx = self.ctx, .parent_allocator = self.allocator, .rid = self.rid };
                 runJob(&job);
