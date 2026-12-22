@@ -916,6 +916,7 @@ metacodes-core.agent_session.AgentSession.session_start: i64 = 0
 metacodes-core.agent_session.AgentSession.abandoned_run_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.run_wait_sink: ?RunWaitSink = null
 metacodes-core.agent_session.AgentSession.run_refusal_notice: ?[]u8 = null
+metacodes-core.agent_session.AgentSession.reported_rules_notice: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.lean_prefetch: lean_trigger.Prefetcher = .{}
 metacodes-core.agent_session.AgentSession.session_zone: time_context.Zone = time_context.Zone.utc_unknown
 metacodes-core.agent_session.AgentSession.announcer: ?time_context.Announcer = null
@@ -996,6 +997,7 @@ metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection: struct
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.model: []u8
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.reasoning_effort: types.ReasoningEffort
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.max_tokens_override: ?u32
+metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.transport: session_autotitle.Transport
 metacodes-core.agent_session.AgentSession.OwnedAutoTitleSelection.deinit: fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void
 metacodes-core.agent_session.AgentSession.selectAutoTitleProfileOwned: fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection
 metacodes-core.agent_session.AgentSession.isTeammateSession: fn isTeammateSession(self: *const AgentSession) bool
@@ -4869,7 +4871,6 @@ metacodes-core.transcript.renameSessionDir: fn renameSessionDir(allocator: std.m
 metacodes-core.transcript.renameSession: fn renameSession( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, custom_title: []const u8, ) MetaMutationError!void
 metacodes-core.transcript.setArchivedDir: fn setArchivedDir(allocator: std.mem.Allocator, session_dir: []const u8, archived: bool) MetaMutationError!void
 metacodes-core.transcript.setArchived: fn setArchived( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, archived: bool, ) MetaMutationError!void
-metacodes-core.transcript.findSession: fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry
 metacodes-core.transcript.freeSessionList: fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void
 metacodes-core.transcript.deleteSession: fn deleteSession( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, ) DeleteError!void
 metacodes-core.session_lock: file
@@ -4951,6 +4952,8 @@ metacodes-core.session_migrate.migrateSingleSession: fn migrateSingleSession( al
 metacodes-core.session_query: file
 metacodes-core.session_query.MAX_AMBIGUOUS_CANDIDATES: const usize = 20
 metacodes-core.session_query.DISPLAY_SEPARATOR: const []const u8 = " \xc2\xb7 "
+metacodes-core.session_query.untitled_session_label: const []const u8 = "(untitled session)"
+metacodes-core.session_query.displayLabelOrUntitled: fn displayLabelOrUntitled(label: []const u8) []const u8
 metacodes-core.session_query.TitleSource: enum
 metacodes-core.session_query.TitleSource.user
 metacodes-core.session_query.TitleSource.auto
@@ -4976,6 +4979,7 @@ metacodes-core.session_query.LocalDateTime.hour: u8
 metacodes-core.session_query.LocalDateTime.minute: u8
 metacodes-core.session_query.LocalDateTime.second: u8
 metacodes-core.session_query.localDateTime: fn localDateTime(unix_seconds: i64, offset_minutes: i32) LocalDateTime
+metacodes-core.session_query.sanitizeTerminalDisplay: fn sanitizeTerminalDisplay(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8
 metacodes-core.session_query.normalizeText: fn normalizeText(allocator: std.mem.Allocator, input: []const u8) error{OutOfMemory}![]u8
 metacodes-core.session_query.DisplayLabelInfo: struct
 metacodes-core.session_query.DisplayLabelInfo.entry_index: usize
@@ -4985,6 +4989,7 @@ metacodes-core.session_query.DisplayLabelInfo.has_time_suffix: bool
 metacodes-core.session_query.DisplayLabelInfo.source: []const u8
 metacodes-core.session_query.DisplayLabelInfo.title_source: TitleSource
 metacodes-core.session_query.freeDisplayLabels: fn freeDisplayLabels(allocator: std.mem.Allocator, labels: []DisplayLabelInfo) void
+metacodes-core.session_query.formatTimeSuffix: fn formatTimeSuffix(allocator: std.mem.Allocator, dt: LocalDateTime, with_year: bool, with_seconds: bool) error{OutOfMemory}![]u8
 metacodes-core.session_query.computeDisplayLabels: fn computeDisplayLabels( allocator: std.mem.Allocator, entries: []const transcript.SessionListEntry, include_archived: bool, time_ctx: ?TimeContext, ) error{OutOfMemory}![]DisplayLabelInfo
 metacodes-core.session_query.MatchReason: enum
 metacodes-core.session_query.MatchReason.latest
@@ -9963,6 +9968,9 @@ metacodes-core.types.PreviewSetting.overlay: fn overlay(base: PreviewSetting, to
 metacodes-core.types.PreviewSetting.isComplete: fn isComplete(self: PreviewSetting) bool
 metacodes-core.types.PreviewSetting.resolve: fn resolve(self: PreviewSetting, persisted: ?PreviewFeatures) PreviewSetting
 metacodes-core.types.PreviewSetting.features: fn features(self: PreviewSetting) PreviewFeatures
+metacodes-core.types.ResumeArg: union(enum)
+metacodes-core.types.ResumeArg.latest
+metacodes-core.types.ResumeArg.query: []const u8
 metacodes-core.types.Config: struct
 metacodes-core.types.Config.parse_error: ?[]const u8 = null
 metacodes-core.types.Config.api_key: ?[]const u8 = null
@@ -10016,7 +10024,7 @@ metacodes-core.types.Config.web_allow_unauth: bool = false
 metacodes-core.types.Config.session_id: ?[]const u8 = null
 metacodes-core.types.Config.suspendable: bool = false
 metacodes-core.types.Config.resume_response: ?[]const u8 = null
-metacodes-core.types.Config.resume_session: ?[]const u8 = null
+metacodes-core.types.Config.resume_session: ?ResumeArg = null
 metacodes-core.types.Config.settings_path: ?[]const u8 = null
 metacodes-core.types.Config.allowed_tools: ?[]const u8 = null
 metacodes-core.types.Config.disallowed_tools: ?[]const u8 = null

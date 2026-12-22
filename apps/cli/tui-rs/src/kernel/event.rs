@@ -382,6 +382,18 @@ pub struct SavedPage {
     pub messages: Vec<SavedMessage>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct SessionTitleUpdated {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub display_label: String,
+    #[serde(default)]
+    pub title_source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     TextChunk(String),
@@ -408,6 +420,7 @@ pub enum CoreEvent {
     TasksChanged(TasksChanged),
     InputAdopted(InputAdopted),
     GoalUpdated(GoalUpdated),
+    SessionTitleUpdated(SessionTitleUpdated),
     Other(String),
 }
 
@@ -451,6 +464,7 @@ impl CoreEvent {
             "tasks_changed" => CoreEvent::TasksChanged(TasksChanged::from_value(data)?),
             "input_adopted" => CoreEvent::InputAdopted(de(data)?),
             "goal_updated" => CoreEvent::GoalUpdated(de(data)?),
+            "session_title_updated" => CoreEvent::SessionTitleUpdated(de(data)?),
             _ => CoreEvent::Other(tag),
         })
     }

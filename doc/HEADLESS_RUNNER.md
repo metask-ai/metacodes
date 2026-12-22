@@ -97,9 +97,10 @@ state and print text or JSON, so they belong to the runner.
 directly in `apps/metacodes/main.zig` before `cli.prepare(init)`, with
 `feedback.build` and `toolchain.layout` set explicitly from `build_info`. For
 `feedback reproduce` without `--no-resume` or `--restored-json`, the session is
-restored in-process and the launcher replaces itself (`execReplacing`) with
-`--resume <id>` (and `--model` when reported), without a child runner process
-or temporary handoff file. `install` and `update` stay in the CLI. On Windows,
+restored in-process and the launcher replaces itself (`execReplacing`),
+internally forwarding `--resume` with the restored session handle (and
+`--model` when reported) without exposing session IDs in user-facing hints,
+without a child runner process or temporary handoff file. `install` and `update` stay in the CLI. On Windows,
 when upgrading from a release that listed `bin/metacodes-runner.exe`, if the
 dropped executable cannot be deleted because another process holds it open,
 `install` renames it to `bin/metacodes-runner.exe.<pid>.old` and `update`
@@ -112,9 +113,11 @@ The runner restores the report's session and never resumes it; given
 `{"session_id","state_root","model"}`. Without `--no-resume`, `metacodes
 feedback reproduce` runs the runner as a child in the same process group,
 with stdin, stdout and stderr inherited and `--restored-json` naming a
-temporary file, so Ctrl+C stops both; on success it opens the session itself
-as
-`metacodes --state-dir <root> --resume <id> [--model <model>]`. With
+temporary file, so Ctrl+C stops both; on success it opens the restored session
+internally with `metacodes --state-dir <root> --resume <restored-session> [--model <model>]`
+(while user-facing hints print `--resume '<title>'` on macOS/Linux or
+`--resume "<title>"` on Windows, falling back to bare `--resume` when a title
+cannot be safely quoted for all Windows shells). With
 `--no-resume`, or for its help and usage errors, it hands the command over
 like the others.
 

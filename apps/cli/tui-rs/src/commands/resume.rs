@@ -7,11 +7,15 @@ pub const COMMAND: Command = Command {
     description: "Resume a previous session",
     takes_args: true,
     run,
-    during_reply: super::now_without_args,
+    during_reply: super::now,
 };
 
 fn run(_state: &mut UiState, args: &str) -> Vec<Effect> {
-    vec![Effect::Kernel(crate::app::calls::Ask::Sessions(
-        args.to_string(),
+    let query = args.trim().to_string();
+    vec![Effect::Kernel(crate::app::calls::Ask::SessionsQuery(
+        crate::kernel::SessionListQuery {
+            query,
+            ..Default::default()
+        },
     ))]
 }

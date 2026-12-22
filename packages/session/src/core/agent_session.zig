@@ -1572,9 +1572,14 @@ const LedPrompts = struct {
 };
 
 /// A durable Run's control once its journal opened (#445).
+const OpenedRunControl = struct {
+    control: *project_rule_activation.RunControl,
+    rules_notice: ?[]u8 = null,
+};
+
 const RunControlOpening = union(enum) {
     /// The Run goes on; the caller finishes and frees it.
-    open: *project_rule_activation.RunControl,
+    open: OpenedRunControl,
     /// The project rules refused the Run before any provider request or
     /// tool action: an active bundle that cannot be attested (or a kernel
     /// configuration that cannot be used), or a detached worker running.
@@ -2142,6 +2147,7 @@ pub const AgentSession = struct {
     /// Why the last Run was turned away before it began, as
     /// `tool_observation_journal.describeRefusal` says it; owned.
     run_refusal_notice: ?[]u8 = null,
+    reported_rules_notice: ?[]u8 = null,
     lean_prefetch: lean_trigger.Prefetcher = .{},
     session_zone: time_context.Zone = time_context.Zone.utc_unknown,
     announcer: ?time_context.Announcer = null,
@@ -2502,28 +2508,36 @@ pub const AgentSession = struct {
         model: []u8,
         reasoning_effort: types.ReasoningEffort,
         max_tokens_override: ?u32,
+        transport: session_autotitle.Transport,
 
         pub fn deinit(self: OwnedAutoTitleSelection, allocator: std.mem.Allocator) void {
             allocator.free(self.model);
         }
     };
 
-    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn autoTitleSelectionLocked(self: *AgentSession) ?session_autotitle.Selection {
         const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
-        const sel = session_autotitle.selectProfile(.{
+        const catalog: ?*const @import("metacodes-ai").api.catalog.Catalog = if (self.model_catalog) |*loaded| loaded else null;
+        return session_autotitle.selectProfile(.{
             .provider_id = pid,
             .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
             .current_model = self.model,
             .base_url = self.base_url,
             .custom_base_url = self.custom_base_url,
-            .catalog = if (self.model_catalog) |*catalog| catalog else null,
-        }) orelse return null;
+            .catalog = catalog,
+            .gateway_catalog = if (self.dialect.bound() == .metask) catalog else null,
+        });
+    }
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const sel = self.autoTitleSelectionLocked() orelse return null;
         return .{
             .model = try allocator.dupe(u8, sel.model),
             .reasoning_effort = sel.reasoning_effort,
             .max_tokens_override = sel.max_tokens_override,
+            .transport = sel.transport,
         };
     }
 
@@ -2541,13 +2555,30 @@ pub const AgentSession = struct {
         var owned = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
+            const current = self.autoTitleSelectionLocked() orelse return error.AutoTitleRouteChanged;
+            if (!std.mem.eql(u8, current.model, selection.model) or current.transport != selection.transport)
+                return error.AutoTitleRouteChanged;
             var spec = self.currentProviderSpec();
             spec.model = selection.model;
             spec.dialect = self.dialect.rebind(self.model, selection.model);
+            const gateway_messages_url: ?[]u8 = switch (selection.transport) {
+                .session_route => null,
+                .metask_gateway_messages => if (spec.kind == .anthropic)
+                    null
+                else
+                    (try session_autotitle.metaskChatToMessagesUrl(allocator, spec.base_url)) orelse return error.AutoTitleRouteChanged,
+            };
+            defer if (gateway_messages_url) |url| allocator.free(url);
+            if (gateway_messages_url) |url| {
+                spec.kind = .anthropic;
+                spec.base_url = url;
+            }
+            var credential = try spec.credential.snapshot(allocator);
+            defer credential.erase();
             break :blk try provider_factory.makeProviderOwningRouteFor(
                 allocator,
                 spec.kind,
-                .{ .replaceable = spec.credential },
+                .{ .fixed = credential.bytes },
                 spec.model,
                 spec.base_url,
                 spec.openai_protocol,
@@ -3143,6 +3174,7 @@ pub const AgentSession = struct {
         if (self.agents) |*set| set.deinit();
         if (self.abandoned_run_notice) |notice| self.allocator.free(notice);
         if (self.run_refusal_notice) |notice| self.allocator.free(notice);
+        if (self.reported_rules_notice) |notice| self.allocator.free(notice);
         self.tasks.deinit();
         self.provider.deinit();
         if (self.model_catalog) |*catalog| catalog.deinit();
@@ -5123,13 +5155,18 @@ pub const AgentSession = struct {
         // open poisons the Session; the project rules refusing the Run fail
         // only the Run, as the daemon reports such a Run failed and takes the
         // next message: nothing of it entered the Conversation yet.
+        var rules_notice: ?[]u8 = null;
+        defer if (rules_notice) |notice| self.allocator.free(notice);
         const run_control: ?*project_rule_activation.RunControl = if (self.run_journal_root.len == 0 or constraints.journal == false)
             null
         else switch (self.openRunControl(identity, rendered_prompt.manifest, constraints.project_rules) catch |err| {
             _ = self.poisonRun();
             return err;
         }) {
-            .open => |control| control,
+            .open => |opened| opened: {
+                rules_notice = opened.rules_notice;
+                break :opened opened.control;
+            },
             .refused => |err| {
                 // A resumption's results stay out of the Conversation too:
                 // its suspended turn still waits for them, so a later Run
@@ -5154,6 +5191,8 @@ pub const AgentSession = struct {
             return err;
         };
         self.announceUnsentOverrides();
+        if (rules_notice) |notice| self.announceRulesNotice(notice);
+        rules_notice = null;
 
         const policy = if (constraints.policy) |policy| policy.* else self.run_policy.policy;
         const kg_recall: ?[]u8 = switch (input) {
@@ -5334,6 +5373,9 @@ pub const AgentSession = struct {
         project_rules: ?bool,
     ) !RunControlOpening {
         var report: tool_observation_journal.OpenReport = .{};
+        var rules_notice: ?[]u8 = null;
+        var notice_handed_off = false;
+        defer if (!notice_handed_off) if (rules_notice) |notice| self.allocator.free(notice);
         self.clearRunRefusal();
         self.settleEarlierRunJournal(identity.session_id, &report) catch |err| return self.refuseOnBusyLease(err, &report);
         const effective_state_root = self.effectiveRulesStateRoot();
@@ -5376,9 +5418,13 @@ pub const AgentSession = struct {
                 };
                 const maybe_rules_dir: ?[]const u8 = switch (found) {
                     .none => null,
-                    .found => |rules| rules.directory,
+                    .found => |rules| hit: {
+                        rules_notice = project_rule_activation.shadowNotice(self.allocator, rules) catch null;
+                        break :hit rules.directory;
+                    },
                     .unavailable => |path| {
                         log.warn("project-rules", project_rule_activation.lookup_unavailable_format, .{path});
+                        self.noteLookupUnavailable(path);
                         control.journal.finishRun("project_gate_load_failed") catch {};
                         control.deinit();
                         return .{ .refused = error.ProjectRulesLookupUnavailable };
@@ -5423,7 +5469,8 @@ pub const AgentSession = struct {
             control.deinit();
             return .{ .refused = err };
         };
-        return .{ .open = control };
+        notice_handed_off = true;
+        return .{ .open = .{ .control = control, .rules_notice = rules_notice } };
     }
 
     /// A journal the Session kept at `earlier_run_journal_root` (before saved
@@ -5494,6 +5541,23 @@ pub const AgentSession = struct {
         log.warn("agent_session", "{s}", .{notice});
         self.clearRunRefusal();
         self.run_refusal_notice = self.allocator.dupe(u8, notice) catch null;
+    }
+
+    fn announceRulesNotice(self: *AgentSession, notice: []u8) void {
+        if (self.reported_rules_notice) |reported| {
+            if (std.mem.eql(u8, reported, notice)) {
+                self.allocator.free(notice);
+                return;
+            }
+            self.allocator.free(reported);
+        }
+        self.reported_rules_notice = notice;
+        backendEmit(@ptrCast(self), self.session_id, .{ .notification = .{ .message = notice } });
+    }
+
+    fn noteLookupUnavailable(self: *AgentSession, path: []const u8) void {
+        self.clearRunRefusal();
+        self.run_refusal_notice = std.fmt.allocPrint(self.allocator, project_rule_activation.lookup_unavailable_format, .{path}) catch null;
     }
 
     fn noteLeanRefusal(self: *AgentSession, message: []const u8) void {

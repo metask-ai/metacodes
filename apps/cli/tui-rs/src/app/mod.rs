@@ -205,12 +205,19 @@ pub struct LiveCard {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generating {
+    pub work: Work,
     pub started: Instant,
     pub verb: &'static str,
     pub waiting: Option<&'static str>,
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
     pub activity_reach: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Turn,
+    Compaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -338,6 +345,10 @@ pub enum Event {
         epoch: u64,
         title: Option<Option<String>>,
     },
+    SessionRenamed {
+        active_match: bool,
+        result: Result<String, String>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
@@ -379,6 +390,7 @@ pub enum Effect {
     OpenUrl(String),
     RunFinished,
     InterviewFinished,
+    CompactFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -390,6 +402,7 @@ pub enum Effect {
     Abort,
     Answer(UiResponse),
     NewSession,
+    PollEvents,
     KernelAdvance,
     RefreshTasks,
     WriteStderr(String),
@@ -506,6 +519,11 @@ pub struct UiState {
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
     pub session_title: Option<String>,
+    pub auto_title_pending: bool,
+    pub auto_title_armed_at: Option<Instant>,
+    pub auto_title_polled_at: Option<Instant>,
+    pub auto_title_ever_armed: bool,
+    pub pending_resume: Option<(u64, sessions::ConfirmedResume)>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -625,6 +643,11 @@ impl UiState {
             loop_remaining: None,
             goal_status: None,
             session_title: None,
+            auto_title_pending: false,
+            auto_title_armed_at: None,
+            auto_title_polled_at: None,
+            auto_title_ever_armed: false,
+            pending_resume: None,
             session_epoch: 0,
             effort: None,
             effort_levels: None,
@@ -783,6 +806,10 @@ impl UiState {
         matches!(self.phase, Phase::Generating(_))
     }
 
+    pub fn is_compacting(&self) -> bool {
+        matches!(&self.phase, Phase::Generating(g) if g.work == Work::Compaction)
+    }
+
     pub fn awaiting_post_switch_effort(&self) -> bool {
         !self.is_generating() && self.pending_effort.is_some()
     }
@@ -854,8 +881,21 @@ impl UiState {
         self.mcp.acknowledge();
         self.newline.first_message_sent = true;
         self.phase = Phase::Generating(Generating {
+            work: Work::Turn,
             started: self.clock,
             verb,
+            waiting: None,
+            thinking: None,
+            current_tool: None,
+            activity_reach: 0,
+        });
+    }
+
+    pub fn start_compacting(&mut self) {
+        self.phase = Phase::Generating(Generating {
+            work: Work::Compaction,
+            started: self.clock,
+            verb: COMPACTING_VERB,
             waiting: None,
             thinking: None,
             current_tool: None,
@@ -909,7 +949,7 @@ impl UiState {
     }
 
     pub fn is_steerable(&self, text: &str) -> bool {
-        steerable(text, |name| registered(self, name))
+        !self.is_compacting() && steerable(text, |name| registered(self, name))
     }
 
     fn collapse_thinking(&mut self) {
@@ -985,7 +1025,16 @@ impl UiState {
             return OverlaySignature::Skills;
         }
         if let Some(picker) = &self.resume_picker {
-            return OverlaySignature::Resume(picker.sessions.len());
+            return OverlaySignature::Resume {
+                len: picker.sessions.len(),
+                query: picker.query.clone(),
+                sel: picker.sel,
+                source: picker.source,
+                sort: picker.sort,
+                show_archived: picker.show_archived,
+                renaming: picker.renaming.clone(),
+                notice: picker.notice.clone(),
+            };
         }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
             return OverlaySignature::Teamwork;
@@ -1066,7 +1115,16 @@ enum OverlaySignature {
         offers: usize,
     },
     Skills,
-    Resume(usize),
+    Resume {
+        len: usize,
+        query: String,
+        sel: usize,
+        source: sessions::SourceTab,
+        sort: sessions::SortOrder,
+        show_archived: bool,
+        renaming: Option<sessions::RenameDraft>,
+        notice: Option<String>,
+    },
     Teamwork,
     Picker {
         status: model_picker::Status,
@@ -1251,7 +1309,13 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
-            } else if state.help_dialog.is_some() || state.resume_picker.is_some() {
+            } else if state.help_dialog.is_some() {
+            } else if state.resume_picker.is_some() {
+                let mut fx = sessions::paste(state, &text);
+                if cleared && !redraws(&fx) {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
@@ -1368,6 +1432,23 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else if state.cron_poll && idle && poll_due {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
+            }
+            if state.auto_title_pending {
+                let expired = state.auto_title_armed_at.is_some_and(|armed| {
+                    now.saturating_duration_since(armed) > AUTO_TITLE_POLL_WINDOW
+                });
+                if expired {
+                    state.auto_title_pending = false;
+                    state.auto_title_armed_at = None;
+                    state.auto_title_polled_at = None;
+                } else if !state.is_generating()
+                    && state.auto_title_polled_at.is_none_or(|at| {
+                        now.saturating_duration_since(at) >= AUTO_TITLE_POLL_INTERVAL
+                    })
+                {
+                    state.auto_title_polled_at = Some(now);
+                    fx.push(Effect::PollEvents);
+                }
             }
             fx.extend(mcp::tick(state, now));
             match composer_step(state, |c| c.flush_paste_burst_if_due(now)) {
@@ -1533,6 +1614,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::SessionCleared(answer) => commands::clear::answered(state, answer),
+        Event::SessionRenamed {
+            active_match,
+            result,
+        } => sessions::renamed(state, active_match, result),
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -1710,6 +1795,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             fx.insert(0, Effect::InterviewFinished);
             fx
         }
+        KernelMsg::Compacted(outcome) => compaction_ended(state, outcome),
         KernelMsg::OffersRefreshed { ask, listed } => {
             if !state.offers_awaited.take_answer(ask) {
                 return Vec::new();
@@ -2011,6 +2097,14 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.goal_status = Some(goal.status);
             return Vec::new();
         }
+        CoreEvent::SessionTitleUpdated(updated) => {
+            state.session_title = sessions::tab_title(&updated.title);
+            state.auto_title_pending = false;
+            state.auto_title_armed_at = None;
+            state.auto_title_polled_at = None;
+            state.auto_title_ever_armed = true;
+            return vec![Effect::Redraw];
+        }
         CoreEvent::RunState(run) => {
             let graph =
                 run.phase == "waiting" && run.waiting_for.as_deref() == Some("knowledge_graph");
@@ -2155,6 +2249,14 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     };
     state.model_error = None;
     state.phase = Phase::Input;
+    let end_turn = end.stop == Some(StopReason::EndTurn)
+        || (end.stop.is_none() && end.outcome == RunOutcome::Completed);
+    if end_turn && !state.auto_title_ever_armed {
+        state.auto_title_ever_armed = true;
+        state.auto_title_pending = true;
+        state.auto_title_armed_at = Some(state.clock);
+        state.auto_title_polled_at = None;
+    }
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
     if state.session_title.is_none() {
         fx.push(Effect::Kernel(calls::Ask::SessionTitle {
@@ -2163,6 +2265,40 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         }));
     }
     fx.extend(reported);
+    fx.extend(deferred_until_idle(state));
+    state.deferred_goal_after_run = None;
+    if end.outcome == RunOutcome::Failed {
+        fx.extend(goal::stop_loop_after_failure(state, None));
+    }
+    let aborted = end.outcome == RunOutcome::Aborted;
+    if aborted {
+        cancel_held_commands(state);
+    }
+    if state.awaiting_post_switch_effort() {
+        if aborted {
+            if state.queued.is_empty() {
+                fx.extend(goal::after_run(state, true));
+            } else {
+                state.loop_remaining = None;
+            }
+        } else if state.queued.is_empty() {
+            state.deferred_goal_after_run = Some(false);
+        } else {
+            state.loop_remaining = None;
+        }
+    } else {
+        if state.queued.is_empty() {
+            fx.extend(goal::after_run(state, aborted));
+        } else {
+            state.loop_remaining = None;
+        }
+        fx.extend(submit_next_queued(state));
+    }
+    fx
+}
+
+fn deferred_until_idle(state: &mut UiState) -> Vec<Effect> {
+    let mut fx = Vec::new();
     if let Some(commit) = state.queued_commit.take() {
         state.queued_switch_pending = true;
         fx.push(Effect::SelectOffer(commit));
@@ -2188,29 +2324,36 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if state.wakeup_stop_owed {
         fx.push(Effect::StopWakeup);
     }
-    state.deferred_goal_after_run = None;
-    let aborted = end.outcome == RunOutcome::Aborted;
+    fx
+}
+
+fn compaction_ended(
+    state: &mut UiState,
+    outcome: Result<crate::kernel::CompactReport, String>,
+) -> Vec<Effect> {
+    let mut fx = vec![Effect::CompactFinished, Effect::RedrawNow];
+    if state.is_compacting() {
+        state.phase = Phase::Input;
+    }
+    let aborted = matches!(
+        &outcome,
+        Ok(report) if report.outcome == crate::kernel::CompactOutcome::Aborted
+    );
+    fx.extend(calls::reply(
+        state,
+        calls::Ask::Compact,
+        outcome.map(crate::kernel::Reply::Compact),
+    ));
+    if state.is_generating() {
+        return fx;
+    }
+    fx.extend(deferred_until_idle(state));
     if aborted {
         cancel_held_commands(state);
     }
-    if state.awaiting_post_switch_effort() {
-        if aborted {
-            if state.queued.is_empty() {
-                fx.extend(goal::after_run(state, true));
-            } else {
-                state.loop_remaining = None;
-            }
-        } else if state.queued.is_empty() {
-            state.deferred_goal_after_run = Some(false);
-        } else {
-            state.loop_remaining = None;
-        }
-    } else {
-        if state.queued.is_empty() {
-            fx.extend(goal::after_run(state, aborted));
-        } else {
-            state.loop_remaining = None;
-        }
+    if let Some(applied) = apply_queued_effort(state) {
+        fx.extend(applied);
+    } else if takes_queued(state) {
         fx.extend(submit_next_queued(state));
     }
     fx
@@ -2249,29 +2392,8 @@ fn run_reverted(
         }
         _ => {
             let mut fx = Vec::new();
-            if let Some(PendingEffort::Queued(raw)) = state
-                .pending_effort
-                .take_if(|p| matches!(p, PendingEffort::Queued(_)))
-            {
-                let effort_fx = commands::effort::apply(state, &raw, true);
-                let sent_effort = effort_fx.iter().any(|effect| {
-                    matches!(
-                        effect,
-                        Effect::Kernel(calls::Ask::Slot {
-                            slot: crate::kernel::Slot::SetReasoningEffort,
-                            ..
-                        })
-                    )
-                });
-                fx.extend(effort_fx);
-                if !state.queued_switch_pending
-                    && !sent_effort
-                    && state.effort.is_none()
-                    && let Some(offer_id) = state.stale_kernel_offer.clone()
-                {
-                    fx.push(reports::reconcile_effort_clear_request(offer_id, None));
-                }
-                fx.extend(finish_post_switch_turn(state));
+            if let Some(applied) = apply_queued_effort(state) {
+                fx.extend(applied);
             } else if !state.queued_switch_pending
                 && !state.is_generating()
                 && state.effort.is_none()
@@ -2289,6 +2411,34 @@ fn run_reverted(
         fx.push(Effect::Redraw);
     }
     fx
+}
+
+fn apply_queued_effort(state: &mut UiState) -> Option<Vec<Effect>> {
+    let Some(PendingEffort::Queued(raw)) = state
+        .pending_effort
+        .take_if(|p| matches!(p, PendingEffort::Queued(_)))
+    else {
+        return None;
+    };
+    let mut fx = commands::effort::apply(state, &raw, true);
+    let sent_effort = fx.iter().any(|effect| {
+        matches!(
+            effect,
+            Effect::Kernel(calls::Ask::Slot {
+                slot: crate::kernel::Slot::SetReasoningEffort,
+                ..
+            })
+        )
+    });
+    if !state.queued_switch_pending
+        && !sent_effort
+        && state.effort.is_none()
+        && let Some(offer_id) = state.stale_kernel_offer.clone()
+    {
+        fx.push(reports::reconcile_effort_clear_request(offer_id, None));
+    }
+    fx.extend(finish_post_switch_turn(state));
+    Some(fx)
 }
 
 pub const HELD_COMMAND_NOTE: &str =
@@ -2326,18 +2476,48 @@ fn hold_command(state: &mut UiState, text: String) -> Vec<Effect> {
     vec![Effect::Redraw]
 }
 
+pub const AUTO_TITLE_POLL_INTERVAL: Duration = Duration::from_millis(300);
+pub const AUTO_TITLE_POLL_WINDOW: Duration = Duration::from_secs(7);
+
+pub fn hold_confirmed_resume(
+    state: &mut UiState,
+    resume: sessions::ConfirmedResume,
+) -> Vec<Effect> {
+    let local = state.next_local;
+    state.next_local += 1;
+    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&resume.line));
+    state.queued.push(Queued {
+        local,
+        text: resume.line.clone(),
+        sent: false,
+        input_id: None,
+    });
+    state.pending_resume = Some((local, resume));
+    state.transcript.push(CellKind::Notice, &note);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
 fn cancel_held_commands(state: &mut UiState) {
     let queued = std::mem::take(&mut state.queued);
     let (held, kept): (Vec<Queued>, Vec<Queued>) = queued
         .into_iter()
         .partition(|q| during_reply(state, &q.text).is_some());
     state.queued = kept;
-    for q in held {
-        state.transcript.push(
-            CellKind::Notice,
-            &format!("{} was cancelled", command_label(&q.text)),
-        );
+    if let Some((local, _)) = &state.pending_resume
+        && held.iter().any(|q| q.local == *local)
+    {
+        state.pending_resume = None;
     }
+    for q in held {
+        state
+            .transcript
+            .push(CellKind::Notice, &cancelled_note(&q.text));
+    }
+}
+
+pub fn cancelled_note(text: &str) -> String {
+    format!("{} was cancelled", command_label(text))
 }
 
 fn runs_alone(state: &UiState, text: &str) -> bool {
@@ -2362,6 +2542,27 @@ fn takes_queued(state: &UiState) -> bool {
 }
 
 fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
+    let Some(first_local) = state.queued.first().map(|q| q.local) else {
+        return Vec::new();
+    };
+    if state
+        .pending_resume
+        .as_ref()
+        .is_some_and(|(local, _)| *local == first_local)
+    {
+        state.queued.remove(0);
+        if let Some((_, resume)) = state.pending_resume.take() {
+            return vec![
+                Effect::Kernel(calls::Ask::Resume {
+                    id: resume.id,
+                    line: resume.line,
+                    title: resume.title,
+                    untitled: resume.untitled,
+                }),
+                Effect::Redraw,
+            ];
+        }
+    }
     let Some(first) = state.queued.first() else {
         return Vec::new();
     };
@@ -2753,8 +2954,9 @@ pub const CRON_POLL: Duration = Duration::from_secs(1);
 pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
+pub const COMPACTING_VERB: &str = "Compacting conversation";
 
-pub const LEAN_WAIT_VERB: &str = "正在准备 Lean 组件";
+pub const LEAN_WAIT_VERB: &str = "Preparing the Lean component…";
 
 pub const KG_WAIT_VERB: &str = "Starting TinyKG";
 

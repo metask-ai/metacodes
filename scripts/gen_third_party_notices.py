@@ -116,10 +116,11 @@ def lean_runtime(root: Path, lean: str) -> list:
             raise NoticesError(f"{INPUT_FILES[6]} component {component['name']!r} lacks license_files")
         texts = ", ".join(f"`vendor/lean-runtime/{f['path']}`" for f in files)
         rendered.append(
-            f"| {component['name']} {component['version']} | statically linked into the shipped Lean governance kernels "
-            "(`libexec/metacodes/metacodes-lean-kernel[.exe]`), built from this repository's "
+            f"| {component['name']} {component['version']} | statically linked into the Lean governance kernel "
+            "(`metacodes-lean-kernel[.exe]`), downloaded on demand as a separate verified archive (`metacodes-lean-kernel`), "
+            "built from this repository's "
             f"`control-plane/lean` sources and therefore relinkable by any recipient | {component['source_repository']} "
-            f"| {component['license']}; texts retained at {texts} and shipped under `share/licenses/` |"
+            f"| {component['license']}; texts retained at {texts} and shipped inside the Lean kernel archive under `share/licenses/` |"
         )
     return rendered
 

@@ -35,7 +35,6 @@ const Compat = struct {
     store_schema_version: []const u8,
 };
 
-/// One array carries both roles; absent fields are omitted from the JSON.
 const Component = struct {
     role: []const u8,
     name: []const u8,
@@ -48,6 +47,8 @@ const Component = struct {
     license: ?[]const u8 = null,
     license_path: ?[]const u8 = null,
     provenance_path: ?[]const u8 = null,
+    delivery: ?[]const u8 = null,
+    archive: ?contract.ArchiveRef = null,
     compat: ?Compat = null,
     purpose: ?[]const u8 = null,
 };
@@ -150,13 +151,8 @@ const Provenance = struct {
     binary_sha256: []const u8,
 };
 
-/// The fields of a Lean kernel sidecar the manifest repeats.
-const KernelProvenance = struct {
-    binary_sha256: []const u8,
-    schema_version: []const u8,
-};
-
 const kernel_license = "MIT AND Apache-2.0 AND (LGPL-3.0-or-later OR GPL-2.0-or-later)";
+const kernel_artifact_version = "metacodes-lean-kernel-artifact-v1";
 
 const Channel = enum { stable, pre };
 
@@ -176,12 +172,19 @@ pub fn main(init: std.process.Init) !void {
     const strip_text = args.next() orelse return usage();
     const tui_text = args.next() orelse return usage();
     const declared_version = args.next() orelse return usage();
+    const lean_kernel_sha256 = args.next() orelse return usage();
+    const lean_archive_name = args.next() orelse return usage();
+    const lean_archive_sha256 = args.next() orelse return usage();
+    const lean_archive_bytes_text = args.next() orelse return usage();
     if (args.next() != null) return usage();
     if (prefix.len == 0 or zig_target.len == 0 or architecture.len == 0 or os.len == 0 or
-        abi.len == 0 or optimize.len == 0 or tui_text.len == 0 or declared_version.len == 0)
+        abi.len == 0 or optimize.len == 0 or tui_text.len == 0 or declared_version.len == 0 or
+        lean_kernel_sha256.len == 0 or lean_archive_name.len == 0 or lean_archive_sha256.len == 0 or
+        lean_archive_bytes_text.len == 0)
         return error.EmptyMetadata;
     const strip = parseBool(strip_text) orelse return error.InvalidBoolean;
     const tui_layout = try parseTuiLayout(tui_text);
+    const lean_pin = try parseLeanPin(lean_kernel_sha256, lean_archive_name, lean_archive_sha256, lean_archive_bytes_text);
 
     const source = try common.sourceIdentity(allocator, init.io, TOOL_NAME);
     const release = try releaseCoordinate(allocator, init.io, declared_version, source);
@@ -210,12 +213,6 @@ pub fn main(init: std.process.Init) !void {
     const provenance = try readJson(Provenance, allocator, init.io, provenance_path);
     const daemon_provenance_rel = "vendor/tinykg/tinykgd.provenance.json";
     const daemon_provenance = try readJson(Provenance, allocator, init.io, try std.fs.path.join(allocator, &.{ prefix, daemon_provenance_rel }));
-    var kernel_provenance_rels: [contract.kernels.len][]const u8 = undefined;
-    var kernel_provenances: [contract.kernels.len]KernelProvenance = undefined;
-    for (kernel_rels, 0..) |kernel_rel, index| {
-        kernel_provenance_rels[index] = try std.fmt.allocPrint(allocator, "{s}.provenance.json", .{kernel_rel});
-        kernel_provenances[index] = try readJson(KernelProvenance, allocator, init.io, try std.fs.path.join(allocator, &.{ prefix, kernel_provenance_rels[index] }));
-    }
 
     // The licence text is part of the unit; a stable release without it is
     // not a release (#47 Q6), a pre-release only says so.
@@ -262,13 +259,6 @@ pub fn main(init: std.process.Init) !void {
     if (!std.mem.eql(u8, tinykgd_sha, daemon_provenance.binary_sha256)) {
         std.debug.print("{s}: staged TinyKG daemon digest {s} does not match its provenance receipt {s}\n", .{ TOOL_NAME, tinykgd_sha, daemon_provenance.binary_sha256 });
         return error.TinykgdProvenanceMismatch;
-    }
-    for (kernel_rels, kernel_provenances) |kernel_rel, kernel_provenance| {
-        const kernel_sha = digestOf(files, kernel_rel) orelse unreachable;
-        if (!std.mem.eql(u8, kernel_sha, kernel_provenance.binary_sha256)) {
-            std.debug.print("{s}: staged kernel {s} digest {s} does not match its provenance sidecar {s}\n", .{ TOOL_NAME, kernel_rel, kernel_sha, kernel_provenance.binary_sha256 });
-            return error.KernelProvenanceMismatch;
-        }
     }
 
     const fixed_components = [_]Component{
@@ -325,11 +315,12 @@ pub fn main(init: std.process.Init) !void {
             .role = "runtime_asset",
             .name = contract.kernels[0].name,
             .path = kernel_rels[0],
-            .sha256 = digestOf(files, kernel_rels[0]) orelse unreachable,
-            .version = kernel_provenances[0].schema_version,
+            .sha256 = lean_pin.binary_sha256,
+            .version = kernel_artifact_version,
             .license = kernel_license,
             .license_path = "share/licenses/THIRD_PARTY_NOTICES.md",
-            .provenance_path = kernel_provenance_rels[0],
+            .delivery = "on_demand",
+            .archive = lean_pin.archive,
             .purpose = "Lean formal and project-harness governance kernel",
         },
     };
@@ -459,10 +450,43 @@ fn fileExists(io: std.Io, path: []const u8) bool {
 
 fn usage() error{InvalidArguments} {
     std.debug.print(
-        "usage: release-manifest <prefix> <zig-target> <architecture> <os> <abi> <optimize> <strip:true|false> <tui:embedded|off> <version>\n",
+        "usage: release-manifest <prefix> <zig-target> <architecture> <os> <abi> <optimize> <strip:true|false> <tui:embedded|off> <version> <lean-sha256> <lean-archive-name> <lean-archive-sha256> <lean-archive-bytes>\n",
         .{},
     );
     return error.InvalidArguments;
+}
+
+const LeanPin = struct {
+    binary_sha256: []const u8,
+    archive: contract.ArchiveRef,
+};
+
+fn isLowerHex64(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |c| {
+        if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    }
+    return true;
+}
+
+fn parseLeanPin(
+    binary_sha256: []const u8,
+    archive_name: []const u8,
+    archive_sha256: []const u8,
+    archive_bytes_text: []const u8,
+) error{InvalidLeanPin}!LeanPin {
+    if (!isLowerHex64(binary_sha256) or !isLowerHex64(archive_sha256)) return error.InvalidLeanPin;
+    if (!contract.isSafeArchiveName(archive_name)) return error.InvalidLeanPin;
+    const bytes = std.fmt.parseInt(u64, archive_bytes_text, 10) catch return error.InvalidLeanPin;
+    if (bytes == 0) return error.InvalidLeanPin;
+    return .{
+        .binary_sha256 = binary_sha256,
+        .archive = .{
+            .name = archive_name,
+            .sha256 = archive_sha256,
+            .bytes = bytes,
+        },
+    };
 }
 
 const TuiValidationError = error{
@@ -520,6 +544,20 @@ test "parseBool accepts only true and false" {
     try std.testing.expectEqual(@as(?bool, false), parseBool("false"));
     try std.testing.expectEqual(@as(?bool, null), parseBool("yes"));
     try std.testing.expectEqual(@as(?bool, null), parseBool(""));
+}
+
+test "parseLeanPin accepts valid digests, filename, and size and rejects bad inputs" {
+    const sha_a = "a" ** 64;
+    const sha_b = "b" ** 64;
+    const pin = try parseLeanPin(sha_a, "metacodes-lean-kernel-0.19.0-aarch64-macos.tar.xz", sha_b, "1309828");
+    try std.testing.expectEqualStrings(sha_a, pin.binary_sha256);
+    try std.testing.expectEqualStrings(sha_b, pin.archive.sha256);
+    try std.testing.expectEqual(@as(u64, 1309828), pin.archive.bytes);
+    try std.testing.expectError(error.InvalidLeanPin, parseLeanPin("bad", "ok.tar.xz", sha_b, "10"));
+    try std.testing.expectError(error.InvalidLeanPin, parseLeanPin(sha_a, "ok.tar.xz", "bad", "10"));
+    try std.testing.expectError(error.InvalidLeanPin, parseLeanPin(sha_a, "../evil.tar.xz", sha_b, "10"));
+    try std.testing.expectError(error.InvalidLeanPin, parseLeanPin(sha_a, "ok.tar.xz", sha_b, "0"));
+    try std.testing.expectError(error.InvalidLeanPin, parseLeanPin(sha_a, "ok.tar.xz", sha_b, "notnum"));
 }
 
 test "validateTui enforces explicit layout and bidirectional notices rules" {

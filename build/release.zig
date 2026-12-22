@@ -14,6 +14,11 @@ pub const Inputs = struct {
     release_tui_layout: []const u8,
     cli_install_debug_file: ?std.Build.LazyPath,
     release_stage_step: *std.Build.Step,
+    kernels_stage_step: *std.Build.Step,
+    lean_kernel_sha256: ?[]const u8,
+    lean_kernel_archive_name: ?[]const u8,
+    lean_kernel_archive_sha256: ?[]const u8,
+    lean_kernel_archive_bytes: ?u64,
     agentcore_manifest_types_mod: *std.Build.Module,
 };
 
@@ -96,6 +101,10 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         if (inputs.release_stripped) "true" else "false",
         inputs.release_tui_layout,
         manifest.version,
+        inputs.lean_kernel_sha256 orelse "",
+        inputs.lean_kernel_archive_name orelse "",
+        inputs.lean_kernel_archive_sha256 orelse "",
+        if (inputs.lean_kernel_archive_bytes) |bytes| b.fmt("{d}", .{bytes}) else "",
     });
     release_manifest_cmd.setCwd(b.path("."));
     release_manifest_cmd.has_side_effects = true;
@@ -139,6 +148,29 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     ) orelse b.pathFromRoot("dist");
     const release_archive_test_cmd = b.addSystemCommand(&.{ release_python, "scripts/release_archive.py", "--self-test" });
     release_archive_test_cmd.setCwd(b.path("."));
+    const lean_target_id = if (target.result.os.tag == .macos)
+        b.fmt("{s}-macos", .{@tagName(target.result.cpu.arch)})
+    else
+        b.fmt("{s}-{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag), @tagName(target.result.abi) });
+    const lean_archive_cmd = b.addSystemCommand(&.{
+        release_python,
+        "scripts/release_archive.py",
+        "--kind",
+        "lean-kernel",
+        b.install_path,
+        release_archive_dir,
+        "--resolve-version",
+        "--target-id",
+        lean_target_id,
+        "--os",
+        @tagName(target.result.os.tag),
+    });
+    lean_archive_cmd.setCwd(b.path("."));
+    lean_archive_cmd.has_side_effects = true;
+    lean_archive_cmd.step.dependOn(&release_archive_test_cmd.step);
+    lean_archive_cmd.step.dependOn(inputs.kernels_stage_step);
+    const lean_archive_step = b.step("lean:archive", "Create the immutable standalone Lean kernel archive plus .sha256");
+    lean_archive_step.dependOn(&lean_archive_cmd.step);
     const release_archive_cmd = b.addSystemCommand(&.{
         release_python,
         "scripts/release_archive.py",

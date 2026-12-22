@@ -46,8 +46,9 @@
   `Enter` resume the selected session, `Esc` closes the picker, and an empty
   directory says `No previous sessions in this project.` A session picked
   during a reply is resumed when the reply ends. Piped input and `TERM=dumb`
-  still print the list, now with each session's age. `/resume <id>` and
-  `/resume <N>` are unchanged.
+  still print the list, now with each session's age, and neither the picker
+  nor the list shows session IDs or numbers. `/resume <text>` opens the same
+  picker filtered by the text.
 
 - **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
   right after a `\` you typed at the end of a line still starts a new line

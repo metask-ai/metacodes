@@ -58,7 +58,7 @@ pub fn runOutcome(init: std.process.Init, allocator: std.mem.Allocator, director
         .import => .{ .exit = import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name) },
         .kgd => .{ .exit = runKgd(&args, allocator) },
         .kg => .{ .exit = runKg(&args, allocator) },
-        .lean => .{ .exit = lean_cli.run(&args, allocator, init.io, state_dir, build_options.lean_kernel_expected_sha256) },
+        .lean => .{ .exit = lean_cli.run(&args, allocator, init.io, state_dir) },
         .sealed => .{ .exit = sealed_cli.run(&args, allocator, init.io, state_dir) },
         .ledger => .{ .exit = runLedger(&args, allocator, state_dir) },
     };

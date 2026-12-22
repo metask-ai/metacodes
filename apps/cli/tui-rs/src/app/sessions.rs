@@ -9,20 +9,70 @@ use serde::Deserialize;
 use super::Effect;
 use super::UiState;
 use super::calls::Ask;
+use super::model_picker::Key;
+use super::model_picker::key_from_event;
+use crate::kernel::SessionListQuery;
 use crate::kernel::event::SavedMessage;
 use crate::transcript::CellKind;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct SessionEntry {
     pub session_id: String,
     #[serde(default)]
+    pub display_label: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
+    pub title_guess: String,
+    #[serde(default)]
+    pub custom_title: String,
+    #[serde(default)]
+    pub auto_title: String,
+    #[serde(default)]
+    pub title_source: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub message_count: u64,
     #[serde(default)]
+    pub byte_size: u64,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
     pub last_modified_ns: i128,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub writer_product: String,
+    #[serde(default)]
+    pub creator_product: String,
+}
+
+impl SessionEntry {
+    pub fn effective_source(&self) -> String {
+        let raw = if !self.creator_product.is_empty() {
+            self.creator_product.as_str()
+        } else {
+            self.writer_product.as_str()
+        };
+        if raw == "metawork" {
+            "metawork".to_string()
+        } else if raw.is_empty() || raw == "metacodes" || raw == "metacodes-agentcore" {
+            "metacodes".to_string()
+        } else {
+            crate::term::title::sanitize(raw)
+        }
+    }
+
+    pub fn untitled(&self) -> bool {
+        self.custom_title.trim().is_empty() && self.auto_title.trim().is_empty()
+    }
+
+    pub fn is_read_only_future(&self) -> bool {
+        self.format_version > 1
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,25 +81,135 @@ struct SessionList {
     sessions: Vec<SessionEntry>,
 }
 
-pub const LIST_MAX: usize = 10;
-pub const EMPTY: &str = "No previous sessions in this project.";
-pub const NO_TITLE: &str = "(no title)";
-pub const DISMISSED: &str = "Resume picker dismissed";
+#[derive(Debug, Clone, Deserialize)]
+struct RenameResponse {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    title: String,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub const LINE_LIST_MAX: usize = 50;
+pub const MAX_CUSTOM_TITLE_BYTES: usize = 256;
+pub const EMPTY: &str = "No previous sessions in this project.";
+pub const NO_MATCH: &str = "no session matches the filter";
+pub const NO_TITLE: &str = "(untitled session)";
+pub const DISMISSED: &str = "Resume picker dismissed";
+pub const LINE_MODE_HINT: &str =
+    "Run `metacodes --resume \"<title>\"` to resume, or open an interactive terminal to search.";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SourceTab {
+    #[default]
+    All,
+    Metacodes,
+    Metawork,
+}
+
+impl SourceTab {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Metacodes => "metacodes",
+            Self::Metawork => "metawork",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Metacodes => "metacodes",
+            Self::Metawork => "metawork",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Metacodes,
+            Self::Metacodes => Self::Metawork,
+            Self::Metawork => Self::All,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::All => Self::Metawork,
+            Self::Metacodes => Self::All,
+            Self::Metawork => Self::Metacodes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    Updated,
+    Created,
+}
+
+impl SortOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated_desc",
+            Self::Created => "created_desc",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Created => "created",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Updated => Self::Created,
+            Self::Created => Self::Updated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameDraft {
+    pub session_id: String,
+    pub input: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedResume {
+    pub id: String,
+    pub line: String,
+    pub title: Option<String>,
+    pub untitled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     None,
     Redraw,
+    Query,
     Close,
     Resume(usize),
+    RenameSubmit {
+        session_id: String,
+        custom_title: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picker {
     pub sessions: Vec<SessionEntry>,
+    pub query: String,
+    pub source: SourceTab,
+    pub sort: SortOrder,
+    pub show_archived: bool,
     pub now_ns: i128,
     pub sel: usize,
     pub top: usize,
+    pub renaming: Option<RenameDraft>,
+    pub notice: Option<String>,
 }
 
 pub fn list_rows(term_rows: usize) -> usize {
@@ -58,34 +218,315 @@ pub fn list_rows(term_rows: usize) -> usize {
 
 impl Picker {
     pub fn new(sessions: Vec<SessionEntry>, now_ns: i128) -> Self {
+        Self::with_query(sessions, String::new(), now_ns)
+    }
+
+    pub fn with_query(sessions: Vec<SessionEntry>, query: String, now_ns: i128) -> Self {
         Self {
             sessions,
+            query,
+            source: SourceTab::All,
+            sort: SortOrder::Updated,
+            show_archived: false,
             now_ns,
             sel: 0,
             top: 0,
+            renaming: None,
+            notice: None,
+        }
+    }
+
+    pub fn request(&self) -> SessionListQuery {
+        SessionListQuery {
+            query: self.query.clone(),
+            source: self.source.as_str().to_string(),
+            sort: self.sort.as_str().to_string(),
+            include_archived: self.show_archived,
+        }
+    }
+
+    pub fn apply_sessions(&mut self, sessions: Vec<SessionEntry>, now_ns: i128) {
+        self.sessions = sessions;
+        self.now_ns = now_ns;
+        if self.sessions.is_empty() {
+            self.sel = 0;
+            self.top = 0;
+        } else if self.sel >= self.sessions.len() {
+            self.sel = self.sessions.len() - 1;
         }
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Step {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            return Step::Close;
+        if self.renaming.is_some() {
+            return self.rename_key(key);
         }
-        if ctrl || key.modifiers.contains(KeyModifiers::ALT) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let foreign = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
+        if ctrl && !foreign && key.code == KeyCode::Char('s') {
+            self.sort = self.sort.toggle();
+            self.sel = 0;
+            self.top = 0;
+            self.notice = None;
+            return Step::Query;
+        }
+        let Some(mapped) = key_from_event(key, true, true) else {
+            return Step::None;
+        };
+        match mapped {
+            Key::Cancel => Step::Close,
+            Key::Escape => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.sel = 0;
+                    self.top = 0;
+                    self.notice = None;
+                    Step::Query
+                } else {
+                    Step::Close
+                }
+            }
+            Key::Up => {
+                if self.sel > 0 {
+                    self.sel -= 1;
+                    self.notice = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::Down => {
+                if self.sel + 1 < self.sessions.len() {
+                    self.sel += 1;
+                    self.notice = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::PageUp => {
+                let prev = self.sel;
+                self.sel = self.sel.saturating_sub(10);
+                if self.sel != prev {
+                    self.notice = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::PageDown => {
+                let prev = self.sel;
+                if !self.sessions.is_empty() {
+                    self.sel = (self.sel + 10).min(self.sessions.len() - 1);
+                }
+                if self.sel != prev {
+                    self.notice = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::Home => {
+                if self.sel != 0 {
+                    self.sel = 0;
+                    self.notice = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::End => {
+                let last = self.sessions.len().saturating_sub(1);
+                if self.sel != last {
+                    self.sel = last;
+                    self.notice = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::CycleScope => {
+                self.source = self.source.next();
+                self.sel = 0;
+                self.top = 0;
+                self.notice = None;
+                Step::Query
+            }
+            Key::CycleScopeBack => {
+                self.source = self.source.prev();
+                self.sel = 0;
+                self.top = 0;
+                self.notice = None;
+                Step::Query
+            }
+            Key::Retry => {
+                let Some(entry) = self.sessions.get(self.sel) else {
+                    return Step::None;
+                };
+                if entry.is_read_only_future() {
+                    self.notice = Some(format!(
+                        "Session uses format v{} (read-only); upgrade metacodes before renaming.",
+                        entry.format_version
+                    ));
+                    return Step::Redraw;
+                }
+                let initial = crate::term::title::sanitize(if !entry.custom_title.is_empty() {
+                    &entry.custom_title
+                } else {
+                    &entry.title
+                });
+                let hint = validate_rename_input(&initial);
+                self.renaming = Some(RenameDraft {
+                    session_id: entry.session_id.clone(),
+                    input: initial,
+                    hint,
+                });
+                self.notice = None;
+                Step::Redraw
+            }
+            Key::Char(c) => {
+                if c.is_control() {
+                    return Step::None;
+                }
+                self.query.push(c);
+                self.sel = 0;
+                self.top = 0;
+                self.notice = None;
+                Step::Query
+            }
+            Key::Backspace => {
+                if self.query.pop().is_some() {
+                    self.sel = 0;
+                    self.top = 0;
+                    self.notice = None;
+                    Step::Query
+                } else {
+                    Step::None
+                }
+            }
+            Key::DeleteWord => {
+                if delete_word(&mut self.query) {
+                    self.sel = 0;
+                    self.top = 0;
+                    self.notice = None;
+                    Step::Query
+                } else {
+                    Step::None
+                }
+            }
+            Key::ClearFilter => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.sel = 0;
+                    self.top = 0;
+                    self.notice = None;
+                    Step::Query
+                } else {
+                    Step::None
+                }
+            }
+            Key::Enter => {
+                let Some(entry) = self.sessions.get(self.sel) else {
+                    return Step::None;
+                };
+                if entry.is_read_only_future() {
+                    self.notice = Some(format!(
+                        "Session uses format v{} (read-only); upgrade metacodes to resume.",
+                        entry.format_version
+                    ));
+                    return Step::Redraw;
+                }
+                Step::Resume(self.sel)
+            }
+            Key::Left | Key::Right => Step::None,
+        }
+    }
+
+    fn rename_key(&mut self, key: KeyEvent) -> Step {
+        let Some(mapped) = key_from_event(key, false, false) else {
+            return Step::None;
+        };
+        let Some(draft) = self.renaming.as_mut() else {
+            return Step::None;
+        };
+        match mapped {
+            Key::Cancel => Step::Close,
+            Key::Escape => {
+                self.renaming = None;
+                self.notice = None;
+                Step::Redraw
+            }
+            Key::Enter => {
+                if let Some(err) = validate_rename_submit(&draft.input) {
+                    draft.hint = Some(err);
+                    return Step::Redraw;
+                }
+                Step::RenameSubmit {
+                    session_id: draft.session_id.clone(),
+                    custom_title: draft.input.clone(),
+                }
+            }
+            Key::Char(c) => {
+                draft.input.push(c);
+                draft.hint = validate_rename_input(&draft.input);
+                Step::Redraw
+            }
+            Key::Backspace => {
+                if draft.input.pop().is_some() {
+                    draft.hint = validate_rename_input(&draft.input);
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::DeleteWord => {
+                if delete_word(&mut draft.input) {
+                    draft.hint = validate_rename_input(&draft.input);
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            Key::ClearFilter => {
+                if !draft.input.is_empty() {
+                    draft.input.clear();
+                    draft.hint = None;
+                    Step::Redraw
+                } else {
+                    Step::None
+                }
+            }
+            _ => Step::None,
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) -> Step {
+        let single_line = text.lines().next().unwrap_or("");
+        if let Some(draft) = self.renaming.as_mut() {
+            let mut changed = false;
+            for c in single_line.chars() {
+                draft.input.push(c);
+                changed = true;
+            }
+            if changed {
+                draft.hint = validate_rename_input(&draft.input);
+                return Step::Redraw;
+            }
             return Step::None;
         }
-        match key.code {
-            KeyCode::Esc => Step::Close,
-            KeyCode::Up if self.sel > 0 => {
-                self.sel -= 1;
-                Step::Redraw
-            }
-            KeyCode::Down if self.sel + 1 < self.sessions.len() => {
-                self.sel += 1;
-                Step::Redraw
-            }
-            KeyCode::Enter if self.sel < self.sessions.len() => Step::Resume(self.sel),
-            _ => Step::None,
+        let mut changed = false;
+        for c in single_line.chars().filter(|c| !c.is_control()) {
+            self.query.push(c);
+            changed = true;
+        }
+        if changed {
+            self.sel = 0;
+            self.top = 0;
+            self.notice = None;
+            Step::Query
+        } else {
+            Step::None
         }
     }
 
@@ -108,6 +549,55 @@ impl Picker {
     }
 }
 
+pub fn validate_rename_input(input: &str) -> Option<String> {
+    if input.len() > MAX_CUSTOM_TITLE_BYTES {
+        return Some(format!(
+            "Title must be {MAX_CUSTOM_TITLE_BYTES} bytes or fewer ({} bytes).",
+            input.len()
+        ));
+    }
+    if input
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Some("Title cannot contain control characters.".to_string());
+    }
+    if input.chars().any(|c| {
+        matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+    }) {
+        return Some("Title cannot contain text-direction characters.".to_string());
+    }
+    None
+}
+
+pub fn validate_rename_submit(input: &str) -> Option<String> {
+    if let Some(err) = validate_rename_input(input) {
+        return Some(err);
+    }
+    let title_space = |c: char| {
+        matches!(
+            c,
+            ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
+        )
+    };
+    if !input.is_empty() && input.chars().all(title_space) {
+        return Some("Title cannot be only spaces.".to_string());
+    }
+    None
+}
+
+fn delete_word(text: &mut String) -> bool {
+    let before = text.len();
+    while text.chars().next_back().is_some_and(char::is_whitespace) {
+        text.pop();
+    }
+    while text.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+        text.pop();
+    }
+    text.len() != before
+}
+
 pub fn now_ns() -> i128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -127,6 +617,18 @@ pub fn ago(now_ns: i128, then_ns: i128) -> String {
     }
 }
 
+pub fn format_size(bytes: u64) -> String {
+    if bytes == 0 {
+        String::new()
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{}KB", bytes / 1024)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 pub fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     crate::transcript::tool_card::append_printable(&mut out, text);
@@ -134,16 +636,33 @@ pub fn shown(text: &str) -> String {
 }
 
 pub fn session_title(entry: &SessionEntry) -> Option<String> {
-    let trimmed = entry.title.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clean = crate::term::title::sanitize(trimmed);
+    tab_title(&entry.title)
+}
+
+pub fn tab_title(title: &str) -> Option<String> {
+    let clean = crate::term::title::sanitize(title.trim());
     (!clean.is_empty()).then_some(clean)
 }
 
 pub fn title(entry: &SessionEntry) -> String {
-    session_title(entry).unwrap_or_else(|| NO_TITLE.to_string())
+    let label = crate::term::title::sanitize(entry.display_label.trim());
+    if label.is_empty() {
+        session_title(entry).unwrap_or_else(|| NO_TITLE.to_string())
+    } else {
+        label
+    }
+}
+
+pub fn current_entry<K: crate::kernel::Kernel + ?Sized>(kernel: &mut K) -> Option<SessionEntry> {
+    let owned = kernel.resume_id()?;
+    let crate::kernel::Reply::Json(json) = kernel.call(&crate::kernel::Call::ListSessions).ok()?
+    else {
+        return None;
+    };
+    parse(&json)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.session_id == owned)
 }
 
 pub fn session_title_in(list: &[SessionEntry], session_id: &str) -> Option<String> {
@@ -168,35 +687,110 @@ pub fn current_title<K: crate::kernel::Kernel + ?Sized>(
     Some(session_title_in(&list, &owned))
 }
 
+pub fn resume_failure(label: &str, detail: &str, status_line: &str) -> String {
+    let clean = crate::term::title::sanitize(label);
+    let label = if clean.is_empty() { NO_TITLE } else { &clean };
+    let reason = if detail.trim().is_empty() {
+        status_line
+    } else {
+        detail
+    };
+    format!("error: cannot resume session '{label}': {}", shown(reason))
+}
+
+pub fn hint_target(
+    session_id: &str,
+    listing: Option<&str>,
+    mut resolve: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let Some(entry) = listing
+        .and_then(|json| parse(json).ok())
+        .and_then(|list| list.into_iter().find(|e| e.session_id == session_id))
+    else {
+        return String::new();
+    };
+    let label = if !entry.display_label.is_empty() {
+        entry.display_label.clone()
+    } else {
+        entry.title.clone()
+    };
+    if label.is_empty() {
+        return String::new();
+    }
+    if resolve(&label).as_deref() == Some(session_id) {
+        return label;
+    }
+    let scoped = format!("{label} [{}]", entry.effective_source());
+    if resolve(&scoped).as_deref() == Some(session_id) {
+        return scoped;
+    }
+    String::new()
+}
+
+pub fn open_initial_picker<K: crate::kernel::Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
+    let query = SessionListQuery::default();
+    let listed = match kernel.call(&crate::kernel::Call::ListSessionsQuery(query)) {
+        Ok(crate::kernel::Reply::Json(json)) => parse(&json),
+        Ok(_) => Err("no session list".to_string()),
+        Err(err) => Err(err),
+    };
+    match listed {
+        Ok(list) => state.resume_picker = Some(Picker::new(list, now_ns())),
+        Err(err) => {
+            state.transcript.push(
+                CellKind::ResultDanger,
+                &format!("Could not list saved sessions: {}", shown(&err)),
+            );
+            state.transcript.scroll_to_bottom();
+        }
+    }
+}
+
 pub fn report(picker: &Picker) -> String {
     if picker.sessions.is_empty() {
+        if !picker.query.is_empty() || picker.source != SourceTab::All {
+            return format!("{NO_MATCH}\n");
+        }
         return format!("{EMPTY}\n");
     }
     let mut out = "Recent sessions (most recent first):\n".to_string();
-    for (i, e) in picker.sessions.iter().take(LIST_MAX).enumerate() {
+    for e in picker.sessions.iter().take(LINE_LIST_MAX) {
+        let mut details = vec![format!("{} msgs", e.message_count), e.effective_source()];
+        let size = format_size(e.byte_size);
+        if !size.is_empty() {
+            details.push(size);
+        }
+        let model = shown(&e.model);
+        if !model.is_empty() {
+            details.push(format!("model={model}"));
+        }
+        details.push(picker.age(e));
+        out.push_str(&format!("  {}  ({})\n", title(e), details.join(", ")));
+    }
+    if picker.sessions.len() > LINE_LIST_MAX {
         out.push_str(&format!(
-            "  {}) {}  {}  ({} msgs, model={}, {})\n",
-            i + 1,
-            shown(&e.session_id),
-            title(e),
-            e.message_count,
-            shown(&e.model),
-            picker.age(e)
+            "  ... and {} more ({} total)\n",
+            picker.sessions.len() - LINE_LIST_MAX,
+            picker.sessions.len()
         ));
     }
-    out.push_str("\nUse /resume <id> (or /resume <N>) to load a session.\n");
+    out.push_str(&format!("\n{LINE_MODE_HINT}\n"));
     out
 }
 
-pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
-    let Some(picker) = &mut state.resume_picker else {
-        return Vec::new();
-    };
-    let step = picker.key(key);
-    picker.scroll_into_view(list_rows(state.height as usize));
+fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
     match step {
         Step::None => Vec::new(),
         Step::Redraw => vec![Effect::Redraw],
+        Step::Query => {
+            let Some(picker) = &state.resume_picker else {
+                return Vec::new();
+            };
+            vec![
+                Effect::Kernel(Ask::SessionsQuery(picker.request())),
+                Effect::Redraw,
+            ]
+        }
         Step::Close => {
             state.resume_picker = None;
             state.close_segment();
@@ -208,40 +802,70 @@ pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             let Some(picker) = state.resume_picker.take() else {
                 return Vec::new();
             };
-            let id = picker.sessions[index].session_id.clone();
-            let line = format!("/resume {id}");
+            let entry = &picker.sessions[index];
+            let id = entry.session_id.clone();
+            let line = format!("/resume {}", title(entry));
+            let session_title = session_title(entry);
+            let untitled = entry.untitled();
             state.close_segment();
             if state.is_generating() {
-                return super::submit(state, line);
+                return super::hold_confirmed_resume(
+                    state,
+                    ConfirmedResume {
+                        id,
+                        line,
+                        title: session_title,
+                        untitled,
+                    },
+                );
             }
-            vec![Effect::Kernel(Ask::Resume { id, line }), Effect::Redraw]
+            vec![
+                Effect::Kernel(Ask::Resume {
+                    id,
+                    line,
+                    title: session_title,
+                    untitled,
+                }),
+                Effect::Redraw,
+            ]
+        }
+        Step::RenameSubmit {
+            session_id,
+            custom_title,
+        } => {
+            vec![
+                Effect::Kernel(Ask::RenameSession {
+                    session_id,
+                    custom_title,
+                }),
+                Effect::Redraw,
+            ]
         }
     }
+}
+
+pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    let Some(picker) = &mut state.resume_picker else {
+        return Vec::new();
+    };
+    let step = picker.key(key);
+    picker.scroll_into_view(list_rows(state.height as usize));
+    apply_step(state, step)
+}
+
+pub fn paste(state: &mut UiState, text: &str) -> Vec<Effect> {
+    let Some(picker) = &mut state.resume_picker else {
+        return Vec::new();
+    };
+    let step = picker.paste(text);
+    picker.scroll_into_view(list_rows(state.height as usize));
+    apply_step(state, step)
 }
 
 pub fn parse(json: &str) -> Result<Vec<SessionEntry>, String> {
     serde_json::from_str::<SessionList>(json)
         .map(|l| l.sessions)
         .map_err(|e| e.to_string())
-}
-
-pub fn find<'a>(list: &'a [SessionEntry], arg: &str) -> Option<&'a SessionEntry> {
-    if let Ok(n) = arg.parse::<usize>()
-        && n >= 1
-        && n <= list.len()
-    {
-        return Some(&list[n - 1]);
-    }
-    named(list, arg)
-}
-
-pub fn named<'a>(list: &'a [SessionEntry], id_or_prefix: &str) -> Option<&'a SessionEntry> {
-    list.iter()
-        .find(|e| e.session_id == id_or_prefix)
-        .or_else(|| {
-            list.iter()
-                .find(|e| !id_or_prefix.is_empty() && e.session_id.starts_with(id_or_prefix))
-        })
 }
 
 fn say(state: &mut UiState, text: &str) -> Vec<Effect> {
@@ -255,25 +879,80 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
         Ok(list) => list,
         Err(err) => return say(state, &format!("listSessions failed: {err}")),
     };
-    if arg.is_empty() {
-        state.resume_picker = Some(Picker::new(list, now_ns()));
-        return vec![Effect::Redraw];
+    let now = now_ns();
+    if let Some(picker) = &mut state.resume_picker {
+        picker.apply_sessions(list, now);
+    } else {
+        state.resume_picker = Some(Picker::with_query(list, arg.trim().to_string(), now));
     }
-    match find(&list, arg) {
-        Some(e) => vec![Effect::Kernel(Ask::Resume {
-            id: e.session_id.clone(),
-            line: format!("/resume {arg}"),
-        })],
-        None => say(state, &format!("No session matching '{arg}'")),
+    vec![Effect::Redraw]
+}
+
+pub fn renamed(
+    state: &mut UiState,
+    active_match: bool,
+    outcome: Result<String, String>,
+) -> Vec<Effect> {
+    match outcome {
+        Ok(json) => {
+            if let Ok(parsed) = serde_json::from_str::<RenameResponse>(&json) {
+                let new_title = tab_title(&parsed.title);
+                if active_match {
+                    state.session_title = new_title;
+                    state.auto_title_pending = false;
+                    state.auto_title_armed_at = None;
+                    state.auto_title_polled_at = None;
+                    state.auto_title_ever_armed = true;
+                }
+                let _ = parsed.session_id;
+            }
+            if let Some(picker) = &mut state.resume_picker {
+                picker.renaming = None;
+                picker.notice = None;
+                let req = picker.request();
+                return vec![Effect::Kernel(Ask::SessionsQuery(req)), Effect::Redraw];
+            }
+            vec![Effect::Redraw]
+        }
+        Err(err) => {
+            let hint = if err.starts_with("Busy") {
+                "Cannot rename active session while a run or compact is in progress.".to_string()
+            } else if err.starts_with("LogicalSessionConflict") {
+                "Cannot rename: session is open in another process.".to_string()
+            } else if err.starts_with("UnsupportedTranscriptFormat") {
+                "Cannot rename: session uses a newer format version (read-only).".to_string()
+            } else {
+                format!("Rename failed: {err}")
+            };
+            if let Some(picker) = &mut state.resume_picker {
+                if let Some(draft) = &mut picker.renaming {
+                    draft.hint = Some(hint.clone());
+                }
+                picker.notice = Some(hint);
+            }
+            vec![Effect::Redraw]
+        }
     }
 }
 
-pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Vec<Effect> {
+pub fn resumed(
+    state: &mut UiState,
+    line: &str,
+    messages: &[SavedMessage],
+    untitled: bool,
+) -> Vec<Effect> {
+    let dropped = std::mem::take(&mut state.queued);
+    state.pending_resume = None;
+    state.pending_skill_changes.clear();
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
     state.goal_status = None;
     state.session_title = None;
+    state.auto_title_pending = false;
+    state.auto_title_armed_at = None;
+    state.auto_title_polled_at = None;
+    state.auto_title_ever_armed = !untitled;
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
@@ -288,6 +967,11 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
         CellKind::CommandResult,
         &super::resumed_summary(messages.len()),
     );
+    for q in dropped {
+        state
+            .transcript
+            .push(CellKind::Notice, &super::cancelled_note(&q.text));
+    }
     state.transcript.scroll_to_bottom();
     let mut fx = super::feedback::new_session(state);
     fx.push(Effect::Kernel(Ask::GoalRefresh {

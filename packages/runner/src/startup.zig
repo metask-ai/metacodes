@@ -49,6 +49,7 @@ const state_recovery = @import("metacodes-base").app.state_recovery;
 const abort = @import("metacodes-internal").util.abort;
 const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 const transcript = @import("metacodes-internal").core.transcript;
+const session_query = @import("metacodes-internal").core.session_query;
 const session_migrate = @import("metacodes-internal").core.session_migrate;
 const state_root_mod = @import("metacodes-base").util.state_root;
 const next_step = @import("metacodes-base").next_step;
@@ -269,14 +270,6 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const hands_recovered_over = recovered_state != null and !config.check_providers and frontend.host == .terminal and sessionMode(config) == .interactive;
     if (!hands_recovered_over) if (recovered_state) |text| std.debug.print("{s}\n", .{text});
 
-    // `--resume <id>` binds the App to the stored session before it is built,
-    // as the daemon's restore does (#254): KG summary, permission routing and
-    // the transcript writer start as that session, and no new session
-    // directory is made. The conversation loads once the App exists.
-    if (config.resume_session) |query| {
-        config.session_id = resolveResumeSession(allocator, config.sessions_root, query) catch platform_term.exitProcess(1);
-    }
-
     // 初始化日志：读 METACODES_LOG / METACODES_LOG_FILE 环境变量
     const log = @import("metacodes-internal").util.log;
     log.initFromEnv();
@@ -325,6 +318,13 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             std.debug.print("{s}\n", .{recovered_state.?});
         }
     };
+
+    var resumed_display_label: ?[]const u8 = null;
+    if (config.resume_session) |resume_arg| {
+        const resolved = resolveResumeSession(allocator, config.sessions_root, resume_arg) catch platform_term.exitProcess(1);
+        config.session_id = resolved.session_id;
+        resumed_display_label = resolved.display_label;
+    }
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
@@ -949,7 +949,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             var buf: [256]u8 = undefined;
             if (sessionOpenFailure(app, &buf)) |reason| {
                 ui.abandon(ui.ctx);
-                sessionFailure(app, "open", reason);
+                if (resumed_display_label) |label| {
+                    resumeFailure(app, label, reason);
+                } else {
+                    sessionFailure(app, "open", reason);
+                }
             }
         }
         if (config.serve_port) |port| {
@@ -969,6 +973,28 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     // Headless 模式：`-p "..."` / stdin pipe → 跑单次 prompt 后退出，不进 REPL。
     if (config.prompt) |p| {
+        if (config.resume_session != null or (config.session_id != null and app.hasPersistedTranscript())) {
+            _ = app.resumePersistedConversation() catch |err| {
+                var buf: [256]u8 = undefined;
+                const reason = switch (err) {
+                    error.SessionAlreadyOpen => app.describeTranscriptConflict(&buf),
+                    error.UnsupportedTranscriptFormat => app.transcript_format_unsupported orelse resumeLoadFailure(err),
+                    else => resumeLoadFailure(err),
+                };
+                if (resumed_display_label) |label| {
+                    resumeFailure(app, label, reason);
+                } else {
+                    sessionFailure(app, "resume", reason);
+                }
+            };
+            if (resumed_display_label) |label| {
+                if (session_query.formatResumingNotice(allocator, label)) |notice| {
+                    std.debug.print("{s}\n", .{notice});
+                } else |_| {
+                    std.debug.print("Resuming: {s}\n", .{session_query.untitled_session_label});
+                }
+            }
+        }
         var model_failure: ?api_model_error.Detail = null;
         const code = headless.run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
             std.debug.print("error: headless setup failed: {s}\n", .{@errorName(err)});
@@ -989,7 +1015,11 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
                 error.UnsupportedTranscriptFormat => app.transcript_format_unsupported orelse resumeLoadFailure(err),
                 else => resumeLoadFailure(err),
             };
-            sessionFailure(app, "resume", reason);
+            if (resumed_display_label) |label| {
+                resumeFailure(app, label, reason);
+            } else {
+                sessionFailure(app, "resume", reason);
+            }
         }
     else
         null;
@@ -1005,6 +1035,24 @@ fn sessionOpenFailure(app: *const app_mod.App, buf: []u8) ?[]const u8 {
 
 fn sessionFailure(app: *app_mod.App, operation: []const u8, reason: []const u8) noreturn {
     std.debug.print("error: cannot {s} session {s}: {s}\n", .{ operation, app.session_id.asSlice(), reason });
+    app.deinit();
+    platform_term.exitProcess(1);
+}
+
+pub fn formatResumeFailure(allocator: std.mem.Allocator, display_label: []const u8, reason: []const u8) error{OutOfMemory}![]u8 {
+    const clean = try session_query.sanitizeTerminalDisplay(allocator, display_label);
+    defer allocator.free(clean);
+    const shown = session_query.displayLabelOrUntitled(clean);
+    return std.fmt.allocPrint(allocator, "error: cannot resume session '{s}': {s}", .{ shown, reason });
+}
+
+fn resumeFailure(app: *app_mod.App, display_label: []const u8, reason: []const u8) noreturn {
+    if (formatResumeFailure(app.allocator, display_label, reason)) |line| {
+        defer app.allocator.free(line);
+        std.debug.print("{s}\n", .{line});
+    } else |_| {
+        std.debug.print("error: cannot resume session: {s}\n", .{reason});
+    }
     app.deinit();
     platform_term.exitProcess(1);
 }
@@ -1517,12 +1565,18 @@ fn dumpPluginsAndExit(app: *app_mod.App) noreturn {
     platform_term.exitProcess(0);
 }
 
-/// The id of the stored session of the working directory that `--resume
-/// <query>` names, by the rule `/resume <id>` uses (`transcript.findSession`).
-/// Says why on stderr when there is none.
-fn resolveResumeSession(allocator: std.mem.Allocator, sessions_root_path: []const u8, query: []const u8) error{ResumeTargetNotFound}![]const u8 {
+const ResolvedResume = struct {
+    session_id: []const u8,
+    display_label: []const u8,
+};
+
+fn resolveResumeSession(
+    allocator: std.mem.Allocator,
+    sessions_root_path: []const u8,
+    resume_arg: types.ResumeArg,
+) error{ResumeTargetNotFound}!ResolvedResume {
     if (sessions_root_path.len == 0) {
-        std.debug.print("error: --resume: there is no state root, so no stored sessions (set HOME or --state-dir)\n", .{});
+        std.debug.print("error: --resume: there is no state root, so no stored sessions (set METASK_HOME, --sessions-dir, HOME, or --state-dir)\n", .{});
         return error.ResumeTargetNotFound;
     }
     const cwd = fs_util.getCwd(allocator) catch {
@@ -1536,13 +1590,44 @@ fn resolveResumeSession(allocator: std.mem.Allocator, sessions_root_path: []cons
         return error.ResumeTargetNotFound;
     };
     defer transcript.freeSessionList(list, allocator);
-    const entry = transcript.findSession(list, query) orelse {
-        std.debug.print("error: no session matching '{s}' in {s} (/resume lists them)\n", .{ query, cwd });
-        return error.ResumeTargetNotFound;
+    const query_text: []const u8 = switch (resume_arg) {
+        .latest => "",
+        .query => |q| q,
     };
-    return allocator.dupe(u8, entry.id) catch {
+    var resolved = session_query.resolve(allocator, list, .{
+        .query = query_text,
+        .latest = resume_arg == .latest,
+    }) catch {
         std.debug.print("error: --resume: out of memory\n", .{});
         return error.ResumeTargetNotFound;
+    };
+    defer resolved.deinit(allocator);
+    const matched = switch (resolved) {
+        .one => |cand| cand,
+        else => {
+            const formatted = (session_query.formatResolveError(allocator, query_text, resolved) catch null) orelse "error: --resume: session resolution failed";
+            std.debug.print("{s}\n", .{formatted});
+            return error.ResumeTargetNotFound;
+        },
+    };
+    const owned_id = allocator.dupe(u8, matched.entry.id) catch {
+        std.debug.print("error: --resume: out of memory\n", .{});
+        return error.ResumeTargetNotFound;
+    };
+    const clean_label = session_query.sanitizeTerminalDisplay(allocator, matched.display_label) catch {
+        std.debug.print("error: --resume: out of memory\n", .{});
+        return error.ResumeTargetNotFound;
+    };
+    const owned_label = if (clean_label.len > 0) clean_label else blk: {
+        allocator.free(clean_label);
+        break :blk allocator.dupe(u8, session_query.untitled_session_label) catch {
+            std.debug.print("error: --resume: out of memory\n", .{});
+            return error.ResumeTargetNotFound;
+        };
+    };
+    return .{
+        .session_id = owned_id,
+        .display_label = owned_label,
     };
 }
 
@@ -1972,4 +2057,30 @@ test "the line a start on a listed DeepSeek model prints names the model with it
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("No model was chosen; started on DeepSeek-V3. /model chooses another.\n", try listedDefaultNotice(arena, "DeepSeek-V3"));
     try std.testing.expectEqualStrings("No model was chosen; started on deepseek-\u{FFFD}[2J\u{FFFD}x. /model chooses another.\n", try listedDefaultNotice(arena, "deepseek-\x1b[2J\xc2\x9bx"));
+}
+
+test "formatResumeFailure strips terminal escape sequences and control characters from display labels" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/fixtures/terminal_title_sanitize_vectors.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+
+    for (parsed.value.array.items) |vec_v| {
+        const obj = vec_v.object;
+        const input = obj.get("input").?.string;
+        const expected = obj.get("expected").?.string;
+        const line = try formatResumeFailure(a, input, "locked");
+        defer a.free(line);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x1b) == null);
+        try std.testing.expect(std.mem.indexOfScalar(u8, line, 0x07) == null);
+        const want = try std.fmt.allocPrint(a, "error: cannot resume session '{s}': locked", .{expected});
+        defer a.free(want);
+        try std.testing.expectEqualStrings(want, line);
+    }
+
+    const empty_only = try formatResumeFailure(a, "\x1b]0;pwn\x07", "locked");
+    defer a.free(empty_only);
+    try std.testing.expectEqualStrings("error: cannot resume session '(untitled session)': locked", empty_only);
 }
