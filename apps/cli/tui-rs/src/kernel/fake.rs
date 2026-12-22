@@ -23,6 +23,8 @@ use super::event::ToolResult;
 use super::event::ToolStart;
 use super::event::Usage;
 
+pub const CALLBACK_PANIC: &str = "demo script panicked inside a kernel callback";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pace {
     Manual,
@@ -70,6 +72,7 @@ pub enum Step {
     Event(CoreEvent),
     Stderr(String),
     Panic,
+    CallbackPanic,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +187,7 @@ impl Script {
                 "event" => Step::Event(CoreEvent::decode(rest).map_err(|e| err(&e))?),
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
+                "callback-panic" => Step::CallbackPanic,
                 other => return Err(err(&format!("unknown step `{other}`"))),
             };
             steps.push(step);
@@ -766,6 +770,12 @@ impl FakeKernel {
             }
             Step::Stderr(text) => self.send(KernelMsg::Script(ScriptAction::Stderr(text))),
             Step::Panic => self.send(KernelMsg::Script(ScriptAction::Panic)),
+            Step::CallbackPanic => {
+                let _ = std::thread::spawn(|| {
+                    crate::term::catch_quietly(|| panic!("{CALLBACK_PANIC}"))
+                })
+                .join();
+            }
         }
         true
     }

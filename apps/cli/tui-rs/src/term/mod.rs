@@ -380,6 +380,10 @@ pub fn defer_panic_message(on: bool) {
     DEFER_PANIC.with(|d| d.set(on));
 }
 
+pub fn catch_quietly<T>(body: impl FnOnce() -> T) -> std::thread::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+}
+
 pub fn print_deferred_panic() {
     let message = DEFERRED_PANIC.lock().ok().and_then(|mut slot| slot.take());
     if let Some(message) = message {
