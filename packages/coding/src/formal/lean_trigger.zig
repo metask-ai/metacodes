@@ -1066,7 +1066,7 @@ fn prefixStatus(prefix: []const u8, state: []const u8, pin: lean_installer.Pin) 
     return status.kind;
 }
 
-test "an installed kernel that no longer matches the pin is reinstalled by the next ensure, a matching one is reused without a request" {
+test "an installed Lean kernel that no longer matches the pin is reinstalled by the next ensure, a matching one is reused without a request" {
     clearKernelEnv();
     defer clearKernelEnv();
 
@@ -1121,7 +1121,7 @@ test "an installed kernel that no longer matches the pin is reinstalled by the n
     }
 }
 
-test "a process whose pin differs from the pin its install's manifest names does not repair the kernel and fails closed" {
+test "a process whose pin differs from the pin its install's manifest names does not repair the Lean kernel and fails closed" {
     clearKernelEnv();
     defer clearKernelEnv();
 
@@ -1165,7 +1165,7 @@ test "a process whose pin differs from the pin its install's manifest names does
     try testing.expect(std.mem.indexOf(u8, formatFailure(&msg_buf, error.KernelStale), "restart") != null);
 }
 
-test "the background prefetch also reinstalls an installed kernel that no longer matches the pin" {
+test "the background prefetch also reinstalls an installed Lean kernel that no longer matches the pin" {
     clearKernelEnv();
     defer clearKernelEnv();
 

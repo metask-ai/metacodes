@@ -3930,7 +3930,7 @@ test "install selfCheck warns and succeeds when pinned kernel is missing" {
     try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
 }
 
-test "install selfCheck passes without a word when the on-demand kernel is not installed" {
+test "install selfCheck passes without a word when the on-demand Lean kernel is not installed" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
