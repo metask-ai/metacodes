@@ -806,9 +806,7 @@ test "T14: a Metask session whose own gateway catalog says its model serves Mess
         const bodies = [_][]const u8{ turn1, title_body };
         var server = try harness.MockServer.startCassette(&bodies, 0);
         defer server.stop();
-        const origin = try server.urlOwned(a);
-        defer a.free(origin);
-        const base_url = try std.fmt.allocPrint(a, "{s}{s}", .{ origin, c.path });
+        const base_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ server.port, c.path });
         defer a.free(base_url);
 
         const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
@@ -856,6 +854,10 @@ test "T14: a Metask session whose own gateway catalog says its model serves Mess
         runner.waitIdle();
 
         try testing.expectEqual(@as(usize, 2), server.requestCount());
+        const turn_req = server.requestAt(0) orelse return error.TestMissingRequest;
+        const turn_line = try std.fmt.allocPrint(a, "POST {s} ", .{c.path});
+        defer a.free(turn_line);
+        try testing.expectStringStartsWith(turn_req.raw, turn_line);
         const title_req = server.requestAt(1) orelse return error.TestMissingRequest;
         try testing.expectStringStartsWith(title_req.raw, "POST /v1/messages ");
         try testing.expect(std.mem.indexOf(u8, title_req.raw, "Bearer gateway-key-3333") != null);
@@ -887,9 +889,7 @@ test "T14: a Metask session whose own gateway catalog cannot vouch for turning r
     const bodies = [_][]const u8{ turn1, turn1 };
     var server = try harness.MockServer.startCassette(&bodies, 0);
     defer server.stop();
-    const origin = try server.urlOwned(a);
-    defer a.free(origin);
-    const base_url = try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin});
+    const base_url = try server.urlOwned(a);
     defer a.free(base_url);
 
     const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
