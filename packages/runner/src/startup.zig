@@ -1717,6 +1717,7 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
         std.debug.print("error: teamwork: {s}\n", .{@errorName(err)});
         platform_term.exitProcess(2);
     };
+    refuseTeamworkUnderProjectRules(arena, state_root, prepared.workspace);
     if (options.action == .mcp and teamwork_mcp_host == null) {
         std.debug.print("error: teamwork: McpHostUnavailable\n", .{});
         platform_term.exitProcess(2);
@@ -1727,13 +1728,13 @@ fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leadin
     return prepared;
 }
 
-fn refuseTeamworkUnderProjectRules(arena: std.mem.Allocator, state_root: []const u8, cwd: []const u8) void {
+fn refuseTeamworkUnderProjectRules(arena: std.mem.Allocator, state_root: []const u8, dir: []const u8) void {
     const rules = @import("metacodes-internal").core.project_rule_activation;
     var found = rules.lookupActiveRules(arena, .{
         .session_dir = "",
         .state_root = if (state_root.len > 0) state_root else null,
-        .project_root = cwd,
-        .cwd = cwd,
+        .project_root = dir,
+        .cwd = dir,
         .legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot(),
         .sessions_root = if (@import("metacodes-internal").util.state_root.resolveSessionsRoot()) |resolved| resolved.path else |_| null,
     }) catch |err| {
