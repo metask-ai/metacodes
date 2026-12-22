@@ -36007,24 +36007,32 @@ test "L2 project_rules: ABI default state_root enforces real active bundle from 
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
 
-test "L2 project_rules 0.18.2 custom sessions-dir: ABI blocks Write by the active bundle beside the session when the explicit state_dir has none" {
+const AbiUpgradeRulesScenario = enum { repo_subdir, custom_sessions_dir, moved_session_legacy_root, repo_root };
+
+fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: []const u8) !void {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena();
+    const root = fixture.settings.root;
 
-    const isolated_home = try std.fs.path.join(arena, &.{ fixture.settings.root, "isolated-home" });
-    const explicit_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "explicit-state" });
-    const custom_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "custom-sessions" });
-    const evidence_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" });
+    const isolated_home = try std.fs.path.join(arena, &.{ root, "isolated-home" });
+    const repo = try std.fs.path.join(arena, &.{ root, "upgrade-repo" });
+    const sub = try std.fs.path.join(arena, &.{ repo, "packages", "api" });
+    const state_dir = try std.fs.path.join(arena, &.{ root, "upgrade-state" });
+    const sessions_dir = try std.fs.path.join(arena, &.{ root, if (scenario == .custom_sessions_dir) "upgrade-custom-sessions" else "upgrade-sessions" });
+    const legacy_root = try std.fs.path.join(arena, &.{ root, "upgrade-legacy" });
+    const evidence_dir = try std.fs.path.join(arena, &.{ root, "upgrade-evidence" });
     try core.util_fs.mkdirParents(isolated_home);
-    try core.util_fs.mkdirParents(explicit_state_dir);
-    try core.util_fs.mkdirParents(custom_sessions_dir);
-    const workspace = try transcriptWorkspace(&fixture);
+    try core.util_fs.mkdirParents(try std.fs.path.join(arena, &.{ repo, ".git" }));
+    try core.util_fs.mkdirParents(sub);
+    try core.util_fs.mkdirParents(state_dir);
+    try core.util_fs.mkdirParents(sessions_dir);
+    const workspace = if (scenario == .repo_subdir) sub else repo;
 
-    const checker = try abiInstallWriteDenyChecker(arena, fixture.settings.root);
+    const checker = try abiInstallWriteDenyChecker(arena, root);
     const checker_z = try arena.dupeZ(u8, checker.path);
     const sha_z = try arena.dupeZ(u8, &checker.sha256);
     const home_z = try arena.dupeZ(u8, isolated_home);
@@ -36042,25 +36050,27 @@ test "L2 project_rules 0.18.2 custom sessions-dir: ABI blocks Write by the activ
     var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
     defer g_ksha.restore();
 
-    const sid_text = "e595e595e595e595e5950041";
     const sid = core.session_id.SessionId.fromSlice(sid_text).?;
-    const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = custom_sessions_dir }, workspace, sid);
-    const rules_dir = try std.fs.path.join(arena, &.{ std.fs.path.dirname(expected_session_dir).?, "project-rules" });
+    const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = sessions_dir }, workspace, sid);
+    const cwd_hash = try core.transcript.sessionCwdHash(arena, workspace);
+    const rules_root = switch (scenario) {
+        .repo_subdir, .repo_root => state_dir,
+        .custom_sessions_dir => sessions_dir,
+        .moved_session_legacy_root => legacy_root,
+    };
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ rules_root, cwd_hash[0..] });
     try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, workspace, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
     });
-    const hash = try core.transcript.sessionCwdHash(arena, workspace);
-    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ explicit_state_dir, hash[0..] });
-    try std.testing.expect(!pathExists(state_rules_dir));
 
-    const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-legacy-beside-session-blocked.txt" });
-    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "blocked-by-beside-session-rules\n" }, .{});
+    const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-upgrade-blocked.txt" });
+    const write_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = target_file, .content = "blocked-by-upgrade-rules\n" }, .{});
     const quoted_args = try std.json.Stringify.valueAlloc(arena, write_args, .{});
     const write_sse = try std.fmt.allocPrint(
         arena,
-        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_abi_lw\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
-            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_abi_lw\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_abi_up\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_abi_up\",\"name\":\"Write\",\"input\":{{}}}}}}\n\n" ++
             "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
             "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
             "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
@@ -36082,8 +36092,9 @@ test "L2 project_rules 0.18.2 custom sessions-dir: ABI blocks Write by the activ
         core.util_state_root.resetForTest();
     }
 
-    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, explicit_state_dir, custom_sessions_dir, "metacodes", &tools);
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, state_dir, sessions_dir, "metacodes", &tools);
     defer destroyRuntimeHandle(fixture.api, rt);
+    try core.util_state_root.setLegacySessionsRoot(if (scenario == .moved_session_legacy_root) legacy_root else null);
 
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
@@ -36114,7 +36125,7 @@ test "L2 project_rules 0.18.2 custom sessions-dir: ABI blocks Write by the activ
     );
     defer destroyTranscriptSession(&fixture, &session);
 
-    try runTranscriptText(&fixture, session, 1, "write beside the legacy session rules");
+    try runTranscriptText(&fixture, session, 1, "write under the upgraded layout");
     destroyTranscriptSession(&fixture, &session);
 
     try std.testing.expect(!pathExists(target_file));
@@ -36126,6 +36137,22 @@ test "L2 project_rules 0.18.2 custom sessions-dir: ABI blocks Write by the activ
         .limited(1024 * 1024),
     );
     try std.testing.expect(std.mem.indexOf(u8, journal_text, "\"result\":\"block\"") != null);
+}
+
+test "L2 project_rules upgrade repo_subdir: ABI blocks Write by the rules 0.18.2 activated for the workspace" {
+    try expectAbiUpgradeRulesBlockWrite(.repo_subdir, "e595e595e595e595e5950041");
+}
+
+test "L2 project_rules upgrade custom_sessions_dir: ABI blocks Write by the rules beside the session when the state dir has none" {
+    try expectAbiUpgradeRulesBlockWrite(.custom_sessions_dir, "e595e595e595e595e5950042");
+}
+
+test "L2 project_rules upgrade moved_session_legacy_root: ABI blocks Write by the rules left in the legacy sessions root" {
+    try expectAbiUpgradeRulesBlockWrite(.moved_session_legacy_root, "e595e595e595e595e5950043");
+}
+
+test "L2 project_rules upgrade repo_root: ABI blocks Write by the rules under the state dir" {
+    try expectAbiUpgradeRulesBlockWrite(.repo_root, "e595e595e595e595e5950044");
 }
 
 const RestoreEntry = enum { initialize, restore };

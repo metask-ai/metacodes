@@ -1249,3 +1249,218 @@ test "split sessions_root and state_root finds active.json and triggers silent p
     const installed = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", lean_installer.kernel_binary_name });
     _ = try std.Io.Dir.cwd().statFile(std.testing.io, installed, .{});
 }
+
+const LookupVectorPaths = struct {
+    arena: std.mem.Allocator,
+    base: []const u8,
+
+    fn expand(self: LookupVectorPaths, raw: []const u8) ![]const u8 {
+        if (raw.len == 0 or raw[0] != '@') return raw;
+        return std.fmt.allocPrint(self.arena, "{s}{s}", .{ self.base, raw[1..] });
+    }
+
+    fn optional(self: LookupVectorPaths, value: std.json.Value) !?[]const u8 {
+        return switch (value) {
+            .null => null,
+            .string => |text| try self.expand(text),
+            else => error.InvalidVector,
+        };
+    }
+
+    fn hashedDir(self: LookupVectorPaths, object: std.json.ObjectMap, leaf: []const u8) ![]const u8 {
+        const root = try self.expand(object.get("root").?.string);
+        const hash = transcript.hashCwd(try self.expand(object.get("hash_input").?.string));
+        return std.fmt.allocPrint(self.arena, "{s}/projects/{s}/{s}", .{ root, hash[0..], leaf });
+    }
+
+    fn sessionDir(self: LookupVectorPaths, value: std.json.Value) ![]const u8 {
+        const object = value.object;
+        if (object.get("exact")) |exact| return self.expand(exact.string);
+        return self.hashedDir(object, object.get("sid").?.string);
+    }
+
+    fn location(self: LookupVectorPaths, value: std.json.Value, session_dir: []const u8) ![]const u8 {
+        const object = value.object;
+        if (object.get("beside_session") != null) {
+            return std.fmt.allocPrint(self.arena, "{s}/project-rules", .{std.fs.path.dirname(session_dir).?});
+        }
+        return self.hashedDir(object, "project-rules");
+    }
+};
+
+fn readLookupVectorFixture(allocator: std.mem.Allocator) ![]u8 {
+    const pfs = @import("platform").fs;
+    const fd = pfs.openReadShared("tests/fixtures/project_rules_lookup_vectors.json");
+    if (fd < 0) return error.FileNotFound;
+    defer _ = pfs.close(fd);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &buf);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        try out.appendSlice(allocator, buf[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn writeActivePointerFile(arena: std.mem.Allocator, dir: []const u8) !void {
+    const pfs = @import("platform").fs;
+    try @import("metacodes-base").util.fs.mkdirParents(dir);
+    const active = try std.fmt.allocPrintSentinel(arena, "{s}/active.json", .{dir}, 0);
+    const fd = pfs.open(active.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.TestOpenFailed;
+    defer pfs.close(fd);
+    if (!pfs.writeAll(fd, "{}\n")) return error.TestWriteFailed;
+}
+
+test "project_rules_lookup_vectors.json selects the first candidate with active rules" {
+    const is_windows = @import("builtin").os.tag == .windows;
+    const bytes = try readLookupVectorFixture(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("metacodes-project-rules-lookup-vectors-v1", parsed.value.object.get("schema").?.string);
+    const vectors = parsed.value.object.get("vectors").?.array.items;
+    try std.testing.expect(vectors.len > 0);
+
+    var ran: usize = 0;
+    for (vectors) |vector_value| {
+        const vector = vector_value.object;
+        const name = vector.get("name").?.string;
+        const style = std.meta.stringToEnum(HashStyle, vector.get("hash_style").?.string) orelse return error.InvalidVector;
+        if (style == .host and is_windows) continue;
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const paths = LookupVectorPaths{ .arena = arena_state.allocator(), .base = base };
+
+        const project_root = try paths.expand(vector.get("project_root").?.string);
+        const cwd = try paths.expand(vector.get("cwd").?.string);
+        if (style == .host) {
+            try @import("metacodes-base").util.fs.mkdirParents(project_root);
+            try @import("metacodes-base").util.fs.mkdirParents(cwd);
+        }
+        const session_dir = try paths.sessionDir(vector.get("session_dir").?);
+        try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+        for (vector.get("active").?.array.items) |active| {
+            try writeActivePointerFile(paths.arena, try paths.location(active, session_dir));
+        }
+
+        const found = try findActiveRulesDirectoryForStyle(std.testing.allocator, .{
+            .session_dir = session_dir,
+            .state_root = try paths.optional(vector.get("state_root").?),
+            .project_root = project_root,
+            .cwd = cwd,
+            .legacy_root = try paths.optional(vector.get("legacy_root").?),
+        }, style);
+        defer if (found) |dir| std.testing.allocator.free(dir);
+
+        const expected_value = vector.get("expected").?;
+        if (expected_value == .null) {
+            if (found) |dir| {
+                std.debug.print("vector {s}: expected no rules, found {s}\n", .{ name, dir });
+                return error.TestUnexpectedResult;
+            }
+        } else {
+            const expected = try paths.location(expected_value, session_dir);
+            const actual = found orelse {
+                std.debug.print("vector {s}: expected {s}, found none\n", .{ name, expected });
+                return error.TestUnexpectedResult;
+            };
+            if (!std.mem.eql(u8, expected, actual)) {
+                std.debug.print("vector {s}: expected {s}, found {s}\n", .{ name, expected, actual });
+                return error.TestUnexpectedResult;
+            }
+        }
+        ran += 1;
+    }
+    try std.testing.expect(ran > 0);
+}
+
+test "findActiveRulesDirectory fails closed on a candidate it cannot look up" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const project_root = try std.fmt.allocPrint(arena, "{s}/work", .{base});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234617").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project_root, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const hash = try transcript.sessionCwdHash(arena, project_root);
+    const guarded = try std.fmt.allocPrintSentinel(arena, "{s}/projects/{s}", .{ state_root, hash[0..] }, 0);
+    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/project-rules", .{guarded});
+    try writeActivePointerFile(arena, state_rules_dir);
+
+    const lookup: RulesLookup = .{
+        .session_dir = session_dir,
+        .state_root = state_root,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    };
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(guarded.ptr, 0));
+    defer _ = pfs.chmod(guarded.ptr, 0o700);
+    try std.testing.expect(bundle.hasActive(state_rules_dir));
+    const found = (try findActiveRulesDirectory(allocator, lookup)).?;
+    defer allocator.free(found);
+    try std.testing.expectEqualStrings(state_rules_dir, found);
+}
+
+test "findActiveRulesDirectory on Windows finds rules beside the session under the backslash hash of a real directory" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const project_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const state_root = try std.fs.path.join(arena, &.{ base, "state" });
+    const sessions_root = try std.fs.path.join(arena, &.{ base, "custom-sessions" });
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+    try @import("metacodes-base").util.fs.mkdirParents(state_root);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234618").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project_root, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+
+    const canonical = try transcript.canonicalSessionCwd(arena, project_root);
+    const backslash = try arena.dupe(u8, canonical);
+    for (backslash) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    const backslash_hash = transcript.hashCwd(backslash);
+    try std.testing.expect(!std.mem.eql(u8, &backslash_hash, &transcript.hashCwd(canonical)));
+    const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ sessions_root, backslash_hash[0..] });
+    try writeActivePointerFile(arena, rules_dir);
+
+    const found = (try findActiveRulesDirectory(allocator, .{
+        .session_dir = session_dir,
+        .state_root = state_root,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    })).?;
+    defer allocator.free(found);
+    try std.testing.expectEqualStrings(rules_dir, found);
+}
