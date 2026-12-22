@@ -678,6 +678,104 @@ test "T11: a Gemini title response that stops on a malformed function call or a 
     }
 }
 
+const VendorSwitchHook = struct {
+    session: *cc.agent_session.AgentSession,
+    new_url: []const u8,
+    err: ?anyerror = null,
+    ran: bool = false,
+
+    fn run(ctx: *anyopaque) void {
+        const self: *VendorSwitchHook = @ptrCast(@alignCast(ctx));
+        self.session.setRoute(.{
+            .provider_kind = .openai,
+            .provider_id = "deepseek",
+            .api_key = "new-vendor-key-2222",
+            .model = "deepseek-chat",
+            .base_url = self.new_url,
+        }) catch |e| {
+            self.err = e;
+        };
+        self.ran = true;
+    }
+};
+
+test "T12: a vendor switch that lands between the end of the reply and the title request keeps the title request on the old vendor's key and endpoint" {
+    const a = testing.allocator;
+    const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");
+    defer saved_env.restore(a);
+    try ppaths.setEnvUtf8("METACODES_AUTO_TITLE", null);
+
+    var ws: WorkspaceFixture = undefined;
+    try ws.init();
+    defer ws.deinit();
+
+    const turn1 = try anthropicSse(a, "Turn 1 answer", 40, 15);
+    defer a.free(turn1);
+    const title_body = try anthropicSse(a, "Vendor Switch Title", 30, 8);
+    defer a.free(title_body);
+    const old_bodies = [_][]const u8{ turn1, title_body };
+    var old_server = try harness.MockServer.startCassette(&old_bodies, 0);
+    defer old_server.stop();
+    const old_url = try old_server.urlOwned(a);
+    defer a.free(old_url);
+    const new_bodies = [_][]const u8{title_body};
+    var new_server = try harness.MockServer.startCassette(&new_bodies, 0);
+    defer new_server.stop();
+    const new_url = try new_server.urlOwned(a);
+    defer a.free(new_url);
+
+    const runtime = try cc.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const session = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .provider_id = "metask",
+        .api_key = "old-vendor-key-1111",
+        .model = "claude-sonnet-4-6",
+        .base_url = old_url,
+        .workspace = ws.config(),
+        .allowed_tools = &.{},
+    });
+    defer session.destroy() catch unreachable;
+
+    var sink_state: u8 = 0;
+    const r1 = try session.runText(1, "Investigate flaky parser test", 4, .{ .ctx = &sink_state, .emit = NoopSink.emit });
+    try testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+    var writer = try cc.transcript.Writer.init(a, session.workspace.root, session.workspace.stateRoot(), session.model, session.session_id);
+    defer writer.deinit();
+    {
+        var lease = try session.snapshotCommitted();
+        defer lease.deinit();
+        writer.flush(lease.conversation);
+    }
+
+    var hook = VendorSwitchHook{ .session = session, .new_url = new_url };
+    var runner = AutoTitleRunner.init(a);
+    defer runner.deinit();
+    try testing.expect(runner.maybeStartAfterRunForTest(session, &writer, r1.stop_reason, .{
+        .base = .{ .tty_skip_model_override = false },
+        .before_connect_hook = .{ .ctx = &hook, .runFn = VendorSwitchHook.run },
+    }));
+    runner.waitIdle();
+
+    try testing.expect(hook.ran);
+    try testing.expect(hook.err == null);
+    try testing.expectEqualStrings("deepseek-chat", session.model);
+    try testing.expectEqual(@as(usize, 0), new_server.requestCount());
+    try testing.expectEqual(@as(usize, 2), old_server.requestCount());
+    var idx: usize = 0;
+    while (idx < old_server.requestCount()) : (idx += 1) {
+        const raw = (old_server.requestAt(idx) orelse return error.TestMissingRequest).raw;
+        try testing.expect(std.mem.indexOf(u8, raw, "new-vendor-key-2222") == null);
+        try testing.expect(std.mem.indexOf(u8, raw, "old-vendor-key-1111") != null);
+    }
+    const title_raw = (old_server.requestAt(1) orelse return error.TestMissingRequest).raw;
+    try testing.expect(isTitleRequestBody(title_raw));
+
+    const meta = try cc.transcript.readSessionMeta(writer.dir, a);
+    defer meta.deinit(a);
+    try testing.expectEqualStrings("Vendor Switch Title", meta.auto_title);
+}
+
 test "T6: timeout abort, rapid destroy stopAndJoin under 500ms, and pre-aborted zero-connect exit with zero leaks" {
     const a = testing.allocator;
     const saved_env = try SavedEnv.save(a, "METACODES_AUTO_TITLE");

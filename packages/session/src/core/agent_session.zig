@@ -2508,18 +2508,22 @@ pub const AgentSession = struct {
         }
     };
 
-    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    fn autoTitleSelectionLocked(self: *AgentSession) ?session_autotitle.Selection {
         const pid = session_autotitle.inferProviderId(self.provider_id, self.provider.kind(), self.dialect, self.base_url);
-        const sel = session_autotitle.selectProfile(.{
+        return session_autotitle.selectProfile(.{
             .provider_id = pid,
             .wire = session_autotitle.Wire.fromProvider(self.provider.kind(), self.openai_protocol),
             .current_model = self.model,
             .base_url = self.base_url,
             .custom_base_url = self.custom_base_url,
             .catalog = if (self.model_catalog) |*catalog| catalog else null,
-        }) orelse return null;
+        });
+    }
+
+    pub fn selectAutoTitleProfileOwned(self: *AgentSession, allocator: std.mem.Allocator) error{OutOfMemory}!?OwnedAutoTitleSelection {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const sel = self.autoTitleSelectionLocked() orelse return null;
         return .{
             .model = try allocator.dupe(u8, sel.model),
             .reasoning_effort = sel.reasoning_effort,
@@ -2541,13 +2545,17 @@ pub const AgentSession = struct {
         var owned = blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
+            const current = self.autoTitleSelectionLocked() orelse return error.AutoTitleRouteChanged;
+            if (!std.mem.eql(u8, current.model, selection.model)) return error.AutoTitleRouteChanged;
             var spec = self.currentProviderSpec();
             spec.model = selection.model;
             spec.dialect = self.dialect.rebind(self.model, selection.model);
+            var credential = try spec.credential.snapshot(allocator);
+            defer credential.erase();
             break :blk try provider_factory.makeProviderOwningRouteFor(
                 allocator,
                 spec.kind,
-                .{ .replaceable = spec.credential },
+                .{ .fixed = credential.bytes },
                 spec.model,
                 spec.base_url,
                 spec.openai_protocol,

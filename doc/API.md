@@ -422,7 +422,12 @@ refusal, a content filter, `max_tokens`, a context-window overflow,
 is a stream that fails before it finishes: `auto_title` stays empty, the session
 keeps its first-prompt title, and the request's cost is still recorded. The
 Run that started the request reads `config.json` and `METACODES_AUTO_TITLE`
-once, and the background request follows that decision.
+once, and the background request follows that decision. The title request
+takes its endpoint, model, auth scheme and credential together, under the
+session lock, when it is prepared; a route, model or provider switch after
+that (a `/model` queued during the reply, or a Host's `set_route` right after
+the Run) does not change them, so one provider's key is never sent to another
+provider's endpoint.
 
 Host opt-in and configuration precedence: in AgentCore ABI revision 37,
 `SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
