@@ -676,7 +676,7 @@ fn checkPrefix(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, version
 
     const record_path = try std.fs.path.join(arena, &.{ prefix, install_manifest_rel });
     const bytes = cwd.readFileAlloc(io, record_path, arena, .limited(64 << 10)) catch |err| switch (err) {
-        error.FileNotFound => return if (force) {} else error.PrefixOccupied,
+        error.FileNotFound => return if (force or holdsOnlyLeanFiles(io, prefix)) {} else error.PrefixOccupied,
         else => return err,
     };
     const record = std.json.parseFromSliceLeaky(InstallRecord, arena, bytes, .{ .ignore_unknown_fields = true }) catch
@@ -988,6 +988,35 @@ fn isLeanKernelFile(path: []const u8) bool {
         if (std.mem.eql(u8, path, rel)) return true;
     }
     return false;
+}
+
+fn isLeanOwnedName(name: []const u8) bool {
+    for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", lean_kernel_name ++ ".build-receipt.json", "install.lock", "staging", "downloads" }) |owned| {
+        if (std.mem.eql(u8, name, owned)) return true;
+    }
+    return std.mem.startsWith(u8, name, "retired-") or std.mem.startsWith(u8, name, ".tmp-lean-") or std.mem.endsWith(u8, name, ".old");
+}
+
+fn onlyEntry(io: std.Io, parent: std.Io.Dir, name: []const u8) ?std.Io.Dir {
+    var it = parent.iterate();
+    const first = (it.next(io) catch return null) orelse return null;
+    if (first.kind != .directory or !std.mem.eql(u8, first.name, name)) return null;
+    if ((it.next(io) catch return null) != null) return null;
+    return parent.openDir(io, name, .{ .iterate = true }) catch null;
+}
+
+fn holdsOnlyLeanFiles(io: std.Io, prefix: []const u8) bool {
+    var root = std.Io.Dir.cwd().openDir(io, prefix, .{ .iterate = true }) catch return false;
+    defer root.close(io);
+    var libexec = onlyEntry(io, root, "libexec") orelse return false;
+    defer libexec.close(io);
+    var owned = onlyEntry(io, libexec, "metacodes") orelse return false;
+    defer owned.close(io);
+    var it = owned.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (!isLeanOwnedName(entry.name)) return false;
+    }
+    return true;
 }
 
 fn leanMatchesManifest(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, manifest: UnitManifest) !bool {
@@ -4560,5 +4589,32 @@ test "readUnitManifest accepts schema 2 with optional Lean fields and rejects un
         });
         try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
         try testing.expectError(error.UnsupportedManifest, readInstalledUnitManifest(a, testing.io, root));
+    }
+}
+
+test "install into a prefix that holds only Lean component files an earlier uninstall left succeeds without --force, and one with other files is still refused" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const unit = try fixture.unit(arena, "0.4.0", &unit_files);
+    for ([_]bool{ false, true }) |foreign| {
+        const prefix = try fixture.path(arena, if (foreign) "opt/foreign" else "opt/lean-only");
+        for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", "install.lock", "downloads/archive.partial", "retired-0123/x", lean_kernel_name ++ ".4242.old" }) |rel| {
+            const path = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", rel });
+            try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "x" });
+        }
+        if (foreign) try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", "notes.txt" }), .data = "mine" });
+        var log: std.Io.Writer.Allocating = .init(arena);
+        if (foreign) {
+            try testing.expectError(error.PrefixOccupied, run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer));
+        } else {
+            const outcome = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+            try testing.expectEqualStrings("0.4.0", outcome.version);
+        }
     }
 }
