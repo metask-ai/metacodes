@@ -1037,6 +1037,29 @@ fn ctrl_l_and_debug_keys_map_to_effects() {
 }
 
 #[test]
+fn an_output_limit_the_server_refuses_is_reported_in_its_words() {
+    let words = "max_tokens: 999999 > 64000, which is the maximum allowed number of output tokens";
+    let mut d = driver("");
+    d.event(Event::Kernel(KernelMsg::Event(
+        CoreEvent::decode(&format!(
+            r#"{{"model_error":{{"category":"invalid_request","message":"{words}"}}}}"#
+        ))
+        .unwrap(),
+    )));
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+        StopReason::ApiError,
+        1,
+        0,
+    ))));
+    let cells = d.state.transcript.cells();
+    assert!(
+        cells
+            .iter()
+            .any(|cell| cell.kind == CellKind::Error && cell.text.contains(words))
+    );
+}
+
+#[test]
 fn model_errors_and_script_notices_become_cells() {
     let mut d = driver("");
     d.event(Event::Kernel(KernelMsg::Event(
