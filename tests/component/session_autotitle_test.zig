@@ -678,24 +678,14 @@ test "T11: a Gemini title response that stops on a malformed function call or a 
     }
 }
 
-const VendorSwitchHook = struct {
-    session: *cc.agent_session.AgentSession,
-    new_url: []const u8,
-    err: ?anyerror = null,
-    ran: bool = false,
+const ConnectGate = struct {
+    entered: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
 
     fn run(ctx: *anyopaque) void {
-        const self: *VendorSwitchHook = @ptrCast(@alignCast(ctx));
-        self.session.setRoute(.{
-            .provider_kind = .openai,
-            .provider_id = "deepseek",
-            .api_key = "new-vendor-key-2222",
-            .model = "deepseek-chat",
-            .base_url = self.new_url,
-        }) catch |e| {
-            self.err = e;
-        };
-        self.ran = true;
+        const self: *ConnectGate = @ptrCast(@alignCast(ctx));
+        self.entered.store(true, .release);
+        while (!self.release.load(.acquire)) std.Thread.yield() catch {};
     }
 };
 
@@ -748,17 +738,26 @@ test "T12: a vendor switch that lands between the end of the reply and the title
         writer.flush(lease.conversation);
     }
 
-    var hook = VendorSwitchHook{ .session = session, .new_url = new_url };
+    var gate = ConnectGate{};
     var runner = AutoTitleRunner.init(a);
     defer runner.deinit();
     try testing.expect(runner.maybeStartAfterRunForTest(session, &writer, r1.stop_reason, .{
         .base = .{ .tty_skip_model_override = false },
-        .before_connect_hook = .{ .ctx = &hook, .runFn = VendorSwitchHook.run },
+        .before_connect_hook = .{ .ctx = &gate, .runFn = ConnectGate.run },
     }));
+    {
+        defer gate.release.store(true, .release);
+        try waitForFlag(&gate.entered, 5_000);
+        try session.setRoute(.{
+            .provider_kind = .openai,
+            .provider_id = "deepseek",
+            .api_key = "new-vendor-key-2222",
+            .model = "deepseek-chat",
+            .base_url = new_url,
+        });
+    }
     runner.waitIdle();
 
-    try testing.expect(hook.ran);
-    try testing.expectEqual(@as(?anyerror, null), hook.err);
     try testing.expectEqualStrings("deepseek-chat", session.model);
     try testing.expectEqual(@as(usize, 0), new_server.requestCount());
     try testing.expectEqual(@as(usize, 2), old_server.requestCount());
