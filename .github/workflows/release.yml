@@ -291,10 +291,7 @@ jobs:
         run: |
           set -euo pipefail
           lean_prefix="$RUNNER_TEMP/lean-prefix"
-          lean_bin="$lean_prefix/libexec/metacodes/metacodes-lean-kernel"
-          mkdir -p "$(dirname "$lean_bin")"
-          bash scripts/build-lean-kernel.sh --no-finalize "$lean_bin"
-          bash scripts/build-lean-kernel.sh --finalize "$lean_bin"
+          zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$lean_prefix"
           if [ "$RELEASE_PRODUCT" != agentcore ]; then
             version=$(python3 scripts/release_version.py)
             lean_os=$(printf '%s' "${{ matrix.os }}" | tr 'A-Z' 'a-z')
@@ -550,15 +547,9 @@ jobs:
       - name: Install pinned elan
         shell: bash
         run: bash scripts/ci/install-elan.sh
-      - name: Build and finalize the Lean kernel
-        shell: bash
-        run: |
-          set -euo pipefail
-          lean_prefix="$RUNNER_TEMP/lean-prefix"
-          lean_bin="$lean_prefix/libexec/metacodes/metacodes-lean-kernel.exe"
-          mkdir -p "$(dirname "$lean_bin")"
-          bash scripts/build-lean-kernel.sh --no-finalize "$lean_bin"
-          bash scripts/build-lean-kernel.sh --finalize "$lean_bin"
+      - name: Build the Lean kernel
+        shell: cmd
+        run: zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\lean-prefix"
       - name: Archive and pin the Lean kernel
         shell: cmd
         run: |

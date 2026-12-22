@@ -175,6 +175,14 @@ class ReleaseWorkflowRunsItTest(unittest.TestCase):
                 self.assertNotIn("metacodes-*", step["run"])
                 self.assertNotIn("continue-on-error", step)
 
+    def test_the_lean_prefix_is_the_kernels_stage_build_the_agentcore_gate_reuses(self) -> None:
+        for job, step_name in (("build-posix", "Build, archive, and pin the Lean kernel"), ("build-windows", "Build the Lean kernel")):
+            with self.subTest(job=job):
+                step = next(step for step in self.jobs[job]["steps"] if step.get("name") == step_name)
+                self.assertIn("zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix", step["run"])
+                self.assertIn("lean-prefix", step["run"])
+                self.assertNotIn("build-lean-kernel.sh", step["run"])
+
     def test_the_cli_jobs_cover_every_native_platform(self) -> None:
         self.assertEqual({(row["os"], row["arch"]) for row in self.jobs["build-posix"]["strategy"]["matrix"]["include"]},
                          {("Linux", "X64"), ("Linux", "ARM64"), ("macOS", "ARM64"), ("macOS", "X64")})
