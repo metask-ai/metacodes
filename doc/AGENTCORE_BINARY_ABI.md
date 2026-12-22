@@ -1167,7 +1167,8 @@ returning nothing new) is a controlled breaker stop and is reported as
 `tool_loop`. The Core `max_tokens_exhausted` stop (the provider still cut the
 output at its max-token limit after the last allowed continuation, or cut the
 arguments of its tool calls in four turns in a row) is a provider outcome and is reported as `api_error`. Its terminal RunState is
-`failed`, its visible text arrives as an output group that ends `partial`, and
+`failed`, text that was cut arrives as an output group that ends `partial`
+(text before cut tool calls ends `commentary`, as before any tool call), and
 the Session stays usable for the next Run. Internal `suspended`, `backgrounded`, and a raw unprojected Core `budget` stop
 remain unrepresentable in v1. If one of those internal states reaches the
 facade it is a contract failure, not an additional public stop code. Because

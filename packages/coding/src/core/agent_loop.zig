@@ -6387,6 +6387,8 @@ const OutputCrowding = struct {
         const usual_reserve = @min(context_pressure_mod.OUTPUT_RESERVE_TOKENS, window_tokens / 2);
         if (output_tokens <= usual_reserve or input_tokens < pressure.blocking_limit) return null;
         if (input_tokens >= window_tokens - usual_reserve) return null;
+        const room = window_tokens -| output_tokens;
+        if (input_tokens < room - @min(context_pressure_mod.BLOCKING_LIMIT_BUFFER_TOKENS, room / 2)) return null;
         return .{
             .output_tokens = output_tokens,
             .window_tokens = window_tokens,

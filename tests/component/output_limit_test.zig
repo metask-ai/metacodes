@@ -761,3 +761,125 @@ test "L2 output limit: a limit that fills the window ends the run with that reas
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, free.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 }
+
+const WindowRoute = struct {
+    name: []const u8,
+    kind: types.ProviderKind,
+    dialect: Declaration = .{},
+    model: []const u8,
+    declared_window: ?u32 = null,
+
+    const messages = WindowRoute{ .name = "messages", .kind = .anthropic, .model = "claude-sonnet-4-6" };
+    const bedrock = WindowRoute{ .name = "bedrock", .kind = .bedrock, .model = "us.anthropic.claude-sonnet-4-6" };
+    const declared = WindowRoute{ .name = "host window", .kind = .openai, .dialect = CAPPED.dialect, .model = "deepseek-v4-pro", .declared_window = 200_000 };
+
+    fn reply(self: WindowRoute, arena: std.mem.Allocator) ![]const u8 {
+        return finalReply(arena, switch (self.kind) {
+            .anthropic => .anthropic,
+            .bedrock => .bedrock,
+            else => .chat,
+        });
+    }
+
+    fn run(self: WindowRoute, url: []const u8, limit: ?u32, prompt: []const u8) !CappedRun {
+        const a = std.testing.allocator;
+        var declarations: cc.image_capability.Declarations = if (self.declared_window) |window|
+            try .init(a, &.{.{ .model = self.model, .max_input_tokens = window }})
+        else
+            .{};
+        defer declarations.deinit();
+        const base = if (self.kind == .bedrock) url[0..std.mem.indexOf(u8, url, "/v1/").?] else url;
+        var owned = try cc.api_provider_factory.makeProviderWithOptions(a, self.kind, .{ .fixed = "key" }, self.model, base, .chat_completions, .builtin(), .{
+            .dialect = self.dialect,
+            .limits = .{ .max_tokens_override = limit },
+            .capability_declarations = declarations,
+        });
+        defer owned.deinit();
+        try std.testing.expectEqual(@as(u32, 200_000), owned.provider().maxInputTokens());
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, prompt);
+        var probe = LoopProbe{};
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&probe), .emit = LoopProbe.emit, .poll = LoopProbe.poll };
+        const perm = cc.permission.createContext(.bypass_permissions, a);
+        var detail: ?cc.api_model_error.Detail = null;
+        const result = try cc.agent_loop.run(&conv, owned.provider(), &.{}, &perm, .{ .max_turns = 2, .colorize = false, .system_prompt = "s" ** 40_000, .model_error_out = &detail }, &backend, a);
+        return .{ .stop_reason = result.stop_reason, .compactions = probe.compactions, .detail = detail };
+    }
+};
+
+fn failureMessage(run: *const CappedRun) ![]const u8 {
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, run.stop_reason);
+    try std.testing.expectEqual(@as(u32, 0), run.compactions);
+    if (run.detail) |*detail| return detail.view().message;
+    return error.TestUnexpectedResult;
+}
+
+const BLAMES_OUTPUT_LIMIT = "The output limit of ";
+
+fn expectOutputLimitNotBlamed(stated: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]WindowRoute{ .messages, .bedrock }) |route| {
+        errdefer std.debug.print("route: {s} stated: {s}\n", .{ route.name, stated });
+        cc.core_context_caps.resetForTest();
+        defer cc.core_context_caps.resetForTest();
+        const refusal = if (route.kind == .bedrock)
+            try std.fmt.allocPrint(arena, "{{\"message\":\"{s}\"}}", .{stated})
+        else
+            try std.fmt.allocPrint(arena, "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{s}\"}}}}", .{stated});
+        const ok = try route.reply(arena);
+        var server = try harness.MockServer.startHttpCassette(&.{ refusal, ok, ok }, &.{ BAD_REQUEST, OK, OK });
+        defer server.stop();
+        const url = try server.urlOwned(arena);
+
+        const refused = try route.run(url, null, "hi");
+        errdefer std.debug.print("message: {s}\n", .{if (refused.detail) |*detail| detail.view().message else "none"});
+        try std.testing.expectEqualStrings(stated, try failureMessage(&refused));
+        const next = try route.run(url, null, "hello again");
+        errdefer std.debug.print("next: {s}\n", .{if (next.detail) |*detail| detail.view().message else "none"});
+        try std.testing.expect(std.mem.indexOf(u8, try failureMessage(&next), BLAMES_OUTPUT_LIMIT) == null);
+    }
+}
+
+test "L2 output limit: a refusal without numbers is not blamed on an output limit that leaves room" {
+    try expectOutputLimitNotBlamed("prompt is too long");
+}
+
+test "L2 output limit: a refusal that states an input limit is not blamed on the output limit" {
+    try expectOutputLimitNotBlamed("prompt is too long: 12000 tokens > 8000 maximum");
+}
+
+test "L2 output limit: a limit that fills the window is sent once, blamed once refused with or without numbers, and works once lowered, on every route that reserves it whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const words = [_][]const u8{ "prompt is too long", "input length and max_tokens exceed context limit: 12000 + 199000 > 200000" };
+    for ([_]WindowRoute{ .messages, .bedrock, .declared }) |route| for (words) |stated| {
+        errdefer std.debug.print("route: {s} stated: {s}\n", .{ route.name, stated });
+        cc.core_context_caps.resetForTest();
+        defer cc.core_context_caps.resetForTest();
+        const refusal = if (route.kind == .bedrock)
+            try std.fmt.allocPrint(arena, "{{\"message\":\"{s}\"}}", .{stated})
+        else
+            try std.fmt.allocPrint(arena, "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"{s}\"}}}}", .{stated});
+        const ok = try route.reply(arena);
+        var server = try harness.MockServer.startHttpCassette(&.{ refusal, ok, ok }, &.{ BAD_REQUEST, OK, OK });
+        defer server.stop();
+        const url = try server.urlOwned(arena);
+
+        const refused = try route.run(url, 199_000, "hi");
+        const first = try failureMessage(&refused);
+        errdefer std.debug.print("message: {s}\n", .{first});
+        try std.testing.expect(std.mem.startsWith(u8, first, BLAMES_OUTPUT_LIMIT ++ "199000 tokens leaves only 1000 of the model's 200000-token context window"));
+        try std.testing.expect(std.mem.endsWith(u8, first, stated));
+        try std.testing.expect(std.mem.indexOf(u8, server.requestAt(0).?.body(), "199000") != null);
+        const again = try route.run(url, 199_000, "hello again");
+        try std.testing.expect(std.mem.startsWith(u8, try failureMessage(&again), BLAMES_OUTPUT_LIMIT));
+        try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+        const lowered = try route.run(url, 8_000, "hello again");
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, lowered.stop_reason);
+        try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    };
+}
