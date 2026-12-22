@@ -1874,6 +1874,49 @@ pub const StatError = error{
     Unavailable,
 };
 
+pub fn statNoFollowByHandle(path_z: [*:0]const u8) StatError!PathStat {
+    if (!is_windows) return statNoFollow(path_z);
+    var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+    const wide = toWide(std.mem.span(path_z), &wbuf) catch return error.Unavailable;
+    const handle = CreateFileW(
+        wide.ptr,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        null,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | PIN_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
+        const code = GetLastError();
+        return if (code == 2 or code == 3) error.NotFound else error.Unavailable;
+    }
+    defer std.os.windows.CloseHandle(handle);
+    var info: BY_HANDLE_FILE_INFORMATION = undefined;
+    if (GetFileInformationByHandle(handle, &info) == 0) return error.Unavailable;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return statNoFollow(path_z);
+    var basic: FileBasicInfo = undefined;
+    const file_basic_info_class: u32 = 0;
+    if (GetFileInformationByHandleEx(handle, file_basic_info_class, &basic, @sizeOf(FileBasicInfo)) == 0) return error.Unavailable;
+    return .{
+        .kind = if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) .directory else .regular,
+        .size = (@as(u64, info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+        .modified_ns = (@as(i128, basic.last_write_time) - 116_444_736_000_000_000) * 100,
+        .changed_ns = (@as(i128, basic.change_time) - 116_444_736_000_000_000) * 100,
+        .device = info.dwVolumeSerialNumber,
+        .inode = (@as(u64, info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+        .created_ns = (@as(i128, basic.creation_time) - 116_444_736_000_000_000) * 100,
+    };
+}
+
+const FileBasicInfo = extern struct {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+};
+
 /// lstat-semantics observation of `path_z`. Windows reads the directory entry
 /// itself (`FindFirstFileW`), which describes a link rather than its target.
 pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {

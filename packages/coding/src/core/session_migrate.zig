@@ -690,7 +690,7 @@ fn reportComplete(report: *const MigrateReport) bool {
 fn retrySignature(path: []const u8) u64 {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return 0;
-    const st = pfs.statNoFollow(z.ptr) catch return 0;
+    const st = pfs.statNoFollowByHandle(z.ptr) catch return 0;
     var hasher = std.hash.Wyhash.init(0);
     hashStat(&hasher, st);
     return hasher.final() | 1;
@@ -1053,14 +1053,14 @@ fn fingerprintSessionEntries(allocator: std.mem.Allocator, hasher: *std.hash.Wyh
             hasher.update("?");
             continue;
         };
-        const st = pfs.statNoFollow(path_z.ptr) catch {
+        const st = pfs.statNoFollowByHandle(path_z.ptr) catch {
             hasher.update("?");
             continue;
         };
         hashStat(hasher, st);
         if (st.kind != .directory) continue;
         const transcript_z = std.fmt.bufPrintZ(&transcript_buf, "{s}/transcript.jsonl", .{path_z}) catch continue;
-        const tr_st = pfs.statNoFollow(transcript_z.ptr) catch continue;
+        const tr_st = pfs.statNoFollowByHandle(transcript_z.ptr) catch continue;
         hashStat(hasher, tr_st);
     }
 }

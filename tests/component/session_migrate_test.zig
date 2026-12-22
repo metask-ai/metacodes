@@ -2752,6 +2752,59 @@ test "PR-3b F3 L2 state_root: METASK_HOME moves the shared root but still migrat
     try std.testing.expect(util_state_root.legacySessionsRoot() == null);
 }
 
+fn appendStatLine(out: *std.ArrayList(u8), a: std.mem.Allocator, label: []const u8, name: []const u8, path_z: [:0]const u8) !void {
+    if (pfs.statNoFollow(path_z.ptr)) |st| {
+        try out.print(a, "{s} entry {s}: kind={s} size={d} mtime={d} ctime={d} inode={d}\n", .{ label, name, @tagName(st.kind), st.size, st.modified_ns, st.changed_ns, st.inode });
+    } else |err| try out.print(a, "{s} entry {s}: {s}\n", .{ label, name, @errorName(err) });
+    if (pfs.statNoFollowByHandle(path_z.ptr)) |st| {
+        try out.print(a, "{s} handle {s}: kind={s} size={d} mtime={d} ctime={d} inode={d}\n", .{ label, name, @tagName(st.kind), st.size, st.modified_ns, st.changed_ns, st.inode });
+    } else |err| try out.print(a, "{s} handle {s}: {s}\n", .{ label, name, @errorName(err) });
+}
+
+fn legacyStatSnapshot(a: std.mem.Allocator, old_root: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    const projects = try std.fmt.allocPrint(a, "{s}/projects", .{old_root});
+    defer a.free(projects);
+    const hashes = try sortedEntryNames(a, projects);
+    defer {
+        for (hashes) |n| a.free(n);
+        a.free(hashes);
+    }
+    for (hashes) |hash| {
+        const proj = try std.fmt.allocPrint(a, "{s}/{s}", .{ projects, hash });
+        defer a.free(proj);
+        const sessions = try sortedEntryNames(a, proj);
+        defer {
+            for (sessions) |n| a.free(n);
+            a.free(sessions);
+        }
+        for (sessions) |sid| {
+            const dir_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ proj, sid }, 0);
+            defer a.free(dir_z);
+            try appendStatLine(&out, a, "dir", sid, dir_z);
+            const tr_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}/transcript.jsonl", .{ proj, sid }, 0);
+            defer a.free(tr_z);
+            try appendStatLine(&out, a, "transcript", sid, tr_z);
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn printSnapshotDiff(before: []const u8, after: []const u8) void {
+    std.debug.print("\nlegacy stat snapshot changed between the first and the second start:\n", .{});
+    var before_lines = std.mem.splitScalar(u8, before, '\n');
+    var after_lines = std.mem.splitScalar(u8, after, '\n');
+    while (true) {
+        const b = before_lines.next();
+        const c = after_lines.next();
+        if (b == null and c == null) break;
+        const bl = b orelse "";
+        const cl = c orelse "";
+        if (!std.mem.eql(u8, bl, cl)) std.debug.print("  before: {s}\n  after:  {s}\n", .{ bl, cl });
+    }
+}
+
 test "PR-3b F4 L2 session_migrate: a completed migration records its state so later starts skip the scan until the legacy root changes, and reports progress per session" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2778,6 +2831,8 @@ test "PR-3b F4 L2 session_migrate: a completed migration records its state so la
     var recorder: Recorder = .{};
     defer recorder.calls.deinit(a);
 
+    const before_first = try legacyStatSnapshot(a, roots.old_root);
+    defer a.free(before_first);
     var first = try session_migrate.runStartupMigrationWith(a, roots.old_root, roots.new_root, .{
         .progress = .{ .context = &recorder, .report = Recorder.report },
     });
@@ -2794,8 +2849,11 @@ test "PR-3b F4 L2 session_migrate: a completed migration records its state so la
     try std.testing.expect(std.mem.indexOf(u8, state, "fingerprint=0000000000000000") == null);
     try std.testing.expect(std.mem.indexOf(u8, state, roots.old_root) != null);
 
+    const before_second = try legacyStatSnapshot(a, roots.old_root);
+    defer a.free(before_second);
     var second = try session_migrate.runStartupMigration(a, roots.old_root, roots.new_root);
     defer second.deinit(a);
+    if (!second.skipped_unchanged) printSnapshotDiff(before_first, before_second);
     try std.testing.expect(second.skipped_unchanged);
     try std.testing.expectEqual(@as(usize, 0), second.report.migrated.len);
 
