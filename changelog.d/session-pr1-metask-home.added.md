@@ -1,2 +1,2 @@
-- Add `METASK_HOME` support for resolving the saved-session root to `$METASK_HOME/sessions` behind `--sessions-dir` and `METACODES_SESSIONS_DIR` while keeping the `<state root>` fallback when unset.
+- Add `METASK_HOME`: when it is set to an absolute path, saved sessions go to `$METASK_HOME/sessions`. It comes after `--sessions-dir` and `METACODES_SESSIONS_DIR` and before `--state-dir` and `METACODES_HOME`; with none of them set, sessions go to the default `~/.metask/sessions` (see Changed).
 - Protect shared `~/.metask` and `$METASK_HOME` directories during `metacodes uninstall`, and block direct model writes to session `meta.json` and `session.lock` files under `<sessions root>/projects/`.
