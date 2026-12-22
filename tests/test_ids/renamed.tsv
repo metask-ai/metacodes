@@ -165,3 +165,4 @@ zig:S6: side-channel cost debit is preserved when a subsequent Run fails before 
 zig:findSession: an exact id or a prefix, newest match first; nothing for an empty or unknown query	zig:resolve replaces findSession: full 24-hex id and latest succeed while short prefixes, empty, unknown, and overlong queries fail
 zig:B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors	zig:B1 resume_hint_quote_vectors.json matches every POSIX and Windows vector
 zig:B1 Windows shell probe verifies cmd.exe and PowerShell argv parsing for quoted resume hints	zig:B1 Windows resume hints split into the arguments metacodes.exe receives
+zig:serve completes a Run with active project-rules bundle when legacy kernel env vars are set	zig:serve completes a Run when legacy kernel env vars are set and a promoted bundle sits in the state root's unread project-rules directory

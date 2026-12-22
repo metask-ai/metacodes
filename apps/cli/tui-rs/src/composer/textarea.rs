@@ -31,6 +31,47 @@ use unicode_width::UnicodeWidthStr;
 
 const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 
+pub(crate) const TAB_COLUMNS: usize = 4;
+const TAB_SPACES: &str = "    ";
+
+fn display_width(text: &str) -> usize {
+    let tabs = text.matches('\t').count();
+    text.split('\t').map(UnicodeWidthStr::width).sum::<usize>() + tabs * TAB_COLUMNS
+}
+
+fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\t') {
+        std::borrow::Cow::Owned(text.replace('\t', TAB_SPACES))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn wrap_ranges_expanding_tabs(text: &str, width: usize) -> Vec<Range<usize>> {
+    let options = || Options::new(width).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit);
+    if !text.contains('\t') {
+        return crate::text::wrapping::wrap_ranges(text, options());
+    }
+    let mut expanded =
+        String::with_capacity(text.len() + text.matches('\t').count() * (TAB_COLUMNS - 1));
+    let mut original = Vec::with_capacity(expanded.capacity() + 1);
+    for (at, ch) in text.char_indices() {
+        if ch == '\t' {
+            expanded.push_str(TAB_SPACES);
+            original.push(at);
+            original.extend(std::iter::repeat_n(at + 1, TAB_COLUMNS - 1));
+        } else {
+            expanded.push(ch);
+            original.extend(at..at + ch.len_utf8());
+        }
+    }
+    original.push(text.len());
+    crate::text::wrapping::wrap_ranges(&expanded, options())
+        .into_iter()
+        .map(|r| original[r.start]..original[r.end - 1] + 1)
+        .collect()
+}
+
 fn is_word_separator(ch: char) -> bool {
     WORD_SEPARATORS.contains(ch)
 }
@@ -226,7 +267,7 @@ impl TextArea {
         let effective_scroll = self.effective_scroll(area.height, &lines, state.scroll);
         let i = Self::wrapped_line_index_by_start(&lines, self.cursor_pos)?;
         let ls = &lines[i];
-        let col = self.text[ls.start..self.cursor_pos].width() as u16;
+        let col = display_width(&self.text[ls.start..self.cursor_pos]) as u16;
         let screen_row = i
             .saturating_sub(effective_scroll as usize)
             .try_into()
@@ -238,9 +279,31 @@ impl TextArea {
         self.text.is_empty()
     }
 
+    pub fn tab_cells(&self, area: Rect, state: TextAreaState) -> Vec<(u16, u16)> {
+        let lines = self.wrapped_lines(area.width);
+        let scroll = self.effective_scroll(area.height, &lines, state.scroll) as usize;
+        let mut cells = Vec::new();
+        for (row, r) in lines
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(area.height as usize)
+        {
+            let line = &self.text[r.start..r.end - 1];
+            let y = area.y + (row - scroll) as u16;
+            for (at, _) in line.match_indices('\t') {
+                let x = area.x as usize + display_width(&line[..at]);
+                if x < area.right() as usize {
+                    cells.push((x as u16, y));
+                }
+            }
+        }
+        cells
+    }
+
     fn current_display_col(&self) -> usize {
         let bol = self.beginning_of_current_line();
-        self.text[bol..self.cursor_pos].width()
+        display_width(&self.text[bol..self.cursor_pos])
     }
 
     fn wrapped_line_index_by_start(lines: &[Range<usize>], pos: usize) -> Option<usize> {
@@ -276,7 +339,7 @@ impl TextArea {
     ) {
         let mut width_so_far = 0usize;
         for (i, g) in self.text[line_start..line_end].grapheme_indices(true) {
-            width_so_far += g.width();
+            width_so_far += display_width(g);
             if width_so_far > target_col {
                 self.cursor_pos = line_start + i;
                 // Avoid landing inside an element; round to nearest boundary
@@ -672,9 +735,9 @@ impl TextArea {
                 let lines = &cache.lines;
                 if let Some(idx) = Self::wrapped_line_index_by_start(lines, self.cursor_pos) {
                     let cur_range = &lines[idx];
-                    let target_col = self
-                        .preferred_col
-                        .unwrap_or_else(|| self.text[cur_range.start..self.cursor_pos].width());
+                    let target_col = self.preferred_col.unwrap_or_else(|| {
+                        display_width(&self.text[cur_range.start..self.cursor_pos])
+                    });
                     if idx > 0 {
                         let line_start = lines[idx - 1].start;
                         let line_end = self.visual_row_end(lines, idx - 1);
@@ -734,9 +797,9 @@ impl TextArea {
                 let lines = &cache.lines;
                 if let Some(idx) = Self::wrapped_line_index_by_start(lines, self.cursor_pos) {
                     let cur_range = &lines[idx];
-                    let target_col = self
-                        .preferred_col
-                        .unwrap_or_else(|| self.text[cur_range.start..self.cursor_pos].width());
+                    let target_col = self.preferred_col.unwrap_or_else(|| {
+                        display_width(&self.text[cur_range.start..self.cursor_pos])
+                    });
                     if idx + 1 < lines.len() {
                         let line_start = lines[idx + 1].start;
                         let line_end = self.visual_row_end(lines, idx + 1);
@@ -1279,10 +1342,7 @@ impl TextArea {
                 None => true,
             };
             if needs_recalc {
-                let lines = crate::text::wrapping::wrap_ranges(
-                    &self.text,
-                    Options::new(width as usize).wrap_algorithm(textwrap::WrapAlgorithm::FirstFit),
-                );
+                let lines = wrap_ranges_expanding_tabs(&self.text, width as usize);
                 *cache = Some(WrapCache { width, lines });
             }
         }
@@ -1375,7 +1435,12 @@ impl TextArea {
             let y = area.y + row as u16;
             let line_range = r.start..r.end - 1;
             // Draw base line with default style.
-            buf.set_string(area.x, y, &self.text[line_range.clone()], Style::default());
+            buf.set_string(
+                area.x,
+                y,
+                expand_tabs(&self.text[line_range.clone()]),
+                Style::default(),
+            );
 
             // Overlay styled segments for elements that intersect this line.
             for elem in &self.elements {
@@ -1385,8 +1450,8 @@ impl TextArea {
                 if overlap_start >= overlap_end {
                     continue;
                 }
-                let styled = &self.text[overlap_start..overlap_end];
-                let x_off = self.text[line_range.start..overlap_start].width() as u16;
+                let styled = expand_tabs(&self.text[overlap_start..overlap_end]);
+                let x_off = display_width(&self.text[line_range.start..overlap_start]) as u16;
                 let style = crate::view::theme::accent();
                 buf.set_string(area.x + x_off, y, styled, style);
             }
@@ -2180,5 +2245,52 @@ mod tests {
         // Moving up should take us back to the original position
         t.move_cursor_up();
         assert_eq!(t.cursor(), "👍👍".len());
+    }
+
+    #[test]
+    fn a_tab_is_drawn_as_blank_columns_and_the_text_keeps_the_tab() {
+        let t = ta_with("a\tb");
+        let area = Rect::new(0, 0, 20, 1);
+        let mut buf = Buffer::empty(area);
+        WidgetRef::render_ref(&(&t), area, &mut buf);
+        let row: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert_eq!(row.trim_end(), "a    b");
+        assert_eq!(t.text(), "a\tb");
+        assert_eq!(t.tab_cells(area, TextAreaState::default()), vec![(1, 0)]);
+    }
+
+    #[test]
+    fn the_cursor_after_a_tab_sits_past_its_columns() {
+        let mut t = ta_with("a\tb");
+        let area = Rect::new(3, 2, 20, 1);
+        t.set_cursor(1);
+        assert_eq!(t.cursor_pos(area), Some((4, 2)));
+        t.set_cursor(2);
+        assert_eq!(t.cursor_pos(area), Some((3 + 1 + TAB_COLUMNS as u16, 2)));
+        t.set_cursor(3);
+        assert_eq!(t.cursor_pos(area), Some((3 + 2 + TAB_COLUMNS as u16, 2)));
+    }
+
+    #[test]
+    fn wrapping_counts_a_tab_at_its_drawn_width() {
+        let t = ta_with("abc\tdef");
+        assert_eq!(t.desired_height(12), 1);
+        assert_eq!(t.desired_height(8), 2);
+        let lines = t.wrapped_lines(8).clone();
+        assert_eq!(&t.text()[lines[0].start..lines[0].end - 1], "abc\t");
+        assert_eq!(&t.text()[lines[1].start..lines[1].end - 1], "def");
+        let mut t = ta_with("abc\tdef");
+        t.set_cursor(t.text().len());
+        assert_eq!(t.cursor_pos(Rect::new(0, 0, 8, 2)), Some((3, 1)));
+    }
+
+    #[test]
+    fn moving_between_lines_keeps_the_column_a_tab_draws() {
+        let mut t = ta_with("\tX\nabcdefgh");
+        t.set_cursor(t.text().find('e').unwrap());
+        t.move_cursor_up();
+        assert_eq!(t.cursor(), 1);
+        t.move_cursor_down();
+        assert_eq!(t.cursor(), t.text().find('e').unwrap());
     }
 }

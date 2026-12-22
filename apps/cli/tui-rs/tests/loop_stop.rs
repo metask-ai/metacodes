@@ -290,3 +290,43 @@ fn continuations(d: &Driver) -> usize {
         .filter(|c| **c == Call::GoalContinue)
         .count()
 }
+
+#[test]
+fn a_goal_continuation_the_kernel_refuses_stops_the_loop_says_why_and_keeps_the_goal() {
+    let mut d = driver(
+        "end failed ProjectRulesStateRootUnavailable: the project rules cannot be checked\nawait-input\nassistant step\nend\nawait-input\nassistant step\nend\n",
+    );
+    send(&mut d, "/goal set Ship");
+    send(&mut d, "/goal run 3");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(continuations(&d), 1);
+    assert_eq!(d.state.loop_remaining, None);
+    let all = cells(&d);
+    assert!(
+        all.iter().any(|(kind, text)| *kind == CellKind::Error
+            && text.contains("ProjectRulesStateRootUnavailable")),
+        "{all:#?}"
+    );
+    let (kind, text) = all.last().unwrap();
+    assert_eq!(*kind, CellKind::Warning, "{all:#?}");
+    assert!(text.starts_with("[loop continuation stopped]"), "{text}");
+    assert!(text.contains("goal is still active"), "{text}");
+    assert_eq!(d.state.goal_status.as_deref(), Some("active"));
+}
+
+#[test]
+fn a_goal_continuation_that_cannot_start_says_why_instead_of_stopping_quietly() {
+    let mut d = driver(REPLY);
+    send(&mut d, "/goal set Ship");
+    d.kernel.refuse_run =
+        Some("This turn did not start: the session could not be opened (JournalBusy).".into());
+    send(&mut d, "/goal run 3");
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.loop_remaining, None);
+    let all = cells(&d);
+    let (kind, text) = all.last().unwrap();
+    assert_eq!(*kind, CellKind::Warning, "{all:#?}");
+    assert!(text.contains("JournalBusy"), "{text}");
+    assert!(text.contains("goal is still active"), "{text}");
+}

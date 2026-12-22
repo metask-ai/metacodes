@@ -21,6 +21,7 @@ const std = @import("std");
 const util_fs = @import("metacodes-base").util.fs;
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const fs_util = @import("metacodes-base").util.fs;
 const file_lock = @import("metacodes-base").util.file_lock;
 const json_merge = @import("metacodes-base").util.json_merge;
@@ -125,11 +126,11 @@ pub const Store = struct {
         return .{ .allocator = allocator, .path = try allocator.dupe(u8, path) };
     }
 
-    /// `METACODES_CONFIG_FILE` when set, else `<state_root>/config.json`; an
+    /// `METACODES_CONFIG_FILE` when set and not empty, else `<state_root>/config.json`; an
     /// empty root is `error.NoHome`.
     pub fn initHome(allocator: std.mem.Allocator, state_root: []const u8) StoreError!Store {
-        if (std.c.getenv(CONFIG_PATH_ENV)) |raw| {
-            return initPath(allocator, std.mem.span(raw));
+        if (try platform_paths.envOwned(allocator, CONFIG_PATH_ENV)) |path| {
+            return .{ .allocator = allocator, .path = path };
         }
         if (state_root.len == 0) return error.NoHome;
         const path = std.fs.path.join(allocator, &.{ state_root, "config.json" }) catch return error.OutOfMemory;
@@ -219,7 +220,7 @@ pub const Store = struct {
     fn readAll(self: *const Store) StoreError![]u8 {
         const path_z = self.allocator.dupeZ(u8, self.path) catch return error.OutOfMemory;
         defer self.allocator.free(path_z);
-        const fd = util_fs.openPrivateRead(path_z);
+        const fd = openReader(path_z);
         if (fd < 0) {
             // Only a genuinely absent file is an empty document. Treating a
             // permission or I/O error the same way would make the next commit
@@ -296,6 +297,10 @@ pub const Store = struct {
         pfs.fsyncChecked(fd) catch return error.SyncFailed;
     }
 };
+
+fn openReader(path_z: [*:0]const u8) pfs.Fd {
+    return util_fs.openPrivateRead(path_z);
+}
 
 /// Enable or disable one provider instance.
 ///
@@ -831,10 +836,11 @@ test "the home store resolves either the override or <state_root>/config.json" {
     // `initHome` is the production entry point. Assert the branch this
     // environment actually takes rather than mutating the process environment,
     // which would leak into every other test in the shard.
-    if (std.c.getenv(CONFIG_PATH_ENV)) |raw| {
+    if (try platform_paths.envOwned(a, CONFIG_PATH_ENV)) |override| {
+        defer a.free(override);
         var store = try Store.initHome(a, "/state");
         defer store.deinit();
-        try std.testing.expectEqualStrings(std.mem.span(raw), store.path);
+        try std.testing.expectEqualStrings(override, store.path);
         return;
     }
     var store = try Store.initHome(a, "/state");
@@ -1253,4 +1259,47 @@ test "a commit never writes through a link planted at the temporary path" {
     const text = try store.readText();
     defer a.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "config_revision") != null);
+}
+
+test "a commit replaces config.json while a reader still holds it open, and that reader keeps the bytes it opened" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    const path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+
+    var store = try Store.initPath(a, path);
+    defer store.deinit();
+    const Noop = struct {
+        fn run(_: *anyopaque, _: *Document) anyerror!void {}
+    };
+    var anchor: u8 = 0;
+    const first = try store.commit(.{ .mutation = .{ .ctx = @ptrCast(&anchor), .applyFn = Noop.run } });
+    const opened = try store.readText();
+    defer a.free(opened);
+
+    const reader = openReader(path_z);
+    try std.testing.expect(reader >= 0);
+    defer pfs.close(reader);
+    const second = try store.commit(.{ .mutation = .{ .ctx = @ptrCast(&anchor), .applyFn = Noop.run } });
+    try std.testing.expectEqual(first.config_revision.next().value(), second.config_revision.value());
+
+    var held: std.ArrayList(u8) = .empty;
+    defer held.deinit(a);
+    var buffer: [1024]u8 = undefined;
+    while (true) {
+        const read = pfs.read(reader, &buffer);
+        try std.testing.expect(read >= 0);
+        if (read == 0) break;
+        try held.appendSlice(a, buffer[0..@intCast(read)]);
+    }
+    try std.testing.expectEqualStrings(opened, held.items);
+
+    var landed = try store.load();
+    defer landed.deinit();
+    try std.testing.expectEqual(second.config_revision.value(), landed.config_revision.value());
 }

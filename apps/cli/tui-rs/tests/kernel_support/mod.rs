@@ -736,8 +736,8 @@ pub fn skill_constraints() -> serde_json::Value {
 
 pub fn macro_constraints() -> serde_json::Value {
     serde_json::json!({
-        "journal": false,
-        "project_rules": false,
+        "journal": true,
+        "project_rules": true,
         "policy": { "stall_gate": null },
     })
 }
