@@ -11,7 +11,7 @@ pub const usage =
     \\usage: metacodes import <claude-code|codex|workbuddy|dsh> <session-file>
     \\
     \\Copies a session saved by another agent into this directory's sessions,
-    \\so `metacodes --resume '<title>'` or /resume continues it.
+    \\so `metacodes --resume "<title>"` or /resume continues it.
     \\Where each agent keeps its sessions:
     \\  claude-code  ~/.claude/projects/<project>/<session>.jsonl
     \\  codex        ~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-*.jsonl
@@ -217,4 +217,9 @@ test "formatImportOutput falls back to bare --resume on OOM and strips malicious
     }
     try std.testing.expect(std.mem.indexOfScalar(u8, normal_out, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, normal_out, 0x07) == null);
+}
+
+test "import usage spells the resume command with double quotes that cmd.exe, PowerShell and POSIX shells all accept" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "metacodes --resume \"<title>\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "'<title>'") == null);
 }

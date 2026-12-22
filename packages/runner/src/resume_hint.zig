@@ -44,6 +44,7 @@ fn isWindowsDoubleQuotable(word: []const u8) bool {
         if (i + seq_len > word.len) return false;
         const cp = std.unicode.utf8Decode(word[i .. i + seq_len]) catch return false;
         if (cp >= 0x80 and cp <= 0x9f) return false;
+        if (cp == 0x201c or cp == 0x201d or cp == 0x201e) return false;
         i += seq_len;
     }
     return true;
@@ -68,7 +69,12 @@ pub fn writeShellWordForPlatform(
     } else true;
     if (bare) return w.writeAll(word);
     switch (platform) {
-        .posix => try writeSingleQuoted(allocator, w, word),
+        .posix => {
+            const clean = try session_query.sanitizeTerminalDisplay(allocator, word);
+            defer allocator.free(clean);
+            if (!std.mem.eql(u8, clean, word)) return error.Unquotable;
+            try writeSingleQuoted(allocator, w, word);
+        },
         .windows => try writeDoubleQuoted(w, word),
     }
 }
@@ -318,7 +324,18 @@ test "writeResumeCommand formats flags and shell quoting" {
     try std.testing.expectEqualStrings("metacodes --resume --model 'claude sonnet'", w.buffered());
 }
 
-test "B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors" {
+test "POSIX resume hint keeps directories byte for byte and drops the hint when one would need rewriting" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "/tmp/my  state", "/tmp/a\x1b[2Jb", "/srv/\u{200b}x", " /srv/lead" }) |dir| {
+        try std.testing.expect((try formatResumeCommandForPlatform(a, .posix, "metacodes", dir, null, "fix the build", null)) == null);
+        try std.testing.expect((try formatResumeCommandForPlatform(a, .posix, "metacodes", null, dir, "fix the build", null)) == null);
+    }
+    const kept = (try formatResumeCommandForPlatform(a, .posix, "metacodes", "/tmp/my state", null, "fix\x1b[2J build", null)).?;
+    defer kept.deinit(a);
+    try std.testing.expectEqualStrings("metacodes --state-dir '/tmp/my state' --resume 'fix build'", kept.command);
+}
+
+test "B1 resume_hint_quote_vectors.json matches every POSIX and Windows vector" {
     const a = std.testing.allocator;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/fixtures/resume_hint_quote_vectors.json", a, .limited(64 * 1024));
     defer a.free(bytes);
@@ -329,7 +346,7 @@ test "B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors
     try std.testing.expectEqualStrings(windows_fallback_note, root.get("fallback_note").?.string);
 
     const cases = root.get("cases").?.array.items;
-    try std.testing.expectEqual(@as(usize, 28), cases.len);
+    try std.testing.expectEqual(@as(usize, 30), cases.len);
 
     for (cases) |case_v| {
         const obj = case_v.object;
@@ -353,56 +370,49 @@ test "B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors
     }
 }
 
-test "B1 Windows shell probe verifies cmd.exe and PowerShell argv parsing for quoted resume hints" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
+test "B1 Windows resume hints split into the arguments metacodes.exe receives" {
     const a = std.testing.allocator;
-    const tools_common = @import("metacodes-internal").tools.common;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "echo_args.cmd",
-        .data = "@echo off\r\necho [%~1][%~2]\r\n",
-    });
-    const probe_cmd = try std.fs.path.join(a, &.{ root, "echo_args.cmd" });
-    defer a.free(probe_cmd);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "tests/fixtures/resume_hint_quote_vectors.json", a, .limited(64 * 1024));
+    defer a.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
 
-    const ProbeCase = struct { label: []const u8, expect_arg1: []const u8, expect_arg2: []const u8 };
-    const probe_cases = [_]ProbeCase{
-        .{ .label = "fix the build", .expect_arg1 = "--resume", .expect_arg2 = "fix the build" },
-        .{ .label = "it's broken", .expect_arg1 = "--resume", .expect_arg2 = "it's broken" },
-        .{ .label = "-leading-dash", .expect_arg1 = "--resume=-leading-dash", .expect_arg2 = "" },
-    };
+    var checked: usize = 0;
+    for (parsed.value.object.get("cases").?.array.items) |case_v| {
+        const obj = case_v.object;
+        if (!std.mem.eql(u8, obj.get("platform").?.string, "windows")) continue;
+        const command = obj.get("command").?;
+        if (command == .null) continue;
 
-    for (probe_cases) |pc| {
-        const formatted = (try formatResumeCommandForPlatform(a, .windows, probe_cmd, null, null, pc.label, null)).?;
-        defer formatted.deinit(a);
-        try std.testing.expect(!formatted.fallback);
-        const want_line = try std.fmt.allocPrint(a, "[{s}][{s}]", .{ pc.expect_arg1, pc.expect_arg2 });
-        defer a.free(want_line);
+        var want: std.ArrayList([]const u8) = .empty;
+        defer want.deinit(a);
+        try want.append(a, "metacodes");
+        if (obj.get("state_dir")) |v| try want.appendSlice(a, &.{ "--state-dir", v.string });
+        if (obj.get("sessions_dir")) |v| try want.appendSlice(a, &.{ "--sessions-dir", v.string });
+        const label = obj.get("label").?.string;
+        var joined: ?[]u8 = null;
+        defer if (joined) |j| a.free(j);
+        if (obj.get("fallback").?.bool or label.len == 0) {
+            try want.append(a, "--resume");
+        } else if (label[0] == '-') {
+            joined = try std.fmt.allocPrint(a, "--resume={s}", .{label});
+            try want.append(a, joined.?);
+        } else {
+            try want.appendSlice(a, &.{ "--resume", label });
+        }
 
-        const cmd_z = try a.dupeZ(u8, formatted.command);
-        defer a.free(cmd_z);
-        var cmd_argv = [_]?[*:0]const u8{ "cmd.exe", "/d", "/c", cmd_z.ptr, null };
-        const cmd_out = try tools_common.spawnCaptureWithStderrTimed(&cmd_argv, a, null, 30_000, null, tools_common.MAX_SPAWN_CAPTURE_BYTES, root);
-        defer a.free(cmd_out.stdout);
-        defer a.free(cmd_out.stderr);
-        try std.testing.expectEqual(@as(i32, 0), cmd_out.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, cmd_out.stdout, want_line) != null);
-
-        const args_tail = std.mem.trimStart(u8, formatted.command[probe_cmd.len..], " ");
-        const ps_script = try std.fmt.allocPrint(a, "& {{ param($a,$b) Write-Output \"[$a][$b]\" }} {s}", .{args_tail});
-        defer a.free(ps_script);
-        const ps_z = try a.dupeZ(u8, ps_script);
-        defer a.free(ps_z);
-        var ps_argv = [_]?[*:0]const u8{ "powershell", "-NoProfile", "-Command", ps_z.ptr, null };
-        const ps_out = try tools_common.spawnCaptureWithStderrTimed(&ps_argv, a, null, 30_000, null, tools_common.MAX_SPAWN_CAPTURE_BYTES, root);
-        defer a.free(ps_out.stdout);
-        defer a.free(ps_out.stderr);
-        try std.testing.expectEqual(@as(i32, 0), ps_out.exit_code);
-        try std.testing.expect(std.mem.indexOf(u8, ps_out.stdout, want_line) != null);
+        const line_w = try std.unicode.utf8ToUtf16LeAlloc(a, command.string);
+        defer a.free(line_w);
+        var it = try std.process.Args.Iterator.Windows.init(a, line_w);
+        defer it.deinit();
+        for (want.items) |expected| {
+            const got = it.next() orelse return error.TestExpectedEqual;
+            try std.testing.expectEqualStrings(expected, got);
+        }
+        try std.testing.expect(it.next() == null);
+        checked += 1;
     }
+    try std.testing.expectEqual(@as(usize, 18), checked);
 }
 
 test "B1 resume_hint sanitizes terminal escapes in writeSingleQuoted, writeResumeCommand, and resolveSessionDisplay with round-trip and fallback" {

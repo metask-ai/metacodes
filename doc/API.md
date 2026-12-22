@@ -1119,9 +1119,7 @@ removable by running uninstall again), and 2 means a usage error.
   guessing; a full 24-hex session ID is accepted silently for script
   compatibility and is omitted from help and user-facing messages), and stops
   with an ID-free error when none matches or when multiple sessions match.
-  Interactive `metacodes-tui --resume` keeps its existing session-handle
-  argument until PR-6 updates `metacodes-tui` to title-based resolution and
-  value-less picker opening. `metacodes-tui` exits 2
+  `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
@@ -1245,9 +1243,7 @@ compatibility and is omitted from help text.
   mode resumes the most recently updated unarchived session directly, printing
   `Resuming: <display_label>` to stderr (without an ID) or exiting non-zero if
   the directory has no saved sessions. Explicit `--resume=` or `--resume ""`
-  exits 2 with `empty value for --resume`. (Interactive value-less `--resume`
-  picker opening in `metacodes-tui` is delivered in PR-6; until then
-  `metacodes-tui` still requires a value for `--resume`.)
+  exits 2 with `empty value for --resume`.
 - **Two-tier exact title and `display_label` matching:** `--resume <title>` /
   `--resume=<title>` (use `=` for titles starting with `-`) resolves in two
   exact tiers: tier 1 matches the current effective title
@@ -1288,16 +1284,14 @@ a record without the key is the user's or the model's) and text blocks that
 ride along with tool results. A recorded `!cmd` shows as its echo and its output,
 and an assistant message's thinking as a dim `✻ Thought`. `metacodes-tui`
 writes the conversation under the startup notices and ends it with
-`Resumed session (<n> messages). Continue by sending a message.` Until PR-6
-migrates the interactive `metacodes-tui` surface to `display_label`s, `/resume`
-in `metacodes-tui` keeps its current interactive picker and exit-hint behavior;
-a session that never persisted a turn, and a run whose stdin is not a terminal,
-print nothing. In CLI resume hints (`import`, `feedback reproduce`, and
+`Resumed session (<n> messages). Continue by sending a message.` On exit
+`metacodes-tui` prints how to resume the session; a session that never
+persisted a turn, and a run whose stdin is not a terminal, print nothing. In CLI resume hints (`import`, `feedback reproduce`, and
 fallback hints), macOS and Linux quote the label with single quotes
 (`--resume '<display_label>'`), while Windows uses double quotes
 (`--resume "<display_label>"`), which `cmd.exe` and PowerShell both read; a
-label containing `"`, `$`, `` ` ``, `%`, `!`, `^`, a control character or a
-trailing `\` falls back to bare `--resume` with the line `This title cannot be
+label containing `"`, `“`, `”`, `„`, `$`, `` ` ``, `%`, `!`, `^`, a control
+character or a trailing `\` falls back to bare `--resume` with the line `This title cannot be
 quoted for every Windows shell; pick the session from the list.`, and a
 `--state-dir`/`--sessions-dir` that cannot be quoted that way drops the hint.
 The rule is pinned by `tests/fixtures/resume_hint_quote_vectors.json`.

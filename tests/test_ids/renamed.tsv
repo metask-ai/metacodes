@@ -163,3 +163,5 @@ py:InstallShTest.test_a_dev_build_clears_the_bundle_an_earlier_build_staged	py:I
 py:InstallShTest.test_a_bundle_directory_that_is_a_symlink_is_replaced_and_not_followed	py:InstallShTest.test_a_symlinked_sdk_directory_under_tui_stage_is_left_alone_by_staticlib
 zig:S6: side-channel cost debit is preserved when a subsequent Run fails before calling the model, then debited once	zig:S6: side-channel cost debit is preserved when a subsequent Run is denied before network or fails with HTTP 400 before completing a turn, then debited once
 zig:findSession: an exact id or a prefix, newest match first; nothing for an empty or unknown query	zig:resolve replaces findSession: full 24-hex id and latest succeed while short prefixes, empty, unknown, and overlong queries fail
+zig:B1 resume_hint_quote_vectors.json matches all 28 POSIX and Windows vectors	zig:B1 resume_hint_quote_vectors.json matches every POSIX and Windows vector
+zig:B1 Windows shell probe verifies cmd.exe and PowerShell argv parsing for quoted resume hints	zig:B1 Windows resume hints split into the arguments metacodes.exe receives

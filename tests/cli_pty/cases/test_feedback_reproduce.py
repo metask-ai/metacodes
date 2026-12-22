@@ -13,8 +13,18 @@ from pty_cli import IS_WINDOWS, case_tmpdir, cli, isolated_env, screen_text
 EXE = ".exe" if IS_WINDOWS else ""
 
 
+QUOTE_VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "fixtures", "resume_hint_quote_vectors.json")
+
+
 def _resume_flag(label):
-    return f'--resume "{label}"' if IS_WINDOWS else f"--resume '{label}'"
+    with open(QUOTE_VECTORS, encoding="utf-8") as handle:
+        cases = json.load(handle)["cases"]
+    platform = "windows" if IS_WINDOWS else "posix"
+    spaces = next(case for case in cases if case["name"] == f"{platform}_spaces")
+    assert not spaces["fallback"], spaces
+    flag = spaces["command"].removeprefix("metacodes ")
+    assert flag.count(spaces["label"]) == 1, spaces
+    return flag.replace(spaces["label"], label)
 
 
 def _install_with_stub(bin_path):
@@ -150,7 +160,7 @@ def test_reproduce_sanitizes_malicious_terminal_title_and_hint(bin_path):
     )
     with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("report.json", json.dumps({
-            "id": "FB-TEST-ESC", "kind": "bug", "description": "escape check",
+            "id": "FB-TEST-ESC", "kind": "bug", "description": "escape\x1b]0;pwn\x07 check\x1b[2J",
             "client": {"product": "metacodes", "version": "9.9.9", "model": "reported-model"},
         }))
         archive.writestr("files/transcript.jsonl", transcript)
@@ -164,6 +174,7 @@ def test_reproduce_sanitizes_malicious_terminal_title_and_hint(bin_path):
     assert done.returncode == 0, done.stderr
     assert "\x1b" not in done.stderr and "\x07" not in done.stderr, repr(done.stderr)
     assert "\x1b" not in done.stdout and "\x07" not in done.stdout, repr(done.stdout)
+    assert "    escape check\n" in done.stderr, repr(done.stderr)
     assert "Restored '[FB-TEST-ESC] fix the build' in " in done.stderr, done.stderr
     assert _resume_flag("[FB-TEST-ESC] fix the build") in done.stderr, done.stderr
     assert not re.search(r"\b[0-9a-f]{24}\b", done.stderr), done.stderr
