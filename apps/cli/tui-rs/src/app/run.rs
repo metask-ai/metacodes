@@ -1265,6 +1265,7 @@ fn apply<K: Kernel>(
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
         Effect::RunFinished => return super::calls::finish_run(kernel),
         Effect::InterviewFinished => kernel.interview_finished(),
+        Effect::CompactFinished => kernel.compact_finished(),
         Effect::RefreshOpenRouter(trigger) => {
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(started));

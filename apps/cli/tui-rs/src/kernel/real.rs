@@ -822,6 +822,33 @@ struct Worker {
     run_id: u64,
 }
 
+const COMPACT_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+
+struct Compaction {
+    id: u64,
+    handle: JoinHandle<bool>,
+}
+
+fn compact_report(
+    result: &raw::metask_agentcore_compact_result_v1,
+    messages: u64,
+) -> super::CompactReport {
+    use super::CompactOutcome;
+    super::CompactReport {
+        outcome: match result.outcome_code {
+            raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
+            raw::METASK_AGENTCORE_COMPACT_DEGRADED => CompactOutcome::Degraded,
+            raw::METASK_AGENTCORE_COMPACT_ABORTED => CompactOutcome::Aborted,
+            _ => CompactOutcome::NoChange,
+        },
+        before_tokens: result.before_context_tokens,
+        after_tokens: result.after_context_tokens,
+        messages,
+        window_tokens: result.window_tokens,
+        threshold: result.manual_compact_threshold,
+    }
+}
+
 struct OnceRoute {
     previous: crate::route::Route,
     used: bool,
@@ -845,6 +872,7 @@ pub struct RealKernel {
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
     interview: Option<JoinHandle<()>>,
+    compaction: Option<Compaction>,
     once: Option<OnceRoute>,
     notices: Vec<String>,
     failure_route: Option<crate::app::next_step::Route>,
@@ -916,6 +944,7 @@ impl RealKernel {
             login: ptr::null_mut(),
             skill_query: None,
             interview: None,
+            compaction: None,
             once: None,
             notices: Vec::new(),
             failure_route: None,
@@ -1427,6 +1456,7 @@ impl RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.finish_compaction();
         let mut reopen = self.reopen;
         let result = reopen.run(self);
         self.reopen = reopen;
@@ -1739,6 +1769,7 @@ impl RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.finish_compaction();
         let call = self
             .api
             .teamwork()
@@ -1854,6 +1885,7 @@ impl RealKernel {
         self.settle_once();
         self.send_notices();
         self.join_worker();
+        self.finish_compaction();
         let mcp_describe = self
             .follow_mcp()
             .then(|| self.api.mcp().describe())
@@ -2230,6 +2262,10 @@ impl Kernel for RealKernel {
         }
     }
 
+    fn compact_finished(&mut self) {
+        self.finish_compaction();
+    }
+
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         self.failure_route.clone()
     }
@@ -2483,7 +2519,11 @@ impl Kernel for RealKernel {
     }
 
     fn abort(&mut self) {
-        let _ = self.abort_run();
+        if self.compaction_active() {
+            self.abort_compaction();
+        } else {
+            let _ = self.abort_run();
+        }
     }
 
     fn answer(&mut self, response: UiResponse) {
@@ -2499,6 +2539,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.finish_compaction();
         self.persist_current_goal();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh)
@@ -2987,6 +3028,7 @@ impl ReopenSteps for RealKernel {
 impl Drop for RealKernel {
     fn drop(&mut self) {
         self.release_login();
+        self.stop_compaction();
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
@@ -3235,7 +3277,7 @@ impl RealKernel {
                     None => Vec::new(),
                 }))
             }
-            Call::Compact => self.compact().map(Reply::Compact),
+            Call::Compact => self.start_compact().map(|()| Reply::Done),
             Call::Retry => {
                 if self.is_unbound() {
                     return Err(KernelError {
@@ -3333,6 +3375,7 @@ impl RealKernel {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
                 self.join_interview();
+                self.stop_compaction();
                 self.persist_current_goal();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_with_prepared(fresh)?;
@@ -3885,14 +3928,22 @@ impl RealKernel {
         }
     }
 
-    fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
-        use super::CompactOutcome;
+    fn start_compact(&mut self) -> Result<(), KernelError> {
         if self.is_unbound() {
             return Err(KernelError {
                 status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
                 detail: self.unbound_refusal().to_string(),
             });
         }
+        if self.is_running() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_BUSY,
+                detail: status_name(raw::METASK_AGENTCORE_STATUS_BUSY),
+            });
+        }
+        self.join_worker();
+        self.join_interview();
+        self.finish_compaction();
         let call = self
             .api
             .session_control()
@@ -3906,28 +3957,91 @@ impl RealKernel {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| value["conversation"]["message_count"].as_u64())
             .unwrap_or(0);
-        let mut result: raw::metask_agentcore_compact_result_v1 = unsafe { std::mem::zeroed() };
-        result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
-        let mut error = self.api.owned_buffer();
         let compact_id = self.next_run;
         self.next_run += 1;
-        let status = unsafe { call(self.session, compact_id, &mut result, error.as_mut_ptr()) };
-        check(status, &error)?;
-        self.persisted = true;
-        self.persist_current_goal();
-        Ok(super::CompactReport {
-            outcome: match result.outcome_code {
-                raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
-                raw::METASK_AGENTCORE_COMPACT_DEGRADED => CompactOutcome::Degraded,
-                raw::METASK_AGENTCORE_COMPACT_ABORTED => CompactOutcome::Aborted,
-                _ => CompactOutcome::NoChange,
-            },
-            before_tokens: result.before_context_tokens,
-            after_tokens: result.after_context_tokens,
-            messages,
-            window_tokens: result.window_tokens,
-            threshold: result.manual_compact_threshold,
-        })
+        self.running.store(true, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-compact-{compact_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut result: raw::metask_agentcore_compact_result_v1 =
+                    unsafe { std::mem::zeroed() };
+                result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
+                let mut error = api.0.owned_buffer();
+                let status =
+                    unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
+                let outcome = check(status, &error)
+                    .map(|()| compact_report(&result, messages))
+                    .map_err(|err| err.to_string());
+                let succeeded = outcome.is_ok();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::Compacted(outcome));
+                succeeded
+            });
+        match spawned {
+            Ok(handle) => {
+                self.compaction = Some(Compaction {
+                    id: compact_id,
+                    handle,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail: err.to_string(),
+                })
+            }
+        }
+    }
+
+    fn compaction_active(&self) -> bool {
+        self.compaction
+            .as_ref()
+            .is_some_and(|job| !job.handle.is_finished())
+    }
+
+    fn abort_compaction(&mut self) {
+        let Some(job) = self.compaction.as_ref() else {
+            return;
+        };
+        let Some(abort) = self.api.session_control().abort_compact() else {
+            return;
+        };
+        loop {
+            let mut diagnostic = self.api.owned_buffer();
+            let status = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
+            let not_yet_compacting = status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT
+                || status == raw::METASK_AGENTCORE_STATUS_INVALID_STATE;
+            if !not_yet_compacting || job.handle.is_finished() {
+                return;
+            }
+            std::thread::sleep(COMPACT_ABORT_RETRY);
+        }
+    }
+
+    fn finish_compaction(&mut self) {
+        let Some(job) = self.compaction.take() else {
+            return;
+        };
+        if job.handle.join().unwrap_or(false) {
+            self.persisted = true;
+            self.persist_current_goal();
+        }
+    }
+
+    fn stop_compaction(&mut self) {
+        if self.compaction_active() {
+            self.abort_compaction();
+        }
+        self.finish_compaction();
     }
 
     fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {

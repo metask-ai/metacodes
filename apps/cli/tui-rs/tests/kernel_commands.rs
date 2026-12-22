@@ -116,8 +116,9 @@ fn compact_reports_an_outcome() {
             RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
         kernel.run_input("question").expect("run");
         ended(&mut inbox);
-        match kernel.call(&Call::Compact).expect("compact") {
-            Reply::Compact(report) => {
+        assert_eq!(kernel.call(&Call::Compact), Ok(Reply::Done));
+        match inbox.wait_for(|m| matches!(m, KernelMsg::Compacted(_))) {
+            KernelMsg::Compacted(Ok(report)) => {
                 assert!(report.before_tokens > 0, "{report:?}");
                 assert_eq!(report.outcome, CompactOutcome::NoChange, "{report:?}");
                 assert_eq!(report.messages, 2, "{report:?}");

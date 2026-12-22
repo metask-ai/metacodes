@@ -556,14 +556,7 @@ fn a_slash_command_is_never_sent_to_the_model() {
     );
     assert_eq!(texts(&d, CellKind::User), vec!["q", "/permissions"]);
     d.advance(2);
-    assert_eq!(
-        d.kernel.inputs,
-        vec!["q".to_string(), "look at the tests".to_string()]
-    );
     assert_eq!(session_calls(&d), vec![Call::Compact]);
-    assert_eq!(queued(&d), vec!["then tidy up"]);
-    assert!(!d.state.is_generating());
-    d.event(Event::Tick);
     assert!(d.state.queued.is_empty());
     assert_eq!(
         d.kernel.inputs,
@@ -601,12 +594,18 @@ fn a_waiting_message_stays_put_while_a_dialog_is_open() {
     assert!(d.state.help_dialog.is_none());
     assert!(d.state.is_generating());
     d.kernel.compact_report = Some(CompactReport::default());
+    d.kernel.compact_held = true;
     send(&mut d, "/compact");
     send(&mut d, "and again");
     d.advance(2);
     assert_eq!(session_calls(&d), vec![Call::Compact]);
+    assert!(d.state.is_compacting());
     assert_eq!(queued(&d), vec!["and again"]);
     d.state.help_dialog = Some(metacodes_tui::app::help::HelpDialog::new(0));
+    d.kernel.release_compact();
+    d.event(Event::Tick);
+    assert!(!d.state.is_compacting());
+    assert_eq!(queued(&d), vec!["and again"]);
     d.event(Event::Tick);
     assert_eq!(queued(&d), vec!["and again"]);
     d.state.help_dialog = None;

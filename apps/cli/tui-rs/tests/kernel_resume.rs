@@ -1067,7 +1067,7 @@ fn renaming_the_active_session_while_its_run_is_going_answers_busy() {
         let active = kernel.resume_id().expect("persisted session");
 
         kernel.run_input("slow task").expect("run 2");
-        gate.wait_reached();
+        gate.wait_arrived();
         let refused = kernel
             .call(&Call::RenameSession {
                 session_id: active.clone(),

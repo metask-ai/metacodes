@@ -9,6 +9,7 @@ use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -44,41 +45,53 @@ pub enum Step {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Gate(Arc<(Mutex<GateState>, std::sync::Condvar)>);
+pub struct Gate(Arc<(Mutex<GateState>, Condvar)>);
 
 #[derive(Debug, Default)]
 struct GateState {
-    reached: bool,
+    arrived: bool,
     open: bool,
+    released: bool,
 }
 
 impl Gate {
-    pub fn wait_reached(&self) {
-        let (lock, cvar) = &*self.0;
-        let state = lock.lock().unwrap();
-        let (state, timeout) = cvar
-            .wait_timeout_while(state, TIMEOUT, |s| !s.reached)
-            .unwrap();
-        assert!(
-            state.reached && !timeout.timed_out(),
-            "no request reached the gate"
-        );
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn open(&self) {
-        let (lock, cvar) = &*self.0;
-        lock.lock().unwrap().open = true;
-        cvar.notify_all();
+        let (state, changed) = &*self.0;
+        state.lock().unwrap().open = true;
+        changed.notify_all();
     }
 
-    fn hold(&self) {
-        let (lock, cvar) = &*self.0;
-        let mut state = lock.lock().unwrap();
-        state.reached = true;
-        cvar.notify_all();
-        let _ = cvar
-            .wait_timeout_while(state, TIMEOUT, |s| !s.open)
+    pub fn released(&self) -> bool {
+        self.0.0.lock().unwrap().released
+    }
+
+    pub fn wait_arrived(&self) {
+        let (state, changed) = &*self.0;
+        let guard = state.lock().unwrap();
+        let (_guard, waited) = changed
+            .wait_timeout_while(guard, TIMEOUT, |s| !s.arrived)
             .unwrap();
+        assert!(!waited.timed_out(), "no request reached the gate");
+    }
+
+    fn pass(&self, stop: &AtomicBool) {
+        let (state, changed) = &*self.0;
+        let mut guard = state.lock().unwrap();
+        guard.arrived = true;
+        changed.notify_all();
+        let deadline = Instant::now() + TIMEOUT;
+        while !guard.open && !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+            guard = changed
+                .wait_timeout(guard, Duration::from_millis(20))
+                .unwrap()
+                .0;
+        }
+        guard.released = true;
+        changed.notify_all();
     }
 }
 
@@ -184,7 +197,7 @@ fn serve(
                 *step
             }
             Step::Gated(gate, step) => {
-                gate.hold();
+                gate.pass(&stop);
                 *step
             }
             step => step,
