@@ -11,7 +11,19 @@ export type AgentEvent = Record<string, unknown> & {
   teamwork_snapshot?: TeamworkSnapshot;
   teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
   request_overrides_unsent?: RequestOverridesUnsent;
+  session_title_updated?: SessionTitleUpdated;
 };
+export interface SessionTitleUpdated {
+  session_id: string;
+  title: string;
+  display_label: string;
+  title_source: 'user' | 'auto' | 'guess';
+  usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    cost_usd: number;
+  };
+}
 export interface RequestOverridesUnsent {
   fields: Array<'temperature' | 'top_p' | 'prompt_cache_key' | 'parallel_tool_calls' | 'response_format'>;
   protocol: 'anthropic_messages' | 'openai_chat' | 'openai_responses' | 'gemini_generate_content' | 'bedrock_converse';
@@ -139,6 +151,7 @@ export interface SessionOptions {
   newSessionId?: string;
   initialGoalJson?: string;
   persistTranscript?: boolean;
+  autoTitle?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
@@ -196,6 +209,7 @@ export class Session {
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
+  renameSession(customTitle: string): Record<string, unknown>;
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
   abortTeamworkInterview(runId: string): void;
   listJobs(): Record<string, unknown>;
@@ -220,6 +234,11 @@ export class Runtime {
   session(model: string, options?: SessionOptions): Session;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Record<string, unknown>;
+  listSessions(request: Record<string, unknown>): Record<string, unknown>;
+  resolveSessionId(request: Record<string, unknown>): Record<string, unknown>;
+  renameSession(request: Record<string, unknown>): Record<string, unknown>;
+  setArchived(request: Record<string, unknown>): Record<string, unknown>;
+  migrateSessions(request: Record<string, unknown>): Record<string, unknown>;
   close(): void;
 }
 

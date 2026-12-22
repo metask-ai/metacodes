@@ -54,6 +54,7 @@ comptime {
 pub const Failure = struct {
     status: u32,
     message: []const u8,
+    owned_message: ?[]u8 = null,
     result: ?[]u8 = null,
 };
 

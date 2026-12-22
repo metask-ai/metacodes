@@ -2582,13 +2582,7 @@ test "L2 active project rules fail closed before dispatch on artifact or kernel 
     try cc.util_fs.mkdirParents(session_dir);
     try std.testing.expectError(
         error.ProjectObservationSinkMissing,
-        cc.project_rule_activation.RunGate.load(
-            allocator,
-            session_dir,
-            root,
-            null,
-            null,
-        ),
+        cc.project_rule_activation.RunGate.loadWithOptions(allocator, session_dir, root, null, null, .{}),
     );
 
     const paths = [_][]u8{
@@ -2743,14 +2737,7 @@ test "L2 normal RunControl finish publishes a bound operational observer" {
     // journal deliberately rejects mixed session identities.
     const sid = cc.session_id.SessionId.fromSlice("fedcba9876543210fedcba98").?;
     {
-        const control = try cc.project_rule_activation.RunControl.init(
-            allocator,
-            session_dir,
-            sid,
-            root,
-            null,
-            null,
-        );
+        const control = try cc.project_rule_activation.RunControl.initWithOptions(allocator, session_dir, sid, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = null, .report = null });
         defer control.deinit();
         var probe = Probe{};
         var ctx = cc.tool_context.ToolContext.simple(allocator);
@@ -2808,14 +2795,7 @@ test "L2 normal RunControl finish publishes a bound operational observer" {
     // it, and a lease left publication-pending would close the session.
     {
         var stop = cc.abort.AbortSignal.init();
-        const control = try cc.project_rule_activation.RunControl.init(
-            allocator,
-            session_dir,
-            sid,
-            root,
-            &stop,
-            null,
-        );
+        const control = try cc.project_rule_activation.RunControl.initWithOptions(allocator, session_dir, sid, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = &stop, .report = null });
         defer control.deinit();
         stop.abort(.user_ctrl_c);
         try control.finishRun("aborted");
@@ -2831,14 +2811,7 @@ test "L2 normal RunControl finish publishes a bound operational observer" {
     // active pointer drifts after RunControl admission, finish seals the Run
     // but must keep its lease publication-pending because no observer was
     // published: the next Run is refused even though this owner is gone.
-    const drift_control = try cc.project_rule_activation.RunControl.init(
-        allocator,
-        session_dir,
-        sid,
-        root,
-        null,
-        null,
-    );
+    const drift_control = try cc.project_rule_activation.RunControl.initWithOptions(allocator, session_dir, sid, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = null, .report = null });
     const active_path = try std.fmt.allocPrintSentinel(
         allocator,
         "{s}/{s}",
@@ -2857,14 +2830,7 @@ test "L2 normal RunControl finish publishes a bound operational observer" {
         error.RunPublicationPending,
         cc.tool_observation_journal.Journal.init(session_dir, sid),
     );
-    try std.testing.expectError(error.RunPublicationPending, cc.project_rule_activation.RunControl.init(
-        allocator,
-        session_dir,
-        sid,
-        root,
-        null,
-        null,
-    ));
+    try std.testing.expectError(error.RunPublicationPending, cc.project_rule_activation.RunControl.initWithOptions(allocator, session_dir, sid, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = null, .report = null }));
 }
 
 test "L2 extending an active bundle reattests the prior promotion before mutation" {
@@ -4224,7 +4190,7 @@ test "L2 active project-rules bundle ignores legacy kernel env vars" {
     try paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", checker_hash_z);
     defer paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
     const sid = cc.session_id.SessionId.fromSlice("0123456789abcdef01234567").?;
-    const control = try cc.project_rule_activation.RunControl.init(allocator, session_dir, sid, root, null, null);
+    const control = try cc.project_rule_activation.RunControl.initWithOptions(allocator, session_dir, sid, .{ .project_root = root, .abandoned_run = .record_abandoned, .abort = null, .report = null });
     defer control.deinit();
     try control.finishRun("end_turn");
 }
@@ -5189,6 +5155,7 @@ test "L2 #445 SessionHost project rules: an enforced Session's Runs are gated by
         .base_url = url,
         .permission_mode = .bypass_permissions,
         .workspace = .{ .root = root, .home = root, .state_root = root, .shell = .disabled },
+        .rules_state_root = root,
         .allowed_tools = &.{ "Write", "TeamCreate" },
         .run_journal = .{ .exact_root = lead_dir },
         .run_control = .{ .project_rules = .enforced },

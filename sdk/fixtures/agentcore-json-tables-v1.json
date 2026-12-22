@@ -459,39 +459,91 @@
     ]
   },
   "transcript_list_sessions": {
-    "project_dir": "/home/me/.metacodes/projects/9f2c4e1a0b3d5c7e",
+    "project_dir": "/home/me/.metask/sessions/projects/9f2c4e1a0b3d5c7e",
     "sessions": [
       {
         "session_id": "0196b2c0a1f2000000000001",
+        "display_label": "fix the flaky test",
         "title": "fix the flaky test",
+        "title_guess": "fix the flaky test",
+        "auto_title": "",
+        "custom_title": "",
+        "title_source": "guess",
         "model": "claude-sonnet-4-5",
+        "created_at_ms": 1767225600000,
         "last_modified_ns": 1767225600000000000,
         "message_count": 4,
+        "byte_size": 4096,
+        "archived": false,
         "format_version": 1,
         "writer_product": "metacodes",
+        "creator_product": "metacodes",
         "kernel_version": "0.18.2-dev"
       }
     ]
   },
   "transcript_resolve_session_id": {
     "session_id": "0196b2c0a1f2000000000001",
+    "display_label": "fix the flaky test",
     "title": "fix the flaky test",
+    "title_guess": "fix the flaky test",
+    "auto_title": "",
+    "custom_title": "",
+    "title_source": "guess",
     "model": "claude-sonnet-4-5",
+    "created_at_ms": 1767225600000,
     "last_modified_ns": 1767225600000000000,
     "message_count": 4,
+    "byte_size": 4096,
+    "archived": false,
     "format_version": 1,
     "writer_product": "metacodes",
+    "creator_product": "metacodes",
     "kernel_version": "0.18.2-dev"
   },
   "transcript_import_session": {
     "session_id": "0196b2c0a1f2000000000002",
+    "display_label": "rename the flag",
     "title": "rename the flag",
+    "title_guess": "rename the flag",
+    "auto_title": "",
+    "custom_title": "",
+    "title_source": "guess",
     "model": "imported:codex",
+    "created_at_ms": 1767225600000,
     "last_modified_ns": 1767225600000000000,
     "message_count": 4,
+    "byte_size": 4096,
+    "archived": false,
     "format_version": 1,
     "writer_product": "metacodes",
+    "creator_product": "metacodes",
     "kernel_version": "0.18.2-dev"
+  },
+  "transcript_rename_session": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "Renamed session",
+    "custom_title": "Renamed session",
+    "auto_title": "",
+    "title_source": "user",
+    "display_label": "Renamed session"
+  },
+  "transcript_set_archived": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "archived": true
+  },
+  "transcript_migrate_sessions": {
+    "migrated": [
+      {
+        "session_id": "0196b2c0a1f2000000000001",
+        "blobs_copied": 3,
+        "bytes_copied": 98304
+      }
+    ],
+    "missing_meta": [],
+    "skipped_locked": [],
+    "unmapped_orphans": [],
+    "failed": []
   },
   "transcript_delete_session": {
     "session_id": "0196b2c0a1f2000000000001",
@@ -794,6 +846,25 @@
     "protocol": "anthropic_messages",
     "message": "Not sent on Anthropic Messages: temperature, response_format."
   },
+  "session_rename_session": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "Renamed session",
+    "custom_title": "Renamed session",
+    "auto_title": "",
+    "title_source": "user",
+    "display_label": "Renamed session"
+  },
+  "session_title_updated": {
+    "session_id": "0196b2c0a1f2000000000001",
+    "title": "Fix Windows Zig test timeout",
+    "display_label": "Fix Windows Zig test timeout",
+    "title_source": "auto",
+    "usage": {
+      "input_tokens": 412,
+      "output_tokens": 18,
+      "cost_usd": 0.00018
+    }
+  },
   "teamwork_snapshot": {
     "run_id": "approved1",
     "state": "approved",
@@ -1042,7 +1113,51 @@
       "session_id"
     ],
     "no_matching_session": [
+      "kind",
+      "query",
+      "total"
+    ],
+    "ambiguous_session": [
+      "kind",
+      "query",
+      "total",
+      "cross_source",
+      "candidates",
+      "truncated_count"
+    ],
+    "no_sessions": [
+      "kind"
+    ],
+    "empty_query": [
+      "kind"
+    ],
+    "conflicting_resolve_request": [
       "query"
+    ],
+    "invalid_scope": [
+      "scope"
+    ],
+    "invalid_match_mode": [
+      "match_mode"
+    ],
+    "invalid_sort": [
+      "sort"
+    ],
+    "invalid_custom_title": [],
+    "invalid_source_state_dir": [
+      "source_state_dir"
+    ],
+    "invalid_session_id": [
+      "session_id"
+    ],
+    "session_not_persisted": [],
+    "transcript_rename_failed": [
+      "session_id",
+      "cause"
+    ],
+    "transcript_archive_failed": [
+      "session_id",
+      "cause"
     ],
     "transcript_unreadable": [
       "session_id",
