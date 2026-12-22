@@ -1580,6 +1580,7 @@ metacodes-core.tool_exec.Slot.name: []const u8
 metacodes-core.tool_exec.Slot.id: []const u8
 metacodes-core.tool_exec.Slot.input: []const u8
 metacodes-core.tool_exec.Slot.admitted_input: ?[]u8 = null
+metacodes-core.tool_exec.Slot.write_binding: tools_mod.WriteBinding = .none
 metacodes-core.tool_exec.Slot.content: ?[]u8 = null
 metacodes-core.tool_exec.Slot.sealed: tool_result.SealedHandles = .{}
 metacodes-core.tool_exec.Slot.is_error: bool = false
@@ -10347,6 +10348,7 @@ metacodes-core.tools.ToolContext.lesson_binding: ?*@import("lesson.zig").Binding
 metacodes-core.tools.ToolContext.kg_projects_dir: []const u8 = ""
 metacodes-core.tools.ToolContext.memdir_abs: []const u8 = ""
 metacodes-core.tools.ToolContext.error_detail: ?*?[]const u8 = null
+metacodes-core.tools.ToolContext.write_binding: WriteBinding = .none
 metacodes-core.tools.ToolContext.pending_request: ?*?PendingRequest = null
 metacodes-core.tools.ToolContext.read_state: ?*ReadState = null
 metacodes-core.tools.ToolContext.lsp: ?*@import("service.zig").Service = null
@@ -10424,6 +10426,12 @@ metacodes-core.tools.ToolContext.requestUiCustom: fn requestUiCustom( self: *con
 metacodes-core.tools.ToolContext.simple: fn simple(allocator: std.mem.Allocator) ToolContext
 metacodes-core.tools.ToolContext.withAbort: fn withAbort(allocator: std.mem.Allocator, abort: *const AbortSignal) ToolContext
 metacodes-core.tools.ToolContext.throwIfAborted: fn throwIfAborted(self: *const ToolContext) error{Aborted}!void
+metacodes-core.tools.WriteBinding: union(enum)
+metacodes-core.tools.WriteBinding.none
+metacodes-core.tools.WriteBinding.unresolvable
+metacodes-core.tools.WriteBinding.path: []const u8
+metacodes-core.tools.WriteBinding.deinit: fn deinit(self: *WriteBinding, allocator: std.mem.Allocator) void
+metacodes-core.tools.WriteBinding.eql: fn eql(a: WriteBinding, b: WriteBinding) bool
 metacodes-core.tools.ToolDispatcher: struct
 metacodes-core.tools.ToolDispatcher.ctx: *const anyopaque
 metacodes-core.tools.ToolDispatcher.unknown_tool_policy: enum { reject, forward_to_client } = .reject
@@ -10849,6 +10857,7 @@ metacodes-core.tool_context.ToolSetExecutionPolicy: struct
 metacodes-core.tool_context.ToolSetExecutionPolicy.definitions: []const ToolDefinition
 metacodes-core.tool_context.ToolSetExecutionPolicy.parent: ?ToolExecutionPolicy = null
 metacodes-core.tool_context.ToolSetExecutionPolicy.executionPolicy: fn executionPolicy(self: *const ToolSetExecutionPolicy) ToolExecutionPolicy
+metacodes-core.tool_context.WriteBinding = metacodes-core.tools.WriteBinding
 metacodes-core.tool_context.ToolContext = metacodes-core.tools.ToolContext
 metacodes-core.tool_file_target: file
 metacodes-core.tool_file_target.Tool: enum
