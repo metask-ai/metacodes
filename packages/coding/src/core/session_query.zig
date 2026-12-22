@@ -226,16 +226,7 @@ fn buildPreparedItems(
         }
 
         for (indices.items) |idx| {
-            const dt = items.items[idx].local_dt;
-            const year_u: u32 = @intCast(@max(0, dt.year));
-            const suffix = if (needs_year and needs_seconds)
-                try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute, dt.second })
-            else if (needs_year)
-                try std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute })
-            else if (needs_seconds)
-                try std.fmt.allocPrint(arena, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute, dt.second })
-            else
-                try std.fmt.allocPrint(arena, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute });
+            const suffix = try formatTimeSuffix(arena, items.items[idx].local_dt, needs_year, needs_seconds);
 
             const base = if (items.items[idx].effective_title.len > 0) items.items[idx].effective_title else untitled_session_label;
             const label = try std.fmt.allocPrint(arena, "{s}" ++ DISPLAY_SEPARATOR ++ "{s}", .{ base, suffix });
@@ -254,6 +245,18 @@ fn buildPreparedItems(
     }
 
     return items.toOwnedSlice(arena);
+}
+
+pub fn formatTimeSuffix(allocator: std.mem.Allocator, dt: LocalDateTime, with_year: bool, with_seconds: bool) error{OutOfMemory}![]u8 {
+    const year_u: u32 = @intCast(@max(0, dt.year));
+    return if (with_year and with_seconds)
+        std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute, dt.second })
+    else if (with_year)
+        std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ year_u, dt.month, dt.day, dt.hour, dt.minute })
+    else if (with_seconds)
+        std.fmt.allocPrint(allocator, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute, dt.second })
+    else
+        std.fmt.allocPrint(allocator, "{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ dt.month, dt.day, dt.hour, dt.minute });
 }
 
 pub fn computeDisplayLabels(
@@ -882,6 +885,30 @@ test "untitled sessions that collide get the untitled label before their time su
         try std.testing.expect(std.mem.startsWith(u8, label.display_label, untitled_session_label ++ DISPLAY_SEPARATOR));
     }
     try std.testing.expect(!std.mem.eql(u8, labels[0].display_label, labels[1].display_label));
+}
+
+test "colliding untitled sessions in the current year are labelled MM-DD HH:MM" {
+    const a = std.testing.allocator;
+    const entries = [_]transcript.SessionListEntry{
+        .{ .id = "000001a25100000000000311", .path = "a", .title = "", .last_modified_ns = 1, .message_count = 1, .model = "m", .created_at_ms = 1797670567000, .creator_product = "metacodes" },
+        .{ .id = "000001a25100000000000312", .path = "b", .title = "", .last_modified_ns = 2, .message_count = 1, .model = "m", .created_at_ms = 1797674167000, .creator_product = "metacodes" },
+    };
+    const labels = try computeDisplayLabels(a, &entries, false, .{ .now_unix_seconds = 1797818400, .fixed_offset_minutes = 0 });
+    defer freeDisplayLabels(a, labels);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 12-19 08:56", labels[0].display_label);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 12-19 09:56", labels[1].display_label);
+}
+
+test "colliding untitled sessions from another year are labelled YYYY-MM-DD HH:MM" {
+    const a = std.testing.allocator;
+    const entries = [_]transcript.SessionListEntry{
+        .{ .id = "000001a25100000000000321", .path = "a", .title = "", .last_modified_ns = 1, .message_count = 1, .model = "m", .created_at_ms = 1767225600000, .creator_product = "metacodes" },
+        .{ .id = "000001a25100000000000322", .path = "b", .title = "", .last_modified_ns = 2, .message_count = 1, .model = "m", .created_at_ms = 1797670567000, .creator_product = "metacodes" },
+    };
+    const labels = try computeDisplayLabels(a, &entries, false, .{ .now_unix_seconds = 1830297600, .fixed_offset_minutes = 0 });
+    defer freeDisplayLabels(a, labels);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 2026-01-01 00:00", labels[0].display_label);
+    try std.testing.expectEqualStrings("(untitled session) \xc2\xb7 2026-12-19 08:56", labels[1].display_label);
 }
 
 test "resume_resolve_vectors.json full suite" {

@@ -38885,22 +38885,29 @@ test "L2 rev 37 an untitled session carries the (untitled session) display_label
     const rename_fn = fixture.api.sessionControl().renameSession().?;
     const active_renamed = try expectProviderOk(&fixture, try sessionJson(&fixture, rename_fn, session.?, "{\"custom_title\":\"\"}"));
     const active_label = active_renamed.get("display_label").?.string;
-    const lead = "(untitled session) \xc2\xb7 ";
-    try std.testing.expectStringStartsWith(active_label, lead);
-    const suffix = active_label[lead.len..];
-    try std.testing.expectEqual(@as(usize, "MM-DD HH:MM".len), suffix.len);
-    for (suffix, 0..) |ch, i| switch (i) {
-        2 => try std.testing.expectEqual(@as(u8, '-'), ch),
-        5 => try std.testing.expectEqual(@as(u8, ' '), ch),
-        8 => try std.testing.expectEqual(@as(u8, ':'), ch),
-        else => try std.testing.expect(std.ascii.isDigit(ch)),
-    };
     const active_id = active_renamed.get("session_id").?.string;
     const relisted = try expectProviderOk(&fixture, try runtimeJson(&fixture, t_api.listSessions(), list_req));
+    const relisted_items = relisted.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), relisted_items.len);
+    const sq = core.session_query;
+    const tc = sq.TimeContext.systemNow();
+    const now_year = sq.localDateTime(tc.now_unix_seconds, tc.offsetMinutesAt(tc.now_unix_seconds)).year;
+    var dts: [2]sq.LocalDateTime = undefined;
+    var active_index: ?usize = null;
     var listed_label: ?[]const u8 = null;
-    for (relisted.get("sessions").?.array.items) |item| {
-        if (std.mem.eql(u8, item.object.get("session_id").?.string, active_id)) listed_label = item.object.get("display_label").?.string;
+    for (relisted_items, 0..) |item, i| {
+        const created_s = @divFloor(item.object.get("created_at_ms").?.integer, 1000);
+        dts[i] = sq.localDateTime(created_s, tc.offsetMinutesAt(created_s));
+        if (std.mem.eql(u8, item.object.get("session_id").?.string, active_id)) {
+            active_index = i;
+            listed_label = item.object.get("display_label").?.string;
+        }
     }
+    const with_year = dts[0].year != now_year or dts[1].year != now_year;
+    const with_seconds = dts[0].year == dts[1].year and dts[0].month == dts[1].month and dts[0].day == dts[1].day and dts[0].hour == dts[1].hour and dts[0].minute == dts[1].minute;
+    const suffix = try sq.formatTimeSuffix(arena, dts[active_index orelse return error.TestUnexpectedResult], with_year, with_seconds);
+    const expected = try std.fmt.allocPrint(arena, "(untitled session) \xc2\xb7 {s}", .{suffix});
+    try std.testing.expectEqualStrings(expected, active_label);
     try std.testing.expectEqualStrings(active_label, listed_label orelse return error.TestUnexpectedResult);
 }
 
