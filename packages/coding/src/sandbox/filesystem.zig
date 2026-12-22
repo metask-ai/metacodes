@@ -198,9 +198,10 @@ pub fn bindTargets(ctx: *const ToolContext, targets: []const Target, gpa: std.me
             else => try gpa.dupe(u8, target.path),
         };
         errdefer gpa.free(absolute);
-        const physical = try resolvePhysical(gpa, absolute, target.follow_final_link);
+        var dangling_link = false;
+        const physical = try resolvePhysicalNoting(gpa, absolute, target.follow_final_link, &dangling_link);
         errdefer if (physical) |resolved| gpa.free(resolved);
-        try bound.append(gpa, .{ .path = absolute, .follow_final_link = target.follow_final_link, .physical = physical });
+        try bound.append(gpa, .{ .path = absolute, .follow_final_link = target.follow_final_link, .physical = physical, .dangling_link = dangling_link });
     }
     return .{ .paths = try bound.toOwnedSlice(gpa) };
 }
@@ -225,6 +226,10 @@ fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []c
 }
 
 fn resolvePhysical(allocator: std.mem.Allocator, absolute: []const u8, follow_final_link: bool) error{OutOfMemory}!?[]u8 {
+    return resolvePhysicalNoting(allocator, absolute, follow_final_link, null);
+}
+
+fn resolvePhysicalNoting(allocator: std.mem.Allocator, absolute: []const u8, follow_final_link: bool, dangling_link: ?*bool) error{OutOfMemory}!?[]u8 {
     const parent = std.fs.path.dirname(absolute);
     const resolve_whole = follow_final_link or parent == null;
     const lookup = if (resolve_whole) absolute else parent.?;
@@ -233,7 +238,11 @@ fn resolvePhysical(allocator: std.mem.Allocator, absolute: []const u8, follow_fi
     defer rule_spec.bound_paths = saved;
     const resolved = switch (try rule_spec.physicalTarget(allocator, lookup)) {
         .resolved => |resolved| resolved,
-        .unresolved, .dangling_link => return null,
+        .unresolved => return null,
+        .dangling_link => {
+            if (dangling_link) |noted| noted.* = true;
+            return null;
+        },
     };
     if (resolve_whole) return resolved;
     defer allocator.free(resolved);

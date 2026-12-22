@@ -539,6 +539,7 @@ pub const BoundPath = struct {
     path: []const u8,
     follow_final_link: bool,
     physical: ?[]const u8,
+    dangling_link: bool = false,
 };
 
 pub threadlocal var bound_paths: []const BoundPath = &.{};
@@ -551,7 +552,7 @@ fn boundTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?Phy
         var have_buf: [std.fs.max_path_bytes]u8 = undefined;
         const have = normalizeLexical(&have_buf, bound.path) orelse continue;
         if (!std.mem.eql(u8, have, want)) continue;
-        const physical = bound.physical orelse return .unresolved;
+        const physical = bound.physical orelse return if (bound.dangling_link) .dangling_link else .unresolved;
         return .{ .resolved = try gpa.dupe(u8, physical) };
     }
     return null;

@@ -424,7 +424,7 @@ pub const WriteBinding = union(enum) {
         if (a == .none or b == .none) return a == .none and b == .none;
         if (a.paths.len != b.paths.len) return false;
         for (a.paths, b.paths) |x, y| {
-            if (x.follow_final_link != y.follow_final_link or !std.mem.eql(u8, x.path, y.path)) return false;
+            if (x.follow_final_link != y.follow_final_link or x.dangling_link != y.dangling_link or !std.mem.eql(u8, x.path, y.path)) return false;
             if ((x.physical == null) != (y.physical == null)) return false;
             if (x.physical) |physical| if (!std.mem.eql(u8, physical, y.physical.?)) return false;
         }

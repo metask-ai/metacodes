@@ -8527,6 +8527,39 @@ test "a write admitted for a workspace path is refused when a directory on that 
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/authorized_keys", .{}));
 }
 
+test "a write admitted through a link whose target does not exist is denied, not asked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const missing = try std.fs.path.join(a, &.{ root, "missing.txt" });
+    defer a.free(missing);
+    try tmp.dir.symLink(io, missing, "ws/ghost.txt", .{});
+    const ghost = try std.fs.path.join(a, &.{ ws, "ghost.txt" });
+    defer a.free(ghost);
+
+    var dummy: u8 = 0;
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    for ([_]@import("metacodes-guard").permission.mode.Mode{ .default, .accept_edits, .bypass_permissions }) |mode| {
+        var pc = permission_mod.createContext(mode, a);
+        pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+        const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
+        const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = ghost, .content = "x" }, .{});
+        defer a.free(input);
+        var slot = try admission.admit(.{ .id = "g", .name = "Write", .input = input }, a);
+        defer slot.deinit(a);
+        try std.testing.expect(slot.decision == .denied);
+        try std.testing.expect(std.mem.indexOf(u8, slot.content.?, "denied by permission rule or permission mode") != null);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing.txt", .{}));
+}
+
 test "a write admitted through a link that points inside the workspace still lands at the link's target" {
     const a = std.testing.allocator;
     const io = std.testing.io;
