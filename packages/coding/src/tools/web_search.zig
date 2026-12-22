@@ -131,8 +131,9 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 const count = countOccurrences(w.content_json, "\"url\"");
                 ctx.reportProgress(.results_received, query, @intCast(count));
             },
+            .thinking, .reasoning_item => |bytes| stream_allocator.free(bytes),
             // 子请求只带 server tool,不会有 client tool_use;usage/done 无需处理。
-            else => {},
+            .tool_use_start, .usage, .done => {},
         }
     }
 

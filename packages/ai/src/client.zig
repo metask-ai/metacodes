@@ -6,6 +6,7 @@ const log = @import("metacodes-base").util.log;
 const http = std.http;
 const types = @import("types.zig");
 const json_mod = @import("json.zig");
+const api_reasoning_item = @import("api/request.zig").reasoning_item;
 const api_stream = @import("api/stream.zig");
 const ResponseStatus = @import("api/http_status.zig").ResponseStatus;
 const no_redirects = @import("api/http_status.zig").no_redirects;
@@ -1241,6 +1242,7 @@ pub const Client = struct {
                 // below must release it instead of leaking the connection.
                 errdefer sr.deinit();
                 sr.image_placeholder_ids = try report.placeholder_ids.toOwnedSlice(client.allocator);
+                sr.request_prefix = report.request_prefix;
                 return sr;
             },
             .full_body => unreachable,
@@ -1957,6 +1959,7 @@ pub const StreamResponse = struct {
     user_query: []const u8 = "",
     /// 序列化时走占位的图像 tool_result id(owned 切片,元素借用),随 StreamHandle 回传给 agent_loop。
     image_placeholder_ids: ?[]const []const u8 = null,
+    request_prefix: ?api_reasoning_item.Digest = null,
     /// 本次流式请求的 request_id，所有下游（stream event、agent loop、工具调用）
     /// 用它把日志串起来。
     id: log.RequestId,
@@ -2103,6 +2106,7 @@ pub const StreamResponse = struct {
             if (self.stream_result.abort_registry != null)
                 self.event_iter.setProgressHook(.{ .ctx = @ptrCast(self), .call = progressThunk, .keepalive = keepaliveThunk });
             if (self.user_query.len > 0) self.event_iter.setUserQuery(self.user_query);
+            if (self.request_prefix) |prefix| self.event_iter.captureSignedThinking(prefix);
             self.iter_initialized = true;
         }
 
@@ -2180,6 +2184,7 @@ pub const StreamResponse = struct {
             .tool_use_start => |tu| StreamEvent{ .tool_use_start = tu },
             .web_search_result => |w| StreamEvent{ .web_search_result = w },
             .web_search_query => |q| StreamEvent{ .web_search_query = q },
+            .reasoning_item => |json| StreamEvent{ .reasoning_item = json },
             .usage => |u| StreamEvent{ .usage = u },
             .done => blk: {
                 self.done = true;

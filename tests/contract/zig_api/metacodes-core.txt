@@ -8604,6 +8604,7 @@ metacodes-core.client.StreamResponse.abort: ?*const AbortSignal = null
 metacodes-core.client.StreamResponse.done: bool = false
 metacodes-core.client.StreamResponse.user_query: []const u8 = ""
 metacodes-core.client.StreamResponse.image_placeholder_ids: ?[]const []const u8 = null
+metacodes-core.client.StreamResponse.request_prefix: ?api_reasoning_item.Digest = null
 metacodes-core.client.StreamResponse.id: log.RequestId
 metacodes-core.client.StreamResponse.http_status: u16 = 0
 metacodes-core.client.StreamResponse.retry_attempt: u32 = 0
@@ -8667,6 +8668,7 @@ metacodes-core.api_stream.Event.thinking_delta: []u8
 metacodes-core.api_stream.Event.tool_use_start: ToolUseResult
 metacodes-core.api_stream.Event.web_search_result: WebSearchResultEvent
 metacodes-core.api_stream.Event.web_search_query: []u8
+metacodes-core.api_stream.Event.reasoning_item: []u8
 metacodes-core.api_stream.Event.usage: UsageDelta
 metacodes-core.api_stream.Event.done: void
 metacodes-core.api_stream.Event.deinit: fn deinit(self: Event, allocator: std.mem.Allocator) void
@@ -8745,6 +8747,15 @@ metacodes-core.api_stream.ProgressHook: struct
 metacodes-core.api_stream.ProgressHook.ctx: *anyopaque
 metacodes-core.api_stream.ProgressHook.call: *const fn (*anyopaque) void
 metacodes-core.api_stream.ProgressHook.keepalive: ?*const fn (*anyopaque) void = null
+metacodes-core.api_stream.reasoning_capture: struct
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails: struct
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.prefix: reasoning_item.Digest
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.arena: std.heap.ArenaAllocator
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.details: std.ArrayList(Detail) = .empty
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.init: fn init(allocator: std.mem.Allocator, prefix: reasoning_item.Digest) ReasoningDetails
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.deinit: fn deinit(self: *ReasoningDetails) void
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.observe: fn observe(self: *ReasoningDetails, delta: []const u8) !void
+metacodes-core.api_stream.reasoning_capture.ReasoningDetails.finish: fn finish(self: *ReasoningDetails) !?[]u8
 metacodes-core.api_stream.EventIterator: struct
 metacodes-core.api_stream.EventIterator.reader: *std.Io.Reader
 metacodes-core.api_stream.EventIterator.abort: ?*const AbortSignal = null
@@ -8764,6 +8775,8 @@ metacodes-core.api_stream.EventIterator.events: SseEventAssembler = .{}
 metacodes-core.api_stream.EventIterator.replay: ?[]const u8 = null
 metacodes-core.api_stream.EventIterator.text_decoder: util_json.FragmentDecoder = .{}
 metacodes-core.api_stream.EventIterator.thinking_decoder: util_json.FragmentDecoder = .{}
+metacodes-core.api_stream.EventIterator.request_prefix: ?reasoning_item.Digest = null
+metacodes-core.api_stream.EventIterator.signed_thinking: ?reasoning_capture.SignedThinking = null
 metacodes-core.api_stream.EventIterator.ws_start_ms: ?i64 = null
 metacodes-core.api_stream.EventIterator.ws_query: std.ArrayList(u8) = .empty
 metacodes-core.api_stream.EventIterator.ws_in_server_tool: bool = false
@@ -8775,6 +8788,7 @@ metacodes-core.api_stream.EventIterator.setCredential: fn setCredential(self: *E
 metacodes-core.api_stream.EventIterator.setUserQuery: fn setUserQuery(self: *EventIterator, q: []const u8) void
 metacodes-core.api_stream.EventIterator.setProgressHook: fn setProgressHook(self: *EventIterator, hook: ProgressHook) void
 metacodes-core.api_stream.EventIterator.deinit: fn deinit(self: *EventIterator, allocator: std.mem.Allocator) void
+metacodes-core.api_stream.EventIterator.captureSignedThinking: fn captureSignedThinking(self: *EventIterator, request_prefix: reasoning_item.Digest) void
 metacodes-core.api_stream.EventIterator.next: fn next(self: *EventIterator, allocator: std.mem.Allocator) !?Event
 metacodes-core.api_http_status: file
 metacodes-core.api_http_status.ResponseStatus: struct

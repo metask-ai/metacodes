@@ -67,6 +67,7 @@ const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const model_context_mod = @import("model_context.zig");
 const RequestProfile = @import("../provider/request_profile.zig").RequestProfile;
 const chatgpt_claims = @import("../provider/chatgpt_claims.zig");
+const reasoning_capture = api_stream.reasoning_capture;
 const reasoning_item = @import("request.zig").reasoning_item;
 const codex_usage = @import("codex_usage.zig");
 const last_error = @import("last_error.zig");
@@ -371,6 +372,8 @@ pub const OpenAIClient = struct {
         while (true) {
             var retry_hint = client_mod.RetryHint{};
             if (self.doStreamWithAuthReplay(body, abort, dialect, content_chunks, placeholder_ids, &retry_hint)) |handle| {
+                const stream: *OpenAIStream = @ptrCast(@alignCast(handle.ctx));
+                if (report.request_prefix) |prefix| stream.reasoning_details = .init(self.allocator, prefix);
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -703,6 +706,7 @@ const OpenAIStream = struct {
     reasoning_keys: std.ArrayList([]u8) = .empty,
     refusal_buf: std.ArrayList(u8) = .empty,
     saw_refusal: bool = false,
+    reasoning_details: ?reasoning_capture.ReasoningDetails = null,
 
     fn handle(self: *OpenAIStream) StreamHandle {
         return .{ .ctx = @ptrCast(self), .image_placeholder_ids = self.image_placeholder_ids, .nextFn = &hNext, .deinitFn = &hDeinit, .stopReasonFn = &hStop, .requestIdFn = &hRid, .serverRequestIdFn = &hServerRid, .httpStatusFn = &hHttpStatus, .retryAttemptFn = &hRetryAttempt, .toolCallStartedFn = &hToolCallStarted };
@@ -773,6 +777,7 @@ const OpenAIStream = struct {
         for (self.reasoning_keys.items) |key| self.allocator.free(key);
         self.reasoning_keys.deinit(self.allocator);
         self.refusal_buf.deinit(self.allocator);
+        if (self.reasoning_details) |*capture| capture.deinit();
         self.line_overflow.deinit(self.allocator);
         self.events.deinit(self.allocator);
     }
@@ -927,6 +932,8 @@ const OpenAIStream = struct {
                     try self.appendRefusal(raw_refusal);
                 }
             }
+
+            if (self.reasoning_details) |*capture| try capture.observe(delta_obj);
 
             // delta.reasoning_content → thinking(DeepSeek/Kimi/Qwen/GLM-5/OpenRouter)。
             // 先于 delta.content 入队:过渡 chunk 同时携带思考收尾与首段正文时保持"先思考后正文"的语义顺序,
@@ -1349,6 +1356,7 @@ const OpenAIStream = struct {
             if (self.usage_reports.finish()) |u| {
                 self.flush_q.append(self.allocator, StreamEvent{ .usage = u }) catch {};
             }
+            try self.queueReasoningDetails();
             if (self.tc_active) self.buildFlush();
             self.flushed = true;
         }
@@ -1359,6 +1367,14 @@ const OpenAIStream = struct {
             return ev;
         }
         return null;
+    }
+
+    fn queueReasoningDetails(self: *OpenAIStream) !void {
+        if (self.last_stop.isAbnormalTerminal()) return;
+        const capture = if (self.reasoning_details) |*details| details else return;
+        const item = try capture.finish() orelse return;
+        errdefer self.allocator.free(item);
+        try self.flush_q.append(self.allocator, .{ .reasoning_item = item });
     }
 
     fn captureTerminalResponsesRefusal(self: *OpenAIStream, data: []const u8) !void {

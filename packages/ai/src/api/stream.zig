@@ -5,6 +5,7 @@ const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
 const error_class = @import("error_class.zig");
 const model_error = @import("model_error.zig");
+const reasoning_item = @import("request.zig").reasoning_item;
 
 /// Maximum accepted SSE line size. Tool input deltas can legitimately be much
 /// larger than the transport reader buffer, but a peer-controlled line must
@@ -823,6 +824,7 @@ pub const Event = union(enum) {
     /// 子请求(web_search.zig)据此 reportProgress(.query_update) 刷新 TUI 第二行
     /// `Searching: <query>`。owned,caller free。
     web_search_query: []u8,
+    reasoning_item: []u8,
     /// 用量统计（来自 message_start 或 message_delta 的 usage 字段）；数值不拥有资源
     usage: UsageDelta,
     /// 结束信号
@@ -841,6 +843,7 @@ pub const Event = union(enum) {
                 allocator.free(w.content_json);
             },
             .web_search_query => |q| allocator.free(q),
+            .reasoning_item => |json| allocator.free(json),
             .usage, .done => {},
         }
     }
@@ -1170,6 +1173,242 @@ pub const ProgressHook = struct {
     keepalive: ?*const fn (*anyopaque) void = null,
 };
 
+pub const reasoning_capture = struct {
+    const SignedThinking = struct {
+        prefix: reasoning_item.Digest,
+        recorder: reasoning_item.AnthropicRecorder,
+        block: Block = .none,
+        text: std.ArrayList(u8) = .empty,
+        signature: std.ArrayList(u8) = .empty,
+
+        const Block = enum { none, thinking, text };
+
+        pub fn init(allocator: std.mem.Allocator, prefix: reasoning_item.Digest) SignedThinking {
+            return .{ .prefix = prefix, .recorder = .init(allocator) };
+        }
+
+        pub fn deinit(self: *SignedThinking) void {
+            const allocator = self.recorder.allocator;
+            self.recorder.deinit();
+            self.text.deinit(allocator);
+            self.signature.deinit(allocator);
+        }
+
+        pub fn blockStart(self: *SignedThinking, data: []const u8) !void {
+            try self.closeBlock();
+            const block = util_json.topLevelObjectField(data, "content_block") orelse return self.recorder.otherBlock();
+            const kind = util_json.topLevelStringField(block, "type") orelse return self.recorder.otherBlock();
+            if (std.mem.eql(u8, kind, "thinking")) {
+                self.block = .thinking;
+                try self.append(&self.text, util_json.topLevelStringField(block, "thinking"));
+                try self.append(&self.signature, util_json.topLevelStringField(block, "signature"));
+            } else if (std.mem.eql(u8, kind, "redacted_thinking")) {
+                const allocator = self.recorder.allocator;
+                const payload = try util_json.unescapeString(util_json.topLevelStringField(block, "data") orelse "", allocator);
+                defer allocator.free(payload);
+                try self.recorder.redactedThinking(payload);
+            } else if (std.mem.eql(u8, kind, "text")) {
+                const opening = util_json.topLevelStringField(block, "text") orelse "";
+                if (opening.len > 0) self.recorder.otherBlock();
+                self.block = .text;
+            } else if (!std.mem.eql(u8, kind, "tool_use")) {
+                self.recorder.otherBlock();
+            }
+        }
+
+        pub fn blockDelta(self: *SignedThinking, data: []const u8) !void {
+            const delta = util_json.topLevelObjectField(data, "delta") orelse return;
+            const kind = util_json.topLevelStringField(delta, "type") orelse "text_delta";
+            switch (self.block) {
+                .none => {},
+                .thinking => if (std.mem.eql(u8, kind, "thinking_delta")) {
+                    try self.append(&self.text, util_json.topLevelStringField(delta, "thinking"));
+                } else if (std.mem.eql(u8, kind, "signature_delta")) {
+                    try self.append(&self.signature, util_json.topLevelStringField(delta, "signature"));
+                },
+                .text => if (std.mem.eql(u8, kind, "text_delta")) {
+                    try self.append(&self.text, util_json.topLevelStringField(delta, "text"));
+                },
+            }
+        }
+
+        pub fn closeBlock(self: *SignedThinking) !void {
+            const allocator = self.recorder.allocator;
+            const block = self.block;
+            self.block = .none;
+            defer {
+                self.text.clearRetainingCapacity();
+                self.signature.clearRetainingCapacity();
+            }
+            if (block == .none) return;
+            const text = try util_json.unescapeString(self.text.items, allocator);
+            defer allocator.free(text);
+            switch (block) {
+                .none => unreachable,
+                .text => try self.recorder.text(text),
+                .thinking => {
+                    const signature = try util_json.unescapeString(self.signature.items, allocator);
+                    defer allocator.free(signature);
+                    try self.recorder.thinking(text, signature);
+                },
+            }
+        }
+
+        pub fn toolUse(self: *SignedThinking, id: []const u8, name: []const u8, input: []const u8) !void {
+            try self.recorder.toolUse(id, name, input);
+        }
+
+        pub fn finish(self: *SignedThinking) !?[]u8 {
+            try self.closeBlock();
+            return self.recorder.finish(self.prefix);
+        }
+
+        fn append(self: *SignedThinking, buffer: *std.ArrayList(u8), raw: ?[]const u8) !void {
+            if (raw) |bytes| try buffer.appendSlice(self.recorder.allocator, bytes);
+        }
+    };
+
+    pub const ReasoningDetails = struct {
+        prefix: reasoning_item.Digest,
+        arena: std.heap.ArenaAllocator,
+        details: std.ArrayList(Detail) = .empty,
+
+        const Kind = enum { text, summary, encrypted, other };
+        const Member = struct { key: []const u8, value: std.ArrayList(u8) };
+        const Detail = struct {
+            kind: Kind,
+            members: std.ArrayList(Member) = .empty,
+
+            fn get(self: *const Detail, key: []const u8) ?*Member {
+                for (self.members.items) |*member| if (std.mem.eql(u8, member.key, key)) return member;
+                return null;
+            }
+
+            fn stringValue(self: *const Detail, key: []const u8) []const u8 {
+                const member = self.get(key) orelse return "";
+                const raw = member.value.items;
+                return if (raw.len >= 2 and raw[0] == '"') raw[1 .. raw.len - 1] else "";
+            }
+        };
+
+        pub fn init(allocator: std.mem.Allocator, prefix: reasoning_item.Digest) ReasoningDetails {
+            return .{ .prefix = prefix, .arena = .init(allocator) };
+        }
+
+        pub fn deinit(self: *ReasoningDetails) void {
+            self.arena.deinit();
+        }
+
+        pub fn observe(self: *ReasoningDetails, delta: []const u8) !void {
+            const list = util_json.topLevelField(delta, "reasoning_details") orelse return;
+            var elements = util_json.arrayElements(list);
+            while (elements.next()) |element| try self.add(element);
+        }
+
+        fn add(self: *ReasoningDetails, element: []const u8) !void {
+            const kind = kindOf(element) orelse return;
+            const detail = self.openDetail(kind, element) orelse blk: {
+                try self.details.append(self.arena.allocator(), .{ .kind = kind });
+                break :blk &self.details.items[self.details.items.len - 1];
+            };
+            var members = util_json.objectMembers(element);
+            while (members.next()) |member| try self.merge(detail, member.key, member.value);
+        }
+
+        fn kindOf(element: []const u8) ?Kind {
+            const name = util_json.topLevelStringField(element, "type") orelse return null;
+            if (std.mem.eql(u8, name, "reasoning.text")) return .text;
+            if (std.mem.eql(u8, name, "reasoning.summary")) return .summary;
+            if (std.mem.eql(u8, name, "reasoning.encrypted")) return .encrypted;
+            return .other;
+        }
+
+        fn openDetail(self: *ReasoningDetails, kind: Kind, element: []const u8) ?*Detail {
+            if (kind != .text and kind != .summary) return null;
+            const index = util_json.topLevelField(element, "index");
+            var i = self.details.items.len;
+            while (i > 0) {
+                i -= 1;
+                const detail = &self.details.items[i];
+                const other = if (detail.get("index")) |member| member.value.items else null;
+                const same_index = index == null or other == null or std.mem.eql(u8, index.?, other.?);
+                if (detail.kind == kind and same_index)
+                    return if (detail.stringValue("signature").len == 0) detail else null;
+                if (index == null or other == null) return null;
+            }
+            return null;
+        }
+
+        fn merge(self: *ReasoningDetails, detail: *Detail, key: []const u8, value: []const u8) !void {
+            const a = self.arena.allocator();
+            const existing = detail.get(key) orelse {
+                var owned: std.ArrayList(u8) = .empty;
+                try owned.appendSlice(a, value);
+                try detail.members.append(a, .{ .key = try a.dupe(u8, key), .value = owned });
+                return;
+            };
+            if (std.mem.eql(u8, existing.value.items, "null")) {
+                existing.value.clearRetainingCapacity();
+                return existing.value.appendSlice(a, value);
+            }
+            const prose = switch (detail.kind) {
+                .text => "text",
+                .summary => "summary",
+                .encrypted, .other => return,
+            };
+            if (std.mem.eql(u8, key, prose)) {
+                if (value.len < 2 or value[0] != '"' or existing.value.items[0] != '"') return;
+                _ = existing.value.pop();
+                return existing.value.appendSlice(a, value[1..]);
+            }
+            if (std.mem.eql(u8, key, "signature") and detail.stringValue("signature").len == 0) {
+                existing.value.clearRetainingCapacity();
+                try existing.value.appendSlice(a, value);
+            }
+        }
+
+        fn replayable(self: *const ReasoningDetails) bool {
+            var signed: usize = 0;
+            var unsigned: usize = 0;
+            var encrypted: usize = 0;
+            for (self.details.items) |*detail| switch (detail.kind) {
+                .text => if (detail.stringValue("signature").len > 0) {
+                    signed += 1;
+                } else {
+                    unsigned += 1;
+                },
+                .encrypted => {
+                    const data = detail.stringValue("data");
+                    if (data.len == 0 or std.mem.eql(u8, data, "[REDACTED]")) return false;
+                    encrypted += 1;
+                },
+                .summary, .other => {},
+            };
+            if (signed > 0 and unsigned > 0) return false;
+            return signed + encrypted > 0;
+        }
+
+        pub fn finish(self: *ReasoningDetails) !?[]u8 {
+            if (!self.replayable()) return null;
+            const a = self.arena.allocator();
+            var out: std.ArrayList(u8) = .empty;
+            try out.append(a, '[');
+            for (self.details.items, 0..) |detail, i| {
+                try out.appendSlice(a, if (i == 0) "{" else ",{");
+                for (detail.members.items, 0..) |member, j| {
+                    try out.appendSlice(a, if (j == 0) "\"" else ",\"");
+                    try out.appendSlice(a, member.key);
+                    try out.appendSlice(a, "\":");
+                    try out.appendSlice(a, member.value.items);
+                }
+                try out.append(a, '}');
+            }
+            try out.append(a, ']');
+            return try reasoning_item.wrapReasoningDetails(self.arena.child_allocator, self.prefix, out.items);
+        }
+    };
+};
+
 pub const EventIterator = struct {
     reader: *std.Io.Reader,
     abort: ?*const AbortSignal = null,
@@ -1216,6 +1455,8 @@ pub const EventIterator = struct {
     replay: ?[]const u8 = null,
     text_decoder: util_json.FragmentDecoder = .{},
     thinking_decoder: util_json.FragmentDecoder = .{},
+    request_prefix: ?reasoning_item.Digest = null,
+    signed_thinking: ?reasoning_capture.SignedThinking = null,
 
     /// web_search per-search 渲染状态(对齐 cc 真实表现:每次搜索两行一组)。
     /// cc 真实输出形如:
@@ -1276,9 +1517,39 @@ pub const EventIterator = struct {
             pt.input_buf.deinit(allocator);
             self.pending_tool = null;
         }
+        if (self.signed_thinking) |*capture| capture.deinit();
+        self.signed_thinking = null;
         self.line_overflow.deinit(allocator);
         self.events.deinit(allocator);
         self.ws_query.deinit(allocator);
+    }
+
+    pub fn captureSignedThinking(self: *EventIterator, request_prefix: reasoning_item.Digest) void {
+        self.request_prefix = request_prefix;
+    }
+
+    fn observeThinking(self: *EventIterator, allocator: std.mem.Allocator, ev_type: SseEventType, data: []const u8) !void {
+        const prefix = self.request_prefix orelse return;
+        if (self.signed_thinking == null) self.signed_thinking = .init(allocator, prefix);
+        const capture = &self.signed_thinking.?;
+        switch (ev_type) {
+            .content_block_start => try capture.blockStart(data),
+            .content_block_delta => try capture.blockDelta(data),
+            .content_block_stop => try capture.closeBlock(),
+            else => {},
+        }
+    }
+
+    fn takeSignedThinking(self: *EventIterator) !?Event {
+        if (!self.finished()) return null;
+        if (self.signed_thinking) |*capture| {
+            const item = if (self.last_stop_reason.isAbnormalTerminal()) null else try capture.finish();
+            capture.deinit();
+            self.signed_thinking = null;
+            self.request_prefix = null;
+            if (item) |json| return Event{ .reasoning_item = json };
+        }
+        return null;
     }
 
     /// UTF-8 安全截断:超过 max 字节则截到 max 内最后一个完整 codepoint + "…"。
@@ -1409,6 +1680,7 @@ pub const EventIterator = struct {
             const ev_type = parseEventType(data);
             self.logDebug("event: {s} payload_len={d} data={s}", .{ @tagName(ev_type), data.len, data });
             if (try self.settleHeldText(allocator, ev_type, data)) |ev| return ev;
+            try self.observeThinking(allocator, ev_type, data);
             switch (ev_type) {
                 .content_block_start => {
                     // 检查是不是 tool_use block
@@ -1500,6 +1772,8 @@ pub const EventIterator = struct {
                             self.logWarn("tool input invalid JSON (emitted anyway, repaired downstream): {s}", .{full_input});
                         };
 
+                        if (self.signed_thinking) |*capture| try capture.toolUse(pt.id, pt.name, full_input);
+
                         const id = pt.id;
                         const name = pt.name;
                         self.logInfo("tool_use complete id={s} name={s} input_bytes={d}", .{ id, name, full_input.len });
@@ -1565,6 +1839,7 @@ pub const EventIterator = struct {
                     if (findTopLevelObjectField(data, "usage")) |usage_obj| {
                         self.usage_reports.merge(parseUsagePatch(usage_obj));
                     }
+                    if (try self.takeSignedThinking()) |ev| return ev;
                     continue;
                 },
                 .message_start => {
@@ -2811,4 +3086,70 @@ test "SSE events: every allocation failure surfaces and frees" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, assembleAll, .{
         "data: {\ndata: \"key\": \"" ++ "z" ** 200 ++ "\",\ndata: \"n\": [1,\ndata: 2]}\n\n",
     });
+}
+
+const TEST_PREFIX: reasoning_item.Digest = @splat('a');
+
+fn captureDetails(allocator: std.mem.Allocator, deltas: []const []const u8) !?[]u8 {
+    var capture = reasoning_capture.ReasoningDetails.init(allocator, TEST_PREFIX);
+    defer capture.deinit();
+    for (deltas) |delta| try capture.observe(delta);
+    return capture.finish();
+}
+
+fn expectDetails(expected: ?[]const u8, deltas: []const []const u8) !void {
+    const item = try captureDetails(std.testing.allocator, deltas) orelse
+        return std.testing.expectEqual(@as(?[]const u8, null), expected);
+    defer std.testing.allocator.free(item);
+    const details = reasoning_item.openRouterDetails(.{ .model = "m", .json = item }, .{ .model = "m", .prefix = TEST_PREFIX }).?;
+    try std.testing.expectEqualStrings(expected orelse return error.TestUnexpectedItem, details);
+}
+
+test "ReasoningDetails merges text fragments by index and lets a signature close the block" {
+    try expectDetails(
+        "[{\"type\":\"reasoning.text\",\"text\":\"one \\uD83D\\uDE00\",\"signature\":\"s1\",\"id\":\"r1\",\"format\":\"anthropic-claude-v1\",\"index\":0,\"x_new\":{\"k\":1}}," ++
+            "{\"type\":\"reasoning.text\",\"text\":\"two\",\"index\":1,\"signature\":\"s2\"}," ++
+            "{\"type\":\"reasoning.text\",\"text\":\"three\",\"signature\":\"s3\",\"index\":1}]",
+        &.{
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"one \\uD83D\",\"signature\":null,\"id\":null,\"format\":\"anthropic-claude-v1\",\"index\":0,\"x_new\":{\"k\":1}}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"\\uDE00\",\"id\":\"r1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"two\",\"index\":1}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"s1\",\"index\":0},{\"type\":\"reasoning.text\",\"signature\":\"s2\",\"index\":1}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"three\",\"signature\":\"s3\",\"index\":1}]}",
+            "{\"content\":\"x\"}",
+        },
+    );
+}
+
+test "ReasoningDetails keeps encrypted entries whole and apart, and merges summary fragments" {
+    try expectDetails(
+        "[{\"type\":\"reasoning.summary\",\"summary\":\"plan it\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"AAA\",\"id\":\"rs_1\",\"index\":0}," ++
+            "{\"type\":\"reasoning.encrypted\",\"data\":\"BBB\",\"id\":\"rs_2\",\"index\":0}]",
+        &.{
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"plan \",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"it\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"AAA\",\"id\":\"rs_1\",\"index\":0}]}",
+            "{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"BBB\",\"id\":\"rs_2\",\"index\":0}]}",
+        },
+    );
+}
+
+test "ReasoningDetails makes no item without state to replay, or with part of it missing" {
+    try expectDetails(null, &.{"{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"plain\",\"signature\":null}]}"});
+    try expectDetails(null, &.{"{\"reasoning_details\":[]}"});
+    try expectDetails(null, &.{"{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"[REDACTED]\"}]}"});
+    try expectDetails(null, &.{"{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"signature\":\"s\",\"index\":0},{\"type\":\"reasoning.text\",\"text\":\"b\",\"index\":1}]}"});
+}
+
+fn captureDetailsUnderPressure(allocator: std.mem.Allocator) !void {
+    const item = try captureDetails(allocator, &.{
+        "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"a\",\"index\":0}]}",
+        "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"b\",\"signature\":\"s\",\"index\":0},{\"type\":\"reasoning.encrypted\",\"data\":\"X\"}]}",
+    });
+    allocator.free(item.?);
+}
+
+test "ReasoningDetails releases everything when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, captureDetailsUnderPressure, .{});
 }
