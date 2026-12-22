@@ -45,6 +45,11 @@ product configuration and credentials with `--sessions-dir <dir>` or
 `config.json`, MCP configuration, `models.toml`, TinyKG (`kg/`), and `memory/`
 stay under the state root.
 
+`METACODES_CONFIG_FILE=<file>` reads and writes that file in place of
+`<state root>/config.json`. As with the other path variables, an empty value
+(`METACODES_CONFIG_FILE=`) is the same as not setting it, and
+`<state root>/config.json` is used.
+
 Side-by-side installs keep separate files. MetaWork keeps its own state
 elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
 resolves the state root, and no `RuntimeSettingsV1.state_dir`, keeps its

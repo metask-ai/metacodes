@@ -13293,6 +13293,7 @@ metacodes-core.mcp_config.LoadInputs.metacode_home: []const u8 = ""
 metacodes-core.mcp_config.LoadInputs.env: Environment
 metacodes-core.mcp_config.LoadInputs.read_file: *const fn (std.mem.Allocator, []const u8) ?[]const u8 = readFileOrNull
 metacodes-core.mcp_config.load: fn load(arena: std.mem.Allocator, inputs: LoadInputs) Error!Resolved
+metacodes-core.mcp_config.openConfigFile: fn openConfigFile(path: [*:0]const u8) @import("platform").fs.Fd
 metacodes-core.mcp_launch: file
 metacodes-core.mcp_launch.Launch: struct
 metacodes-core.mcp_launch.Launch.argv: []const ?[*:0]const u8

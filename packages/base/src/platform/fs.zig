@@ -194,6 +194,19 @@ pub fn openReadShared(path: [*:0]const u8) c_int {
     return open(path, .{ .ACCMODE = .RDONLY }, 0);
 }
 
+pub fn openReadSharedNoFollow(path: [*:0]const u8) c_int {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return -1;
+        if (windowsIsLink(wide)) {
+            setErrno(.LOOP);
+            return -1;
+        }
+        return openReadShared(path);
+    }
+    return open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+}
+
 /// Create or truncate a private spool. Inherited writer handles must allow
 /// Windows to delete the file as soon as its output has been released.
 pub fn createSpoolFile(path: [*:0]const u8) c_int {
@@ -1539,6 +1552,36 @@ test "openReadShared: a reader holding the file does not block renameReplace and
     defer allocator.free(missing);
     try std.testing.expectEqual(@as(c_int, -1), openReadShared(missing.ptr));
     try std.testing.expect(lastErrnoIs(.NOENT));
+}
+
+test "openReadSharedNoFollow: a held reader does not block renameReplace, and a symbolic link is refused" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const root = root_buffer[0..root_len];
+    const target = try std.fmt.allocPrintSentinel(allocator, "{s}/current", .{root}, 0);
+    defer allocator.free(target);
+    const staged = try std.fmt.allocPrintSentinel(allocator, "{s}/current.tmp", .{root}, 0);
+    defer allocator.free(staged);
+
+    try writeWholeFile(target, "old-bytes");
+    const reader = openReadSharedNoFollow(target.ptr);
+    try std.testing.expect(reader >= 0);
+    defer close(reader);
+    try writeWholeFile(staged, "new-bytes");
+    try std.testing.expectEqual(@as(c_int, 0), renameReplace(staged.ptr, target.ptr));
+    var buf: [32]u8 = undefined;
+    const n = read(reader, buf[0..]);
+    try std.testing.expectEqualStrings("old-bytes", buf[0..@intCast(n)]);
+
+    if (is_windows) return;
+    const link = try std.fmt.allocPrintSentinel(allocator, "{s}/link", .{root}, 0);
+    defer allocator.free(link);
+    try tmp.dir.symLink(std.testing.io, target, "link", .{});
+    try std.testing.expectEqual(@as(c_int, -1), openReadSharedNoFollow(link.ptr));
+    try std.testing.expect(lastErrnoIs(.LOOP));
 }
 
 test "tryLockExclusive: one open file holds the lock until it is closed" {

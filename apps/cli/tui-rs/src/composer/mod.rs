@@ -29,6 +29,7 @@ use paste_burst::FlushResult;
 use paste_burst::HeldEnter;
 use paste_burst::NewlineAt;
 use paste_burst::PasteBurst;
+pub(crate) use textarea::TAB_COLUMNS;
 use textarea::TextArea;
 use textarea::TextAreaState;
 
@@ -229,6 +230,10 @@ impl Composer {
 
     pub fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
         self.textarea.cursor_pos_with_state(area, self.state.get())
+    }
+
+    pub fn tab_cells(&self, area: Rect) -> Vec<(u16, u16)> {
+        self.textarea.tab_cells(area, self.state.get())
     }
 
     pub fn flush_burst(&mut self, now: Instant) {
