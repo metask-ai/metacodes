@@ -620,3 +620,44 @@ test "WriteTool keeps writing through a link that points inside the workspace" {
     var made_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("made", try tmp.dir.readFile(io, "ws/sub/made.txt", &made_buf));
 }
+
+test "WriteTool creates files at the root of a drive mapped onto a directory, a trailing dot included" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const process = @import("platform").process;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    const letter = for ("ZYXWVUTSRQPONMLKJ") |candidate| {
+        const probe = [_:0]u8{ candidate, ':', '\\' };
+        if (!pfs.exists(&probe)) break candidate;
+    } else return error.SkipZigTest;
+    const drive = [_:0]u8{ letter, ':' };
+    const mapped = try process.captureStdout(&.{ "subst.exe", &drive, root_z.ptr, null }, a, 10_000, 4096);
+    a.free(mapped.stdout);
+    a.free(mapped.stderr);
+    try std.testing.expectEqual(@as(i32, 0), mapped.exit_code);
+    defer if (process.captureStdout(&.{ "subst.exe", &drive, "/D", null }, a, 10_000, 4096)) |removed| {
+        a.free(removed.stdout);
+        a.free(removed.stderr);
+    } else |_| {};
+
+    const ctx = ToolContext{ .allocator = a };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "at-root.txt", "at-root.txt" },
+        .{ "dotted.txt.", "dotted.txt" },
+    }) |case| {
+        const target = try std.fmt.allocPrint(a, "{s}\\{s}", .{ &drive, case[0] });
+        defer a.free(target);
+        const args = try writeArgsFor(a, target, "x");
+        defer a.free(args);
+        const result = try execute(&ctx, args);
+        defer a.free(result);
+        var got_buf: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, case[1], &got_buf));
+    }
+}

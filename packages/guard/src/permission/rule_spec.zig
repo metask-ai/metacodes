@@ -1783,8 +1783,17 @@ test "deny and ask path rules compare names the way a case-insensitive, normaliz
         try expectRule1558(true, "Write(cafe\u{301}.txt)", &mctx, "Write", "{\"file_path\":\"CAF\u{C9}.txt\"}", mode);
         try expectRule1558(true, "Write(\u{414}\u{43E}\u{43A}/**)", &mctx, "Write", "{\"file_path\":\"\u{434}\u{43E}\u{43A}/a.txt\"}", mode);
         try expectRule1558(true, "Read(~/.ssh/**)", &mctx, "Read", "{\"file_path\":\"~/.\u{17F}sh/id_rsa\"}", mode);
+        try expectRule1558(true, "Write(.env)", &mctx, "Write", "{\"file_path\":\".e\u{200C}nv\"}", mode);
+        try expectRule1558(true, "Write(\u{304C}\u{3063}\u{3053}\u{3046}/**)", &mctx, "Write", "{\"file_path\":\"\u{304B}\u{3099}\u{3063}\u{3053}\u{3046}/a.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{8C48}/**)", &mctx, "Write", "{\"file_path\":\"\u{F900}/a.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{41F}\u{430}\u{43F}\u{43A}\u{430}/**)", &mctx, "Write", "{\"file_path\":\"\u{43F}\u{410}\u{41F}\u{41A}\u{410}/a.txt\"}", mode);
         try expectRule1558(false, "Write(.env)", &mctx, "Write", "{\"file_path\":\".env\u{301}\"}", mode);
         try expectRule1558(false, "Write(secret.txt)", &mctx, "Write", "{\"file_path\":\"s\u{E9}cret.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{673A}\u{5BC6}/**)", &mctx, "Write", "{\"file_path\":\"\u{516C}\u{5F00}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{673A}\u{5BC6}/**)", &mctx, "Write", "{\"file_path\":\"\u{6587}\u{6863}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{516C}\u{5F00}/**)", &mctx, "Write", "{\"file_path\":\"\u{6587}\u{6863}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{41F}\u{430}\u{43F}\u{43A}\u{430}/**)", &mctx, "Write", "{\"file_path\":\"\u{444}\u{430}\u{439}\u{43B}/a.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{673A}\u{5BC6}/**)", &mctx, "Write", "{\"file_path\":\"\u{673A}\u{5BC6}/a.txt\"}", mode);
     }
 }
 

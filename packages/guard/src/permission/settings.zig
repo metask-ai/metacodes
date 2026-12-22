@@ -401,7 +401,7 @@ fn segmentNames(segment: []const u8, name: []const u8) bool {
 fn openedNameMatches(segment: []const u8, name: []const u8) bool {
     const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
     const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
-    return path_fold.eqlFolded(opened, name);
+    return path_fold.namesMayMatch(opened, name);
 }
 
 // ============================================================================
@@ -852,6 +852,8 @@ test "isProtectedSessionPath compares a sessions root the way a normalization-in
     try testing.expect(isProtectedSessionPath("/data/\u{434}\u{43E}\u{43A}/sessions", "/data/\u{414}\u{41E}\u{41A}/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("/data/sessions", "/data/sessions/projects/abcd/0001/meta.j\u{17F}on"));
     try testing.expect(!isProtectedSessionPath("/data/cafe/sessions", "/data/caf\u{E9}x/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/Users/\u{5F20}\u{4E09}/sessions", "/Users/\u{5F20}\u{4E09}/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/Users/\u{5F20}\u{4E09}/sessions", "/Users/\u{674E}\u{56DB}/sessions/projects/abcd/0001/meta.json"));
 }
 
 test "isProtectedSessionPath handles deep paths over 64/128 segments and clamps UNC .. at server/share" {

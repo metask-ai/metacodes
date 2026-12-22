@@ -827,14 +827,21 @@ fn windowsFdFinalPath(fd: Fd, out: []u8) ?[]const u8 {
     return std.mem.span(plain);
 }
 
-fn sameWindowsPath(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        const xs = if (x == '/') '\\' else std.ascii.toLower(x);
-        const ys = if (y == '/') '\\' else std.ascii.toLower(y);
-        if (xs != ys) return false;
+fn sameWindowsPath(opened: []const u8, expected: []const u8) bool {
+    var opened_segments = std.mem.tokenizeAny(u8, opened, "/\\");
+    var expected_segments = std.mem.tokenizeAny(u8, expected, "/\\");
+    while (true) {
+        const got = opened_segments.next();
+        const want = expected_segments.next();
+        if (got == null or want == null) return got == null and want == null;
+        if (!std.ascii.eqlIgnoreCase(got.?, win32SegmentSpelling(want.?))) return false;
     }
-    return true;
+}
+
+fn win32SegmentSpelling(segment: []const u8) []const u8 {
+    if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return segment;
+    const trimmed = std.mem.trimEnd(u8, segment, ". ");
+    return if (trimmed.len == 0) segment else trimmed;
 }
 
 /// `read` 的 error-union 包装:收编 `std.posix.read(fd, buf) catch …` 样板。返回读到字节
@@ -2256,6 +2263,14 @@ test "openWithoutLinks opens a plain path and refuses a link in any component" {
     try std.testing.expectError(error.PathChanged, openWithoutLinks(through_file, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
     var keep_buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "real/target.txt", &keep_buf));
+}
+
+test "sameWindowsPath reads a trailing dot or space the way Win32 opens the name" {
+    try std.testing.expect(sameWindowsPath("C:\\some\\dir\\new.txt", "C:\\some\\dir\\new.txt."));
+    try std.testing.expect(sameWindowsPath("C:\\some\\dir\\new.txt", "c:/some/dir/NEW.TXT . "));
+    try std.testing.expect(sameWindowsPath("\\\\srv\\share\\a.txt", "\\\\srv\\share\\a.txt"));
+    try std.testing.expect(!sameWindowsPath("C:\\some\\dirnew.txt", "C:\\some\\dir\\new.txt"));
+    try std.testing.expect(!sameWindowsPath("C:\\other\\new.txt", "C:\\some\\new.txt"));
 }
 
 test "plainWin32Path gives a verbatim drive or UNC path its plain spelling on every platform" {
