@@ -96,3 +96,39 @@ test "doctor: every path variable set to the empty string reports exactly what i
         try testing.expectEqualStrings(unset.stdout, set_empty.stdout);
     }
 }
+
+test "providers list: an empty METACODES_CONFIG_FILE reads <state root>/config.json, as an unset one does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cli = try cliPath(arena);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "state");
+    try tmp.dir.createDirPath(testing.io, "home");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "state/config.json",
+        .data =
+        \\{"custom_providers": {"house-relay": {
+        \\  "display_name": "House relay",
+        \\  "credential_kinds": ["api_key"],
+        \\  "env_aliases": [{"name": "HOUSE_RELAY_KEY", "kind": "api_key", "canonical": true}],
+        \\  "channels": [{"id": "primary", "base_url": "https://relay.example.com/v1", "protocol": "openai_chat"}],
+        \\  "models": [{"request_model_id": "relay-model", "display_name": "Relay model"}]}}}
+        ,
+    });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const home_env = try std.fmt.allocPrint(arena, "HOME={s}", .{home});
+    const unset = try runCli(arena, cli, root, &.{home_env}, &.{ "--state-dir", state, "providers", "list" });
+    const set_empty = try runCli(arena, cli, root, &.{ home_env, "METACODES_CONFIG_FILE=" }, &.{ "--state-dir", state, "providers", "list" });
+    errdefer std.debug.print("unset:\n{s}{s}\nempty:\n{s}{s}\n", .{ unset.stdout, unset.stderr, set_empty.stdout, set_empty.stderr });
+    try testing.expectEqual(@as(i32, 0), unset.exit_code);
+    try testing.expect(std.mem.indexOf(u8, unset.stdout, "house-relay  House relay") != null);
+    try testing.expectEqual(unset.exit_code, set_empty.exit_code);
+    try testing.expectEqualStrings(unset.stdout, set_empty.stdout);
+}
