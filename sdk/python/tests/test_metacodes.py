@@ -652,6 +652,8 @@ print(json.dumps(requests))
     CALLBACKS_CALL_BACK_DURING = """
 entered = threading.Event()
 noticed = threading.Event()
+returned = threading.Event()
+tool_done = threading.Event()
 box = {"listener": [], "tool": []}
 original_event = metacodes.Session._event
 
@@ -677,11 +679,13 @@ def on_event(event):
         return
     list_jobs(box["listener"])
 
-@metacodes.tool(description="Waits for the closing notice, then lists the jobs.")
+@metacodes.tool(description="Waits until the call that stops it has returned, then lists the jobs.")
 def hold(_arguments):
     entered.set()
     noticed.wait(30)
+    returned.wait(120)
     list_jobs(box["tool"])
+    tool_done.set()
     return "late"
 
 script = [
@@ -696,6 +700,8 @@ with MockProvider(script) as provider:
     session.run("PARENT delegate", max_turns=1)
     assert entered.wait(30)
     %s
+    returned.set()
+    assert tool_done.wait(30)
     noticed_once = noticed.is_set()
     runtime.close()
 print(json.dumps({"noticed": noticed_once, "listener": box["listener"], "tool": box["tool"]}))
@@ -707,7 +713,7 @@ print(json.dumps({"noticed": noticed_once, "listener": box["listener"], "tool": 
         outcome = json.loads(child.stdout.strip().splitlines()[-1])
         self.assertTrue(outcome["noticed"])
         self.assertNotIn("background_host_calls_closing", outcome["listener"])
-        self.assertEqual(outcome["tool"], ["the Session is closing"])
+        self.assertEqual(outcome["tool"], ["the Session is closed"])
 
     def test_stop_background_work_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
         child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.stop_background_work()")
@@ -745,6 +751,92 @@ with MockProvider(script) as provider:
 """)
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"called": True})
+
+    BLOCKED_BACKGROUND_TOOL = """
+entered = threading.Event()
+never = threading.Event()
+
+@metacodes.tool(description="Never returns.")
+def hold(_arguments):
+    entered.set()
+    never.wait(120)
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+provider = MockProvider(script).__enter__()
+runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+session.run("PARENT delegate", max_turns=1)
+assert entered.wait(30)
+"""
+
+    def test_exit_answers_a_blocked_background_host_tool_instead_of_waiting_for_it(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + 'print("exiting", flush=True)\n')
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(child.stdout.strip().splitlines()[-1], "exiting")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
+    def test_a_forked_child_exits_without_touching_the_parents_runtime(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
+import os
+sys.stdout.flush()
+pid = os.fork()
+if pid == 0:
+    sys.exit(0)
+_, status = os.waitpid(pid, 0)
+print(json.dumps({"child": status}), flush=True)
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"child": 0})
+
+    def test_close_waiting_for_a_call_restores_the_session_on_timeout_and_interrupt(self) -> None:
+        for interruption in ("timeout", "interrupt"):
+            with self.subTest(interruption=interruption):
+                self.close_waiting_for_a_call(interruption)
+
+    def close_waiting_for_a_call(self, interruption: str) -> None:
+        entered = threading.Event()
+        go = threading.Event()
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                library = session._lib
+                table = library.api.session_control.contents
+                caller = {}
+
+                def describe(*args):
+                    if threading.current_thread() is caller.get("thread"):
+                        entered.set()
+                        go.wait(30)
+                    return table.describe(*args)
+
+                class Interrupted(threading.Condition):
+                    def wait(self, timeout=None):
+                        raise KeyboardInterrupt
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+                session._lib.api.session_control.contents = mock.Mock(wraps=table, describe=describe)
+                caller["thread"] = threading.Thread(target=session.describe)
+                caller["thread"].start()
+                self.assertTrue(entered.wait(30))
+                if interruption == "timeout":
+                    with self.assertRaises(TimeoutError):
+                        session.close(timeout=0.2)
+                else:
+                    waiting = session._handle_idle
+                    session._handle_idle = Interrupted(session._handle_lock)
+                    with self.assertRaises(KeyboardInterrupt):
+                        session.close()
+                    session._handle_idle = waiting
+                self.assertEqual(session.describe()["last_run_id"], 0)
+                go.set()
+                caller["thread"].join(30)
+                session.close()
+                self.assertFalse(session._handle)
 
     def test_submit_and_abort_on_another_thread_return_before_close_destroys(self) -> None:
         for operation in ("submit", "abort"):

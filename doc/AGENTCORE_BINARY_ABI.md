@@ -4665,11 +4665,13 @@ ignores the notice, but must not call `destroy` or `stop_all` while holding a
 lock that its callbacks take: the notice reaches `on_event` on that thread, and
 the call waits for the job threads whose background Host tools run there, so a
 callback that takes the lock waits for the call that waits for it. The Python
-package keeps the notice from its
-listeners, calls `destroy` and `stop_all` without holding a lock that its other
-methods take, waits for calls already made on the Session before `destroy`, and
-has those methods raise `RuntimeError` once `close()` has begun. The C, Rust and
-Zig SDKs leave callbacks and locking to the Host and change nothing. The notice
+package answers as the Node addon does: it runs a background sub-agent's Host
+tool handler on a thread of its own, answers the pending calls `session
+closing` (or `background jobs stopped`) on the notice and refuses later ones
+with the same text until `destroy` or `stop_all` returns, keeps the notice
+from its listeners, and calls `destroy` and `stop_all` without holding a lock
+that its other methods take. The C, Rust and Zig SDKs leave callbacks and
+locking to the Host and change nothing. The notice
 does not depend on any callback flag and does not go through `poll_events`.
 If the Host's `on_event` returns anything other than `EVENT_CONTINUE` for the
 notice, the cleanup still runs to its end. `stop_all` then returns

@@ -170,18 +170,26 @@ changes. Event tags this package does not know reach `on_event` unchanged.
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
 `break`. A background sub-agent's Host tool call can still be running after its
-Run returned; `close()` waits for that call to return as well, and a Host call
-that never returns keeps it waiting. Such a call, and the Session's `on_event`
-listener, may call back into the Session while `close()` or
-`stop_background_work()` runs; once `close()` has begun those calls raise
-RuntimeError instead of waiting. The package handles AgentCore's
-`background_host_calls_closing` notice itself and does not pass it to
-`on_event`. A call on the Session already made from another thread, such as
-`submit()` or `abort()`, returns before the Session is destroyed.
+Run returned. Its handler runs on a thread of its own, and when `close()` or
+`stop_background_work()` stops the background jobs, the package answers every
+such call still pending with the tool error `session closing` (or
+`background jobs stopped`) instead of waiting for the handler, and answers new
+ones the same way until AgentCore returns, as the Node package does. The
+handler keeps running, and what it returns is dropped. The package handles
+AgentCore's `background_host_calls_closing` notice this way itself and does
+not pass it to `on_event`. A handler or the Session's `on_event` listener may
+call back into the Session meanwhile. While `close()` waits for calls made from
+other threads and while AgentCore destroys the Session, which comes after any
+active run has returned, those calls raise RuntimeError instead of waiting. A
+call already made from another thread, such as `submit()` or `abort()`,
+returns before the Session is destroyed. Neither `close()` nor
+`stop_background_work()` can be called from one of the Session's own
+callbacks.
 
-A Runtime you drop without closing stays alive, with its Sessions, until
-`close()`, so a background sub-agent can still call its Host tools; the
-Runtimes still open when the interpreter exits are closed then.
+A Runtime you drop without closing is never collected: it stays alive, with
+its Sessions, until the interpreter exits, so a background sub-agent can still
+call its Host tools. The Runtimes still open at exit are closed then; a forked
+child process leaves its parent's Runtimes alone.
 
 Abort is cooperative, so a tool or `on_ui_request` that blocks keeps
 `close()` waiting too. An `on_ui_request` waiting for the thread that is
