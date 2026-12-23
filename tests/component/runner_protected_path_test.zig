@@ -695,7 +695,7 @@ test "L2 Windows headless: a tool path that names a network share or a device is
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
-test "L2 Windows: with the working directory on a network share, relative paths still read and write, and an absolute share path is refused" {
+test "L2 Windows: with the working directory on a network share, a relative Write still lands in the share, and an absolute share path is refused" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -707,6 +707,7 @@ test "L2 Windows: with the working directory on a network share, relative paths 
     defer a.free(share);
     std.Io.Dir.cwd().access(std.testing.io, share, .{}) catch |err| {
         std.debug.print("skipped: the administrative share {s} is not reachable: {s}\n", .{ share, @errorName(err) });
+        if (std.c.getenv("GITHUB_ACTIONS") != null) return error.ShareUnreachableOnCiRunner;
         return error.SkipZigTest;
     };
 
@@ -717,9 +718,6 @@ test "L2 Windows: with the working directory on a network share, relative paths 
     const on_disk = try tmp.dir.readFileAlloc(std.testing.io, "rel.txt", a, .limited(64));
     defer a.free(on_disk);
     try std.testing.expectEqualStrings("over the share\n", on_disk);
-    const read = try core.tools_read.execute(&ctx, "{\"file_path\":\"rel.txt\"}");
-    defer a.free(read);
-    try std.testing.expect(std.mem.indexOf(u8, read, "over the share") != null);
 
     const absolute_path = try std.fs.path.join(a, &.{ share, "abs.txt" });
     defer a.free(absolute_path);

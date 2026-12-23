@@ -408,7 +408,7 @@ test "L2 credential read, dynamic evaluator: a sourced environment script with a
     defer env.deinit(a);
     try writeEnvScript(&env);
     const commands = [_][]const u8{
-        "source \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > \"$HOME/build.log\" && cat \"$HOME/build.log\"",
+        ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > \"$HOME/build.log\" && cat \"$HOME/build.log\"",
         ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" | tee \"$HOME/tee.log\"",
         "eval \"$(cat \"$HOME/env.sh\")\" && bash -c \"echo $BUILD_MARK\"",
     };
@@ -435,7 +435,7 @@ test "L2 credential read, dynamic evaluator: a credential command stored in a va
     var env = try FakeEnv.init(a);
     defer env.deinit(a);
     try writeEnvScript(&env);
-    var got = try runBash(a, "X=\"security find-generic-password -s example -w\"; source \"$HOME/env.sh\"; eval \"$X\"", .bypass_permissions);
+    var got = try runBash(a, "X=\"security find-generic-password -s example -w\"; . \"$HOME/env.sh\"; eval \"$X\"", .bypass_permissions);
     defer got.deinit(a);
     try expectNote(got.result, 0);
     try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
@@ -476,7 +476,7 @@ test "L2 credential read, dynamic evaluator: a Monitor that sources an environme
     defer jobs.deinit();
     var ctx = cc.tool_context.ToolContext.simple(a);
     ctx.jobs = &jobs;
-    const started = try cc.tools_monitor.execute(&ctx, "{\"command\":\"source \\\"$HOME/env.sh\\\" && echo \\\"$BUILD_MARK\\\"\",\"description\":\"watch\"}");
+    const started = try cc.tools_monitor.execute(&ctx, "{\"command\":\". \\\"$HOME/env.sh\\\" && echo \\\"$BUILD_MARK\\\"\",\"description\":\"watch\"}");
     defer a.free(started);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
     defer parsed.deinit();
@@ -581,7 +581,7 @@ test "L2 credential read, dynamic evaluator: headless -p with a dynamic source o
     };
 
     const full_calls = [_]HeadlessCall{
-        .{ .id = "tu_source_log", .command = "source \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > build.log" },
+        .{ .id = "tu_source_log", .command = ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > build.log" },
         .{ .id = "tu_eval_tee", .command = "eval \"$(cat \"$HOME/env.sh\")\" && echo \"$BUILD_MARK\" | tee tee.log" },
         .{ .id = "tu_keychain_file", .command = "X=\"security find-generic-password -s example -w\"; eval \"$X\" > pw.txt" },
     };

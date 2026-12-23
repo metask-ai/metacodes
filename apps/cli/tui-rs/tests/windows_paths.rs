@@ -709,6 +709,11 @@ end
             .unwrap_or(0);
         let root = PathBuf::from(format!("{drive}\\工作-{}-{stamp}", std::process::id()));
         if let Err(err) = std::fs::create_dir(&root) {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "cannot create {} on the CI runner: {err}",
+                root.display()
+            );
             eprintln!("skipped: cannot create {}: {err}", root.display());
             return;
         }
