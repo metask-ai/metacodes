@@ -2998,6 +2998,10 @@ impl Drop for SiteUrlGuard {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the kernel reads METASK_SITE_URL through the CRT copy of the environment, so on Windows this sign-in reaches the real Metask site"
+)]
 fn metask_login_completes_every_offered_level_against_linked_kernel() {
     use metacodes_tui::app::metask::parse_models;
     use metacodes_tui::app::model_picker::control_slots;
