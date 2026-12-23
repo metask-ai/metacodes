@@ -1745,7 +1745,7 @@ const ToolAdmission = struct {
                 return dslot;
             }
         };
-        if (try @import("../tools/file_target.zig").unsupportedPathRefusal(allocator, canonical_name, eff_input)) |content| return .{
+        if (try @import("../tools/unsupported_path.zig").refusal(allocator, canonical_name, eff_input)) |content| return .{
             .decision = .denied,
             .name = tu.name,
             .id = tu.id,

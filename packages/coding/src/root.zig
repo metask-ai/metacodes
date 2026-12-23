@@ -256,6 +256,7 @@ pub const tools = struct {
     pub const edit = @import("tools/edit.zig");
     pub const execute_code = @import("tools/execute_code.zig");
     pub const file_target = @import("tools/file_target.zig");
+    pub const unsupported_path = @import("tools/unsupported_path.zig");
     pub const find_symbol = @import("tools/find_symbol.zig");
     pub const glob = @import("tools/glob.zig");
     pub const grep = @import("tools/grep.zig");
