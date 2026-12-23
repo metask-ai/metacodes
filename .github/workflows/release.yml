@@ -785,7 +785,7 @@ jobs:
           name: npm-packages
           path: ${{ runner.temp }}/npm/*
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ needs.release-source.outputs.product == 'all' && 7 || 90 }}
           compression-level: 0
 
   publish:
@@ -864,6 +864,9 @@ jobs:
         run: python3 scripts/agentcore_release.py fetch-published-sums --out "$RUNNER_TEMP/published" --skip "$RELEASE_REF"
       - name: The deliverables are one consistent release
         run: python3 scripts/agentcore_release.py verify-dist --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
+      - name: The verified Node packages ship through npm only
+        if: env.RELEASE_PRODUCT == 'agentcore'
+        run: rm "$RUNNER_TEMP"/dist/metacodes-node-*
       - name: SHA256SUMS over every archive
         run: python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
       - name: CDN bundle for the owner's publish command
