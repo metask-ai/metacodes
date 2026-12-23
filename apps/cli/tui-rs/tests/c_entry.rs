@@ -44,6 +44,34 @@ impl Drop for EnvRestore {
     }
 }
 
+struct TempHome {
+    _restore: EnvRestore,
+    dir: tempfile::TempDir,
+}
+
+impl TempHome {
+    fn enter() -> Self {
+        let restore = EnvRestore::capture(&["HOME", "METACODES_HOME"]);
+        let dir = tempfile::tempdir().expect("temp home");
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("METACODES_HOME", dir.path().join(".metacodes"));
+        }
+        Self {
+            _restore: restore,
+            dir,
+        }
+    }
+
+    fn assert_untouched(&self) {
+        let entries: Vec<_> = std::fs::read_dir(self.dir.path())
+            .expect("read temp home")
+            .map(|entry| entry.expect("temp home entry").file_name())
+            .collect();
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+}
+
 extern "C" fn panic_with_static_str() -> c_int {
     catch_boundary(|| panic!("static payload boom"))
 }
@@ -190,15 +218,23 @@ fn c_entry_launch_options_layout_starts_with_struct_size() {
     );
 }
 
+fn assert_rejected(options: *const MetacodesTuiLaunchOptions, reason: &str) {
+    let decoded = unsafe { decode_launch_options(options) };
+    assert_eq!(decoded.err().as_deref(), Some(reason));
+    let entry: unsafe extern "C" fn(*const MetacodesTuiLaunchOptions) -> c_int = metacodes_tui_main;
+    assert_eq!(unsafe { entry(options) }, 2);
+}
+
 #[test]
 fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
-    let entry: unsafe extern "C" fn(*const MetacodesTuiLaunchOptions) -> c_int = metacodes_tui_main;
-    assert_eq!(unsafe { entry(std::ptr::null()) }, 2);
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = TempHome::enter();
+    assert_rejected(std::ptr::null(), "null launch options pointer");
 
     let buf =
         [0u8; size_of::<MetacodesTuiLaunchOptions>() + align_of::<MetacodesTuiLaunchOptions>()];
     let unaligned = unsafe { buf.as_ptr().add(1) } as *const MetacodesTuiLaunchOptions;
-    assert_eq!(unsafe { entry(unaligned) }, 2);
+    assert_rejected(unaligned, "unaligned launch options pointer");
 
     for bad_size in [
         0usize,
@@ -207,44 +243,53 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
     ] {
         let mut opts = MetacodesTuiLaunchOptions::empty();
         opts.struct_size = bad_size;
-        assert_eq!(unsafe { entry(&opts) }, 2);
+        assert_rejected(&opts, &format!("unexpected launch options size {bad_size}"));
     }
 
     let mut reserved = MetacodesTuiLaunchOptions::empty();
     reserved._reserved[0] = 1;
-    assert_eq!(unsafe { entry(&reserved) }, 2);
+    assert_rejected(&reserved, "non-zero reserved bytes in launch options");
 
     let mut bad_invoked_flag = MetacodesTuiLaunchOptions::empty();
     bad_invoked_flag.has_invoked_command = 2;
-    assert_eq!(unsafe { entry(&bad_invoked_flag) }, 2);
+    assert_rejected(
+        &bad_invoked_flag,
+        "invalid flag value for has_invoked_command",
+    );
 
     let mut bad_newline_flag = MetacodesTuiLaunchOptions::empty();
     bad_newline_flag.has_newline = 2;
-    assert_eq!(unsafe { entry(&bad_newline_flag) }, 2);
+    assert_rejected(&bad_newline_flag, "invalid flag value for has_newline");
 
     let mut bad_recovered_flag = MetacodesTuiLaunchOptions::empty();
     bad_recovered_flag.has_recovered_state = 2;
-    assert_eq!(unsafe { entry(&bad_recovered_flag) }, 2);
+    assert_rejected(
+        &bad_recovered_flag,
+        "invalid flag value for has_recovered_state",
+    );
 
     let mut bad_sessions_root_flag = MetacodesTuiLaunchOptions::empty();
     bad_sessions_root_flag.has_sessions_root = 2;
-    assert_eq!(unsafe { entry(&bad_sessions_root_flag) }, 2);
+    assert_rejected(
+        &bad_sessions_root_flag,
+        "invalid flag value for has_sessions_root",
+    );
 
     let mut null_args = MetacodesTuiLaunchOptions::empty();
     null_args.args_len = 1;
-    assert_eq!(unsafe { entry(&null_args) }, 2);
+    assert_rejected(&null_args, "null args pointer with non-zero args length");
 
     let raw_slice_buf = [0u8; size_of::<MetacodesTuiSlice>() + align_of::<MetacodesTuiSlice>()];
     let mut unaligned_args = MetacodesTuiLaunchOptions::empty();
     unaligned_args.args_ptr = unsafe { raw_slice_buf.as_ptr().add(1) } as *const MetacodesTuiSlice;
     unaligned_args.args_len = 1;
-    assert_eq!(unsafe { entry(&unaligned_args) }, 2);
+    assert_rejected(&unaligned_args, "unaligned args pointer");
 
     let sentinel = MetacodesTuiSlice::EMPTY;
     let mut overflow_args = MetacodesTuiLaunchOptions::empty();
     overflow_args.args_ptr = &sentinel;
     overflow_args.args_len = usize::MAX;
-    assert_eq!(unsafe { entry(&overflow_args) }, 2);
+    assert_rejected(&overflow_args, "args length overflow");
 
     let null_item = [MetacodesTuiSlice {
         ptr: std::ptr::null(),
@@ -253,7 +298,7 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
     let mut null_arg_item = MetacodesTuiLaunchOptions::empty();
     null_arg_item.args_ptr = null_item.as_ptr();
     null_arg_item.args_len = null_item.len();
-    assert_eq!(unsafe { entry(&null_arg_item) }, 2);
+    assert_rejected(&null_arg_item, "null pointer for args[0]");
 
     let byte = *b"a";
     let huge_item = [MetacodesTuiSlice {
@@ -263,40 +308,43 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
     let mut huge_arg_item = MetacodesTuiLaunchOptions::empty();
     huge_arg_item.args_ptr = huge_item.as_ptr();
     huge_arg_item.args_len = huge_item.len();
-    assert_eq!(unsafe { entry(&huge_arg_item) }, 2);
+    assert_rejected(&huge_arg_item, "length overflow for args[0]");
 
     let bad_utf8: &[u8] = &[0xff, 0xfe];
     let bad_arg = [MetacodesTuiSlice::from_bytes(bad_utf8)];
     let mut opts_bad_arg = MetacodesTuiLaunchOptions::empty();
     opts_bad_arg.args_ptr = bad_arg.as_ptr();
     opts_bad_arg.args_len = bad_arg.len();
-    assert_eq!(unsafe { entry(&opts_bad_arg) }, 2);
+    assert_rejected(&opts_bad_arg, "invalid UTF-8 for args[0]");
 
     let mut opts_bad_invoked = MetacodesTuiLaunchOptions::empty();
     opts_bad_invoked.has_invoked_command = 1;
     opts_bad_invoked.invoked_command = MetacodesTuiSlice::from_bytes(bad_utf8);
-    assert_eq!(unsafe { entry(&opts_bad_invoked) }, 2);
+    assert_rejected(&opts_bad_invoked, "invalid UTF-8 for invoked_command");
 
     let mut opts_bad_newline = MetacodesTuiLaunchOptions::empty();
     opts_bad_newline.has_newline = 1;
     opts_bad_newline.newline = MetacodesTuiSlice::from_bytes(bad_utf8);
-    assert_eq!(unsafe { entry(&opts_bad_newline) }, 2);
+    assert_rejected(&opts_bad_newline, "invalid UTF-8 for newline");
 
     let mut opts_bad_recovered = MetacodesTuiLaunchOptions::empty();
     opts_bad_recovered.has_recovered_state = 1;
     opts_bad_recovered.recovered_state = MetacodesTuiSlice::from_bytes(bad_utf8);
-    assert_eq!(unsafe { entry(&opts_bad_recovered) }, 2);
+    assert_rejected(&opts_bad_recovered, "invalid UTF-8 for recovered_state");
 
     let mut opts_bad_sessions_root = MetacodesTuiLaunchOptions::empty();
     opts_bad_sessions_root.has_sessions_root = 1;
     opts_bad_sessions_root.sessions_root = MetacodesTuiSlice::from_bytes(bad_utf8);
-    assert_eq!(unsafe { entry(&opts_bad_sessions_root) }, 2);
+    assert_rejected(&opts_bad_sessions_root, "invalid UTF-8 for sessions_root");
 
-    for invalid_newline in [&b""[..], &b"bogus"[..], &b"ctrl-j:unknown"[..]] {
+    for invalid_newline in ["", "bogus", "ctrl-k:tmux"] {
         let mut opts_invalid_newline = MetacodesTuiLaunchOptions::empty();
         opts_invalid_newline.has_newline = 1;
-        opts_invalid_newline.newline = MetacodesTuiSlice::from_bytes(invalid_newline);
-        assert_eq!(unsafe { entry(&opts_invalid_newline) }, 2);
+        opts_invalid_newline.newline = MetacodesTuiSlice::from_bytes(invalid_newline.as_bytes());
+        assert_rejected(
+            &opts_invalid_newline,
+            &format!("invalid value '{invalid_newline}' for newline"),
+        );
     }
 
     let sample = b"x";
@@ -315,23 +363,24 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
         let mut bad_invoked = MetacodesTuiLaunchOptions::empty();
         bad_invoked.has_invoked_command = 0;
         bad_invoked.invoked_command = slice;
-        assert_eq!(unsafe { entry(&bad_invoked) }, 2);
+        assert_rejected(&bad_invoked, "non-empty slice for disabled invoked_command");
 
         let mut bad_nl = MetacodesTuiLaunchOptions::empty();
         bad_nl.has_newline = 0;
         bad_nl.newline = slice;
-        assert_eq!(unsafe { entry(&bad_nl) }, 2);
+        assert_rejected(&bad_nl, "non-empty slice for disabled newline");
 
         let mut bad_rec = MetacodesTuiLaunchOptions::empty();
         bad_rec.has_recovered_state = 0;
         bad_rec.recovered_state = slice;
-        assert_eq!(unsafe { entry(&bad_rec) }, 2);
+        assert_rejected(&bad_rec, "non-empty slice for disabled recovered_state");
 
         let mut bad_root = MetacodesTuiLaunchOptions::empty();
         bad_root.has_sessions_root = 0;
         bad_root.sessions_root = slice;
-        assert_eq!(unsafe { entry(&bad_root) }, 2);
+        assert_rejected(&bad_root, "non-empty slice for disabled sessions_root");
     }
+    home.assert_untouched();
 }
 
 #[test]
@@ -366,6 +415,14 @@ fn c_entry_decodes_struct_handoff_fields_without_reading_env() {
     assert_eq!(decided.sessions_root.as_deref(), Some("/home/u/.metacodes"));
     opts.has_sessions_root = 0;
     opts.sessions_root = MetacodesTuiSlice::EMPTY;
+
+    opts.newline = MetacodesTuiSlice::from_bytes(b"ctrl-j:unknown");
+    let (_, unknown_reason) =
+        unsafe { decode_launch_options(&opts) }.expect("decode unknown reason");
+    assert_eq!(
+        unknown_reason.newline,
+        Some(Newline::Fallback(Fallback::CtrlJ, None))
+    );
 
     opts.has_invoked_command = 0;
     opts.invoked_command = MetacodesTuiSlice::EMPTY;
@@ -405,6 +462,7 @@ fn c_entry_does_not_remove_handoff_env_vars_when_called_with_struct_options() {
         RECOVERED_ENV,
         SESSIONS_ROOT_ENV,
     ]);
+    let home = TempHome::enter();
 
     unsafe {
         std::env::set_var(INVOKED_COMMAND_ENV, "env-cmd");
@@ -453,6 +511,7 @@ fn c_entry_does_not_remove_handoff_env_vars_when_called_with_struct_options() {
         std::env::var(SESSIONS_ROOT_ENV).ok().as_deref(),
         Some("env-sessions")
     );
+    home.assert_untouched();
 }
 
 #[test]
