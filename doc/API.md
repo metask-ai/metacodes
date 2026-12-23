@@ -2390,6 +2390,12 @@ the file in one warning: a startup notice in the Rust TUI, a line on stderr
 for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
 
+Rules in the older `permission_rules` array of that `config.json` are enforced by
+`-p` and not by the Rust TUI. When the array holds a `deny` or `ask` rule that
+`-p` would load, the TUI says so in one warning at startup, on stderr in line
+mode, and `/permissions` marks each rule `not enforced here`
+([rewriting them](LOCAL_CONFIG.md#permission_rules-in-configjson)).
+
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare case-insensitively, so `.ENV`,
 `.git\config` and `.GIT/config` are `.env` and `.git/config`. Names compare

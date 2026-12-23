@@ -778,6 +778,57 @@ The Rust TUI picks dark or light colors from the terminal background.
 without colors. A `theme` key at the top level of `config.json` is ignored
 with one startup notice that names the file.
 
+## `permission_rules` in `config.json`
+
+`permission_rules` is an older rule format. `metacodes -p` enforces it, but the
+interactive interface, full-screen or line by line, does not: when the array
+holds a `deny` or `ask` rule, the start says so in one warning, and
+`/permissions` marks every rule in it, `allow` included, `not enforced here`.
+`--web` and `serve` widen an old `deny` or `ask` rule to its whole tool.
+
+Rules under `permissions` in a settings file work everywhere. `config.json`
+applies to every project, so its rules belong in `~/.claude/settings.json`. This:
+
+```json
+{"permission_rules": [
+  {"match": {"tool": "Bash", "command_prefix": "rm "}, "decision": "deny"},
+  {"match": {"tool": "Write", "path_glob": "/etc/**"}, "decision": "deny"},
+  {"match": {"tool": "Write", "path_glob": "secrets/**"}, "decision": "ask"},
+  {"match": {"tool": "WebFetch"}, "decision": "ask"}
+]}
+```
+
+becomes:
+
+```json
+{"permissions": {
+  "deny": ["Bash(rm *)", "Write(//etc/**)", "Edit(//etc/**)"],
+  "ask": ["Write(secrets/**)", "Edit(secrets/**)", "WebFetch"]
+}}
+```
+
+Then delete `permission_rules` from `config.json`. Check each rule instead of
+copying it, because the two formats differ:
+
+- **Order.** The first old rule in the array that matches decides. The order of
+  the new rules does not matter: `deny` comes before `ask`, and `ask` before
+  `allow`. An old `allow` for `git push origin docs` ahead of a `deny` for
+  `git push` was an exception; as new rules, the `deny` wins and the exception is
+  lost, so write a narrower `deny`. (`metacodes -p` still looks at `allow` before
+  `ask`.)
+- **Commands.** `Bash(rm *)` matches `rm` alone or followed by a space, and
+  `Bash(git push*)` anything that starts with `git push`. A new rule is compared
+  with each command of a compound line, so an old prefix that spans `|`, `&&` or
+  `;` needs one rule per command.
+- **Paths.** An old `path_glob` is compared with the path as the call wrote it:
+  `secrets/**` misses the same file written as an absolute path, and `./src/**`
+  never matches. A new path has a base: `//etc/**` is `/etc` on the disk,
+  `/src/**` is `src` in the project, `src/**` is `src` in the working directory,
+  and `~/notes/**` is in the home directory. On Windows, write
+  `Write(//C:/secrets/**)`. `?` is a wildcard in the old form only.
+- **Tools.** A rule for `Write` does not cover `Edit`, so the example names both.
+  Only `Read`, `Write` and `Edit` take a path in the new form.
+
 ## Checking it
 
 `metacodes doctor` reports the file's path, whether it was read, which names
