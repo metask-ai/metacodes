@@ -246,9 +246,9 @@ const max_parallel_requests = 8;
 const request_tasks = 2;
 const connect_tasks = 2;
 const connected_addresses = 8;
-pub const async_floor: usize = max_parallel_requests * (request_tasks + connect_tasks + connected_addresses);
+const async_floor: usize = max_parallel_requests * (request_tasks + connect_tasks + connected_addresses);
 
-pub fn providerIo(gpa: std.mem.Allocator, options: std.Io.Threaded.InitOptions) std.Io.Threaded {
+fn providerIo(gpa: std.mem.Allocator, options: std.Io.Threaded.InitOptions) std.Io.Threaded {
     var threaded = @import("platform").signal.threadedIo(gpa, options);
     threaded.async_limit = threaded.async_limit.max(.limited(async_floor));
     return threaded;
@@ -1084,7 +1084,7 @@ const SilentFirstRequest = struct {
         var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = self.io };
         defer client.deinit();
         var url_buffer: [64]u8 = undefined;
-        const uri = try std.Uri.parse(try std.fmt.bufPrint(&url_buffer, "http://silent-first.test:{d}/v1/messages", .{self.port}));
+        const uri = try std.Uri.parse(try std.fmt.bufPrint(&url_buffer, "http://silent-first.localhost:{d}/v1/messages", .{self.port}));
         const started = util_time.nowMs();
         var request = try http_connection.openRequest(&client, .GET, uri, .{}, &self.abort);
         const elapsed = util_time.nowMs() - started;
