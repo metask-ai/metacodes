@@ -2608,6 +2608,10 @@ fn runCounted(
     // the Run's count. The per-request allowance is counted per turn below.
     var stream_turn_retries: u8 = 0;
     var requirement_ledger_state = requirement_ledger_mod.State{};
+    var pending_task_review: ?usize = if (opts.preview.task_evidence)
+        if (opts.tasks) |store| store.closureCount() else null
+    else
+        null;
     var delivery_cadence_state = delivery_cadence_mod.State{};
     // 进度更新义务(#114):沉默段 = 连续"只调工具不说话"的轮数 + 距上一次可见文本的时长;任何可见
     // 文本或一次决策归零。终局记录与交付节奏门同款(评测 trace 据此归因 host 注入)。
@@ -2734,6 +2738,7 @@ fn runCounted(
         .required_first_repairs = &required_first_repairs,
         .stream_turn_retries = &stream_turn_retries,
         .requirement_ledger_state = &requirement_ledger_state,
+        .pending_task_review = &pending_task_review,
         .delivery_cadence_state = &delivery_cadence_state,
         .progress_state = &progress_state,
         .stall_state = stall_state,
@@ -2807,6 +2812,7 @@ const TurnDriver = struct {
     required_first_repairs: *u8,
     stream_turn_retries: *u8,
     requirement_ledger_state: *requirement_ledger_mod.State,
+    pending_task_review: *?usize,
     delivery_cadence_state: *delivery_cadence_mod.State,
     progress_state: *progress_updates_mod.State,
     stall_state: ?*stall_gate_mod.State,
@@ -4696,6 +4702,17 @@ const TurnDriver = struct {
                         try conversation.appendHostText(requirement_ledger_mod.SHALLOW_NUDGE_TEXT);
                         return .continue_run;
                     },
+                }
+            }
+            if (driver.pending_task_review.*) |first_closure| {
+                if (try opts.tasks.?.renderClosureReview(allocator, first_closure)) |review| {
+                    defer allocator.free(review);
+                    driver.pending_task_review.* = null;
+                    output_channel.close(.commentary, assistant_text.items);
+                    log.infoId("agent", rid, "task review of the conclusions closed in this run", .{});
+                    backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+                    try conversation.appendHostText(review);
+                    return .continue_run;
                 }
             }
             // 任务义务门:author 上一轮为本任务学得的收尾义务未满足 →

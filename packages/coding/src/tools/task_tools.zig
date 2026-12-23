@@ -20,6 +20,7 @@ const utf8 = @import("metacodes-base").util.utf8;
 const common = @import("metacodes-guard").tools.common;
 const log = @import("metacodes-base").util.log;
 const KgClient = @import("../kg/client.zig").KgClient;
+const task_evidence = @import("../core/task_evidence.zig");
 const execution_knowledge = @import("../kg/execution_knowledge.zig");
 
 const TASK_PACKET_LIMIT: usize = 12;
@@ -307,8 +308,10 @@ fn writeTaskJson(
 // TaskCreate
 // ============================================================================
 
+const MAX_TASK_OBJECTS: usize = 200;
+
 pub fn executeCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
-    const store = try requireStore(ctx);
+    _ = try requireStore(ctx);
 
     const subject = try extractUnescapedOrError(ctx.allocator, args, "subject");
     defer ctx.allocator.free(subject);
@@ -319,35 +322,78 @@ pub fn executeCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const active_form = try extractUnescaped(ctx.allocator, args, "activeForm");
     defer if (active_form) |af| ctx.allocator.free(af);
 
-    // KG write-through(设计 v3 §2:图为唯一真相):KG 可用 → todo 直接落图挂 inbox root,
-    // 返回 id="kg-<node>"(单命名空间——后续 TaskUpdate/Get/Stop 一律走 kg- 路由)。
-    // 失败(KG 降级/落图错)→ 退内存 store(现状,id="N")。**绝不 brick**:任何 KG 错都不
-    // 让 TaskCreate 失败,只退内存(KG 是增强非依赖)。
-    if (createKgTask(ctx, subject, description, active_form)) |kg_node| {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(ctx.allocator);
-        try out.appendSlice(ctx.allocator, "{\"task\":{\"id\":\"kg-");
-        const idbuf = try std.fmt.allocPrint(ctx.allocator, "{d}", .{kg_node});
-        defer ctx.allocator.free(idbuf);
-        try out.appendSlice(ctx.allocator, idbuf);
-        try out.appendSlice(ctx.allocator, "\",\"subject\":");
-        try writeString(&out, ctx.allocator, subject);
-        try out.appendSlice(ctx.allocator, ",\"persisted\":true}}");
-        noteTasksChanged(ctx); // U6:新任务入 frontier
-        return try out.toOwnedSlice(ctx.allocator);
+    if (ctx.preview.task_evidence) {
+        if (try extractStringArray(ctx.allocator, args, "objects")) |objects| {
+            defer freeStringArray(ctx.allocator, objects);
+            return createTaskPerObject(ctx, objects, subject, description, active_form);
+        }
     }
-
-    const t = try store.create(subject, description, active_form);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(ctx.allocator);
-    try out.appendSlice(ctx.allocator, "{\"task\":{\"id\":");
-    try writeString(&out, ctx.allocator, t.id);
-    try out.appendSlice(ctx.allocator, ",\"subject\":");
-    try writeString(&out, ctx.allocator, t.subject);
-    try out.appendSlice(ctx.allocator, "}}");
+    try out.appendSlice(ctx.allocator, "{\"task\":");
+    try createTask(ctx, &out, subject, description, active_form);
+    try out.append(ctx.allocator, '}');
     noteTasksChanged(ctx); // U6:新任务入 frontier
     return try out.toOwnedSlice(ctx.allocator);
+}
+
+fn createTaskPerObject(ctx: *const ToolContext, objects: []const []const u8, subject: []const u8, description: []const u8, active_form: ?[]const u8) ![]u8 {
+    try validateTaskObjects(ctx, objects);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(ctx.allocator);
+    try out.appendSlice(ctx.allocator, "{\"tasks\":[");
+    for (objects, 0..) |object, index| {
+        const object_subject = try std.fmt.allocPrint(ctx.allocator, "{s}: {s}", .{ subject, object });
+        defer ctx.allocator.free(object_subject);
+        if (index > 0) try out.append(ctx.allocator, ',');
+        try createTask(ctx, &out, object_subject, description, active_form);
+    }
+    try out.appendSlice(ctx.allocator, "]}");
+    noteTasksChanged(ctx);
+    return out.toOwnedSlice(ctx.allocator);
+}
+
+fn validateTaskObjects(ctx: *const ToolContext, objects: []const []const u8) !void {
+    if (objects.len == 0 or objects.len > MAX_TASK_OBJECTS) {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "objects takes 1 to {d} entries, got {d}. No task was created.", .{ MAX_TASK_OBJECTS, objects.len });
+        return error.InvalidTaskObjects;
+    }
+    for (objects, 0..) |object, index| {
+        if (isBlank(object)) {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "objects[{d}] is empty. No task was created.", .{index});
+            return error.InvalidTaskObjects;
+        }
+        for (objects[0..index]) |earlier| {
+            if (!std.mem.eql(u8, earlier, object)) continue;
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "objects lists \"{s}\" twice. No task was created.", .{object});
+            return error.InvalidTaskObjects;
+        }
+    }
+}
+
+fn isBlank(text: []const u8) bool {
+    return std.mem.trim(u8, text, " \t\r\n").len == 0;
+}
+
+// KG write-through(设计 v3 §2:图为唯一真相):KG 可用 → todo 直接落图挂 inbox root,
+// 返回 id="kg-<node>"(单命名空间——后续 TaskUpdate/Get/Stop 一律走 kg- 路由)。
+// 失败(KG 降级/落图错)→ 退内存 store(现状,id="N")。**绝不 brick**:任何 KG 错都不
+// 让 TaskCreate 失败,只退内存(KG 是增强非依赖)。
+fn createTask(ctx: *const ToolContext, out: *std.ArrayList(u8), subject: []const u8, description: []const u8, active_form: ?[]const u8) !void {
+    if (createKgTask(ctx, subject, description, active_form)) |kg_node| {
+        try out.print(ctx.allocator, "{{\"id\":\"kg-{d}\",\"subject\":", .{kg_node});
+        try writeString(out, ctx.allocator, subject);
+        try out.appendSlice(ctx.allocator, ",\"persisted\":true}");
+        return;
+    }
+    const store = try requireStore(ctx);
+    const t = try store.create(subject, description, active_form);
+    try out.appendSlice(ctx.allocator, "{\"id\":");
+    try writeString(out, ctx.allocator, t.id);
+    try out.appendSlice(ctx.allocator, ",\"subject\":");
+    try writeString(out, ctx.allocator, t.subject);
+    try out.append(ctx.allocator, '}');
 }
 
 /// TaskCreate write-through:把 todo 落图挂 inbox root。返回 kg node id(成功)或 null(降级/失败)。
@@ -430,6 +476,12 @@ pub fn executeGet(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(ctx.allocator);
     try writeTaskJson(&out, ctx.allocator, t, true);
+    if (store.latestClosure(id)) |closure| {
+        _ = out.pop();
+        try out.appendSlice(ctx.allocator, ",\"closure\":");
+        try out.print(ctx.allocator, "{f}", .{std.json.fmt(closure, .{})});
+        try out.append(ctx.allocator, '}');
+    }
     return try out.toOwnedSlice(ctx.allocator);
 }
 
@@ -923,7 +975,8 @@ fn setKgTaskStatus(ctx: *const ToolContext, kg: *KgClient, node_id: u64, status_
         .completed => {
             // 一句话结论优先作闭合证据(改动一的"结晶":闭合时质量最高的一句总结);
             // 无 conclusion 才退回 evidence/description。
-            const evidence = (try extractUnescaped(ctx.allocator, args, "conclusion")) orelse
+            const evidence = (try supportedConclusion(ctx, args)) orelse
+                (try extractUnescaped(ctx.allocator, args, "conclusion")) orelse
                 (try extractUnescaped(ctx.allocator, args, "evidence")) orelse
                 (try extractUnescaped(ctx.allocator, args, "description")) orelse
                 try ctx.allocator.dupe(u8, "completed");
@@ -1037,7 +1090,175 @@ fn setKgTaskStatus(ctx: *const ToolContext, kg: *KgClient, node_id: u64, status_
 // TaskUpdate
 // ============================================================================
 
+const TaskChange = enum { complete, drop, resume_work, edit };
+
+const EvidenceRequest = struct {
+    arena: std.heap.ArenaAllocator,
+    change: TaskChange,
+    conclusion: ?[]const u8,
+    basis: ?[]const u8,
+    evidence: ?[]const u8,
+    overturned_by: ?[]const u8,
+
+    fn parse(ctx: *const ToolContext, args: []const u8) !EvidenceRequest {
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const conclusion = try extractStated(a, args, "conclusion");
+        const basis = try extractStated(a, args, "basis");
+        const evidence = try extractStated(a, args, "evidence");
+        const overturned_by = try extractStated(a, args, "overturned_by");
+        return .{
+            .arena = arena,
+            .change = requestedChange(try extractString(args, "status")),
+            .conclusion = conclusion,
+            .basis = basis,
+            .evidence = evidence,
+            .overturned_by = overturned_by,
+        };
+    }
+
+    fn deinit(self: *EvidenceRequest) void {
+        self.arena.deinit();
+    }
+
+    fn refuse(ctx: *const ToolContext, comptime message: []const u8) error{TaskEvidenceRequired} {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, message ++ " Nothing was changed.", .{});
+        return error.TaskEvidenceRequired;
+    }
+
+    fn validateFields(self: *const EvidenceRequest, ctx: *const ToolContext) !void {
+        const closing = self.change == .complete or self.change == .drop;
+        if (!closing and (self.conclusion != null or self.basis != null or self.evidence != null))
+            return refuse(ctx, "conclusion, basis and evidence are recorded only when the task is closed; send them with status=completed.");
+        if (self.change != .resume_work and self.overturned_by != null)
+            return refuse(ctx, "overturned_by reopens a closed task; send it with status=in_progress or pending.");
+    }
+
+    fn validateOpenTask(self: *const EvidenceRequest, ctx: *const ToolContext) !void {
+        switch (self.change) {
+            .complete => {
+                if (self.conclusion == null) return refuse(ctx, "status=completed needs conclusion: the conclusion you reached.");
+                if (self.basis == null) return refuse(ctx, "status=completed needs basis: the rule or requirement the conclusion rests on, quoted word for word, and where it is written.");
+                if (self.evidence == null) return refuse(ctx, "status=completed needs evidence: what you observed that meets the basis, and where.");
+            },
+            .drop => if (self.conclusion == null) return refuse(ctx, "Dropping a task needs conclusion: why it is dropped."),
+            .resume_work, .edit => {},
+        }
+        if (self.overturned_by != null) return refuse(ctx, "overturned_by applies only to a closed task, and this task is open.");
+    }
+
+    fn closure(self: *const EvidenceRequest, id: []const u8, subject: []const u8) task_evidence.Closure {
+        return .{
+            .task_id = id,
+            .subject = subject,
+            .conclusion = self.conclusion.?,
+            .support = if (self.change == .complete) .{ .basis = self.basis.?, .evidence = self.evidence.? } else null,
+        };
+    }
+};
+
+fn extractStated(allocator: std.mem.Allocator, args: []const u8, field: []const u8) !?[]const u8 {
+    const text = (try extractUnescaped(allocator, args, field)) orelse return null;
+    return if (isBlank(text)) null else text;
+}
+
+fn requestedChange(status: ?[]const u8) TaskChange {
+    const value = status orelse return .edit;
+    if (std.mem.eql(u8, value, "completed")) return .complete;
+    if (std.mem.eql(u8, value, "failed") or std.mem.eql(u8, value, "deleted")) return .drop;
+    return .resume_work;
+}
+
+fn supportedConclusion(ctx: *const ToolContext, args: []const u8) !?[]u8 {
+    if (!ctx.preview.task_evidence) return null;
+    var request = try EvidenceRequest.parse(ctx, args);
+    defer request.deinit();
+    return try std.fmt.allocPrint(ctx.allocator, "{s}\nBasis: {s}\nEvidence: {s}", .{ request.conclusion.?, request.basis.?, request.evidence.? });
+}
+
 pub fn executeUpdate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
+    if (!ctx.preview.task_evidence) return applyUpdate(ctx, args);
+
+    const store = try requireStore(ctx);
+    var request = try EvidenceRequest.parse(ctx, args);
+    defer request.deinit();
+    const a = request.arena.allocator();
+    const id = try a.dupe(u8, try extractIdOrError(args, "taskId"));
+    const task = try taskState(ctx, a, id);
+
+    try request.validateFields(ctx);
+    if (task.closed) return switch (request.change) {
+        .resume_work => reopenTask(ctx, a, id, task, request.overturned_by, args),
+        .edit => applyUpdate(ctx, args),
+        .complete, .drop => EvidenceRequest.refuse(ctx, "This task is already closed. To change its conclusion, first reopen it with status=in_progress and overturned_by: the new evidence or rule text that overturns the recorded basis."),
+    };
+
+    try request.validateOpenTask(ctx);
+    const result = try applyUpdate(ctx, args);
+    if (request.change == .complete or request.change == .drop) {
+        store.recordClosure(request.closure(id, task.subject)) catch |e|
+            log.warn("task", "closure of {s} is missing from the final review: {s}", .{ id, @errorName(e) });
+    }
+    return result;
+}
+
+const TaskState = struct { closed: bool, subject: []const u8, description: []const u8 };
+
+fn taskState(ctx: *const ToolContext, arena: std.mem.Allocator, id: []const u8) !TaskState {
+    if (!std.mem.startsWith(u8, id, "kg-")) {
+        const store = try requireStore(ctx);
+        try store.loadFromMirror();
+        const task = store.get(id) orelse return error.TaskNotFound;
+        return .{
+            .closed = task.status == .completed,
+            .subject = try arena.dupe(u8, task.subject),
+            .description = try arena.dupe(u8, task.description),
+        };
+    }
+    const kg = ctx.kg orelse return error.KgUnavailable;
+    if (!kg.ready) return error.KgUnavailable;
+    const node_id = std.fmt.parseInt(u64, id["kg-".len..], 10) catch return error.TaskNotFound;
+    const status = kg.taskStatus(node_id) catch return error.TaskNotFound;
+    const text = kg.fetchNodeText(node_id) catch return error.TaskNotFound;
+    defer kg.allocator.free(text);
+    const line_end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    return .{
+        .closed = status == .completed or status == .failed,
+        .subject = try arena.dupe(u8, text[0..line_end]),
+        .description = try arena.dupe(u8, std.mem.trimStart(u8, text[line_end..], "\n")),
+    };
+}
+
+fn reopenTask(ctx: *const ToolContext, arena: std.mem.Allocator, id: []const u8, task: TaskState, overturned_by: ?[]const u8, args: []const u8) ![]u8 {
+    const reason = overturned_by orelse return EvidenceRequest.refuse(ctx, "Reopening a closed task needs overturned_by: the new evidence or rule text that overturns the recorded basis, and where it is.");
+    const store = try requireStore(ctx);
+    if (!std.mem.startsWith(u8, id, "kg-")) {
+        const result = try applyUpdate(ctx, args);
+        try store.noteReopened(id, reason, id);
+        return result;
+    }
+
+    const previous = store.latestClosure(id);
+    if (previous) |closure| if (closure.reopening) |reopening| {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s} was already reopened as {s}; continue there. Nothing was changed.", .{ id, reopening.task_id });
+        return error.TaskAlreadyClosed;
+    };
+    const description = try std.fmt.allocPrint(arena, "{s}\n\nReopens {s}.\nPrevious conclusion: {s}\nOverturned by: {s}", .{
+        task.description, id, if (previous) |closure| closure.conclusion else "see the evidence of that task", reason,
+    });
+    const successor = createKgTask(ctx, task.subject, description, null) orelse return error.KgUnavailable;
+    const kg = ctx.kg.?;
+    const closed_node = std.fmt.parseInt(u64, id["kg-".len..], 10) catch unreachable;
+    kg.addEdge(successor, "derived_from", closed_node) catch |e|
+        log.warn("kg", "linking reopened task kg-{d} to {s} failed: {s}", .{ successor, id, @errorName(e) });
+    const successor_id = try std.fmt.allocPrint(arena, "kg-{d}", .{successor});
+    try store.noteReopened(id, reason, successor_id);
+    noteTasksChanged(ctx);
+    return std.fmt.allocPrint(ctx.allocator, "{{\"ok\":true,\"reopened\":\"{s}\",\"reopened_as\":\"{s}\",\"note\":\"{s} stays closed as a record. Continue on {s}: claim it with status=in_progress; no other field of this call was applied.\"}}", .{ id, successor_id, id, successor_id });
+}
+
+fn applyUpdate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const id = try extractIdOrError(args, "taskId");
 
     // KG 计划步骤(id 形如 "kg-<node>",由 TaskList 从 frontier 呈现)→ 路由到 KG。
@@ -1125,6 +1346,7 @@ pub fn executeStop(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         return try out.toOwnedSlice();
     }
 
+    if (ctx.preview.task_evidence) return EvidenceRequest.refuse(ctx, "TaskStop only stops background agent jobs. Close a task with TaskUpdate status=completed and conclusion, basis and evidence.");
     const id = try extractIdOrError(args, "taskId");
     // KG 任务(kg-<node>)→ 闭合(与 TaskUpdate completed 同路径)。
     if (std.mem.startsWith(u8, id, "kg-")) {
