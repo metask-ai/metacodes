@@ -1111,7 +1111,7 @@ fn edit_diff(content: &str, opts: Opts, plain: bool, out: &mut Body) {
             continue;
         }
         let num = if kind == b'-' { old_ln } else { new_ln };
-        let body = if l.is_empty() { "" } else { &l[1..] };
+        let body = l.get(1..).unwrap_or(l);
         let mut spans: Spans = Vec::new();
         let num_span = Span::styled(format!("{num:>4} "), theme::dim());
         let mut st = HlState::default();
