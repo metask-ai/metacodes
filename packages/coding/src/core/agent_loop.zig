@@ -3691,11 +3691,12 @@ const TurnDriver = struct {
             const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
             if (image_trim.reduction.changed()) {
                 log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
-                freeApiMessages(&api_messages, allocator);
-                api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                     .harnessmm = harnessmm_enabled,
                     .rsi = opts.rsi,
                 }, history_images);
+                freeApiMessages(&api_messages, allocator);
+                api_messages = rebuilt;
             }
             if (image_trim.remaining_over_cap > 0) {
                 log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
