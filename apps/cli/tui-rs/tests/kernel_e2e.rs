@@ -409,7 +409,11 @@ fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String)
     }
     for tool in tools {
         let name = kernel_support::exe(tool);
-        runnable::copy(&bundle.join(&name), &bin.join(&name));
+        let source = bundle.join(&name);
+        if tool == "metacodes-fs-helper" && !source.is_file() {
+            continue;
+        }
+        runnable::copy(&source, &bin.join(&name));
     }
     if with_cli {
         #[cfg(unix)]

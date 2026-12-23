@@ -582,14 +582,16 @@ pub fn bundle_bin() -> PathBuf {
 
 pub fn bundle_tools_env() -> Vec<(String, String)> {
     let bin = bundle_bin();
-    vec![
-        ("RG_BIN".into(), bin.join(exe("rg")).display().to_string()),
-        (
+    let helper = bin.join(exe("metacodes-fs-helper"));
+    let mut env = vec![("RG_BIN".into(), bin.join(exe("rg")).display().to_string())];
+    if helper.is_file() {
+        env.push((
             "METACODES_SANDBOX_HELPER".into(),
-            bin.join(exe("metacodes-fs-helper")).display().to_string(),
-        ),
-        ("PATH".into(), SYSTEM_PATH.into()),
-    ]
+            helper.display().to_string(),
+        ));
+    }
+    env.push(("PATH".into(), SYSTEM_PATH.into()));
+    env
 }
 
 pub fn teamwork_unavailable() -> Option<&'static str> {
@@ -628,7 +630,7 @@ static PROCESS_ROOT: OnceLock<ProcessRoot> = OnceLock::new();
 fn process_root() -> &'static ProcessRoot {
     PROCESS_ROOT.get_or_init(|| {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let root = metacodes_tui::kernel::real_path(dir.path()).expect("canonical tempdir");
         let state = root.join("state");
         let home = root.join("home");
         for d in [&state, &home] {
@@ -747,9 +749,7 @@ pub fn skip_below_kernel_version(min: (u32, u32, u32), needs: &str) -> bool {
 pub fn sandbox() -> Sandbox {
     let state = process_root().state.clone();
     let dir = tempfile::tempdir().expect("tempdir");
-    let workspace = dir
-        .path()
-        .canonicalize()
+    let workspace = metacodes_tui::kernel::real_path(dir.path())
         .expect("canonical tempdir")
         .join("work");
     std::fs::create_dir_all(&workspace).expect("mkdir");
