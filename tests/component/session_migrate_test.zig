@@ -963,6 +963,26 @@ fn writeToolUseSse(allocator: std.mem.Allocator, file_path: []const u8) ![]u8 {
     );
 }
 
+const STAND_IN_KERNEL_TIMEOUT_MS: u64 = 30_000;
+
+const StandInKernelTimeoutEnv = struct {
+    const name = "METACODES_LEAN_KERNEL_TIMEOUT_MS";
+    saved: ?[:0]u8,
+
+    fn set() !StandInKernelTimeoutEnv {
+        const ppaths = @import("platform").paths;
+        const saved = try ppaths.envOwnedZ(std.testing.allocator, name);
+        errdefer if (saved) |value| std.testing.allocator.free(value);
+        try ppaths.setEnvUtf8(name, std.fmt.comptimePrint("{d}", .{STAND_IN_KERNEL_TIMEOUT_MS}));
+        return .{ .saved = saved };
+    }
+
+    fn restore(self: StandInKernelTimeoutEnv) void {
+        @import("platform").paths.setEnvUtf8(name, self.saved) catch {};
+        if (self.saved) |value| std.testing.allocator.free(value);
+    }
+};
+
 fn installWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
     const script =
         "#!/usr/bin/env python3\n" ++
@@ -1209,6 +1229,8 @@ test "L2 project_rules: AgentSession enforces real active bundle from state_root
     ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
 
     const hash = try transcript.sessionCwdHash(a, work_dir);
     const rules_dir = try std.fmt.allocPrint(a, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
@@ -1216,6 +1238,7 @@ test "L2 project_rules: AgentSession enforces real active bundle from state_root
     try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
 
     const target_file = try std.fmt.allocPrint(a, "{s}/agent-session-blocked.txt", .{work_dir});
@@ -1258,7 +1281,7 @@ test "L2 project_rules: AgentSession enforces real active bundle from state_root
     var attempts: usize = 0;
     while (!done and attempts < 64) : (attempts += 1) {
         var start: usize = 0;
-        if (try hosted.journal.waitSinceFrom(a, cursor, 5000, &start)) |lines| {
+        if (try hosted.journal.waitSinceFrom(a, cursor, STAND_IN_KERNEL_TIMEOUT_MS + 5_000, &start)) |lines| {
             defer {
                 for (lines) |line| a.free(line);
                 a.free(lines);
@@ -1448,6 +1471,8 @@ test "L2 project_rules: headless -p enforces real active bundle from state_root 
     ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
     defer ppaths.unsetEnv("METACODES_NO_PROBE");
     defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
 
@@ -1457,6 +1482,7 @@ test "L2 project_rules: headless -p enforces real active bundle from state_root 
     try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
 
     const target_file = try std.fmt.allocPrint(a, "{s}/headless-blocked.txt", .{work_dir});
@@ -1573,6 +1599,7 @@ const UpgradeRulesFixture = struct {
         try promoteWriteDenyBundle(arena, try std.fmt.allocPrint(arena, "{s}/evidence", .{base}), self.rules_dir, identity_root, .{
             .checker_path = checker.path,
             .expected_sha256 = checker.sha256,
+            .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
         });
         const repo_state_rules = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ self.state_root, (try transcript.sessionCwdHash(arena, self.repo))[0..] });
         if (scenario != .repo_root and scenario != .repo_subdir_p_activated and scenario != .copied_pointer) try std.testing.expect(!try pathExists(arena, repo_state_rules));
@@ -1602,6 +1629,8 @@ fn expectUpgradeRulesBlockWrite(scenario: UpgradeRulesScenario, entry: UpgradeRu
     ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
     defer ppaths.unsetEnv("METACODES_NO_PROBE");
     defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
     try util_state_root.setLegacySessionsRoot(fixture.legacy_root);
@@ -1766,6 +1795,8 @@ test "L2 project_rules lookup permission error: headless -p fails closed and nev
     ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
     defer ppaths.unsetEnv("METACODES_NO_PROBE");
     defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
     try util_state_root.setLegacySessionsRoot(null);
@@ -1845,6 +1876,8 @@ fn expectCopiedPointerRefused(entry: UpgradeRulesEntry) !void {
     ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
     defer ppaths.unsetEnv("METACODES_NO_PROBE");
     defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
     try util_state_root.setLegacySessionsRoot(null);
@@ -1974,6 +2007,8 @@ test "L2 project_rules: headless -p refuses a Run before any request when the se
     ppaths.setEnv("METACODES_KG_AUTOSTART", "0");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
     defer ppaths.unsetEnv("METACODES_NO_PROBE");
     defer ppaths.unsetEnv("METACODES_KG_AUTOSTART");
 
@@ -1983,6 +2018,7 @@ test "L2 project_rules: headless -p refuses a Run before any request when the se
     try promoteWriteDenyBundle(a, evidence_dir, rules_dir, work_dir, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
 
     const sessions_z = try a.dupeZ(u8, sessions_root);

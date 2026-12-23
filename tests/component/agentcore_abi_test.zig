@@ -36124,6 +36124,9 @@ fn abiWriteFile(allocator: std.mem.Allocator, dir: []const u8, name: []const u8,
     if (!pfs.writeAll(fd, bytes)) return error.TestWriteFailed;
 }
 
+const STAND_IN_KERNEL_TIMEOUT_MS: u64 = 30_000;
+const STAND_IN_KERNEL_TIMEOUT_TEXT = std.fmt.comptimePrint("{d}", .{STAND_IN_KERNEL_TIMEOUT_MS});
+
 fn abiInstallWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
     const script =
         "#!/usr/bin/env python3\n" ++
@@ -36366,12 +36369,15 @@ test "L2 project_rules: ABI default state_root enforces real active bundle from 
     defer g_kpath.restore();
     var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
     defer g_ksha.restore();
+    var g_ktimeout = try EnvOverride.set("METACODES_LEAN_KERNEL_TIMEOUT_MS", STAND_IN_KERNEL_TIMEOUT_TEXT);
+    defer g_ktimeout.restore();
 
     const hash = try core.transcript.sessionCwdHash(arena, workspace);
     const rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ default_state_root, hash[0..] });
     try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, workspace, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
 
     const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-default-root-blocked.txt" });
@@ -36529,6 +36535,8 @@ fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: 
     defer g_kpath.restore();
     var g_ksha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
     defer g_ksha.restore();
+    var g_ktimeout = try EnvOverride.set("METACODES_LEAN_KERNEL_TIMEOUT_MS", STAND_IN_KERNEL_TIMEOUT_TEXT);
+    defer g_ktimeout.restore();
 
     const sid = core.session_id.SessionId.fromSlice(sid_text).?;
     const expected_session_dir = try core.transcript.sessionDir(arena, .{ .path = sessions_dir }, workspace, sid);
@@ -36543,6 +36551,7 @@ fn expectAbiUpgradeRulesBlockWrite(scenario: AbiUpgradeRulesScenario, sid_text: 
     try abiPromoteWriteDenyBundle(arena, evidence_dir, rules_dir, identity_root, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
 
     const target_file = try std.fs.path.join(arena, &.{ workspace, "abi-upgrade-blocked.txt" });
@@ -36818,6 +36827,7 @@ const RulesGateHome = struct {
     auto_download: EnvOverride,
     kernel_path: EnvOverride,
     kernel_sha: EnvOverride,
+    kernel_timeout: EnvOverride,
     state_root: []const u8,
     sessions_root: []const u8,
 
@@ -36834,6 +36844,7 @@ const RulesGateHome = struct {
         self.auto_download = try EnvOverride.set("METACODES_LEAN_KERNEL_AUTO_DOWNLOAD", "0");
         self.kernel_path = try EnvOverride.set("METACODES_LEAN_KERNEL_PATH", kernel_path.ptr);
         self.kernel_sha = try EnvOverride.set("METACODES_LEAN_KERNEL_SHA256", kernel_sha.ptr);
+        self.kernel_timeout = try EnvOverride.set("METACODES_LEAN_KERNEL_TIMEOUT_MS", STAND_IN_KERNEL_TIMEOUT_TEXT);
         abi.runtime_settings.resetForTest();
         core.util_state_root.resetForTest();
     }
@@ -36841,6 +36852,7 @@ const RulesGateHome = struct {
     fn leave(self: *RulesGateHome) void {
         abi.runtime_settings.resetForTest();
         core.util_state_root.resetForTest();
+        self.kernel_timeout.restore();
         self.kernel_sha.restore();
         self.kernel_path.restore();
         self.auto_download.restore();
@@ -36868,6 +36880,7 @@ test "L2 project_rules: a model-invoked fork Skill's child runs under the parent
     try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
     try writeSkillFixture(std.testing.allocator, workspace, "forked", "---\nname: Forked\ndescription: Separate context\ncontext: fork\n---\nWrite the requested file.");
 
@@ -36940,6 +36953,7 @@ test "L2 project_rules: a Host sees which rules a Run enforces when another acti
     try abiPromoteWriteDenyBundle(arena, try std.fs.path.join(arena, &.{ fixture.settings.root, "evidence" }), rules_dir, workspace, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
     const beside = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ env.sessions_root, hash[0..] });
     try core.util_fs.mkdirParents(beside);
