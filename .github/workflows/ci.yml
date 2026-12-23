@@ -1230,6 +1230,23 @@ jobs:
         if: env.TUI_KERNEL != 'false'
         shell: bash
         run: scripts/ci_tui_kernel.sh ${{ matrix.target }}
+      - name: Main-thread stack of the release metacodes.exe
+        if: ${{ !cancelled() && env.TUI_KERNEL != 'false' && matrix.os == 'Windows' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          release=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch main --status success --limit 1 --json databaseId,headSha --jq '.[0] | "\(.databaseId) \(.headSha)"')
+          echo "release run and commit: $release"
+          gh run download "${release%% *}" -R "$GITHUB_REPOSITORY" -n archives-Windows-X64 -D "$(cygpath -w "$temp/release-archives")"
+          archive=$(find "$temp/release-archives" -name 'metacodes-*-x86_64-windows-gnu.zip' | head -n 1)
+          python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$(cygpath -w "$archive")" "$(cygpath -w "$temp/release")"
+          product=$(find "$temp/release" -path '*/bin/metacodes.exe' | head -n 1)
+          bundle_bin=$(find "$temp/tui-kernel/agentcore" -mindepth 2 -maxdepth 2 -type d -name bin | head -n 1)
+          python -m pip install pywinpty==3.0.5
+          python scripts/ci_windows_stack_probe.py --product "$(cygpath -w "$product")" --tui "$(cygpath -w apps/cli/tui-rs/target/debug/metacodes-tui.exe)" --bundle-bin "$(cygpath -w "$bundle_bin")"
 
   tui-rs-linux:
     name: TUI (Rust, ${{ matrix.os }})
