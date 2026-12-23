@@ -208,9 +208,11 @@ enables only the features set to `true`, for example
 code comments and the matching check in the built-in file editors),
 `background_watchdog` (background Bash jobs stop at a time limit, 30 minutes
 unless `timeout` sets another up to 2 hours, and the model is told once when a
-background job seems to wait for interactive input) and `monitor_events`
+background job seems to wait for interactive input), `monitor_events`
 (`Monitor` pushes its stdout lines to the model as events instead of being
-polled).
+polled) and `task_evidence` (closing a task requires a conclusion, its basis
+and the evidence, and the recorded conclusions are reviewed once before the
+final answer).
 
 Use `--preview` or `--no-preview` to override every feature for one
 invocation, or `--preview=<list>` / `--no-preview=<list>` to override only the

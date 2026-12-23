@@ -359,6 +359,43 @@ test "preview: monitor_events alone switches the Monitor tool to push events" {
     }
 }
 
+test "preview: task_evidence alone adds the basis to TaskUpdate" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const scenarios = [_]struct { saved: ?[]const u8 = null, flags: []const []const u8 = &.{}, enabled: bool }{
+        .{ .enabled = false },
+        .{ .flags = &.{"--preview=task_evidence"}, .enabled = true },
+        .{ .flags = &.{"--preview=execute_code"}, .enabled = false },
+        .{ .flags = &.{ "--preview", "--no-preview=task_evidence" }, .enabled = false },
+        .{ .saved = "{\"preview\":{\"task_evidence\":true}}", .enabled = true },
+        .{ .saved = "{\"preview\":{\"task_evidence\":true}}", .flags = &.{"--no-preview=task_evidence"}, .enabled = false },
+    };
+    for (scenarios) |scenario| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const arena = case.arena();
+        if (scenario.saved) |saved| try case.write("state/config.json", saved);
+        var server = try harness.MockServer.start(ANTHROPIC_SSE, 0);
+        defer server.stop();
+        const url = try server.urlOwned(arena);
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(arena, &.{ "--provider", "anthropic", "--api-key", "test-key", "--base-url", url, "--no-lsp", "-p", "say ok" });
+        try args.appendSlice(arena, scenario.flags);
+        const result = try case.run(&.{}, args.items);
+        errdefer std.debug.print("task_evidence CLI exit {d}: {s}\n", .{ result.exit_code, result.stderr });
+        try testing.expectEqual(@as(i32, 0), result.exit_code);
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, server.lastRequest().?.body(), .{});
+        var advertised = false;
+        for (parsed.value.object.get("tools").?.array.items) |tool| {
+            if (!std.mem.eql(u8, tool.object.get("name").?.string, "TaskUpdate")) continue;
+            advertised = true;
+            const properties = tool.object.get("input_schema").?.object.get("properties").?.object;
+            try testing.expectEqual(scenario.enabled, properties.get("basis") != null);
+        }
+        try testing.expect(advertised);
+    }
+}
+
 test "state .env: its key and METACODES_PROVIDER reach the request; one provider's key alone selects it (#486)" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var case: Case = undefined;

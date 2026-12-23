@@ -178,6 +178,7 @@ test {
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
+    _ = @import("component/task_evidence_test.zig");
     _ = @import("component/provider_oauth_login_test.zig");
     _ = @import("component/provider_login_wire_test.zig");
     _ = @import("component/provider_key_check_test.zig");
