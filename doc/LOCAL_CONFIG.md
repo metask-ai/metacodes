@@ -210,9 +210,10 @@ code comments and the matching check in the built-in file editors),
 unless `timeout` sets another up to 2 hours, and the model is told once when a
 background job seems to wait for interactive input), `monitor_events`
 (`Monitor` pushes its stdout lines to the model as events instead of being
-polled) and `task_evidence` (closing a task requires a conclusion, its basis
+polled), `task_evidence` (closing a task requires a conclusion, its basis
 and the evidence, and the recorded conclusions are reviewed once before the
-final answer).
+final answer) and `task_verification` (a task completes only after its
+verification command has run and passed in this session).
 
 Use `--preview` or `--no-preview` to override every feature for one
 invocation, or `--preview=<list>` / `--no-preview=<list>` to override only the

@@ -136,6 +136,7 @@ Preview features default to disabled, and each has its own switch:
 | `background_watchdog` | A time limit on background Bash jobs (`timeout`, default 30 minutes, at most 2 hours) and a one-time notice when a background job seems to wait for interactive input |
 | `monitor_events` | `Monitor` pushes each batch of stdout lines to the model as a `<task-notification>` event |
 | `task_evidence` | A task closes only with a conclusion, its basis and the evidence; reopening it needs a reason; the conclusions are reviewed once before the final answer |
+| `task_verification` | A task takes a `verification` (criteria and command) and completes only after that command has run and passed in this session |
 
 `--preview` enables every feature and `--no-preview` disables every feature.
 `--preview=<list>` and `--no-preview=<list>` take comma-separated feature names
@@ -189,7 +190,8 @@ out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
 AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
-`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`; `_ALL` sets every
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
+`_TASK_VERIFICATION`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
 `new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
@@ -231,6 +233,31 @@ external tools and edits to unsupported formats rely on the prompt guidance.
 The runtime checks that the fields are present, not that a quotation is
 accurate or that the conclusion follows from it. The list behind the review is
 kept in memory: conclusions closed before a restart are in TinyKG only.
+
+`task_verification` lets a task complete only after its check has run:
+
+- `TaskCreate` and `TaskUpdate` take `verification`: `criteria`, what is checked
+  and what counts as passing, and `command`, a shell command that exits 0 only
+  when the criteria hold. `TaskUpdate` replaces it at any time while the task is
+  open.
+- `TaskUpdate` with `status=completed` and `TaskStop` fail with
+  `TaskNotVerified`, and the task stays open, until exactly that command has run
+  through `Bash` in this session, in an earlier turn and after the last observed
+  file change, and exited 0. The last run of a command decides. A background run
+  counts once `BashOutput` reports that it exited. Files written by running a
+  task's verification command, such as build output, do not void other runs.
+- A command that hides its exit code (an unquoted `;`, `|`, `||`, `&` or line
+  break) or only prints text is refused when the verification is set.
+- A persistent `kg-*` task stores the criteria, the command and its output with
+  the closure evidence.
+- `deleted` (`failed` for `kg-*` tasks) needs no verification.
+- Without `Bash` in the request, a verification cannot be set, a task that has
+  one stays open, and other tasks complete as before.
+
+The runtime checks that the command ran and passed, not that it is the right
+check for the criteria. File changes that the workspace observation does not see,
+including those of subagents, do not void an earlier run, and runs are not kept
+across a restart.
 
 `monitor_events` turns `Monitor` from a job the model polls with `BashOutput`
 into an event stream. Each non-empty stdout line of the monitored command is an

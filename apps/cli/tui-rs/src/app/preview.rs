@@ -2,16 +2,17 @@ use std::path::Path;
 
 use serde_json::Value;
 
-pub const FEATURES: [(&str, u64); 6] = [
+pub const FEATURES: [(&str, u64); 7] = [
     ("execute_code", 1),
     ("teamwork", 2),
     ("comment_guard", 4),
     ("background_watchdog", 8),
     ("monitor_events", 16),
     ("task_evidence", 32),
+    ("task_verification", 64),
 ];
 
-pub const ALL: u64 = 63;
+pub const ALL: u64 = 127;
 pub const TEAMWORK: u64 = 2;
 pub const EXECUTE_CODE: u64 = 1;
 

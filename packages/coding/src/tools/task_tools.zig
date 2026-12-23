@@ -13,6 +13,7 @@
 const std = @import("std");
 const ToolContext = @import("context.zig").ToolContext;
 const task_store = @import("../core/task_store.zig");
+const task_verification = @import("../core/task_verification.zig");
 const TaskStatus = task_store.TaskStatus;
 const Task = task_store.Task;
 const util_json = @import("metacodes-base").util.json;
@@ -305,6 +306,124 @@ fn writeTaskJson(
 }
 
 // ============================================================================
+// Verification
+// ============================================================================
+
+fn verificationArgument(ctx: *const ToolContext, allocator: std.mem.Allocator, args: []const u8) !?task_verification.Parsed {
+    if (!ctx.preview.task_verification) return null;
+    const verification = (task_verification.fromArguments(allocator, args) catch |err| {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{task_verification.explain(err)});
+        return err;
+    }) orelse return null;
+    if (verificationMode(ctx) != .unavailable) {
+        errdefer verification.deinit();
+        const store = try requireStore(ctx);
+        try store.verification_runs.declareCheck(store.allocator, verification.value.command);
+        return verification;
+    }
+    verification.deinit();
+    common.setErrorDetail(ctx.error_detail, ctx.allocator, "a verification needs Bash to run its command, and Bash is not available here. Leave verification out", .{});
+    return error.VerificationUnavailable;
+}
+
+fn taskTextWith(allocator: std.mem.Allocator, body: []const u8, replacement: ?task_verification.Parsed, stored: ?[]const u8) ![]u8 {
+    const body_only = task_verification.TaskText.split(body).body;
+    if (replacement) |verification| {
+        const encoded = try task_verification.encode(allocator, verification.value);
+        defer allocator.free(encoded);
+        return task_verification.joinText(allocator, body_only, encoded);
+    }
+    if (stored) |encoded| return task_verification.joinText(allocator, body_only, encoded);
+    return allocator.dupe(u8, body);
+}
+
+fn revisedDescription(
+    ctx: *const ToolContext,
+    store: *task_store.TaskStore,
+    id: []const u8,
+    description: ?[]const u8,
+    verification: ?task_verification.Parsed,
+) !?[]u8 {
+    if (description == null and verification == null) return null;
+    try store.loadFromMirror();
+    const task = store.get(id) orelse return error.TaskNotFound;
+    const current = task_verification.TaskText.split(task.description);
+    return try taskTextWith(ctx.allocator, description orelse current.body, verification, current.encoded);
+}
+
+const VerificationMode = enum { off, enforced, unavailable };
+
+fn verificationMode(ctx: *const ToolContext) VerificationMode {
+    if (!ctx.preview.task_verification) return .off;
+    const menu = ctx.request_tools orelse return .off;
+    return if (ctx.tasks != null and menu.advertises("Bash")) .enforced else .unavailable;
+}
+
+const PassedVerification = struct {
+    verification: task_verification.Parsed,
+    output: []const u8,
+};
+
+fn requirePassedVerification(ctx: *const ToolContext, id: []const u8, task_text: []const u8) !?PassedVerification {
+    const split = task_verification.TaskText.split(task_text);
+    switch (verificationMode(ctx)) {
+        .enforced => {},
+        .off => return null,
+        .unavailable => {
+            if (split.encoded == null) return null;
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: its verification command needs Bash, which is not available here. Report the result to an agent that has Bash and let it complete the task", .{id});
+            return error.TaskNotVerified;
+        },
+    }
+    const verification = (split.verification(ctx.allocator) catch null) orelse {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: it has no verification. Set one with TaskUpdate(taskId, verification: {{criteria, command}}), run that command with Bash, then complete the task in a later turn. A task that is no longer needed is marked deleted (failed for kg-* tasks), not completed", .{id});
+        return error.TaskNotVerified;
+    };
+    errdefer verification.deinit();
+    const command = verification.value.command;
+    const store = ctx.tasks.?;
+    try store.verification_runs.declareCheck(store.allocator, command);
+    const state = store.verification_runs.latest(command) orelse {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: its verification has not run in this session since the last file change. Run exactly this command with Bash, then complete the task in a later turn: {s}\nIf this is no longer the right check, replace it with TaskUpdate(verification) first", .{ id, command });
+        return error.TaskNotVerified;
+    };
+    switch (state) {
+        .running => |job_id| {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: its verification is still running as background job {s}. Read it with BashOutput until it has exited, then complete the task in a later turn", .{ id, job_id });
+            return error.TaskNotVerified;
+        },
+        .exited => |exit| {
+            if (exit.code == 0) return .{ .verification = verification, .output = exit.output };
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: its verification exited with code {d}. Passing means: {s}\nFix the work and run it again: {s}\nIf the check itself is wrong, replace it with TaskUpdate(verification) and run the new command", .{ id, exit.code, verification.value.criteria, command });
+            return error.TaskNotVerified;
+        },
+    }
+}
+
+fn verifiedConclusion(ctx: *const ToolContext, kg: *KgClient, node_id: u64, conclusion: []const u8) ![]u8 {
+    if (verificationMode(ctx) == .off) return ctx.allocator.dupe(u8, conclusion);
+    const text = kg.fetchNodeText(node_id) catch return error.TaskNotFound;
+    defer kg.allocator.free(text);
+    var idbuf: [24]u8 = undefined;
+    const id = std.fmt.bufPrint(&idbuf, "kg-{d}", .{node_id}) catch unreachable;
+    const passed = (try requirePassedVerification(ctx, id, text)) orelse return ctx.allocator.dupe(u8, conclusion);
+    defer passed.verification.deinit();
+    return std.fmt.allocPrint(ctx.allocator, "{s}\ncriteria: {s}\ncommand: {s}\nexit code: 0\noutput: {s}", .{
+        conclusion,
+        passed.verification.value.criteria,
+        passed.verification.value.command,
+        passed.output,
+    });
+}
+
+fn requireSessionTaskVerified(ctx: *const ToolContext, store: *task_store.TaskStore, id: []const u8) !void {
+    try store.loadFromMirror();
+    const task = store.get(id) orelse return error.TaskNotFound;
+    const passed = (try requirePassedVerification(ctx, id, task.description)) orelse return;
+    passed.verification.deinit();
+}
+
+// ============================================================================
 // TaskCreate
 // ============================================================================
 
@@ -317,7 +436,11 @@ pub fn executeCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     defer ctx.allocator.free(subject);
     // description 必填(对齐 cc TaskCreateTool 的 z.string() + schema required)。
     // 缺字段返具名 MissingDescription(不再 orelse "" 静默吞掉,与 schema 声明一致)。
-    const description = try extractUnescapedOrError(ctx.allocator, args, "description");
+    const plain_description = try extractUnescapedOrError(ctx.allocator, args, "description");
+    defer ctx.allocator.free(plain_description);
+    const verification = try verificationArgument(ctx, ctx.allocator, args);
+    defer if (verification) |parsed| parsed.deinit();
+    const description = try taskTextWith(ctx.allocator, plain_description, verification, null);
     defer ctx.allocator.free(description);
     const active_form = try extractUnescaped(ctx.allocator, args, "activeForm");
     defer if (active_form) |af| ctx.allocator.free(af);
@@ -817,6 +940,7 @@ const KgTaskEdit = struct {
     arena: std.heap.ArenaAllocator,
     subject: ?[]const u8,
     description: ?[]const u8,
+    verification: ?task_verification.Parsed,
     active_form: ?[]const u8,
     owner: ?[]const u8,
     blocks: []const u64,
@@ -831,6 +955,7 @@ const KgTaskEdit = struct {
             util_json.topLevelStringField(args, "conclusion") == null and
             util_json.topLevelStringField(args, "evidence") == null;
         const subject = try extractUnescaped(a, args, "subject");
+        const verification = try verificationArgument(ctx, a, args);
         const active_form = try extractUnescaped(a, args, "activeForm");
         const owner = try extractUnescaped(a, args, "owner");
         const blocks = try kgDependencyIds(ctx, a, node_id, args, "addBlocks");
@@ -839,6 +964,7 @@ const KgTaskEdit = struct {
             .arena = arena,
             .subject = subject,
             .description = if (description_is_evidence) null else description,
+            .verification = verification,
             .active_form = active_form,
             .owner = owner,
             .blocks = blocks,
@@ -850,8 +976,12 @@ const KgTaskEdit = struct {
         self.arena.deinit();
     }
 
+    fn changesText(self: KgTaskEdit) bool {
+        return self.subject != null or self.description != null or self.verification != null;
+    }
+
     fn changesGraph(self: KgTaskEdit) bool {
-        return self.subject != null or self.description != null or
+        return self.changesText() or
             self.blocks.len > 0 or self.blocked_by.len > 0;
     }
 
@@ -863,7 +993,7 @@ const KgTaskEdit = struct {
         if (!self.changesGraph()) return;
         const lifecycle = kg.taskStatus(node_id) catch return error.TaskNotFound;
         if (lifecycle == .completed or lifecycle == .failed) {
-            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} is already {s}; its subject, description and dependencies can no longer change.", .{ node_id, @tagName(lifecycle) });
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} is already {s}; its subject, description, verification and dependencies can no longer change.", .{ node_id, @tagName(lifecycle) });
             return error.TaskAlreadyClosed;
         }
         for ([_][]const u64{ self.blocks, self.blocked_by }) |dependencies| {
@@ -874,7 +1004,7 @@ const KgTaskEdit = struct {
                 };
             }
         }
-        if (self.subject != null or self.description != null) try self.rewriteText(ctx, kg, node_id);
+        if (self.changesText()) try self.rewriteText(ctx, kg, node_id);
         for (self.blocked_by) |blocker| try addKgDependency(ctx, kg, node_id, blocker);
         for (self.blocks) |blocked| try addKgDependency(ctx, kg, blocked, node_id);
     }
@@ -882,17 +1012,21 @@ const KgTaskEdit = struct {
     fn rewriteText(self: *KgTaskEdit, ctx: *const ToolContext, kg: *KgClient, node_id: u64) !void {
         const current = kg.fetchNodeText(node_id) catch return error.TaskNotFound;
         defer kg.allocator.free(current);
-        const line_end = std.mem.indexOfScalar(u8, current, '\n') orelse current.len;
-        const subject = self.subject orelse current[0..line_end];
-        const description = self.description orelse std.mem.trimStart(u8, current[line_end..], "\n");
-        const text = if (description.len > 0)
-            try std.fmt.allocPrint(self.arena.allocator(), "{s}\n{s}", .{ subject, description })
+        const stored = task_verification.TaskText.split(current);
+        const line_end = std.mem.indexOfScalar(u8, stored.body, '\n') orelse stored.body.len;
+        const subject = self.subject orelse stored.body[0..line_end];
+        const description = self.description orelse std.mem.trimStart(u8, stored.body[line_end..], "\n");
+        const arena = self.arena.allocator();
+        const body = if (description.len > 0)
+            try std.fmt.allocPrint(arena, "{s}\n{s}", .{ subject, description })
         else
             subject;
+        const text = try taskTextWith(arena, body, self.verification, stored.encoded);
         kg.updateTaskText(node_id, text) catch |e| {
-            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}. Nothing was changed. Status and dependencies can still be updated without subject and description; to change the wording, create a new task and close this one.", .{ node_id, @errorName(e), kg.detail() });
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}. Nothing was changed. Status and dependencies can still be updated without subject, description and verification; to change those, create a new task and close this one.", .{ node_id, @errorName(e), kg.detail() });
             return error.KgUpdateFailed;
         };
+        self.description = std.mem.trimStart(u8, text[subject.len..], "\n");
     }
 
     fn applyToMirror(self: KgTaskEdit, ctx: *const ToolContext, node_id: u64) void {
@@ -954,7 +1088,7 @@ fn updateKgTask(ctx: *const ToolContext, node_id_str: []const u8, args: []const 
     if (status) |value| {
         if (!std.mem.eql(u8, value, "failed") and TaskStatus.fromString(value) == null) return error.InvalidStatus;
     } else if (!edit.changesAnything()) {
-        common.setErrorDetail(ctx.error_detail, ctx.allocator, "Give a status (pending, in_progress, completed, failed or deleted) or a field to change (subject, description, activeForm, addBlocks, addBlockedBy). owner is set by claiming the task.", .{});
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "Give a status (pending, in_progress, completed, failed or deleted) or a field to change (subject, description, verification, activeForm, addBlocks, addBlockedBy). owner is set by claiming the task.", .{});
         return error.InvalidStatus;
     }
 
@@ -975,11 +1109,13 @@ fn setKgTaskStatus(ctx: *const ToolContext, kg: *KgClient, node_id: u64, status_
         .completed => {
             // 一句话结论优先作闭合证据(改动一的"结晶":闭合时质量最高的一句总结);
             // 无 conclusion 才退回 evidence/description。
-            const evidence = (try supportedConclusion(ctx, args)) orelse
+            const conclusion = (try supportedConclusion(ctx, args)) orelse
                 (try extractUnescaped(ctx.allocator, args, "conclusion")) orelse
                 (try extractUnescaped(ctx.allocator, args, "evidence")) orelse
                 (try extractUnescaped(ctx.allocator, args, "description")) orelse
                 try ctx.allocator.dupe(u8, "completed");
+            defer ctx.allocator.free(conclusion);
+            const evidence = try verifiedConclusion(ctx, kg, node_id, conclusion);
             defer ctx.allocator.free(evidence);
             kg.closeTaskAs(node_id, evidence, kgAgentIdent(ctx)) catch |e| {
                 common.setErrorDetail(ctx.error_detail, ctx.allocator, "闭合计划步骤失败({s}): {s}", .{ @errorName(e), kg.detail() });
@@ -1244,9 +1380,11 @@ fn reopenTask(ctx: *const ToolContext, arena: std.mem.Allocator, id: []const u8,
         common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s} was already reopened as {s}; continue there. Nothing was changed.", .{ id, reopening.task_id });
         return error.TaskAlreadyClosed;
     };
-    const description = try std.fmt.allocPrint(arena, "{s}\n\nReopens {s}.\nPrevious conclusion: {s}\nOverturned by: {s}", .{
-        task.description, id, if (previous) |closure| closure.conclusion else "see the evidence of that task", reason,
+    const reopened = task_verification.TaskText.split(task.description);
+    const history = try std.fmt.allocPrint(arena, "{s}\n\nReopens {s}.\nPrevious conclusion: {s}\nOverturned by: {s}", .{
+        reopened.body, id, if (previous) |closure| closure.conclusion else "see the evidence of that task", reason,
     });
+    const description = try taskTextWith(arena, history, null, reopened.encoded);
     const successor = createKgTask(ctx, task.subject, description, null) orelse return error.KgUnavailable;
     const kg = ctx.kg.?;
     const closed_node = std.fmt.parseInt(u64, id["kg-".len..], 10) catch unreachable;
@@ -1270,21 +1408,23 @@ fn applyUpdate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
 
     const store = try requireStore(ctx);
-    var closed = false;
-    if (try extractString(args, "status")) |status_str| {
-        const st = TaskStatus.fromString(status_str) orelse return error.InvalidStatus;
-        try store.updateStatus(id, st);
-        if (st == .deleted) {
-            // 删除后不能再拿 id 查找；提前返回避免后续字段更新。
-            noteTasksChanged(ctx); // U6:frontier 变
-            return closedResult(ctx, "{\"ok\":true,\"deleted\":true");
-        }
-        closed = st == .completed;
+    const status: ?TaskStatus = if (try extractString(args, "status")) |text|
+        TaskStatus.fromString(text) orelse return error.InvalidStatus
+    else
+        null;
+    if (status == .deleted) {
+        try store.updateStatus(id, .deleted);
+        noteTasksChanged(ctx); // U6:frontier 变
+        return closedResult(ctx, "{\"ok\":true,\"deleted\":true");
     }
 
     const subject = try extractUnescaped(ctx.allocator, args, "subject");
     defer if (subject) |s| ctx.allocator.free(s);
-    const description = try extractUnescaped(ctx.allocator, args, "description");
+    const plain_description = try extractUnescaped(ctx.allocator, args, "description");
+    defer if (plain_description) |s| ctx.allocator.free(s);
+    const verification = try verificationArgument(ctx, ctx.allocator, args);
+    defer if (verification) |parsed| parsed.deinit();
+    const description = try revisedDescription(ctx, store, id, plain_description, verification);
     defer if (description) |s| ctx.allocator.free(s);
     const active_form = try extractUnescaped(ctx.allocator, args, "activeForm");
     defer if (active_form) |s| ctx.allocator.free(s);
@@ -1300,6 +1440,11 @@ fn applyUpdate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         });
     }
 
+    if (status) |requested| {
+        if (requested == .completed) try requireSessionTaskVerified(ctx, store, id);
+        try store.updateStatus(id, requested);
+    }
+
     // blocks / blockedBy：期望是 string 数组，简化只支持 addBlocks / addBlockedBy
     if (try extractStringArray(ctx.allocator, args, "addBlocks")) |items| {
         defer freeStringArray(ctx.allocator, items);
@@ -1311,7 +1456,7 @@ fn applyUpdate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
 
     noteTasksChanged(ctx); // U6:status/字段/blocks 任一变 → frontier 信号
-    if (closed) return closedResult(ctx, "{\"ok\":true");
+    if (status == .completed) return closedResult(ctx, "{\"ok\":true");
     return try ctx.allocator.dupe(u8, "{\"ok\":true}");
 }
 
@@ -1354,8 +1499,10 @@ pub fn executeStop(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         if (!kg.ready) return error.KgUnavailable;
         const node_id = std.fmt.parseInt(u64, id["kg-".len..], 10) catch return error.TaskNotFound;
         // conclusion 优先作闭合证据(与 updateKgTask 对齐)。
-        const evidence = (try extractUnescaped(ctx.allocator, args, "conclusion")) orelse
+        const conclusion = (try extractUnescaped(ctx.allocator, args, "conclusion")) orelse
             try ctx.allocator.dupe(u8, "completed");
+        defer ctx.allocator.free(conclusion);
+        const evidence = try verifiedConclusion(ctx, kg, node_id, conclusion);
         defer ctx.allocator.free(evidence);
         kg.closeTaskAs(node_id, evidence, kgAgentIdent(ctx)) catch |e| {
             common.setErrorDetail(ctx.error_detail, ctx.allocator, "闭合任务失败({s})", .{@errorName(e)});
@@ -1374,6 +1521,7 @@ pub fn executeStop(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         return out.toOwnedSlice(ctx.allocator);
     }
     const store = try requireStore(ctx);
+    try requireSessionTaskVerified(ctx, store, id);
     try store.updateStatus(id, .completed);
     noteTasksChanged(ctx); // U6:TaskStop 闭合 → frontier 变
     return closedResult(ctx, "{\"ok\":true,\"status\":\"completed\"");
