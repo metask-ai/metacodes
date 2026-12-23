@@ -777,7 +777,7 @@ test "a credential marker anywhere in the command still makes a dynamic evaluato
     try expectClass(.writes_secret, "X=\"security find-generic-password -s x -w\"; eval \"$X\" | tee out.txt");
     try expectClass(.reads_secret, "S='secret-tool lookup service suno'; bash -c \"$S\"");
     try expectClass(.reads_secret, "export Q=find-generic-pass'word'; source \"$HOME/run.sh\" \"$Q\"");
-    try expectClass(.reads_secret, "C='Get-StoredCredential -Target suno'; pwsh -Command \"$C\"");
+    try expectClass(.reads_secret, "C='Get-StoredCredential -Target suno'; pwsh -c \"$C\"");
     try expectClass(.reads_secret, "python3 -c \"$CODE\" find-generic-password");
     try expectClass(.none, "X=\"security verify-cert -c cert.pem\"; eval \"$X\"");
 }
