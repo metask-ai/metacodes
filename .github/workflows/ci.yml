@@ -1192,6 +1192,9 @@ jobs:
           - os: macOS
             runner: macos-latest
             target: aarch64-macos
+          - os: Windows
+            runner: windows-latest
+            target: x86_64-windows-msvc
     runs-on: ${{ needs.scope.outputs.tui_kernel == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       TUI_KERNEL: ${{ needs.scope.outputs.tui_kernel }}

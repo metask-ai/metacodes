@@ -2409,7 +2409,8 @@ class TuiKernelTest(unittest.TestCase):
                          ["Change scope"])
         rows = job["strategy"]["matrix"]["include"]
         self.assertEqual({(row["os"], row["runner"], row["target"]) for row in rows},
-                         {("Linux", "ubuntu-latest", "x86_64-linux-gnu"), ("macOS", "macos-latest", "aarch64-macos")})
+                         {("Linux", "ubuntu-latest", "x86_64-linux-gnu"), ("macOS", "macos-latest", "aarch64-macos"),
+                          ("Windows", "windows-latest", "x86_64-windows-msvc")})
         for row in rows:
             for switch, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
                 with self.subTest(os=row["os"], switch=switch):
@@ -2431,8 +2432,9 @@ class TuiKernelTest(unittest.TestCase):
         self.assertIn('zig build agentcore:rust -Dtarget="$target" -Doptimize=ReleaseSafe', script)
         self.assertIn("zig build dev", script)
         self.assertIn("cargo test --locked --no-fail-fast --features kernel", script)
-        self.assertIn('python3 scripts/stage_ripgrep_binary.py "$rg_arch" "$rg_os" "$temp/tui-kernel-rg"', script)
-        self.assertIn('export PATH="$temp/tui-kernel-rg:$PATH"', script)
+        self.assertIn('export PATH="$bundle/bin:$PATH"\nrg --version', script)
+        self.assertIn("METACODES_TUI_SKIP_LOG=", script)
+        self.assertIn("grep -v $'^environment\\t' \"$skips\"", script)
         self.assertNotIn("agentcore-lock", script)
         self.assertNotIn("fetch-bundle", script)
         smoke = re.search(r"^smoke=(\w+)$", script, re.MULTILINE).group(1)
@@ -2441,6 +2443,17 @@ class TuiKernelTest(unittest.TestCase):
         self.assertIn('--test launcher_smoke -- --ignored --exact "$smoke"', script)
         self.assertIn("METACODES_TEST_CLI_BIN=", script)
         self.assertIn('const LAUNCHER_ENV: &str = "METACODES_TEST_CLI_BIN";', test)
+        support = (ROOT / "apps/cli/tui-rs/tests/kernel_support/mod.rs").read_text(encoding="utf-8")
+        self.assertIn('pub const SKIP_LOG_ENV: &str = "METACODES_TUI_SKIP_LOG";', support)
+
+    def test_windows_runs_the_tests_without_the_unix_launcher_smoke(self) -> None:
+        script = TUI_KERNEL_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('*-windows-*) windows=1 ;;', script)
+        branch = script[script.index('if [ "$windows" = 1 ]; then\n  echo'):script.index('echo "::group::Rust TUI tests')]
+        self.assertIn("zig build dev", branch.split("else", 1)[1])
+        self.assertIn("--test launcher_smoke", branch.split("else", 1)[1])
+        self.assertNotIn("zig build dev", branch.split("else", 1)[0])
+        self.assertIn("cargo test --locked --no-fail-fast --features kernel", script[script.index('echo "::group::Rust TUI tests'):])
 
 
 class TuiRsTest(unittest.TestCase):
@@ -2613,6 +2626,10 @@ class TuiRsTest(unittest.TestCase):
             with self.subTest(windows=command):
                 self.assertIn(command, windows)
         self.assertNotIn("--test ", windows)
+        released = script.split("\n  *)\n", 1)[1].split(";;", 1)[0]
+        self.assertIn('export PATH="$METASK_AGENTCORE_BUNDLE_DIR/bin:$PATH"', released)
+        self.assertIn('export METACODES_TUI_SKIP_LOG="$skips"', released)
+        self.assertLess(released.index("METACODES_TUI_SKIP_LOG"), released.index('run "Tests (kernel)"'))
 
     def test_the_first_frame_script_runs_the_test_it_names_against_the_binary_it_is_given(self) -> None:
         script = FIRST_FRAME_SCRIPT.read_text(encoding="utf-8")

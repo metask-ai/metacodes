@@ -35,12 +35,19 @@ case "$target" in
       echo "ci_tui_rs.sh: METASK_AGENTCORE_BUNDLE_DIR names the AgentCore bundle apps/cli/tui-rs/agentcore-lock/$target.json pins" >&2
       exit 2
     fi
+    export PATH="$METASK_AGENTCORE_BUNDLE_DIR/bin:$PATH"
+    skips="$temp/tui-rs-skips.log"
+    : > "$skips"
+    export METACODES_TUI_SKIP_LOG="$skips"
     run "Format" cargo fmt --check
     run "Clippy" cargo clippy --locked --all-targets -- -D warnings
     run "Clippy (kernel)" cargo clippy --locked --all-targets --features kernel -- -D warnings
     run "Tests" cargo test --locked --no-fail-fast
     run "Tests (kernel)" cargo test --locked --no-fail-fast --features kernel
     run "Tests (crossterm event parser)" cargo test --locked --no-fail-fast --manifest-path third_party/crossterm/Cargo.toml --lib event::
+    echo "::group::Tests the released kernel skipped"
+    if [ -s "$skips" ]; then cut -f1,3 "$skips" | sort | uniq -c; else echo "none"; fi
+    echo "::endgroup::"
     ;;
 esac
 

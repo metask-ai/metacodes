@@ -400,7 +400,7 @@ fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String)
     let layout = tempfile::tempdir().expect("layout");
     let bin = layout.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
-    let program = bin.join("metacodes-tui");
+    let program = bin.join(kernel_support::exe("metacodes-tui"));
     runnable::copy(std::path::Path::new(BIN), &program);
     let bundle = kernel_support::bundle_bin();
     let mut tools = vec!["metacodes-fs-helper"];
@@ -408,7 +408,8 @@ fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String)
         tools.push("rg");
     }
     for tool in tools {
-        runnable::copy(&bundle.join(tool), &bin.join(tool));
+        let name = kernel_support::exe(tool);
+        runnable::copy(&bundle.join(&name), &bin.join(&name));
     }
     if with_cli {
         runnable::script(&bin.join("metacodes"), "exit 0\n");
@@ -509,7 +510,7 @@ fn grep_with_an_old_rg_on_path(with_cli: bool) -> String {
         (MARKS_ENV.to_string(), "1".to_string()),
         (
             "PATH".to_string(),
-            format!("{}:{}", old.path().display(), kernel_support::SYSTEM_PATH),
+            kernel_support::search_path_with(old.path()),
         ),
     ];
     let mut s = Session::start(spec, dir);
