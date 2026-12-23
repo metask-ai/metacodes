@@ -95,10 +95,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         if (filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
-    const read_file = pfs.fileInfo(fd) catch {
-        _ = pfs.close(fd);
-        return error.FileNotFound;
-    };
+    const read_file = pfs.regularFileIdentity(fd) catch null;
     const original = blk: {
         defer _ = pfs.close(fd);
         const sz = read_state.statFd(fd) catch null;
@@ -167,7 +164,7 @@ fn finalizeWrite(
     ctx: *const ToolContext,
     allocator: std.mem.Allocator,
     file_path: []const u8,
-    read_file: pfs.FileInfo,
+    read_file: ?pfs.FileIdentity,
     old_content: []const u8,
     content: []const u8,
 ) ![]u8 {

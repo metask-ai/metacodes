@@ -6,7 +6,7 @@
   replace a file in the original checkout with the worktree's copy. `Read`,
   `Edit`, `Write`, `NotebookEdit` and `ApplyPatch` now read and write a relative
   path in the same directory, the one the agent was started in, and `Glob` and
-  `Grep` search there too. `Edit` also refuses to write when the file it would
+  `Grep` (offered in `-p` only on Windows) search there too. `Edit` also refuses to write when the file it would
   write is not the file it read.
 - **`CodeMap` and `FindSymbol` read and search the Session's working directory:**
   when the host process runs in another directory (an embedding Host, or the
