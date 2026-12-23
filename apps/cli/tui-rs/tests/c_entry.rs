@@ -7,6 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use metacodes_tui::app::startup::RECOVERED_ENV;
+use metacodes_tui::app::startup::SESSIONS_ROOT_ENV;
+use metacodes_tui::app::startup::take_sessions_root_from_process;
 use metacodes_tui::c_entry::MetacodesTuiLaunchOptions;
 use metacodes_tui::c_entry::MetacodesTuiSlice;
 use metacodes_tui::c_entry::catch_boundary;
@@ -168,10 +170,18 @@ fn c_entry_launch_options_layout_starts_with_struct_size() {
         9 * size_of::<usize>() + 2
     );
     assert_eq!(
-        offset_of!(MetacodesTuiLaunchOptions, _reserved),
+        offset_of!(MetacodesTuiLaunchOptions, has_sessions_root),
         9 * size_of::<usize>() + 3
     );
-    let expected_size = if size_of::<usize>() == 8 { 80 } else { 44 };
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, _reserved),
+        9 * size_of::<usize>() + 4
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, sessions_root),
+        9 * size_of::<usize>() + 8
+    );
+    let expected_size = if size_of::<usize>() == 8 { 96 } else { 52 };
     assert_eq!(size_of::<MetacodesTuiLaunchOptions>(), expected_size);
     assert_eq!(align_of::<MetacodesTuiLaunchOptions>(), align_of::<usize>());
     assert_eq!(
@@ -215,6 +225,10 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
     let mut bad_recovered_flag = MetacodesTuiLaunchOptions::empty();
     bad_recovered_flag.has_recovered_state = 2;
     assert_eq!(unsafe { entry(&bad_recovered_flag) }, 2);
+
+    let mut bad_sessions_root_flag = MetacodesTuiLaunchOptions::empty();
+    bad_sessions_root_flag.has_sessions_root = 2;
+    assert_eq!(unsafe { entry(&bad_sessions_root_flag) }, 2);
 
     let mut null_args = MetacodesTuiLaunchOptions::empty();
     null_args.args_len = 1;
@@ -273,6 +287,11 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
     opts_bad_recovered.recovered_state = MetacodesTuiSlice::from_bytes(bad_utf8);
     assert_eq!(unsafe { entry(&opts_bad_recovered) }, 2);
 
+    let mut opts_bad_sessions_root = MetacodesTuiLaunchOptions::empty();
+    opts_bad_sessions_root.has_sessions_root = 1;
+    opts_bad_sessions_root.sessions_root = MetacodesTuiSlice::from_bytes(bad_utf8);
+    assert_eq!(unsafe { entry(&opts_bad_sessions_root) }, 2);
+
     for invalid_newline in [&b""[..], &b"bogus"[..], &b"ctrl-j:unknown"[..]] {
         let mut opts_invalid_newline = MetacodesTuiLaunchOptions::empty();
         opts_invalid_newline.has_newline = 1;
@@ -307,6 +326,11 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
         bad_rec.has_recovered_state = 0;
         bad_rec.recovered_state = slice;
         assert_eq!(unsafe { entry(&bad_rec) }, 2);
+
+        let mut bad_root = MetacodesTuiLaunchOptions::empty();
+        bad_root.has_sessions_root = 0;
+        bad_root.sessions_root = slice;
+        assert_eq!(unsafe { entry(&bad_root) }, 2);
     }
 }
 
@@ -334,6 +358,14 @@ fn c_entry_decodes_struct_handoff_fields_without_reading_env() {
         ))
     );
     assert_eq!(handoff.recovered.as_deref(), Some("recovered 3 sessions"));
+    assert_eq!(handoff.sessions_root, None);
+
+    opts.has_sessions_root = 1;
+    opts.sessions_root = MetacodesTuiSlice::from_bytes(b"/home/u/.metacodes");
+    let (_, decided) = unsafe { decode_launch_options(&opts) }.expect("decode sessions root");
+    assert_eq!(decided.sessions_root.as_deref(), Some("/home/u/.metacodes"));
+    opts.has_sessions_root = 0;
+    opts.sessions_root = MetacodesTuiSlice::EMPTY;
 
     opts.has_invoked_command = 0;
     opts.invoked_command = MetacodesTuiSlice::EMPTY;
@@ -367,12 +399,18 @@ fn c_entry_absent_invoked_command_ignores_env_var() {
 #[test]
 fn c_entry_does_not_remove_handoff_env_vars_when_called_with_struct_options() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restore = EnvRestore::capture(&[INVOKED_COMMAND_ENV, NEWLINE_ENV, RECOVERED_ENV]);
+    let _restore = EnvRestore::capture(&[
+        INVOKED_COMMAND_ENV,
+        NEWLINE_ENV,
+        RECOVERED_ENV,
+        SESSIONS_ROOT_ENV,
+    ]);
 
     unsafe {
         std::env::set_var(INVOKED_COMMAND_ENV, "env-cmd");
         std::env::set_var(NEWLINE_ENV, "shift-enter");
         std::env::set_var(RECOVERED_ENV, "env-recovered");
+        std::env::set_var(SESSIONS_ROOT_ENV, "env-sessions");
     }
 
     let version_arg = [MetacodesTuiSlice::from_bytes(b"--version")];
@@ -411,4 +449,24 @@ fn c_entry_does_not_remove_handoff_env_vars_when_called_with_struct_options() {
         std::env::var(RECOVERED_ENV).ok().as_deref(),
         Some("env-recovered")
     );
+    assert_eq!(
+        std::env::var(SESSIONS_ROOT_ENV).ok().as_deref(),
+        Some("env-sessions")
+    );
+}
+
+#[test]
+fn the_handed_sessions_root_is_taken_from_the_environment_once() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestore::capture(&[SESSIONS_ROOT_ENV]);
+    unsafe { std::env::set_var(SESSIONS_ROOT_ENV, "/home/u/.metacodes") };
+    assert_eq!(
+        take_sessions_root_from_process().as_deref(),
+        Some("/home/u/.metacodes")
+    );
+    assert!(std::env::var_os(SESSIONS_ROOT_ENV).is_none());
+    assert_eq!(take_sessions_root_from_process(), None);
+    unsafe { std::env::set_var(SESSIONS_ROOT_ENV, "") };
+    assert_eq!(take_sessions_root_from_process(), None);
+    assert!(std::env::var_os(SESSIONS_ROOT_ENV).is_none());
 }

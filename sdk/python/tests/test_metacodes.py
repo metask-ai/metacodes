@@ -122,7 +122,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(_native.RuntimeSettings.writer_product.offset, 104)
         self.assertEqual(_native.RuntimeSettings.sessions_dir.offset, 120)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
-        self.assertEqual(_native.PREVIEW_ALL, 0x1F)
+        self.assertEqual(_native.PREVIEW_ALL, 0x7F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
         self.assertEqual(metacodes.permission_mode_code("bypass"), 5)
         self.assertEqual(metacodes.permission_mode_code("prompt"), 1)

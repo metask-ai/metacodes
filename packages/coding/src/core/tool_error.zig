@@ -154,6 +154,7 @@ const ERROR_MAP = [_]ErrorSpec{
     // A sealed result could not be published at the batch commit boundary (#45): a storage problem, not the tool's fault; retrying the call may succeed.
     .{ .name = "ArtifactPublishFailed", .code = .io_error, .category = .system_error, .recoverable = true },
     .{ .name = "PathTraversal", .code = .path_traversal, .category = .safety, .recoverable = false },
+    .{ .name = "UnsupportedNetworkPath", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "DangerousCommand", .code = .dangerous_command, .category = .safety, .recoverable = false },
     .{ .name = "PermissionDenied", .code = .permission_denied, .category = .safety, .recoverable = false },
     // A permission prompt that timed out or was cancelled before anyone
@@ -173,6 +174,13 @@ const ERROR_MAP = [_]ErrorSpec{
     // Arguments that name one key twice (issue #494): the model can resend the
     // call with each key once, so it is its argument error, not a deny.
     .{ .name = "DuplicateArgumentKey", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "TaskNotVerified", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "TaskAlreadyClosed", .code = .invalid_args, .category = .user_error, .recoverable = false },
+    .{ .name = "VerificationMalformed", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "VerificationIncomplete", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "VerificationHidesExitCode", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "VerificationChecksNothing", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "VerificationUnavailable", .code = .capability_unsupported, .category = .user_error, .recoverable = true },
     .{ .name = "UnknownTool", .code = .unknown_tool, .category = .user_error, .recoverable = true },
     .{ .name = "NoToolMatch", .code = .unknown_tool, .category = .user_error, .recoverable = true },
     .{ .name = "FileNotFound", .code = .file_not_found, .category = .user_error, .recoverable = true },

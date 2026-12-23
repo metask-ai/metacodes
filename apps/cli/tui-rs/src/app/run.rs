@@ -166,13 +166,14 @@ where
         },
         || {
             let mut kernel = make_kernel(sink)?;
-            let state = prepare_state(
+            let mut state = prepare_state(
                 &mut kernel,
                 &options,
                 size.width,
                 size.height,
                 &mut suggestion,
             );
+            super::settings::show_unenforced_rules_warning(&mut state);
             Ok::<_, String>((kernel, state))
         },
     );
@@ -576,6 +577,13 @@ fn run_line_mode<K: Kernel>(
     };
     crate::term::own_lines();
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
+    if let Some(text) = state
+        .state_root
+        .as_deref()
+        .and_then(super::settings::unenforced_rules_warning)
+    {
+        crate::entry::write_stderr(&format!("warning: {text}\n"));
+    }
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
     let mut input = line_input()?;

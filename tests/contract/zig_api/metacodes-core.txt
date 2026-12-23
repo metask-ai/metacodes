@@ -4247,9 +4247,11 @@ metacodes-core.task_store.TaskStore.allocator: std.mem.Allocator
 metacodes-core.task_store.TaskStore.tasks: std.ArrayList(*Task)
 metacodes-core.task_store.TaskStore.next_id: u64 = 1
 metacodes-core.task_store.TaskStore.kg_closed: usize = 0
+metacodes-core.task_store.TaskStore.evidence: task_evidence.Log
 metacodes-core.task_store.TaskStore.mutex: sync.Mutex = .{}
 metacodes-core.task_store.TaskStore.mirror_path: ?[]u8 = null
 metacodes-core.task_store.TaskStore.claimer: ?[]u8 = null
+metacodes-core.task_store.TaskStore.verification_runs: task_verification.RunLedger = .{}
 metacodes-core.task_store.TaskStore.init: fn init(allocator: std.mem.Allocator) TaskStore
 metacodes-core.task_store.TaskStore.setMirror: fn setMirror(self: *TaskStore, mirror_path: []const u8) !void
 metacodes-core.task_store.TaskStore.setClaimer: fn setClaimer(self: *TaskStore, ident: ?[]const u8) !void
@@ -4290,6 +4292,11 @@ metacodes-core.task_store.TaskStore.latestInProgress: fn latestInProgress(self: 
 metacodes-core.task_store.TaskStore.latestInProgressKgTaskId: fn latestInProgressKgTaskId(self: *TaskStore) ?u64
 metacodes-core.task_store.TaskStore.ledgerCounts: fn ledgerCounts(self: *TaskStore) LedgerCounts
 metacodes-core.task_store.TaskStore.noteKgMirrorClosed: fn noteKgMirrorClosed(self: *TaskStore) void
+metacodes-core.task_store.TaskStore.recordClosure: fn recordClosure(self: *TaskStore, closure: task_evidence.Closure) !void
+metacodes-core.task_store.TaskStore.latestClosure: fn latestClosure(self: *TaskStore, id: []const u8) ?task_evidence.Closure
+metacodes-core.task_store.TaskStore.noteReopened: fn noteReopened(self: *TaskStore, id: []const u8, reason: []const u8, successor_id: []const u8) !void
+metacodes-core.task_store.TaskStore.closureCount: fn closureCount(self: *TaskStore) usize
+metacodes-core.task_store.TaskStore.renderClosureReview: fn renderClosureReview(self: *TaskStore, allocator: std.mem.Allocator, first: usize) !?[]u8
 metacodes-core.task_store.TaskStore.updateStatus: fn updateStatus(self: *TaskStore, id: []const u8, status: TaskStatus) !void
 metacodes-core.task_store.TaskStore.update: fn update( self: *TaskStore, id: []const u8, opts: struct { subject: ?[]u8 = null, description: ?[]u8 = null, active_form: ?[]u8 = null, owner: ?[]u8 = null, }, ) !void
 metacodes-core.task_store.TaskStore.updateBorrowed: fn updateBorrowed( self: *TaskStore, id: []const u8, opts: struct { subject: ?[]const u8 = null, description: ?[]const u8 = null, active_form: ?[]const u8 = null, owner: ?[]const u8 = null, }, ) !void
@@ -4381,6 +4388,7 @@ metacodes-core.job_registry.JobRegistry.sweeper: ?std.Thread = null
 metacodes-core.job_registry.JobRegistry.sweeper_quit: bool = false
 metacodes-core.job_registry.JobRegistry.sweeper_wake: sync.Condition = .{}
 metacodes-core.job_registry.JobRegistry.init: fn init(allocator: std.mem.Allocator) !JobRegistry
+metacodes-core.job_registry.JobRegistry.initFor: fn initFor(allocator: std.mem.Allocator, state_root: []const u8) !JobRegistry
 metacodes-core.job_registry.JobRegistry.initIn: fn initIn(allocator: std.mem.Allocator, temp_dir: []const u8) !JobRegistry
 metacodes-core.job_registry.JobRegistry.deinit: fn deinit(self: *JobRegistry) void
 metacodes-core.job_registry.JobRegistry.releaseSpool: fn releaseSpool(self: *JobRegistry, id: []const u8) void
@@ -7244,6 +7252,7 @@ metacodes-core.kg_client.KgClient.closeTaskAs: fn closeTaskAs(self: *KgClient, t
 metacodes-core.kg_client.KgClient.failTask: fn failTask(self: *KgClient, task_id: u64, evidence: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.failTaskAs: fn failTaskAs(self: *KgClient, task_id: u64, evidence: []const u8, agent_ident: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.deleteTask: fn deleteTask(self: *KgClient, task_id: u64) KgError!void
+metacodes-core.kg_client.KgClient.updateTaskText: fn updateTaskText(self: *KgClient, task_id: u64, text: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.taskReadiness: fn taskReadiness(self: *KgClient, task_id: u64) KgError!FrontierRow.Readiness
 metacodes-core.kg_client.KgClient.tagProvenance: fn tagProvenance(self: *KgClient, node_id: u64, session_id: []const u8) void
 metacodes-core.kg_client.KgClient.recall: fn recall(self: *KgClient, query: []const u8, limit: usize, include_tasks: bool) KgError![]RecallHit
@@ -8998,6 +9007,10 @@ metacodes-core.api_model_error.Send.serverRequestId: fn serverRequestId(self: *c
 metacodes-core.api_model_error.Sends: struct
 metacodes-core.api_model_error.Sends.items: []const Send
 metacodes-core.api_model_error.Sends.total: u32
+metacodes-core.api_model_error.ReplayedReasoning: enum
+metacodes-core.api_model_error.ReplayedReasoning.none
+metacodes-core.api_model_error.ReplayedReasoning.signed_thinking
+metacodes-core.api_model_error.ReplayedReasoning.encrypted_reasoning
 metacodes-core.api_model_error.Capture: struct
 metacodes-core.api_model_error.Capture.has_failure: bool = false
 metacodes-core.api_model_error.Capture.failure: Detail = .{}
@@ -9007,6 +9020,11 @@ metacodes-core.api_model_error.Capture.credential: ?SecretPrint = null
 metacodes-core.api_model_error.Capture.sends: SendLog = .{}
 metacodes-core.api_model_error.Capture.image_rejected: bool = false
 metacodes-core.api_model_error.Capture.thinking_rejected: bool = false
+metacodes-core.api_model_error.Capture.unexplained_refusal: bool = false
+metacodes-core.api_model_error.Capture.replayed: ReplayedReasoning = .none
+metacodes-core.api_model_error.Capture.held: Detail = .{}
+metacodes-core.api_model_error.Capture.held_attempts: u32 = 0
+metacodes-core.api_model_error.Capture.held_summary: ?last_error.Snapshot = null
 metacodes-core.api_model_error.Capture.finish: fn finish(self: *const Capture, out: *Detail) void
 metacodes-core.api_model_error.Scope: struct
 metacodes-core.api_model_error.Scope.previous: ?*Capture
@@ -9017,6 +9035,10 @@ metacodes-core.api_model_error.noteAttempt: fn noteAttempt() void
 metacodes-core.api_model_error.noteResponseHead: fn noteResponseHead(status: u16, request_id: ?[]const u8, retry_after_ms: ?u64, credential: []const u8) void
 metacodes-core.api_model_error.clearFailure: fn clearFailure() void
 metacodes-core.api_model_error.beginSends: fn beginSends() void
+metacodes-core.api_model_error.noteReplayed: fn noteReplayed(kind: ReplayedReasoning) void
+metacodes-core.api_model_error.suspectedReplay: fn suspectedReplay() ReplayedReasoning
+metacodes-core.api_model_error.holdFailure: fn holdFailure() void
+metacodes-core.api_model_error.restoreHeldFailure: fn restoreHeldFailure() void
 metacodes-core.api_model_error.nextSendIs: fn nextSendIs(kind: SendKind) void
 metacodes-core.api_model_error.noteSend: fn noteSend(body: []const u8) void
 metacodes-core.api_model_error.sends: fn sends() ?Sends
@@ -9938,6 +9960,8 @@ metacodes-core.api_request.SerializationReport.image_placeholders: usize = 0
 metacodes-core.api_request.SerializationReport.placeholder_ids: std.ArrayList([]const u8) = .empty
 metacodes-core.api_request.SerializationReport.request_prefix: ?reasoning_item.Digest = null
 metacodes-core.api_request.SerializationReport.signed_thinking_sent: bool = false
+metacodes-core.api_request.SerializationReport.encrypted_reasoning_sent: bool = false
+metacodes-core.api_request.SerializationReport.replayed: fn replayed(self: *const SerializationReport) @import("model_error.zig").ReplayedReasoning
 metacodes-core.api_request.SerializationReport.deinit: fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void
 metacodes-core.api_request.SerializationReport.notePlaceholder: fn notePlaceholder(self: *SerializationReport, allocator: std.mem.Allocator, tool_use_id: []const u8) !void
 metacodes-core.api_request.SerializationReport.imagesNative: fn imagesNative(self: SerializationReport) bool
@@ -10144,6 +10168,8 @@ metacodes-core.types.PreviewFeature.teamwork
 metacodes-core.types.PreviewFeature.comment_guard
 metacodes-core.types.PreviewFeature.background_watchdog
 metacodes-core.types.PreviewFeature.monitor_events
+metacodes-core.types.PreviewFeature.task_evidence
+metacodes-core.types.PreviewFeature.task_verification
 metacodes-core.types.PreviewFeature.parse: fn parse(name: []const u8) ?PreviewFeature
 metacodes-core.types.PreviewFeatures: struct(u8)
 metacodes-core.types.PreviewFeatures.execute_code: bool = false
@@ -10151,7 +10177,9 @@ metacodes-core.types.PreviewFeatures.teamwork: bool = false
 metacodes-core.types.PreviewFeatures.comment_guard: bool = false
 metacodes-core.types.PreviewFeatures.background_watchdog: bool = false
 metacodes-core.types.PreviewFeatures.monitor_events: bool = false
-metacodes-core.types.PreviewFeatures._unused: u3 = 0
+metacodes-core.types.PreviewFeatures.task_evidence: bool = false
+metacodes-core.types.PreviewFeatures.task_verification: bool = false
+metacodes-core.types.PreviewFeatures._unused: u1 = 0
 metacodes-core.types.PreviewFeatures.none: const PreviewFeatures = .{}
 metacodes-core.types.PreviewFeatures.all: const PreviewFeatures = blk: { var features: PreviewFeatures = .{}; for (std.enums.values(PreviewFeature)) |feature| @field(features, @tagName(feature)) = true; break :blk features; }
 metacodes-core.types.PreviewFeatures.has: fn has(self: PreviewFeatures, feature: PreviewFeature) bool
@@ -10942,6 +10970,17 @@ metacodes-core.tools.descriptions.BashHost.windows_shell
 metacodes-core.tools.descriptions.describeBash: fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeBashFor: fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, host: BashHost) anyerror![]u8
 metacodes-core.tools.descriptions.describeTask: fn describeTask(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
+metacodes-core.tools.descriptions.TASK_CREATE_SESSION_DESC: const = "Create a task in the in-session task list. Returns the new task id. Use for multi-step work you want to track across turns."
+metacodes-core.tools.descriptions.TASK_CREATE_TINYKG_DESC: const = "Create a persistent task in TinyKG's project DAG. Returns a stable kg-* id that survives compaction and restart; use TaskUpdate to claim, close with evidence, or record terminal failure."
+metacodes-core.tools.descriptions.TASK_UPDATE_SESSION_DESC: const = "Update an in-session task's status, fields, owner, or dependency links. Use pending/in_progress/completed/deleted and keep the list current as work proceeds. Set completed only after a check run in this session showed the result; work that was not measured or could not be compared is not completed."
+metacodes-core.tools.descriptions.TASK_UPDATE_TINYKG_DESC: const = <607 bytes, sha256 85129b172656>
+metacodes-core.tools.descriptions.TASK_CREATE_SESSION_EVIDENCE_DESC: const = TASK_CREATE_SESSION_DESC ++ TASK_OBJECTS_GUIDANCE
+metacodes-core.tools.descriptions.TASK_CREATE_TINYKG_EVIDENCE_DESC: const = TASK_CREATE_TINYKG_DESC ++ TASK_OBJECTS_GUIDANCE
+metacodes-core.tools.descriptions.TASK_UPDATE_SESSION_EVIDENCE_DESC: const = TASK_UPDATE_SESSION_DESC ++ TASK_CLOSING_GUIDANCE
+metacodes-core.tools.descriptions.TASK_UPDATE_TINYKG_EVIDENCE_DESC: const = TASK_UPDATE_TINYKG_DESC ++ TASK_CLOSING_GUIDANCE ++ " A reopened kg-* task continues under a new id returned as reopened_as."
+metacodes-core.tools.descriptions.TASK_CREATE_VERIFICATION_GUIDANCE: const = " Give it a verification: what is checked, what counts as passing, and the command that checks it."
+metacodes-core.tools.descriptions.TASK_UPDATE_VERIFICATION_GUIDANCE: const = " Complete a task only by passing its verification: run its verification command with Bash, then set completed in a later turn; the host refuses otherwise. When the right check changes, replace the verification first. A task that turns out not to apply is marked deleted (failed for kg-* tasks), not completed."
+metacodes-core.tools.descriptions.TASK_STOP_EVIDENCE_DESC: const = "Stop a backgrounded agent job (agent_* id, or agent_job_id arg): requests termination of the running subagent. It does not close task-list items; close those with TaskUpdate."
 metacodes-core.tools.descriptions.describeTaskGet: fn describeTaskGet(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeTaskCreate: fn describeTaskCreate(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeTaskList: fn describeTaskList(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
@@ -10987,7 +11026,7 @@ metacodes-core.tools.ToolOffer.agent_teams: bool = false
 metacodes-core.tools.ToolOffer.tinykg: bool = true
 metacodes-core.tools.SEARCH_TOOLS: const = [_][]const u8{ "Glob", "Grep" }
 metacodes-core.tools.searchToolsRegistered: fn searchToolsRegistered() bool
-metacodes-core.tools.registry: const []const ToolEntry = <46921 bytes, sha256 718dc4bfa98c>
+metacodes-core.tools.registry: const []const ToolEntry = <47232 bytes, sha256 103bb4ff2d87>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry

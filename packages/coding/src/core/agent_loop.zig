@@ -498,7 +498,9 @@ pub const Options = struct {
     auto_compact_threshold: ?usize = null,
     /// Wire-size safety net for image results (they bypass the byte budgets):
     /// before each request the oldest *delivered* image results are stubbed
-    /// until the active history's image bytes fit under this cap. Defaults to
+    /// until the active history's image bytes fit under this cap and under
+    /// what types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST leaves after the request's
+    /// non-image bytes and a headroom. Defaults to
     /// types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST; tests lower it.
     image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST,
     /// 自动 compact 保留的消息数（最新的 N 条）
@@ -1743,6 +1745,15 @@ const ToolAdmission = struct {
                 return dslot;
             }
         };
+        if (try @import("../tools/unsupported_path.zig").refusal(allocator, canonical_name, eff_input)) |content| return .{
+            .decision = .denied,
+            .name = tu.name,
+            .id = tu.id,
+            .input = eff_input,
+            .admitted_input = eff_input,
+            .content = content,
+            .is_error = true,
+        };
         const offered_category = if (opts.tool_dispatcher) |dispatcher| dispatcher.category(tu.name) else null;
         const not_offered = if (opts.tool_dispatcher) |dispatcher|
             dispatcher.unknown_tool_policy == .reject and offered_category == null
@@ -2639,6 +2650,10 @@ fn runCounted(
     // the Run's count. The per-request allowance is counted per turn below.
     var stream_turn_retries: u8 = 0;
     var requirement_ledger_state = requirement_ledger_mod.State{};
+    var pending_task_review: ?usize = if (opts.preview.task_evidence)
+        if (opts.tasks) |store| store.closureCount() else null
+    else
+        null;
     var delivery_cadence_state = delivery_cadence_mod.State{};
     // 进度更新义务(#114):沉默段 = 连续"只调工具不说话"的轮数 + 距上一次可见文本的时长;任何可见
     // 文本或一次决策归零。终局记录与交付节奏门同款(评测 trace 据此归因 host 注入)。
@@ -2766,6 +2781,7 @@ fn runCounted(
         .required_first_repairs = &required_first_repairs,
         .stream_turn_retries = &stream_turn_retries,
         .requirement_ledger_state = &requirement_ledger_state,
+        .pending_task_review = &pending_task_review,
         .delivery_cadence_state = &delivery_cadence_state,
         .progress_state = &progress_state,
         .stall_state = stall_state,
@@ -2808,6 +2824,36 @@ fn runCounted(
     return result;
 }
 
+const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
+
+fn imageAllowance(image_cap: usize, non_image_bytes: usize) usize {
+    return @min(image_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
+}
+
+fn lastAssistantBytes(conversation: *const Conversation) usize {
+    var index = conversation.messages.items.len;
+    while (index > conversation.activeStart()) {
+        index -= 1;
+        const m = conversation.messages.items[index];
+        if (m.role == .assistant) return messageNonImageBytes(m);
+    }
+    return 0;
+}
+
+fn messageNonImageBytes(m: msg.Message) usize {
+    var total: usize = 0;
+    for (m.blocks) |block| switch (block) {
+        .image => {},
+        .tool_result => |result| if (json_mod.extractImageResult(result.content) == null) {
+            total +|= result.content.len +| result.tool_use_id.len;
+        },
+        .text, .thinking, .unknown => |text| total +|= text.len,
+        .tool_use => |use| total +|= use.input.len +| use.name.len +| use.id.len,
+        .reasoning_item => |item| total +|= item.json.len,
+    };
+    return total;
+}
+
 const TurnDriver = struct {
     conversation: *Conversation,
     provider: provider_mod.Provider,
@@ -2840,6 +2886,7 @@ const TurnDriver = struct {
     required_first_repairs: *u8,
     stream_turn_retries: *u8,
     requirement_ledger_state: *requirement_ledger_mod.State,
+    pending_task_review: *?usize,
     delivery_cadence_state: *delivery_cadence_mod.State,
     progress_state: *progress_updates_mod.State,
     stall_state: ?*stall_gate_mod.State,
@@ -2867,6 +2914,16 @@ const TurnDriver = struct {
     cache_detector: *@import("cache_break.zig").CacheBreakDetector,
     context_warning_emitted: *bool,
     compact_summary_reserve_tokens: *usize,
+    last_request_non_image_bytes: usize = 0,
+
+    fn turnImageAllowance(driver: *@This(), items: []const result_projection.Item) usize {
+        var pending: usize = 0;
+        for (items) |item| {
+            if (json_mod.extractImageResult(item.content.*) == null) pending +|= item.content.*.len;
+        }
+        const non_image = driver.last_request_non_image_bytes +| lastAssistantBytes(driver.conversation) +| pending;
+        return imageAllowance(driver.opts.image_request_bytes_cap, non_image +| non_image / 8) -| driver.conversation.nonTrimmableImageBytes();
+    }
 
     fn turnLimit(driver: *@This()) u32 {
         return driver.opts.max_turns +| driver.kg_coverage_borrowed_turns.* +| driver.learning_borrowed_turns.* +| driver.verifier_borrowed_turns.*;
@@ -3502,6 +3559,7 @@ const TurnDriver = struct {
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
         var request_thinking_retries: u8 = 0;
+        var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
         // The Run's count when this request started: the Run allowance this
@@ -3629,22 +3687,34 @@ const TurnDriver = struct {
             }
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
-            const image_trim = result_projection.trimDeliveredImageBytes(conversation, opts.image_request_bytes_cap);
-            if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, opts.image_request_bytes_cap });
-            }
-            if (image_trim.remaining_over_cap > 0) {
-                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, opts.image_request_bytes_cap });
-            }
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
             var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                 .harnessmm = harnessmm_enabled,
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const image_cap = image_cap: {
+                const est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                defer allocator.free(est.body);
+                driver.last_request_non_image_bytes = est.body.len;
+                break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
+            };
+            const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
+            if (image_trim.reduction.changed()) {
+                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+                const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                    .harnessmm = harnessmm_enabled,
+                    .rsi = opts.rsi,
+                }, history_images);
+                freeApiMessages(&api_messages, allocator);
+                api_messages = rebuilt;
+            }
+            if (image_trim.remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
+            }
             const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
-            if (conversation.signed_replays.stopped(signed_route))
-                try rejected_thinking.withholdSigned(allocator, api_messages.items);
+            if (conversation.signed_replays.stopped(signed_route) or suspected_replay != .none)
+                try rejected_thinking.withholdReplayed(allocator, api_messages.items);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
                     allocator,
@@ -3661,7 +3731,7 @@ const TurnDriver = struct {
                     // admits or refuses a child request on the wrong number.
                     .max_output_tokens = provider.maxTokensFor(opts.model_override),
                 }))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls }) };
             }
 
             // 击穿检测必须跟真实 provider 前缀走：swarm addendum 会改变 effective
@@ -3682,7 +3752,7 @@ const TurnDriver = struct {
                 );
             }
 
-            const max_provider_attempts = providerAttemptLimit(opts.request_gate != null);
+            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(opts.request_gate != null);
             reporter.attempts_before = request_attempts_spent;
             const request_sha256 = if (opts.execution_boundary != null)
                 canonicalAgentRequestSha256(
@@ -3780,6 +3850,14 @@ const TurnDriver = struct {
                     else
                         "api_error",
                 } });
+                if (suspected_replay != .none) switch (err) {
+                    error.Aborted, error.DurableCapacityExceeded => {},
+                    else => {
+                        log.err("agent", "request without replayed reasoning failed too turn={d}: {s}; keeping the reasoning and the first failure", .{ turns + 1, @errorName(err) });
+                        model_error.restoreHeldFailure();
+                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                    },
+                };
                 switch (err) {
                     // Refused before any network I/O by the durable-state
                     // owner, which asks for compaction first (issue #430).
@@ -3868,6 +3946,13 @@ const TurnDriver = struct {
                             if (removed > 0) {
                                 request_thinking_retries += 1;
                                 log.warn("agent", "provider rejected replayed thinking turn={d}: removed {d} signed item(s), retrying once", .{ turns + 1, removed });
+                                continue :request_recovery;
+                            }
+                            suspected_replay = model_error.suspectedReplay();
+                            if (suspected_replay != .none) {
+                                request_thinking_retries += 1;
+                                model_error.holdFailure();
+                                log.warn("agent", "provider answered 400 to a request with replayed reasoning turn={d}: retrying once without it", .{turns + 1});
                                 continue :request_recovery;
                             }
                         }
@@ -3978,6 +4063,15 @@ const TurnDriver = struct {
                         break;
                     },
                 };
+                if (suspected_replay != .none) {
+                    const kind = suspected_replay;
+                    suspected_replay = .none;
+                    const removed = rejected_thinking.confirmRefused(conversation, signed_route, kind) catch |err| blk: {
+                        log.warnId("agent", rid, "removing refused reasoning from the session stopped: {s}", .{@errorName(err)});
+                        break :blk 0;
+                    };
+                    log.warnId("agent", rid, "request without replayed reasoning was accepted: removed {d} item(s) from the session", .{removed});
+                }
                 const ev = ev_opt orelse break;
                 switch (ev) {
                     .text => |text| {
@@ -4318,6 +4412,10 @@ const TurnDriver = struct {
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
+                if (suspected_replay != .none) {
+                    model_error.restoreHeldFailure();
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                }
                 if (can_recover_context_error) {
                     if (recoverContextWindowExceeded(.{
                         .conversation = conversation,
@@ -4357,6 +4455,13 @@ const TurnDriver = struct {
                     if (removed > 0) {
                         request_thinking_retries += 1;
                         log.warnId("agent", rid_for_turn, "provider rejected replayed thinking in the stream: removed {d} signed item(s), retrying once", .{removed});
+                        continue :request_recovery;
+                    }
+                    suspected_replay = model_error.suspectedReplay();
+                    if (suspected_replay != .none) {
+                        request_thinking_retries += 1;
+                        model_error.holdFailure();
+                        log.warnId("agent", rid_for_turn, "provider refused a request with replayed reasoning in the stream: retrying once without it", .{});
                         continue :request_recovery;
                     }
                 }
@@ -4774,6 +4879,17 @@ const TurnDriver = struct {
                         try conversation.appendHostText(requirement_ledger_mod.SHALLOW_NUDGE_TEXT);
                         return .continue_run;
                     },
+                }
+            }
+            if (driver.pending_task_review.*) |first_closure| {
+                if (try opts.tasks.?.renderClosureReview(allocator, first_closure)) |review| {
+                    defer allocator.free(review);
+                    driver.pending_task_review.* = null;
+                    output_channel.close(.commentary, assistant_text.items);
+                    log.infoId("agent", rid, "task review of the conclusions closed in this run", .{});
+                    backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+                    try conversation.appendHostText(review);
+                    return .continue_run;
                 }
             }
             // 任务义务门:author 上一轮为本任务学得的收尾义务未满足 →
@@ -5404,6 +5520,9 @@ const TurnDriver = struct {
         // action must mark the run dirty before any early return.
         if (!in_learning_pass and opts.check_gate != null) check_gate_state.observeSlots(allocator, observed_slots);
         if (!in_learning_pass and test_integrity_state.armed) test_integrity_state.observeSlots(allocator, observed_slots);
+        if (opts.preview.task_verification) {
+            if (opts.tasks) |store| store.verification_runs.observeTurn(store.allocator, observed_slots);
+        }
         // Stall-gate sensor, same placement: the content is still on the slots
         // (it moves into result_blocks below). First forget what the model can
         // no longer see — compaction or microcompaction since the last round —
@@ -5557,7 +5676,7 @@ const TurnDriver = struct {
             const suspended_projection_stats = try result_projection.project(allocator, suspended_items, .{
                 .session_root = opts.artifact_root,
                 .budget = toolResultBudget(provider, opts),
-                .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
+                .per_turn_image_bytes = driver.turnImageAllowance(suspended_items),
             });
             if (opts.tool_result_metrics) |metrics| metrics.recordProjection(suspended_projection_stats);
             // result_blocks 这轮不提交(挂起不落 partial user 消息);释放已 append 的(本应为空)。
@@ -5702,7 +5821,7 @@ const TurnDriver = struct {
         const projection_stats = try result_projection.project(allocator, projection_items, .{
             .session_root = opts.artifact_root,
             .budget = toolResultBudget(provider, opts),
-            .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
+            .per_turn_image_bytes = driver.turnImageAllowance(projection_items),
         });
         if (opts.tool_result_metrics) |metrics| metrics.recordProjection(projection_stats);
         if (projection_stats.changed() or projection_stats.budget_exhausted) {
@@ -6225,7 +6344,7 @@ fn estimateNextRequestTokens(
     var api_messages = try buildApiMessages(conversation, allocator, inject_user_context, synthetic_user_input);
     defer freeApiMessages(&api_messages, allocator);
     if (conversation.signed_replays.stopped(.of(provider.endpointId(), model_override orelse provider.model())))
-        try rejected_thinking.withholdSigned(allocator, api_messages.items);
+        try rejected_thinking.withholdReplayed(allocator, api_messages.items);
     return estimateApiRequestTokens(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override);
 }
 

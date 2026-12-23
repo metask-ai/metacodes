@@ -135,6 +135,8 @@ Preview features default to disabled, and each has its own switch:
 | `comment_guard` | The no-comment instruction and the editors' comment check |
 | `background_watchdog` | A time limit on background Bash jobs (`timeout`, default 30 minutes, at most 2 hours) and a one-time notice when a background job seems to wait for interactive input |
 | `monitor_events` | `Monitor` pushes each batch of stdout lines to the model as a `<task-notification>` event |
+| `task_evidence` | A task closes only with a conclusion, its basis and the evidence; reopening it needs a reason; the conclusions are reviewed once before the final answer |
+| `task_verification` | A task takes a `verification` (criteria and command) and completes only after that command has run and passed in this session |
 
 `--preview` enables every feature and `--no-preview` disables every feature.
 `--preview=<list>` and `--no-preview=<list>` take comma-separated feature names
@@ -188,7 +190,8 @@ out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
 AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
-`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
+`_TASK_VERIFICATION`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
 `new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
@@ -204,6 +207,57 @@ text with a known baseline and up to 512 KiB on each side. It uses the bundled
 highlighter's string and comment rules, so language-specific constructs can be
 misclassified. It skips Bash sources containing `<<`, and YAML and CSS files entirely. Writes by shell commands,
 external tools and edits to unsupported formats rely on the prompt guidance.
+
+`task_evidence` ties each decision to the task it settles. It changes the
+`Task*` tools and adds one message at the end of a Run:
+
+- `TaskUpdate` with `status=completed` requires `conclusion`, `basis` (the rule
+  or requirement, quoted, with its source) and `evidence` (what was observed);
+  `failed` and `deleted` require `conclusion`. A call that lacks one fails with
+  `TaskEvidenceRequired` and changes nothing. A persistent `kg-*` task stores
+  all three as its closure evidence; `TaskGet` returns them as `closure` for an
+  in-session task.
+- A closed task is reopened with `status=in_progress` or `pending` and
+  `overturned_by`, the evidence or rule text that overturns the old basis. An
+  in-session task keeps its id. A `kg-*` task is terminal in TinyKG, so a
+  successor task linked by `derived_from` continues it, and the result names it
+  in `reopened_as`.
+- `TaskCreate` accepts `objects`, up to 200 names, and creates one task for
+  each, titled `<subject>: <object>`.
+- `TaskStop` stops background agent jobs only.
+- When the model ends its turn, a Run that closed at least one task as
+  completed gets one `[task review]` message listing the conclusions closed in
+  that Run with their basis and evidence, and the model compares them with its
+  final answer and files.
+
+The runtime checks that the fields are present, not that a quotation is
+accurate or that the conclusion follows from it. The list behind the review is
+kept in memory: conclusions closed before a restart are in TinyKG only.
+
+`task_verification` lets a task complete only after its check has run:
+
+- `TaskCreate` and `TaskUpdate` take `verification`: `criteria`, what is checked
+  and what counts as passing, and `command`, a shell command that exits 0 only
+  when the criteria hold. `TaskUpdate` replaces it at any time while the task is
+  open.
+- `TaskUpdate` with `status=completed` and `TaskStop` fail with
+  `TaskNotVerified`, and the task stays open, until exactly that command has run
+  through `Bash` in this session, in an earlier turn and after the last observed
+  file change, and exited 0. The last run of a command decides. A background run
+  counts once `BashOutput` reports that it exited. Files written by running a
+  task's verification command, such as build output, do not void other runs.
+- A command that hides its exit code (an unquoted `;`, `|`, `||`, `&` or line
+  break) or only prints text is refused when the verification is set.
+- A persistent `kg-*` task stores the criteria, the command and its output with
+  the closure evidence.
+- `deleted` (`failed` for `kg-*` tasks) needs no verification.
+- Without `Bash` in the request, a verification cannot be set, a task that has
+  one stays open, and other tasks complete as before.
+
+The runtime checks that the command ran and passed, not that it is the right
+check for the criteria. File changes that the workspace observation does not see,
+including those of subagents, do not void an earlier run, and runs are not kept
+across a restart.
 
 `monitor_events` turns `Monitor` from a job the model polls with `BashOutput`
 into an event stream. Each non-empty stdout line of the monitored command is an
@@ -1498,9 +1552,8 @@ A tool call without its result and a result without its call are dropped,
 messages of one role in a row are merged and the conversation starts at the
 first user message, so the provider accepts the history. The session's model
 reads `imported:<source>`. A file that is not that source's session, and a
-session larger than the transcript loader reads back (16 MiB per message, 128
-MiB in all), exit 1 and store nothing. Every
-NDJSON line is valid UTF-8: string fields go through the repository's JSON
+session larger than the transcript loader reads back (128 MiB in all, 16 MiB
+for one text, tool input or result), exit 1 and store nothing. Every NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
 `input_bytes` keep counting the raw payload; a `text`/`thinking` delta cut
@@ -1766,18 +1819,23 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
-(16 MiB, under every wired provider's inline-image request limit): the
-projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop clears the oldest
-already-delivered images — both image tool results and first-class user
-`.image` blocks — until the active history fits
-(`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). A cleared user image is replaced in place
+on the wire are capped separately: a request's images get what
+`types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
+`provider_request_cap_bytes`, under every wired provider's inline-image
+request limit) leaves after the request's other bytes — system prompt, tool
+definitions and conversation text, measured the way the AgentCore budget
+measures them — and 128 KiB of headroom, and never more than
+`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+loop clears the oldest already-delivered images — both image tool results
+and first-class user `.image` blocks — until the active history fits, and
+the projection spills the largest images of the current turn that would not
+fit, estimated from the last request's other bytes, into artifact envelopes.
+A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
+the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
-what the cap leaves after undelivered (non-trimmable) images.
+what is left after undelivered (non-trimmable) images.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -2096,6 +2154,18 @@ items ends a row. The count lives in memory with the conversation, per endpoint
 and model. Compaction and a copy of the conversation keep it; a sub-agent and a
 resumed session start without it. This covers Bedrock's items too.
 
+A 400 worded in any other way may be the same refusal, and so may an error
+frame inside an accepted stream that stands for a 400 and comes before any
+output. When the refused request carried such items and the answer names no
+other cause the agent loop knows (context window, output limit, image, rate
+limit, quota, billing or credit, authentication, model, unsupported endpoint,
+`cache_control`), the loop sends it once more with the items left out of the
+request only. Once that answer starts to stream normally, the items leave the
+conversation and the refusal counts as above. If it fails too, whatever the
+reason, the items stay, nothing is counted and the first failure is the one
+reported. A request without such items is never sent again for this. OpenAI
+Responses' encrypted reasoning takes the same path.
+
 Each item counts as 2,048 tokens in the conversation's own estimate, like the
 Responses items. The estimate and the AgentCore byte budget that serialize the
 request in the Anthropic shape count an Anthropic item's real bytes and leave
@@ -2390,6 +2460,12 @@ the file in one warning: a startup notice in the Rust TUI, a line on stderr
 for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
 
+Rules in the older `permission_rules` array of that `config.json` are enforced by
+`-p` and not by the Rust TUI. When the array holds a `deny` or `ask` rule that
+`-p` would load, the TUI says so in one warning at startup, on stderr in line
+mode, and `/permissions` marks each rule `not enforced here`
+([rewriting them](LOCAL_CONFIG.md#permission_rules-in-configjson)).
+
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare case-insensitively, so `.ENV`,
 `.git\config` and `.GIT/config` are `.env` and `.git/config`. Names compare
@@ -2477,6 +2553,21 @@ permission modes such a read asks first. A call that writes a password to a file
 or exports a keychain asks in every mode, including full access, and offers no
 "always allow". Its permission request carries `"reason":"credential_to_file"`
 (also on the wire v1 `permission` request); every other request has no `reason`.
+A `source`, `.` or `eval` of a variable or a command substitution, or a
+`bash -c`, `python3 -c`, `node -e` or `pwsh -Command` whose script holds one,
+counts as such a read only when the command's text names a credential tool
+somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
+...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
+`source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
+`bash -c "cd $DIR && make"` run like any other command, with their output.
+A program taken from a variable counts only when its first non-option
+argument is a credential tool. `.RetrievePassword(` and
+`.GetNetworkCredential(` count as calls and `PasswordVault` only as a type in
+brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
+`git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
+part of the command counts for an interpreter only when the interpreter reads
+its script from standard input or runs a script after that part wrote to a
+file.
 
 ### Permission modes the settings disable
 

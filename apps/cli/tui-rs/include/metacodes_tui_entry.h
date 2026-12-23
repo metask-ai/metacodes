@@ -23,7 +23,9 @@ typedef struct MetacodesTuiLaunchOptions {
     uint8_t has_invoked_command;
     uint8_t has_newline;
     uint8_t has_recovered_state;
-    uint8_t _reserved[5];
+    uint8_t has_sessions_root;
+    uint8_t _reserved[4];
+    MetacodesTuiSlice sessions_root;
 } MetacodesTuiLaunchOptions;
 
 int metacodes_tui_main(const MetacodesTuiLaunchOptions *options);

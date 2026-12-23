@@ -139,14 +139,26 @@ pub fn openForWrite(
     if (mkdir_parents) {
         const parents_on = if (pfs.volumeNameForm(physical) == .dos) physical else absolute;
         try @import("metacodes-base").util.fs.mkdirParentsOf(parents_on);
+        const mkdir_errno = pfs.lastErrno();
         const after = try resolvePhysical(allocator, absolute, true);
         defer if (after) |again| allocator.free(again);
         if (after == null or !std.mem.eql(u8, after.?, physical)) return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path);
+        if (!try parentExists(allocator, parents_on)) {
+            if (pfs.errnoTag(mkdir_errno)) |tag| pfs.setErrno(tag);
+            return error.MkdirFailed;
+        }
     }
     return pfs.openWithoutLinks(physical, flags, mode) catch |err| switch (err) {
         error.PathChanged => return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path),
         error.OpenFailed => return error.OpenFailed,
     };
+}
+
+fn parentExists(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}!bool {
+    const parent = std.fs.path.dirname(path) orelse return true;
+    const parent_z = try allocator.dupeZ(u8, parent);
+    defer allocator.free(parent_z);
+    return pfs.exists(parent_z.ptr);
 }
 
 pub const Target = struct { path: []const u8, follow_final_link: bool };

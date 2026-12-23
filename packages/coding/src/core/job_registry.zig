@@ -207,7 +207,14 @@ pub const JobRegistry = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator) !JobRegistry {
-        return initAt(allocator, ppaths.tempDir(), ppaths.uid(), effectiveOwner());
+        return initFor(allocator, "");
+    }
+
+    pub fn initFor(allocator: std.mem.Allocator, state_root: []const u8) !JobRegistry {
+        const local_app_data = if (@import("builtin").os.tag == .windows) try ppaths.envOwnedZ(allocator, "LOCALAPPDATA") else null;
+        defer if (local_app_data) |value| allocator.free(value);
+        const parents = spoolParents(@import("builtin").os.tag, ppaths.tempDir(), state_root, local_app_data);
+        return initAmong(allocator, parents.slice(), ppaths.uid(), effectiveOwner(), ownedPrivately);
     }
 
     pub fn initIn(allocator: std.mem.Allocator, temp_dir: []const u8) !JobRegistry {
@@ -217,7 +224,11 @@ pub const JobRegistry = struct {
     }
 
     fn initAt(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32) !JobRegistry {
-        const spool = try openSpoolDir(allocator, temp_dir, uid, owner);
+        return initAmong(allocator, &.{.{ .path = temp_dir }}, uid, owner, ownedPrivately);
+    }
+
+    fn initAmong(allocator: std.mem.Allocator, parents: []const SpoolParent, uid: u32, owner: u32, private: PrivacyCheck) !JobRegistry {
+        const spool = try openSpoolDir(allocator, parents, uid, owner, private);
         return .{
             .allocator = allocator,
             .jobs = .empty,
@@ -1222,12 +1233,85 @@ fn effectiveOwner() u32 {
     return std.c.geteuid();
 }
 
-fn openSpoolDir(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32) !SpoolDir {
+const SpoolParent = struct {
+    path: []const u8,
+    create: bool = false,
+};
+
+const SpoolParents = struct {
+    items: [3]SpoolParent = undefined,
+    len: usize = 0,
+
+    fn add(self: *SpoolParents, parent: SpoolParent) void {
+        if (parent.path.len == 0) return;
+        for (self.items[0..self.len]) |existing| {
+            if (std.mem.eql(u8, existing.path, parent.path)) return;
+        }
+        self.items[self.len] = parent;
+        self.len += 1;
+    }
+
+    fn slice(self: *const SpoolParents) []const SpoolParent {
+        return self.items[0..self.len];
+    }
+};
+
+fn spoolParents(os: std.Target.Os.Tag, temp_dir: []const u8, state_root: []const u8, local_app_data: ?[]const u8) SpoolParents {
+    var parents: SpoolParents = .{};
+    parents.add(.{ .path = temp_dir });
+    if (os == .windows) {
+        parents.add(.{ .path = local_app_data orelse "" });
+    } else {
+        parents.add(.{ .path = "/tmp" });
+        parents.add(.{ .path = state_root, .create = true });
+    }
+    return parents;
+}
+
+const PrivacyCheck = *const fn (pinned: pfs.PinnedDir, path: []const u8, owner: u32) bool;
+
+fn ownedPrivately(pinned: pfs.PinnedDir, path: []const u8, owner: u32) bool {
+    _ = path;
+    return pinned.ownedPrivately(owner);
+}
+
+const ClaimRefusal = error{ PathTooLong, CannotCreate, NameTaken, CannotOpen, NotPrivate };
+
+fn refusalText(refusal: ClaimRefusal) []const u8 {
+    return switch (refusal) {
+        error.PathTooLong => "the path is too long",
+        error.CannotCreate => "a directory could not be created there",
+        error.NameTaken => "every candidate name was taken",
+        error.CannotOpen => "the new directory could not be opened",
+        error.NotPrivate => "the directory there is not owner-only, so the file system may not keep permission bits",
+    };
+}
+
+fn openSpoolDir(allocator: std.mem.Allocator, parents: []const SpoolParent, uid: u32, owner: u32, private: PrivacyCheck) !SpoolDir {
+    var first_refusal: ?ClaimRefusal = null;
+    for (parents, 0..) |parent, index| {
+        if (parent.create) @import("metacodes-base").util.fs.mkdirParents(parent.path) catch {};
+        if (openSpoolDirUnder(allocator, parent.path, uid, owner, private)) |spool| {
+            if (first_refusal) |refusal| log.warn("job", "no private spool directory under {s} ({s}); using {s}", .{ parents[0].path, refusalText(refusal), spool.path });
+            return spool;
+        } else |err| switch (err) {
+            error.OutOfMemory, error.RandomFailed => |fatal| return fatal,
+            else => |refusal| if (index == 0) {
+                first_refusal = refusal;
+            },
+        }
+    }
+    log.err("job", "no private spool directory could be created under {s}", .{if (parents.len > 0) parents[0].path else ""});
+    return error.SpoolDirUnavailable;
+}
+
+fn openSpoolDirUnder(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, owner: u32, private: PrivacyCheck) (ClaimRefusal || error{ OutOfMemory, RandomFailed })!SpoolDir {
     var name_buffer: [SPOOL_DIR_PREFIX.len + 10 + 1 + UNIQUE_SUFFIX_LEN]u8 = undefined;
+    var refusal: ClaimRefusal = error.NameTaken;
     if (@import("builtin").os.tag != .windows) {
         const per_user_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}", .{uid}) catch unreachable;
         const per_user = try std.fs.path.join(allocator, &.{ temp_dir, per_user_name });
-        if (claimPrivateDir(per_user, owner, .reuse)) |pinned| return .{ .path = per_user, .origin = .per_user, .pinned = pinned };
+        if (claimPrivateDir(per_user, owner, .reuse, private)) |pinned| return .{ .path = per_user, .origin = .per_user, .pinned = pinned } else |err| refusal = err;
         allocator.free(per_user);
     }
 
@@ -1238,34 +1322,33 @@ fn openSpoolDir(allocator: std.mem.Allocator, temp_dir: []const u8, uid: u32, ow
         for (&suffix) |*byte| byte.* = UNIQUE_SUFFIX_ALPHABET[byte.* % UNIQUE_SUFFIX_ALPHABET.len];
         const unique_name = std.fmt.bufPrint(&name_buffer, SPOOL_DIR_PREFIX ++ "{d}-{s}", .{ uid, suffix }) catch unreachable;
         const unique = try std.fs.path.join(allocator, &.{ temp_dir, unique_name });
-        if (claimPrivateDir(unique, owner, .fresh_only)) |pinned| return .{ .path = unique, .origin = .unique, .pinned = pinned };
+        if (claimPrivateDir(unique, owner, .fresh_only, private)) |pinned| return .{ .path = unique, .origin = .unique, .pinned = pinned } else |err| refusal = err;
         allocator.free(unique);
     }
-    log.err("job", "no private spool directory could be created under {s}", .{temp_dir});
-    return error.SpoolDirUnavailable;
+    return refusal;
 }
 
 const ExistingDir = enum { reuse, fresh_only };
 
-fn claimPrivateDir(path: []const u8, owner: u32, existing: ExistingDir) ?pfs.PinnedDir {
+fn claimPrivateDir(path: []const u8, owner: u32, existing: ExistingDir, private: PrivacyCheck) ClaimRefusal!pfs.PinnedDir {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= buf.len) return null;
+    if (path.len >= buf.len) return error.PathTooLong;
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
     const path_z: [*:0]const u8 = @ptrCast(&buf);
     const created = switch (pfs.mkdirPrivate(path_z)) {
         .created => true,
-        .exists => if (existing == .fresh_only) return null else false,
-        .failed => return null,
+        .exists => if (existing == .fresh_only) return error.NameTaken else false,
+        .failed => return error.CannotCreate,
     };
     const pinned = pfs.pinDir(path_z) catch {
         if (created) _ = pfs.rmdir(path_z);
-        return null;
+        return error.CannotOpen;
     };
-    if (!pinned.ownedPrivately(owner)) {
+    if (!private(pinned, path, owner)) {
         pinned.close();
         if (created) _ = pfs.rmdir(path_z);
-        return null;
+        return error.NotPrivate;
     }
     return pinned;
 }
@@ -2953,4 +3036,142 @@ test "Windows with neither TEMP nor TMP set still gets a private spool directory
         base = try a.dupeZ(u8, r.base_dir);
     }
     try std.testing.expectError(error.NotFound, pfs.statNoFollow(base.?.ptr));
+}
+
+test "spool parents fall back to /tmp and then the state root on POSIX, and to LOCALAPPDATA on Windows" {
+    const posix = spoolParents(.linux, "/mnt/c/Temp", "/home/u/.metacodes", null);
+    try std.testing.expectEqual(@as(usize, 3), posix.len);
+    try std.testing.expectEqualStrings("/mnt/c/Temp", posix.items[0].path);
+    try std.testing.expect(!posix.items[0].create);
+    try std.testing.expectEqualStrings("/tmp", posix.items[1].path);
+    try std.testing.expect(!posix.items[1].create);
+    try std.testing.expectEqualStrings("/home/u/.metacodes", posix.items[2].path);
+    try std.testing.expect(posix.items[2].create);
+
+    const posix_default_temp = spoolParents(.macos, "/tmp", "", null);
+    try std.testing.expectEqual(@as(usize, 1), posix_default_temp.len);
+    try std.testing.expectEqualStrings("/tmp", posix_default_temp.items[0].path);
+
+    const windows = spoolParents(.windows, "R:\\Temp", "C:\\Users\\u\\.metacodes", "C:\\Users\\u\\AppData\\Local");
+    try std.testing.expectEqual(@as(usize, 2), windows.len);
+    try std.testing.expectEqualStrings("R:\\Temp", windows.items[0].path);
+    try std.testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local", windows.items[1].path);
+    try std.testing.expect(!windows.items[1].create);
+
+    const windows_without_local = spoolParents(.windows, "R:\\Temp", "C:\\Users\\u\\.metacodes", null);
+    try std.testing.expectEqual(@as(usize, 1), windows_without_local.len);
+}
+
+const NO_PERMISSION_BITS_DIR = "no-permission-bits";
+
+fn ownedPrivatelyUnlessPermissionBitsAreLost(pinned: pfs.PinnedDir, path: []const u8, owner: u32) bool {
+    const parent = std.fs.path.dirname(path) orelse return false;
+    if (std.mem.eql(u8, std.fs.path.basename(parent), NO_PERMISSION_BITS_DIR)) return false;
+    return pinned.ownedPrivately(owner);
+}
+
+fn neverPrivate(pinned: pfs.PinnedDir, path: []const u8, owner: u32) bool {
+    _ = pinned;
+    _ = path;
+    _ = owner;
+    return false;
+}
+
+test "a temp dir that keeps no permission bits moves the spool to the next parent, creating it, and logs why" {
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, NO_PERMISSION_BITS_DIR);
+    const lossy = try fixture.path(a, NO_PERMISSION_BITS_DIR);
+    defer a.free(lossy);
+    const fallback = try std.fs.path.join(a, &.{ fixture.root, "state", "root" });
+    defer a.free(fallback);
+    const log_path = try fixture.path(a, "spool.log");
+    defer a.free(log_path);
+    const log_fd = pfs.open(log_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o600);
+    try std.testing.expect(log_fd >= 0);
+    defer pfs.close(log_fd);
+    {
+        const previous_log = log.setLogFileFdForTest(log_fd);
+        defer log.restoreForTest(previous_log);
+        log.setLevel(.warn);
+        log.setStderrEnabled(false);
+
+        const parents = [_]SpoolParent{ .{ .path = lossy }, .{ .path = fallback, .create = true } };
+        var r = try JobRegistry.initAmong(a, &parents, TEST_UID, effectiveOwner(), ownedPrivatelyUnlessPermissionBitsAreLost);
+        defer r.deinit();
+        const expected_prefix = try std.fs.path.join(a, &.{ fallback, "metacodes-jobs-4242" });
+        defer a.free(expected_prefix);
+        try std.testing.expect(std.mem.startsWith(u8, r.base_dir, expected_prefix));
+        try std.testing.expect(r.spool_dir.ownedPrivately(effectiveOwner()));
+        try std.testing.expectEqual(@as(usize, 0), try countEntries(lossy));
+        try expectSpoolWorks(&r);
+
+        var buf: [4096]u8 = undefined;
+        try std.testing.expectEqual(@as(i64, 0), pfs.lseek(log_fd, 0, .set));
+        const n = pfs.read(log_fd, &buf);
+        try std.testing.expect(n > 0);
+        const logged = buf[0..@intCast(n)];
+        const expected_line = try std.fmt.allocPrint(a, "no private spool directory under {s} ({s}); using {s}", .{ lossy, refusalText(error.NotPrivate), r.base_dir });
+        defer a.free(expected_line);
+        try std.testing.expect(std.mem.indexOf(u8, logged, expected_line) != null);
+    }
+}
+
+test "a private temp dir keeps the spool where it always was even with fallbacks listed" {
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "temp");
+    const temp = try fixture.path(a, "temp");
+    defer a.free(temp);
+    const fallback = try fixture.path(a, "fallback");
+    defer a.free(fallback);
+
+    const parents = [_]SpoolParent{ .{ .path = temp }, .{ .path = fallback, .create = true } };
+    var r = try JobRegistry.initAmong(a, &parents, TEST_UID, effectiveOwner(), ownedPrivately);
+    defer r.deinit();
+    const expected_prefix = try std.fs.path.join(a, &.{ temp, "metacodes-jobs-4242" });
+    defer a.free(expected_prefix);
+    try std.testing.expect(std.mem.startsWith(u8, r.base_dir, expected_prefix));
+    try std.testing.expectError(error.NotFound, pfs.statNoFollow(fallback.ptr));
+}
+
+test "no parent that keeps a private spool directory still fails with SpoolDirUnavailable and leaves nothing behind" {
+    const a = std.testing.allocator;
+    var fixture: SpoolFixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "temp");
+    try fixture.tmp.dir.createDirPath(std.testing.io, "fallback");
+    const temp = try fixture.path(a, "temp");
+    defer a.free(temp);
+    const fallback = try fixture.path(a, "fallback");
+    defer a.free(fallback);
+    const log_path = try fixture.path(a, "spool.log");
+    defer a.free(log_path);
+    const log_fd = pfs.open(log_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o600);
+    try std.testing.expect(log_fd >= 0);
+    defer pfs.close(log_fd);
+    {
+        const previous_log = log.setLogFileFdForTest(log_fd);
+        defer log.restoreForTest(previous_log);
+        log.setLevel(.err);
+        log.setStderrEnabled(false);
+
+        const parents = [_]SpoolParent{ .{ .path = temp }, .{ .path = fallback, .create = true } };
+        try std.testing.expectError(error.SpoolDirUnavailable, JobRegistry.initAmong(a, &parents, TEST_UID, effectiveOwner(), neverPrivate));
+    }
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(temp));
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(fallback));
+
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqual(@as(i64, 0), pfs.lseek(log_fd, 0, .set));
+    const n = pfs.read(log_fd, &buf);
+    try std.testing.expect(n > 0);
+    const expected_line = try std.fmt.allocPrint(a, "no private spool directory could be created under {s}\n", .{temp});
+    defer a.free(expected_line);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], expected_line) != null);
 }

@@ -134,6 +134,7 @@ pub const teamwork_progress = @import("metacodes-internal").teamwork.progress;
 pub const tool_context = @import("metacodes-internal").tools.context;
 pub const tools_bash = @import("metacodes-internal").tools.bash;
 pub const tools_monitor = @import("metacodes-internal").tools.monitor;
+pub const tools_write = @import("metacodes-internal").tools.write;
 pub const project_rule_gate_protocol = @import("metacodes-internal").tools.project_rule_gate;
 pub const tool_error = @import("metacodes-internal").core.tool_error;
 pub const bash = @import("metacodes-internal").tools.bash;

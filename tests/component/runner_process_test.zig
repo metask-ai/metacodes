@@ -423,6 +423,99 @@ test "L2 runner --image rejects text .png and relabels JPEG bytes in .png" {
     try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}") != null);
 }
 
+const LARGE_IMAGE_SESSION = "0123456789abcdef0123a1a1";
+
+fn writeLargePng(scratch: *Scratch, name: []const u8, fill: u8) ![]const u8 {
+    const a = scratch.arena();
+    const bytes = try a.alloc(u8, core.types_mod.MAX_IMAGE_BYTES);
+    @memcpy(bytes[0..8], "\x89PNG\r\n\x1a\n");
+    @memset(bytes[8..], fill);
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ "work", name }), .data = bytes });
+    return std.fs.path.join(a, &.{ scratch.work, name });
+}
+
+fn readToolReply(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_read\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_read\",\"name\":\"Read\",\"input\":{{}}}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"file_path\\\":\\\"{s}\\\"}}\"}}}}\n\n" ++
+        "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+        "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+        "data: {{\"type\":\"message_stop\"}}\n\n", .{path});
+}
+
+fn largeImagePrompt(scratch: *Scratch, url: []const u8, extra: []const []const u8) ![]const []const u8 {
+    const a = scratch.arena();
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(a, &.{ "--state-dir", scratch.state, "--api-key", "sk-image", "--base-url", url, "--permission", "bypassPermissions", "--session", LARGE_IMAGE_SESSION });
+    try list.appendSlice(a, extra);
+    return list.items;
+}
+
+fn transcriptLongestLine(scratch: *Scratch) !usize {
+    const a = scratch.arena();
+    var dir = try std.Io.Dir.cwd().openDir(io, scratch.state, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.eql(u8, entry.basename, "transcript.jsonl")) continue;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ scratch.state, entry.path }), a, .limited(128 << 20));
+        var longest: usize = 0;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| longest = @max(longest, line.len);
+        return longest;
+    }
+    return error.NoTranscript;
+}
+
+test "L2 runner: a -p session with four 3,750,000-byte images reopens with --session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    for ([_][]const u8{ "a.png", "b.png", "c.png", "d.png" }, "abcd") |name, fill| _ = try writeLargePng(&scratch, name, fill);
+
+    var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+
+    const first = try scratch.run(&.{}, try largeImagePrompt(&scratch, url, &.{ "--image", "a.png", "--image", "b.png", "--image", "c.png", "--image", "d.png", "-p", "look" }));
+    try std.testing.expectEqual(@as(i32, 0), first.exit_code);
+    try std.testing.expect(try transcriptLongestLine(&scratch) > 16 * 1024 * 1024);
+
+    const reopened = try scratch.run(&.{}, try largeImagePrompt(&scratch, url, &.{ "-p", "again" }));
+    if (reopened.exit_code != 0) std.debug.print("{s}\n", .{reopened.stderr});
+    try std.testing.expectEqual(@as(i32, 0), reopened.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, reopened.stderr, "TranscriptLineTooLarge") == null);
+}
+
+test "L2 runner: a -p session whose model Read a 3,750,000-byte image reopens with --session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    const shot = try writeLargePng(&scratch, "shot.png", 'e');
+
+    var server = try harness.MockServer.startCassette(&.{ try readToolReply(a, shot), QUICK_REPLY }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+
+    const first = try scratch.run(&.{}, try largeImagePrompt(&scratch, url, &.{ "-p", "read shot.png" }));
+    if (first.exit_code != 0) std.debug.print("{s}\n", .{first.stderr});
+    try std.testing.expectEqual(@as(i32, 0), first.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expect(try transcriptLongestLine(&scratch) > 4 * 1024 * 1024);
+
+    const reopened = try scratch.run(&.{}, try largeImagePrompt(&scratch, url, &.{ "-p", "again" }));
+    if (reopened.exit_code != 0) std.debug.print("{s}\n", .{reopened.stderr});
+    try std.testing.expectEqual(@as(i32, 0), reopened.exit_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, reopened.stderr, "ValueTooLong") == null);
+}
+
 test "L2 runner: --version prints one line, --verbose prints 9-line identity, and --json prints one JSON document" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var scratch: Scratch = undefined;

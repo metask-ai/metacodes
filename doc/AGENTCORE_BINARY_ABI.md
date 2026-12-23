@@ -202,7 +202,8 @@ optional-capability negotiation, or compatibility shim:
   commentary to a person: the reminder costs tokens and changes the requests.
   `preview` is a set of `PREVIEW_*` bits, one per preview feature in the
   order of `PreviewFeature` (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD`
-  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16; `PREVIEW_ALL` is 31); a bit
+  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `TASK_EVIDENCE` 32,
+  `TASK_VERIFICATION` 64; `PREVIEW_ALL` is 127); a bit
   outside `PREVIEW_ALL` is `INVALID_ARGUMENT`. Each bit enables its feature
   alone: without `EXECUTE_CODE`, `ExecuteCode` stays out of the catalog and
   selecting it explicitly is rejected; with it, `ExecuteCode` is admitted,
@@ -3225,7 +3226,10 @@ name the model sees.
    `Get-StoredCredential`) asks in every mode except full access, and its
    output is hidden from every Host. Classes are judged after quote removal
    and on the subcommand the shell computes; a subcommand or argument taken
-   from a variable or a substitution counts as a read.
+   from a variable or a substitution counts as a read. A `source`, `.` or
+   `eval` of a variable or a substitution, or a `bash -c` or `python3 -c`
+   whose script holds one, counts as a read only when the command's text
+   names a credential tool somewhere.
 4. A matching Session deny grant (`session_deny`).
 5. Any matching **ask** rule (`explicit_ask`).
 6. Any matching **allow** rule (`explicit_allow`).
@@ -4263,8 +4267,8 @@ symlink, which is never followed) return `CORE_ERROR`
 `saved_session_id`. It is refused, storing nothing, as `invalid_source`,
 `invalid_path` (not absolute), `file_not_readable`, `file_too_large` (over
 256 MiB), `not_a_session`, `empty_session` or `session_too_large` (more than a
-saved session can hold, 16 MiB per message and 128 MiB in all), each with
-`source` and `path`.
+saved session can hold, 128 MiB in all and 16 MiB for one text, tool input or
+result), each with `source` and `path`.
 
 The source `metacodes` restores a session MetaCodes itself saved: `path` is a
 `transcript.jsonl`, such as the one `export_session` or the CLI's `/bug`

@@ -66,7 +66,7 @@ fn runDirectTui(allocator: std.mem.Allocator, argv: []const [:0]const u8, entry:
     const raw_args = if (argv.len > 0) argv[1..] else argv;
     const args = allocator.alloc([]const u8, raw_args.len) catch platform_term.exitProcess(2);
     for (raw_args, args) |arg, *slot| slot.* = arg;
-    const opts = tui_entry.buildOptions(allocator, args, invocation.invokedCommand(allocator), null, null) catch platform_term.exitProcess(2);
+    const opts = tui_entry.buildOptions(allocator, args, invocation.invokedCommand(allocator), null, null, null) catch platform_term.exitProcess(2);
     platform_term.restoreConsoleCp();
     platform_term.exitProcess(tui_entry.exitCodeFromC(entry(&opts)));
 }

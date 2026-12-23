@@ -1015,6 +1015,26 @@ fn writeTestFile(allocator: std.mem.Allocator, path: []const u8, bytes: []const 
     if (!pfs.writeAll(fd, bytes)) return error.TestWriteFailed;
 }
 
+const STAND_IN_KERNEL_TIMEOUT_MS: u64 = 30_000;
+
+const StandInKernelTimeoutEnv = struct {
+    const name = "METACODES_LEAN_KERNEL_TIMEOUT_MS";
+    saved: ?[:0]u8,
+
+    fn set() !StandInKernelTimeoutEnv {
+        const ppaths = @import("platform").paths;
+        const saved = try ppaths.envOwnedZ(std.testing.allocator, name);
+        errdefer if (saved) |value| std.testing.allocator.free(value);
+        try ppaths.setEnvUtf8(name, std.fmt.comptimePrint("{d}", .{STAND_IN_KERNEL_TIMEOUT_MS}));
+        return .{ .saved = saved };
+    }
+
+    fn restore(self: StandInKernelTimeoutEnv) void {
+        @import("platform").paths.setEnvUtf8(name, self.saved) catch {};
+        if (self.saved) |value| std.testing.allocator.free(value);
+    }
+};
+
 fn installDeterministicWriteDenyChecker(allocator: std.mem.Allocator, dir: []const u8) !struct { path: []u8, sha256: [64]u8 } {
     const pfs = @import("platform").fs;
     const checker_path = try std.fmt.allocPrint(allocator, "{s}/write-deny-checker.py", .{dir});
@@ -1265,6 +1285,8 @@ test "RunControl and RunGate load real active bundle from separate state_root an
     ppaths.setEnv("METACODES_LEAN_KERNEL_SHA256", sha_z.ptr);
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_PATH");
     defer ppaths.unsetEnv("METACODES_LEAN_KERNEL_SHA256");
+    const kernel_timeout = try StandInKernelTimeoutEnv.set();
+    defer kernel_timeout.restore();
 
     const hash = try transcript.sessionCwdHash(allocator, project_root);
     const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
@@ -1272,6 +1294,7 @@ test "RunControl and RunGate load real active bundle from separate state_root an
     try promoteWriteDenyBundle(allocator, evidence_dir, rules_dir, project_root, .{
         .checker_path = checker.path,
         .expected_sha256 = checker.sha256,
+        .timeout_ms = STAND_IN_KERNEL_TIMEOUT_MS,
     });
 
     const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef0123456a").?;
