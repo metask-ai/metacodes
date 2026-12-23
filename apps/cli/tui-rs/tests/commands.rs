@@ -1255,7 +1255,7 @@ fn permissions_lists_config_json_rules_and_the_user_layer() {
     send(&mut d, "/permissions");
     assert_eq!(
         last(&d).1,
-        "Permission mode: default · Shift+Tab to cycle\nRules (2):\n  [allow] tool=Bash command_prefix=\"git \"\n  [ask] tool=Edit path_glob=\"src/**\"\nSettings layers (1):\n  [user] allow=0 ask=1 deny=0\n      ask:   WebFetch\n      +dir:  ~/notes\n  disableBypassPermissionsMode: true"
+        "Permission mode: default · Shift+Tab to cycle\nRules (2):\n  [allow] tool=Bash command_prefix=\"git \" · not enforced here\n  [ask] tool=Edit path_glob=\"src/**\" · not enforced here\nSettings layers (1):\n  [user] allow=0 ask=1 deny=0\n      ask:   WebFetch\n      +dir:  ~/notes\n  disableBypassPermissionsMode: true"
     );
     std::fs::write(state.join("config.json"), r#"{"permission_rules":[]}"#).unwrap();
     send(&mut d, "/permissions");

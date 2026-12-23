@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const pfs = @import("platform").fs;
 
 const testing = std.testing;
 const is_windows = builtin.os.tag == .windows;
@@ -23,11 +24,13 @@ const Install = struct {
     tmp: testing.TmpDir,
     root: []const u8,
     log: []const u8,
+    pass_state_dir: bool,
 
     fn init(self: *Install, tui: Tui) !void {
         const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
+        self.pass_state_dir = true;
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         const a = self.arena_state.allocator();
@@ -80,7 +83,7 @@ const Install = struct {
         for (env) |pair| try map.put(pair[0], pair[1]);
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(a, try std.fs.path.join(a, &.{ self.root, "bin", ZIG }));
-        try argv.appendSlice(a, &.{ "--state-dir", try std.fs.path.join(a, &.{ self.root, "state" }) });
+        if (self.pass_state_dir) try argv.appendSlice(a, &.{ "--state-dir", try std.fs.path.join(a, &.{ self.root, "state" }) });
         try argv.appendSlice(a, args);
         const result = try std.process.run(a, testing.io, .{
             .argv = argv.items,
@@ -179,6 +182,46 @@ test "a key passed on METACODES_API_KEY_FD no longer keeps the session out of th
     errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
     try testing.expectEqual(@as(u8, 7), out.code);
     try expectHandedOverOnce(&install, "[--provider] [nobody]");
+}
+
+fn expectSessionsRootHandedOver(install: *Install, want: []const u8) !void {
+    const log = install.handedOver();
+    errdefer std.debug.print("the TUI logged:\n{s}\n", .{log});
+    const needle = try std.fmt.allocPrint(install.arena_state.allocator(), " sessions_root={s} ", .{want});
+    try testing.expect(std.mem.indexOf(u8, log, needle) != null);
+}
+
+test "the TUI is handed the state root in METACODES_TUI_SESSIONS_ROOT when the startup falls back from an unwritable shared sessions root" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    install.pass_state_dir = false;
+    try install.tmp.dir.createDirPath(testing.io, "home/.metacodes");
+    try install.tmp.dir.createDirPath(testing.io, "home/.metask/sessions");
+    const a = install.arena_state.allocator();
+    const shared = try a.dupeZ(u8, try std.fs.path.join(a, &.{ install.root, "home", ".metask", "sessions" }));
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(shared.ptr, 0o500));
+    defer _ = pfs.chmod(shared.ptr, 0o700);
+    const out = try install.run(&.{ .{ "METACODES_TUI_STUB_EXIT", "7" }, .{ "METACODES_TUI_STUB_SESSIONS_ROOT", "1" } }, &.{"--no-stall-gate"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 7), out.code);
+    try expectSessionsRootHandedOver(&install, try std.fs.path.join(a, &.{ install.root, "home", ".metacodes" }));
+}
+
+test "METACODES_TUI_SESSIONS_ROOT left in the environment is removed when the startup did not choose the sessions root" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.run(&.{
+        .{ "METACODES_TUI_STUB_EXIT", "7" },
+        .{ "METACODES_TUI_STUB_SESSIONS_ROOT", "1" },
+        .{ "METACODES_TUI_SESSIONS_ROOT", "left-over" },
+    }, &.{"--no-stall-gate"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 7), out.code);
+    try expectSessionsRootHandedOver(&install, "-");
 }
 
 fn expectNewlineHandedOver(install: *Install, want: []const u8) !void {

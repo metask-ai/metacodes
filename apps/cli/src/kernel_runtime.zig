@@ -199,4 +199,6 @@ test "each preview feature maps to the ABI bit of the same name" {
     try std.testing.expectEqual(sdk.types.PREVIEW_EXECUTE_CODE | sdk.types.PREVIEW_MONITOR_EVENTS, previewBits(.{ .execute_code = true, .monitor_events = true }));
     try std.testing.expectEqual(sdk.types.PREVIEW_COMMENT_GUARD, previewBits(.{ .comment_guard = true }));
     try std.testing.expectEqual(sdk.types.PREVIEW_BACKGROUND_WATCHDOG, previewBits(.{ .background_watchdog = true }));
+    try std.testing.expectEqual(sdk.types.PREVIEW_TASK_EVIDENCE, previewBits(.{ .task_evidence = true }));
+    try std.testing.expectEqual(sdk.types.PREVIEW_TASK_VERIFICATION, previewBits(.{ .task_verification = true }));
 }

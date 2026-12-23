@@ -50,9 +50,9 @@ const Strictness = enum { strict, best_effort };
 
 /// 唯一的 `mkdir -p` 走查器(#121 review:此前三份拷贝各自漂移——apply_patch 那份没有反斜杠
 /// 与盘符处理)。已存在的目录先用一次 `exists` 短路:编辑已有文件是常态,不必逐级发一串必失败
-/// 的 mkdir。Windows:跳过盘符前缀——`mkdir("C:")` 报非 EEXIST 错会把 mid_failed 置真(strict)
-/// 或让第一层就早退(best-effort),一层都建不出来;UNC(`\\server\share\...`)不支持,首段
-/// 同样失败,交给随后的 open 报错。建目录走 `pfs.mkdir`,中文分量在 Windows 落到精确的名字。
+/// 的 mkdir。Windows:跳过根前缀——盘符、UNC 的 `\\server\share`、`\\?\UNC\server\share` 与
+/// `\\?\` 设备根,`mkdir` 这些前缀报非 EEXIST 错会把 mid_failed 置真(strict)或让第一层就早退
+/// (best-effort),一层都建不出来。建目录走 `pfs.mkdir`,中文分量在 Windows 落到精确的名字。
 ///
 /// strict 的错误语义(cache/session 目录):
 ///   - 中间层 EEXIST(常态)忽略;其它错误记下来;
@@ -74,11 +74,9 @@ fn mkdirAll(dir: []const u8, mode: c_uint, strictness: Strictness) MkdirError!vo
 
     var mid_failed = false;
     var mid_errno: c_int = 0;
-    const is_windows = @import("builtin").os.tag == .windows;
-    var i: usize = 1;
-    if (is_windows and dir.len >= 2 and dir[1] == ':') i = 3;
+    var i: usize = creatableStart(dir, native_path_style);
     while (i < dir.len) : (i += 1) {
-        if (dir[i] != '/' and !(is_windows and dir[i] == '\\')) continue;
+        if (!isSeparator(dir[i], native_path_style)) continue;
         buf[i] = 0;
         if (pfs.mkdir(@ptrCast(&buf), mode) != 0 and !pfs.lastErrnoIs(.EXIST)) {
             const e = pfs.lastErrno();
@@ -105,6 +103,37 @@ fn mkdirAll(dir: []const u8, mode: c_uint, strictness: Strictness) MkdirError!vo
     if (strictness == .best_effort) return;
     log.warn("fs", "mkdirParents: final mkdir failed errno={s}({d}) path={s} (mid_failed={})", .{ pfs.errnoName(final_errno), final_errno, dir, mid_failed });
     return error.MkdirFailed;
+}
+
+const PathStyle = enum { posix, windows };
+
+const native_path_style: PathStyle = if (@import("builtin").os.tag == .windows) .windows else .posix;
+
+fn isSeparator(c: u8, style: PathStyle) bool {
+    return c == '/' or (style == .windows and c == '\\');
+}
+
+fn creatableStart(dir: []const u8, style: PathStyle) usize {
+    if (style == .posix) return 1;
+    if (dir.len >= 2 and isSeparator(dir[0], .windows) and isSeparator(dir[1], .windows)) {
+        const device_root = dir.len >= 4 and (dir[2] == '?' or dir[2] == '.') and isSeparator(dir[3], .windows);
+        if (!device_root) return pastComponents(dir, 2, 2);
+        const unc_marker = dir.len >= 8 and std.ascii.eqlIgnoreCase(dir[4..7], "UNC") and isSeparator(dir[7], .windows);
+        return if (unc_marker) pastComponents(dir, 8, 2) else pastComponents(dir, 4, 1);
+    }
+    if (dir.len >= 2 and dir[1] == ':') return 3;
+    return 1;
+}
+
+fn pastComponents(dir: []const u8, start: usize, count: usize) usize {
+    var remaining = count;
+    var i = start;
+    while (i < dir.len) : (i += 1) {
+        if (!isSeparator(dir[i], .windows)) continue;
+        remaining -= 1;
+        if (remaining == 0) return i + 1;
+    }
+    return dir.len;
 }
 
 /// 包装 `getcwd(3)`，返回 allocator-owned 的 slice。
@@ -822,6 +851,49 @@ test "mkdirParentsOf creates the parent chain of a file path and leaves the leaf
     try mkdirParentsOf(file); // 幂等
     try mkdirParentsOf("leaf.txt"); // 无目录分量 → no-op
     try mkdirParentsOf("/leaf.txt"); // 根下 → no-op
+}
+
+fn expectMkdirSequence(dir: []const u8, style: PathStyle, expected: []const []const u8) !void {
+    var got: std.ArrayList([]const u8) = .empty;
+    defer got.deinit(std.testing.allocator);
+    var i = creatableStart(dir, style);
+    while (i < dir.len) : (i += 1) {
+        if (isSeparator(dir[i], style)) try got.append(std.testing.allocator, dir[0..i]);
+    }
+    try got.append(std.testing.allocator, dir);
+    try std.testing.expectEqual(expected.len, got.items.len);
+    for (expected, got.items) |want, have| try std.testing.expectEqualStrings(want, have);
+}
+
+test "mkdir -p on Windows starts below the drive, the UNC share and the device root" {
+    try expectMkdirSequence("\\\\srv\\share", .windows, &.{"\\\\srv\\share"});
+    try expectMkdirSequence("\\\\srv\\share\\", .windows, &.{"\\\\srv\\share\\"});
+    try expectMkdirSequence("\\\\srv\\share\\a\\b", .windows, &.{ "\\\\srv\\share\\a", "\\\\srv\\share\\a\\b" });
+    try expectMkdirSequence("//srv/share/a", .windows, &.{"//srv/share/a"});
+    try expectMkdirSequence("\\\\srv/share\\a/b", .windows, &.{ "\\\\srv/share\\a", "\\\\srv/share\\a/b" });
+    try expectMkdirSequence("\\\\?\\UNC\\srv\\share\\a", .windows, &.{"\\\\?\\UNC\\srv\\share\\a"});
+    try expectMkdirSequence("\\\\?\\unc\\srv\\share\\a\\b", .windows, &.{ "\\\\?\\unc\\srv\\share\\a", "\\\\?\\unc\\srv\\share\\a\\b" });
+    try expectMkdirSequence("\\\\?\\C:\\a\\b", .windows, &.{ "\\\\?\\C:\\a", "\\\\?\\C:\\a\\b" });
+    try expectMkdirSequence("\\\\?\\C:\\", .windows, &.{"\\\\?\\C:\\"});
+    try expectMkdirSequence("\\\\.\\C:\\a", .windows, &.{"\\\\.\\C:\\a"});
+    try expectMkdirSequence("\\\\?\\UNC\\srv\\share", .windows, &.{"\\\\?\\UNC\\srv\\share"});
+    try expectMkdirSequence("\\\\srv", .windows, &.{"\\\\srv"});
+    try expectMkdirSequence("\\\\srv\\", .windows, &.{"\\\\srv\\"});
+    try expectMkdirSequence("C:", .windows, &.{"C:"});
+    try expectMkdirSequence("C:\\a\\b", .windows, &.{ "C:\\a", "C:\\a\\b" });
+    try expectMkdirSequence("C:/a/b", .windows, &.{ "C:/a", "C:/a/b" });
+    try expectMkdirSequence("a\\b\\c", .windows, &.{ "a", "a\\b", "a\\b\\c" });
+    try expectMkdirSequence("\\a\\b", .windows, &.{ "\\a", "\\a\\b" });
+}
+
+test "mkdir -p on POSIX keeps walking every slash after the first byte, whatever the path looks like on Windows" {
+    try std.testing.expectEqual(if (@import("builtin").os.tag == .windows) PathStyle.windows else PathStyle.posix, native_path_style);
+    try expectMkdirSequence("/a/b", .posix, &.{ "/a", "/a/b" });
+    try expectMkdirSequence("a/b", .posix, &.{ "a", "a/b" });
+    try expectMkdirSequence("//srv/share/a", .posix, &.{ "/", "//srv", "//srv/share", "//srv/share/a" });
+    try expectMkdirSequence("\\\\srv\\share\\a", .posix, &.{"\\\\srv\\share\\a"});
+    try expectMkdirSequence("C:\\a/b", .posix, &.{ "C:\\a", "C:\\a/b" });
+    try expectMkdirSequence("/", .posix, &.{"/"});
 }
 
 test "mkdirParents existing dir ok" {

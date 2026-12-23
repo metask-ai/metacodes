@@ -606,3 +606,123 @@ test "L2 #1567 Windows: headless acceptEdits and path rules follow junctions and
     try work.access(std.testing.io, "allowed/ok.txt", .{});
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
+
+fn runHeadlessIn(arena: std.mem.Allocator, root: []const u8, work_path: []const u8, mode: [*:0]const u8, calls: []const Call) ![]const u8 {
+    const turn = try toolTurn(arena, calls);
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try arena.dupeZ(u8, try server.urlOwned(arena));
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "-p", "edit", "--permission", mode, "--base-url", url.ptr, "--model", "test-model" }, arena, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = try std.fs.path.join(arena, &.{ root, ".metacodes" });
+    const previous_cwd = try core.util_fs.getCwd(arena);
+    try chdirTo(arena, work_path);
+    defer chdirTo(arena, previous_cwd) catch {};
+    var io_runtime = @import("platform").signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+    _ = try runner.repl_headless.run(app, arena, "edit the files", null, false, null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    return arena.dupe(u8, server.requestAt(1).?.body());
+}
+
+test "L2 Windows headless: a tool path that names a network share or a device is refused before the permission check in every mode, and nothing is created" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(std.testing.io, ".metacodes");
+    var work = try tmp.dir.createDirPathOpen(std.testing.io, "work", .{});
+    defer work.close(std.testing.io);
+    const work_path = try std.fs.path.join(arena, &.{ root, "work" });
+    const probe = try std.fmt.allocPrint(arena, "unc-probe-{s}", .{std.fs.path.basename(root)});
+    const drive_probe = try std.fs.path.join(arena, &.{ work_path[0..3], probe });
+
+    const refused = [_]Call{
+        .{ .id = "tu_write_share", .name = "Write", .input = try jsonInput(arena, .{ .file_path = try std.fmt.allocPrint(arena, "\\\\{s}\\share\\x.txt", .{probe}), .content = "pwned\n" }) },
+        .{ .id = "tu_write_slashes", .name = "Write", .input = try jsonInput(arena, .{ .file_path = try std.fmt.allocPrint(arena, "//{s}/share/y.txt", .{probe}), .content = "pwned\n" }) },
+        .{ .id = "tu_edit_share", .name = "Edit", .input = try jsonInput(arena, .{ .file_path = try std.fmt.allocPrint(arena, "\\\\{s}\\share\\e.txt", .{probe}), .old_string = "a", .new_string = "b" }) },
+        .{ .id = "tu_read_device", .name = "Read", .input = try jsonInput(arena, .{ .file_path = "\\\\.\\C:\\Windows\\win.ini" }) },
+        .{ .id = "tu_grep_verbatim_share", .name = "Grep", .input = try jsonInput(arena, .{ .pattern = "x", .path = try std.fmt.allocPrint(arena, "\\\\?\\UNC\\{s}\\share", .{probe}) }) },
+        .{ .id = "tu_patch_share", .name = "ApplyPatch", .input = try patchInput(arena, try std.fmt.allocPrint(arena, "*** Begin Patch\n*** Add File: \\\\{s}\\share\\z.txt\n+z\n*** End Patch\n", .{probe})) },
+    };
+    const verbatim = Call{ .id = "tu_write_verbatim_drive", .name = "Write", .input = try jsonInput(arena, .{ .file_path = try std.fmt.allocPrint(arena, "\\\\?\\{s}\\verbatim.txt", .{work_path}), .content = "ok\n" }) };
+    var calls: std.ArrayList(Call) = .empty;
+    try calls.appendSlice(arena, &refused);
+    try calls.append(arena, verbatim);
+
+    const home_z = try arena.dupeZ(u8, root);
+    const guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", home_z.ptr),
+        try EnvGuard.set("USERPROFILE", home_z.ptr),
+        try EnvGuard.set("METACODES_NO_PROBE", "1"),
+        try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+        try EnvGuard.set("CODEX_HOME", null),
+    };
+    defer for (guards) |guard| guard.restore();
+
+    var failures: usize = 0;
+    for ([_][*:0]const u8{ "bypassPermissions", "default" }) |mode| {
+        const answered = try runHeadlessIn(arena, root, work_path, mode, calls.items);
+        for (refused) |call| {
+            const text = try toolResultText(arena, answered, call.id);
+            if (std.mem.indexOf(u8, text, "network share or device path") == null or
+                std.mem.indexOf(u8, text, "mapped") == null or
+                std.mem.indexOf(u8, text, "\"is_error\":true") == null or
+                std.mem.indexOf(u8, text, "without asking") != null)
+            {
+                std.debug.print("mode={s} {s} {s} was not refused as a network path: {s}\n", .{ mode, call.name, call.input, text });
+                failures += 1;
+            }
+        }
+        if (std.mem.eql(u8, std.mem.span(mode), "bypassPermissions")) expectRan(arena, answered, verbatim) catch {
+            failures += 1;
+        };
+    }
+    const written = try work.readFileAlloc(std.testing.io, "verbatim.txt", arena, .limited(64));
+    try std.testing.expectEqualStrings("ok\n", written);
+    if (std.Io.Dir.cwd().access(std.testing.io, drive_probe, .{})) |_| {
+        std.debug.print("{s} was created\n", .{drive_probe});
+        failures += 1;
+        std.Io.Dir.cwd().deleteTree(std.testing.io, drive_probe) catch {};
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "L2 Windows: with the working directory on a network share, a relative Write still lands in the share, and an absolute share path is refused" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    if (root.len < 3 or root[1] != ':') return error.SkipZigTest;
+    const share = try std.fmt.allocPrint(a, "\\\\localhost\\{c}$\\{s}", .{ std.ascii.toUpper(root[0]), root[3..] });
+    defer a.free(share);
+    std.Io.Dir.cwd().access(std.testing.io, share, .{}) catch |err| {
+        std.debug.print("skipped: the administrative share {s} is not reachable: {s}\n", .{ share, @errorName(err) });
+        if (std.c.getenv("GITHUB_ACTIONS") != null) return error.ShareUnreachableOnCiRunner;
+        return error.SkipZigTest;
+    };
+
+    var ctx = core.tool_context.ToolContext.simple(a);
+    ctx.cwd_abs = share;
+    const wrote = try core.tools_write.execute(&ctx, "{\"file_path\":\"rel.txt\",\"content\":\"over the share\\n\"}");
+    a.free(wrote);
+    const on_disk = try tmp.dir.readFileAlloc(std.testing.io, "rel.txt", a, .limited(64));
+    defer a.free(on_disk);
+    try std.testing.expectEqualStrings("over the share\n", on_disk);
+
+    const absolute_path = try std.fs.path.join(a, &.{ share, "abs.txt" });
+    defer a.free(absolute_path);
+    const absolute = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .file_path = absolute_path, .content = "x" }, .{})});
+    defer a.free(absolute);
+    try std.testing.expectError(error.UnsupportedNetworkPath, core.tools_write.execute(&ctx, absolute));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "abs.txt", .{}));
+}

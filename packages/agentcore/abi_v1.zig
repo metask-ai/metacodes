@@ -7387,6 +7387,8 @@ const preview_bits = [_]struct { bit: u64, feature: @import("metacodes-ai").prev
     .{ .bit = wire.PREVIEW_COMMENT_GUARD, .feature = .comment_guard },
     .{ .bit = wire.PREVIEW_BACKGROUND_WATCHDOG, .feature = .background_watchdog },
     .{ .bit = wire.PREVIEW_MONITOR_EVENTS, .feature = .monitor_events },
+    .{ .bit = wire.PREVIEW_TASK_EVIDENCE, .feature = .task_evidence },
+    .{ .bit = wire.PREVIEW_TASK_VERIFICATION, .feature = .task_verification },
 };
 
 comptime {

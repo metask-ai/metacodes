@@ -40,7 +40,19 @@ fn run_program(
     home: Option<&std::ffi::OsStr>,
     args: &[&str],
 ) -> (i32, String, String) {
+    run_program_in(program, home, None, args)
+}
+
+fn run_program_in(
+    program: &std::path::Path,
+    home: Option<&std::ffi::OsStr>,
+    cwd: Option<&std::path::Path>,
+    args: &[&str],
+) -> (i32, String, String) {
     let mut command = Command::new(program);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     command
         .args(args)
         .env_clear()
@@ -302,6 +314,52 @@ fn a_real_start_without_a_state_root_uses_dot_metacodes_in_home() {
     assert_eq!(code, 0, "{out}{err}");
     assert!(given.join("projects").is_dir());
     assert!(!other.path().join(".metacodes").exists());
+}
+
+#[cfg(all(windows, feature = "kernel"))]
+#[test]
+fn the_interface_starts_in_and_from_a_drive_root_folder_whose_name_starts_with_a_non_ascii_character()
+ {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::path::PathBuf::from(format!("{drive}\\工作-{}-{stamp}", std::process::id()));
+    if let Err(err) = std::fs::create_dir(&root) {
+        eprintln!("skipped: cannot create {}: {err}", root.display());
+        return;
+    }
+    let _cleanup = Cleanup(root.clone());
+    let work = root.join("仓库");
+    std::fs::create_dir(&work).unwrap();
+    let home = tempfile::tempdir().expect("home");
+
+    let (code, out, err) = run_program_in(
+        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
+        Some(home.path().as_os_str()),
+        Some(&work),
+        &[],
+    );
+    assert!(!err.contains("panicked"), "{out}{err}");
+    assert_eq!(code, 0, "{out}{err}");
+
+    let bin = root.join("软件").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("metacodes-tui.exe");
+    runnable::copy(
+        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
+        &program,
+    );
+    let (code, out, err) = run_program_in(&program, Some(home.path().as_os_str()), Some(&bin), &[]);
+    assert!(!err.contains("panicked"), "{out}{err}");
+    assert_eq!(code, 0, "{out}{err}");
 }
 
 #[cfg(feature = "kernel")]

@@ -2666,7 +2666,7 @@ pub const AgentSession = struct {
         var jobs: ?JobRegistry = null;
         for (selected_tools.entries) |entry| {
             if (workspace_mod.isShellTool(entry.definition.name)) {
-                jobs = try JobRegistry.init(allocator);
+                jobs = try JobRegistry.initFor(allocator, workspace.state_root);
                 break;
             }
         }

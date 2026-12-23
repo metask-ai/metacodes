@@ -33,8 +33,16 @@ pub const LEDGER_PROMPT_TEXT =
     "Your Definition of Done: every acceptance criterion verified by a check " ++
     "you actually executed in this session (a command, a test, an observed " ++
     "output) — asserting it works without running anything is not " ++
-    "verification. Close inapplicable items with a short reason. Keep the " ++
-    "ledger current as you work.\n" ++
+    "verification. Close inapplicable items with a short reason; \"cannot " ++
+    "be measured or compared\" is not such a reason. Keep the ledger " ++
+    "current as you work.\n" ++
+    "Each limit the task states on time, memory, size or volume is its own " ++
+    "item. Complete it only with a number measured on the current code at " ++
+    "the scale the task implies. When the value to compare against is not " ++
+    "available, still measure, reduce the largest consumer you find, leave " ++
+    "the item open, and report it in your final answer as unverified with " ++
+    "the number you measured. A measurement that comes back empty or zero " ++
+    "is a broken probe: fix the probe before relying on it.\n" ++
     // PO-V2 M3(prompt 协议,任务无关):计划期钉下的具体选择要落成可核对
     // 的 decision;fstack-r2 的 dotenv 死法 = 计划两次决定 debug 级,下一个
     // Edit 写成 info,自测把漂移钉死——typed 决策 + 收尾核对是它的直接猎物。
@@ -56,9 +64,12 @@ pub const LEDGER_PROMPT_TEXT =
 pub const OPEN_NUDGE_FMT =
     "[requirement ledger]\n" ++
     "You are about to finish, but {d} item(s) on your task ledger are still " ++
-    "open. Before your final answer: complete each remaining item and mark " ++
-    "it completed, or close it with an explicit reason why it does not " ++
-    "apply. Do not silently drop declared requirements.";
+    "open. Before your final answer: finish each remaining item and mark it " ++
+    "completed with the result its check showed, or close it with an " ++
+    "explicit reason why the task does not ask for it. An item you have not " ++
+    "measured or verified still applies: run its check now. If it still " ++
+    "cannot be verified, leave it open and say so in your final answer. Do " ++
+    "not silently drop declared requirements.";
 
 /// Premature final answer after mutations with no ledger ever recorded.
 pub const COVERAGE_NUDGE_TEXT =
@@ -155,6 +166,12 @@ test "closure disarms and coverage fires once" {
     try std.testing.expectEqual(Decision.coverage, state.decide(0, 0, true));
     state.coverage_nudge_used = true;
     try std.testing.expectEqual(Decision.none, state.decide(0, 0, true));
+}
+
+test "an unmeasured limit is never a reason to close a ledger item" {
+    try std.testing.expect(std.mem.indexOf(u8, LEDGER_PROMPT_TEXT, "\"cannot be measured or compared\" is not such a reason") != null);
+    try std.testing.expect(std.mem.indexOf(u8, LEDGER_PROMPT_TEXT, "Complete it only with a number measured on the current code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, OPEN_NUDGE_FMT, "leave it open and say so in your final answer") != null);
 }
 
 test "M3: ledger prompt carries the decision-record and defect-to-ledger protocol" {
