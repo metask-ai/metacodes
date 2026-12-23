@@ -8998,6 +8998,10 @@ metacodes-core.api_model_error.Send.serverRequestId: fn serverRequestId(self: *c
 metacodes-core.api_model_error.Sends: struct
 metacodes-core.api_model_error.Sends.items: []const Send
 metacodes-core.api_model_error.Sends.total: u32
+metacodes-core.api_model_error.ReplayedReasoning: enum
+metacodes-core.api_model_error.ReplayedReasoning.none
+metacodes-core.api_model_error.ReplayedReasoning.signed_thinking
+metacodes-core.api_model_error.ReplayedReasoning.encrypted_reasoning
 metacodes-core.api_model_error.Capture: struct
 metacodes-core.api_model_error.Capture.has_failure: bool = false
 metacodes-core.api_model_error.Capture.failure: Detail = .{}
@@ -9007,6 +9011,11 @@ metacodes-core.api_model_error.Capture.credential: ?SecretPrint = null
 metacodes-core.api_model_error.Capture.sends: SendLog = .{}
 metacodes-core.api_model_error.Capture.image_rejected: bool = false
 metacodes-core.api_model_error.Capture.thinking_rejected: bool = false
+metacodes-core.api_model_error.Capture.unexplained_refusal: bool = false
+metacodes-core.api_model_error.Capture.replayed: ReplayedReasoning = .none
+metacodes-core.api_model_error.Capture.held: Detail = .{}
+metacodes-core.api_model_error.Capture.held_attempts: u32 = 0
+metacodes-core.api_model_error.Capture.held_summary: ?last_error.Snapshot = null
 metacodes-core.api_model_error.Capture.finish: fn finish(self: *const Capture, out: *Detail) void
 metacodes-core.api_model_error.Scope: struct
 metacodes-core.api_model_error.Scope.previous: ?*Capture
@@ -9017,6 +9026,10 @@ metacodes-core.api_model_error.noteAttempt: fn noteAttempt() void
 metacodes-core.api_model_error.noteResponseHead: fn noteResponseHead(status: u16, request_id: ?[]const u8, retry_after_ms: ?u64, credential: []const u8) void
 metacodes-core.api_model_error.clearFailure: fn clearFailure() void
 metacodes-core.api_model_error.beginSends: fn beginSends() void
+metacodes-core.api_model_error.noteReplayed: fn noteReplayed(kind: ReplayedReasoning) void
+metacodes-core.api_model_error.suspectedReplay: fn suspectedReplay() ReplayedReasoning
+metacodes-core.api_model_error.holdFailure: fn holdFailure() void
+metacodes-core.api_model_error.restoreHeldFailure: fn restoreHeldFailure() void
 metacodes-core.api_model_error.nextSendIs: fn nextSendIs(kind: SendKind) void
 metacodes-core.api_model_error.noteSend: fn noteSend(body: []const u8) void
 metacodes-core.api_model_error.sends: fn sends() ?Sends
@@ -9938,6 +9951,8 @@ metacodes-core.api_request.SerializationReport.image_placeholders: usize = 0
 metacodes-core.api_request.SerializationReport.placeholder_ids: std.ArrayList([]const u8) = .empty
 metacodes-core.api_request.SerializationReport.request_prefix: ?reasoning_item.Digest = null
 metacodes-core.api_request.SerializationReport.signed_thinking_sent: bool = false
+metacodes-core.api_request.SerializationReport.encrypted_reasoning_sent: bool = false
+metacodes-core.api_request.SerializationReport.replayed: fn replayed(self: *const SerializationReport) @import("model_error.zig").ReplayedReasoning
 metacodes-core.api_request.SerializationReport.deinit: fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void
 metacodes-core.api_request.SerializationReport.notePlaceholder: fn notePlaceholder(self: *SerializationReport, allocator: std.mem.Allocator, tool_use_id: []const u8) !void
 metacodes-core.api_request.SerializationReport.imagesNative: fn imagesNative(self: SerializationReport) bool

@@ -2096,6 +2096,18 @@ items ends a row. The count lives in memory with the conversation, per endpoint
 and model. Compaction and a copy of the conversation keep it; a sub-agent and a
 resumed session start without it. This covers Bedrock's items too.
 
+A 400 worded in any other way may be the same refusal, and so may an error
+frame inside an accepted stream that stands for a 400 and comes before any
+output. When the refused request carried such items and the answer names no
+other cause the agent loop knows (context window, output limit, image, rate
+limit, quota, billing or credit, authentication, model, unsupported endpoint,
+`cache_control`), the loop sends it once more with the items left out of the
+request only. Once that answer starts to stream normally, the items leave the
+conversation and the refusal counts as above. If it fails too, whatever the
+reason, the items stay, nothing is counted and the first failure is the one
+reported. A request without such items is never sent again for this. OpenAI
+Responses' encrypted reasoning takes the same path.
+
 Each item counts as 2,048 tokens in the conversation's own estimate, like the
 Responses items. The estimate and the AgentCore byte budget that serialize the
 request in the Anthropic shape count an Anthropic item's real bytes and leave

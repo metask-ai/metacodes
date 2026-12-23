@@ -3467,6 +3467,7 @@ const TurnDriver = struct {
         var request_overload_retries: u32 = 0;
         var request_image_retries: u8 = 0;
         var request_thinking_retries: u8 = 0;
+        var suspected_replay: model_error.ReplayedReasoning = .none;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
         // The Run's count when this request started: the Run allowance this
@@ -3607,8 +3608,8 @@ const TurnDriver = struct {
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
             const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
-            if (conversation.signed_replays.stopped(signed_route))
-                try rejected_thinking.withholdSigned(allocator, api_messages.items);
+            if (conversation.signed_replays.stopped(signed_route) or suspected_replay != .none)
+                try rejected_thinking.withholdReplayed(allocator, api_messages.items);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
                     allocator,
@@ -3625,7 +3626,7 @@ const TurnDriver = struct {
                     // admits or refuses a child request on the wrong number.
                     .max_output_tokens = provider.maxTokensFor(opts.model_override),
                 }))
-                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .budget, .turns = turns, .tool_calls = total_tool_calls }) };
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = if (suspected_replay != .none) .api_error else .budget, .turns = turns, .tool_calls = total_tool_calls }) };
             }
 
             // 击穿检测必须跟真实 provider 前缀走：swarm addendum 会改变 effective
@@ -3646,7 +3647,7 @@ const TurnDriver = struct {
                 );
             }
 
-            const max_provider_attempts = providerAttemptLimit(opts.request_gate != null);
+            const max_provider_attempts = if (suspected_replay != .none) request_attempts_spent + 1 else providerAttemptLimit(opts.request_gate != null);
             reporter.attempts_before = request_attempts_spent;
             const request_sha256 = if (opts.execution_boundary != null)
                 canonicalAgentRequestSha256(
@@ -3744,6 +3745,14 @@ const TurnDriver = struct {
                     else
                         "api_error",
                 } });
+                if (suspected_replay != .none) switch (err) {
+                    error.Aborted, error.DurableCapacityExceeded => {},
+                    else => {
+                        log.err("agent", "request without replayed reasoning failed too turn={d}: {s}; keeping the reasoning and the first failure", .{ turns + 1, @errorName(err) });
+                        model_error.restoreHeldFailure();
+                        return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                    },
+                };
                 switch (err) {
                     // Refused before any network I/O by the durable-state
                     // owner, which asks for compaction first (issue #430).
@@ -3832,6 +3841,13 @@ const TurnDriver = struct {
                             if (removed > 0) {
                                 request_thinking_retries += 1;
                                 log.warn("agent", "provider rejected replayed thinking turn={d}: removed {d} signed item(s), retrying once", .{ turns + 1, removed });
+                                continue :request_recovery;
+                            }
+                            suspected_replay = model_error.suspectedReplay();
+                            if (suspected_replay != .none) {
+                                request_thinking_retries += 1;
+                                model_error.holdFailure();
+                                log.warn("agent", "provider answered 400 to a request with replayed reasoning turn={d}: retrying once without it", .{turns + 1});
                                 continue :request_recovery;
                             }
                         }
@@ -3942,6 +3958,15 @@ const TurnDriver = struct {
                         break;
                     },
                 };
+                if (suspected_replay != .none) {
+                    const kind = suspected_replay;
+                    suspected_replay = .none;
+                    const removed = rejected_thinking.confirmRefused(conversation, signed_route, kind) catch |err| blk: {
+                        log.warnId("agent", rid, "removing refused reasoning from the session stopped: {s}", .{@errorName(err)});
+                        break :blk 0;
+                    };
+                    log.warnId("agent", rid, "request without replayed reasoning was accepted: removed {d} item(s) from the session", .{removed});
+                }
                 const ev = ev_opt orelse break;
                 switch (ev) {
                     .text => |text| {
@@ -4257,6 +4282,10 @@ const TurnDriver = struct {
                 prefetch.joinAll();
                 draft.clear();
                 visible_model_text_bytes = 0;
+                if (suspected_replay != .none) {
+                    model_error.restoreHeldFailure();
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+                }
                 if (can_recover_context_error) {
                     if (recoverContextWindowExceeded(.{
                         .conversation = conversation,
@@ -4296,6 +4325,13 @@ const TurnDriver = struct {
                     if (removed > 0) {
                         request_thinking_retries += 1;
                         log.warnId("agent", rid_for_turn, "provider rejected replayed thinking in the stream: removed {d} signed item(s), retrying once", .{removed});
+                        continue :request_recovery;
+                    }
+                    suspected_replay = model_error.suspectedReplay();
+                    if (suspected_replay != .none) {
+                        request_thinking_retries += 1;
+                        model_error.holdFailure();
+                        log.warnId("agent", rid_for_turn, "provider refused a request with replayed reasoning in the stream: retrying once without it", .{});
                         continue :request_recovery;
                     }
                 }
@@ -6147,7 +6183,7 @@ fn estimateNextRequestTokens(
     var api_messages = try buildApiMessages(conversation, allocator, inject_user_context, synthetic_user_input);
     defer freeApiMessages(&api_messages, allocator);
     if (conversation.signed_replays.stopped(.of(provider.endpointId(), model_override orelse provider.model())))
-        try rejected_thinking.withholdSigned(allocator, api_messages.items);
+        try rejected_thinking.withholdReplayed(allocator, api_messages.items);
     return estimateApiRequestTokens(allocator, provider, api_messages.items, system_prompt, tool_defs, model_override);
 }
 

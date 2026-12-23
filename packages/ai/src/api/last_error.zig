@@ -93,6 +93,45 @@ pub fn clear() void {
     has_value = false;
 }
 
+pub const Snapshot = struct {
+    status_code: u16,
+    attempts: u32,
+    kind_buf: [KIND_CAP]u8,
+    kind_len: usize,
+    body_buf: [BODY_CAP]u8,
+    body_len: usize,
+};
+
+pub fn snapshot() ?Snapshot {
+    lock();
+    defer unlock();
+    if (!has_value) return null;
+    return .{
+        .status_code = status_code,
+        .attempts = attempts,
+        .kind_buf = kind_buf,
+        .kind_len = kind_len,
+        .body_buf = body_buf,
+        .body_len = body_len,
+    };
+}
+
+pub fn restore(saved: ?Snapshot) void {
+    lock();
+    defer unlock();
+    const value = saved orelse {
+        has_value = false;
+        return;
+    };
+    has_value = true;
+    status_code = value.status_code;
+    attempts = value.attempts;
+    kind_buf = value.kind_buf;
+    kind_len = value.kind_len;
+    body_buf = value.body_buf;
+    body_len = value.body_len;
+}
+
 /// 取出并清空。格式化单行摘要到 out,无记录返回 null。
 /// out 定长指针:容量由类型系统担保,传小 buf 直接编译失败而非运行时截断。
 /// catch unreachable 可证明:kind ≤ 48 + body ≤ 512 + 前缀(状态码/次数/文案)≤ 80。
