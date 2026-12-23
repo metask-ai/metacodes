@@ -13,3 +13,19 @@
   call of `security`, `secret-tool` or `Get-StoredCredential` with an
   argument taken from a variable still does
   ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **Fewer ordinary commands count as reading a stored password:** a
+  program taken from a variable counts only when its first non-option
+  argument is `security`, `secret-tool`, `cmdkey` or `vaultcmd` (by name
+  or absolute path), so `"$VENV/bin/pytest" tests/security` runs with its
+  output. `.RetrievePassword(` and `.GetNetworkCredential(` count as calls,
+  and `PasswordVault` only as a type in brackets or after `New-Object`;
+  none of them counts in `rg`, `grep`, `git`, `ag`, `findstr` or
+  `Select-String`, so `rg PasswordVault src` or
+  `git commit -m "use PasswordVault"` runs with its output, while
+  `Write-Output $cred.GetNetworkCredential().Password` is still hidden. A
+  credential tool named in one part of a command counts for an interpreter
+  in another part only when the interpreter reads its script from standard
+  input (`echo '…' | sh`) or runs a script after that part wrote to a file
+  (`printf '…' > a.sh && bash a.sh`), so
+  `grep -rn find-generic-password docs | python3 fmt.py` runs with its
+  output.

@@ -2528,6 +2528,14 @@ somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
 ...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
 `source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
 `bash -c "cd $DIR && make"` run like any other command, with their output.
+A program taken from a variable counts only when its first non-option
+argument is a credential tool. `.RetrievePassword(` and
+`.GetNetworkCredential(` count as calls and `PasswordVault` only as a type in
+brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
+`git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
+part of the command counts for an interpreter only when the interpreter reads
+its script from standard input or runs a script after that part wrote to a
+file.
 
 ### Permission modes the settings disable
 

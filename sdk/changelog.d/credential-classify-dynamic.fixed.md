@@ -5,3 +5,11 @@
   the command's output, and when it also writes a file (`> build.log`,
   `| tee`, `gcc -o`) its permission request no longer carries
   `"reason":"credential_to_file"` or `hard_to_undo` for that reason.
+- Fewer `Bash` and `Monitor` calls are treated as reading a stored
+  password: a program taken from a variable counts only when its first
+  non-option argument is a credential tool; `.RetrievePassword(` and
+  `.GetNetworkCredential(` count as calls and `PasswordVault` only as a
+  bracketed type or after `New-Object`, never in `rg`, `grep`, `git`, `ag`,
+  `findstr` or `Select-String`; a credential tool named in another part of
+  the command counts for an interpreter only when it reads its script from
+  standard input or runs a script after that part wrote to a file.
