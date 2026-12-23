@@ -316,7 +316,10 @@ fn tierTwoCommandShape(command: []const u8) bool {
     for (display_heads) |d| {
         if (std.mem.eql(u8, head, d)) return false;
     }
-    // Laundering guard on the shell-visible prefix only.
+    return !hidesExitCode(shell_visible, ";|");
+}
+
+pub fn hidesExitCode(shell_visible: []const u8, separators: []const u8) bool {
     var in_single = false;
     var in_double = false;
     var i: usize = 0;
@@ -329,8 +332,8 @@ fn tierTwoCommandShape(command: []const u8) bool {
         if (c == '\'' and !in_double) in_single = !in_single;
         if (c == '"' and !in_single) in_double = !in_double;
         if (in_single or in_double) continue;
+        if (std.mem.indexOfScalar(u8, separators, c) != null) return true;
         switch (c) {
-            ';', '|' => return false,
             '&' => {
                 const double = i + 1 < shell_visible.len and shell_visible[i + 1] == '&';
                 const redirect = i >= 2 and
@@ -339,13 +342,13 @@ fn tierTwoCommandShape(command: []const u8) bool {
                     i += 1;
                     continue;
                 }
-                if (!double) return false;
+                if (!double) return true;
                 i += 1;
             },
             else => {},
         }
     }
-    return true;
+    return false;
 }
 
 /// Return the shell-visible prefix: everything before the first unquoted `<<`

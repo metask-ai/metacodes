@@ -21259,7 +21259,7 @@ test "L2 RuntimeConfigV1.preview selects preview features one bit at a time" {
     try std.testing.expectEqual(wire.STATUS_OK, try createWithSettings(null, wire.PREVIEW_ALL, &execute_code));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TEAMWORK, &execute_code));
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, 0, &execute_code));
-    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TASK_EVIDENCE << 1, &.{}));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(null, wire.PREVIEW_TASK_VERIFICATION << 1, &.{}));
 }
 
 test "shared permission names agree with the kernel and Zig SDK" {

@@ -5421,6 +5421,9 @@ const TurnDriver = struct {
         // action must mark the run dirty before any early return.
         if (!in_learning_pass and opts.check_gate != null) check_gate_state.observeSlots(allocator, observed_slots);
         if (!in_learning_pass and test_integrity_state.armed) test_integrity_state.observeSlots(allocator, observed_slots);
+        if (opts.preview.task_verification) {
+            if (opts.tasks) |store| store.verification_runs.observeTurn(store.allocator, observed_slots);
+        }
         // Stall-gate sensor, same placement: the content is still on the slots
         // (it moves into result_blocks below). First forget what the model can
         // no longer see — compaction or microcompaction since the last round —

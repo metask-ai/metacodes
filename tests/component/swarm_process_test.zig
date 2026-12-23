@@ -260,7 +260,7 @@ test "L2: lead LSP and preview settings reach the teammate process" {
     const Features = core.types_mod.PreviewFeatures;
     for ([_]struct { lsp: bool, preview: Features, flag: ?[]const u8 }{
         .{ .lsp = true, .preview = .none, .flag = null },
-        .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard,background_watchdog,monitor_events,task_evidence" },
+        .{ .lsp = true, .preview = .all, .flag = "--preview=execute_code,teamwork,comment_guard,background_watchdog,monitor_events,task_evidence,task_verification" },
         .{ .lsp = false, .preview = .none, .flag = null },
         .{ .lsp = false, .preview = .{ .comment_guard = true }, .flag = "--preview=comment_guard" },
     }) |scenario| {

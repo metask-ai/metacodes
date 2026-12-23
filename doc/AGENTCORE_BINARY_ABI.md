@@ -202,7 +202,8 @@ optional-capability negotiation, or compatibility shim:
   commentary to a person: the reminder costs tokens and changes the requests.
   `preview` is a set of `PREVIEW_*` bits, one per preview feature in the
   order of `PreviewFeature` (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD`
-  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `TASK_EVIDENCE` 32; `PREVIEW_ALL` is 63); a bit
+  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `TASK_EVIDENCE` 32,
+  `TASK_VERIFICATION` 64; `PREVIEW_ALL` is 127); a bit
   outside `PREVIEW_ALL` is `INVALID_ARGUMENT`. Each bit enables its feature
   alone: without `EXECUTE_CODE`, `ExecuteCode` stays out of the catalog and
   selecting it explicitly is rejected; with it, `ExecuteCode` is admitted,

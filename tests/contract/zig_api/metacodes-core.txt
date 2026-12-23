@@ -4251,6 +4251,7 @@ metacodes-core.task_store.TaskStore.evidence: task_evidence.Log
 metacodes-core.task_store.TaskStore.mutex: sync.Mutex = .{}
 metacodes-core.task_store.TaskStore.mirror_path: ?[]u8 = null
 metacodes-core.task_store.TaskStore.claimer: ?[]u8 = null
+metacodes-core.task_store.TaskStore.verification_runs: task_verification.RunLedger = .{}
 metacodes-core.task_store.TaskStore.init: fn init(allocator: std.mem.Allocator) TaskStore
 metacodes-core.task_store.TaskStore.setMirror: fn setMirror(self: *TaskStore, mirror_path: []const u8) !void
 metacodes-core.task_store.TaskStore.setClaimer: fn setClaimer(self: *TaskStore, ident: ?[]const u8) !void
@@ -10152,6 +10153,7 @@ metacodes-core.types.PreviewFeature.comment_guard
 metacodes-core.types.PreviewFeature.background_watchdog
 metacodes-core.types.PreviewFeature.monitor_events
 metacodes-core.types.PreviewFeature.task_evidence
+metacodes-core.types.PreviewFeature.task_verification
 metacodes-core.types.PreviewFeature.parse: fn parse(name: []const u8) ?PreviewFeature
 metacodes-core.types.PreviewFeatures: struct(u8)
 metacodes-core.types.PreviewFeatures.execute_code: bool = false
@@ -10160,7 +10162,8 @@ metacodes-core.types.PreviewFeatures.comment_guard: bool = false
 metacodes-core.types.PreviewFeatures.background_watchdog: bool = false
 metacodes-core.types.PreviewFeatures.monitor_events: bool = false
 metacodes-core.types.PreviewFeatures.task_evidence: bool = false
-metacodes-core.types.PreviewFeatures._unused: u2 = 0
+metacodes-core.types.PreviewFeatures.task_verification: bool = false
+metacodes-core.types.PreviewFeatures._unused: u1 = 0
 metacodes-core.types.PreviewFeatures.none: const PreviewFeatures = .{}
 metacodes-core.types.PreviewFeatures.all: const PreviewFeatures = blk: { var features: PreviewFeatures = .{}; for (std.enums.values(PreviewFeature)) |feature| @field(features, @tagName(feature)) = true; break :blk features; }
 metacodes-core.types.PreviewFeatures.has: fn has(self: PreviewFeatures, feature: PreviewFeature) bool
@@ -10951,10 +10954,16 @@ metacodes-core.tools.descriptions.BashHost.windows_shell
 metacodes-core.tools.descriptions.describeBash: fn describeBash(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeBashFor: fn describeBashFor(allocator: std.mem.Allocator, ctx: *const PromptContext, host: BashHost) anyerror![]u8
 metacodes-core.tools.descriptions.describeTask: fn describeTask(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
+metacodes-core.tools.descriptions.TASK_CREATE_SESSION_DESC: const = "Create a task in the in-session task list. Returns the new task id. Use for multi-step work you want to track across turns."
+metacodes-core.tools.descriptions.TASK_CREATE_TINYKG_DESC: const = "Create a persistent task in TinyKG's project DAG. Returns a stable kg-* id that survives compaction and restart; use TaskUpdate to claim, close with evidence, or record terminal failure."
+metacodes-core.tools.descriptions.TASK_UPDATE_SESSION_DESC: const = "Update an in-session task's status, fields, owner, or dependency links. Use pending/in_progress/completed/deleted and keep the list current as work proceeds. Set completed only after a check run in this session showed the result; work that was not measured or could not be compared is not completed."
+metacodes-core.tools.descriptions.TASK_UPDATE_TINYKG_DESC: const = <607 bytes, sha256 85129b172656>
 metacodes-core.tools.descriptions.TASK_CREATE_SESSION_EVIDENCE_DESC: const = TASK_CREATE_SESSION_DESC ++ TASK_OBJECTS_GUIDANCE
 metacodes-core.tools.descriptions.TASK_CREATE_TINYKG_EVIDENCE_DESC: const = TASK_CREATE_TINYKG_DESC ++ TASK_OBJECTS_GUIDANCE
 metacodes-core.tools.descriptions.TASK_UPDATE_SESSION_EVIDENCE_DESC: const = TASK_UPDATE_SESSION_DESC ++ TASK_CLOSING_GUIDANCE
 metacodes-core.tools.descriptions.TASK_UPDATE_TINYKG_EVIDENCE_DESC: const = TASK_UPDATE_TINYKG_DESC ++ TASK_CLOSING_GUIDANCE ++ " A reopened kg-* task continues under a new id returned as reopened_as."
+metacodes-core.tools.descriptions.TASK_CREATE_VERIFICATION_GUIDANCE: const = " Give it a verification: what is checked, what counts as passing, and the command that checks it."
+metacodes-core.tools.descriptions.TASK_UPDATE_VERIFICATION_GUIDANCE: const = " Complete a task only by passing its verification: run its verification command with Bash, then set completed in a later turn; the host refuses otherwise. When the right check changes, replace the verification first. A task that turns out not to apply is marked deleted (failed for kg-* tasks), not completed."
 metacodes-core.tools.descriptions.TASK_STOP_EVIDENCE_DESC: const = "Stop a backgrounded agent job (agent_* id, or agent_job_id arg): requests termination of the running subagent. It does not close task-list items; close those with TaskUpdate."
 metacodes-core.tools.descriptions.describeTaskGet: fn describeTaskGet(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8
 metacodes-core.tools.descriptions.describeTaskCreate: fn describeTaskCreate(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8

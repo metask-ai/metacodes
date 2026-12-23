@@ -10,7 +10,7 @@ _Static_assert(sizeof(metask_agentcore_runtime_settings_v1) == 136,
                "RuntimeSettingsV1 layout changed");
 _Static_assert(sizeof(metask_agentcore_model_price_v1) == 72,
                "ModelPriceV1 layout changed");
-_Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x3fULL,
+_Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x7fULL,
                "preview bits changed");
 _Static_assert(sizeof(metask_agentcore_api_v1) == 144,
                "AgentCore root layout changed");
