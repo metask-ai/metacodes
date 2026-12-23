@@ -560,8 +560,7 @@ pub struct Sandbox {
 #[cfg(not(windows))]
 pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 #[cfg(windows)]
-pub const SYSTEM_PATH: &str =
-    r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0";
+pub const SYSTEM_PATH: &str = r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Program Files\Git\cmd";
 
 pub const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
 

@@ -290,10 +290,12 @@ fn a_real_start_without_any_state_root_or_home_says_what_it_needs() {
     for home in [None, Some(std::ffi::OsStr::new(""))] {
         let (code, _, err) = run_with_home(home, &[]);
         assert_eq!(code, 2);
-        assert_eq!(
-            err,
+        let expected = if cfg!(windows) {
+            "metacodes-tui: --state-dir, METACODES_HOME, HOME or USERPROFILE is required; a HOME that is not a Windows absolute path (drive, UNC or MSYS form) is not used\n"
+        } else {
             "metacodes-tui: --state-dir, METACODES_HOME or HOME is required\n"
-        );
+        };
+        assert_eq!(err, expected);
     }
 }
 
