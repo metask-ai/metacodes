@@ -2431,6 +2431,8 @@ class TuiKernelTest(unittest.TestCase):
         self.assertIn('zig build agentcore:rust -Dtarget="$target" -Doptimize=ReleaseSafe', script)
         self.assertIn("zig build dev", script)
         self.assertIn("cargo test --locked --no-fail-fast --features kernel", script)
+        self.assertIn('python3 scripts/stage_ripgrep_binary.py "$rg_arch" "$rg_os" "$temp/tui-kernel-rg"', script)
+        self.assertIn('export PATH="$temp/tui-kernel-rg:$PATH"', script)
         self.assertNotIn("agentcore-lock", script)
         self.assertNotIn("fetch-bundle", script)
         smoke = re.search(r"^smoke=(\w+)$", script, re.MULTILINE).group(1)

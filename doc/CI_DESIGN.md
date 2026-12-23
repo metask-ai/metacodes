@@ -59,6 +59,10 @@ macOS (`TUI kernel (Linux)`, `TUI kernel (macOS)`) it runs
   crate against it (`zig build agentcore:rust -Doptimize=ReleaseSafe`), and
   prints the bundle's version and ABI revision;
 - builds the launcher from the tree (`zig build dev`);
+- puts the repository's pinned ripgrep on `PATH`
+  (`scripts/stage_ripgrep_binary.py` stages `vendor/ripgrep`'s binary for
+  the target), so the TUI starts with Glob and Grep as it does where rg is
+  installed and a test cannot pass because the start failed (#1762);
 - runs the launcher smoke, `tests/launcher_smoke.rs`: the real `metacodes`
   beside the real `metacodes-tui` in a pseudo terminal, started as a user
   starts it, hands over, and the session answers a message from a loopback
