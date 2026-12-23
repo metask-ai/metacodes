@@ -1498,8 +1498,8 @@ A tool call without its result and a result without its call are dropped,
 messages of one role in a row are merged and the conversation starts at the
 first user message, so the provider accepts the history. The session's model
 reads `imported:<source>`. A file that is not that source's session, and a
-session larger than the transcript loader reads back (128 MiB), exit 1 and store nothing. Every
-NDJSON line is valid UTF-8: string fields go through the repository's JSON
+session larger than the transcript loader reads back (128 MiB), exit 1 and
+store nothing. Every NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
 `input_bytes` keep counting the raw payload; a `text`/`thinking` delta cut
