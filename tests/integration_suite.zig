@@ -59,6 +59,7 @@ test {
     _ = @import("component/user_context_inject_test.zig");
     _ = @import("component/verification_final_gate_test.zig");
     _ = @import("component/requirement_ledger_test.zig");
+    _ = @import("component/task_verification_test.zig");
     _ = @import("component/check_gate_test.zig");
     _ = @import("component/learning_turn_test.zig");
     _ = @import("component/test_integrity_test.zig");

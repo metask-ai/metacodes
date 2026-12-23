@@ -173,11 +173,18 @@ pub fn searchToolsRegistered() bool {
 }
 
 const SESSION_TASK_STATUS_VALUES: []const []const u8 = &.{ "pending", "in_progress", "completed", "deleted" };
+const TASK_VERIFICATION_PROPS: []const json.PropSpec = &.{
+    json.PropSpec{ .name = "criteria", .type = "string", .description = "What is checked and what result counts as passing, including the number for any limit (e.g. 'peak executor memory at most 1.2x the baseline')" },
+    json.PropSpec{ .name = "command", .type = "string", .description = "Shell command that exits 0 only when the criteria hold, and non-zero otherwise, also when a value could not be measured. No unquoted ';', '|', '||', '&' or line break, because they hide the exit code; put a longer check in a script file" },
+};
+const TASK_CREATE_VERIFICATION_PROP: json.PropSpec = .{ .name = "verification", .type = "object", .description = "How completing this task is checked. When Bash is available the host refuses status=completed until this exact command has run through Bash in this session, in an earlier turn and after the last file change, and exited 0. Give it here, or later with TaskUpdate.", .object_props = TASK_VERIFICATION_PROPS, .object_required = &.{ "criteria", "command" } };
+const TASK_UPDATE_VERIFICATION_PROP: json.PropSpec = .{ .name = "verification", .type = "object", .description = "How completing this task is checked. When Bash is available the host refuses status=completed until this exact command has run through Bash in this session, in an earlier turn and after the last file change, and exited 0. Replaces the current verification; change it whenever the right check changes.", .object_props = TASK_VERIFICATION_PROPS, .object_required = &.{ "criteria", "command" } };
 const SESSION_TASK_UPDATE_PROPS: []const json.PropSpec = &.{
     json.PropSpec{ .name = "taskId", .type = "string", .description = "The id of the in-session task to update" },
     json.PropSpec{ .name = "status", .type = "string", .description = "New in-session status", .enum_values = SESSION_TASK_STATUS_VALUES },
     json.PropSpec{ .name = "subject", .type = "string", .description = "New subject (title)" },
     json.PropSpec{ .name = "description", .type = "string", .description = "New description" },
+    TASK_UPDATE_VERIFICATION_PROP,
     json.PropSpec{ .name = "activeForm", .type = "string", .description = "New present-continuous form" },
     json.PropSpec{ .name = "owner", .type = "string", .description = "New owner (agent name)" },
     json.PropSpec{ .name = "addBlocks", .type = "array", .description = "Task ids that this task blocks", .items_type = "string" },
@@ -608,6 +615,7 @@ pub const registry: []const ToolEntry = &.{
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "subject", .type = "string", .description = "A brief title for the task" },
             .{ .name = "description", .type = "string", .description = "What needs to be done" },
+            TASK_CREATE_VERIFICATION_PROP,
             .{ .name = "activeForm", .type = "string", .description = "Present-continuous form shown while in progress (e.g. 'Running tests')" },
         }, .required = &.{ "subject", "description" } },
         .execute = .{ .legacy_inline = task_tools.executeCreate },
@@ -633,13 +641,14 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskUpdate",
         .category = .read,
-        .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Set completed only after a check run in this session showed the result, and give that result as the conclusion; work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.",
+        .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Complete a task only by passing its verification: run its verification command with Bash, then set completed in a later turn with the result as the conclusion; the host refuses otherwise. When the right check changes, replace the verification first. Work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.",
         .describe_fn = descriptions.describeTaskUpdate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The id of the task to update" },
             .{ .name = "status", .type = "string", .description = "New status; failed is for persistent KG tasks", .enum_values = &.{ "pending", "in_progress", "completed", "failed", "deleted" } },
             .{ .name = "subject", .type = "string", .description = "New subject (title)" },
             .{ .name = "description", .type = "string", .description = "New description" },
+            TASK_UPDATE_VERIFICATION_PROP,
             .{ .name = "activeForm", .type = "string", .description = "New present-continuous form" },
             .{ .name = "owner", .type = "string", .description = "New owner (agent name)" },
             .{ .name = "addBlocks", .type = "array", .description = "Task ids that this task blocks", .items_type = "string" },
@@ -654,7 +663,7 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskStop",
         .category = .read,
-        .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed, under the same condition: a check run in this session showed the result).",
+        .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed, under the same condition: its verification command ran and passed).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The task id (todo id or agent_* job id) to stop" },
             .{ .name = "agent_job_id", .type = "string", .description = "Alternative: the backgrounded agent job id to terminate" },

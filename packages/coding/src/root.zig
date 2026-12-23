@@ -97,6 +97,7 @@ pub const core = struct {
     pub const session_query = @import("core/session_query.zig");
     pub const system_prompt = @import("core/system_prompt.zig");
     pub const task_store = @import("core/task_store.zig");
+    pub const task_verification = @import("core/task_verification.zig");
     pub const tee_backend = @import("core/tee_backend.zig");
     pub const test_integrity = @import("core/test_integrity.zig");
     pub const time_context = @import("core/time_context.zig");

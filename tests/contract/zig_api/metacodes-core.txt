@@ -4250,6 +4250,7 @@ metacodes-core.task_store.TaskStore.kg_closed: usize = 0
 metacodes-core.task_store.TaskStore.mutex: sync.Mutex = .{}
 metacodes-core.task_store.TaskStore.mirror_path: ?[]u8 = null
 metacodes-core.task_store.TaskStore.claimer: ?[]u8 = null
+metacodes-core.task_store.TaskStore.verification_runs: task_verification.RunLedger = .{}
 metacodes-core.task_store.TaskStore.init: fn init(allocator: std.mem.Allocator) TaskStore
 metacodes-core.task_store.TaskStore.setMirror: fn setMirror(self: *TaskStore, mirror_path: []const u8) !void
 metacodes-core.task_store.TaskStore.setClaimer: fn setClaimer(self: *TaskStore, ident: ?[]const u8) !void
@@ -7221,6 +7222,7 @@ metacodes-core.kg_client.KgClient.gcMdOrphans: fn gcMdOrphans(self: *KgClient, a
 metacodes-core.kg_client.KgClient.renderMarkdownDoc: fn renderMarkdownDoc(self: *KgClient, doc_id: u64) KgError![]u8
 metacodes-core.kg_client.KgClient.createTask: fn createTask(self: *KgClient, text: []const u8, schema_type: []const u8) KgError!u64
 metacodes-core.kg_client.KgClient.createChildTask: fn createChildTask(self: *KgClient, parent_id: u64, text: []const u8, schema_type: []const u8) KgError!u64
+metacodes-core.kg_client.KgClient.updateTaskText: fn updateTaskText(self: *KgClient, task_id: u64, text: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.addEdge: fn addEdge(self: *KgClient, src: u64, rel: []const u8, dst: u64) KgError!void
 metacodes-core.kg_client.KgClient.addRefEdge: fn addRefEdge(self: *KgClient, src: u64, rel: []const u8, dst: u64, confirmed: bool) KgError!void
 metacodes-core.kg_client.KgClient.confirmClassification: fn confirmClassification(self: *KgClient, src: u64, rel: []const u8, dst: u64) KgError!void
@@ -10987,7 +10989,7 @@ metacodes-core.tools.ToolOffer.agent_teams: bool = false
 metacodes-core.tools.ToolOffer.tinykg: bool = true
 metacodes-core.tools.SEARCH_TOOLS: const = [_][]const u8{ "Glob", "Grep" }
 metacodes-core.tools.searchToolsRegistered: fn searchToolsRegistered() bool
-metacodes-core.tools.registry: const []const ToolEntry = <47160 bytes, sha256 fbe9d20a316a>
+metacodes-core.tools.registry: const []const ToolEntry = <47354 bytes, sha256 cd98c4f856c1>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry

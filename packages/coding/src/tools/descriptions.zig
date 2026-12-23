@@ -240,17 +240,17 @@ const TASK_GET_SESSION_DESC =
 const TASK_GET_TINYKG_DESC =
     "Fetch a task by id. For persistent kg-* tasks this also returns a bounded TinyKG task_packet with parent objective, dependencies, evidence, truncation diagnostics and continuations. Call it after restart/compaction or whenever claim could not return a packet; do not work from the title alone.";
 const TASK_CREATE_SESSION_DESC =
-    "Create a task in the in-session task list. Returns the new task id. Use for multi-step work you want to track across turns.";
+    "Create a task in the in-session task list. Returns the new task id. Use for multi-step work you want to track across turns. Give it a verification: what is checked, what counts as passing, and the command that checks it.";
 const TASK_CREATE_TINYKG_DESC =
-    "Create a persistent task in TinyKG's project DAG. Returns a stable kg-* id that survives compaction and restart; use TaskUpdate to claim, close with evidence, or record terminal failure.";
+    "Create a persistent task in TinyKG's project DAG. Returns a stable kg-* id that survives compaction and restart; use TaskUpdate to claim, close, or record terminal failure. Give it a verification: what is checked, what counts as passing, and the command that checks it.";
 const TASK_LIST_SESSION_DESC =
     "List the in-session task list. Pick an unblocked pending task, mark it in_progress before work, and complete it promptly; this list does not persist after the session.";
 const TASK_LIST_TINYKG_DESC =
     "List the live task frontier. For kg-* tasks select only an open, ready, unclaimed leaf; then claim it with TaskUpdate status=in_progress before work. This is a summary/projection, so use TaskGet/task_packet for full recovery context.";
 const TASK_UPDATE_SESSION_DESC =
-    "Update an in-session task's status, fields, owner, or dependency links. Use pending/in_progress/completed/deleted and keep the list current as work proceeds. Set completed only after a check run in this session showed the result; work that was not measured or could not be compared is not completed.";
+    "Update an in-session task's status, fields, owner, or dependency links. Use pending/in_progress/completed/deleted and keep the list current as work proceeds. Complete a task only by passing its verification: run its verification command with Bash, then set completed in a later turn; the host refuses otherwise. When the right check changes, replace the verification first. Work that was not measured or could not be compared is not completed.";
 const TASK_UPDATE_TINYKG_DESC =
-    "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Set completed only after a check run in this session showed the result, and give that result as the conclusion; work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.";
+    "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Complete a task only by passing its verification: run its verification command with Bash, then set completed in a later turn with the result as the conclusion; the host refuses otherwise. When the right check changes, replace the verification first. Work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.";
 
 pub fn describeTaskGet(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
     return allocator.dupe(u8, if (ctx.tinykg_enabled) TASK_GET_TINYKG_DESC else TASK_GET_SESSION_DESC);

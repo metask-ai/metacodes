@@ -20,6 +20,7 @@ const sync = @import("platform").sync;
 const pfs = @import("platform").fs;
 const file_lock = @import("metacodes-base").util.file_lock;
 const util_json = @import("metacodes-base").util.json;
+const task_verification = @import("task_verification.zig");
 
 const max_mirror_bytes = 4 * 1024 * 1024;
 
@@ -147,6 +148,7 @@ pub const TaskStore = struct {
     mirror_path: ?[]u8 = null,
     /// 使用本清单的 agent 以什么身份认领任务(owned;null = 未声明,不按认领者过滤)。
     claimer: ?[]u8 = null,
+    verification_runs: task_verification.RunLedger = .{},
 
     pub fn init(allocator: std.mem.Allocator) TaskStore {
         return .{ .allocator = allocator, .tasks = .empty };
@@ -362,6 +364,7 @@ pub const TaskStore = struct {
         self.tasks.deinit(self.allocator);
         if (self.mirror_path) |p| self.allocator.free(p);
         if (self.claimer) |c| self.allocator.free(c);
+        self.verification_runs.deinit(self.allocator);
     }
 
     /// 调用方已持有 `mutex`；若启用 mirror，同时获取跨进程锁并重放磁盘最新值。
