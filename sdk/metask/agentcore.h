@@ -120,7 +120,8 @@ extern "C" {
 #define METASK_AGENTCORE_PREVIEW_COMMENT_GUARD 0x4ULL
 #define METASK_AGENTCORE_PREVIEW_BACKGROUND_WATCHDOG 0x8ULL
 #define METASK_AGENTCORE_PREVIEW_MONITOR_EVENTS 0x10ULL
-#define METASK_AGENTCORE_PREVIEW_ALL 0x1FULL
+#define METASK_AGENTCORE_PREVIEW_TASK_EVIDENCE 0x20ULL
+#define METASK_AGENTCORE_PREVIEW_ALL 0x3FULL
 #define METASK_AGENTCORE_SHELL_DISABLED 1u
 /* Eagerly require macOS Seatbelt or Linux bubblewrap + seccomp at Session create. */
 #define METASK_AGENTCORE_SHELL_SANDBOXED 2u
@@ -1964,7 +1965,8 @@ METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_PREVIEW_ALL ==
                                    (METASK_AGENTCORE_PREVIEW_EXECUTE_CODE | METASK_AGENTCORE_PREVIEW_TEAMWORK |
                                     METASK_AGENTCORE_PREVIEW_COMMENT_GUARD |
                                     METASK_AGENTCORE_PREVIEW_BACKGROUND_WATCHDOG |
-                                    METASK_AGENTCORE_PREVIEW_MONITOR_EVENTS),
+                                    METASK_AGENTCORE_PREVIEW_MONITOR_EVENTS |
+                                    METASK_AGENTCORE_PREVIEW_TASK_EVIDENCE),
                                "preview bits");
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_price_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_process_plugin_source_v1, 48);
