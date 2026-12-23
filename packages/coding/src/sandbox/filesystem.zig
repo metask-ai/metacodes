@@ -1105,10 +1105,10 @@ const ElsewhereFixture = struct {
     }
 };
 
-fn runTool(comptime tool: []const u8, ctx: *const ToolContext, args: anytype) ![]u8 {
+fn runTool(comptime tool: type, ctx: *const ToolContext, args: anytype) ![]u8 {
     const json = try std.json.Stringify.valueAlloc(std.testing.allocator, args, .{});
     defer std.testing.allocator.free(json);
-    return @import("../tools/" ++ tool ++ ".zig").execute(ctx, json);
+    return tool.execute(ctx, json);
 }
 
 test "unsandboxed Write checks that a relative path in cwd_abs was read before it overwrites it" {
@@ -1119,7 +1119,7 @@ test "unsandboxed Write checks that a relative path in cwd_abs was read before i
     defer std.testing.allocator.free(name);
     const target = try fixture.target(name);
     defer std.testing.allocator.free(target);
-    try std.testing.expectError(error.NotRead, runTool("write", &fixture.ctx, .{ .file_path = name, .content = "overwritten\n" }));
+    try std.testing.expectError(error.NotRead, runTool(@import("../tools/write.zig"), &fixture.ctx, .{ .file_path = name, .content = "overwritten\n" }));
     try TestFixture.expectBytes(target, "original\n");
 }
 
@@ -1131,10 +1131,10 @@ test "unsandboxed Read and Edit read and write a relative path in cwd_abs" {
     defer std.testing.allocator.free(name);
     const target = try fixture.target(name);
     defer std.testing.allocator.free(target);
-    const read = try runTool("read", &fixture.ctx, .{ .file_path = name });
+    const read = try runTool(@import("../tools/read.zig"), &fixture.ctx, .{ .file_path = name });
     defer std.testing.allocator.free(read);
     try std.testing.expect(std.mem.indexOf(u8, read, "original") != null);
-    const edited = try runTool("edit", &fixture.ctx, .{ .file_path = name, .old_string = "original", .new_string = "edited" });
+    const edited = try runTool(@import("../tools/edit.zig"), &fixture.ctx, .{ .file_path = name, .old_string = "original", .new_string = "edited" });
     defer std.testing.allocator.free(edited);
     try TestFixture.expectBytes(target, "edited\n");
 }
@@ -1149,7 +1149,7 @@ test "unsandboxed ApplyPatch reads and writes a relative path in cwd_abs" {
     defer std.testing.allocator.free(target);
     const patch = try std.fmt.allocPrint(std.testing.allocator, "*** Begin Patch\n*** Update File: {s}\n@@\n-original\n+patched\n*** End Patch\n", .{name});
     defer std.testing.allocator.free(patch);
-    const patched = try runTool("apply_patch", &fixture.ctx, .{ .patch = patch });
+    const patched = try runTool(@import("../tools/apply_patch.zig"), &fixture.ctx, .{ .patch = patch });
     defer std.testing.allocator.free(patched);
     try TestFixture.expectBytes(target, "patched\n");
 }
@@ -1162,7 +1162,7 @@ test "unsandboxed NotebookEdit reads and writes a relative path in cwd_abs" {
     defer std.testing.allocator.free(name);
     const target = try fixture.target(name);
     defer std.testing.allocator.free(target);
-    const notebook = try runTool("notebook_edit", &fixture.ctx, .{ .notebook_path = name, .cell_id = "one", .new_source = "new" });
+    const notebook = try runTool(@import("../tools/notebook_edit.zig"), &fixture.ctx, .{ .notebook_path = name, .cell_id = "one", .new_source = "new" });
     defer std.testing.allocator.free(notebook);
     try std.testing.expect(std.mem.indexOf(u8, notebook, "\"success\":true") != null);
     const fd = try pfs.openZ(target, .{ .ACCMODE = .RDONLY }, 0);
@@ -1178,7 +1178,7 @@ test "unsandboxed Glob lists cwd_abs, not the process directory" {
     defer fixture.deinit();
     const name = try fixture.create(".txt", "original\n");
     defer std.testing.allocator.free(name);
-    const listed = try runTool("glob", &fixture.ctx, .{ .pattern = name });
+    const listed = try runTool(@import("../tools/glob.zig"), &fixture.ctx, .{ .pattern = name });
     defer std.testing.allocator.free(listed);
     errdefer std.debug.print("Glob: {s}\n", .{listed});
     try std.testing.expect(std.mem.indexOf(u8, listed, name) != null);
@@ -1192,7 +1192,7 @@ test "unsandboxed Grep searches cwd_abs, not the process directory" {
     const token = std.fs.path.basename(fixture.root);
     const name = try fixture.create(".txt", token);
     defer std.testing.allocator.free(name);
-    const found = try runTool("grep", &fixture.ctx, .{ .pattern = token, .output_mode = "files_with_matches" });
+    const found = try runTool(@import("../tools/grep.zig"), &fixture.ctx, .{ .pattern = token, .output_mode = "files_with_matches" });
     defer std.testing.allocator.free(found);
     errdefer std.debug.print("Grep: {s}\n", .{found});
     try std.testing.expect(std.mem.indexOf(u8, found, name) != null);
