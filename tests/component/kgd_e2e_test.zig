@@ -289,7 +289,10 @@ test "Kgd: editing a task's text and dependencies does not fence the session's l
     }
     const args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"description\":\"after\",\"addBlockedBy\":[\"kg-{d}\"]}}", .{ ids[1], ids[0] });
     defer a.free(args);
-    const updated = try core.task_tools.executeUpdate(&ctx, args);
+    const updated = core.task_tools.executeUpdate(&ctx, args) catch |err| {
+        std.debug.print("task edit refused by the service: {s}\n", .{kg.detail()});
+        return err;
+    };
     defer a.free(updated);
     try std.testing.expect(kg.transport.daemon.ambiguousRequestId() == null);
 
