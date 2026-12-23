@@ -24163,6 +24163,63 @@ test "L2 transcript: a saved session with a tool result of 5 MiB or 20 MiB once 
     }
 }
 
+test "L2 transcript: restore refuses a saved session with one string over the 16 MiB checkpoint bound as a resource limit and leaves it unchanged" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const sid = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    const text = try a.alloc(u8, 20 * 1024 * 1024);
+    defer a.free(text);
+    @memset(text, 'a');
+    try conversation.appendText(.user, text);
+    try conversation.appendText(.assistant, "done");
+    {
+        var writer = try core.transcript.Writer.init(a, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, sid);
+    const transcript_path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024));
+    const saved_meta = try readSessionFileBytes(arena, dir, "meta.json");
+
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView("http://127.0.0.1:9");
+    host_config.workspace_root = sdk.bytesView(cwd);
+    host_config.workspace_home = sdk.bytesView(cwd);
+    var config = sessionCreateConfig(&host_config, "test-model");
+    config.persist_transcript = 1;
+    config.saved_session_id = sdk.bytesView(sid.asSlice());
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic);
+    const message = try fixture.take(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_RESOURCE_LIMIT, code);
+    try std.testing.expect(message.len > 0);
+    try std.testing.expect(session == null);
+    try std.testing.expect(std.mem.eql(u8, saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024))));
+    try std.testing.expectEqualStrings(saved_meta, try readSessionFileBytes(arena, dir, "meta.json"));
+
+    var reopened = core.conversation.Conversation.init(a);
+    defer reopened.deinit();
+    try core.transcript.loadTranscript(&reopened, dir, a);
+    try std.testing.expectEqual(text.len, reopened.messages.items[0].blocks[0].text.len);
+}
+
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
     return openTranscriptSessionWithTools(fixture, fixture.runtime, url, root, persist, saved_session_id, &.{}, session);
 }

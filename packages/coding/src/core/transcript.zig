@@ -1795,9 +1795,22 @@ fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     close_needed = false;
 }
 
+const MAX_IMPORTED_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+fn longestBlockString(block: msg_mod.Block) usize {
+    return switch (block) {
+        .text, .thinking, .unknown => |s| s.len,
+        .tool_use => |u| @max(u.input.len, @max(u.id.len, u.name.len)),
+        .tool_result => |r| @max(r.content.len, r.tool_use_id.len),
+        .image => |i| @max(i.data.len, i.media_type.len),
+        .reasoning_item => |r| @max(r.json.len, r.model.len),
+    };
+}
+
 pub fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void {
     var total: usize = 0;
     for (messages) |*m| {
+        for (m.blocks) |block| if (longestBlockString(block) > MAX_IMPORTED_STRING_BYTES) return error.SessionTooLarge;
         var record: std.Io.Writer.Allocating = .init(gpa);
         defer record.deinit();
         Writer.renderMessageJson(&record.writer, m) catch return error.OutOfMemory;
