@@ -323,7 +323,7 @@ pub fn executeCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 返回 id="kg-<node>"(单命名空间——后续 TaskUpdate/Get/Stop 一律走 kg- 路由)。
     // 失败(KG 降级/落图错)→ 退内存 store(现状,id="N")。**绝不 brick**:任何 KG 错都不
     // 让 TaskCreate 失败,只退内存(KG 是增强非依赖)。
-    if (createKgTask(ctx, subject, description)) |kg_node| {
+    if (createKgTask(ctx, subject, description, active_form)) |kg_node| {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(ctx.allocator);
         try out.appendSlice(ctx.allocator, "{\"task\":{\"id\":\"kg-");
@@ -352,7 +352,7 @@ pub fn executeCreate(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
 /// TaskCreate write-through:把 todo 落图挂 inbox root。返回 kg node id(成功)或 null(降级/失败)。
 /// **best-effort 且绝不 brick**:任何一步失败都返 null → 上层退内存 store。
-fn createKgTask(ctx: *const ToolContext, subject: []const u8, description: []const u8) ?u64 {
+fn createKgTask(ctx: *const ToolContext, subject: []const u8, description: []const u8, active_form: ?[]const u8) ?u64 {
     const kg = ctx.kg orelse return null;
     if (!kg.ready or ctx.kg_projects_dir.len == 0) return null;
 
@@ -374,7 +374,8 @@ fn createKgTask(ctx: *const ToolContext, subject: []const u8, description: []con
     if (ctx.tasks) |store| {
         var idbuf: [24]u8 = undefined;
         const kg_id = std.fmt.bufPrint(&idbuf, "kg-{d}", .{node}) catch return node;
-        store.createWithId(kg_id, subject, description, .pending) catch {};
+        store.createWithId(kg_id, subject, description, .pending) catch return node;
+        if (active_form != null) store.updateBorrowed(kg_id, .{ .active_form = active_form }) catch {};
     }
     return node;
 }
@@ -760,17 +761,162 @@ fn writeTaskRows(ctx: *const ToolContext, out: *std.ArrayList(u8), newest_first:
     if (newest_first.len > listed) try out.print(ctx.allocator, ",\"" ++ omitted_key ++ "\":{d}", .{newest_first.len - listed});
 }
 
+const KgTaskEdit = struct {
+    arena: std.heap.ArenaAllocator,
+    subject: ?[]const u8,
+    description: ?[]const u8,
+    active_form: ?[]const u8,
+    owner: ?[]const u8,
+    blocks: []const u64,
+    blocked_by: []const u64,
+
+    fn parse(ctx: *const ToolContext, node_id: u64, args: []const u8, closing: bool) !KgTaskEdit {
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const description = try extractUnescaped(a, args, "description");
+        const description_is_evidence = closing and
+            util_json.topLevelStringField(args, "conclusion") == null and
+            util_json.topLevelStringField(args, "evidence") == null;
+        const subject = try extractUnescaped(a, args, "subject");
+        const active_form = try extractUnescaped(a, args, "activeForm");
+        const owner = try extractUnescaped(a, args, "owner");
+        const blocks = try kgDependencyIds(ctx, a, node_id, args, "addBlocks");
+        const blocked_by = try kgDependencyIds(ctx, a, node_id, args, "addBlockedBy");
+        return .{
+            .arena = arena,
+            .subject = subject,
+            .description = if (description_is_evidence) null else description,
+            .active_form = active_form,
+            .owner = owner,
+            .blocks = blocks,
+            .blocked_by = blocked_by,
+        };
+    }
+
+    fn deinit(self: *KgTaskEdit) void {
+        self.arena.deinit();
+    }
+
+    fn changesGraph(self: KgTaskEdit) bool {
+        return self.subject != null or self.description != null or
+            self.blocks.len > 0 or self.blocked_by.len > 0;
+    }
+
+    fn changesAnything(self: KgTaskEdit) bool {
+        return self.changesGraph() or self.active_form != null;
+    }
+
+    fn applyToGraph(self: *KgTaskEdit, ctx: *const ToolContext, kg: *KgClient, node_id: u64) !void {
+        if (!self.changesGraph()) return;
+        const lifecycle = kg.taskStatus(node_id) catch return error.TaskNotFound;
+        if (lifecycle == .completed or lifecycle == .failed) {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} is already {s}; its subject, description and dependencies can no longer change.", .{ node_id, @tagName(lifecycle) });
+            return error.TaskAlreadyClosed;
+        }
+        for ([_][]const u64{ self.blocks, self.blocked_by }) |dependencies| {
+            for (dependencies) |dependency| {
+                _ = kg.taskStatus(dependency) catch {
+                    common.setErrorDetail(ctx.error_detail, ctx.allocator, "Dependency kg-{d} is not a task. Nothing was changed.", .{dependency});
+                    return error.TaskNotFound;
+                };
+            }
+        }
+        for (self.blocked_by) |blocker| try addKgDependency(ctx, kg, node_id, blocker);
+        for (self.blocks) |blocked| try addKgDependency(ctx, kg, blocked, node_id);
+        if (self.subject != null or self.description != null) try self.rewriteText(ctx, kg, node_id);
+    }
+
+    fn rewriteText(self: *KgTaskEdit, ctx: *const ToolContext, kg: *KgClient, node_id: u64) !void {
+        const current = kg.fetchNodeText(node_id) catch return error.TaskNotFound;
+        defer kg.allocator.free(current);
+        const line_end = std.mem.indexOfScalar(u8, current, '\n') orelse current.len;
+        const subject = self.subject orelse current[0..line_end];
+        const description = self.description orelse std.mem.trimStart(u8, current[line_end..], "\n");
+        const text = if (description.len > 0)
+            try std.fmt.allocPrint(self.arena.allocator(), "{s}\n{s}", .{ subject, description })
+        else
+            subject;
+        kg.updateTaskText(node_id, text) catch |e| {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}", .{ node_id, @errorName(e), kg.detail() });
+            return error.KgUpdateFailed;
+        };
+    }
+
+    fn applyToMirror(self: KgTaskEdit, ctx: *const ToolContext, node_id: u64) void {
+        const store = ctx.tasks orelse return;
+        if (self.subject == null and self.description == null and self.active_form == null) return;
+        var idbuf: [24]u8 = undefined;
+        const kg_id = std.fmt.bufPrint(&idbuf, "kg-{d}", .{node_id}) catch unreachable;
+        store.updateBorrowed(kg_id, .{
+            .subject = self.subject,
+            .description = self.description,
+            .active_form = self.active_form,
+        }) catch {};
+    }
+};
+
+fn kgDependencyIds(ctx: *const ToolContext, arena: std.mem.Allocator, node_id: u64, args: []const u8, field: []const u8) ![]const u64 {
+    const items = (try extractStringArray(arena, args, field)) orelse return &.{};
+    const ids = try arena.alloc(u64, items.len);
+    for (items, ids) |item, *id| {
+        const digits = if (std.mem.startsWith(u8, item, "kg-")) item["kg-".len..] else "";
+        id.* = std.fmt.parseInt(u64, digits, 10) catch {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s} on a persistent task takes kg-* task ids, got \"{s}\". Nothing was changed.", .{ field, item });
+            return error.InvalidTaskDependency;
+        };
+        if (id.* == node_id) {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Task kg-{d} cannot depend on itself. Nothing was changed.", .{node_id});
+            return error.InvalidTaskDependency;
+        }
+    }
+    return ids;
+}
+
+fn addKgDependency(ctx: *const ToolContext, kg: *KgClient, dependent: u64, blocker: u64) !void {
+    kg.addEdge(dependent, "depends_on", blocker) catch |e| {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "Making kg-{d} depend on kg-{d} failed ({s}): {s}. The task status was not changed.", .{ dependent, blocker, @errorName(e), kg.detail() });
+        return error.InvalidTaskDependency;
+    };
+}
+
+fn reportOwnerNotApplied(ctx: *const ToolContext, response: []u8) ![]u8 {
+    defer ctx.allocator.free(response);
+    return std.fmt.allocPrint(ctx.allocator, "{s},\"not_applied\":{{\"owner\":\"a persistent task belongs to the agent that claims it with status=in_progress\"}}}}", .{response[0 .. response.len - 1]});
+}
+
 /// KG 计划步骤更新(TaskUpdate 的 kg-<node> 路由)。completed/failed 走 canonical
 /// task-close；deleted 是旧兼容别名，在 KG 中也转 failed，绝不物理删除稳定 task id。
 fn updateKgTask(ctx: *const ToolContext, node_id_str: []const u8, args: []const u8) anyerror![]u8 {
     const kg = ctx.kg orelse return error.KgUnavailable;
     if (!kg.ready) return error.KgUnavailable;
-    const node_id = std.fmt.parseInt(u64, node_id_str, 10) catch return error.InvalidStatus;
+    const node_id = std.fmt.parseInt(u64, node_id_str, 10) catch return error.TaskNotFound;
+    const status = try extractString(args, "status");
+    const closing = if (status) |value|
+        std.mem.eql(u8, value, "completed") or std.mem.eql(u8, value, "failed") or std.mem.eql(u8, value, "deleted")
+    else
+        false;
 
-    const status_str = (try extractString(args, "status")) orelse {
-        common.setErrorDetail(ctx.error_detail, ctx.allocator, "KG 计划步骤只支持 status=pending|in_progress|completed|failed|deleted", .{});
+    var edit = try KgTaskEdit.parse(ctx, node_id, args, closing);
+    defer edit.deinit();
+    if (status) |value| {
+        if (!std.mem.eql(u8, value, "failed") and TaskStatus.fromString(value) == null) return error.InvalidStatus;
+    } else if (!edit.changesAnything()) {
+        common.setErrorDetail(ctx.error_detail, ctx.allocator, "Give a status (pending, in_progress, completed, failed or deleted) or a field to change (subject, description, activeForm, addBlocks, addBlockedBy). owner is set by claiming the task.", .{});
         return error.InvalidStatus;
-    };
+    }
+
+    try edit.applyToGraph(ctx, kg, node_id);
+    const response = if (status) |value|
+        try setKgTaskStatus(ctx, kg, node_id, value, args)
+    else
+        try ctx.allocator.dupe(u8, "{\"ok\":true,\"updated\":true}");
+    if (!closing) edit.applyToMirror(ctx, node_id);
+    if (status == null) noteTasksChanged(ctx);
+    return if (edit.owner == null) response else try reportOwnerNotApplied(ctx, response);
+}
+
+fn setKgTaskStatus(ctx: *const ToolContext, kg: *KgClient, node_id: u64, status_str: []const u8, args: []const u8) anyerror![]u8 {
     if (std.mem.eql(u8, status_str, "failed")) return failKgTask(ctx, kg, node_id, args);
     const st = TaskStatus.fromString(status_str) orelse return error.InvalidStatus;
     switch (st) {
@@ -818,7 +964,7 @@ fn updateKgTask(ctx: *const ToolContext, node_id_str: []const u8, args: []const 
             defer if (claimed_packet) |packet| kg.allocator.free(packet);
             if (st == .in_progress) {
                 kg.claimTask(node_id, kgAgentIdent(ctx)) catch {
-                    common.setErrorDetail(ctx.error_detail, ctx.allocator, "任务 {d} 已被其他 session 认领(租约未过期): {s}。请用 TaskList 选择其他 ready 任务,或等租约过期。", .{ node_id, kg.detail() });
+                    common.setErrorDetail(ctx.error_detail, ctx.allocator, "任务 {d} 现在不能认领(已被其他 session 认领,或依赖的任务还没完成): {s}。请用 TaskList 选择其他 ready 任务。", .{ node_id, kg.detail() });
                     return error.KgClaimHeld;
                 };
                 // Claim without recovery context is not a usable state. Match
