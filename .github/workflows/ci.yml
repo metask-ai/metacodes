@@ -1259,7 +1259,7 @@ jobs:
         if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dcf1a92c1cd2fe815bf3ae9f946f6e16010ee198
+          ref: 16ad0fbbc191b906e238b2e043e628ab26a7caf5
           path: .bundle-tools
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -1823,9 +1823,11 @@ jobs:
           PICKUP_TIMEOUT_MINUTES: ${{ needs.runner-plan.outputs.windows_pickup_timeout_minutes }}
         run: python3 scripts/ci_pool_plan.py watch --platform windows --pickup-timeout-minutes "$PICKUP_TIMEOUT_MINUTES" --github-output "$GITHUB_OUTPUT"
 
-  # The checks the `Protect main` ruleset requires: Gates (Linux), Gates
-  # (macOS) and Gates (Windows) (doc/CI_DESIGN.md §1, §4). Each waits for
-  # its platform's legs and passes only if every one of them succeeded.
+  # Three of the five checks the `Protect main` ruleset requires: Gates
+  # (Linux), Gates (macOS) and Gates (Windows); the other two, CLI PTY
+  # (Linux) and TUI (Rust, Linux), report from their own jobs
+  # (doc/CI_DESIGN.md §1, §4). Each waits for its platform's legs and passes
+  # only if every one of them succeeded.
   # `always()`, not `!cancelled()`: a result job must never report skipped,
   # which a required check counts as passing, so on a cancelled run it runs
   # and fails.

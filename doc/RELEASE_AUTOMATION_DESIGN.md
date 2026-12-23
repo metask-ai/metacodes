@@ -392,8 +392,8 @@ branch `release/agentcore-<version>`, and opens `release(agentcore): <version>`
 with the `release` label. The main project's version files are left alone, as the
 main-project cut leaves AgentCore's alone. One release PR is in flight at a time.
 
-The PR is gated by the ordinary ruleset (four required checks, branch up to
-date). Its merge commit carries the bare version before any tag exists, which
+The PR is gated by the ordinary ruleset (five required checks; the branch
+need not be up to date). Its merge commit carries the bare version before any tag exists, which
 the existing chain refuses (`release:manifest` stable channel needs `git
 describe --exact-match`); CI therefore runs `check_version_state.py
 --rehearse` first, which on a `release/<version>` head (and on main's own run
