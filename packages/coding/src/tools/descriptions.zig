@@ -248,9 +248,9 @@ const TASK_LIST_SESSION_DESC =
 const TASK_LIST_TINYKG_DESC =
     "List the live task frontier. For kg-* tasks select only an open, ready, unclaimed leaf; then claim it with TaskUpdate status=in_progress before work. This is a summary/projection, so use TaskGet/task_packet for full recovery context.";
 const TASK_UPDATE_SESSION_DESC =
-    "Update an in-session task's status, fields, owner, or dependency links. Use pending/in_progress/completed/deleted and keep the list current as work proceeds.";
+    "Update an in-session task's status, fields, owner, or dependency links. Use pending/in_progress/completed/deleted and keep the list current as work proceeds. Set completed only after a check run in this session showed the result; work that was not measured or could not be compared is not completed.";
 const TASK_UPDATE_TINYKG_DESC =
-    "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Close every claimed task with a verified conclusion and actual acts_on/uses/produces when known, then inspect the returned frontier.";
+    "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Set completed only after a check run in this session showed the result, and give that result as the conclusion; work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.";
 
 const TASK_OBJECTS_GUIDANCE =
     " When the same question has to be decided for several objects, pass them in objects so that each gets its own task and its own conclusion.";
