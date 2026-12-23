@@ -530,6 +530,40 @@ test "a Bash command that writes a stored secret to a file asks in every mode, o
     try std.testing.expectEqual(Decision.deny, check(&deny_ctx, "Bash", keychain));
 }
 
+test "a dynamic source, eval or inline script that names no credential store is judged like any other Bash call" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\",\"Monitor\"]}}");
+    defer ms.deinit();
+    const plain = [_][]const u8{
+        "{\"command\":\"source \\\"$HOME/.cargo/env\\\" && cargo build > build.log\"}",
+        "{\"command\":\". \\\"$NVM_DIR/nvm.sh\\\" && nvm use 20 2>&1 | tee build.log\"}",
+        "{\"command\":\"eval \\\"$(conda shell.bash hook)\\\" && gcc -o app main.c\"}",
+        "{\"command\":\"bash -c \\\"cd $DIR && make\\\" > build.log\"}",
+    };
+    const keychain = "{\"command\":\"X=\\\"security find-generic-password -s x -w\\\"; eval \\\"$X\\\"\"}";
+    const keychain_to_file = "{\"command\":\"X=\\\"security find-generic-password -s x -w\\\"; eval \\\"$X\\\" > build.log\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
+        for (plain) |args| {
+            errdefer std.debug.print("mode={s} args={s}\n", .{ @tagName(mode), args });
+            try std.testing.expectEqual(Decision.allow, check(&allowed, "Bash", args));
+            try std.testing.expectEqual(Decision.allow, check(&allowed, "Monitor", args));
+        }
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", keychain_to_file));
+    }
+    for ([_]struct { mode: @import("mode.zig").Mode, keychain: Decision }{
+        .{ .mode = .default, .keychain = .ask },
+        .{ .mode = .auto, .keychain = .ask },
+        .{ .mode = .bypass_permissions, .keychain = .allow },
+        .{ .mode = .dont_ask, .keychain = .deny },
+    }) |row| {
+        const allowed = Context{ .mode = row.mode, .settings = &ms, .path_check_allocator = alloc };
+        try std.testing.expectEqual(row.keychain, check(&allowed, "Bash", keychain));
+    }
+    const bare = Context{ .mode = .bypass_permissions, .path_check_allocator = alloc };
+    for (plain) |args| try std.testing.expectEqual(Decision.allow, check(&bare, "Bash", args));
+}
+
 test "the credential classes decide by mode: reads ask unless full access, writes ask in every mode" {
     const attributes = "{\"command\":\"security find-generic-password -s example\"}";
     const reads = "{\"command\":\"security find-generic-password -s example -w\"}";

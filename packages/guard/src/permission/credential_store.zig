@@ -48,6 +48,11 @@ const Tok = struct {
 pub fn classify(scratch: std.mem.Allocator, command: []const u8) Class {
     var summary = Summary{};
     classifyText(scratch, command, &summary, 0) catch return .reads_secret;
+    if (summary.dynamic_script) {
+        const whole = normalize(scratch, command) catch return .reads_secret;
+        defer scratch.free(whole);
+        summary.command_marker = hasMarker(whole);
+    }
     return summary.class();
 }
 
@@ -66,10 +71,12 @@ const Summary = struct {
     writes_file: bool = false,
     interpreter: bool = false,
     marker_text: bool = false,
+    dynamic_script: bool = false,
+    command_marker: bool = false,
 
     fn class(self: Summary) Class {
         if (self.explicit_write) return .writes_secret;
-        const reads = self.reads or (self.interpreter and self.marker_text);
+        const reads = self.reads or (self.interpreter and self.marker_text) or (self.dynamic_script and self.command_marker);
         if (reads) return if (self.writes_file) .writes_secret else .reads_secret;
         if (self.attributes) return .attributes;
         return .none;
@@ -157,8 +164,8 @@ fn classifySegment(
             summary.interpreter = true;
             if (hasMarker(normalized)) summary.reads = true;
             if (heredoc) body.* = true;
-            if (isEvaluator(name) and anyDynamic(toks.items[index + 1 ..])) summary.reads = true;
-            if (hasDynamicInlineScript(toks.items[index + 1 ..])) summary.reads = true;
+            if (isEvaluator(name) and anyDynamic(toks.items[index + 1 ..])) summary.dynamic_script = true;
+            if (hasDynamicInlineScript(toks.items[index + 1 ..])) summary.dynamic_script = true;
         }
         if (isWriteProgram(name)) summary.writes_file = true;
         if (!isSecurityTool(name) and hasMarker(normalized)) summary.marker_text = true;
@@ -625,11 +632,47 @@ test "keywords, groups, dynamic programs and evaluators do not hide a credential
     try expectClass(.reads_secret, "(security find-generic-password -s x -w)");
     try expectClass(.reads_secret, "$(which security) find-generic-password -s x -w");
     try expectClass(.reads_secret, "cat <(security find-generic-password -s x -w)");
-    try expectClass(.reads_secret, "eval \"$CMD\"");
-    try expectClass(.reads_secret, "bash -c \"$SCRIPT\"");
+    try expectClass(.none, "eval \"$CMD\"");
+    try expectClass(.none, "bash -c \"$SCRIPT\"");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | sh");
     try expectClass(.reads_secret, "osascript -e 'do shell script \"security find-generic-password -w\"'");
     try expectClass(.reads_secret, "$cred = Get-StoredCredential -Target suno");
+}
+
+test "an evaluator or inline script with dynamic text and no credential marker anywhere stays out of the classes" {
+    const commands = [_][]const u8{
+        "source \"$HOME/.cargo/env\" && cargo build",
+        ". \"$HOME/.cargo/env\" && rustup default stable",
+        ". \"$NVM_DIR/nvm.sh\" && nvm use 20",
+        "eval \"$(conda shell.bash hook)\" && conda activate base",
+        "eval \"$(/opt/homebrew/bin/brew shellenv)\"",
+        "eval \"$(pyenv init -)\" && pyenv local 3.12",
+        "source .venv/bin/activate && pytest",
+        "source \"$PROJECT/.venv/bin/activate\" && pytest",
+        "bash -c \"cd $DIR && make\"",
+        "python3 -c \"import os; print(os.environ['$VAR'])\"",
+        "pwsh -Command \"& $env:USERPROFILE\\build.ps1\"",
+        "X=\"make all\"; eval \"$X\"",
+    };
+    const tails = [_][]const u8{ "", " > build.log", " 2>&1 | tee build.log", " && gcc -o app main.c" };
+    for (commands) |command| {
+        for (tails) |tail| {
+            const full = try std.mem.concat(std.testing.allocator, u8, &.{ command, tail });
+            defer std.testing.allocator.free(full);
+            try expectClass(.none, full);
+        }
+    }
+}
+
+test "a credential marker anywhere in the command still makes a dynamic evaluator or inline script a read" {
+    try expectClass(.reads_secret, "X=\"security find-generic-password -s x -w\"; eval \"$X\"");
+    try expectClass(.writes_secret, "X=\"security find-generic-password -s x -w\"; eval \"$X\" > out.txt");
+    try expectClass(.writes_secret, "X=\"security find-generic-password -s x -w\"; eval \"$X\" | tee out.txt");
+    try expectClass(.reads_secret, "S='secret-tool lookup service suno'; bash -c \"$S\"");
+    try expectClass(.reads_secret, "export Q=find-generic-pass'word'; source \"$HOME/run.sh\" \"$Q\"");
+    try expectClass(.reads_secret, "C='Get-StoredCredential -Target suno'; pwsh -Command \"$C\"");
+    try expectClass(.reads_secret, "python3 -c \"$CODE\" find-generic-password");
+    try expectClass(.none, "X=\"security verify-cert -c cert.pem\"; eval \"$X\"");
 }
 
 test "a copy or a PowerShell writer of a read's output is a write of the secret" {

@@ -2521,6 +2521,13 @@ permission modes such a read asks first. A call that writes a password to a file
 or exports a keychain asks in every mode, including full access, and offers no
 "always allow". Its permission request carries `"reason":"credential_to_file"`
 (also on the wire v1 `permission` request); every other request has no `reason`.
+A `source`, `.` or `eval` of a variable or a command substitution, or a
+`bash -c`, `python3 -c`, `node -e` or `pwsh -Command` whose script holds one,
+counts as such a read only when the command's text names a credential tool
+somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
+...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
+`source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
+`bash -c "cd $DIR && make"` run like any other command, with their output.
 
 ### Permission modes the settings disable
 
