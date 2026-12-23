@@ -154,7 +154,36 @@ pub fn openForWrite(
     };
 }
 
-pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: ?pfs.FileIdentity) anyerror!void {
+pub const OpenedFile = struct {
+    identity: ?pfs.FileIdentity = null,
+    physical: ?[]u8 = null,
+
+    pub fn deinit(self: *OpenedFile, allocator: std.mem.Allocator) void {
+        if (self.physical) |path| allocator.free(path);
+        self.physical = null;
+    }
+};
+
+pub var file_identity_unavailable_for_test = false;
+
+fn fileIdentity(fd: pfs.Fd) ?pfs.FileIdentity {
+    if (builtin.is_test and file_identity_unavailable_for_test) return null;
+    return pfs.regularFileIdentity(fd) catch null;
+}
+
+fn fdPhysical(allocator: std.mem.Allocator, fd: pfs.Fd) error{OutOfMemory}!?[]u8 {
+    const buf = try allocator.alloc(u8, std.fs.max_path_bytes);
+    defer allocator.free(buf);
+    const path = pfs.fdFinalPath(fd, buf) orelse return null;
+    return try allocator.dupe(u8, path);
+}
+
+pub fn describeOpened(ctx: *const ToolContext, fd: pfs.Fd) error{OutOfMemory}!OpenedFile {
+    if (enabled(ctx)) return .{};
+    return .{ .identity = fileIdentity(fd), .physical = try fdPhysical(ctx.allocator, fd) };
+}
+
+pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: OpenedFile) anyerror!void {
     if (enabled(ctx)) return;
     const allocator = ctx.allocator;
     const absolute = try absolutePath(ctx, allocator, path);
@@ -163,11 +192,26 @@ pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: ?pfs.File
     defer allocator.free(physical);
     const physical_z = try allocator.dupeZ(u8, physical);
     defer allocator.free(physical_z);
-    const fd = pfs.openZ(physical_z, .{ .ACCMODE = .RDONLY }, 0) catch
+    const fd = pfs.openZ(physical_z, .{ .ACCMODE = .RDONLY }, 0) catch {
+        if (pfs.lastErrnoIs(.NOENT)) return refuse(ctx, "editing '{s}' refused: the file it read is no longer at that path.", path);
+        if (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM)) return expectSamePhysical(ctx, path, read.physical, physical);
         return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+    };
     defer _ = pfs.close(fd);
-    const target = pfs.regularFileIdentity(fd) catch null;
-    if (read == null or target == null or read.?.volume != target.?.volume or !std.mem.eql(u8, &read.?.id, &target.?.id))
+    if (read.identity) |read_identity| if (fileIdentity(fd)) |target| {
+        if (read_identity.volume != target.volume or !std.mem.eql(u8, &read_identity.id, &target.id))
+            return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+        return;
+    };
+    const target_physical = try fdPhysical(allocator, fd);
+    defer if (target_physical) |target| allocator.free(target);
+    return expectSamePhysical(ctx, path, read.physical, target_physical);
+}
+
+fn expectSamePhysical(ctx: *const ToolContext, path: []const u8, read: ?[]const u8, target: ?[]const u8) error{PermissionDenied}!void {
+    const read_path = read orelse return;
+    const target_path = target orelse return;
+    if (!std.mem.eql(u8, read_path, target_path))
         return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
 }
 
@@ -1199,33 +1243,115 @@ test "unsandboxed Grep searches cwd_abs, not the process directory" {
     try std.testing.expect(std.mem.indexOf(u8, found, "zig-cache") == null);
 }
 
-test "Edit refuses to write a file other than the one it read" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "read.txt", .data = "read\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "write.txt", .data = "write\n" });
-    const read_path = try std.fs.path.joinZ(allocator, &.{ root, "read.txt" });
-    defer allocator.free(read_path);
-    const write_path = try std.fs.path.join(allocator, &.{ root, "write.txt" });
-    defer allocator.free(write_path);
-    var detail: ?[]const u8 = null;
-    defer if (detail) |text| allocator.free(text);
-    var ctx = ToolContext.simple(allocator);
-    ctx.cwd_abs = root;
-    ctx.error_detail = &detail;
+const IdentityFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root: []const u8 = "",
+    detail: ?[]const u8 = null,
+    ctx: ToolContext,
 
-    const fd = try pfs.openZ(read_path, .{ .ACCMODE = .RDONLY }, 0);
-    defer _ = pfs.close(fd);
-    const read = try pfs.regularFileIdentity(fd);
-    try std.testing.expect(read != null);
-    try expectSameFile(&ctx, "read.txt", read);
-    try std.testing.expectError(error.PermissionDenied, expectSameFile(&ctx, "write.txt", read));
-    try std.testing.expect(std.mem.indexOf(u8, detail.?, "is not the file it read") != null);
-    if (detail) |text| allocator.free(text);
-    detail = null;
-    try std.testing.expectError(error.PermissionDenied, expectSameFile(&ctx, "read.txt", null));
+    fn init(self: *IdentityFixture) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .ctx = ToolContext.simple(std.testing.allocator) };
+        errdefer self.tmp.cleanup();
+        self.root = self.root_buf[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buf)];
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "read.txt", .data = "read\n" });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "write.txt", .data = "write\n" });
+        self.ctx.cwd_abs = self.root;
+        self.ctx.error_detail = &self.detail;
+    }
+
+    fn deinit(self: *IdentityFixture) void {
+        self.clearDetail();
+        file_identity_unavailable_for_test = false;
+        self.tmp.cleanup();
+    }
+
+    fn clearDetail(self: *IdentityFixture) void {
+        if (self.detail) |text| std.testing.allocator.free(text);
+        self.detail = null;
+    }
+
+    fn opened(self: *IdentityFixture, name: []const u8) !OpenedFile {
+        const path = try std.fs.path.join(std.testing.allocator, &.{ self.root, name });
+        defer std.testing.allocator.free(path);
+        const fd = try pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0);
+        defer _ = pfs.close(fd);
+        return describeOpened(&self.ctx, fd);
+    }
+
+    fn expectRefused(self: *IdentityFixture, name: []const u8, read: OpenedFile, reason: []const u8) !void {
+        self.clearDetail();
+        try std.testing.expectError(error.PermissionDenied, expectSameFile(&self.ctx, name, read));
+        try std.testing.expect(std.mem.indexOf(u8, self.detail.?, reason) != null);
+    }
+};
+
+test "Edit refuses to write a file whose identity differs from the one it read" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    try std.testing.expect(read.identity != null);
+    try expectSameFile(&fixture.ctx, "read.txt", read);
+    try fixture.expectRefused("write.txt", read, "is not the file it read");
+    const write_path = try std.fs.path.join(std.testing.allocator, &.{ fixture.root, "write.txt" });
+    defer std.testing.allocator.free(write_path);
     try TestFixture.expectBytes(write_path, "write\n");
+}
+
+test "Edit compares physical paths when no file identity is available and allows the write when neither is known" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    file_identity_unavailable_for_test = true;
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    try std.testing.expect(read.identity == null);
+    if (read.physical == null) return error.SkipZigTest;
+    try expectSameFile(&fixture.ctx, "read.txt", read);
+    try fixture.expectRefused("write.txt", read, "is not the file it read");
+    try expectSameFile(&fixture.ctx, "write.txt", .{});
+}
+
+test "Edit edits a file on a volume without file identities" {
+    const allocator = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    file_identity_unavailable_for_test = true;
+    var rs = read_state.ReadState.init(allocator);
+    defer rs.deinit();
+    fixture.ctx.read_state = &rs;
+    const read = try @import("../tools/read.zig").execute(&fixture.ctx, "{\"file_path\":\"read.txt\"}");
+    defer allocator.free(read);
+    const edited = try @import("../tools/edit.zig").execute(&fixture.ctx, "{\"file_path\":\"read.txt\",\"old_string\":\"read\",\"new_string\":\"edited\"}");
+    defer allocator.free(edited);
+    const target = try std.fs.path.join(allocator, &.{ fixture.root, "read.txt" });
+    defer allocator.free(target);
+    try TestFixture.expectBytes(target, "edited\n");
+}
+
+test "Edit refuses when the file it read is gone but not when it can no longer read the file" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    try fixture.tmp.dir.deleteFile(std.testing.io, "read.txt");
+    try fixture.expectRefused("read.txt", read, "is no longer at that path");
+
+    if (builtin.os.tag == .windows) return;
+    var writable = try fixture.opened("write.txt");
+    defer writable.deinit(std.testing.allocator);
+    const write_path = try std.fs.path.joinZ(std.testing.allocator, &.{ fixture.root, "write.txt" });
+    defer std.testing.allocator.free(write_path);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(write_path.ptr, 0o200));
+    defer _ = pfs.chmod(write_path.ptr, 0o644);
+    if (pfs.openZ(write_path, .{ .ACCMODE = .RDONLY }, 0)) |fd| {
+        pfs.close(fd);
+        return error.SkipZigTest;
+    } else |_| {}
+    try expectSameFile(&fixture.ctx, "write.txt", writable);
+    try fixture.expectRefused("read.txt", writable, "is no longer at that path");
 }

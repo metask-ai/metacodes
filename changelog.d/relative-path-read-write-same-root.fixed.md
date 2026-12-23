@@ -7,8 +7,10 @@
   `Edit`, `Write`, `NotebookEdit` and `ApplyPatch` now read and write a relative
   path in the same directory, the one the agent was started in, and `Glob` and
   `Grep` search there too (`-p` offers them only when the Bash tool is
-  PowerShell or cmd and ripgrep is available, that is, on Windows). `Edit`
-  also refuses to write when the file it would write is not the file it read.
+  PowerShell or cmd and ripgrep is available, that is, on Windows). Before it
+  writes, `Edit` also checks that the file is still the one it read, by file
+  ID or, on volumes without file IDs (exFAT, FAT32, some network shares), by
+  the file's physical path, and refuses when they differ or the file is gone.
 - **`CodeMap` and `FindSymbol` read and search the Session's working directory:**
   when the host process runs in another directory (an embedding Host, or the
   terminal interface after `EnterWorktree`), a relative path, a `CodeMap` glob
