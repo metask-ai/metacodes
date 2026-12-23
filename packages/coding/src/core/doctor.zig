@@ -1007,12 +1007,14 @@ fn stateSourceNote(source: []const u8) []const u8 {
     return "";
 }
 
+const kernel_repair_hint = " \u{00b7} reinstalled the next time Lean is needed, or run metacodes lean install";
+
 fn writeCheckDetail(w: *std.Io.Writer, style: Style, check: *const Check, status: CheckStatus) std.Io.Writer.Error!void {
     if (check.resolved_path == null) {
         if (check.source != null) {
             try w.print("{s}configured by the environment, but unusable{s}", .{ style.on(RED), style.off() });
         } else if (isKernel(check.name) and check.state == .corrupt) {
-            try w.print("{s}corrupt (fallback state is invalid){s}", .{ style.on(RED), style.off() });
+            try w.print("{s}corrupt (fallback state is invalid){s}{s}", .{ style.on(RED), style.off(), kernel_repair_hint });
         } else if (status == .fail) {
             try w.print("{s}missing (this build expects it){s}", .{ style.on(RED), style.off() });
         } else if (isKernel(check.name)) {
@@ -1058,6 +1060,7 @@ fn writeCheckDetail(w: *std.Io.Writer, style: Style, check: *const Check, status
         try w.print(" \u{00b7} {s}provenance missing{s}", .{ style.on(RED), style.off() });
     }
     if (sourceNote(check.source)) |where| try w.print(" {s}[{s}]{s}", .{ style.on(DIM), where, style.off() });
+    if (kernel and check.source != .env and (check.state == .corrupt or check.state == .digest_mismatch)) try w.writeAll(kernel_repair_hint);
     if (kernel and check.note().len > 0) {
         try w.print(" \u{00b7} {s}warning: {s}{s}", .{ style.on(YELLOW), check.note(), style.off() });
     }
@@ -2294,4 +2297,29 @@ test "doctor and lean status both report corrupt or mismatch when fallback owner
     try std.testing.expectEqual(@as(?KernelState, .digest_mismatch), doc_tampered.checks[3].state);
     try std.testing.expectEqual(CheckStatus.fail, checkStatus(&doc_tampered.checks[3]));
     try std.testing.expect(!doc_tampered.healthy());
+}
+
+test "doctor names the automatic reinstall for a Lean kernel that is corrupt or does not match the pin" {
+    for ([_]KernelState{ .corrupt, .digest_mismatch }) |state| {
+        var check: Check = .{
+            .name = "project_kernel",
+            .resolved_path = @constCast("/opt/mc/libexec/metacodes/metacodes-lean-kernel"),
+            .sha256 = ("f" ** 64).*,
+            .expected_sha256 = ("0" ** 64).*,
+            .match = false,
+            .source = .adjacent,
+            .provenance = true,
+            .state = state,
+        };
+        var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer text.deinit();
+        try writeCheckDetail(&text.writer, .{ .color = false }, &check, .fail);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), "reinstalled the next time Lean is needed, or run metacodes lean install") != null);
+        check.source = .env;
+        check.state = .env_override;
+        var env_text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer env_text.deinit();
+        try writeCheckDetail(&env_text.writer, .{ .color = false }, &check, .fail);
+        try std.testing.expect(std.mem.indexOf(u8, env_text.written(), "reinstalled") == null);
+    }
 }

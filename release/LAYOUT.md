@@ -75,23 +75,32 @@ metacodes-lean-kernel-<version>-<target-id>/
 | `vendor/tinykg/tinykg[.exe]` | runtime asset | `scripts/stage_tinykg_binary.py` from `vendor/tinykg/manifest.json` | digest; `doctor --strict`; `tinykg version` equals `components[tinykg].version` (`release:verify`) |
 | `vendor/tinykg/tinykg.provenance.json` | staging receipt | same script | listed in `files[]`; `components[tinykg].provenance_path` |
 | `vendor/tinykg/tinykgd[.exe]` + receipt | runtime asset | the same bundle, role `daemon` | digest pinned by the executable under the release layout; `doctor --strict`; same version and source commit as `tinykg` (`release/manifest_contract.zig`) |
-| `libexec/metacodes/metacodes-lean-kernel[.exe]` + sidecars (separate archive) | on-demand runtime asset (`delivery: "on_demand"`) | `scripts/build-lean-kernel.sh` (`--no-finalize`, then `--finalize`: axiom audit, native smoke, `check_kernel_self_contained.py`, 26-vector check) + `zig build lean:archive` / `scripts/release_archive.py --kind lean-kernel` | binary and archive digests pinned into the executable (`-Dlean-kernel-sha256`, `-Dlean-kernel-archive-name`, `-Dlean-kernel-archive-sha256`, `-Dlean-kernel-archive-bytes`) and recorded in `manifest.json` `components[lean_kernel]`; `verify_release_bundle.py --lean-archive` verifies contents, sidecars, strip, and macOS codesign |
+| `libexec/metacodes/metacodes-lean-kernel[.exe]` + sidecars (separate archive) | on-demand runtime asset (`delivery: "on_demand"`) | `zig build kernels:stage`, which runs `scripts/build-lean-kernel.sh` in one pass (axiom audit, native smoke, `check_kernel_self_contained.py`, 26-vector check; ad-hoc signed on macOS, unsigned on Windows) + `zig build lean:archive` / `scripts/release_archive.py --kind lean-kernel` | binary and archive digests pinned into the executable (`-Dlean-kernel-sha256`, `-Dlean-kernel-archive-name`, `-Dlean-kernel-archive-sha256`, `-Dlean-kernel-archive-bytes`) and recorded in `manifest.json` `components[lean_kernel]`; `verify_release_bundle.py --lean-archive` verifies contents, sidecars, strip, and macOS codesign |
 | `share/licenses/*` | licence texts and notices | repository files, `THIRD_PARTY_NOTICES.md` generated | every `components[].license_path` exists and is non-empty; the notices name every runtime asset |
 | `share/doc/*` | operator documentation | repository files | listed in `files[]` |
 | `manifest.json` | the contract | `scripts/release_manifest.zig` | `release/manifest_contract.zig` (schema, identity, files, components, compatibility) |
 
-The Lean kernel is built natively on each release runner in two phases
-(`--no-finalize` for reproducible build/strip/ad-hoc check, `--finalize` for
-optional formal signing/notarization, verification, and sidecar generation),
-linked self-contained (only OS libraries; the Lean runtime, GMP and libuv are
-static, their licences ship inside the Lean archive under `share/licenses/`),
-packaged separately, and pinned into the main executable:
+The release workflow builds the Lean kernel natively on each release runner
+with `zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe`, which
+runs `scripts/build-lean-kernel.sh` in one pass: build, strip, axiom audit,
+native smoke, `check_kernel_self_contained.py`, the 26-vector check and the
+sidecars. The workflow sets no signing identity, so the macOS kernel keeps an
+ad-hoc signature (`signature_mode: adhoc`, checked with `codesign --verify
+--strict`) and the Windows kernel is unsigned. The script's `--no-finalize` /
+`--finalize` split and its `CODESIGN_IDENTITY`, `NOTARY_PROFILE` and
+`SIGNTOOL_*` hooks are for a Developer ID or Authenticode step the workflow
+does not run yet. The kernel is linked self-contained (only OS libraries; the
+Lean runtime, GMP and libuv are static, their licences ship inside the Lean
+archive under `share/licenses/`), packaged separately, checked, pinned into
+the main executable, and after the unit is installed, installed from that
+archive and run against the rule vectors:
 
 ```
-bash scripts/build-lean-kernel.sh --no-finalize <lean-prefix>/libexec/metacodes/metacodes-lean-kernel
-bash scripts/build-lean-kernel.sh --finalize <lean-prefix>/libexec/metacodes/metacodes-lean-kernel
+zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix <lean-prefix>
 python3 scripts/release_archive.py --kind lean-kernel <lean-prefix> <dist> --version <version> --target-id <target-id> --os <os>
+python3 scripts/verify_release_bundle.py --lean-archive <lean-archive>
 zig build release:verify -Drelease-layout=true --prefix <dir> $(python3 scripts/kernel_pins.py <lean-prefix> --archive <lean-archive>)
+python3 scripts/verify_lean_install.py <installed-prefix> <lean-archive>
 ```
 
 `release:stage` refuses to run without both binary and archive pins, and

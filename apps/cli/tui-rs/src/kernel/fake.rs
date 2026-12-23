@@ -23,6 +23,8 @@ use super::event::ToolResult;
 use super::event::ToolStart;
 use super::event::Usage;
 
+pub const CALLBACK_PANIC: &str = "demo script panicked inside a kernel callback";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pace {
     Manual,
@@ -73,6 +75,7 @@ pub enum Step {
     LeanWait(bool),
     Stderr(String),
     Panic,
+    CallbackPanic,
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +225,7 @@ impl Script {
                 },
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
+                "callback-panic" => Step::CallbackPanic,
                 other => return Err(err(&format!("unknown step `{other}`"))),
             };
             steps.push(step);
@@ -524,9 +528,9 @@ impl FakeKernel {
     }
 
     fn compact_outcome(&self) -> Option<Result<super::CompactReport, String>> {
-        match (&self.compact_failure, self.compact_report) {
+        match (&self.compact_failure, &self.compact_report) {
             (Some(why), _) => Some(Err(why.clone())),
-            (None, report) => report.map(Ok),
+            (None, report) => report.clone().map(Ok),
         }
     }
 
@@ -867,6 +871,12 @@ impl FakeKernel {
             }
             Step::Stderr(text) => self.send(KernelMsg::Script(ScriptAction::Stderr(text))),
             Step::Panic => self.send(KernelMsg::Script(ScriptAction::Panic)),
+            Step::CallbackPanic => {
+                let _ = std::thread::spawn(|| {
+                    crate::term::catch_quietly(|| panic!("{CALLBACK_PANIC}"))
+                })
+                .join();
+            }
         }
         true
     }

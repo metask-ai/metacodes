@@ -23,7 +23,15 @@ pub const Outcome = enum {
     /// (a budget guard): nothing was replaced, and the refusal is the
     /// owner's to report. Never produced by the default committer.
     refused,
+    summary_failed,
 };
+
+pub const SummaryFailurePolicy = enum {
+    degrade,
+    keep_history,
+};
+
+pub const SummaryFailure = compact_summary.SummaryFailure;
 
 pub const SummaryRequestOutcome = enum {
     success,
@@ -53,6 +61,7 @@ pub const Report = struct {
     /// Optimistic preview skips leave this null and therefore cannot be
     /// mistaken for model traffic by evaluation telemetry.
     summary_request: ?SummaryRequest = null,
+    summary_failure: ?SummaryFailure = null,
 };
 
 pub const Estimator = struct {
@@ -116,6 +125,7 @@ pub const Options = struct {
     /// public/manual compaction contract exactly as before: the summary alone
     /// replaces the prefix. The agent loop's automatic compaction turns it on.
     preserve_user_prompts_tokens: usize = 0,
+    on_summary_failure: SummaryFailurePolicy = .degrade,
 };
 
 pub const Error = error{
@@ -193,14 +203,16 @@ pub fn run(
         task_anchor: ?[]const u8,
         preserve_user_prompts_tokens: usize,
         usage: UsageDelta = .{},
-        stopped: ?enum { aborted, budget } = null,
+        stopped: ?enum { aborted, budget, summary_failed } = null,
         gate: ?request_gate.Gate,
+        on_failure: SummaryFailurePolicy,
         degraded: bool = false,
+        failure: ?SummaryFailure = null,
         summary_request: ?SummaryRequest = null,
 
         fn summarize(self: *@This(), drop_msgs: []const msg.Message) ?[]u8 {
             const started_ns = util_time.nowNs();
-            const result = compact_summary.summarizeAbortableWithGate(
+            const summary = switch (compact_summary.attemptSummary(
                 self.allocator,
                 self.provider,
                 drop_msgs,
@@ -208,37 +220,25 @@ pub fn run(
                 self.abort,
                 &self.usage,
                 self.gate,
-            ) catch |err| {
-                if (err == error.RequestBudgetDenied) {
-                    self.stopped = .budget;
-                    return null;
-                }
-                self.summary_request = .{
-                    .elapsed_ms = elapsedMs(started_ns),
-                    .outcome = .aborted,
-                };
-                self.stopped = .aborted;
-                return null;
-            };
-            const summary = result orelse {
-                self.summary_request = .{
-                    .elapsed_ms = elapsedMs(started_ns),
-                    .outcome = .degraded,
-                };
-                self.degraded = true;
-                // No model summary: still carry the user's own requests (and
-                // the task anchor) across the boundary instead of nothing.
-                if (self.preserve_user_prompts_tokens == 0) return null;
-                const fallback = compact_summary.userPromptsOnly(
-                    self.allocator,
-                    drop_msgs,
-                    self.preserve_user_prompts_tokens,
-                ) orelse return null;
-                return compact_summary.appendTaskAnchor(
-                    self.allocator,
-                    fallback,
-                    self.task_anchor,
-                );
+            )) {
+                .summary => |summary| summary,
+                .failed => |failure| {
+                    if (self.stopsOn(failure, started_ns)) return null;
+                    self.degraded = true;
+                    // No model summary: still carry the user's own requests (and
+                    // the task anchor) across the boundary instead of nothing.
+                    if (self.preserve_user_prompts_tokens == 0) return null;
+                    const fallback = compact_summary.userPromptsOnly(
+                        self.allocator,
+                        drop_msgs,
+                        self.preserve_user_prompts_tokens,
+                    ) orelse return null;
+                    return compact_summary.appendTaskAnchor(
+                        self.allocator,
+                        fallback,
+                        self.task_anchor,
+                    );
+                },
             };
             self.summary_request = .{
                 .elapsed_ms = elapsedMs(started_ns),
@@ -257,6 +257,33 @@ pub fn run(
                 self.preserve_user_prompts_tokens,
             );
         }
+
+        fn stopsOn(self: *@This(), failure: SummaryFailure, started_ns: util_time.Nanos) bool {
+            self.failure = failure;
+            switch (failure) {
+                .budget => {
+                    self.stopped = .budget;
+                    return true;
+                },
+                .cancelled => {
+                    self.summary_request = .{
+                        .elapsed_ms = elapsedMs(started_ns),
+                        .outcome = .aborted,
+                    };
+                    self.stopped = .aborted;
+                    return true;
+                },
+                .request_failed, .declined => {
+                    self.summary_request = .{
+                        .elapsed_ms = elapsedMs(started_ns),
+                        .outcome = .degraded,
+                    };
+                    if (self.on_failure == .degrade) return false;
+                    self.stopped = .summary_failed;
+                    return true;
+                },
+            }
+        }
     };
     var summary_ctx = SummaryContext{
         .allocator = allocator,
@@ -266,6 +293,7 @@ pub fn run(
         .gate = options.request_gate,
         .task_anchor = options.task_anchor,
         .preserve_user_prompts_tokens = options.preserve_user_prompts_tokens,
+        .on_failure = options.on_summary_failure,
     };
     const compact_report = preview.conversation.compactWithSummaryReport(
         options.keep_recent,
@@ -274,7 +302,11 @@ pub fn run(
     ) catch return error.OutOfMemory;
     if (summary_ctx.stopped != null or abort.isAborted()) {
         var report = terminal(
-            if (summary_ctx.stopped == .budget) .budget else .aborted,
+            if (summary_ctx.stopped) |stopped| switch (stopped) {
+                .budget => .budget,
+                .summary_failed => .summary_failed,
+                .aborted => .aborted,
+            } else .aborted,
             before_tokens,
             before_tokens,
             0,
@@ -282,6 +314,7 @@ pub fn run(
             summary_ctx.usage,
         );
         report.summary_request = summary_ctx.summary_request;
+        report.summary_failure = summary_ctx.failure;
         return report;
     }
     if (compact_report.dropped == 0) {
@@ -383,6 +416,7 @@ pub fn run(
     );
     report.emergency_reduced = emergency_reduced;
     report.summary_request = summary_ctx.summary_request;
+    report.summary_failure = summary_ctx.failure;
     report.summary_overhead_tokens = summary_overhead_tokens;
     return report;
 }

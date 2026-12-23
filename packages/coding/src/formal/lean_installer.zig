@@ -88,6 +88,7 @@ pub const Error = error{
     ArchivePinFormatMismatch,
     SymlinkRefused,
     RemoveFailed,
+    NoWritableLocation,
     Timeout,
     Aborted,
     OutOfMemory,
@@ -101,6 +102,7 @@ pub fn errorHint(err: Error) []const u8 {
         error.SourceNotFound => "source path does not exist; check --from <path>",
         error.SymlinkRefused => "symlinks are refused for Lean binaries and archives",
         error.RemoveFailed => "failed to remove the Lean component files",
+        error.NoWritableLocation => "neither the install's libexec/metacodes nor the state directory's components/lean-kernel can be written; make one of them writable or run " ++ install_from_hint ++ " as a user who can",
         error.CurlUnavailable => "curl is unavailable; install curl or run " ++ install_from_hint,
         error.InvalidArchivePin => "invalid Lean archive pin; check build configuration or run " ++ install_from_hint,
         error.InvalidUrl, error.InsecureUrl, error.UrlHasCredentials => "invalid Lean download base URL; only https:// (or loopback http:// for tests) without credentials is allowed",
@@ -185,6 +187,11 @@ pub const Status = struct {
     }
 };
 
+pub const LocationFailure = struct {
+    prefix_reason: ?[]const u8 = null,
+    state_reason: ?[]const u8 = null,
+};
+
 pub const LocalOptions = struct {
     prefix_dir: ?[]const u8 = null,
     state_root: []const u8,
@@ -196,6 +203,7 @@ pub const LocalOptions = struct {
     inject_fallback_path: bool = true,
     after_local_verify_ctx: ?*anyopaque = null,
     after_local_verify_hook: ?*const fn (ctx: ?*anyopaque) void = null,
+    location_failure: ?*LocationFailure = null,
 };
 
 pub const RemoveOptions = struct {
@@ -285,6 +293,7 @@ pub const Options = struct {
     progress_interval_ms: u64 = curl_download.default_progress_interval_ms,
     rename_ops: RenameOps = .{},
     inject_fallback_path: bool = true,
+    location_failure: ?*LocationFailure = null,
 };
 
 const SharedOutcome = struct {
@@ -675,39 +684,108 @@ fn tryAcquireLock(
     }
 }
 
-fn acquireTargetLock(arena: std.mem.Allocator, opts: Options, deadline_ms: i64) Error!TargetLock {
-    if (opts.prefix_dir) |prefix_dir| if (prefix_dir.len > 0) {
-        const prefix_root = try prefixLibexecDir(arena, prefix_dir);
-        const fd = tryAcquireLock(arena, prefix_root, 0o755, opts.abort, deadline_ms) catch |err| switch (err) {
-            error.ReadOnly => null,
-            error.MkdirFailed => return error.MkdirFailed,
-            error.LockFailed => return error.LockFailed,
-            error.Timeout => return error.Timeout,
-            error.Aborted => return error.Aborted,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        if (fd) |locked_fd| {
-            return .{
-                .location = .prefix,
-                .root_dir = prefix_root,
-                .lock_fd = locked_fd,
-            };
-        }
-    };
+fn dirWritable(arena: std.mem.Allocator, root_dir: []const u8) bool {
+    const name = randomHex32();
+    const probe = std.fmt.allocPrintSentinel(arena, "{s}{c}{s}probe-{s}", .{ root_dir, std.fs.path.sep, tmp_prefix, &name }, 0) catch return false;
+    const fd = pfs.open(probe.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @as(c_uint, 0o600));
+    if (fd < 0) return false;
+    _ = pfs.close(fd);
+    pfs.unlinkPath(probe.ptr) catch {};
+    return true;
+}
 
-    const state_dir = try fallbackRoot(arena, opts.state_root);
-    const fd = tryAcquireLock(arena, state_dir, 0o700, opts.abort, deadline_ms) catch |err| switch (err) {
-        error.ReadOnly, error.MkdirFailed => return error.MkdirFailed,
+fn lockFailureReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ReadOnly => "read-only",
+        else => "the directory cannot be created",
+    };
+}
+
+fn acquireWritableLock(
+    arena: std.mem.Allocator,
+    root_dir: []const u8,
+    dir_mode: c_uint,
+    abort: ?*const abort_util.AbortSignal,
+    deadline_ms: i64,
+) error{ LockFailed, Timeout, Aborted, OutOfMemory }!union(enum) { locked: pfs.Fd, failed: []const u8 } {
+    const fd = tryAcquireLock(arena, root_dir, dir_mode, abort, deadline_ms) catch |err| switch (err) {
+        error.ReadOnly, error.MkdirFailed => return .{ .failed = lockFailureReason(err) },
         error.LockFailed => return error.LockFailed,
         error.Timeout => return error.Timeout,
         error.Aborted => return error.Aborted,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    return .{
-        .location = .state_fallback,
-        .root_dir = state_dir,
-        .lock_fd = fd,
+    if (dirWritable(arena, root_dir)) return .{ .locked = fd };
+    _ = pfs.close(fd);
+    return .{ .failed = "the directory cannot be written" };
+}
+
+fn acquireTargetLock(arena: std.mem.Allocator, opts: Options, deadline_ms: i64) Error!TargetLock {
+    var prefix_reason: ?[]const u8 = null;
+    if (opts.prefix_dir) |prefix_dir| if (prefix_dir.len > 0) {
+        const prefix_root = try prefixLibexecDir(arena, prefix_dir);
+        switch (acquireWritableLock(arena, prefix_root, 0o755, opts.abort, deadline_ms) catch |err| return switch (err) {
+            error.LockFailed => error.LockFailed,
+            error.Timeout => error.Timeout,
+            error.Aborted => error.Aborted,
+            error.OutOfMemory => error.OutOfMemory,
+        }) {
+            .locked => |fd| return .{ .location = .prefix, .root_dir = prefix_root, .lock_fd = fd },
+            .failed => |reason| prefix_reason = reason,
+        }
     };
+
+    const state_dir = try fallbackRoot(arena, opts.state_root);
+    switch (acquireWritableLock(arena, state_dir, 0o700, opts.abort, deadline_ms) catch |err| return switch (err) {
+        error.LockFailed => error.LockFailed,
+        error.Timeout => error.Timeout,
+        error.Aborted => error.Aborted,
+        error.OutOfMemory => error.OutOfMemory,
+    }) {
+        .locked => |fd| return .{ .location = .state_fallback, .root_dir = state_dir, .lock_fd = fd },
+        .failed => |reason| {
+            if (opts.location_failure) |failure| failure.* = .{ .prefix_reason = prefix_reason, .state_reason = reason };
+            return error.NoWritableLocation;
+        },
+    }
+}
+
+pub fn locateInstalled(allocator: std.mem.Allocator, io: std.Io, prefix_dir: ?[]const u8, state_root: []const u8, pin: Pin, inject_fallback_path: bool) Error!?Outcome {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (prefix_dir) |prefix| if (prefix.len > 0) {
+        const bin_path = try std.fs.path.join(arena, &.{ try prefixLibexecDir(arena, prefix), kernel_binary_name });
+        if (verifyInstalledBinary(arena, io, bin_path, pin)) {
+            return .{ .path = try allocator.dupeZ(u8, bin_path), .location = .prefix, .status = .already_installed };
+        }
+    };
+    if (state_root.len == 0) return null;
+    const found = (try findValidFallbackBinary(arena, io, state_root, pin)) orelse return null;
+    if (prefix_dir) |prefix| if (prefix.len > 0) {
+        if (try retireInvalidPrefixKernel(arena, io, try prefixLibexecDir(arena, prefix), pin)) |valid_path| {
+            return .{ .path = try allocator.dupeZ(u8, valid_path), .location = .prefix, .status = .already_installed };
+        }
+    };
+    if (inject_fallback_path) try toolchain.setLeanKernelFallbackPath(found.path);
+    return .{
+        .path = try allocator.dupeZ(u8, found.path),
+        .location = .state_fallback,
+        .status = .already_installed,
+        .generation = found.generation,
+    };
+}
+
+fn retireInvalidPrefixKernel(arena: std.mem.Allocator, io: std.Io, prefix_root: []const u8, pin: Pin) Error!?[]const u8 {
+    const bin_path = try std.fs.path.join(arena, &.{ prefix_root, kernel_binary_name });
+    const bin_z = try arena.dupeZ(u8, bin_path);
+    _ = pfs.statNoFollow(bin_z.ptr) catch return null;
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(rename_backoff_budget_ms));
+    const fd = tryAcquireLock(arena, prefix_root, 0o755, null, deadline_ms) catch return null;
+    defer _ = pfs.close(fd);
+    if (verifyInstalledBinary(arena, io, bin_path, pin)) return bin_path;
+    _ = removePrefixLeanFiles(arena, io, prefix_root);
+    return null;
 }
 
 fn installImpl(
@@ -717,29 +795,7 @@ fn installImpl(
     opts: Options,
     deadline_ms: i64,
 ) Error!Outcome {
-    if (opts.prefix_dir) |prefix_dir| if (prefix_dir.len > 0) {
-        const prefix_root = try prefixLibexecDir(arena, prefix_dir);
-        const bin_path = try std.fs.path.join(arena, &.{ prefix_root, kernel_binary_name });
-        if (verifyInstalledBinary(arena, io, bin_path, opts.pin)) {
-            return .{
-                .path = try allocator.dupeZ(u8, bin_path),
-                .location = .prefix,
-                .status = .already_installed,
-            };
-        }
-    };
-
-    if (try findValidFallbackBinary(arena, io, opts.state_root, opts.pin)) |found| {
-        if (opts.inject_fallback_path) {
-            try toolchain.setLeanKernelFallbackPath(found.path);
-        }
-        return .{
-            .path = try allocator.dupeZ(u8, found.path),
-            .location = .state_fallback,
-            .status = .already_installed,
-            .generation = found.generation,
-        };
-    }
+    if (try locateInstalled(allocator, io, opts.prefix_dir, opts.state_root, opts.pin, opts.inject_fallback_path)) |found| return found;
 
     const validated = try validatePin(opts.pin);
     const sources = try resolveSources(
@@ -992,6 +1048,7 @@ pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOpt
             .abort = opts.abort,
             .rename_ops = opts.rename_ops,
             .inject_fallback_path = opts.inject_fallback_path,
+            .location_failure = opts.location_failure,
         };
         var lock = try acquireTargetLock(arena, target_opts, deadline_ms);
         defer lock.close();
@@ -1043,6 +1100,7 @@ pub fn installFromLocal(allocator: std.mem.Allocator, io: std.Io, opts: LocalOpt
         .abort = opts.abort,
         .rename_ops = opts.rename_ops,
         .inject_fallback_path = opts.inject_fallback_path,
+        .location_failure = opts.location_failure,
     };
     var lock = try acquireTargetLock(arena, target_opts, deadline_ms);
     defer lock.close();
@@ -1133,6 +1191,36 @@ fn readSmallFilePfs(arena: std.mem.Allocator, path: []const u8, max_bytes: usize
         out.appendSlice(arena, buf[0..count]) catch return null;
     }
     return out.items;
+}
+
+pub const dev_archive_missing_hint = "this development build's Lean archive is not published; run: ";
+
+pub fn isDevelopmentVersion(version: []const u8) bool {
+    return std.mem.indexOfScalar(u8, version, '-') != null;
+}
+
+pub fn isArchiveUnavailable(err: anyerror) bool {
+    return err == error.HttpStatus or err == error.MissingOnMirror or err == error.ArchivePinMissing;
+}
+
+const InstallRecordSource = struct {
+    update_source: ?struct {
+        kind: []const u8 = "",
+        path: ?[]const u8 = null,
+    } = null,
+};
+
+pub fn devInstallCommand(arena: std.mem.Allocator, prefix_dir: []const u8) ?[]const u8 {
+    const record_path = std.fs.path.join(arena, &.{ prefix_dir, "etc", "metacodes", "install.json" }) catch return null;
+    const bytes = readSmallFilePfs(arena, record_path, 64 << 10) orelse return null;
+    const record = std.json.parseFromSliceLeaky(InstallRecordSource, arena, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    const source = record.update_source orelse return null;
+    if (!std.mem.eql(u8, source.kind, "checkout")) return null;
+    const checkout = source.path orelse return null;
+    if (checkout.len == 0) return null;
+    const exe = std.fs.path.join(arena, &.{ prefix_dir, "bin", if (is_windows) "metacodes.exe" else "metacodes" }) catch return null;
+    const from = std.fs.path.join(arena, &.{ checkout, "zig-out", "dev-unit-lean" }) catch return null;
+    return std.fmt.allocPrint(arena, "{s} lean install --from {s}", .{ exe, from }) catch null;
 }
 
 pub fn probeFallback(arena: std.mem.Allocator, state_root: []const u8) FallbackProbe {
@@ -3845,4 +3933,123 @@ test "remove keeps install.lock and unlinks symlinked staging without touching t
     try testing.expectError(error.NotFound, pfs.statNoFollow(staging_z.ptr));
     const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, sentinel, arena, .limited(64));
     try testing.expectEqualStrings("untouched", kept);
+}
+
+test "a Lean install into a libexec that holds install.lock but cannot be written falls back to the state directory, and names both directories when neither can be written" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-kernel-read-only-libexec", true, null);
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const blocked_state = try std.fs.path.join(arena, &.{ root, "blocked-state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const libexec = try prefixLibexecDir(arena, prefix);
+    try std.Io.Dir.cwd().createDirPath(testing.io, libexec);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ libexec, lock_file_name }), .data = "" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, blocked_state);
+    const libexec_z = try arena.dupeZ(u8, libexec);
+    const blocked_z = try arena.dupeZ(u8, blocked_state);
+    _ = pfs.chmod(libexec_z.ptr, 0o555);
+    defer _ = pfs.chmod(libexec_z.ptr, 0o755);
+    _ = pfs.chmod(blocked_z.ptr, 0o555);
+    defer _ = pfs.chmod(blocked_z.ptr, 0o755);
+
+    var installed = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = primary,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer installed.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.state_fallback, installed.location);
+    try testing.expect(std.mem.startsWith(u8, installed.path, try fallbackRoot(arena, state)));
+
+    var failure: LocationFailure = .{};
+    try testing.expectError(error.NoWritableLocation, ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = blocked_state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = primary,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .location_failure = &failure,
+    }));
+    try testing.expect(failure.prefix_reason != null);
+    try testing.expect(failure.state_reason != null);
+    try testing.expect(std.mem.indexOf(u8, errorHint(error.NoWritableLocation), "libexec/metacodes") != null);
+}
+
+test "a damaged Lean kernel in the prefix does not hide a valid kernel in the state fallback: it is removed and the fallback is used without a request" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-kernel-fallback-over-damaged-prefix", true, null);
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    var srv: FakeServer = .{ .listener = undefined, .routes = &routes };
+    try srv.start();
+    defer srv.deinit();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+
+    var placed = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = primary,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer placed.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.state_fallback, placed.location);
+    const requests = srv.requests.load(.monotonic);
+
+    const damaged = try std.fs.path.join(arena, &.{ try prefixLibexecDir(arena, prefix), kernel_binary_name });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(damaged).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = damaged, .data = "damaged kernel" });
+
+    var repaired = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = primary,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer repaired.deinit(testing.allocator);
+    try testing.expectEqual(InstallLocation.state_fallback, repaired.location);
+    try testing.expectEqualStrings(placed.path, repaired.path);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, damaged, .{}));
+    try testing.expectEqual(requests, srv.requests.load(.monotonic));
 }

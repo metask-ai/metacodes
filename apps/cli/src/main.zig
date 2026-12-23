@@ -176,6 +176,7 @@ const install_usage =
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
     \\                         [--release-base <url> | --checkout <dir>] [--verbose]
+    \\                         [--skip-lean]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
@@ -202,6 +203,11 @@ const install_usage =
     \\a stable release replaces with the CloudBase release. --release-base is
     \\checked but not recorded: `metacodes update` always reads CloudBase unless
     \\it is given --release-base itself.
+    \\The Lean component is kept when it matches this version. Otherwise this
+    \\version's is downloaded when the install had one or any project has active
+    \\project rules, unless --skip-lean or lean_kernel.auto_download is false; a
+    \\failed download is a warning, and `metacodes lean install [--from <archive>]`
+    \\repairs it later. Otherwise nothing is downloaded.
     \\
 ;
 
@@ -243,6 +249,8 @@ fn runInstall(installation: process_startup.Installation, args: *std.process.Arg
             options.allow_downgrade = true;
         } else if (std.mem.eql(u8, arg, "--force")) {
             options.force = true;
+        } else if (std.mem.eql(u8, arg, "--skip-lean")) {
+            options.skip_lean = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--release-base") or std.mem.eql(u8, arg, "--checkout")) {
@@ -333,6 +341,7 @@ const update_usage =
     \\usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
     \\                 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
     \\                 [--verbose]
+    \\                 [--skip-lean]
     \\
     \\Brings this install up to date from CloudBase (https://metacode.metask-ai.com/metacodes):
     \\every install, a development (checkout) install included, moves to the latest
@@ -345,6 +354,10 @@ const update_usage =
     \\is unreachable or behind. Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
+    \\The new version's Lean component is downloaded when the install had one or
+    \\any project has active project rules, unless --skip-lean or
+    \\lean_kernel.auto_download is false; when that download fails the update
+    \\still succeeds and warns how to repair it. Otherwise nothing is downloaded.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
     \\A release update prints the new version and how to run it, and the
@@ -372,6 +385,8 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
             options.no_sdk = true;
         } else if (std.mem.eql(u8, arg, "--ignore-running")) {
             options.ignore_running = true;
+        } else if (std.mem.eql(u8, arg, "--skip-lean")) {
+            options.skip_lean = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json = true;
         } else if (std.mem.eql(u8, arg, "--verbose")) {
@@ -435,6 +450,10 @@ const uninstall_usage =
     \\delete it first. On Windows, the files this command itself holds are removed
     \\by a cleanup process after it exits, which records the result in
     \\%TEMP%\metacodes-uninstall-<pid>.log.
+    \\It also removes the Lean component downloaded into the prefix and its
+    \\leftovers. A state root inside the prefix keeps its project-rules folder.
+    \\A Lean component in a shared state root is kept and named; run
+    \\`metacodes lean remove` to remove it.
     \\
 ;
 

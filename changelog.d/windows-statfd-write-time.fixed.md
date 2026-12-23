@@ -1,0 +1,1 @@
+- On Windows, a file of 10 MB or more that was read in a range can be edited or overwritten again. The read recorded its write time to the whole second while Edit and Write compared it with a 100 ns time, so such files always failed with `StaleFile`; for smaller files the mismatch made every Edit and Write hash the file again. macOS and Linux are unchanged.

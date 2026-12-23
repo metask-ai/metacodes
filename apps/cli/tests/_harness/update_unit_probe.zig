@@ -9,7 +9,7 @@
 //!   - `install …` runs the real installer (apps/cli/src/app/install.zig) from the unit
 //!     around this executable, without the `doctor --strict` self check, unless
 //!     `METACODES_UPDATE_PROBE_EXIT` asks for a failure exit first, which it
-//!     reports on stderr;
+//!     reports on stderr, and its warnings on stderr when it succeeds;
 //!   - `kgd` stands for this install's TinyKG service: it starts the prefix's
 //!     `vendor/tinykg/tinykgd wait-stdin` on a pipe and waits, and
 //!     `wait-stdin` exits when its stdin closes, as tinykgd does when its
@@ -18,6 +18,12 @@
 //!     `METACODES_UPDATE_PROBE_CURL_EXIT` when that is set;
 //!   - `kg install` prints what the real one prints and exits with
 //!     `METACODES_UPDATE_PROBE_KG_EXIT` when that is set;
+//!   - `lean status --json` reports the prefix's Lean kernel against
+//!     `METACODES_UPDATE_PROBE_LEAN_SHA256` (auto_download false when
+//!     `METACODES_UPDATE_PROBE_LEAN_AUTO` is `false`, active_rules true when
+//!     `METACODES_UPDATE_PROBE_LEAN_ACTIVE_RULES` is `true`), and `lean install`
+//!     fetches `<METACODES_LEAN_KERNEL_BASE>/lean/kernel` from the loopback
+//!     mirror into the prefix, failing as the real one does when it cannot;
 //!   - anything else (`kg install` without that variable, …) exits 0.
 //! Every invocation is appended to `METACODES_UPDATE_PROBE_LOG` as one line:
 //! the arguments after argv[0], tab-separated.
@@ -29,7 +35,7 @@ const install = root.install;
 const contract_help =
     \\usage: metacodes install --prefix <dir> [--state-dir <dir>] [--sdk <agentcore-bundle-dir> | --no-sdk]
     \\                         [--upgrade] [--allow-downgrade] [--force]
-    \\                         [--release-base <url> | --checkout <dir>]
+    \\                         [--release-base <url> | --checkout <dir>] [--skip-lean]
     \\
 ;
 
@@ -90,6 +96,7 @@ pub fn main(init: std.process.Init) !u8 {
             return std.fmt.parseInt(u8, code, 10) catch 1;
         }
     }
+    if (a.len >= 2 and std.mem.eql(u8, a[0], "lean")) return lean(init, arena, a[1..]);
     if (a.len == 0 or !std.mem.eql(u8, a[0], "install")) return 0;
     if (init.environ_map.get("METACODES_UPDATE_PROBE_EXIT")) |code| {
         std.debug.print("error: install failed (ProbeExit)\n", .{});
@@ -108,6 +115,8 @@ pub fn main(init: std.process.Init) !u8 {
             options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--no-sdk")) {
             options.sdk = .drop;
+        } else if (std.mem.eql(u8, arg, "--skip-lean")) {
+            options.skip_lean = true;
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--prefix")) {
             i += 1;
             options.prefix = a[i];
@@ -133,6 +142,8 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("{s}update_unit_probe: install failed: {s}\n", .{ log.written(), @errorName(err) });
         return 1;
     };
+    var lines = std.mem.splitScalar(u8, log.written(), '\n');
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "warning: ")) std.debug.print("{s}\n", .{line});
     return 0;
 }
 
@@ -147,4 +158,65 @@ fn writeStdout(io: std.Io, bytes: []const u8) !void {
     var writer = std.Io.File.stdout().writer(io, &buf);
     try writer.interface.writeAll(bytes);
     try writer.interface.flush();
+}
+
+const lean_kernel_name = if (@import("builtin").os.tag == .windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
+
+fn lean(init: std.process.Init, arena: std.mem.Allocator, args: []const []const u8) !u8 {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = platform.paths.selfExeRealPath(&exe_buf) orelse return error.NoSelfPath;
+    const prefix = root.state_root.prefixOf(exe) orelse return error.NotInAUnit;
+    const kernel = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", lean_kernel_name });
+    const pin = init.environ_map.get("METACODES_UPDATE_PROBE_LEAN_SHA256") orelse "";
+    if (std.mem.eql(u8, args[0], "status")) {
+        const state: []const u8 = if (std.Io.Dir.cwd().readFileAlloc(init.io, kernel, arena, .limited(1 << 20))) |bytes| blk: {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            break :blk if (std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), pin)) "installed_ok" else "digest_mismatch";
+        } else |_| "not_installed";
+        const auto = !std.mem.eql(u8, init.environ_map.get("METACODES_UPDATE_PROBE_LEAN_AUTO") orelse "true", "false");
+        const active = std.mem.eql(u8, init.environ_map.get("METACODES_UPDATE_PROBE_LEAN_ACTIVE_RULES") orelse "false", "true");
+        try writeStdout(init.io, try std.fmt.allocPrint(arena, "{{\"state\":\"{s}\",\"source\":\"prefix\",\"auto_download\":{s},\"active_rules\":{s}}}\n", .{ state, if (auto) "true" else "false", if (active) "true" else "false" }));
+        return 0;
+    }
+    if (!std.mem.eql(u8, args[0], "install")) return 2;
+    const base = init.environ_map.get("METACODES_LEAN_KERNEL_BASE") orelse {
+        std.debug.print("error: lean install failed (ConnectFailed): no Lean download base\n", .{});
+        return 1;
+    };
+    const body = fetchLoopback(arena, base, "/lean/kernel") catch |err| {
+        std.debug.print("error: lean install failed ({s}): Lean component installation failed; retry or run metacodes lean install --from <path>\n", .{@errorName(err)});
+        return 1;
+    };
+    try std.Io.Dir.cwd().createDirPath(init.io, std.fs.path.dirname(kernel).?);
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = kernel, .data = body });
+    return 0;
+}
+
+fn fetchLoopback(arena: std.mem.Allocator, base: []const u8, suffix: []const u8) ![]const u8 {
+    const host = "http://127.0.0.1:";
+    if (!std.mem.startsWith(u8, base, host)) return error.InvalidUrl;
+    const rest = base[host.len..];
+    const port_end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const port = try std.fmt.parseInt(u16, rest[0..port_end], 10);
+    const net = platform.net;
+    const sock = try net.connectLoopback(port);
+    defer net.closeSocket(sock);
+    const request = try std.fmt.allocPrint(arena, "GET {s}{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{ rest[port_end..], suffix });
+    var sent: usize = 0;
+    while (sent < request.len) {
+        const n = net.send(sock, request[sent..]);
+        if (n <= 0) return error.TransferFailed;
+        sent += @intCast(n);
+    }
+    var response: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = net.recv(sock, &buf);
+        if (n <= 0) break;
+        try response.appendSlice(arena, buf[0..@intCast(n)]);
+    }
+    if (!std.mem.startsWith(u8, response.items, "HTTP/1.1 200")) return error.MissingOnMirror;
+    const head_end = std.mem.indexOf(u8, response.items, "\r\n\r\n") orelse return error.TransferFailed;
+    return response.items[head_end + 4 ..];
 }

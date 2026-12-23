@@ -400,8 +400,27 @@ pub fn compact_report(r: &CompactReport) -> String {
         CompactOutcome::Degraded => {
             "Compaction fell back to dropping older messages; the summary could not be made.".into()
         }
-        CompactOutcome::Aborted => "Compaction was interrupted; nothing changed.".into(),
+        CompactOutcome::Aborted if r.reason.is_empty() => {
+            "Compaction cancelled; history was not changed.".into()
+        }
+        CompactOutcome::Aborted => compact_failure(&r.reason),
     }
+}
+
+fn compact_failure(reason: &str) -> String {
+    let reason = reason.strip_prefix("compact: ").unwrap_or(reason);
+    let reason = reason
+        .strip_suffix("; the Conversation is unchanged")
+        .unwrap_or(reason);
+    let retry = if reason.contains("checkpoint budget") {
+        ""
+    } else {
+        " Run /compact to try again."
+    };
+    format!(
+        "Compaction failed: {}; history was not changed.{retry}",
+        super::lines::inert(reason)
+    )
 }
 
 fn result(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
@@ -453,10 +472,10 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                     state.context_window = Some(report.window_tokens);
                 }
                 let text = compact_report(&report);
-                let kind = if report.outcome == CompactOutcome::Degraded {
-                    CellKind::ResultWarn
-                } else {
-                    CellKind::CommandResult
+                let kind = match report.outcome {
+                    CompactOutcome::Degraded => CellKind::ResultWarn,
+                    CompactOutcome::Aborted if !report.reason.is_empty() => CellKind::ResultDanger,
+                    _ => CellKind::CommandResult,
                 };
                 result(state, kind, &text)
             }

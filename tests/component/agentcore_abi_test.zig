@@ -40385,3 +40385,475 @@ test "L2 #1740 thinking signed after a compaction still matches its request pref
         for (produced, 1..) |signature, n| try std.testing.expectEqual(n <= expected, contains(body, signature));
     }
 }
+
+const SUMMARY_REJECTED_BODY =
+    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"summary rejected by the test server\"}}";
+
+const SUMMARY_REFUSED_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"refusal text from the model\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const OVERSIZED_SUMMARY_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ ("S" ** 4096) ++ "\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const UNMETERED_FINAL_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_h\",\"role\":\"assistant\",\"model\":\"x\"}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
+const PROMPT_TOO_LONG_BODY =
+    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}";
+
+const COMPACT_FAILURE_OLD_CONTEXT = [_]u8{'A'} ** 8192;
+
+const COMPACT_FAILURE_BUDGET = wire.DurableBudgetProfileV1{
+    .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+    .reserved0 = 0,
+    .hard_bytes = 4 * 1024 * 1024,
+    .soft_bytes = 72 * 1024,
+    .input_cap_bytes = 64 * 1024,
+    .provider_request_cap_bytes = 512 * 1024,
+    .provider_result_cap_bytes = 1024,
+    .tool_result_cap_bytes = 64 * 1024,
+    .mcp_result_cap_bytes = 64 * 1024,
+    .audit_reserve_bytes = 64 * 1024,
+    .terminal_reserve_bytes = 64 * 1024,
+    .reserved = [_]u64{0} ** 4,
+};
+
+const CompactFailureProbe = struct {
+    notices: usize = 0,
+    notice: [1024]u8 = undefined,
+    notice_len: usize = 0,
+
+    fn event(ctx: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *CompactFailureProbe = @ptrCast(@alignCast(ctx.?));
+        const json = if (event_json.ptr) |ptr| ptr[0..event_json.len] else "";
+        if (!std.mem.startsWith(u8, json, "{\"notification\"")) return wire.EVENT_CONTINUE;
+        self.notices += 1;
+        self.notice_len = @min(json.len, self.notice.len);
+        @memcpy(self.notice[0..self.notice_len], json[0..self.notice_len]);
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn lastNotice(self: *const CompactFailureProbe) []const u8 {
+        return self.notice[0..self.notice_len];
+    }
+};
+
+const CompactFailureFixture = struct {
+    auth: AuthFixture,
+    probe: CompactFailureProbe,
+    root: []const u8,
+    dir: []const u8,
+    session: ?*wire.SessionHandle,
+    diagnostic: wire.OwnedBytesV1,
+
+    const Conversation = struct { message_count: i64, compact_boundary: i64 };
+
+    fn init(self: *CompactFailureFixture, url: []const u8, budget: ?*const wire.DurableBudgetProfileV1) !void {
+        self.probe = .{};
+        self.session = null;
+        self.diagnostic = .{ .ptr = null, .len = 0 };
+        try self.auth.init();
+        errdefer self.auth.deinit();
+        self.root = try transcriptWorkspace(&self.auth);
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView(url);
+        host_config.workspace_root = sdk.bytesView(self.root);
+        host_config.workspace_home = sdk.bytesView(self.root);
+        host_config.durable_budget = budget;
+        var config = sessionCreateConfig(&host_config, "compact-failure-model");
+        config.persist_transcript = 1;
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.ctx = &self.probe;
+        callbacks.on_event = CompactFailureProbe.event;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            self.auth.api.session().create()(self.auth.runtime, &config, &callbacks, &self.session, &self.diagnostic),
+        );
+        errdefer destroyTranscriptSession(&self.auth, &self.session);
+        self.releaseDiagnostic();
+        const arena = self.auth.arena();
+        const id = try arena.dupe(u8, try describedSessionId(&self.auth, self.session));
+        const sid = core.session_id.SessionId.fromSlice(id) orelse return error.TestUnexpectedResult;
+        self.dir = try core.transcript.sessionDir(arena, .{ .path = self.auth.settings.root }, self.root, sid);
+    }
+
+    fn deinit(self: *CompactFailureFixture) void {
+        destroyTranscriptSession(&self.auth, &self.session);
+        self.releaseDiagnostic();
+        self.auth.deinit();
+    }
+
+    fn releaseDiagnostic(self: *CompactFailureFixture) void {
+        self.auth.api.bufferRelease()(&self.diagnostic);
+    }
+
+    fn diagnosticText(self: *const CompactFailureFixture) []const u8 {
+        return if (self.diagnostic.ptr) |ptr| ptr[0..@intCast(self.diagnostic.len)] else "";
+    }
+
+    fn runText(self: *CompactFailureFixture, run_id: u64, prompt: []const u8) !wire.RunResultV1 {
+        return runTranscriptTextResult(&self.auth, self.session, run_id, prompt);
+    }
+
+    fn compact(self: *CompactFailureFixture, operation_id: u64, result: *wire.CompactResultV1) u32 {
+        self.releaseDiagnostic();
+        return self.auth.api.sessionControl().compact()(self.session, operation_id, result, &self.diagnostic);
+    }
+
+    fn seed(self: *CompactFailureFixture, old_context: []const u8) !void {
+        for (1..7) |run_id| {
+            const result = try self.runText(run_id, if (run_id == 1) old_context else "recent context");
+            try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        }
+    }
+
+    fn conversation(self: *CompactFailureFixture) !Conversation {
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.auth.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.auth.api.sessionControl().describe()(self.session, &out, &diagnostic));
+        const described = try self.auth.object(try self.auth.take(&out));
+        const value = described.get("conversation").?.object;
+        return .{
+            .message_count = value.get("message_count").?.integer,
+            .compact_boundary = value.get("compact_boundary").?.integer,
+        };
+    }
+
+    fn expectRecord(self: *CompactFailureFixture, old_context: []const u8, message_count: i64, compacted: bool) !void {
+        const live = try self.conversation();
+        try std.testing.expectEqual(message_count, live.message_count);
+        if (compacted) {
+            try std.testing.expect(live.compact_boundary > 0);
+        } else {
+            try std.testing.expectEqual(@as(i64, 0), live.compact_boundary);
+        }
+        const transcript = try sessionFileBytes(&self.auth, self.dir, "transcript.jsonl");
+        try std.testing.expectEqual(@as(usize, @intCast(message_count)), std.mem.count(u8, transcript, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, transcript, old_context) != null);
+        try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, transcript, "\"text\":\"recent context\""));
+        const meta = try self.auth.object(try sessionFileBytes(&self.auth, self.dir, "meta.json"));
+        try std.testing.expectEqual(live.message_count, meta.get("message_count").?.integer);
+        try std.testing.expectEqual(live.compact_boundary, meta.get("compact_boundary").?.integer);
+    }
+
+    const Saved = struct { transcript: []const u8, meta: []const u8 };
+
+    fn savedBytes(self: *CompactFailureFixture) !Saved {
+        return .{
+            .transcript = try sessionFileBytes(&self.auth, self.dir, "transcript.jsonl"),
+            .meta = try sessionFileBytes(&self.auth, self.dir, "meta.json"),
+        };
+    }
+
+    fn expectSavedUnchanged(self: *CompactFailureFixture, before: Saved) !void {
+        const after = try self.savedBytes();
+        try std.testing.expectEqualStrings(before.transcript, after.transcript);
+        const before_meta = withoutModifiedTime(before.meta);
+        const after_meta = withoutModifiedTime(after.meta);
+        try std.testing.expectEqualStrings(before_meta.head, after_meta.head);
+        try std.testing.expectEqualStrings(before_meta.tail, after_meta.tail);
+    }
+
+    const MetaParts = struct { head: []const u8, tail: []const u8 };
+
+    fn withoutModifiedTime(meta: []const u8) MetaParts {
+        const key = "\"last_modified_ns\":";
+        const at = std.mem.indexOf(u8, meta, key) orelse return .{ .head = meta, .tail = "" };
+        const rest = meta[at + key.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+        return .{ .head = meta[0..at], .tail = rest[end..] };
+    }
+
+    fn expectDiagnosticKeepsPrivateTextOut(self: *const CompactFailureFixture) !void {
+        const text = self.diagnosticText();
+        try std.testing.expect(std.mem.indexOf(u8, text, "the Conversation is unchanged") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "AAAA") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "recent context") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "test-key") == null);
+    }
+
+    fn expectNextRunCarriesHistory(self: *CompactFailureFixture, server: *harness.MockServer, run_id: u64, old_context: []const u8, message_count: i64) !void {
+        const before = server.requestCount();
+        const result = try self.runText(run_id, "continue after the failed compact");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        try std.testing.expectEqual(before + 1, server.requestCount());
+        const request = server.requestAt(before) orelse return error.NoRequestCaptured;
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), old_context[0..128]) != null);
+        try std.testing.expect(std.mem.indexOf(u8, request.body(), "continue after the failed compact") != null);
+        try self.expectRecord(old_context, message_count + 2, false);
+    }
+};
+
+test "L2 compact failure: a manual compact whose summary request fails reports COMPACT_ABORTED with the HTTP reason and changes nothing in memory or on disk" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, SUMMARY_REJECTED_BODY, FINAL_SSE };
+    const statuses = [_][]const u8{ HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    var result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.compact(1, &result));
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, result.outcome_code);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    const diagnostic = fixture.diagnosticText();
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "the summary request failed with HTTP 400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "summary rejected by the test server") != null);
+    try fixture.expectDiagnosticKeepsPrivateTextOut();
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    const summary = server.requestAt(6) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, summary.body(), "Summarize this conversation for compaction") != null);
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+test "L2 compact failure: a manual compact whose summary the model refuses reports COMPACT_ABORTED with the stop reason, charges the usage and changes nothing" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, SUMMARY_REFUSED_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    var result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.compact(1, &result));
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, result.outcome_code);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    const diagnostic = fixture.diagnosticText();
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "the model declined to write the summary (stop reason refusal)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic, "refusal text from the model") == null);
+    try fixture.expectDiagnosticKeepsPrivateTextOut();
+    try std.testing.expectEqual(@as(u64, 7), result.input_tokens);
+    try std.testing.expect(result.output_tokens >= 3);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+test "L2 compact failure: a manual compact the Host cancels during the summary request reports COMPACT_ABORTED with no diagnostic and changes nothing" {
+    const Worker = struct {
+        fixture: *CompactFailureFixture,
+        status: u32 = std.math.maxInt(u32),
+        result: wire.CompactResultV1 = std.mem.zeroes(wire.CompactResultV1),
+
+        fn run(self: *@This()) void {
+            self.status = self.fixture.compact(1, &self.result);
+        }
+
+        fn diagnostic(self: *const @This()) []const u8 {
+            return self.fixture.diagnosticText();
+        }
+    };
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    server.gateNextResponse();
+    var worker = Worker{ .fixture = &fixture };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) {
+        server.releaseGatedResponse();
+        thread.join();
+    };
+    try server.waitUntilResponseGated();
+    var abort_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.auth.api.bufferRelease()(&abort_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.sessionControl().abortCompact()(fixture.session, 1, &abort_diagnostic));
+    server.releaseGatedResponse();
+    thread.join();
+    joined = true;
+
+    try std.testing.expectEqual(wire.STATUS_OK, worker.status);
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, worker.result.outcome_code);
+    try std.testing.expectEqualStrings("", worker.diagnostic());
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+test "L2 compact failure: a manual compact the checkpoint budget refuses reports COMPACT_ABORTED with the budget reason and changes nothing" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FULL_CONTEXT_SSE, OVERSIZED_SUMMARY_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, &COMPACT_FAILURE_BUDGET);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    const saved = try fixture.savedBytes();
+
+    var result = std.mem.zeroes(wire.CompactResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.compact(1, &result));
+    try std.testing.expectEqual(wire.COMPACT_ABORTED, result.outcome_code);
+    try std.testing.expectEqual(result.before_context_tokens, result.after_context_tokens);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.diagnosticText(), "the checkpoint budget does not allow the summary") != null);
+    try fixture.expectDiagnosticKeepsPrivateTextOut();
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try fixture.expectSavedUnchanged(saved);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 12, false);
+    try fixture.expectNextRunCarriesHistory(server, 7, &COMPACT_FAILURE_OLD_CONTEXT, 12);
+}
+
+fn expectAutoCompactFallback(summary_body: []const u8, summary_status: []const u8, reason: []const u8) !void {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, PROMPT_TOO_LONG_BODY, summary_body, FINAL_SSE };
+    const statuses = [_][]const u8{ HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, summary_status, HTTP_OK };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+    try std.testing.expectEqual(@as(usize, 0), fixture.probe.notices);
+
+    const result = try fixture.runText(7, "continue the long task");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 9), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 1), fixture.probe.notices);
+    const notice = fixture.probe.lastNotice();
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Older messages were dropped from the model's context without a summary") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, reason) != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Their full text is still in the session transcript.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "AAAA") == null);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, 14, true);
+}
+
+test "L2 compact failure: an automatic compaction whose summary request fails keeps the degraded replacement, tells the user, and keeps every message on disk" {
+    try expectAutoCompactFallback(SUMMARY_REJECTED_BODY, HTTP_BAD_REQUEST, "the summary request failed");
+}
+
+test "L2 compact failure: an automatic compaction whose summary the model refuses keeps the degraded replacement, tells the user, and keeps every message on disk" {
+    try expectAutoCompactFallback(SUMMARY_REFUSED_SSE, HTTP_OK, "the model declined to write the summary (stop reason refusal)");
+}
+
+test "L2 compact failure: an automatic compaction the Host cancels during the summary request ends the Run aborted and changes nothing" {
+    const Worker = struct {
+        fixture: *CompactFailureFixture,
+        status: u32 = std.math.maxInt(u32),
+        result: wire.RunResultV1 = std.mem.zeroes(wire.RunResultV1),
+
+        fn run(self: *@This()) void {
+            var options = std.mem.zeroes(wire.RunOptionsV1);
+            options.struct_size = @sizeOf(wire.RunOptionsV1);
+            options.max_turns = 2;
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer self.fixture.auth.api.bufferRelease()(&diagnostic);
+            self.status = self.fixture.auth.api.session().runText(self.fixture.session, 7, sdk.bytesView("continue the long task"), &options, &self.result, &diagnostic);
+        }
+    };
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, PROMPT_TOO_LONG_BODY, FINAL_SSE, FINAL_SSE };
+    const statuses = [_][]const u8{ HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK };
+    var server = try harness.MockServer.startHttpCassette(&bodies, &statuses);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, null);
+    defer fixture.deinit();
+    try fixture.seed(&COMPACT_FAILURE_OLD_CONTEXT);
+
+    server.gateNextResponse();
+    var worker = Worker{ .fixture = &fixture };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    var joined = false;
+    defer if (!joined) {
+        server.releaseGatedResponse();
+        thread.join();
+    };
+    try server.waitUntilResponseGated();
+    try std.testing.expectEqual(@as(usize, 8), server.requestCount());
+    var abort_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.auth.api.bufferRelease()(&abort_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.auth.api.session().abort()(fixture.session, 7, wire.ABORT_USER_REQUEST, &abort_diagnostic));
+    server.releaseGatedResponse();
+    thread.join();
+    joined = true;
+
+    try std.testing.expectEqual(wire.STATUS_OK, worker.status);
+    try std.testing.expectEqual(wire.STOP_ABORTED, worker.result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), fixture.probe.notices);
+    const live = try fixture.conversation();
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, live.message_count, false);
+    const before_next = server.requestCount();
+    const next = try fixture.runText(8, "continue after the failed compact");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(before_next + 2, server.requestCount());
+    const retried_summary = server.requestAt(before_next) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, retried_summary.body(), "Summarize this conversation for compaction") != null);
+    try std.testing.expect(std.mem.indexOf(u8, retried_summary.body(), COMPACT_FAILURE_OLD_CONTEXT[0..128]) != null);
+    const continued = server.requestAt(before_next + 1) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, continued.body(), "continue after the failed compact") != null);
+    try fixture.expectRecord(&COMPACT_FAILURE_OLD_CONTEXT, live.message_count + 2, true);
+}
+
+test "L2 compact failure: an automatic compaction the checkpoint budget refuses ends the Run with the budget terminal and changes nothing" {
+    const a = std.testing.allocator;
+    const bodies = [_][]const u8{ UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, UNMETERED_FINAL_SSE, OVERSIZED_SUMMARY_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: CompactFailureFixture = undefined;
+    try fixture.init(url, &COMPACT_FAILURE_BUDGET);
+    defer fixture.deinit();
+    const old_context = [_]u8{'A'} ** (40 * 1024);
+    try fixture.seed(&old_context);
+
+    const new_context = [_]u8{'B'} ** (40 * 1024);
+    const result = try fixture.runText(7, &new_context);
+    try std.testing.expectEqual(wire.STOP_CHECKPOINT_RESOURCE_LIMIT, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), fixture.probe.notices);
+    const live = try fixture.conversation();
+    try fixture.expectRecord(&old_context, live.message_count, false);
+}

@@ -14,6 +14,7 @@ const Case = struct {
     root: []const u8,
     repo: []const u8,
     state: []const u8,
+    cwd: []const u8,
 
     fn init(self: *Case) !void {
         if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -24,6 +25,7 @@ const Case = struct {
         self.root = try a.dupe(u8, buf[0..try self.tmp.dir.realPath(testing.io, &buf)]);
         self.repo = try std.fmt.allocPrint(a, "{s}/repo", .{self.root});
         self.state = try std.fmt.allocPrint(a, "{s}/state", .{self.root});
+        self.cwd = self.repo;
         try self.tmp.dir.createDirPath(testing.io, "repo/.metacodes");
         try self.tmp.dir.createDirPath(testing.io, "state");
         try self.write("repo/README", "fixture\n");
@@ -59,7 +61,7 @@ const Case = struct {
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
-        const out = try @import("platform").process.capture(argv.items, a, .{ .cwd = self.repo, .stdin_data = input, .timeout_ms = 60_000, .max_bytes = 2 << 20 });
+        const out = try @import("platform").process.capture(argv.items, a, .{ .cwd = self.cwd, .stdin_data = input, .timeout_ms = 60_000, .max_bytes = 2 << 20 });
         return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
     }
 
@@ -682,4 +684,123 @@ test "teamwork command: --events streams the snapshot, then every seat and phase
         \\teamwork.event phase implementing>failed @failed 0/1
         \\
     , transcript.written());
+}
+
+fn activeRulesDir(c: *Case) ![]const u8 {
+    const a = c.arena.allocator();
+    const hash = try cc.transcript.sessionCwdHash(a, c.repo);
+    return std.fmt.allocPrint(a, "state/projects/{s}/project-rules", .{hash[0..]});
+}
+
+test "teamwork command: run, resume and mcp refuse to start under active project rules and name them" {
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    try c.write("state/config.json", "{}");
+    const rules = try activeRulesDir(&c);
+    try c.tmp.dir.createDirPath(testing.io, rules);
+    try c.write(try std.fmt.allocPrint(a, "{s}/active.json", .{rules}), "{\"fixture\":true}\n");
+    const rules_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ c.root, rules });
+    const starts = [_][]const []const u8{
+        &.{ "run", "--request-file", try c.request(), "--approve", "--budget-usd", "2", "--api-key", "fixture-key", "--base-url", "http://127.0.0.1:1/v1/messages" },
+        &.{ "resume", "r1", "--approve" },
+        &.{ "mcp", "--request-file", try c.request(), "--approve", "--budget-usd", "2" },
+    };
+    for (starts) |args| {
+        const refused = try c.cliEnabled(args);
+        try testing.expectEqual(@as(i32, 1), refused.exit_code);
+        try testing.expect(std.mem.indexOf(u8, refused.stderr, "ProjectRulesUnsupportedForTeamwork") != null);
+        try testing.expect(std.mem.indexOf(u8, refused.stderr, rules_path) != null);
+        try testing.expect(!try c.exists("state/teamwork"));
+    }
+}
+
+test "teamwork command: a run refuses to start when the project rules lookup cannot check a location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    try c.write("state/config.json", "{}");
+    const rules = try activeRulesDir(&c);
+    const project = std.fs.path.dirname(rules).?;
+    try c.tmp.dir.createDirPath(testing.io, project);
+    const project_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ c.root, project }, 0);
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(project_z.ptr, 0));
+    defer _ = pfs.chmod(project_z.ptr, 0o700);
+    const refused = try c.cliEnabled(&.{ "run", "--request-file", try c.request(), "--approve", "--budget-usd", "2", "--api-key", "fixture-key", "--base-url", "http://127.0.0.1:1/v1/messages" });
+    try testing.expectEqual(@as(i32, 1), refused.exit_code);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, "cannot check") != null);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, try std.fmt.allocPrint(a, "{s}/{s}", .{ c.root, rules })) != null);
+    try testing.expect(!try c.exists("state/teamwork"));
+}
+
+test "teamwork command: status still reads a run while the project has active rules" {
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    const rules = try activeRulesDir(&c);
+    try c.tmp.dir.createDirPath(testing.io, rules);
+    try c.write(try std.fmt.allocPrint(a, "{s}/active.json", .{rules}), "{\"fixture\":true}\n");
+    try c.tmp.dir.createDirPath(testing.io, "state/teamwork/approved1/seats");
+    const saved = "{\"state\":\"approved\",\"detail\":null,\"repo\":\"fixture\",\"dispatched\":{},\"audits\":0,\"last_audit\":null,\"merge_conflicts\":0}";
+    try c.write("state/teamwork/approved1/run.json", saved);
+    try c.write("state/teamwork/approved1/approved-config.json", "{\"enabled\":true,\"budget_usd\":2}");
+    const status = try c.cli(&.{ "status", "approved1", "--json" });
+    try testing.expectEqual(@as(i32, 0), status.exit_code);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, status.stdout, .{});
+    try testing.expect(parsed.object.get("budget") != null);
+    try testing.expectEqualStrings(saved, try c.read("state/teamwork/approved1/run.json"));
+}
+
+test "teamwork command: a run refuses to start when the only active rules sit beside the sessions" {
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    try c.write("state/config.json", "{}");
+    const hash = try cc.transcript.sessionCwdHash(a, c.repo);
+    const rules = try std.fmt.allocPrint(a, "sessions/projects/{s}/project-rules", .{hash[0..]});
+    try c.tmp.dir.createDirPath(testing.io, rules);
+    try c.write(try std.fmt.allocPrint(a, "{s}/active.json", .{rules}), "{\"fixture\":true}\n");
+    const sessions = try std.fmt.allocPrint(a, "{s}/sessions", .{c.root});
+    const refused = try c.cliLeadingInput(
+        &.{ "run", "--request-file", try c.request(), "--approve", "--budget-usd", "2", "--api-key", "fixture-key", "--base-url", "http://127.0.0.1:1/v1/messages", "--preview" },
+        &.{},
+        null,
+        &.{ "--sessions-dir", sessions },
+    );
+    try testing.expectEqual(@as(i32, 1), refused.exit_code);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, "ProjectRulesUnsupportedForTeamwork") != null);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, try std.fmt.allocPrint(a, "{s}/{s}", .{ c.root, rules })) != null);
+    try testing.expect(!try c.exists("state/teamwork"));
+}
+
+test "teamwork command: resume refuses, from another directory, a run whose repository has active rules" {
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    try c.write("state/config.json", "{}");
+    const rules = try activeRulesDir(&c);
+    try c.tmp.dir.createDirPath(testing.io, rules);
+    try c.write(try std.fmt.allocPrint(a, "{s}/active.json", .{rules}), "{\"fixture\":true}\n");
+    try c.tmp.dir.createDirPath(testing.io, "state/teamwork/r1/seats");
+    const saved = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{
+        .state = "approved",
+        .detail = null,
+        .repo = c.repo,
+        .approved_config_json = "{\"enabled\":true,\"budget_usd\":2}",
+    }, .{})});
+    try c.write("state/teamwork/r1/run.json", saved);
+    try c.tmp.dir.createDirPath(testing.io, "elsewhere");
+    c.cwd = try std.fmt.allocPrint(a, "{s}/elsewhere", .{c.root});
+    const refused = try c.cliEnabled(&.{ "resume", "r1", "--approve" });
+    try testing.expectEqual(@as(i32, 1), refused.exit_code);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, "ProjectRulesUnsupportedForTeamwork") != null);
+    try testing.expect(std.mem.indexOf(u8, refused.stderr, try std.fmt.allocPrint(a, "{s}/{s}", .{ c.root, rules })) != null);
+    try testing.expectEqualStrings(saved, try c.read("state/teamwork/r1/run.json"));
 }

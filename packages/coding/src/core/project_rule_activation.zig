@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const bundle = @import("project_rule_bundle.zig");
+const rules_layout = @import("metacodes-base").util.project_rules_layout;
 const runtime_gate = @import("project_rule_gate.zig");
 const transcript = @import("transcript.zig");
 const lean_trigger = @import("../formal/lean_trigger.zig");
@@ -326,6 +327,8 @@ pub fn shadowNotice(allocator: std.mem.Allocator, rules: ActiveRules) !?[]u8 {
     };
 }
 pub const lookup_unavailable_format = "error: ProjectRulesLookupUnavailable: cannot check {s} for active project rules";
+pub const isolated_run_refused_format = "error: ProjectRulesUnsupportedForIsolatedRun: the project rules at {s} are active, and a fork Skill runs outside their gate";
+pub const teamwork_refused_format = "error: ProjectRulesUnsupportedForTeamwork: the project rules at {s} are active, and Teamwork seats run outside their gate";
 
 pub fn prefetchActiveRules(
     prefetcher: *lean_trigger.Prefetcher,
@@ -370,12 +373,84 @@ pub fn ensureActiveRulesLean(
     return lean_trigger.ensureForResolvedRules(allocator, io, rules.directory, opts);
 }
 
+pub fn anyActiveRules(io: std.Io, allocator: std.mem.Allocator, state_root: []const u8, sessions_root: ?[]const u8, legacy_root: ?[]const u8) error{OutOfMemory}!bool {
+    for ([_]?[]const u8{ state_root, sessions_root, legacy_root }) |candidate| {
+        const root = nonEmptyRoot(candidate) orelse continue;
+        if (try anyProjectHasActiveRules(io, allocator, root)) return true;
+    }
+    return false;
+}
+
+fn anyProjectHasActiveRules(io: std.Io, allocator: std.mem.Allocator, root: []const u8) error{OutOfMemory}!bool {
+    const projects = try rules_layout.projectsOf(allocator, root);
+    defer allocator.free(projects);
+    var dir = std.Io.Dir.cwd().openDir(io, projects, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const rules_dir = try rules_layout.inProjects(allocator, projects, entry.name);
+        defer allocator.free(rules_dir);
+        if (probeActive(rules_dir) != .absent) return true;
+    }
+    return false;
+}
+
+test "anyActiveRules finds the active rules that need the Lean kernel wherever the rules lookup looks: the state root, beside a custom sessions root, the legacy root and the 0.18.2 layout" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const project = try std.fmt.allocPrint(arena, "{s}/work", .{base});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/custom-sessions", .{base});
+    const legacy_root = try std.fmt.allocPrint(arena, "{s}/home/.metacodes", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(project);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234567").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, project, sid);
+    const legacy_session_dir = try transcript.sessionDir(arena, .{ .path = legacy_root }, project, sid);
+
+    const Case = struct { lookup: RulesLookup, state: []const u8, sessions: ?[]const u8, legacy: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .lookup = .{ .session_dir = session_dir, .state_root = state_root, .project_root = project, .cwd = project, .legacy_root = legacy_root }, .state = state_root, .sessions = sessions_root, .legacy = legacy_root },
+        .{ .lookup = .{ .session_dir = "", .state_root = state_root, .project_root = project, .cwd = project, .legacy_root = legacy_root, .sessions_root = sessions_root }, .state = state_root, .sessions = sessions_root, .legacy = legacy_root },
+        .{ .lookup = .{ .session_dir = legacy_session_dir, .state_root = legacy_root, .project_root = project, .cwd = project, .legacy_root = null }, .state = "", .sessions = null, .legacy = legacy_root },
+    };
+    var saw_state = false;
+    var saw_sessions = false;
+    var saw_legacy = false;
+    for (cases) |case| {
+        const plan = try rulesPlan(arena, case.lookup, .host);
+        for (plan.candidates) |candidate| {
+            try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, case.state, case.sessions, case.legacy));
+            try @import("metacodes-base").util.fs.mkdirParents(candidate.directory);
+            const active = try std.fmt.allocPrint(arena, "{s}/{s}", .{ candidate.directory, bundle.ACTIVE_FILE });
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active, .data = "{}" });
+            var found = try lookupActiveRules(allocator, case.lookup);
+            defer found.deinit(allocator);
+            try std.testing.expect(found == .found);
+            try std.testing.expect(try anyActiveRules(std.testing.io, allocator, case.state, case.sessions, case.legacy));
+            try std.Io.Dir.cwd().deleteFile(std.testing.io, active);
+            saw_state = saw_state or std.mem.startsWith(u8, candidate.directory, state_root);
+            saw_sessions = saw_sessions or std.mem.startsWith(u8, candidate.directory, sessions_root);
+            saw_legacy = saw_legacy or std.mem.startsWith(u8, candidate.directory, legacy_root);
+        }
+    }
+    try std.testing.expect(saw_state and saw_sessions and saw_legacy);
+    try std.testing.expect(!try anyActiveRules(std.testing.io, allocator, "", null, null));
+}
+
 pub const RulesLookup = struct {
     session_dir: []const u8,
     state_root: ?[]const u8,
     project_root: []const u8,
     cwd: []const u8,
     legacy_root: ?[]const u8,
+    sessions_root: ?[]const u8 = null,
 };
 
 pub const HashStyle = enum { host, posix, windows };
@@ -573,7 +648,10 @@ pub fn rulesPlan(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle
 }
 
 fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo_root: ?[]const u8) !RulesPlan {
-    const session_parent = std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
+    const session_parent: ?[]const u8 = if (lookup.session_dir.len == 0)
+        null
+    else
+        std.fs.path.dirname(lookup.session_dir) orelse return error.InvalidSessionDirectory;
     var roots: std.ArrayList([]const u8) = .empty;
     if (repo_root) |root| try appendUniqueRoot(arena, &roots, root);
     try appendUniqueRoot(arena, &roots, lookup.project_root);
@@ -601,25 +679,31 @@ fn planFor(arena: std.mem.Allocator, lookup: RulesLookup, style: HashStyle, repo
     var candidates: std.ArrayList(RulesCandidate) = .empty;
     if (nonEmptyRoot(lookup.state_root)) |state_root| {
         for (hashes.items) |tagged| {
-            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, tagged.hash[0..] }), .root_index = tagged.root_index });
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.underRoot(arena, state_root, tagged.hash[0..]), .root_index = tagged.root_index });
         }
     }
-    try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/project-rules", .{session_parent}), .root_index = null });
-    const session_hash = std.fs.path.basename(session_parent);
+    const session_hash = if (session_parent) |parent| std.fs.path.basename(parent) else "";
     const session_hash_is_cwd_hash = isCwdHash(session_hash);
-    if (session_hash_is_cwd_hash) {
-        if (std.fs.path.dirname(session_parent)) |projects_dir| {
-            for (hashes.items) |tagged| {
-                try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/{s}/project-rules", .{ projects_dir, tagged.hash[0..] }), .root_index = tagged.root_index });
-            }
+    if (session_parent) |parent| {
+        try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.beside(arena, parent), .root_index = null });
+    }
+    const sessions_projects: ?[]const u8 = if (session_parent) |parent|
+        (if (session_hash_is_cwd_hash) std.fs.path.dirname(parent) else null)
+    else if (nonEmptyRoot(lookup.sessions_root)) |sessions_root|
+        try rules_layout.projectsOf(arena, sessions_root)
+    else
+        null;
+    if (sessions_projects) |projects_dir| {
+        for (hashes.items) |tagged| {
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.inProjects(arena, projects_dir, tagged.hash[0..]), .root_index = tagged.root_index });
         }
     }
     if (nonEmptyRoot(lookup.legacy_root)) |legacy_root| {
         if (session_hash_is_cwd_hash) {
-            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ legacy_root, session_hash }), .root_index = null });
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.underRoot(arena, legacy_root, session_hash), .root_index = null });
         }
         for (hashes.items) |tagged| {
-            try appendUniqueCandidate(arena, &candidates, .{ .directory = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ legacy_root, tagged.hash[0..] }), .root_index = tagged.root_index });
+            try appendUniqueCandidate(arena, &candidates, .{ .directory = try rules_layout.underRoot(arena, legacy_root, tagged.hash[0..]), .root_index = tagged.root_index });
         }
     }
     return .{ .roots = try roots.toOwnedSlice(arena), .candidates = try candidates.toOwnedSlice(arena) };
@@ -1549,8 +1633,10 @@ test "project_rules_lookup_vectors.json selects the first candidate with active 
             try @import("metacodes-base").util.fs.mkdirParents(project_root);
             try @import("metacodes-base").util.fs.mkdirParents(cwd);
         }
-        const session_dir = try paths.sessionDir(vector.get("session_dir").?);
-        try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+        const no_session = vector.get("no_session");
+        const session_dir = if (no_session == null) try paths.sessionDir(vector.get("session_dir").?) else "";
+        if (session_dir.len > 0) try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+        const sessions_root: ?[]const u8 = if (no_session) |value| try paths.optional(value.object.get("sessions_root").?) else null;
         for (vector.get("active").?.array.items) |active| {
             const dir = try paths.location(active, session_dir);
             if (active.object.get("identity_of")) |identity| {
@@ -1566,6 +1652,7 @@ test "project_rules_lookup_vectors.json selects the first candidate with active 
             .project_root = project_root,
             .cwd = cwd,
             .legacy_root = try paths.optional(vector.get("legacy_root").?),
+            .sessions_root = sessions_root,
         }, style);
         defer found.deinit(std.testing.allocator);
 
@@ -1644,6 +1731,46 @@ test "lookupActiveRules reports the candidate it cannot look up instead of treat
     defer found.deinit(allocator);
     try std.testing.expectEqualStrings(state_rules_dir, found.unavailable);
     try std.testing.expectError(error.ProjectRulesLookupUnavailable, RunGate.loadWithOptions(allocator, session_dir, project_root, null, null, .{ .state_root = state_root }));
+}
+
+test "lookupActiveRules without a session directory derives the location beside a session from the sessions root" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const project_root = try std.fs.path.join(arena, &.{ base, "work" });
+    const state_root = try std.fs.path.join(arena, &.{ base, "state" });
+    try @import("metacodes-base").util.fs.mkdirParents(project_root);
+
+    var nothing = try lookupActiveRules(allocator, testLookup("", state_root, project_root));
+    defer nothing.deinit(allocator);
+    try std.testing.expect(nothing == .none);
+    var missing_sessions = testLookup("", state_root, project_root);
+    missing_sessions.sessions_root = try std.fs.path.join(arena, &.{ base, "no-such-sessions" });
+    var still_nothing = try lookupActiveRules(allocator, missing_sessions);
+    defer still_nothing.deinit(allocator);
+    try std.testing.expect(still_nothing == .none);
+
+    const hash = try transcript.sessionCwdHash(arena, project_root);
+    const state_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    try writeActivePointerFile(arena, state_rules_dir);
+    var found = try lookupActiveRules(allocator, testLookup("", state_root, project_root));
+    defer found.deinit(allocator);
+    try std.testing.expectEqualStrings(state_rules_dir, found.found.directory);
+
+    const sessions_root = try std.fs.path.join(arena, &.{ base, "sessions" });
+    const beside_rules_dir = try std.fmt.allocPrint(arena, "{s}/projects/{s}/project-rules", .{ sessions_root, hash[0..] });
+    try writeActivePointerFile(arena, beside_rules_dir);
+    var beside_only = testLookup("", null, project_root);
+    beside_only.sessions_root = sessions_root;
+    var derived = try lookupActiveRules(allocator, beside_only);
+    defer derived.deinit(allocator);
+    try std.testing.expectEqualStrings(beside_rules_dir, derived.found.directory);
 }
 
 test "lookupActiveRules on Windows finds rules beside the session under the backslash hash of a real directory" {

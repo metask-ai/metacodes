@@ -355,8 +355,11 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         console_log::record(|| panic_event(info));
-        restore_after_panic();
-        if DEFER_PANIC.with(std::cell::Cell::get) {
+        let caught = CATCHING.with(std::cell::Cell::get);
+        if !caught {
+            restore_after_panic();
+        }
+        if caught || DEFER_PANIC.with(std::cell::Cell::get) {
             let name = std::thread::current()
                 .name()
                 .unwrap_or("<unnamed>")
@@ -372,12 +375,29 @@ fn install_panic_hook() {
 
 thread_local! {
     static DEFER_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+static CAUGHT_PANIC: AtomicBool = AtomicBool::new(false);
 
 static DEFERRED_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn defer_panic_message(on: bool) {
     DEFER_PANIC.with(|d| d.set(on));
+}
+
+pub fn catch_quietly<T>(body: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let outer = CATCHING.with(|c| c.replace(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    CATCHING.with(|c| c.set(outer));
+    if result.is_err() {
+        CAUGHT_PANIC.store(true, Ordering::SeqCst);
+    }
+    result
+}
+
+pub fn caught_panic() -> bool {
+    CAUGHT_PANIC.load(Ordering::SeqCst)
 }
 
 pub fn print_deferred_panic() {

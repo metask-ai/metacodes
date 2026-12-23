@@ -6,6 +6,7 @@ usage: metacodes install --prefix <dir> [--state-dir <dir>] [--shared-state]
                          [--link <bin-dir> [--link-name <name>]] [--upgrade]
                          [--allow-downgrade] [--force]
                          [--release-base <url> | --checkout <dir>] [--verbose]
+                         [--skip-lean]
 
 Installs the release unit this executable belongs to at <dir> as one isolated
 install: its own state root (default <dir>/state), kernels, TinyKG and, with
@@ -32,4 +33,9 @@ but never a newer one with an older one unless --allow-downgrade;
 a stable release replaces with the CloudBase release. --release-base is
 checked but not recorded: `metacodes update` always reads CloudBase unless
 it is given --release-base itself.
+The Lean component is kept when it matches this version. Otherwise this
+version's is downloaded when the install had one or any project has active
+project rules, unless --skip-lean or lean_kernel.auto_download is false; a
+failed download is a warning, and `metacodes lean install [--from <archive>]`
+repairs it later. Otherwise nothing is downloaded.
 --- stderr
