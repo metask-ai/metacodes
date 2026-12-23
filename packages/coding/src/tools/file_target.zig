@@ -65,11 +65,11 @@ pub fn unescapedPath(
 const path_tools = [_][]const u8{ "Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "CodeMap", "FindSymbol", "EnterWorktree" };
 const path_keys = [_][]const u8{ "file_path", "path", "notebook_path" };
 
-pub fn unsupportedPathRefusal(allocator: std.mem.Allocator, tool_name: []const u8, input: []const u8) error{OutOfMemory}!?[]u8 {
+pub fn unsupportedPathRefusal(allocator: std.mem.Allocator, tool_name: []const u8, input: []const u8) !?[]u8 {
     return unsupportedPathRefusalFor(allocator, tool_name, input, @import("builtin").os.tag == .windows);
 }
 
-pub fn unsupportedPathRefusalFor(allocator: std.mem.Allocator, tool_name: []const u8, input: []const u8, windows: bool) error{OutOfMemory}!?[]u8 {
+pub fn unsupportedPathRefusalFor(allocator: std.mem.Allocator, tool_name: []const u8, input: []const u8, windows: bool) !?[]u8 {
     if (!windows) return null;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
