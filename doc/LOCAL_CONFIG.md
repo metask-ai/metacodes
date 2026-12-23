@@ -819,13 +819,20 @@ copying it, because the two formats differ:
 - **Commands.** `Bash(rm *)` matches `rm` alone or followed by a space, and
   `Bash(git push*)` anything that starts with `git push`. A new rule is compared
   with each command of a compound line, so an old prefix that spans `|`, `&&` or
-  `;` needs one rule per command.
+  `;` needs one rule per command. A new `allow` is wider: `Bash(git *)` also
+  allows `timeout 5 git status`, `nice git status` and `nohup git status`, which
+  an old `allow` for `git ` did not.
 - **Paths.** An old `path_glob` is compared with the path as the call wrote it:
   `secrets/**` misses the same file written as an absolute path, and `./src/**`
   never matches. A new path has a base: `//etc/**` is `/etc` on the disk,
   `/src/**` is `src` in the project, `src/**` is `src` in the working directory,
   and `~/notes/**` is in the home directory. On Windows, write
   `Write(//C:/secrets/**)`. `?` is a wildcard in the old form only.
+  A new `allow` is wider here too. It matches a file however the call spells it,
+  relative, absolute or with `~/`, where the old rule matched one spelling. And a
+  pattern without `/` matches at any depth: `Write(*.md)` covers every
+  subdirectory of the working directory, where the old `*.md` matched only a call
+  that wrote a bare file name.
 - **Tools.** A rule for `Write` does not cover `Edit`, so the example names both.
   Only `Read`, `Write` and `Edit` take a path in the new form.
 
