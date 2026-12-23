@@ -34739,6 +34739,88 @@ test "L2 Metask #1571: a turn on a kept Messages route that the gateway refuses 
     try std.testing.expectEqual(@as(usize, 5), move.gateway.requestCount());
 }
 
+const SIGNED_ANSWER_SSE =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG-METASK\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+const STRANGE_REPLAY_REFUSAL = "{\"error\":{\"message\":\"reasoning replay verification failed\",\"type\":\"invalid_request_error\"}}";
+
+fn expectSignatureOnlyIn(move: *EndpointMove, carrier: usize) !void {
+    for (0..move.gateway.requestCount()) |index|
+        try std.testing.expectEqual(index == carrier, std.mem.indexOf(u8, move.gateway.requestAt(index).?.body(), "SIG-METASK") != null);
+}
+
+test "L2 Metask sign-in: signed thinking the gateway refuses in words nobody listed costs one request without it, and the session goes on" {
+    var move: EndpointMove = undefined;
+    try move.start(
+        &.{ STALE_MESSAGES_LISTING, SIGNED_ANSWER_SSE, STRANGE_REPLAY_REFUSAL, FINAL_SSE, FINAL_SSE },
+        &.{ HTTP_OK, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+        RENEWAL_ACCESS_1,
+    );
+    defer move.stop();
+    for (1..4) |run_id| try std.testing.expectEqual(wire.STOP_END_TURN, (try move.run(run_id)).stop_reason_code);
+    try move.expectRequests(&.{ "GET /v1/models", "POST /v1/messages ", "POST /v1/messages ", "POST /v1/messages ", "POST /v1/messages " });
+    try expectSignatureOnlyIn(&move, 2);
+    try std.testing.expectEqual(@as(usize, 0), move.probe.model_errors);
+}
+
+test "L2 Metask sign-in: the one move to Chat Completions and the one request without signed thinking neither share nor multiply their retries" {
+    const Case = struct { bodies: []const []const u8, statuses: []const []const u8, requests: []const []const u8, ends: bool };
+    for ([_]Case{
+        .{
+            .bodies = &.{ UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = true,
+        },
+        .{
+            .bodies = &.{ UNSUPPORTED_MESSAGES_BODY, STALE_MESSAGES_LISTING, FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "GET /v1/models" },
+            .ends = false,
+        },
+        .{
+            .bodies = &.{ UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, STRANGE_REPLAY_REFUSAL, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = false,
+        },
+        .{
+            .bodies = &.{ STRANGE_REPLAY_REFUSAL, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_BAD_REQUEST, HTTP_OK, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = true,
+        },
+        .{
+            .bodies = &.{ STRANGE_REPLAY_REFUSAL, UNSUPPORTED_MESSAGES_BODY, COLD_CHAT_ONLY_LISTING, STRANGE_REPLAY_REFUSAL, OPENAI_FINAL_SSE },
+            .statuses = &.{ HTTP_BAD_REQUEST, HTTP_BAD_REQUEST, HTTP_OK, HTTP_BAD_REQUEST, HTTP_OK },
+            .requests = &.{ "POST /v1/messages ", "POST /v1/messages ", "GET /v1/models", "POST /v1/chat/completions " },
+            .ends = false,
+        },
+    }) |case| {
+        const a = std.testing.allocator;
+        const bodies = try std.mem.concat(a, []const u8, &.{ &.{ STALE_MESSAGES_LISTING, SIGNED_ANSWER_SSE }, case.bodies });
+        defer a.free(bodies);
+        const statuses = try std.mem.concat(a, []const u8, &.{ &.{ HTTP_OK, HTTP_OK }, case.statuses });
+        defer a.free(statuses);
+        const requests = try std.mem.concat(a, []const u8, &.{ &.{ "GET /v1/models", "POST /v1/messages " }, case.requests });
+        defer a.free(requests);
+        var move: EndpointMove = undefined;
+        try move.start(bodies, statuses, RENEWAL_ACCESS_1);
+        defer move.stop();
+        try std.testing.expectEqual(wire.STOP_END_TURN, (try move.run(1)).stop_reason_code);
+        try std.testing.expectEqual(case.ends, (try move.run(2)).stop_reason_code == wire.STOP_END_TURN);
+        try move.expectRequests(requests);
+        try expectSignatureOnlyIn(&move, 2);
+    }
+}
+
 test "L2 Metask #1571: when the gateway's current list still offers the model on Messages, the unsupported_endpoint refusal ends the turn after that one listing" {
     var move: EndpointMove = undefined;
     try move.start(

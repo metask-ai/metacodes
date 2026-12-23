@@ -364,6 +364,37 @@ test "L2 bedrock: a refused signature is removed from the session and the reques
     try std.testing.expect(!has(server.requestAt(8).?.body(), "reasoningContent"));
 }
 
+test "L2 bedrock: a refusal in words nobody listed costs one request without the reasoning, which then leaves the session" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const first = try toolTurn(a);
+    defer a.free(first);
+    const second = try endTurn(a);
+    defer a.free(second);
+    var server = try harness.MockServer.startCassetteRejecting(&.{ first, second, second }, .{
+        .needle = "SIG-1",
+        .status_line = "HTTP/1.1 400 Bad Request",
+        .body = "{\"message\":\"reasoning replay verification failed\"}",
+    });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try bedrockProvider(a, "brk-key", MODEL, origin(url));
+    defer owned.deinit();
+    var conv = core.conversation.Conversation.init(a);
+    defer conv.deinit();
+    for ([_]usize{ 3, 4 }) |count| {
+        try conv.appendText(.user, "list the text files");
+        try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, (try runLoop(a, &conv, owned.provider(), root)).stop_reason);
+        try std.testing.expectEqual(count, server.requestCount());
+        try std.testing.expect(!has(server.requestAt(count - 1).?.body(), "reasoningContent"));
+    }
+    try std.testing.expect(has(server.requestAt(1).?.body(), SIGNED_REASONING));
+}
+
 fn exceptionBody(a: std.mem.Allocator, exception_type: []const u8, payload: []const u8) ![]u8 {
     var body: std.ArrayList(u8) = .empty;
     errdefer body.deinit(a);
