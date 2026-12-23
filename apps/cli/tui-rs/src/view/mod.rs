@@ -25,9 +25,7 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use std::ops::Range;
 
-use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,6 +36,8 @@ use crate::composer::complete;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
 use crate::term::newline::Reason;
+use crate::text::rows::cells;
+use crate::text::rows::wrap_words;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
 
@@ -918,12 +918,6 @@ pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
 
 const CUT_MARK: &str = "…";
 
-fn cells(text: &str) -> usize {
-    text.graphemes(true)
-        .map(|g| usize::from(g.cell_width()))
-        .sum()
-}
-
 fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<String> {
     let mark = cells(CUT_MARK);
     let first = width.saturating_sub(mark);
@@ -942,80 +936,6 @@ fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<Stri
         }
         return out;
     }
-}
-
-struct Word {
-    span: Range<usize>,
-    width: usize,
-    gap: usize,
-}
-
-fn split_words(line: &str) -> Vec<Word> {
-    let mut words: Vec<Word> = Vec::new();
-    let mut open = false;
-    let mut gap = 0;
-    for (at, cluster) in line.grapheme_indices(true) {
-        let end = at + cluster.len();
-        let w = cells(cluster);
-        if cluster == " " {
-            open = false;
-            gap += w;
-            continue;
-        }
-        match words.last_mut() {
-            Some(word) if open && w < 2 => {
-                word.span.end = end;
-                word.width += w;
-            }
-            _ => {
-                words.push(Word {
-                    span: at..end,
-                    width: w,
-                    gap,
-                });
-                gap = 0;
-                open = w < 2;
-            }
-        }
-    }
-    words
-}
-
-fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
-    let mut rows: Vec<Range<usize>> = Vec::new();
-    let mut row: Option<(Range<usize>, usize)> = None;
-    for word in split_words(line) {
-        let limit = if rows.is_empty() { first } else { rest };
-        if let Some((span, used)) = row.as_mut()
-            && *used + word.gap + word.width <= limit
-        {
-            span.end = word.span.end;
-            *used += word.gap + word.width;
-            continue;
-        }
-        rows.extend(row.take().map(|(span, _)| span));
-        let limit = if rows.is_empty() { first } else { rest };
-        if word.width <= limit {
-            row = Some((word.span, word.width));
-            continue;
-        }
-        let mut start = word.span.start;
-        let mut used = 0;
-        for (at, cluster) in line[word.span.clone()].grapheme_indices(true) {
-            let at = word.span.start + at;
-            let w = cells(cluster);
-            let limit = if rows.is_empty() { first } else { rest };
-            if used > 0 && used + w > limit {
-                rows.push(start..at);
-                start = at;
-                used = 0;
-            }
-            used += w;
-        }
-        row = Some((start..word.span.end, used));
-    }
-    rows.extend(row.map(|(span, _)| span));
-    rows
 }
 
 fn mode_title(mode: &str) -> &str {

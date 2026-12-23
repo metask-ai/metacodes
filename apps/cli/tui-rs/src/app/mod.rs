@@ -2586,10 +2586,10 @@ const HELD_COMMAND_SHOWN: usize = 60;
 
 fn command_label(text: &str) -> String {
     let line = commands::trim_line(text).lines().next().unwrap_or("");
-    if line.chars().count() <= HELD_COMMAND_SHOWN {
+    let head = crate::text::truncate_to_width(line, HELD_COMMAND_SHOWN);
+    if head.len() == line.len() {
         return line.to_string();
     }
-    let head: String = line.chars().take(HELD_COMMAND_SHOWN).collect();
     format!("{head}…")
 }
 

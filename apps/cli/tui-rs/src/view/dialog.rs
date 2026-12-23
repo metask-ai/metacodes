@@ -12,15 +12,21 @@ use crate::app::dialog::PermissionDialog;
 use crate::app::dialog::answer_rows;
 use crate::app::dialog::content_width;
 use crate::l10n;
+use crate::text::rows::cells;
+use crate::text::rows::wrap_rows;
 use crate::text::truncate_to_width;
 
 const MAX_DESC_PREVIEW: usize = 72;
 const PREVIEW_MAXLINES: usize = 6;
+const NARROWEST_OPTIONS: usize = 34;
+const PREVIEW_EDGES: usize = 4;
+const ROOMY_PREVIEW: usize = 24;
+const MORE_MARKS: usize = 2;
 
 pub fn lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     match &state.dialog {
         Some(Dialog::Permission(d)) => permission_lines(d, width, state.height),
-        Some(Dialog::Ask(d)) => ask_lines(d, width, state.theme.unicode()),
+        Some(Dialog::Ask(d)) => ask_lines(d, width, state.height, state.theme.unicode()),
         None => Vec::new(),
     }
 }
@@ -241,6 +247,22 @@ fn line_width(line: &Line<'_>) -> usize {
     line.spans.iter().map(|s| s.content.width()).sum()
 }
 
+fn note_rows(lead: Span<'static>, note: &str, room: usize) -> Vec<Line<'static>> {
+    let indent = lead.width();
+    wrap_rows(note, room.saturating_sub(indent).max(1))
+        .into_iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let lead = if i == 0 {
+                lead.clone()
+            } else {
+                Span::raw(" ".repeat(indent))
+            };
+            Line::from(vec![lead, Span::raw(row)])
+        })
+        .collect()
+}
+
 fn preview_box(d: &AskDialog, preview: &str, inner: usize) -> Vec<Line<'static>> {
     let dim = theme::dim();
     let st = d.state();
@@ -272,14 +294,15 @@ fn preview_box(d: &AskDialog, preview: &str, inner: usize) -> Vec<Line<'static>>
                 Span::styled(l10n::question_note_empty(), dim),
             ]));
         } else {
-            out.push(Line::raw(format!("  {note}")));
+            out.extend(note_rows(Span::raw("  "), &note, inner + PREVIEW_EDGES));
         }
     }
     if !note.is_empty() && !st.editing_note {
-        out.push(Line::from(vec![
+        out.extend(note_rows(
             Span::styled(l10n::question_note(), dim),
-            Span::raw(note),
-        ]));
+            &note,
+            inner + PREVIEW_EDGES,
+        ));
     } else if !st.editing_note {
         out.push(Line::styled(l10n::question_note_hint(), dim));
     }
@@ -312,101 +335,265 @@ fn beside(
     out
 }
 
-pub fn ask_lines(d: &AskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> {
+struct AskParts {
+    head: Vec<Line<'static>>,
+    question: Vec<Line<'static>>,
+    options: Vec<Vec<Line<'static>>>,
+    selected: usize,
+    selected_tail: bool,
+    preview: Vec<Line<'static>>,
+    preview_tail: bool,
+    left_col: usize,
+    foot: Vec<Line<'static>>,
+}
+
+fn row_count(blocks: &[Vec<Line<'static>>]) -> usize {
+    blocks.iter().map(Vec::len).sum()
+}
+
+fn kept_rows(mut rows: Vec<Line<'static>>, room: usize, tail: bool) -> Vec<Line<'static>> {
+    if tail {
+        rows.split_off(rows.len().saturating_sub(room))
+    } else {
+        rows.truncate(room);
+        rows
+    }
+}
+
+fn options_window(
+    options: Vec<Vec<Line<'static>>>,
+    selected: usize,
+    selected_tail: bool,
+    room: usize,
+) -> Vec<Line<'static>> {
+    let total = options.len();
+    let marks = |start: usize, end: usize| usize::from(start > 0) + usize::from(end < total);
+    let fits =
+        |start: usize, end: usize| row_count(&options[start..end]) + marks(start, end) <= room;
+    let start = (0..selected)
+        .find(|&start| fits(start, selected + 1))
+        .unwrap_or(selected);
+    let end = (selected + 2..=total)
+        .take_while(|&end| fits(start, end))
+        .last()
+        .unwrap_or(selected + 1);
+    let marked = room > marks(start, end);
+    let block_room = if marked {
+        room - marks(start, end)
+    } else {
+        room
+    };
+    let more = |arrow: &str, n: usize| Line::styled(format!("  {arrow} {n} more"), theme::dim());
+    let mut out = Vec::new();
+    if marked && start > 0 {
+        out.push(more("↑", start));
+    }
+    let shown: Vec<Line<'static>> = options
+        .into_iter()
+        .take(end)
+        .skip(start)
+        .flatten()
+        .collect();
+    out.extend(kept_rows(shown, block_room, selected_tail));
+    if marked && end < total {
+        out.push(more("↓", total - end));
+    }
+    out
+}
+
+impl AskParts {
+    fn with_preview(&self, options: Vec<Line<'static>>, room: usize) -> Vec<Line<'static>> {
+        if self.preview.is_empty() {
+            return options;
+        }
+        let preview = kept_rows(self.preview.clone(), room, self.preview_tail);
+        beside(options, preview, self.left_col)
+    }
+
+    fn within(mut self, width: usize, limit: usize) -> Vec<Line<'static>> {
+        let options = row_count(&self.options).max(self.preview.len());
+        let mut out = std::mem::take(&mut self.head);
+        let mut question = std::mem::take(&mut self.question);
+        let mut foot = std::mem::take(&mut self.foot);
+        if out.len() + question.len() + 1 + options + foot.len() <= limit {
+            out.extend(question);
+            out.push(Line::default());
+            let shown = std::mem::take(&mut self.options)
+                .into_iter()
+                .flatten()
+                .collect();
+            out.extend(self.with_preview(shown, options));
+            out.extend(foot);
+            return out;
+        }
+        if foot.len() >= limit {
+            foot.remove(0);
+        }
+        let mut room = limit.saturating_sub(foot.len());
+        let picked = options
+            .min(self.options[self.selected].len() + MORE_MARKS)
+            .min((room - room / 3).max(1 + MORE_MARKS));
+        let spaced = room > out.len() + 1 + picked;
+        if spaced {
+            room -= out.len() + 1;
+        } else {
+            out.clear();
+        }
+        let question_room = room.saturating_sub(picked.max(options.min(room / 3)));
+        if question.len() > question_room {
+            question.truncate(question_room);
+            if let Some(last) = question.last_mut() {
+                let kept =
+                    truncate_to_width(&last.to_string(), width.saturating_sub(1)).to_string();
+                *last = Line::styled(format!("{kept}…"), theme::accent());
+            }
+        }
+        let options_room = room - question.len();
+        out.extend(question);
+        if spaced {
+            out.push(Line::default());
+        }
+        let shown = options_window(
+            std::mem::take(&mut self.options),
+            self.selected,
+            self.selected_tail,
+            options_room,
+        );
+        out.extend(self.with_preview(shown, options_room));
+        out.extend(foot);
+        out
+    }
+}
+
+fn option_blocks(d: &AskDialog, width: usize, unicode: bool) -> Vec<Vec<Line<'static>>> {
+    let q = d.question();
+    let st = d.state();
+    let real = q.options.len();
+    (0..real + 2)
+        .map(|idx| {
+            let selected = idx == st.selected;
+            let mut lead = match (selected, unicode) {
+                (false, _) => "  ",
+                (true, true) => "❯ ",
+                (true, false) => "> ",
+            }
+            .to_string();
+            lead.push_str(&format!("{}. ", idx + 1));
+            if q.multi && idx < real + 1 {
+                let on = if idx < real {
+                    st.checked[idx]
+                } else {
+                    !st.other.is_empty()
+                };
+                lead.push_str(match (on, unicode) {
+                    (false, _) => "[ ] ",
+                    (true, true) => "[✔] ",
+                    (true, false) => "[x] ",
+                });
+            }
+            let mut text = if idx == real + 1 {
+                l10n::question_chat()
+            } else if idx < real {
+                q.options[idx].label.as_str()
+            } else if st.other.is_empty() {
+                l10n::question_own_answer()
+            } else {
+                st.other.as_str()
+            }
+            .to_string();
+            if idx == real && selected {
+                text.push(if unicode { '▏' } else { '_' });
+            }
+            let style = if selected {
+                theme::accent()
+            } else {
+                Style::default()
+            };
+            let indent = cells(&lead);
+            let mut rows: Vec<Line<'static>> =
+                wrap_rows(&text, width.saturating_sub(indent).max(1))
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let lead = if i == 0 {
+                            lead.clone()
+                        } else {
+                            " ".repeat(indent)
+                        };
+                        Line::styled(format!("{lead}{row}"), style)
+                    })
+                    .collect();
+            if idx < real && !q.options[idx].description.is_empty() {
+                let indent = if q.multi { 2 } else { 5 };
+                let shown = truncate_with_ellipsis(&q.options[idx].description, MAX_DESC_PREVIEW);
+                rows.extend(
+                    wrap_rows(&shown, width.saturating_sub(indent).max(1))
+                        .into_iter()
+                        .map(|row| {
+                            Line::from(vec![
+                                Span::raw(" ".repeat(indent)),
+                                Span::styled(row, theme::dim()),
+                            ])
+                        }),
+                );
+            }
+            rows
+        })
+        .collect()
+}
+
+pub fn ask_lines(d: &AskDialog, cols: u16, rows: u16, unicode: bool) -> Vec<Line<'static>> {
     let width = dialog_width(cols);
     if d.on_submit() {
         return submit_lines(d, width, unicode);
     }
-    let sep_w = width;
+    let text_width = (cols as usize).max(1);
     let dim = theme::dim();
-    let accent = theme::accent();
     let q = d.question();
     let st = d.state();
-    let mut out: Vec<Line<'static>> = Vec::new();
-    if d.multi_question() {
-        out.push(nav_bar(d, width, unicode));
+    let head = if d.multi_question() {
+        vec![nav_bar(d, width, unicode)]
     } else {
-        out.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(
-                format!(
-                    "{} {}",
-                    if unicode { "☐" } else { "[ ]" },
-                    truncate_with_ellipsis(&q.header, 12)
+        vec![
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "{} {}",
+                        if unicode { "☐" } else { "[ ]" },
+                        truncate_with_ellipsis(&q.header, 12)
+                    ),
+                    dim,
                 ),
-                dim,
-            ),
-        ]));
-        out.push(Line::styled(
-            format!("╰{}╯", "─".repeat(sep_w.saturating_sub(2))),
-            dim,
-        ));
-    }
-    out.push(Line::styled(q.question.clone(), accent));
-    out.push(Line::default());
-    let real = q.options.len();
-    let mut options: Vec<Line<'static>> = Vec::new();
-    for idx in 0..real + 2 {
-        let selected = idx == st.selected;
-        let mut text = String::new();
-        text.push_str(match (selected, unicode) {
-            (false, _) => "  ",
-            (true, true) => "❯ ",
-            (true, false) => "> ",
-        });
-        text.push_str(&format!("{}. ", idx + 1));
-        if q.multi && idx < real + 1 {
-            let on = if idx < real {
-                st.checked[idx]
-            } else {
-                !st.other.is_empty()
-            };
-            text.push_str(match (on, unicode) {
-                (false, _) => "[ ] ",
-                (true, true) => "[✔] ",
-                (true, false) => "[x] ",
-            });
-        }
-        if idx == real {
-            text.push_str(if st.other.is_empty() {
-                l10n::question_own_answer()
-            } else {
-                &st.other
-            });
-            if selected {
-                text.push(if unicode { '▏' } else { '_' });
-            }
-        } else if idx == real + 1 {
-            text.push_str(l10n::question_chat());
-        } else {
-            text.push_str(&q.options[idx].label);
-        }
-        let style = if selected { accent } else { Style::default() };
-        options.push(Line::styled(text, style));
-        if idx < real && !q.options[idx].description.is_empty() {
-            let indent = if q.multi { 2 } else { 5 };
-            let desc = truncate_with_ellipsis(&q.options[idx].description, MAX_DESC_PREVIEW);
-            options.push(Line::from(vec![
-                Span::raw(" ".repeat(indent)),
-                Span::styled(desc, dim),
-            ]));
-        }
-    }
+            ]),
+            Line::styled(format!("╰{}╯", "─".repeat(width.saturating_sub(2))), dim),
+        ]
+    };
+    let question = wrap_rows(&q.question, text_width)
+        .into_iter()
+        .map(|row| Line::styled(row, theme::accent()))
+        .collect();
     let has_preview = d.has_preview();
+    let mut options = option_blocks(d, text_width, unicode);
+    let mut preview = Vec::new();
+    let mut left_col = 0;
     if has_preview {
-        let max_left = options.iter().map(line_width).max().unwrap_or(0);
-        let left_col = (max_left + 2).max(34);
+        let widest = option_blocks(d, usize::MAX, unicode)
+            .iter()
+            .flatten()
+            .map(line_width)
+            .max()
+            .unwrap_or(0);
+        let roomy = width.saturating_sub(PREVIEW_EDGES + ROOMY_PREVIEW);
+        left_col = (widest + 2).min(roomy).max(NARROWEST_OPTIONS);
+        options = option_blocks(d, text_width.min(left_col - 2), unicode);
         let inner = if width > left_col + 6 {
-            width - left_col - 4
+            width - left_col - PREVIEW_EDGES
         } else {
             40
         };
-        let right = preview_box(d, &q.options[st.selected].preview, inner);
-        out.extend(beside(options, right, left_col));
-    } else {
-        out.extend(options);
+        preview = preview_box(d, &q.options[st.selected].preview, inner);
     }
-    out.push(Line::styled("─".repeat(sep_w), dim));
     let hint = if has_preview && st.editing_note {
         l10n::question_keys_editor()
     } else if d.on_other() {
@@ -416,8 +603,24 @@ pub fn ask_lines(d: &AskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> 
     } else {
         l10n::question_keys()
     };
-    out.push(Line::styled(hint, dim));
-    out
+    let mut foot = vec![Line::styled("─".repeat(width), dim)];
+    foot.extend(
+        wrap_rows(hint, text_width)
+            .into_iter()
+            .map(|row| Line::styled(row, dim)),
+    );
+    let parts = AskParts {
+        head,
+        question,
+        options,
+        selected: st.selected,
+        selected_tail: d.on_other(),
+        preview,
+        preview_tail: st.editing_note,
+        left_col,
+        foot,
+    };
+    parts.within(text_width, (rows as usize).saturating_sub(1).max(1))
 }
 
 fn truncate_with_ellipsis(text: &str, max: usize) -> String {

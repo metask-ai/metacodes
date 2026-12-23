@@ -2,7 +2,6 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use unicode_width::UnicodeWidthChar;
-use unicode_width::UnicodeWidthStr;
 
 use crate::kernel::UiRequest;
 use crate::kernel::UiResponse;
@@ -10,6 +9,7 @@ use crate::kernel::event::ASK_CHAT_SENTINEL;
 use crate::kernel::event::AskQuestion;
 use crate::kernel::event::PermissionChoice;
 use crate::kernel::event::PermissionRequest;
+use crate::text::rows::wrap_rows;
 
 pub const MAX_FOLDED_ARG_LINES: usize = 10;
 const WIDEST_CONTENT: usize = 64;
@@ -171,23 +171,8 @@ pub fn content_width(cols: u16) -> usize {
 
 pub fn answer_rows(label: &str, width: usize) -> Vec<String> {
     let room = width.saturating_sub(ANSWER_INDENT).max(1);
-    let mut rows: Vec<String> = vec![String::new()];
-    let mut used = 0;
-    for word in label.split(' ').filter(|w| !w.is_empty()) {
-        for (p, piece) in wrap_hard(word, room).into_iter().enumerate() {
-            let w = piece.width();
-            if used > 0 && (p > 0 || used + 1 + w > room) {
-                rows.push(String::new());
-                used = 0;
-            } else if used > 0 {
-                rows.last_mut().unwrap().push(' ');
-                used += 1;
-            }
-            rows.last_mut().unwrap().push_str(&piece);
-            used += w;
-        }
-    }
-    rows
+    let words: Vec<&str> = label.split(' ').filter(|w| !w.is_empty()).collect();
+    wrap_rows(&words.join(" "), room)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
