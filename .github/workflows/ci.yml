@@ -1279,7 +1279,7 @@ jobs:
         if: env.TUI_RS != 'false' && env.FAST_PATH != 'true' && matrix.os != 'Windows'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: dcf1a92c1cd2fe815bf3ae9f946f6e16010ee198
+          ref: 16ad0fbbc191b906e238b2e043e628ab26a7caf5
           path: .bundle-tools
           persist-credentials: false
           sparse-checkout-cone-mode: false
