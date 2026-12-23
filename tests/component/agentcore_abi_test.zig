@@ -30039,6 +30039,78 @@ test "L2 symbol tools: CodeMap and FindSymbol reach the Session's language-serve
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "no language server is registered for this file type") != null);
 }
 
+fn sessionToolResult(arena: std.mem.Allocator, server: *harness.MockServer, id: []const u8) ![]const u8 {
+    var index: usize = 0;
+    while (index < server.requestCount()) : (index += 1) {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, try requestBody(server, index), .{});
+        const messages = parsed.object.get("messages") orelse continue;
+        for (messages.array.items) |message| {
+            const content = message.object.get("content") orelse continue;
+            if (content != .array) continue;
+            for (content.array.items) |block| {
+                if (block != .object) continue;
+                const kind = block.object.get("type") orelse continue;
+                if (!std.mem.eql(u8, kind.string, "tool_result")) continue;
+                const tool_use_id = block.object.get("tool_use_id") orelse continue;
+                if (!std.mem.eql(u8, tool_use_id.string, id)) continue;
+                return std.json.Stringify.valueAlloc(arena, block.object.get("content") orelse .null, .{});
+            }
+        }
+    }
+    return error.MissingToolResult;
+}
+
+test "L2 symbol tools: CodeMap and FindSymbol in a Session whose host runs in another directory read and scan the Session's workspace, never the host's directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ fixture.settings.root, "inside.qqq" }), .data = "InsideOnlyNeedle\n" });
+    var host_dir = std.testing.tmpDir(.{});
+    defer host_dir.cleanup();
+    var host_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const host_cwd = try rootPath(&host_dir, &host_buf);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ host_cwd, "outside.qqq" }), .data = "OutsideOnlyNeedle\n" });
+    var previous_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const previous = try arena.dupeZ(u8, pfs.getCwd(&previous_buf) orelse return error.NoCwd);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir((try arena.dupeZ(u8, host_cwd)).ptr));
+    defer _ = pfs.chdir(previous.ptr);
+
+    const bodies = [_][]const u8{
+        teamToolSse("map_glob", "CodeMap", "{\\\"path\\\":\\\"*.qqq\\\"}"),
+        teamToolSse("find_inside", "FindSymbol", "{\\\"name\\\":\\\"InsideOnlyNeedle\\\"}"),
+        teamToolSse("find_outside", "FindSymbol", "{\\\"name\\\":\\\"OutsideOnlyNeedle\\\"}"),
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("CodeMap"), sdk.bytesView("FindSymbol") };
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    const result = try host.run("map the workspace");
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+
+    const mapped = try sessionToolResult(arena, server, "map_glob");
+    errdefer std.debug.print("CodeMap: {s}\n", .{mapped});
+    try std.testing.expect(std.mem.indexOf(u8, mapped, "inside.qqq") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mapped, "outside.qqq") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mapped, "no files matched") == null);
+    const found_inside = try sessionToolResult(arena, server, "find_inside");
+    errdefer std.debug.print("FindSymbol inside: {s}\n", .{found_inside});
+    try std.testing.expect(std.mem.indexOf(u8, found_inside, "no language server is registered for this file type") != null);
+    const found_outside = try sessionToolResult(arena, server, "find_outside");
+    errdefer std.debug.print("FindSymbol outside: {s}\n", .{found_outside});
+    try std.testing.expect(std.mem.indexOf(u8, found_outside, "no language server is registered for this file type") == null);
+}
+
 test "L2 run policy: session_start_date puts the session's start date in the first message as the CLI does, keeps it byte for byte on a later day and tells the model the new date once" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;

@@ -154,6 +154,67 @@ pub fn openForWrite(
     };
 }
 
+pub const OpenedFile = struct {
+    identity: ?pfs.FileIdentity = null,
+    physical: ?[]u8 = null,
+
+    pub fn deinit(self: *OpenedFile, allocator: std.mem.Allocator) void {
+        if (self.physical) |path| allocator.free(path);
+        self.physical = null;
+    }
+};
+
+pub var file_identity_unavailable_for_test = false;
+
+fn fileIdentity(fd: pfs.Fd) ?pfs.FileIdentity {
+    if (builtin.is_test and file_identity_unavailable_for_test) return null;
+    return pfs.regularFileIdentity(fd) catch null;
+}
+
+fn fdPhysical(allocator: std.mem.Allocator, fd: pfs.Fd) error{OutOfMemory}!?[]u8 {
+    const buf = try allocator.alloc(u8, std.fs.max_path_bytes);
+    defer allocator.free(buf);
+    const path = pfs.fdFinalPath(fd, buf) orelse return null;
+    return try allocator.dupe(u8, path);
+}
+
+pub fn describeOpened(ctx: *const ToolContext, fd: pfs.Fd) error{OutOfMemory}!OpenedFile {
+    if (enabled(ctx)) return .{};
+    return .{ .identity = fileIdentity(fd), .physical = try fdPhysical(ctx.allocator, fd) };
+}
+
+pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: OpenedFile) anyerror!void {
+    if (enabled(ctx)) return;
+    const allocator = ctx.allocator;
+    const absolute = try absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    const physical = try resolvePhysical(allocator, absolute, true) orelse return;
+    defer allocator.free(physical);
+    const physical_z = try allocator.dupeZ(u8, physical);
+    defer allocator.free(physical_z);
+    const fd = pfs.openZ(physical_z, .{ .ACCMODE = .RDONLY }, 0) catch {
+        if (pfs.lastErrnoIs(.NOENT)) return refuse(ctx, "editing '{s}' refused: the file it read is no longer at that path.", path);
+        if (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM)) return expectSamePhysical(ctx, path, read.physical, physical);
+        return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+    };
+    defer _ = pfs.close(fd);
+    if (read.identity) |read_identity| if (fileIdentity(fd)) |target| {
+        if (read_identity.volume != target.volume or !std.mem.eql(u8, &read_identity.id, &target.id))
+            return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+        return;
+    };
+    const target_physical = try fdPhysical(allocator, fd);
+    defer if (target_physical) |target| allocator.free(target);
+    return expectSamePhysical(ctx, path, read.physical, target_physical);
+}
+
+fn expectSamePhysical(ctx: *const ToolContext, path: []const u8, read: ?[]const u8, target: ?[]const u8) error{PermissionDenied}!void {
+    const read_path = read orelse return;
+    const target_path = target orelse return;
+    if (!std.mem.eql(u8, read_path, target_path))
+        return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+}
+
 fn parentExists(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}!bool {
     const parent = std.fs.path.dirname(path) orelse return true;
     const parent_z = try allocator.dupeZ(u8, parent);
@@ -244,7 +305,11 @@ pub fn deleteBound(ctx: *const ToolContext, path: []const u8) anyerror!void {
     try pfs.unlinkPath(z.ptr);
 }
 
-fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
+    return if (ctx.cwd_abs.len != 0) ctx.cwd_abs else null;
+}
+
+pub fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.WriteError;
     return std.fs.path.resolve(allocator, &.{ cwd, path });
@@ -310,8 +375,10 @@ fn refuse(ctx: *const ToolContext, comptime fmt: []const u8, path: []const u8) e
 
 pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uint, mkdir_parents: bool) anyerror!pfs.Fd {
     if (!enabled(ctx)) {
-        if (mkdir_parents) try @import("metacodes-base").util.fs.mkdirParentsOf(path);
-        return pfs.openZ(path, flags, mode);
+        const absolute = try absolutePath(ctx, ctx.allocator, path);
+        defer ctx.allocator.free(absolute);
+        if (mkdir_parents) try @import("metacodes-base").util.fs.mkdirParentsOf(absolute);
+        return pfs.openZ(absolute, flags, mode);
     }
     if (comptime !protocol.supported) return error.SandboxUnavailable;
     const allocator = ctx.allocator;
@@ -498,14 +565,22 @@ fn shellQuote(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
 
 /// Staleness checks must use the same confined open path as the mutation.
 pub fn statPath(ctx: *const ToolContext, path: []const u8) !read_state.StatInfo {
-    if (!enabled(ctx)) return read_state.statPath(path);
+    if (!enabled(ctx)) {
+        const absolute = try absolutePath(ctx, ctx.allocator, path);
+        defer ctx.allocator.free(absolute);
+        return read_state.statPath(absolute);
+    }
     const fd = try open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false);
     defer _ = pfs.close(fd);
     return read_state.statFd(fd);
 }
 
 pub fn hashFileContent(ctx: *const ToolContext, path: []const u8) !u64 {
-    if (!enabled(ctx)) return read_state.hashFileContent(path);
+    if (!enabled(ctx)) {
+        const absolute = try absolutePath(ctx, ctx.allocator, path);
+        defer ctx.allocator.free(absolute);
+        return read_state.hashFileContent(absolute);
+    }
     const fd = try open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false);
     defer _ = pfs.close(fd);
     var hash = std.hash.Wyhash.init(0);
@@ -1031,4 +1106,252 @@ test "native filesystem sandbox: unsupported hosts refuse explicit sandbox setti
     try std.testing.expectError(error.SandboxUnavailable, open(&ctx, "unreachable", .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true));
     const argv = [_]?[*:0]const u8{ "unreachable", null };
     try std.testing.expectError(error.SandboxUnavailable, wrapArgv(&ctx, &argv));
+}
+
+const ElsewhereFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root: []const u8 = "",
+    rs: read_state.ReadState,
+    ctx: ToolContext,
+
+    fn init(self: *ElsewhereFixture) !void {
+        const allocator = std.testing.allocator;
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .rs = read_state.ReadState.init(allocator), .ctx = ToolContext.simple(allocator) };
+        self.root = self.root_buf[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buf)];
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const process_dir = pfs.getCwd(&cwd_buf) orelse return error.SkipZigTest;
+        try std.testing.expect(!std.mem.eql(u8, process_dir, self.root));
+        self.ctx.cwd_abs = self.root;
+        self.ctx.resolve_relative_paths = false;
+        self.ctx.read_state = &self.rs;
+    }
+
+    fn deinit(self: *ElsewhereFixture) void {
+        self.rs.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn create(self: *ElsewhereFixture, comptime suffix: []const u8, data: []const u8) ![]u8 {
+        const allocator = std.testing.allocator;
+        const name = try std.fmt.allocPrint(allocator, "only-in-cwd-abs-{s}" ++ suffix, .{std.fs.path.basename(self.root)});
+        errdefer allocator.free(name);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = data });
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const in_process_dir = try std.fs.path.joinZ(allocator, &.{ pfs.getCwd(&cwd_buf).?, name });
+        defer allocator.free(in_process_dir);
+        try std.testing.expect(!pfs.exists(in_process_dir.ptr));
+        return name;
+    }
+
+    fn target(self: *const ElsewhereFixture, name: []const u8) ![]u8 {
+        return std.fs.path.join(std.testing.allocator, &.{ self.root, name });
+    }
+};
+
+fn runTool(comptime tool: type, ctx: *const ToolContext, args: anytype) ![]u8 {
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, args, .{});
+    defer std.testing.allocator.free(json);
+    return tool.execute(ctx, json);
+}
+
+test "unsandboxed Write checks that a relative path in cwd_abs was read before it overwrites it" {
+    var fixture: ElsewhereFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const name = try fixture.create(".txt", "original\n");
+    defer std.testing.allocator.free(name);
+    const target = try fixture.target(name);
+    defer std.testing.allocator.free(target);
+    try std.testing.expectError(error.NotRead, runTool(@import("../tools/write.zig"), &fixture.ctx, .{ .file_path = name, .content = "overwritten\n" }));
+    try TestFixture.expectBytes(target, "original\n");
+}
+
+test "unsandboxed Read and Edit read and write a relative path in cwd_abs" {
+    var fixture: ElsewhereFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const name = try fixture.create(".txt", "original\n");
+    defer std.testing.allocator.free(name);
+    const target = try fixture.target(name);
+    defer std.testing.allocator.free(target);
+    const read = try runTool(@import("../tools/read.zig"), &fixture.ctx, .{ .file_path = name });
+    defer std.testing.allocator.free(read);
+    try std.testing.expect(std.mem.indexOf(u8, read, "original") != null);
+    const edited = try runTool(@import("../tools/edit.zig"), &fixture.ctx, .{ .file_path = name, .old_string = "original", .new_string = "edited" });
+    defer std.testing.allocator.free(edited);
+    try TestFixture.expectBytes(target, "edited\n");
+}
+
+test "unsandboxed ApplyPatch reads and writes a relative path in cwd_abs" {
+    var fixture: ElsewhereFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const name = try fixture.create(".txt", "original\n");
+    defer std.testing.allocator.free(name);
+    const target = try fixture.target(name);
+    defer std.testing.allocator.free(target);
+    const patch = try std.fmt.allocPrint(std.testing.allocator, "*** Begin Patch\n*** Update File: {s}\n@@\n-original\n+patched\n*** End Patch\n", .{name});
+    defer std.testing.allocator.free(patch);
+    const patched = try runTool(@import("../tools/apply_patch.zig"), &fixture.ctx, .{ .patch = patch });
+    defer std.testing.allocator.free(patched);
+    try TestFixture.expectBytes(target, "patched\n");
+}
+
+test "unsandboxed NotebookEdit reads and writes a relative path in cwd_abs" {
+    var fixture: ElsewhereFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const name = try fixture.create(".ipynb", "{\"cells\":[{\"id\":\"one\",\"cell_type\":\"code\",\"source\":\"old\"}],\"metadata\":{}}");
+    defer std.testing.allocator.free(name);
+    const target = try fixture.target(name);
+    defer std.testing.allocator.free(target);
+    const notebook = try runTool(@import("../tools/notebook_edit.zig"), &fixture.ctx, .{ .notebook_path = name, .cell_id = "one", .new_source = "new" });
+    defer std.testing.allocator.free(notebook);
+    try std.testing.expect(std.mem.indexOf(u8, notebook, "\"success\":true") != null);
+    const fd = try pfs.openZ(target, .{ .ACCMODE = .RDONLY }, 0);
+    defer _ = pfs.close(fd);
+    const bytes = try @import("metacodes-guard").tools.common.readAllFromFdCapped(fd, std.testing.allocator, 4096);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"new\"") != null);
+}
+
+test "unsandboxed Glob lists cwd_abs, not the process directory" {
+    var fixture: ElsewhereFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const name = try fixture.create(".txt", "original\n");
+    defer std.testing.allocator.free(name);
+    const listed = try runTool(@import("../tools/glob.zig"), &fixture.ctx, .{ .pattern = name });
+    defer std.testing.allocator.free(listed);
+    errdefer std.debug.print("Glob: {s}\n", .{listed});
+    try std.testing.expect(std.mem.indexOf(u8, listed, name) != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "zig-cache") == null);
+}
+
+test "unsandboxed Grep searches cwd_abs, not the process directory" {
+    var fixture: ElsewhereFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const token = std.fs.path.basename(fixture.root);
+    const name = try fixture.create(".txt", token);
+    defer std.testing.allocator.free(name);
+    const found = try runTool(@import("../tools/grep.zig"), &fixture.ctx, .{ .pattern = token, .output_mode = "files_with_matches" });
+    defer std.testing.allocator.free(found);
+    errdefer std.debug.print("Grep: {s}\n", .{found});
+    try std.testing.expect(std.mem.indexOf(u8, found, name) != null);
+    try std.testing.expect(std.mem.indexOf(u8, found, "zig-cache") == null);
+}
+
+const IdentityFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    root: []const u8 = "",
+    detail: ?[]const u8 = null,
+    ctx: ToolContext,
+
+    fn init(self: *IdentityFixture) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .ctx = ToolContext.simple(std.testing.allocator) };
+        errdefer self.tmp.cleanup();
+        self.root = self.root_buf[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buf)];
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "read.txt", .data = "read\n" });
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "write.txt", .data = "write\n" });
+        self.ctx.cwd_abs = self.root;
+        self.ctx.error_detail = &self.detail;
+    }
+
+    fn deinit(self: *IdentityFixture) void {
+        self.clearDetail();
+        file_identity_unavailable_for_test = false;
+        self.tmp.cleanup();
+    }
+
+    fn clearDetail(self: *IdentityFixture) void {
+        if (self.detail) |text| std.testing.allocator.free(text);
+        self.detail = null;
+    }
+
+    fn opened(self: *IdentityFixture, name: []const u8) !OpenedFile {
+        const path = try std.fs.path.join(std.testing.allocator, &.{ self.root, name });
+        defer std.testing.allocator.free(path);
+        const fd = try pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0);
+        defer _ = pfs.close(fd);
+        return describeOpened(&self.ctx, fd);
+    }
+
+    fn expectRefused(self: *IdentityFixture, name: []const u8, read: OpenedFile, reason: []const u8) !void {
+        self.clearDetail();
+        try std.testing.expectError(error.PermissionDenied, expectSameFile(&self.ctx, name, read));
+        try std.testing.expect(std.mem.indexOf(u8, self.detail.?, reason) != null);
+    }
+};
+
+test "Edit refuses to write a file whose identity differs from the one it read" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    try std.testing.expect(read.identity != null);
+    try expectSameFile(&fixture.ctx, "read.txt", read);
+    try fixture.expectRefused("write.txt", read, "is not the file it read");
+    const write_path = try std.fs.path.join(std.testing.allocator, &.{ fixture.root, "write.txt" });
+    defer std.testing.allocator.free(write_path);
+    try TestFixture.expectBytes(write_path, "write\n");
+}
+
+test "Edit compares physical paths when no file identity is available and allows the write when neither is known" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    file_identity_unavailable_for_test = true;
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    try std.testing.expect(read.identity == null);
+    if (read.physical == null) return error.SkipZigTest;
+    try expectSameFile(&fixture.ctx, "read.txt", read);
+    try fixture.expectRefused("write.txt", read, "is not the file it read");
+    try expectSameFile(&fixture.ctx, "write.txt", .{});
+}
+
+test "Edit edits a file on a volume without file identities" {
+    const allocator = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    file_identity_unavailable_for_test = true;
+    var rs = read_state.ReadState.init(allocator);
+    defer rs.deinit();
+    fixture.ctx.read_state = &rs;
+    const read = try @import("../tools/read.zig").execute(&fixture.ctx, "{\"file_path\":\"read.txt\"}");
+    defer allocator.free(read);
+    const edited = try @import("../tools/edit.zig").execute(&fixture.ctx, "{\"file_path\":\"read.txt\",\"old_string\":\"read\",\"new_string\":\"edited\"}");
+    defer allocator.free(edited);
+    const target = try std.fs.path.join(allocator, &.{ fixture.root, "read.txt" });
+    defer allocator.free(target);
+    try TestFixture.expectBytes(target, "edited\n");
+}
+
+test "Edit refuses when the file it read is gone but not when it can no longer read the file" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    try fixture.tmp.dir.deleteFile(std.testing.io, "read.txt");
+    try fixture.expectRefused("read.txt", read, "is no longer at that path");
+
+    if (builtin.os.tag == .windows) return;
+    var writable = try fixture.opened("write.txt");
+    defer writable.deinit(std.testing.allocator);
+    const write_path = try std.fs.path.joinZ(std.testing.allocator, &.{ fixture.root, "write.txt" });
+    defer std.testing.allocator.free(write_path);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(write_path.ptr, 0o200));
+    defer _ = pfs.chmod(write_path.ptr, 0o644);
+    if (pfs.openZ(write_path, .{ .ACCMODE = .RDONLY }, 0)) |fd| {
+        pfs.close(fd);
+        return error.SkipZigTest;
+    } else |_| {}
+    try expectSameFile(&fixture.ctx, "write.txt", writable);
+    try fixture.expectRefused("read.txt", writable, "is no longer at that path");
 }
