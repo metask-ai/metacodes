@@ -187,6 +187,7 @@ fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow
 }
 
 const ReleaseInstall = struct { step: *std.Build.Step, debug_file: ?std.Build.LazyPath };
+const windows_main_stack_bytes = 16 * 1024 * 1024;
 const ReleaseExecutable = struct { module: *std.Build.Module, exe: *std.Build.Step.Compile, install: ReleaseInstall, stripped: bool };
 
 fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, release_symbols: bool, objcopy_tool: []const u8, cli: bool, tui_lib: ?[]const u8) ReleaseExecutable {
@@ -227,6 +228,7 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
     const exe = b.addExecutable(.{ .name = name, .root_module = mod });
     if (cli) {
         exe.rdynamic = false;
+        if (target.result.os.tag == .windows) exe.stack_size = windows_main_stack_bytes;
     }
     const install: ReleaseInstall = if (release_symbols) blk: {
         if (target.result.os.tag != .linux)
