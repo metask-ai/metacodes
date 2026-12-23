@@ -9203,6 +9203,40 @@ test "after the working root moves, an earlier host allow is not carried over wh
     try std.testing.expect(std.mem.indexOf(u8, outcome.content, "working directory changed") != null);
 }
 
+test "an ApplyPatch allowed under the old root is decided again when its target leads outside through a link under the new root" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/checkout");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    try tmp.dir.symLink(io, outside, "ws/checkout/out", .{ .is_directory = true });
+    var host = CountingHostDecision{ .answers = &.{ .allow, .ask } };
+    var pc = permission_mod.createContext(.default, a);
+    pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    pc.decision_override = .{ .ctx = @ptrCast(&host), .decideFn = CountingHostDecision.decide, .decideCallFn = CountingHostDecision.decideCall };
+    pc.ui_requester = .{ .ctx = @ptrCast(&host), .requestFn = CountingHostDecision.request };
+    var moving = MovingRoot{ .root = ws };
+    const input = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: out/patched.txt\n+planted\n*** End Patch\n" }, .{});
+    defer a.free(input);
+    var slots: [1]tool_exec_mod.Slot = undefined;
+    const admitted = try runAfterRootMove(a, &pc, &moving, checkout, &.{.{ .name = "ApplyPatch", .input = input }}, &slots);
+    defer for (slots[0..admitted]) |*slot| slot.deinit(a);
+    try std.testing.expect(slots[0].is_error);
+    try std.testing.expectEqual(@as(usize, 2), host.calls_for_id);
+    try std.testing.expectEqual(@as(usize, 1), host.prompts);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/patched.txt", .{}));
+}
+
 test "after the working root moves, a deny rule still refuses the write in bypass mode" {
     const a = std.testing.allocator;
     const io = std.testing.io;
