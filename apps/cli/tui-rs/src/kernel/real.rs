@@ -606,6 +606,30 @@ pub fn status_name(status: u32) -> String {
     name.to_string()
 }
 
+fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
+    let what = match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => "This turn was not saved in the session",
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
+            if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
+        {
+            "This turn is saved in the session. The session's title and other details are not up to date yet"
+        }
+        _ => return None,
+    };
+    let reason = match error {
+        raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED => "permission denied",
+        raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_NOT_FOUND => "the session's directory is gone",
+        raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG => "the path is too long",
+        raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY => "the session's files are in use",
+        raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY => "out of memory",
+        raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT => {
+            "a newer version wrote the session's files"
+        }
+        _ => return Some(format!("{what}. The disk may be full.")),
+    };
+    Some(format!("{what}: {reason}."))
+}
+
 fn stop_reason(code: u32) -> StopReason {
     match code {
         raw::METASK_AGENTCORE_STOP_MAX_TURNS => StopReason::MaxTurns,
@@ -2002,6 +2026,11 @@ impl RealKernel {
                     {
                         bridge.note_abandoned(&buffer_text(&out));
                     }
+                }
+                if let Some(warning) =
+                    unsaved_turn(result.transcript_outcome_code, result.transcript_error_code)
+                {
+                    (bridge.sink)(KernelMsg::Warning(warning));
                 }
                 let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
                     RunEnd::stopped(
@@ -4360,6 +4389,44 @@ impl crate::route::catalog::Catalog for RealKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_that_was_not_saved_is_said_and_the_disk_is_named_where_it_may_be_full() {
+        let failed = raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED;
+        for outcome in [
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+        ] {
+            assert_eq!(unsaved_turn(outcome, 0), None);
+        }
+        for error in [
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_IO,
+        ] {
+            assert_eq!(
+                unsaved_turn(failed, error).as_deref(),
+                Some("This turn was not saved in the session. The disk may be full.")
+            );
+        }
+        assert_eq!(
+            unsaved_turn(
+                failed,
+                raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED
+            )
+            .as_deref(),
+            Some("This turn was not saved in the session: permission denied.")
+        );
+        assert_eq!(
+            unsaved_turn(
+                raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+                raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE
+            )
+            .as_deref(),
+            Some(
+                "This turn is saved in the session. The session's title and other details are not up to date yet. The disk may be full."
+            )
+        );
+    }
 
     #[test]
     fn only_a_notification_of_the_running_root_run_asks_to_follow_a_route_move() {

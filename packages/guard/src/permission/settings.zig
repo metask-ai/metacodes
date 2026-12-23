@@ -288,7 +288,7 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
     defer path_segs.deinit(alloc);
     const root_items = root_segs.items;
     const path_items = path_segs.items;
-    if (root_items.len == 0 or path_items.len < root_items.len + 3) return false;
+    if (root_items.len == 0 or path_items.len <= root_items.len) return false;
     for (root_items, path_items[0..root_items.len], 0..) |expected, got, i| {
         const matches = if (root_kind == .drive and i == 0)
             std.ascii.eqlIgnoreCase(got, expected)
@@ -296,9 +296,91 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
             segmentNames(got, expected);
         if (!matches) return false;
     }
-    if (!segmentNames(path_items[root_items.len], "projects")) return false;
+    const below = path_items[root_items.len..];
+    if (isSessionStoreEntry(alloc, below[0])) return true;
+    if (below.len >= 2 and segmentNames(below[0], "projects") and segmentNames(below[1], ".migration-probe")) return true;
+    if (below.len >= 4 and segmentNames(below[0], "agentcore") and segmentNames(below[1], "sessions"))
+        return isSessionDirName(below[2]) and isEngineSessionEntry(alloc, below[3]);
+    if (below.len < 3 or !segmentNames(below[0], "projects")) return false;
     const leaf = path_items[path_items.len - 1];
-    return segmentNames(leaf, "meta.json") or segmentNames(leaf, "session.lock");
+    for ([_][]const u8{ "meta.json", "session.lock", "handoff.request", "handoff.reply", "copy.incomplete" }) |name| {
+        if (segmentNames(leaf, name)) return true;
+    }
+    return below.len >= 4 and isSessionDirName(below[2]) and isEngineSessionEntry(alloc, below[3]);
+}
+
+fn isSessionStoreEntry(alloc: std.mem.Allocator, segment: []const u8) bool {
+    if (segmentNames(segment, ".deleted-sessions") or segmentNames(segment, ".migration.lock")) return true;
+    const name = foldedName(alloc, segment) catch return true;
+    defer alloc.free(name);
+    const rest = std.mem.cutPrefix(u8, name, ".migration-state") orelse return false;
+    return rest.len == 0 or rest[0] == '.';
+}
+
+fn foldedName(alloc: std.mem.Allocator, segment: []const u8) error{OutOfMemory}![]u8 {
+    const folded = try path_fold.keyAlloc(alloc, openedName(segment));
+    defer alloc.free(folded);
+    return std.ascii.allocLowerString(alloc, folded);
+}
+
+const ENGINE_SESSION_FILES = [_][]const u8{
+    "transcript.jsonl",
+    "meta.json",
+    "session.lock",
+    "handoff.request",
+    "handoff.reply",
+    "copy.incomplete",
+    "tool-observations.lock",
+    "agentcore.checkpoint",
+    "goal.json",
+    "goal.anchor",
+    "spans.jsonl",
+    "ui_requests.json",
+    "suspend.json",
+    "runtime-selection.json",
+    "idempotency.jsonl",
+    "harnessmm.jsonl",
+};
+
+const SESSION_DIR_NAME_BYTES = 24;
+const RECEIPT_DIGEST_BYTES = 64;
+
+fn isSessionDirName(segment: []const u8) bool {
+    const name = openedName(segment);
+    return name.len == SESSION_DIR_NAME_BYTES and isHex(name);
+}
+
+fn isEngineSessionEntry(alloc: std.mem.Allocator, segment: []const u8) bool {
+    if (segmentNames(segment, "tool-results")) return true;
+    const name = foldedName(alloc, segment) catch return true;
+    defer alloc.free(name);
+    for (ENGINE_SESSION_FILES) |file| {
+        const rest = std.mem.cutPrefix(u8, name, file) orelse continue;
+        if (rest.len == 0 or rest[0] == '.') return true;
+    }
+    return std.mem.startsWith(u8, name, ".migrating-") or isObservationJournal(name) or isRuleReceipt(name);
+}
+
+fn isObservationJournal(name: []const u8) bool {
+    const rest = std.mem.cutPrefix(u8, name, "tool-observations.") orelse return false;
+    if (std.mem.eql(u8, rest, "jsonl") or std.mem.startsWith(u8, rest, "jsonl.")) return true;
+    const part = std.mem.cutSuffix(u8, rest, ".jsonl") orelse return false;
+    if (std.mem.endsWith(u8, part, ".moved")) return true;
+    if (part.len == 0) return false;
+    for (part) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+fn isRuleReceipt(name: []const u8) bool {
+    const stem = std.mem.cutSuffix(u8, name, ".json") orelse std.mem.cutSuffix(u8, name, ".tmp") orelse return false;
+    if (stem.len <= RECEIPT_DIGEST_BYTES + 1) return false;
+    const digest_at = stem.len - RECEIPT_DIGEST_BYTES;
+    return stem[digest_at - 1] == '-' and isHex(stem[digest_at..]);
+}
+
+fn isHex(bytes: []const u8) bool {
+    for (bytes) |byte| if (!std.ascii.isHex(byte)) return false;
+    return true;
 }
 
 const SessionPathRootKind = enum { relative, posix, drive, unc, volume, device };
@@ -402,9 +484,12 @@ fn segmentNames(segment: []const u8, name: []const u8) bool {
 }
 
 fn openedNameMatches(segment: []const u8, name: []const u8) bool {
+    return path_fold.namesMayMatch(openedName(segment), name);
+}
+
+fn openedName(segment: []const u8) []const u8 {
     const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
-    const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
-    return path_fold.namesMayMatch(opened, name);
+    return std.mem.trimEnd(u8, segment[0..stream_start], ". ");
 }
 
 // ============================================================================
@@ -835,6 +920,8 @@ test "isProtectedSessionPath protects meta.json and session.lock under sessions_
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("/shared/sessions/", "/shared/sessions/projects/abcd/meta.json"));
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/session.lock"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/handoff.request"));
+    try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/abcd/0001/handoff.reply"));
     try testing.expect(isProtectedSessionPath("/shared/sessions", "/shared/sessions/tmp/../projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "c:/shared/sessions/PROJECTS/abcd/0001/META.JSON"));
     try testing.expect(isProtectedSessionPath("C:\\shared\\sessions", "\\\\?\\C:\\shared\\sessions\\projects\\abcd\\0001\\session.lock.:$DATA"));
@@ -849,11 +936,143 @@ test "isProtectedSessionPath protects meta.json and session.lock under sessions_
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/session.lock"));
 }
 
+test "isProtectedSessionPath protects every file the engine keeps in a session directory and nothing that only looks like one" {
+    const digest = "0123456789abcdef" ** 4;
+    const engine = [_][]const u8{
+        "transcript.jsonl",
+        "transcript.jsonl.lock",
+        "transcript.jsonl.tmp",
+        "transcript.jsonl.corrupt",
+        "transcript.jsonl.repair.tmp",
+        "meta.json.tmp",
+        "meta.json.corrupt",
+        "tool-observations.jsonl",
+        "tool-observations.7.jsonl",
+        "tool-observations.000001.jsonl",
+        "tool-observations.1234567.jsonl",
+        "TOOL-OBSERVATIONS.000001.JSONL",
+        "tool-observations.0123456789abcdef01234567.moved.jsonl",
+        "tool-observations.lock",
+        "tool-observations.lock.0123456789abcdef01234567.0",
+        "agentcore.checkpoint",
+        "agentcore.checkpoint.lck",
+        "agentcore.checkpoint.messages.1",
+        "agentcore.checkpoint.superseded-0123456789abcdef",
+        "goal.json",
+        "goal.json.tmp",
+        "goal.anchor",
+        "spans.jsonl",
+        "ui_requests.json",
+        "suspend.json",
+        "runtime-selection.json",
+        "runtime-selection.json.lock",
+        "idempotency.jsonl",
+        "harnessmm.jsonl",
+        "rule-candidate-" ++ digest ++ ".json",
+        "rule-stage-receipt-" ++ digest ++ ".json",
+        ".migrating-file-12-3.tmp",
+        "tool-results",
+        "tool-results/sha256/" ++ digest ++ ".blob",
+        "tool-results/spool/a/b/c",
+        "TRANSCRIPT.JSONL",
+        "tran\u{17F}cript.json\u{200C}l",
+        "Tool-Observations.42.JSONL",
+        "Tool-Re\u{17F}ults/note.txt",
+        "goal.anchor.:$DATA",
+        "goal.json. ",
+        "sub/../transcript.jsonl",
+    };
+    const others = [_][]const u8{
+        "tool-observations.txt",
+        "tool-observations.notes.jsonl",
+        "tool-observations.abc.jsonl",
+        "tool-observations.00000a.jsonl",
+        "tool-observations..jsonl",
+        "tool-observations",
+        "transcript.json",
+        "transcript.jsonlines",
+        "my-transcript.jsonl",
+        "goal.md",
+        "goals.json",
+        "tool-results.txt",
+        "tool-results-old/x",
+        "rule-candidate-0123.json",
+        "notes/transcript.jsonl",
+        "notes/tool-results/x",
+        "notes.md",
+    };
+    var buf: [512]u8 = undefined;
+    for ([_][]const u8{ "0123456789abcdef01234567", "0123456789ABCDEF01234567" }) |session| {
+        for (engine) |name| {
+            errdefer std.debug.print("not protected: {s}\n", .{name});
+            try testing.expect(isProtectedSessionPath("/shared/sessions", try std.fmt.bufPrint(&buf, "/shared/sessions/projects/abcd/{s}/{s}", .{ session, name })));
+        }
+        for (others) |name| {
+            errdefer std.debug.print("protected: {s}\n", .{name});
+            try testing.expect(!isProtectedSessionPath("/shared/sessions", try std.fmt.bufPrint(&buf, "/shared/sessions/projects/abcd/{s}/{s}", .{ session, name })));
+        }
+    }
+    for ([_][]const u8{
+        "/shared/sessions/projects/abcd/memory/transcript.jsonl",
+        "/shared/sessions/projects/abcd/memory/goal.json",
+        "/shared/sessions/projects/abcd/memory/tool-results/note.md",
+        "/shared/sessions/projects/abcd/project-rules/goal.json",
+        "/shared/sessions/projects/abcd/0123456789abcdef01234567",
+        "/shared/sessions/other/abcd/0123456789abcdef01234567/transcript.jsonl",
+        "/repo/projects/abcd/0123456789abcdef01234567/transcript.jsonl",
+        "/repo/transcript.jsonl",
+        "/repo/tool-results/x",
+    }) |path| {
+        errdefer std.debug.print("protected: {s}\n", .{path});
+        try testing.expect(!isProtectedSessionPath("/shared/sessions", path));
+    }
+}
+
+test "isProtectedSessionPath covers the records beside the sessions and the earlier place of a session's files" {
+    for ([_][]const u8{
+        "/state/.migration-state",
+        "/state/.Migration-State.12-3.tmp",
+        "/state/.migration.lock",
+        "/state/projects/.migration-probe",
+        "/state/Projects/.Migration-Probe/x",
+        "/state/.deleted-sessions",
+        "/state/.deleted-sessions/0123456789abcdef01234567",
+        "/state/.DELETED-SESSIONS/0123456789abcdef01234567.tmp",
+        "/state/agentcore/sessions/0123456789abcdef01234567/tool-observations.jsonl",
+        "/state/agentcore/sessions/0123456789abcdef01234567/tool-observations.0123456789abcdef01234567.moved.jsonl",
+        "/state/agentcore/sessions/0123456789abcdef01234567/tool-results/sha256/a.blob",
+        "/state/projects/abcd/0123456789abcdef01234567/transcript.jsonl",
+    }) |path| {
+        errdefer std.debug.print("not protected: {s}\n", .{path});
+        try testing.expect(isProtectedSessionPath("/state", path));
+        try testing.expect(!isProtectedSessionPath("/elsewhere", path));
+    }
+    for ([_][]const u8{
+        "/state",
+        "/state/.migration-states",
+        "/state/.migration-probe",
+        "/state/projects/.migration-probes",
+        "/state/projects/abcd/.migration-probe",
+        "/state/notes/.migration-state",
+        "/state/config.json",
+        "/state/agentcore/sessions/notes/tool-observations.jsonl",
+        "/state/agentcore/sessions/0123456789abcdef01234567/notes.md",
+        "/state/projects/abcd/memory/MEMORY.md",
+        "/state/projects/abcd/project-rules/active.json",
+    }) |path| {
+        errdefer std.debug.print("protected: {s}\n", .{path});
+        try testing.expect(!isProtectedSessionPath("/state", path));
+    }
+}
+
 test "isProtectedSessionPath compares a sessions root the way a normalization-insensitive volume does" {
     try testing.expect(isProtectedSessionPath("/data/caf\u{E9}/sessions", "/data/cafe\u{301}/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("/data/cafe\u{301}/sessions", "/data/CAF\u{C9}/Sessions/projects/abcd/0001/session.lock"));
     try testing.expect(isProtectedSessionPath("/data/\u{434}\u{43E}\u{43A}/sessions", "/data/\u{414}\u{41E}\u{41A}/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("/data/sessions", "/data/sessions/projects/abcd/0001/meta.j\u{17F}on"));
+    try testing.expect(isProtectedSessionPath("/data/caf\u{E9}/sessions", "/data/cafe\u{301}/sessions/projects/abcd/0001/HANDOFF.reque\u{17F}t"));
+    try testing.expect(isProtectedSessionPath("/data/caf\u{E9}/sessions", "/data/cafe\u{301}/sessions/projects/abcd/0001/Handoff.Reply"));
+    try testing.expect(isProtectedSessionPath("/data/sessions", "/data/Sessions/projects/abcd/0001/copy.incomplete"));
     try testing.expect(!isProtectedSessionPath("/data/cafe/sessions", "/data/caf\u{E9}x/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(isProtectedSessionPath("/home/\u{5F20}\u{4E09}/sessions", "/home/\u{5F20}\u{4E09}/sessions/projects/abcd/0001/meta.json"));
     try testing.expect(!isProtectedSessionPath("/home/\u{5F20}\u{4E09}/sessions", "/home/\u{674E}\u{56DB}/sessions/projects/abcd/0001/meta.json"));

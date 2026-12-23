@@ -525,7 +525,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         for (plans.items) |pl| {
             for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
                 const path = touched orelse continue;
-                if (decision_mod.isProtectedSessionTarget(arena, pctx.sessions_root_abs, path)) {
+                const roots: decision_mod.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
+                if (roots.protects(arena, path)) {
                     setDetail(ctx, allocator, "apply_patch denied: '{s}' is protected session metadata.", .{path});
                     return error.PermissionDenied;
                 }
@@ -1474,4 +1475,93 @@ test "execute: ApplyPatch denies edits and moves touching session meta.json or s
     const updated = try readWhole(a, work_meta);
     defer a.free(updated);
     try testing.expectEqualStrings("AFTER\n", updated);
+}
+
+test "execute: ApplyPatch leaves every file the engine keeps in a session directory alone, edited, added, deleted or moved over" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const session = "sessions/projects/abcd/0123456789abcdef01234567";
+    const engine = [_][]const u8{ "transcript.jsonl", "tool-observations.jsonl", "tool-observations.000001.jsonl", "tool-observations.r.moved.jsonl", "tool-observations.lock", "agentcore.checkpoint", "goal.json", "goal.anchor", "spans.jsonl", "tool-results/sha256/kept.blob" };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, session ++ "/tool-results/sha256");
+    try tmp.dir.createDirPath(testing.io, "work");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "work/mine.txt", .data = "BEFORE\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const mine = try std.fs.path.join(a, &.{ root, "work", "mine.txt" });
+    defer a.free(mine);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.permission_ctx = &pctx;
+
+    inline for (engine) |name| {
+        const path = try std.fs.path.join(a, &.{ root, session, name });
+        defer a.free(path);
+        const added = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}\n+tampered\n*** End Patch\n", .{path});
+        defer a.free(added);
+        try expectSessionPatchDenied(&ctx, added);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, session ++ "/" ++ name, .{}));
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = session ++ "/" ++ name, .data = "kept\n" });
+        for ([_][]u8{
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-kept\n+tampered\n*** End Patch\n", .{path}),
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Delete File: {s}\n*** End Patch\n", .{path}),
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}\n@@\n-BEFORE\n+AFTER\n*** End Patch\n", .{ mine, path }),
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}.out\n@@\n-kept\n+tampered\n*** End Patch\n", .{ path, mine }),
+        }) |patch| {
+            defer a.free(patch);
+            try expectSessionPatchDenied(&ctx, patch);
+        }
+        var kept: [16]u8 = undefined;
+        try testing.expectEqualStrings("kept\n", try tmp.dir.readFile(testing.io, session ++ "/" ++ name, &kept));
+    }
+    const near = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}/{s}/tool-observations.txt\n+mine\n*** End Patch\n", .{ root, session });
+    defer a.free(near);
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = near }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+    try tmp.dir.access(testing.io, session ++ "/tool-observations.txt", .{});
+}
+
+test "execute: ApplyPatch gives the earlier sessions root the write protection of the shared one" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const earlier = "state/projects/abcd/0123456789abcdef01234567/transcript.jsonl";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, std.fs.path.dirname(earlier).?);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = earlier, .data = "kept\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "shared" });
+    defer a.free(sessions);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    pctx.state_root_abs = state;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.permission_ctx = &pctx;
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: {s}/" ++ earlier ++ "\n@@\n-kept\n+changed\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: {s}/state/.deleted-sessions/0123456789abcdef01234567\n+x\n*** End Patch\n",
+    }) |format| {
+        const patch = try std.mem.replaceOwned(u8, a, format, "{s}", root);
+        defer a.free(patch);
+        try expectSessionPatchDenied(&ctx, patch);
+    }
+    var kept: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept\n", try tmp.dir.readFile(testing.io, earlier, &kept));
+}
+
+fn expectSessionPatchDenied(ctx: *const ToolContext, patch: []const u8) !void {
+    errdefer std.debug.print("not denied: {s}\n", .{patch});
+    const args = try std.json.Stringify.valueAlloc(testing.allocator, .{ .patch = patch }, .{});
+    defer testing.allocator.free(args);
+    try testing.expectError(error.PermissionDenied, execute(ctx, args));
 }

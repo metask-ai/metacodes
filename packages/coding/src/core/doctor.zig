@@ -28,6 +28,8 @@
 //! rewrite window it accepts; the legacy tools keep the plain hash, where a
 //! symlinked `rg` on PATH is legitimate.
 const std = @import("std");
+const SessionsOrigin = @import("metacodes-base").util.state_root.SessionsOrigin;
+const SessionsInUse = @import("session_migrate.zig").SessionsInUse;
 const pfs = @import("platform").fs;
 const platform_paths = @import("platform").paths;
 const toolchain = @import("metacodes-base").util.toolchain;
@@ -220,6 +222,8 @@ pub const Report = struct {
     checks: [5]Check,
     kg: ?KgDiagnosis = null,
     state_root: ?StateRootDiagnosis = null,
+    sessions_root: ?StateRootDiagnosis = null,
+    sessions_in_use: ?SessionsInUse = null,
     /// The System-One advisor's effective configuration; null when not diagnosed.
     jev: ?JevDiagnosis = null,
     /// `<state root>/.env`; null when not diagnosed.
@@ -729,6 +733,15 @@ pub fn writeText(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!v
         root.source orelse "-",
         root.err orelse "-",
     });
+    if (report.sessions_root) |root| try w.print("sessions_root {s} source={s} error={s}\n", .{
+        root.path orelse "unresolved",
+        root.source orelse "-",
+        root.err orelse "-",
+    });
+    if (report.sessions_in_use) |in_use| {
+        const used = in_use.describe();
+        try w.print("sessions_in_use {s} state={s} basis={s} reason={s}\n", .{ used.path orelse "-", used.state, used.basis orelse "-", used.reason orelse "-" });
+    }
     if (report.local_config) |local| {
         try w.print("local_config {s} state={s} accepted=", .{ local.path orelse "-", local.state });
         try writeNameList(w, local.accepted, ",");
@@ -862,6 +875,19 @@ pub fn writeHuman(w: *std.Io.Writer, report: *const Report, options: HumanOption
             if (no_root) warns += 1 else fails += 1;
             try w.print("  state root  {s}unresolved ({s}){s}\n", .{ style.on(if (no_root) YELLOW else RED), root.err orelse "unknown", style.off() });
         }
+    }
+    if (report.sessions_root) |root| {
+        const fell_back: ?[]const u8 = if (report.sessions_in_use) |in_use| switch (in_use) {
+            .fallback => |used| used.path,
+            else => null,
+        } else null;
+        if (fell_back != null and root.path != null) {
+            var used_buf: [std.fs.max_path_bytes]u8 = undefined;
+            try w.print("  sessions    {s}  {s}(fell back: {s} cannot be written){s}\n", .{ homeRelative(fell_back.?, options.home, &used_buf), style.on(YELLOW), homeRelative(root.path.?, options.home, &buf), style.off() });
+        } else if (root.path) |path|
+            try w.print("  sessions    {s}{s}{s}{s}\n", .{ homeRelative(path, options.home, &buf), style.on(DIM), sessionsSourceNote(root.source orelse ""), style.off() })
+        else
+            try w.print("  sessions    {s}unresolved ({s}){s}\n", .{ style.on(YELLOW), root.err orelse "unknown", style.off() });
     }
 
     // Order a reader expects: tools, then the KG pair, then the kernels.
@@ -999,6 +1025,20 @@ fn jevSourceNote(source: []const u8) []const u8 {
     return "";
 }
 
+fn sessionsSourceNote(source: []const u8) []const u8 {
+    const origin = std.meta.stringToEnum(SessionsOrigin, source) orelse return "";
+    return switch (origin) {
+        .flag => "  (from --sessions-dir)",
+        .env => "  (from METACODES_SESSIONS_DIR)",
+        .metask_home => "  (from METASK_HOME)",
+        .default_shared => "  (default)",
+        .state_flag => "  (from --state-dir)",
+        .state_env => "  (from METACODES_HOME)",
+        .state_install => "  (from the install record)",
+        .state_home => "  (the state root)",
+    };
+}
+
 fn stateSourceNote(source: []const u8) []const u8 {
     if (std.mem.eql(u8, source, "install")) return "  (from the install record)";
     if (std.mem.eql(u8, source, "flag")) return "  (from --state-dir)";
@@ -1095,6 +1135,7 @@ pub fn writeJson(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!v
     const KgJson = struct { state: []const u8, transport: []const u8, config: []const u8, hint: []const u8 };
     const StateRootJson = struct { path: ?[]const u8, source: ?[]const u8, @"error": ?[]const u8 };
     const kg: ?KgJson = if (report.kg) |d| .{ .state = d.state, .transport = d.transport, .config = d.config, .hint = d.hint } else null;
+    const sessions_root: ?StateRootJson = if (report.sessions_root) |root| .{ .path = root.path, .source = root.source, .@"error" = root.err } else null;
     const state_root: ?StateRootJson = if (report.state_root) |root| .{ .path = root.path, .source = root.source, .@"error" = root.err } else null;
     const JevJson = struct { state: []const u8, url: ?[]const u8, source: []const u8, @"error": ?[]const u8 };
     const jev: ?JevJson = if (report.jev) |d| .{ .state = d.state, .url = d.url, .source = d.source, .@"error" = d.err } else null;
@@ -1153,6 +1194,14 @@ pub fn writeJson(w: *std.Io.Writer, report: *const Report) std.Io.Writer.Error!v
     if (state_root) |value| {
         try w.writeAll(",\"state_root\":");
         try std.json.Stringify.value(value, .{}, w);
+    }
+    if (sessions_root) |value| {
+        try w.writeAll(",\"sessions_root\":");
+        try std.json.Stringify.value(value, .{}, w);
+    }
+    if (report.sessions_in_use) |in_use| {
+        try w.writeAll(",\"sessions_in_use\":");
+        try std.json.Stringify.value(in_use.describe(), .{}, w);
     }
     if (jev) |value| {
         try w.writeAll(",\"jev\":");
@@ -2322,4 +2371,48 @@ test "doctor names the automatic reinstall for a Lean kernel that is corrupt or 
         try writeCheckDetail(&env_text.writer, .{ .color = false }, &check, .fail);
         try std.testing.expect(std.mem.indexOf(u8, env_text.written(), "reinstalled") == null);
     }
+}
+
+test "doctor names the sessions directory and where it comes from, in every form of the report" {
+    const a = std.testing.allocator;
+    var report = try testInstalledReport(a);
+    defer report.deinit(a);
+    report.sessions_root = .{ .path = "/home/u/.metask/sessions", .source = @tagName(SessionsOrigin.default_shared), .err = null };
+    var human: std.Io.Writer.Allocating = .init(a);
+    defer human.deinit();
+    try writeHuman(&human.writer, &report, .{ .home = "/home/u" });
+    try std.testing.expect(std.mem.indexOf(u8, human.written(), "  sessions    ~/.metask/sessions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, human.written(), "(default)") != null);
+    var plain: std.Io.Writer.Allocating = .init(a);
+    defer plain.deinit();
+    try writeText(&plain.writer, &report);
+    try std.testing.expect(std.mem.indexOf(u8, plain.written(), "sessions_root /home/u/.metask/sessions source=default_shared error=-\n") != null);
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try writeJson(&json.writer, &report);
+    try std.testing.expect(std.mem.indexOf(u8, json.written(), "\"sessions_root\":{\"path\":\"/home/u/.metask/sessions\",\"source\":\"default_shared\",\"error\":null}") != null);
+}
+
+test "doctor names the directory sessions really go to when the shared one cannot be written, and changes no line for people otherwise" {
+    const a = std.testing.allocator;
+    var report = try testInstalledReport(a);
+    defer report.deinit(a);
+    report.sessions_root = .{ .path = "/home/u/.metask/sessions", .source = @tagName(SessionsOrigin.default_shared), .err = null };
+    for ([_]?SessionsInUse{ null, .{ .unverified = "/home/u/.metask/sessions" }, .unknown, .{ .fallback = .{ .path = "/home/u/.metacodes", .basis = .permissions } } }) |in_use| {
+        report.sessions_in_use = in_use;
+        var human: std.Io.Writer.Allocating = .init(a);
+        defer human.deinit();
+        try writeHuman(&human.writer, &report, .{ .home = "/home/u" });
+        const falls_back = in_use != null and in_use.? == .fallback;
+        try std.testing.expectEqual(falls_back, std.mem.indexOf(u8, human.written(), "  sessions    ~/.metacodes  (fell back: ~/.metask/sessions cannot be written)\n") != null);
+        try std.testing.expectEqual(!falls_back, std.mem.indexOf(u8, human.written(), "  sessions    ~/.metask/sessions  (default)\n") != null);
+    }
+    var plain: std.Io.Writer.Allocating = .init(a);
+    defer plain.deinit();
+    try writeText(&plain.writer, &report);
+    try std.testing.expect(std.mem.indexOf(u8, plain.written(), "sessions_in_use /home/u/.metacodes state=fallback basis=permissions reason=not_writable\n") != null);
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try writeJson(&json.writer, &report);
+    try std.testing.expect(std.mem.indexOf(u8, json.written(), "\"sessions_in_use\":{\"state\":\"fallback\",\"path\":\"/home/u/.metacodes\",\"basis\":\"permissions\",\"reason\":\"not_writable\"}") != null);
 }

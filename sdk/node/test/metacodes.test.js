@@ -49,14 +49,14 @@ test('a permission request exposes its optional reason, absent for other request
   assert.equal(plain.reason, undefined);
 });
 
-test('permission mode names map to their Revision 37 codes', () => {
+test('permission mode names map to their Revision 38 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 37);
+  assert.equal(metacodes.ABI_REVISION, 38);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -589,6 +589,27 @@ test('a second concurrent run on one session is refused', { skip }, async (t) =>
   const first = session.run('one');
   await assert.rejects(session.run('two'), /already active/);
   assert.equal((await first).text, 'first');
+});
+
+test('a 96-byte Transcript table has no import_progress', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  assert.equal(session._native.transcriptTableHasImportProgress(96), false);
+  assert.equal(session._native.transcriptTableHasImportProgress(103), false);
+  assert.equal(session._native.transcriptTableHasImportProgress(104), true);
+});
+
+test('directories are described in the shape of the fixture', { skip }, (t) => {
+  const tables = JSON.parse(fs.readFileSync(path.join(__dirname, '../../fixtures/agentcore-json-tables-v1.json'), 'utf8'));
+  const expected = tables.runtime_describe_directories;
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const described = runtime.describeDirectories();
+  assert.deepEqual(Object.keys(described).sort(), Object.keys(expected).sort());
+  for (const name of ['shared_sessions_root', 'metacodes_sessions_root', 'metacodes_sessions_in_use']) {
+    assert.deepEqual(Object.keys(described[name]).sort(), Object.keys(expected[name]).sort());
+  }
+  assert.ok(['some', 'none', 'unknown'].includes(described.unmoved_legacy_sessions));
 });
 
 test('each optional Session tail is read at its own end offset', { skip }, async (t) => {
@@ -1477,7 +1498,7 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
     `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
     '(async () => {',
-    "  assert.equal(metacodes.ABI_REVISION, 37);",
+    "  assert.equal(metacodes.ABI_REVISION, 38);",
     "  const provider = await startMockProvider([['text', 'hello rev 37']]);",
     '  const events = [];',
     '  try {',
@@ -1506,6 +1527,7 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     "      assert.equal(titleEvents[0].title_source, 'user');",
     "      assert.equal('usage' in titleEvents[0], false);",
     "      assert.throws(() => runtime.renameSession({ cwd: process.env.TEST_WORKSPACE, session_id: sid, custom_title: 'Conflict' }), { code: 'LOGICAL_SESSION_CONFLICT' });",
+    '      const contentId = session.describe().transcript.content_id;',
     '      session.close();',
     "      const listed = runtime.listSessions({ cwd: process.env.TEST_WORKSPACE, query: 'Node Active' });",
     '      assert.equal(listed.sessions.length, 1);',
@@ -1525,8 +1547,15 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     '      const unarchived = runtime.setArchived({ cwd: process.env.TEST_WORKSPACE, session_id: sid, archived: false });',
     '      assert.equal(unarchived.archived, false);',
     '      const migrated = runtime.migrateSessions({ source_state_dir: process.env.TEST_MIGRATE_SRC, dry_run: true });',
+    "      assert.equal(migrated.outcome, 'completed');",
     '      assert.deepEqual(migrated.migrated, []);',
     '      assert.deepEqual(migrated.failed, []);',
+    '      const named = { cwd: process.env.TEST_WORKSPACE, session_id: sid };',
+    '      const refusal = (error) => (thrown) => thrown.refusal.error === error;',
+    "      assert.throws(() => runtime.deleteSession({ ...named, expected_content_id: 'none' }), refusal('content_changed'));",
+    "      assert.throws(() => runtime.deleteSession({ ...named, expected_content_id: 'newest' }), refusal('invalid_content_id'));",
+    '      assert.deepEqual(runtime.deleteSession({ ...named, expected_content_id: contentId }), { session_id: sid, deleted: true });',
+    '      assert.equal(runtime.listSessions({ cwd: process.env.TEST_WORKSPACE }).sessions.length, 0);',
     '    } finally {',
     '      runtime.close();',
     '    }',
