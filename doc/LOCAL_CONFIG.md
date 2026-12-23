@@ -38,20 +38,43 @@ file is `.env` in it.
 
 Saved sessions (`projects/<cwd hash>/<session id>/`, including `meta.json`,
 `transcript.jsonl`, `session.lock`, `spans.jsonl`, and session `tool-results/`
-artifacts) default to the resolved state root, and can be separated from
-product configuration and credentials with `--sessions-dir <dir>` or
-`METACODES_SESSIONS_DIR=<dir>` (CLI precedence: `--sessions-dir` >
-`METACODES_SESSIONS_DIR` > resolved state root). Credentials, `.env`,
-`config.json`, MCP configuration, `models.toml`, TinyKG (`kg/`), and `memory/`
-stay under the state root.
+artifacts) are not kept in the state root by default: they go to
+`~/.metask/sessions` (`%USERPROFILE%\.metask\sessions` on Windows), which
+every install on the machine shares (see below). The precedence is
+`--sessions-dir <dir>` > `METACODES_SESSIONS_DIR=<dir>` > `METASK_HOME`
+(`$METASK_HOME/sessions`) > an explicit `--state-dir` or `METACODES_HOME`
+(sessions stay under that state root) > `~/.metask/sessions`. Credentials,
+`.env`, `config.json`, MCP configuration, `models.toml`, TinyKG (`kg/`), and
+`memory/` stay under the state root.
 
-`METACODES_CONFIG_FILE=<file>` reads and writes that file in place of
-`<state root>/config.json`. As with the other path variables, an empty value
+`METACODES_CONFIG_FILE=<file>` moves only the provider and model-selection
+part of `config.json` to that file: `providers`, `custom_providers` (what
+`metacodes providers` writes), `aliases`, the saved model selection,
+`presets`, `directory_presets` and `global_default`. Headless runs (`-p`,
+`serve`) and `metacodes providers` read and write those keys there. Everything
+else still comes from `<state root>/config.json`: `preview`, `auto_title`,
+`lean_kernel`, `mcpServers` (also where `metacodes mcp add` and `mcp remove`
+write), and every setting of the interactive terminal interface. The
+interactive interface does not follow the variable: it chooses its route from
+the `presets`, `directory_presets` and `global_default` in
+`<state root>/config.json`, so when the two files differ, an interactive
+session and a `-p` run can use different models or accounts. In particular,
+`"global_default": false` in the file the variable names does not turn off
+steps 4 to 6 of
+[Which provider and model are used](#which-provider-and-model-are-used) in the
+interactive interface; only the same setting in `<state root>/config.json`
+does. As with the other path variables, an empty value
 (`METACODES_CONFIG_FILE=`) is the same as not setting it, and
 `<state root>/config.json` is used.
 
-Side-by-side installs keep separate files. MetaWork keeps its own state
-elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
+Side-by-side installs keep separate state roots, and so separate credentials,
+`.env` and `config.json`, but they share saved sessions in
+`~/.metask/sessions`: a session started in one install shows up in `/resume`
+of another, run in the same directory. To keep an install's sessions apart, start it with
+`--sessions-dir <dir>`, or set `METACODES_SESSIONS_DIR=<dir>` or
+`METASK_HOME=<dir>` (sessions in `<dir>/sessions`) in its environment; an
+explicit `--state-dir` or `METACODES_HOME` also keeps them under that state
+root. MetaWork keeps its own state elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
 resolves the state root, and no `RuntimeSettingsV1.state_dir`, keeps its
 per-session tool-output files under `METACODES_HOME` (#1291). A host that sets
 neither, or sets `METACODES_HOME` only after the first resolution, keeps them
