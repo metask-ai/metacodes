@@ -3535,7 +3535,7 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
         }
         DialogOutcome::Done(answer) => {
             let tool = match &state.dialog {
-                Some(Dialog::Permission(d)) => Some(d.request.tool.name.clone()),
+                Some(Dialog::Permission(d)) => session_rule_name(&d.request.tool),
                 _ => None,
             };
             state.dialog = None;
@@ -3548,6 +3548,29 @@ fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
             fx
         }
     }
+}
+
+const MCP_MODEL_NAME_MAX: usize = 64;
+
+fn session_rule_name(tool: &crate::kernel::event::PermissionTool) -> Option<String> {
+    if tool.namespace != "mcp" {
+        return Some(tool.name.clone());
+    }
+    let server = tool.server.as_deref()?;
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.contains("__")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let rule = format!("mcp__{server}__{}", tool.name);
+    (plain(server)
+        && plain(&tool.name)
+        && !server.ends_with('_')
+        && !tool.name.starts_with('_')
+        && rule.len() <= MCP_MODEL_NAME_MAX)
+        .then_some(rule)
 }
 
 fn remember_session_rule(

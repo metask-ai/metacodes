@@ -403,6 +403,52 @@ pub const ToolSetExecutionPolicy = struct {
     }
 };
 
+pub const BoundPath = @import("metacodes-guard").permission.rule_spec.BoundPath;
+
+pub const Readmit = struct {
+    ctx: *anyopaque,
+    readmitFn: *const fn (ctx: *anyopaque, slot: *anyopaque) error{OutOfMemory}!void,
+};
+
+pub const WriteBinding = union(enum) {
+    none,
+    paths: []const BoundPath,
+
+    pub fn deinit(self: *WriteBinding, allocator: std.mem.Allocator) void {
+        if (self.* == .paths) {
+            for (self.paths) |bound| {
+                allocator.free(bound.path);
+                if (bound.physical) |physical| allocator.free(physical);
+            }
+            allocator.free(self.paths);
+        }
+        self.* = .none;
+    }
+
+    pub fn eql(a: WriteBinding, b: WriteBinding) bool {
+        if (a == .none or b == .none) return a == .none and b == .none;
+        if (a.paths.len != b.paths.len) return false;
+        for (a.paths, b.paths) |x, y| {
+            if (x.follow_final_link != y.follow_final_link or x.dangling_link != y.dangling_link or !std.mem.eql(u8, x.path, y.path)) return false;
+            if ((x.physical == null) != (y.physical == null)) return false;
+            if (x.physical) |physical| if (!std.mem.eql(u8, physical, y.physical.?)) return false;
+        }
+        return true;
+    }
+
+    pub fn find(self: WriteBinding, path: []const u8, follow_final_link: bool) ?BoundPath {
+        if (self == .none) return null;
+        for (self.paths) |bound| {
+            if (bound.follow_final_link == follow_final_link and std.mem.eql(u8, bound.path, path)) return bound;
+        }
+        return null;
+    }
+
+    pub fn boundPaths(self: WriteBinding) []const BoundPath {
+        return if (self == .paths) self.paths else &.{};
+    }
+};
+
 pub const ToolContext = struct {
     pub fn childEnv(self: *const ToolContext) @import("../core/child_environment.zig").ChildEnvironment {
         return @import("../core/child_environment.zig").ChildEnvironment.from(self.*);
@@ -442,6 +488,8 @@ pub const ToolContext = struct {
     /// tool_exec 读到后用它替代通用的 "<tool> failed with X" 作为模型可见 detail。
     /// msg 用 ctx.allocator 分配(errorToJson 会拷贝,arena 释放前读取安全)。null = 不支持。
     error_detail: ?*?[]const u8 = null,
+    write_binding: WriteBinding = .none,
+    readmit: ?Readmit = null,
     /// L3 挂起:工具发起的 custom UI 请求拿到 RequestOutcome.pending 时,在 `return error.UiPending`
     /// 前把 `{kind, payload_json}` 写进这个槽;tool_exec(runJob)读到后填 Slot.pending_payload,
     /// agent_loop 据此 emit ui_request_pending + 挂起。null = 不支持挂起(同步/无异步 backend)。

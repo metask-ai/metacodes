@@ -6,8 +6,18 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("platform");
 const pfs = platform.fs;
+const log = @import("metacodes-base").util.log;
 const exec = @import("metacodes-guard").sandbox.exec;
 const protocol = @import("metacodes-guard").sandbox.filesystem_helper;
+const rule_spec = @import("metacodes-guard").permission.rule_spec;
+const decision = @import("metacodes-guard").permission.decision;
+const settings_mod = @import("metacodes-guard").permission.settings;
+const common = @import("metacodes-guard").tools.common;
+const path_mod = @import("metacodes-base").util.path;
+const util_json = @import("metacodes-base").util.json;
+const file_target = @import("../tools/file_target.zig");
+const WriteBinding = @import("../tools/context.zig").WriteBinding;
+const BoundPath = @import("../tools/context.zig").BoundPath;
 const ToolContext = @import("../tools/context.zig").ToolContext;
 const read_state = @import("../core/read_state.zig");
 
@@ -102,6 +112,188 @@ pub fn helperPath(allocator: std.mem.Allocator) ![]u8 {
     const exe_path = platform.paths.selfExeRealPath(&exe_buf) orelse return error.SandboxHelperUnavailable;
     const dir = std.fs.path.dirname(exe_path) orelse return error.SandboxHelperUnavailable;
     return std.fs.path.join(allocator, &.{ dir, "metacodes-fs-helper" });
+}
+
+pub fn openForWrite(
+    ctx: *const ToolContext,
+    tool_name: []const u8,
+    path: []const u8,
+    flags: pfs.O,
+    mode: c_uint,
+    mkdir_parents: bool,
+) anyerror!pfs.Fd {
+    if (enabled(ctx)) return open(ctx, path, flags, mode, mkdir_parents);
+    const allocator = ctx.allocator;
+    const absolute = try absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    if (flags.NOFOLLOW) {
+        const absolute_z = try allocator.dupeZ(u8, absolute);
+        defer allocator.free(absolute_z);
+        if (pfs.pathKindNoFollow(absolute_z.ptr) == .other) return refuse(ctx, "writing '{s}' refused: it is a link or a directory, not a regular file.", path);
+    }
+    const before = try resolvePhysical(allocator, absolute, true);
+    defer if (before) |physical| allocator.free(physical);
+    try expectBound(ctx, path, absolute, true, before);
+    const physical = before orelse return refuse(ctx, "writing '{s}' refused: the file system reports no drive, volume or device path for its target, or it is a symbolic link whose target does not exist.", path);
+    if (ctx.write_binding == .none and !std.mem.eql(u8, physical, absolute)) try recheckPathRules(ctx, tool_name, path, physical);
+    if (mkdir_parents) {
+        const parents_on = if (pfs.volumeNameForm(physical) == .dos) physical else absolute;
+        try @import("metacodes-base").util.fs.mkdirParentsOf(parents_on);
+        const after = try resolvePhysical(allocator, absolute, true);
+        defer if (after) |again| allocator.free(again);
+        if (after == null or !std.mem.eql(u8, after.?, physical)) return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path);
+    }
+    return pfs.openWithoutLinks(physical, flags, mode) catch |err| switch (err) {
+        error.PathChanged => return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path),
+        error.OpenFailed => return error.OpenFailed,
+    };
+}
+
+pub const Target = struct { path: []const u8, follow_final_link: bool };
+
+pub fn bindWriteTarget(ctx: *const ToolContext, tool_name: []const u8, args: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!WriteBinding {
+    if (enabled(ctx)) return .none;
+    if (std.mem.eql(u8, tool_name, "ApplyPatch")) {
+        const targets = (try @import("../tools/apply_patch.zig").plannedTargets(gpa, ctx, args)) orelse return .none;
+        defer {
+            for (targets) |target| gpa.free(target.path);
+            gpa.free(targets);
+        }
+        return bindTargets(ctx, targets, gpa);
+    }
+    const key: []const u8 = if (std.mem.eql(u8, tool_name, "NotebookEdit"))
+        "notebook_path"
+    else if (file_target.Tool.fromName(tool_name)) |tool|
+        tool.pathKey(common.extractJsonArg(args, "file_path") != null)
+    else
+        return .none;
+    const raw = common.extractJsonArg(args, key) orelse return .none;
+    const unescaped = util_json.unescapeString(raw, gpa) catch return error.OutOfMemory;
+    defer gpa.free(unescaped);
+    if (unescaped.len == 0) return .none;
+    const normalized = path_mod.normalizeChecked(gpa, unescaped, .{
+        .home = ctx.home_dir,
+        .base_dir = ctx.cwd_abs,
+        .resolve_relative = ctx.resolve_relative_paths,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .none,
+    };
+    defer gpa.free(normalized);
+    return bindTargets(ctx, &.{.{ .path = normalized, .follow_final_link = true }}, gpa);
+}
+
+pub fn bindTargets(ctx: *const ToolContext, targets: []const Target, gpa: std.mem.Allocator) error{OutOfMemory}!WriteBinding {
+    if (enabled(ctx)) return .none;
+    var bound: std.ArrayList(BoundPath) = .empty;
+    errdefer {
+        for (bound.items) |item| {
+            gpa.free(item.path);
+            if (item.physical) |physical| gpa.free(physical);
+        }
+        bound.deinit(gpa);
+    }
+    for (targets) |target| {
+        const absolute = absolutePath(ctx, gpa, target.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try gpa.dupe(u8, target.path),
+        };
+        errdefer gpa.free(absolute);
+        var dangling_link = false;
+        const physical = try resolvePhysicalNoting(gpa, absolute, target.follow_final_link, &dangling_link);
+        errdefer if (physical) |resolved| gpa.free(resolved);
+        try bound.append(gpa, .{ .path = absolute, .follow_final_link = target.follow_final_link, .physical = physical, .dangling_link = dangling_link });
+    }
+    return .{ .paths = try bound.toOwnedSlice(gpa) };
+}
+
+pub fn bindingCovers(ctx: *const ToolContext, binding: WriteBinding, targets: []const Target) error{OutOfMemory}!bool {
+    for (targets) |target| {
+        const absolute = absolutePath(ctx, ctx.allocator, target.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer ctx.allocator.free(absolute);
+        if (binding.find(absolute, target.follow_final_link) == null) return false;
+    }
+    return true;
+}
+
+pub fn deleteBound(ctx: *const ToolContext, path: []const u8) anyerror!void {
+    const allocator = ctx.allocator;
+    const absolute = try absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    const now = try resolvePhysical(allocator, absolute, false);
+    defer if (now) |physical| allocator.free(physical);
+    try expectBound(ctx, path, absolute, false, now);
+    const physical = now orelse return refuse(ctx, "deleting '{s}' refused: the file system reports no path for its directory.", path);
+    const z = try allocator.dupeZ(u8, physical);
+    defer allocator.free(z);
+    try pfs.unlinkPath(z.ptr);
+}
+
+fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.WriteError;
+    return std.fs.path.resolve(allocator, &.{ cwd, path });
+}
+
+fn resolvePhysical(allocator: std.mem.Allocator, absolute: []const u8, follow_final_link: bool) error{OutOfMemory}!?[]u8 {
+    return resolvePhysicalNoting(allocator, absolute, follow_final_link, null);
+}
+
+fn resolvePhysicalNoting(allocator: std.mem.Allocator, absolute: []const u8, follow_final_link: bool, dangling_link: ?*bool) error{OutOfMemory}!?[]u8 {
+    const parent = std.fs.path.dirname(absolute);
+    const resolve_whole = follow_final_link or parent == null;
+    const lookup = if (resolve_whole) absolute else parent.?;
+    const saved = rule_spec.bound_paths;
+    rule_spec.bound_paths = &.{};
+    defer rule_spec.bound_paths = saved;
+    const resolved = switch (try rule_spec.physicalTarget(allocator, lookup)) {
+        .resolved => |resolved| resolved,
+        .unresolved => return null,
+        .dangling_link => {
+            if (dangling_link) |noted| noted.* = true;
+            return null;
+        },
+    };
+    if (resolve_whole) return resolved;
+    defer allocator.free(resolved);
+    return try std.fs.path.join(allocator, &.{ resolved, std.fs.path.basename(absolute) });
+}
+
+fn expectBound(ctx: *const ToolContext, path: []const u8, absolute: []const u8, follow_final_link: bool, now: ?[]const u8) error{PermissionDenied}!void {
+    if (ctx.write_binding == .none) return;
+    const bound = ctx.write_binding.find(absolute, follow_final_link) orelse {
+        log.warn("permission", "write binding has no entry for {s}", .{absolute});
+        return refuse(ctx, "writing '{s}' refused: it is not among the paths checked for this call.", path);
+    };
+    if ((bound.physical == null) == (now == null)) {
+        if (now == null or std.mem.eql(u8, bound.physical.?, now.?)) return;
+    }
+    return refuse(ctx, "writing '{s}' refused: its target changed after the permission check.", path);
+}
+
+fn recheckPathRules(ctx: *const ToolContext, tool_name: []const u8, path: []const u8, physical: []const u8) anyerror!void {
+    const pctx = ctx.permission_ctx orelse return;
+    if (decision.isProtectedSessionTarget(ctx.allocator, pctx.sessions_root_abs, physical)) {
+        return refuse(ctx, "writing '{s}' refused: it resolves to protected session metadata.", path);
+    }
+    const args = if (std.mem.eql(u8, tool_name, "NotebookEdit"))
+        try std.json.Stringify.valueAlloc(ctx.allocator, .{ .notebook_path = physical }, .{})
+    else
+        try std.json.Stringify.valueAlloc(ctx.allocator, .{ .file_path = physical }, .{});
+    defer ctx.allocator.free(args);
+    const settings_deny = if (pctx.settings) |merged| settings_mod.evaluate(merged, &pctx.match_ctx, tool_name, args) == .deny else false;
+    const rules_deny = if (pctx.rules) |rules| if (rules.match(tool_name, args)) |verdict| verdict == .deny else false else false;
+    if (settings_deny or rules_deny) {
+        return refuse(ctx, "writing '{s}' refused: it resolves to a path a permission deny rule covers.", path);
+    }
+}
+
+fn refuse(ctx: *const ToolContext, comptime fmt: []const u8, path: []const u8) error{PermissionDenied} {
+    if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(ctx.allocator, fmt, .{path}) catch null;
+    return error.PermissionDenied;
 }
 
 pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uint, mkdir_parents: bool) anyerror!pfs.Fd {

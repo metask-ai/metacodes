@@ -3209,7 +3209,7 @@ name the model sees.
 2. Any matching **deny** rule (`explicit_deny`).
 3. Core safety (`core_safety`): a `Write`, `Edit` or `NotebookEdit` of a
    protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
-   profiles, ...), however it is spelled (either separator, any ASCII case;
+   profiles, ...), however it is spelled (either separator, any case or canonical form;
    [doc/API.md](API.md#permission-modes-at-startup)), asks, one through a
    symbolic link whose target does not exist denies, a
    `Bash` or `Monitor` command that writes a stored password out (a
@@ -3389,8 +3389,15 @@ part in later decisions; `deny_session`/`allow_session` echo its `rule_id`.
 AgentCore derives `target` exactly as the tool derives the file it opens: the
 tool's own reading of its path argument (`file_path`; `Write` also accepts the
 historical `path`), JSON unescaping, `~` against the Workspace home, relative
-paths against the Workspace root, then lexical normalization (symlinks are not
-resolved). The tool reads only the top-level member, so a nested object or
+paths against the Workspace root, then lexical normalization. During a Run,
+when the call's target was resolved before its permission decision, `target`
+and the grant key are that resolved physical path instead (symlinks and Windows
+junctions followed), so a grant never covers a path that now leads to another
+file through a link; a target whose link has no existing file offers no
+`file_target`. Because `target` is that resolved physical path (links followed,
+Windows short names expanded), a Host should not compare it as a string with
+the spelling it passed in; resolve its own path the same way first (for example
+`fs.realpathSync.native` in Node or `os.path.realpath` in Python). The tool reads only the top-level member, so a nested object or
 an escaped key carrying a second `file_path` names nothing. It offers
 `file_target` only when a strict JSON parse of the arguments finds the same
 top-level path string; arguments that do not name a file the tool could open
@@ -3435,6 +3442,12 @@ The exact source vocabulary is `core_safety`, `active_skill`, `explicit_deny`,
 deny, shared Core safety, active Skill narrowing, and existing shared Session denial are authority
 ceilings: the AgentCore Session seam observes them for provenance but cannot
 replace their result.
+When an earlier call in the same batch moves the Session's working root
+(`EnterWorktree` or `ExitWorktree`), each `Write`, `Edit`, `NotebookEdit` and
+`ApplyPatch` call that has not run yet is decided again under the new root
+before it runs, so the Host's decision seam and, when that decision asks,
+`on_ui_request` can see a second request with the same `tool_call_id`; the last
+decision is the one that counts. PreToolUse hooks do not run a second time.
 Host callback response and final authorization are separate facts. Audit
 storage is prepared before a Session grant can be added, then the same receipt
 is committed only when the authoritative `policy_decision` event supplies the

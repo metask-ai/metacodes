@@ -50,6 +50,7 @@ pub fn resolveDir(
         return error.AgentMemoryPathEscapesBase;
     }
     allocator.free(dir);
+    @import("metacodes-guard").core.memory.memdir.pinCheckedRoot(dir_canon, dir_canon);
     return dir_canon;
 }
 
@@ -103,8 +104,8 @@ fn realpathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     @memcpy(path_z[0..path.len], path);
     path_z[path.len] = 0;
     var out: [std.fs.max_path_bytes]u8 = undefined;
-    const resolved = pfs.realpath(@ptrCast(&path_z), &out) orelse return error.AgentMemoryBaseUnavailable;
-    return allocator.dupe(u8, std.mem.span(@as([*:0]u8, @ptrCast(resolved))));
+    const resolved = pfs.finalPathAnyVolume(@ptrCast(&path_z), &out) orelse return error.AgentMemoryBaseUnavailable;
+    return allocator.dupe(u8, resolved);
 }
 
 fn nearestExistingAncestor(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -207,4 +208,38 @@ test "resolveDir rejects symlinked memory parent outside base" {
         error.AgentMemoryPathEscapesBase,
         resolveDir(a, "reviewer", .project, "/unused", base),
     );
+}
+
+test "an agent memory directory keeps the root it was checked at when it is swapped for a link afterwards" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const decision = @import("metacodes-guard").permission.decision;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "outside");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const project = try std.fs.path.join(a, &.{ root, "project" });
+    defer a.free(project);
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const dir = (try resolveDir(a, "reviewer", .project, "/unused", project)).?;
+    defer a.free(dir);
+
+    const parent = std.fs.path.dirname(dir).?;
+    const parent_rel = parent[root.len + 1 ..];
+    const leaf = std.fs.path.basename(dir);
+    const parent_dir = try tmp.dir.openDir(io, parent_rel, .{});
+    defer parent_dir.close(io);
+    try parent_dir.deleteTree(io, leaf);
+    try parent_dir.symLink(io, outside, leaf, .{ .is_directory = true });
+
+    const ctx = decision.Context{ .mode = .dont_ask, .memdir_abs = dir, .memdir_allocator = a, .path_check_allocator = a };
+    const target = try std.fs.path.join(a, &.{ dir, "note.md" });
+    defer a.free(target);
+    const args = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "x" }, .{});
+    defer a.free(args);
+    try std.testing.expectEqual(decision.Decision.deny, decision.check(&ctx, "Write", args));
 }

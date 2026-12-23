@@ -35,7 +35,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
-const util_fs = @import("metacodes-base").util.fs;
+const filesystem = @import("../sandbox/filesystem.zig");
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const util_json = @import("metacodes-base").util.json;
@@ -507,8 +507,21 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     //    tool_name 或 file_path 都匹配不到 → 会绕过整套细粒度权限。补救:phase 2 前把每个计划
     //    路径当 Write 语义逐个喂回权限引擎,任一 deny 或 protected → 整批拒(对齐 Linus 要求)。
     //    批量的单次 tool 审批不覆盖 explicit deny/protected。
+    const targets = (try plannedTargets(arena, ctx, args)) orelse return error.EmptyPatch;
+    if (ctx.write_binding == .paths and !try filesystem.bindingCovers(ctx, ctx.write_binding, targets)) {
+        @import("metacodes-base").util.log.warn("permission", "apply_patch binding does not cover every planned path", .{});
+        setDetail(ctx, allocator, "apply_patch denied: a planned path is not among the paths checked for this call.", .{});
+        return error.PermissionDenied;
+    }
+    const binding = if (ctx.write_binding == .paths) ctx.write_binding else try filesystem.bindTargets(ctx, targets, arena);
+    var bound_ctx = ctx.*;
+    bound_ctx.write_binding = binding;
     if (ctx.permission_ctx) |pctx| {
         const decision_mod = @import("metacodes-guard").permission.decision;
+        const rule_spec = @import("metacodes-guard").permission.rule_spec;
+        const saved = rule_spec.bound_paths;
+        rule_spec.bound_paths = binding.boundPaths();
+        defer rule_spec.bound_paths = saved;
         for (plans.items) |pl| {
             for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
                 const path = touched orelse continue;
@@ -528,12 +541,22 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                     },
                 }
             }
-            const fp_args = try std.fmt.allocPrint(arena, "{{\"file_path\":\"{s}\"}}", .{pl.path});
-            if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
-                setDetail(ctx, allocator, "apply_patch denied: writing '{s}' is blocked by a permission deny rule.", .{pl.path});
-                return error.PermissionDenied;
+            for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
+                const path = touched orelse continue;
+                const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = path }, .{});
+                if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
+                    setDetail(ctx, allocator, "apply_patch denied: writing '{s}' is blocked by a permission deny rule.", .{path});
+                    return error.PermissionDenied;
+                }
             }
         }
+    }
+
+    var fresh = try filesystem.bindTargets(ctx, targets, arena);
+    defer fresh.deinit(arena);
+    if (!binding.eql(fresh)) {
+        setDetail(ctx, allocator, "apply_patch denied: a planned path changed after its permissions were checked.", .{});
+        return error.PermissionDenied;
     }
 
     // ── 事务 phase 2:全部校验通过 → 逐个落盘 ──
@@ -543,7 +566,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
     phase2_started = true;
     for (plans.items, 0..) |*pl, plan_index| {
-        const landed = applyOnePlan(ctx, arena, pl);
+        const landed = applyOnePlan(&bound_ctx, pl);
         if (landed) |_| {
             publishPlanChange(ctx, arena, pl, .applied);
             continue;
@@ -599,6 +622,49 @@ pub fn publishRejectedTargets(ctx: *const ToolContext, args: []const u8) void {
     }
 }
 
+pub fn plannedTargets(gpa: std.mem.Allocator, ctx: *const ToolContext, args: []const u8) error{OutOfMemory}!?[]filesystem.Target {
+    const patch_raw = common.extractJsonArg(args, "patch") orelse
+        common.extractJsonArg(args, "input") orelse return null;
+    const patch_text = util_json.unescapeString(patch_raw, gpa) catch return error.OutOfMemory;
+    defer gpa.free(patch_text);
+    var arena_inst = std.heap.ArenaAllocator.init(gpa);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const hunks = Parser.parse(arena, patch_text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var targets: std.ArrayList(filesystem.Target) = .empty;
+    errdefer {
+        for (targets.items) |target| gpa.free(target.path);
+        targets.deinit(gpa);
+    }
+    for (hunks.items) |h| {
+        switch (h) {
+            .add_file => |af| try appendTarget(gpa, &targets, ctx, af.path, true),
+            .delete_file => |df| try appendTarget(gpa, &targets, ctx, df.path, false),
+            .update_file => |uf| {
+                if (uf.move_path) |mp| {
+                    try appendTarget(gpa, &targets, ctx, mp, true);
+                    try appendTarget(gpa, &targets, ctx, uf.path, false);
+                } else {
+                    try appendTarget(gpa, &targets, ctx, uf.path, true);
+                }
+            },
+        }
+    }
+    return try targets.toOwnedSlice(gpa);
+}
+
+fn appendTarget(gpa: std.mem.Allocator, targets: *std.ArrayList(filesystem.Target), ctx: *const ToolContext, raw: []const u8, follow_final_link: bool) error{OutOfMemory}!void {
+    const normalized = path_mod.normalizeChecked(gpa, raw, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    errdefer gpa.free(normalized);
+    try targets.append(gpa, .{ .path = normalized, .follow_final_link = follow_final_link });
+}
+
 /// 归一化一条**只用于上报**的路径。归一化失败 → 跳过该条:一条连路径都解析不出来的目标,
 /// 报出去只会让消费者看到垃圾。
 fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []const u8) ?[]const u8 {
@@ -606,13 +672,13 @@ fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []
 }
 
 /// 落一个计划(写/删/移),并把本文件的 gitDiff 算进 plan(供上报与结果 JSON 共用)。
-fn applyOnePlan(ctx: *const ToolContext, arena: std.mem.Allocator, pl: *PlannedWrite) !void {
+fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
     switch (pl.kind) {
-        .delete => try deleteFile(arena, pl.path),
+        .delete => try deleteFile(ctx, pl.path),
         .add, .update, .move => {
-            try writeFileMkParents(pl.new_content, pl.path);
+            try writeFileMkParents(ctx, pl.new_content, pl.path);
             // Move = 写新 + 删旧。删旧失败**不吞**——否则源和目标同时存在(内容重复)却报成功。
-            if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(arena, from);
+            if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, from);
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
             if (ctx.read_state) |rs| {
                 if (read_state.statPath(pl.path) catch null) |st| {
@@ -695,9 +761,11 @@ fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
     return common.readAllFromFd(fd, arena);
 }
 
-fn writeFileMkParents(content: []const u8, abs: []const u8) !void {
-    util_fs.mkdirParentsOf(abs) catch {}; // best-effort;失败交给 openat 暴露
-    const fd = pfs.openZ(abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644) catch return error.WriteError;
+fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8) !void {
+    const fd = filesystem.openForWrite(ctx, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
+        error.PermissionDenied => return err,
+        else => return error.WriteError,
+    };
     defer _ = pfs.close(fd);
     // 循环写:write(2) 允许短写(EINTR / ENOSPC 写到一半返回部分字节数,非负)。不循环会静默截断
     // 文件却报成功(对齐 write.zig 的正确写法)。
@@ -715,9 +783,11 @@ fn writeFileMkParents(content: []const u8, abs: []const u8) !void {
 
 /// 删除文件走 `pfs.unlinkPath`(Windows DeleteFileW):窄字符 `unlink` 按 ANSI 代码页解码路径,删掉
 /// 的可能是中文路径的乱码对偶而不是 patch 指名的文件(#121)。
-fn deleteFile(arena: std.mem.Allocator, abs: []const u8) !void {
-    const z = try arena.dupeZ(u8, abs);
-    pfs.unlinkPath(z.ptr) catch return error.WriteError;
+fn deleteFile(ctx: *const ToolContext, abs: []const u8) !void {
+    filesystem.deleteBound(ctx, abs) catch |err| switch (err) {
+        error.PermissionDenied => return err,
+        else => return error.WriteError,
+    };
 }
 
 // ============================================================================
@@ -1159,6 +1229,84 @@ test "execute: a deny rule on Write blocks ApplyPatch on a path no protected-pat
     const now = try readWhole(a, fpath);
     defer a.free(now);
     try testing.expectEqualStrings("ORIGINAL\n", now);
+}
+
+fn writeFixture(path: [:0]const u8, content: []const u8) !void {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    try testing.expect(fd >= 0);
+    defer _ = pfs.close(fd);
+    try testing.expect(pfs.writeAll(fd, content));
+}
+
+fn patchArgs(a: std.mem.Allocator, patch_body: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .patch = patch_body }, .{});
+}
+
+test "execute: a deny rule judges each planned path with its exact name, quotes and separators included" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var deny_locks = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write(**/*.lock)"} }, .{});
+    defer deny_locks.deinit();
+
+    var qb: [256]u8 = undefined;
+    const quoted = tt.path(&qb, "q\"x.lock");
+    defer pfs.unlinkPath(quoted.ptr) catch {};
+    try writeFixture(quoted, "ORIGINAL\n");
+    var bb: [256]u8 = undefined;
+    const backslashed = tt.path(&bb, "b\\x.lock");
+    defer pfs.unlinkPath(backslashed.ptr) catch {};
+    try writeFixture(backslashed, "ORIGINAL\n");
+
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &deny_locks;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.permission_ctx = &pctx;
+    for ([_][:0]const u8{ quoted, backslashed }) |target| {
+        const body = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-ORIGINAL\n+CHANGED\n*** End Patch\n", .{target});
+        defer a.free(body);
+        const args = try patchArgs(a, body);
+        defer a.free(args);
+        try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+        const now = try readWhole(a, target);
+        defer a.free(now);
+        try testing.expectEqualStrings("ORIGINAL\n", now);
+    }
+}
+
+test "execute: a deny rule on the source of a move blocks ApplyPatch" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var deny_locks = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write(**/*.lock)"} }, .{});
+    defer deny_locks.deinit();
+
+    var sb: [256]u8 = undefined;
+    const source = tt.path(&sb, "moved-source.lock");
+    defer pfs.unlinkPath(source.ptr) catch {};
+    try writeFixture(source, "ORIGINAL\n");
+    var db: [256]u8 = undefined;
+    const dest = tt.path(&db, "moved-dest.txt");
+    defer pfs.unlinkPath(dest.ptr) catch {};
+
+    const workdir = std.fs.path.dirname(source).?;
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &deny_locks;
+    pctx.match_ctx = .{ .cwd = workdir, .project_root = workdir, .alloc = a };
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = workdir;
+    ctx.permission_ctx = &pctx;
+    const body = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}\n@@\n-ORIGINAL\n+CHANGED\n*** End Patch\n", .{ source, dest });
+    defer a.free(body);
+    const args = try patchArgs(a, body);
+    defer a.free(args);
+    try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    const now = try readWhole(a, source);
+    defer a.free(now);
+    try testing.expectEqualStrings("ORIGINAL\n", now);
+    try testing.expect(!pfs.exists(dest.ptr));
 }
 
 test "execute: bypass gates ApplyPatch under both spellings: a deny rule and a protected path still block" {

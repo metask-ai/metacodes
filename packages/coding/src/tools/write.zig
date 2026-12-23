@@ -71,8 +71,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     else
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
     // Parent creation and O_TRUNC happen only after the helper is confined.
-    const fd = filesystem.open(ctx, path, write_flags, 0o666, true) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openForWrite(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
+        if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         // EACCES/EROFS 与其他 open 失败对模型是不同的可行动作:权限失败应换目标
         // 路径或报告权限问题,而不是盲目重试。带 errno 的富 detail 走 error_detail
         // 通道(与 edit.zig setDetail 同款),无通道时退回裸 WriteError。
@@ -531,3 +531,169 @@ test "WriteTool (Windows): the ANSI-decoded counterpart of a CJK path is never t
     try std.testing.expectEqualStrings("new", written);
 }
 extern "kernel32" fn MultiByteToWideChar(CodePage: u32, dwFlags: u32, lpMultiByteStr: [*]const u8, cbMultiByte: c_int, lpWideCharStr: ?[*]u16, cchWideChar: c_int) callconv(.winapi) c_int;
+
+fn writeArgsFor(a: std.mem.Allocator, path: []const u8, content: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = path, .content = content }, .{});
+}
+
+test "WriteTool refuses a target that resolves, at write time, to a path a deny rule or session protection covers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "sessions/projects/abcd/0001");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sessions/projects/abcd/0001/meta.json", .data = "{}" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    defer a.free(outside);
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const meta = try std.fs.path.join(a, &.{ sessions, "projects", "abcd", "0001", "meta.json" });
+    defer a.free(meta);
+    try tmp.dir.symLink(io, outside, "ws/out", .{ .is_directory = true });
+    try tmp.dir.symLink(io, meta, "ws/meta_link.json", .{});
+
+    const deny_rule = try std.fmt.allocPrint(a, "Write(/{s}/**)", .{outside});
+    defer a.free(deny_rule);
+    var rules = try settings_mod.buildRuleSet(a, .{ .deny = &.{deny_rule} }, .{});
+    defer rules.deinit();
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &rules;
+    pctx.sessions_root_abs = sessions;
+    const ctx = ToolContext{ .allocator = a, .permission_ctx = &pctx };
+
+    const via_dir = try std.fs.path.join(a, &.{ root, "ws", "out", "planted.txt" });
+    defer a.free(via_dir);
+    const via_dir_args = try writeArgsFor(a, via_dir, "x");
+    defer a.free(via_dir_args);
+    try std.testing.expectError(error.PermissionDenied, execute(&ctx, via_dir_args));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/planted.txt", .{}));
+
+    const via_file = try std.fs.path.join(a, &.{ root, "ws", "meta_link.json" });
+    defer a.free(via_file);
+    const via_file_args = try writeArgsFor(a, via_file, "tampered");
+    defer a.free(via_file_args);
+    try std.testing.expectError(error.PermissionDenied, execute(&ctx, via_file_args));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("{}", try tmp.dir.readFile(io, "sessions/projects/abcd/0001/meta.json", &keep_buf));
+}
+
+test "WriteTool keeps writing through a link that points inside the workspace" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const permission = @import("metacodes-guard").permission_root;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/real.txt", .data = "old" });
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "real.txt", "ws/alias.txt", .{});
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, "sub", "ws/linkdir", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const ws = try std.fs.path.join(a, &.{ root, "ws" });
+    defer a.free(ws);
+    var pctx = permission.createContext(.accept_edits, a);
+    pctx.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
+    const ctx = ToolContext{ .allocator = a, .permission_ctx = &pctx, .cwd_abs = ws, .resolve_relative_paths = true };
+
+    const alias_args = try writeArgsFor(a, "alias.txt", "new");
+    defer a.free(alias_args);
+    const alias_result = try execute(&ctx, alias_args);
+    defer a.free(alias_result);
+    var real_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "ws/real.txt", &real_buf));
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("real.txt", link_buf[0..try tmp.dir.readLink(io, "ws/alias.txt", &link_buf)]);
+
+    const nested = try std.fs.path.join(a, &.{ "linkdir", "made.txt" });
+    defer a.free(nested);
+    const nested_args = try writeArgsFor(a, nested, "made");
+    defer a.free(nested_args);
+    const nested_result = try execute(&ctx, nested_args);
+    defer a.free(nested_result);
+    var made_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("made", try tmp.dir.readFile(io, "ws/sub/made.txt", &made_buf));
+}
+
+test "WriteTool creates files at the root of a drive mapped onto a directory, a trailing dot included" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const process = @import("platform").process;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const root_z = try a.dupeZ(u8, root);
+    defer a.free(root_z);
+    const letter = for ("ZYXWVUTSRQPONMLKJ") |candidate| {
+        const probe = [_:0]u8{ candidate, ':', '\\' };
+        if (!pfs.exists(&probe)) break candidate;
+    } else return error.SkipZigTest;
+    const drive = [_:0]u8{ letter, ':' };
+    const mapped = try process.captureStdout(&.{ "subst.exe", &drive, root_z.ptr, null }, a, 10_000, 4096);
+    a.free(mapped.stdout);
+    a.free(mapped.stderr);
+    try std.testing.expectEqual(@as(i32, 0), mapped.exit_code);
+    defer if (process.captureStdout(&.{ "subst.exe", &drive, "/D", null }, a, 10_000, 4096)) |removed| {
+        a.free(removed.stdout);
+        a.free(removed.stderr);
+    } else |_| {};
+
+    const ctx = ToolContext{ .allocator = a };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "at-root.txt", "at-root.txt" },
+        .{ "dotted.txt.", "dotted.txt" },
+    }) |case| {
+        const target = try std.fmt.allocPrint(a, "{s}\\{s}", .{ &drive, case[0] });
+        defer a.free(target);
+        const args = try writeArgsFor(a, target, "x");
+        defer a.free(args);
+        const result = try execute(&ctx, args);
+        defer a.free(result);
+        var got_buf: [8]u8 = undefined;
+        try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, case[1], &got_buf));
+    }
+}
+
+test "WriteTool writes when the file system reports no drive path, falls back to the volume and device names, and refuses with neither" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    defer pfs.volume_name_failures_for_test = .initEmpty();
+    const Case = struct { failing: []const pfs.VolumeNameForm, name: []const u8, writes: bool };
+    for ([_]Case{
+        .{ .failing = &.{.dos}, .name = "no-drive.txt", .writes = true },
+        .{ .failing = &.{ .dos, .guid }, .name = "device-only.txt", .writes = true },
+        .{ .failing = &.{ .dos, .guid, .nt }, .name = "no-name.txt", .writes = false },
+    }) |case| {
+        pfs.volume_name_failures_for_test = .initMany(case.failing);
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .error_detail = &detail };
+        const target = try std.fs.path.join(a, &.{ root, case.name });
+        defer a.free(target);
+        const args = try writeArgsFor(a, target, "x");
+        defer a.free(args);
+        if (case.writes) {
+            const result = try execute(&ctx, args);
+            defer a.free(result);
+            var got_buf: [8]u8 = undefined;
+            try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, case.name, &got_buf));
+        } else {
+            try std.testing.expectError(error.PermissionDenied, execute(&ctx, args));
+            try std.testing.expect(std.mem.indexOf(u8, detail.?, case.name) != null);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, case.name, .{}));
+        }
+    }
+}

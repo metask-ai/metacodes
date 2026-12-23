@@ -2711,6 +2711,14 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&exit_console_restore_test_cmd.step);
     gate_static_step.dependOn(&windows_path_env_test_cmd.step);
+    const path_fold_table_check = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "scripts/gen_path_fold_table.py",
+        "--check",
+    });
+    const path_fold_table_step = b.step("test:path-fold-table", "Test that the path name fold table is byte for byte what scripts/gen_path_fold_table.py writes");
+    path_fold_table_step.dependOn(&path_fold_table_check.step);
+    gate_static_step.dependOn(&path_fold_table_check.step);
     gate_static_step.dependOn(&gate_diff_check.step);
     const gate_lint = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",

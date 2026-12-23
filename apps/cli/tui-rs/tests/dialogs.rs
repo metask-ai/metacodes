@@ -309,6 +309,72 @@ fn always_allow_writes_the_project_settings_and_imports_the_rules_after_the_run(
 }
 
 #[test]
+fn always_allow_for_an_mcp_tool_saves_a_rule_that_names_its_server_and_never_the_bare_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home) = project(dir.path());
+    let mut d = permission_driver(&root, "user q\npermission-mcp srv Bash {}\nend\n");
+    with_places(&mut d, &root, &home);
+    d.advance(2);
+    d.event(key(KeyCode::Char('a')));
+    assert!(matches!(
+        d.kernel.answers.last(),
+        Some(UiResponse::Permission {
+            choice: PermissionChoice::AllowSession,
+            ..
+        })
+    ));
+    let written =
+        std::fs::read_to_string(root.join(".claude").join("settings.local.json")).unwrap();
+    assert_eq!(
+        written,
+        "{\"permissions\":{\"allow\":[\"mcp__srv__Bash\"]}}\n"
+    );
+    assert_eq!(
+        d.state.session_rules.allow,
+        vec!["mcp__srv__Bash".to_string()]
+    );
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    let rules = d
+        .kernel
+        .rule_updates
+        .last()
+        .expect("rules imported at the idle boundary");
+    assert_eq!(rules.allow, vec!["mcp__srv__Bash".to_string()]);
+}
+
+#[test]
+fn always_allow_for_an_mcp_tool_whose_names_would_read_as_a_wider_rule_saves_nothing() {
+    for script in [
+        "user q\npermission-mcp srv get_* {}\nend\n",
+        "user q\npermission-mcp a__b c {}\nend\n",
+        "user q\npermission-mcp a b__c {}\nend\n",
+        "user q\npermission-mcp srv_ _x {}\nend\n",
+        "user q\npermission-mcp srv Bash(x) {}\nend\n",
+        "user q\npermission-mcp my.server tool {}\nend\n",
+        "user q\npermission-mcp srv tool.v2 {}\nend\n",
+        "user q\npermission-mcp a-very-long-server-name-for-tests tool-with-a-long-name-xyz {}\nend\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, home) = project(dir.path());
+        let mut d = permission_driver(&root, script);
+        with_places(&mut d, &root, &home);
+        d.advance(2);
+        d.event(key(KeyCode::Char('a')));
+        assert!(
+            !root.join(".claude").join("settings.local.json").exists(),
+            "{script}"
+        );
+        assert!(d.state.session_rules.allow.is_empty(), "{script}");
+        d.advance(1);
+        assert!(
+            d.kernel.rule_updates.iter().all(|r| r.allow.is_empty()),
+            "{script}"
+        );
+    }
+}
+
+#[test]
 fn settings_rewrite_keeps_other_keys_in_order_and_skips_a_rule_already_there() {
     let out = settings::rewrite_with_allow(
         Some(r#"{"model":"x","permissions":{"deny":["Y"],"allow":["Read"]},"z":[1, 2]}"#),

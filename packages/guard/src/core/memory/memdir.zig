@@ -53,7 +53,75 @@ pub fn ensure(gpa: std.mem.Allocator, state_root: []const u8, cwd: []const u8) ?
     const path = memdirPath(state_root, cwd, &buf);
     if (path.len == 0) return null;
     ensureDir(state_root, cwd) catch {};
+    pinRoot(path);
     return gpa.dupe(u8, path) catch null;
+}
+
+const PinnedRoot = struct { lexical: []const u8, physical: []const u8 };
+
+var pinned_lock: @import("platform").sync.Mutex = .{};
+var pinned_roots: std.ArrayList(PinnedRoot) = .empty;
+
+pub fn pinRoot(memdir_abs: []const u8) void {
+    if (memdir_abs.len == 0) return;
+    pinned_lock.lock();
+    defer pinned_lock.unlock();
+    _ = pinLocked(memdir_abs);
+}
+
+pub fn pinCheckedRoot(memdir_abs: []const u8, physical: []const u8) void {
+    if (memdir_abs.len == 0 or physical.len == 0) return;
+    pinned_lock.lock();
+    defer pinned_lock.unlock();
+    const keep = std.heap.page_allocator;
+    const physical_copy = keep.dupe(u8, physical) catch return;
+    for (pinned_roots.items) |*root| {
+        if (std.mem.eql(u8, root.lexical, memdir_abs)) {
+            keep.free(root.physical);
+            root.physical = physical_copy;
+            return;
+        }
+    }
+    const lexical = keep.dupe(u8, memdir_abs) catch {
+        keep.free(physical_copy);
+        return;
+    };
+    pinned_roots.append(keep, .{ .lexical = lexical, .physical = physical_copy }) catch {
+        keep.free(lexical);
+        keep.free(physical_copy);
+    };
+}
+
+pub fn pinnedRoot(gpa: std.mem.Allocator, memdir_abs: []const u8) ?[]u8 {
+    if (memdir_abs.len == 0) return null;
+    pinned_lock.lock();
+    defer pinned_lock.unlock();
+    const physical = pinLocked(memdir_abs) orelse return null;
+    return gpa.dupe(u8, physical) catch null;
+}
+
+fn pinLocked(memdir_abs: []const u8) ?[]const u8 {
+    for (pinned_roots.items) |root| {
+        if (std.mem.eql(u8, root.lexical, memdir_abs)) return root.physical;
+    }
+    if (memdir_abs.len + 1 > std.fs.max_path_bytes) return null;
+    var path_z: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(path_z[0..memdir_abs.len], memdir_abs);
+    path_z[memdir_abs.len] = 0;
+    var out: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved = pfs.finalPathAnyVolume(@ptrCast(&path_z), &out) orelse return null;
+    const keep = std.heap.page_allocator;
+    const lexical = keep.dupe(u8, memdir_abs) catch return null;
+    const physical = keep.dupe(u8, resolved) catch {
+        keep.free(lexical);
+        return null;
+    };
+    pinned_roots.append(keep, .{ .lexical = lexical, .physical = physical }) catch {
+        keep.free(lexical);
+        keep.free(physical);
+        return null;
+    };
+    return physical;
 }
 
 pub fn ensureDir(state_root: []const u8, cwd: []const u8) !void {

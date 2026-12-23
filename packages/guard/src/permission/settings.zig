@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const rule_spec = @import("rule_spec.zig");
+const path_fold = @import("path_fold.zig");
 const mode_mod = @import("mode.zig");
 
 // ============================================================================
@@ -300,7 +301,7 @@ pub fn isProtectedSessionPath(sessions_root: []const u8, path: []const u8) bool 
     return segmentNames(leaf, "meta.json") or segmentNames(leaf, "session.lock");
 }
 
-const SessionPathRootKind = enum { relative, posix, drive, unc };
+const SessionPathRootKind = enum { relative, posix, drive, unc, volume, device };
 
 fn stripSessionVerbatim(path: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, path, "\\\\?\\")) return path;
@@ -313,6 +314,8 @@ fn sessionPathRootKind(path: []const u8) SessionPathRootKind {
         if (path.len >= 8 and std.ascii.eqlIgnoreCase(path[4..8], "UNC\\")) return .unc;
         const rest = path[4..];
         if (rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':') return .drive;
+        if (rest.len >= 7 and std.ascii.eqlIgnoreCase(rest[0..7], "Volume{")) return .volume;
+        if (rest.len >= 11 and std.ascii.eqlIgnoreCase(rest[0..11], "GLOBALROOT\\")) return .device;
         return .relative;
     }
     if (path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
@@ -331,8 +334,9 @@ fn collectSessionSegments(
 ) error{OutOfMemory}!std.ArrayList([]const u8) {
     const trimmed = stripSessionVerbatim(path);
     const min_pop: usize = switch (root_kind) {
-        .drive => 1,
+        .drive, .volume => 1,
         .unc => 2,
+        .device => 3,
         .posix, .relative => 0,
     };
     var out: std.ArrayList([]const u8) = .empty;
@@ -400,48 +404,7 @@ fn segmentNames(segment: []const u8, name: []const u8) bool {
 fn openedNameMatches(segment: []const u8, name: []const u8) bool {
     const stream_start = std.mem.indexOfScalar(u8, segment, ':') orelse segment.len;
     const opened = std.mem.trimEnd(u8, segment[0..stream_start], ". ");
-    var index: usize = 0;
-    var matched: usize = 0;
-    while (index < opened.len) {
-        const folded = foldedLetters(opened[index..]);
-        if (folded.ascii.len > name.len - matched) return false;
-        for (folded.ascii, name[matched..][0..folded.ascii.len]) |got, expected| {
-            if (got != std.ascii.toLower(expected)) return false;
-        }
-        matched += folded.ascii.len;
-        index += folded.len;
-    }
-    return matched == name.len;
-}
-
-const FoldedLetters = struct { ascii: []const u8, len: usize };
-
-const lowered_bytes: [256]u8 = blk: {
-    var table: [256]u8 = undefined;
-    for (&table, 0..) |*byte, value| byte.* = std.ascii.toLower(@intCast(value));
-    break :blk table;
-};
-
-fn foldedLetters(rest: []const u8) FoldedLetters {
-    const lookalikes = [_]struct { utf8: []const u8, ascii: []const u8 }{
-        .{ .utf8 = "\u{130}", .ascii = "i" },
-        .{ .utf8 = "\u{131}", .ascii = "i" },
-        .{ .utf8 = "\u{17F}", .ascii = "s" },
-        .{ .utf8 = "\u{212A}", .ascii = "k" },
-        .{ .utf8 = "\u{DF}", .ascii = "ss" },
-        .{ .utf8 = "\u{1E9E}", .ascii = "ss" },
-        .{ .utf8 = "\u{FB00}", .ascii = "ff" },
-        .{ .utf8 = "\u{FB01}", .ascii = "fi" },
-        .{ .utf8 = "\u{FB02}", .ascii = "fl" },
-        .{ .utf8 = "\u{FB03}", .ascii = "ffi" },
-        .{ .utf8 = "\u{FB04}", .ascii = "ffl" },
-        .{ .utf8 = "\u{FB05}", .ascii = "st" },
-        .{ .utf8 = "\u{FB06}", .ascii = "st" },
-    };
-    for (lookalikes) |lookalike| {
-        if (std.mem.startsWith(u8, rest, lookalike.utf8)) return .{ .ascii = lookalike.ascii, .len = lookalike.utf8.len };
-    }
-    return .{ .ascii = lowered_bytes[rest[0]..][0..1], .len = 1 };
+    return path_fold.namesMayMatch(opened, name);
 }
 
 // ============================================================================
@@ -884,6 +847,23 @@ test "isProtectedSessionPath protects meta.json and session.lock under sessions_
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/shared/sessions/projects/meta.json"));
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/meta.json"));
     try testing.expect(!isProtectedSessionPath("/shared/sessions", "/repo/session.lock"));
+}
+
+test "isProtectedSessionPath compares a sessions root the way a normalization-insensitive volume does" {
+    try testing.expect(isProtectedSessionPath("/data/caf\u{E9}/sessions", "/data/cafe\u{301}/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/data/cafe\u{301}/sessions", "/data/CAF\u{C9}/Sessions/projects/abcd/0001/session.lock"));
+    try testing.expect(isProtectedSessionPath("/data/\u{434}\u{43E}\u{43A}/sessions", "/data/\u{414}\u{41E}\u{41A}/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/data/sessions", "/data/sessions/projects/abcd/0001/meta.j\u{17F}on"));
+    try testing.expect(!isProtectedSessionPath("/data/cafe/sessions", "/data/caf\u{E9}x/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(isProtectedSessionPath("/home/\u{5F20}\u{4E09}/sessions", "/home/\u{5F20}\u{4E09}/sessions/projects/abcd/0001/meta.json"));
+    try testing.expect(!isProtectedSessionPath("/home/\u{5F20}\u{4E09}/sessions", "/home/\u{674E}\u{56DB}/sessions/projects/abcd/0001/meta.json"));
+}
+
+test "isProtectedSessionPath reads volume GUID and device paths as rooted paths" {
+    try testing.expect(isProtectedSessionPath("\\\\?\\Volume{0a1b}\\data\\sessions", "\\\\?\\volume{0A1B}\\data\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(isProtectedSessionPath("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\data\\sessions", "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\data\\sessions\\projects\\abcd\\0001\\session.lock"));
+    try testing.expect(!isProtectedSessionPath("\\\\?\\Volume{0a1b}\\data\\sessions", "\\\\?\\Volume{ffff}\\data\\sessions\\projects\\abcd\\0001\\meta.json"));
+    try testing.expect(!isProtectedSessionPath("\\\\?\\Volume{0a1b}\\data\\sessions", "\\\\?\\Volume{0a1b}\\..\\..\\data\\other\\projects\\abcd\\0001\\meta.json"));
 }
 
 test "isProtectedSessionPath handles deep paths over 64/128 segments and clamps UNC .. at server/share" {

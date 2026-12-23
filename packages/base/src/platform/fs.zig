@@ -748,6 +748,212 @@ pub fn openZ(path: []const u8, flags: O, mode: c_uint) error{OpenFailed}!Fd {
     return fd;
 }
 
+pub const NoLinkOpenError = error{ OpenFailed, PathChanged };
+
+const darwin_nofollow_any: u32 = 0x20000000;
+
+pub fn openWithoutLinks(path: []const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len == 0 or path.len >= pbuf.len) {
+        setErrno(.NAMETOOLONG);
+        return error.OpenFailed;
+    }
+    @memcpy(pbuf[0..path.len], path);
+    pbuf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&pbuf);
+    if (is_windows) {
+        return windowsOpenWithoutLinks(path, path_z, flags, mode);
+    } else if (builtin.os.tag == .linux) {
+        return linuxOpenWithoutLinks(pbuf[0..path.len :0], flags, mode);
+    } else {
+        var no_links = flags;
+        no_links.NOFOLLOW = false;
+        no_links.CLOEXEC = true;
+        const raw: u32 = @bitCast(no_links);
+        const fd = std.c.open(path_z, @bitCast(raw | darwin_nofollow_any), mode);
+        if (fd >= 0) return fd;
+        return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+    }
+}
+
+fn linuxOpenWithoutLinks(path: [:0]u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    if (path[0] != '/') {
+        setErrno(.INVAL);
+        return error.OpenFailed;
+    }
+    const dir_flags: O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    var dir = std.c.open("/", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (dir < 0) return error.OpenFailed;
+    defer _ = std.c.close(dir);
+    const base_start = (std.mem.lastIndexOfScalar(u8, path, '/') orelse 0) + 1;
+    if (base_start >= path.len) {
+        setErrno(.ISDIR);
+        return error.OpenFailed;
+    }
+    var start: usize = 1;
+    while (start < base_start) {
+        var end = start;
+        while (path[end] != '/') end += 1;
+        if (end > start) {
+            path[end] = 0;
+            const next = std.c.openat(dir, path[start..end :0].ptr, dir_flags, @as(std.c.mode_t, 0));
+            if (next < 0) {
+                const replaced_by_link = lastErrnoIs(.LOOP) or (lastErrnoIs(.NOTDIR) and linuxIsLinkAt(dir, path[start..end :0].ptr));
+                path[end] = '/';
+                if (replaced_by_link) {
+                    setErrno(.LOOP);
+                    return error.PathChanged;
+                }
+                return error.OpenFailed;
+            }
+            path[end] = '/';
+            _ = std.c.close(dir);
+            dir = next;
+        }
+        start = end + 1;
+    }
+    var final = flags;
+    final.NOFOLLOW = true;
+    final.CLOEXEC = true;
+    const fd = std.c.openat(dir, path[base_start..].ptr, final, mode);
+    if (fd >= 0) return fd;
+    return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+}
+
+fn linuxIsLinkAt(dir: Fd, name: [*:0]const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+    var stx: std.os.linux.Statx = undefined;
+    const rc = std.os.linux.statx(dir, name, 0x100, std.os.linux.STATX.BASIC_STATS, &stx);
+    if (@as(isize, @bitCast(rc)) < 0) return false;
+    return (@as(u32, stx.mode) & S_IFMT) == S_IFLNK;
+}
+
+fn windowsOpenWithoutLinks(path: []const u8, path_z: [*:0]const u8, flags: O, mode: c_uint) NoLinkOpenError!Fd {
+    var deferred = flags;
+    deferred.TRUNC = false;
+    deferred.NOFOLLOW = true;
+    const fd = open(path_z, deferred, mode);
+    if (fd < 0) return if (lastErrnoIs(.LOOP)) error.PathChanged else error.OpenFailed;
+    errdefer close(fd);
+    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const final = windowsFdFinalPath(fd, volumeNameForm(path), &final_buf) orelse return error.OpenFailed;
+    if (!sameWindowsPath(final, path)) {
+        setErrno(.LOOP);
+        return error.PathChanged;
+    }
+    if (flags.TRUNC) setSize(fd, 0) catch return error.OpenFailed;
+    return fd;
+}
+
+fn windowsFdFinalPath(fd: Fd, form: VolumeNameForm, out: []u8) ?[]const u8 {
+    if (!is_windows) return null;
+    const raw = _get_osfhandle(fd);
+    if (raw == -1) return null;
+    const fetcher = HandleNames{ .handle = @ptrFromInt(@as(usize, @bitCast(raw))) };
+    if (builtin.is_test and volume_name_failures_for_test.contains(form)) return null;
+    const reported = fetcher.fetch(form, out) orelse return null;
+    return spellVolumeName(form, reported, out);
+}
+
+pub const VolumeNameForm = enum(u32) { dos = 0, guid = 1, nt = 2 };
+
+pub var volume_name_failures_for_test: std.EnumSet(VolumeNameForm) = .initEmpty();
+
+const verbatim_volume_prefix = "\\\\?\\Volume{";
+const nt_device_root = "\\\\?\\GLOBALROOT";
+
+pub fn volumeNameForm(path: []const u8) VolumeNameForm {
+    if (startsWithIgnoreCase(path, verbatim_volume_prefix)) return .guid;
+    if (startsWithIgnoreCase(path, nt_device_root ++ "\\")) return .nt;
+    return .dos;
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+pub fn spellVolumeName(form: VolumeNameForm, reported: []const u8, out: []u8) ?[]const u8 {
+    switch (form) {
+        .dos => {
+            if (!std.mem.startsWith(u8, reported, verbatim_prefix)) return copyInto(out, 0, reported);
+            const rest = reported[verbatim_prefix.len..];
+            if (!startsWithIgnoreCase(rest, verbatim_unc_marker)) return copyInto(out, 0, rest);
+            const spelled = copyInto(out, 2, rest[verbatim_unc_marker.len..]) orelse return null;
+            out[0] = '\\';
+            out[1] = '\\';
+            return spelled;
+        },
+        .guid => return if (startsWithIgnoreCase(reported, verbatim_volume_prefix)) copyInto(out, 0, reported) else null,
+        .nt => {
+            if (reported.len == 0 or reported[0] != '\\') return null;
+            const spelled = copyInto(out, nt_device_root.len, reported) orelse return null;
+            @memcpy(out[0..nt_device_root.len], nt_device_root);
+            return spelled;
+        },
+    }
+}
+
+fn copyInto(out: []u8, offset: usize, text: []const u8) ?[]const u8 {
+    if (out.len < offset + text.len) return null;
+    const dest = out[offset..][0..text.len];
+    if (@intFromPtr(dest.ptr) <= @intFromPtr(text.ptr)) std.mem.copyForwards(u8, dest, text) else std.mem.copyBackwards(u8, dest, text);
+    return out[0 .. offset + text.len];
+}
+
+pub fn firstVolumeSpelling(fetcher: anytype, out: []u8) ?[]const u8 {
+    for ([_]VolumeNameForm{ .dos, .guid, .nt }) |form| {
+        if (builtin.is_test and volume_name_failures_for_test.contains(form)) continue;
+        const reported = fetcher.fetch(form, out) orelse continue;
+        if (spellVolumeName(form, reported, out)) |spelled| return spelled;
+    }
+    return null;
+}
+
+const HandleNames = struct {
+    handle: std.os.windows.HANDLE,
+
+    fn fetch(self: HandleNames, form: VolumeNameForm, out: []u8) ?[]const u8 {
+        if (!is_windows) return null;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const n = GetFinalPathNameByHandleW(self.handle, &wbuf, wbuf.len, @intFromEnum(form));
+        if (n == 0 or n >= wbuf.len) return null;
+        const plain = fromWide(wbuf[0..n], out) orelse return null;
+        return std.mem.span(plain);
+    }
+};
+
+pub fn finalPathAnyVolume(file_name: [*:0]const u8, resolved_name: []u8) ?[]const u8 {
+    if (is_windows) {
+        const win = std.os.windows;
+        var wbuf: [win.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(file_name), &wbuf) catch return null;
+        const handle = CreateFileW(wide.ptr, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null);
+        if (handle == win.INVALID_HANDLE_VALUE) return null;
+        defer win.CloseHandle(handle);
+        return firstVolumeSpelling(HandleNames{ .handle = handle }, resolved_name);
+    } else {
+        const resolved = std.c.realpath(file_name, resolved_name.ptr) orelse return null;
+        return std.mem.span(resolved);
+    }
+}
+
+fn sameWindowsPath(opened: []const u8, expected: []const u8) bool {
+    var opened_segments = std.mem.tokenizeAny(u8, opened, "/\\");
+    var expected_segments = std.mem.tokenizeAny(u8, expected, "/\\");
+    while (true) {
+        const got = opened_segments.next();
+        const want = expected_segments.next();
+        if (got == null or want == null) return got == null and want == null;
+        if (!std.ascii.eqlIgnoreCase(got.?, win32SegmentSpelling(want.?))) return false;
+    }
+}
+
+fn win32SegmentSpelling(segment: []const u8) []const u8 {
+    if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return segment;
+    const trimmed = std.mem.trimEnd(u8, segment, ". ");
+    return if (trimmed.len == 0) segment else trimmed;
+}
+
 /// `read` 的 error-union 包装:收编 `std.posix.read(fd, buf) catch …` 样板。返回读到字节
 /// 数(0=EOF);<0 → error.ReadFailed。
 pub fn readZ(fd: Fd, buf: []u8) error{ReadFailed}!usize {
@@ -2272,6 +2478,85 @@ test "open with NOFOLLOW refuses a symlink and reports ELOOP, not a stale errno"
     const fd = open(link.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expect(fd >= 0);
     close(fd);
+}
+
+test "openWithoutLinks opens a plain path and refuses a link in any component" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/target.txt", .data = "keep" });
+    try @import("test_support.zig").symlinkOrSkip(tmp.dir, io, "real", "dir_link", .{ .is_directory = true });
+    try @import("test_support.zig").symlinkOrSkip(tmp.dir, io, "target.txt", "real/file_link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const sep = std.fs.path.sep_str;
+    const created = try std.mem.concat(a, u8, &.{ root, sep, "real", sep, "new.txt" });
+    defer a.free(created);
+    const through_dir = try std.mem.concat(a, u8, &.{ root, sep, "dir_link", sep, "target.txt" });
+    defer a.free(through_dir);
+    const through_file = try std.mem.concat(a, u8, &.{ root, sep, "real", sep, "file_link.txt" });
+    defer a.free(through_file);
+
+    const fd = try openWithoutLinks(created, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+    try std.testing.expect(writeAll(fd, "new"));
+    close(fd);
+    try std.testing.expectError(error.PathChanged, openWithoutLinks(through_dir, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
+    try std.testing.expectError(error.PathChanged, openWithoutLinks(through_file, .{ .ACCMODE = .WRONLY, .TRUNC = true }, 0));
+    var keep_buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "real/target.txt", &keep_buf));
+}
+
+test "sameWindowsPath reads a trailing dot or space the way Win32 opens the name" {
+    try std.testing.expect(sameWindowsPath("C:\\some\\dir\\new.txt", "C:\\some\\dir\\new.txt."));
+    try std.testing.expect(sameWindowsPath("C:\\some\\dir\\new.txt", "c:/some/dir/NEW.TXT . "));
+    try std.testing.expect(sameWindowsPath("\\\\srv\\share\\a.txt", "\\\\srv\\share\\a.txt"));
+    try std.testing.expect(!sameWindowsPath("C:\\some\\dirnew.txt", "C:\\some\\dir\\new.txt"));
+    try std.testing.expect(!sameWindowsPath("C:\\other\\new.txt", "C:\\some\\new.txt"));
+}
+
+const FakeVolumeNames = struct {
+    fn fetch(_: FakeVolumeNames, form: VolumeNameForm, out: []u8) ?[]const u8 {
+        const reported: []const u8 = switch (form) {
+            .dos => "\\\\?\\C:\\work\\a.txt",
+            .guid => "\\\\?\\Volume{0a1b2c3d}\\work\\a.txt",
+            .nt => "\\Device\\HarddiskVolume3\\work\\a.txt",
+        };
+        if (out.len < reported.len) return null;
+        @memcpy(out[0..reported.len], reported);
+        return out[0..reported.len];
+    }
+};
+
+test "a final path falls back from the drive name to the volume GUID and then the device name" {
+    defer volume_name_failures_for_test = .initEmpty();
+    var out: [256]u8 = undefined;
+    volume_name_failures_for_test = .initEmpty();
+    try std.testing.expectEqualStrings("C:\\work\\a.txt", firstVolumeSpelling(FakeVolumeNames{}, &out).?);
+    volume_name_failures_for_test = .initMany(&.{.dos});
+    const guid = firstVolumeSpelling(FakeVolumeNames{}, &out).?;
+    try std.testing.expectEqualStrings("\\\\?\\Volume{0a1b2c3d}\\work\\a.txt", guid);
+    try std.testing.expectEqual(VolumeNameForm.guid, volumeNameForm(guid));
+    volume_name_failures_for_test = .initMany(&.{ .dos, .guid });
+    const device = firstVolumeSpelling(FakeVolumeNames{}, &out).?;
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\work\\a.txt", device);
+    try std.testing.expectEqual(VolumeNameForm.nt, volumeNameForm(device));
+    volume_name_failures_for_test = .initMany(&.{ .dos, .guid, .nt });
+    try std.testing.expect(firstVolumeSpelling(FakeVolumeNames{}, &out) == null);
+}
+
+test "a reported final path keeps its own spelling for each volume name form" {
+    var out: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("\\\\srv\\share\\a.txt", spellVolumeName(.dos, "\\\\?\\UNC\\srv\\share\\a.txt", &out).?);
+    try std.testing.expectEqualStrings("C:\\", spellVolumeName(.dos, "\\\\?\\C:\\", &out).?);
+    try std.testing.expect(spellVolumeName(.guid, "\\Device\\X\\a", &out) == null);
+    try std.testing.expect(spellVolumeName(.nt, "C:\\a", &out) == null);
+    try std.testing.expectEqual(VolumeNameForm.dos, volumeNameForm("C:\\work"));
+    var in_place: [64]u8 = undefined;
+    const reported = "\\Device\\HarddiskVolume3\\a";
+    @memcpy(in_place[0..reported.len], reported);
+    try std.testing.expectEqualStrings("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3\\a", spellVolumeName(.nt, in_place[0..reported.len], &in_place).?);
 }
 
 test "plainWin32Path gives a verbatim drive or UNC path its plain spelling on every platform" {

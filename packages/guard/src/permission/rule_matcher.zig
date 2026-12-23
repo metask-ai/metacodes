@@ -41,6 +41,7 @@ const std = @import("std");
 const Decision = @import("decision.zig").Decision;
 const util_json = @import("metacodes-base").util.json;
 const rule_spec = @import("rule_spec.zig");
+const path_fold = @import("path_fold.zig");
 const bash_parser = @import("bash_parser.zig");
 
 pub const Rule = struct {
@@ -157,7 +158,13 @@ pub const RuleSet = struct {
         const fold = decision != .allow or host_windows;
         const canon = canonicalizeForGlob(self.allocator, path_raw, fold);
         defer if (canon.owned) |o| self.allocator.free(o);
-        return globMatchFolded(pattern, canon.path, fold);
+        if (globMatchFolded(pattern, canon.path, fold)) return true;
+        if (decision == .allow or (path_fold.isAscii(pattern) and path_fold.isAscii(canon.path))) return false;
+        const pattern_key = path_fold.keyAlloc(self.allocator, pattern) catch return true;
+        defer self.allocator.free(pattern_key);
+        const path_key = path_fold.keyAlloc(self.allocator, canon.path) catch return true;
+        defer self.allocator.free(path_key);
+        return globMatchFolded(pattern_key, path_key, fold);
     }
 };
 
@@ -566,6 +573,20 @@ test "#1558 a deny or ask path_glob reads both separators and ignores ASCII case
     var nb = try pathRules1558(std.testing.allocator, "NotebookEdit", &.{.{ "secrets/**", .deny }});
     defer nb.deinit();
     try expectMatch1558(.deny, &nb, "NotebookEdit", "{\"notebook_path\":\"secrets/a.ipynb\",\"new_source\":\"x\"}");
+}
+
+test "a deny or ask path_glob compares names the way a case-insensitive, normalization-insensitive volume does" {
+    for ([_]Decision{ .deny, .ask }) |decision| {
+        var rs = try pathRules1558(std.testing.allocator, "Write", &.{ .{ "**/.profile", decision }, .{ "caf\u{E9}/**", decision } });
+        defer rs.deinit();
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"home/.pro\u{FB01}le\"}");
+        try expectMatch1558(decision, &rs, "Write", "{\"file_path\":\"CAFE\u{301}/a.txt\"}");
+        try expectMatch1558(null, &rs, "Write", "{\"file_path\":\"cafe/a.txt\"}");
+    }
+    var allow = try pathRules1558(std.testing.allocator, "Write", &.{.{ "cafe/**", .allow }});
+    defer allow.deinit();
+    try expectMatch1558(null, &allow, "Write", "{\"file_path\":\"caf\u{E9}/a.txt\"}");
+    try expectMatch1558(null, &allow, "Write", "{\"file_path\":\"\u{FF43}afe/a.txt\"}");
 }
 
 test "#1558 an allow path_glob keeps the host's own reading" {

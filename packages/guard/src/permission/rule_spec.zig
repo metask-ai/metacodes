@@ -28,6 +28,7 @@ const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路
 const pfs = @import("platform").fs;
 const mcp_naming = @import("../mcp/naming.zig");
 const path_mod = @import("metacodes-base").util.path;
+const path_fold = @import("path_fold.zig");
 
 const host_windows = @import("builtin").os.tag == .windows;
 
@@ -246,7 +247,8 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
     };
 
     const fold = mode != .allow or host_windows;
-    const orig_match = matchesPathCandidate(gpa, pp, mctx, file_path, fold) catch return fail_closed;
+    const names = mode != .allow;
+    const orig_match = matchesPathCandidate(gpa, pp, mctx, file_path, fold, names) catch return fail_closed;
     switch (mode) {
         .allow => if (!orig_match) return false,
         .deny, .ask => if (orig_match) return true,
@@ -265,7 +267,7 @@ fn matchesPathDual(pp: PathPattern, mctx: *const MatchContext, file_path_raw: []
     const direct_match = if (std.mem.eql(u8, phys, file_path))
         orig_match
     else
-        matchesPathCandidate(gpa, pp, mctx, phys, fold) catch return fail_closed;
+        matchesPathCandidate(gpa, pp, mctx, phys, fold, names) catch return fail_closed;
     if (direct_match) return true;
 
     return matchesPhysicalAnchor(gpa, pp, mctx, file_path, phys, mode, fold) catch return fail_closed;
@@ -277,12 +279,45 @@ fn matchesPathCandidate(
     mctx: *const MatchContext,
     file_path: []const u8,
     fold: bool,
+    names: bool,
+) error{OutOfMemory}!bool {
+    if (try matchesPathSpellings(gpa, pp, mctx, file_path, fold)) return true;
+    if (!names or !hasNonAscii(&.{ file_path, pp.glob, mctx.cwd, mctx.project_root, mctx.home })) return false;
+    const path_key = try path_fold.keyAlloc(gpa, file_path);
+    defer gpa.free(path_key);
+    const glob_key = try path_fold.keyAlloc(gpa, pp.glob);
+    defer gpa.free(glob_key);
+    const cwd_key = try path_fold.keyAlloc(gpa, mctx.cwd);
+    defer gpa.free(cwd_key);
+    const project_key = try path_fold.keyAlloc(gpa, mctx.project_root);
+    defer gpa.free(project_key);
+    const home_key = try path_fold.keyAlloc(gpa, mctx.home);
+    defer gpa.free(home_key);
+    var keyed_mctx = mctx.*;
+    keyed_mctx.cwd = cwd_key;
+    keyed_mctx.project_root = project_key;
+    keyed_mctx.home = home_key;
+    const keyed_pp = PathPattern{ .anchor = pp.anchor, .glob = glob_key };
+    return matchesPathSpellings(gpa, keyed_pp, &keyed_mctx, path_key, fold);
+}
+
+fn matchesPathSpellings(
+    gpa: std.mem.Allocator,
+    pp: PathPattern,
+    mctx: *const MatchContext,
+    file_path: []const u8,
+    fold: bool,
 ) error{OutOfMemory}!bool {
     if (matchesPathPattern(pp, mctx, file_path, fold)) return true;
     if (!fold) return false;
     const opened = (try openedSpelling(gpa, file_path)) orelse return false;
     defer gpa.free(opened);
     return matchesPathPattern(pp, mctx, opened, fold);
+}
+
+fn hasNonAscii(parts: []const []const u8) bool {
+    for (parts) |part| if (!path_fold.isAscii(part)) return true;
+    return false;
 }
 
 fn matchesPhysicalAnchor(
@@ -314,7 +349,7 @@ fn matchesPhysicalAnchor(
         .home => phys_mctx.home = anchor_norm,
         .absolute => unreachable,
     }
-    return matchesPathCandidate(gpa, pp, &phys_mctx, phys, fold);
+    return matchesPathCandidate(gpa, pp, &phys_mctx, phys, fold, mode != .allow);
 }
 
 const AbsolutePrefixSplit = struct {
@@ -382,7 +417,7 @@ fn matchesPhysicalAbsoluteAnchor(
     const prefix_norm = normalizeLexical(&phys_norm_buf, prefix_phys) orelse return false;
     if (std.mem.eql(u8, prefix_norm, literal_norm)) return false;
 
-    return matchesUnderPrefixCandidate(gpa, phys, prefix_norm, split.rem_glob, folding);
+    return matchesUnderPrefixCandidate(gpa, phys, prefix_norm, split.rem_glob, folding, mode != .allow);
 }
 
 fn matchesAbsoluteUnderTrustedRoot(
@@ -417,10 +452,29 @@ fn matchesAbsoluteUnderTrustedRoot(
     var rewritten_buf: [std.fs.max_path_bytes]u8 = undefined;
     const rewritten_norm = normalizeLexical(&rewritten_buf, rewritten_raw) orelse return false;
 
-    return matchesUnderPrefixCandidate(gpa, phys, rewritten_norm, rem_glob, folding);
+    return matchesUnderPrefixCandidate(gpa, phys, rewritten_norm, rem_glob, folding, false);
 }
 
 fn matchesUnderPrefixCandidate(
+    gpa: std.mem.Allocator,
+    phys: []const u8,
+    base: []const u8,
+    rem_glob: []const u8,
+    folding: bool,
+    names: bool,
+) error{OutOfMemory}!bool {
+    if (try matchesUnderPrefixSpellings(gpa, phys, base, rem_glob, folding)) return true;
+    if (!names or !hasNonAscii(&.{ phys, base, rem_glob })) return false;
+    const phys_key = try path_fold.keyAlloc(gpa, phys);
+    defer gpa.free(phys_key);
+    const base_key = try path_fold.keyAlloc(gpa, base);
+    defer gpa.free(base_key);
+    const glob_key = try path_fold.keyAlloc(gpa, rem_glob);
+    defer gpa.free(glob_key);
+    return matchesUnderPrefixSpellings(gpa, phys_key, base_key, glob_key, folding);
+}
+
+fn matchesUnderPrefixSpellings(
     gpa: std.mem.Allocator,
     phys: []const u8,
     base: []const u8,
@@ -481,8 +535,32 @@ pub fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}
     };
 }
 
+pub const BoundPath = struct {
+    path: []const u8,
+    follow_final_link: bool,
+    physical: ?[]const u8,
+    dangling_link: bool = false,
+};
+
+pub threadlocal var bound_paths: []const BoundPath = &.{};
+
+pub fn boundTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?PhysicalPath {
+    var want_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const want = normalizeLexical(&want_buf, path) orelse return null;
+    for (bound_paths) |bound| {
+        if (!bound.follow_final_link) continue;
+        var have_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const have = normalizeLexical(&have_buf, bound.path) orelse continue;
+        if (!std.mem.eql(u8, have, want)) continue;
+        const physical = bound.physical orelse return if (bound.dangling_link) .dangling_link else .unresolved;
+        return .{ .resolved = try gpa.dupe(u8, physical) };
+    }
+    return null;
+}
+
 pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!PhysicalPath {
     if (path.len == 0 or path.len > std.fs.max_path_bytes) return .unresolved;
+    if (bound_paths.len > 0) if (try boundTarget(gpa, path)) |bound| return bound;
     const scratch = try gpa.alloc(u8, 2 * (std.fs.max_path_bytes + 1));
     defer gpa.free(scratch);
     const query = scratch[0 .. std.fs.max_path_bytes + 1];
@@ -492,10 +570,9 @@ pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemor
         const prefix: []const u8 = if (end == 0) "." else path[0..end];
         @memcpy(query[0..prefix.len], prefix);
         query[prefix.len] = 0;
-        if (pfs.finalPath(@ptrCast(query.ptr), found.ptr)) |resolved_z| {
-            const resolved = std.mem.span(resolved_z);
-            const joiner: []const u8 = if (end == 0) "/" else "";
+        if (pfs.finalPathAnyVolume(@ptrCast(query.ptr), found)) |resolved| {
             const tail = path[end..];
+            const joiner: []const u8 = if (joinNeedsSeparator(host_windows, resolved, tail)) std.fs.path.sep_str else "";
             const out = try gpa.alloc(u8, resolved.len + joiner.len + tail.len);
             @memcpy(out[0..resolved.len], resolved);
             @memcpy(out[resolved.len .. resolved.len + joiner.len], joiner);
@@ -509,6 +586,11 @@ pub fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemor
         }
         end = parentPrefixEnd(path, end) orelse return .unresolved;
     }
+}
+
+fn joinNeedsSeparator(windows: bool, resolved: []const u8, tail: []const u8) bool {
+    if (resolved.len == 0 or tail.len == 0) return false;
+    return !isPathSeparator(windows, resolved[resolved.len - 1]) and !isPathSeparator(windows, tail[0]);
 }
 
 fn parentPrefixEnd(path: []const u8, end: usize) ?usize {
@@ -736,6 +818,14 @@ fn basenameMatchesAnyDepth(pattern: []const u8, rel: []const u8, fold: bool) boo
     var cut = rel.len;
     while (cut > 0 and !isPathSeparator(fold, rel[cut - 1])) cut -= 1;
     return matchGitignoreGlob(pattern, rel[cut..], fold);
+}
+
+pub fn physicalWithin(path: []const u8, root: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_norm = normalizeLexical(&path_buf, path) orelse return false;
+    const root_norm = normalizeLexical(&root_buf, root) orelse return false;
+    return isUnder(path_norm, root_norm, false);
 }
 
 fn isUnder(path: []const u8, base: []const u8, fold: bool) bool {
@@ -1657,6 +1747,42 @@ fn expectRule1558(expected: bool, rule: []const u8, mctx: *const MatchContext, t
     };
 }
 
+test "a bound path stands in for its own physical target and for no other path" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const target = try std.fs.path.join(testing.allocator, &.{ root, "a.txt" });
+    defer testing.allocator.free(target);
+    const other = try std.fs.path.join(testing.allocator, &.{ root, "b.txt" });
+    defer testing.allocator.free(other);
+    const bound = [_]BoundPath{
+        .{ .path = target, .follow_final_link = true, .physical = "/bound/elsewhere/a.txt" },
+        .{ .path = other, .follow_final_link = false, .physical = "/bound/elsewhere/b.txt" },
+    };
+    bound_paths = &bound;
+    defer bound_paths = &.{};
+    const hit = try physicalTarget(testing.allocator, target);
+    defer if (hit == .resolved) testing.allocator.free(hit.resolved);
+    try testing.expectEqualStrings("/bound/elsewhere/a.txt", hit.resolved);
+    const miss = try physicalTarget(testing.allocator, other);
+    defer if (miss == .resolved) testing.allocator.free(miss.resolved);
+    try testing.expect(std.mem.indexOf(u8, miss.resolved, "bound") == null);
+}
+
+test "a resolved prefix and the rest of the path join with one separator, whatever root the prefix resolves to" {
+    try testing.expect(joinNeedsSeparator(true, "C:\\some\\dir", "new.txt"));
+    try testing.expect(!joinNeedsSeparator(true, "C:\\", "new.txt"));
+    try testing.expect(!joinNeedsSeparator(true, "\\\\srv\\share\\", "new.txt"));
+    try testing.expect(joinNeedsSeparator(true, "\\\\srv\\share", "new.txt"));
+    try testing.expect(!joinNeedsSeparator(true, "C:\\some\\dir", "\\new.txt"));
+    try testing.expect(!joinNeedsSeparator(false, "/", "etc/passwd"));
+    try testing.expect(!joinNeedsSeparator(false, "/proj", "/src/a.zig"));
+    try testing.expect(joinNeedsSeparator(false, "/proj", "a.zig"));
+    try testing.expect(joinNeedsSeparator(false, "/proj\\", "a.zig"));
+    try testing.expect(!joinNeedsSeparator(false, "/proj", ""));
+}
+
 test "#1558 deny and ask path rules read both separators and ignore ASCII case on every platform" {
     const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
     for ([_]RuleMode{ .deny, .ask }) |mode| {
@@ -1698,6 +1824,41 @@ test "#1558 Windows: a drive-anchored rule matches the full drive path, case and
     try expectRule1558(true, "Write(secrets/**)", &mctx, "Write", "{\"file_path\":\"C:\\\\proj\\\\Secrets\\\\api.key\"}", .deny);
     try expectRule1558(false, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"C:\\\\proj\\\\src\\\\..\\\\..\\\\Windows\\\\evil.txt\"}", .allow);
     try expectRule1558(true, "Write(src/**)", &mctx, "Write", "{\"file_path\":\"c:\\\\PROJ\\\\Src\\\\a.zig\"}", .allow);
+}
+
+test "deny and ask path rules compare names the way a case-insensitive, normalization-insensitive volume does" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    for ([_]RuleMode{ .deny, .ask }) |mode| {
+        try expectRule1558(true, "Write(.profile)", &mctx, "Write", "{\"file_path\":\".pro\u{FB01}le\"}", mode);
+        try expectRule1558(true, "Write(.profile)", &mctx, "Write", "{\"file_path\":\"sub/.PRO\u{FB01}LE\"}", mode);
+        try expectRule1558(true, "Write(.config/kit/**)", &mctx, "Write", "{\"file_path\":\".config/\u{212A}it/a.toml\"}", mode);
+        try expectRule1558(true, "Write(stra\u{DF}e/**)", &mctx, "Write", "{\"file_path\":\"STRASSE/a.txt\"}", mode);
+        try expectRule1558(true, "Write(caf\u{E9}.txt)", &mctx, "Write", "{\"file_path\":\"cafe\u{301}.txt\"}", mode);
+        try expectRule1558(true, "Write(cafe\u{301}.txt)", &mctx, "Write", "{\"file_path\":\"CAF\u{C9}.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{414}\u{43E}\u{43A}/**)", &mctx, "Write", "{\"file_path\":\"\u{434}\u{43E}\u{43A}/a.txt\"}", mode);
+        try expectRule1558(true, "Read(~/.ssh/**)", &mctx, "Read", "{\"file_path\":\"~/.\u{17F}sh/id_rsa\"}", mode);
+        try expectRule1558(true, "Write(.env)", &mctx, "Write", "{\"file_path\":\".e\u{200C}nv\"}", mode);
+        try expectRule1558(true, "Write(\u{304C}\u{3063}\u{3053}\u{3046}/**)", &mctx, "Write", "{\"file_path\":\"\u{304B}\u{3099}\u{3063}\u{3053}\u{3046}/a.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{8C48}/**)", &mctx, "Write", "{\"file_path\":\"\u{F900}/a.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{41F}\u{430}\u{43F}\u{43A}\u{430}/**)", &mctx, "Write", "{\"file_path\":\"\u{43F}\u{410}\u{41F}\u{41A}\u{410}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(.env)", &mctx, "Write", "{\"file_path\":\".env\u{301}\"}", mode);
+        try expectRule1558(false, "Write(secret.txt)", &mctx, "Write", "{\"file_path\":\"s\u{E9}cret.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{673A}\u{5BC6}/**)", &mctx, "Write", "{\"file_path\":\"\u{516C}\u{5F00}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{673A}\u{5BC6}/**)", &mctx, "Write", "{\"file_path\":\"\u{6587}\u{6863}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{516C}\u{5F00}/**)", &mctx, "Write", "{\"file_path\":\"\u{6587}\u{6863}/a.txt\"}", mode);
+        try expectRule1558(false, "Write(\u{41F}\u{430}\u{43F}\u{43A}\u{430}/**)", &mctx, "Write", "{\"file_path\":\"\u{444}\u{430}\u{439}\u{43B}/a.txt\"}", mode);
+        try expectRule1558(true, "Write(\u{673A}\u{5BC6}/**)", &mctx, "Write", "{\"file_path\":\"\u{673A}\u{5BC6}/a.txt\"}", mode);
+    }
+}
+
+test "allow path rules never widen through Unicode case or normalization folding" {
+    const mctx = MatchContext{ .cwd = "/proj", .project_root = "/proj", .home = "/home/u", .alloc = testing.allocator };
+    try expectRule1558(false, "Write(kit/**)", &mctx, "Write", "{\"file_path\":\"\u{212A}it/a.txt\"}", .allow);
+    try expectRule1558(false, "Write(cafe.txt)", &mctx, "Write", "{\"file_path\":\"caf\u{E9}.txt\"}", .allow);
+    try expectRule1558(false, "Write(caf\u{E9}.txt)", &mctx, "Write", "{\"file_path\":\"cafe\u{301}.txt\"}", .allow);
+    try expectRule1558(false, "Write(fi/**)", &mctx, "Write", "{\"file_path\":\"\u{FB01}/a.txt\"}", .allow);
+    try expectRule1558(false, "Write(\u{434}\u{43E}\u{43A}/**)", &mctx, "Write", "{\"file_path\":\"\u{444}\u{430}\u{439}/a.txt\"}", .allow);
+    try expectRule1558(true, "Write(caf\u{E9}.txt)", &mctx, "Write", "{\"file_path\":\"caf\u{E9}.txt\"}", .allow);
 }
 
 test "#1558 a path rule's anchor is a whole directory, not a name prefix" {
