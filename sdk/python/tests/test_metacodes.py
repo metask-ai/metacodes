@@ -1468,7 +1468,8 @@ print(json.dumps(requests))
                 session = self.session(runtime, provider, on_ui_request=on_ui_request)
                 session.run("write three times")
         # AgentCore names Windows paths with forward slashes; compare as paths.
-        self.assertEqual([Path(target) for target in asked], [self.root / "a.txt", self.root / "b.txt"])
+        physical_root = Path(os.path.realpath(self.root))
+        self.assertEqual([Path(target) for target in asked], [physical_root / "a.txt", physical_root / "b.txt"])
         self.assertTrue((self.root / "a.txt").exists())
         self.assertTrue((self.root / "b.txt").exists())
 

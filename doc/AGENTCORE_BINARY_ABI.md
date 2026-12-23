@@ -3391,7 +3391,10 @@ when the call's target was resolved before its permission decision, `target`
 and the grant key are that resolved physical path instead (symlinks and Windows
 junctions followed), so a grant never covers a path that now leads to another
 file through a link; a target whose link has no existing file offers no
-`file_target`. The tool reads only the top-level member, so a nested object or
+`file_target`. Because `target` is that resolved physical path (links followed,
+Windows short names expanded), a Host should not compare it as a string with
+the spelling it passed in; resolve its own path the same way first (for example
+`fs.realpathSync.native` in Node or `os.path.realpath` in Python). The tool reads only the top-level member, so a nested object or
 an escaped key carrying a second `file_path` names nothing. It offers
 `file_target` only when a strict JSON parse of the arguments finds the same
 top-level path string; arguments that do not name a file the tool could open
