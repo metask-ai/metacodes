@@ -105,6 +105,92 @@ fn a_verbatim_install_path_loses_only_its_prefix() {
 }
 
 #[test]
+fn a_verbatim_path_whose_first_folder_starts_with_a_non_ascii_character_loses_its_prefix() {
+    for (verbatim, plain) in [
+        (r"\\?\D:\工作\repo", r"D:\工作\repo"),
+        (r"\\?\E:\é\x", r"E:\é\x"),
+        (r"\\?\D:\😀\x", r"D:\😀\x"),
+        (
+            r"\\?\D:\软件\metacodes\bin\metacodes-tui.exe",
+            r"D:\软件\metacodes\bin\metacodes-tui.exe",
+        ),
+        (r"\\?\UNC\服务器\共享\repo", r"\\服务器\共享\repo"),
+    ] {
+        assert_eq!(
+            without_verbatim(PathBuf::from(verbatim)),
+            PathBuf::from(plain)
+        );
+    }
+    for path in [
+        r"\\?\工作\repo",
+        r"\\?\é",
+        r"\\?\😀",
+        r"\\?\UN",
+        r"\\?\UNé\x",
+    ] {
+        assert_eq!(without_verbatim(PathBuf::from(path)), PathBuf::from(path));
+    }
+}
+
+#[test]
+fn a_verbatim_sessions_root_with_non_ascii_names_is_judged_without_a_panic() {
+    use metacodes_tui::kernel::SessionsRootError;
+    use metacodes_tui::kernel::resolve_sessions_root;
+    let resolve = |path: &str| resolve_sessions_root(Some(Path::new(path)), None, None);
+    for plain in [
+        r"\\?\D:\工作\repo",
+        r"\\?\E:\é\x",
+        r"\\?\D:\😀\x",
+        r"\\?\C:\aé工.txt\x",
+        r"\\?\C:\COé1\x",
+        r"\\?\C:\LPTé\x",
+        r"\\?\C:\COMé.txt\x",
+    ] {
+        let expected = if cfg!(windows) {
+            Ok(Some(without_verbatim(PathBuf::from(plain))))
+        } else {
+            Err(SessionsRootError::NotAbsolute)
+        };
+        assert_eq!(resolve(plain), expected, "{plain}");
+    }
+    for unsupported in [
+        r"\\?\工作\repo",
+        r"\\?\é1\x",
+        r"\\?\😀\x",
+        r"\\?\C:\COM¹\x",
+        r"\\?\C:\lpt².txt\x",
+    ] {
+        assert_eq!(
+            resolve(unsupported),
+            Err(SessionsRootError::VerbatimUnsupported),
+            "{unsupported}"
+        );
+    }
+}
+
+#[test]
+fn add_dir_resolves_folders_with_non_ascii_names() {
+    use metacodes_tui::commands::add_dir;
+    use metacodes_tui::kernel::real_path;
+    let work = tempfile::tempdir().unwrap();
+    for name in ["工作", "é", "😀"] {
+        std::fs::create_dir(work.path().join(name)).unwrap();
+        let cwd = work.path().display().to_string();
+        let resolved = real_path(&work.path().join(name)).unwrap();
+        assert_eq!(add_dir::resolve(&cwd, name), resolved.display().to_string());
+        assert_eq!(
+            add_dir::resolve(&cwd, &work.path().join(name).display().to_string()),
+            resolved.display().to_string()
+        );
+        let missing = work.path().join(name).join("缺失");
+        assert_eq!(
+            add_dir::resolve(&cwd, &missing.display().to_string()),
+            missing.display().to_string()
+        );
+    }
+}
+
+#[test]
 fn other_paths_stay_as_they_are() {
     for path in [
         "/Users/someone/work",
