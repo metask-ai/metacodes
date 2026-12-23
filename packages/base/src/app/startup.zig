@@ -200,6 +200,7 @@ pub const Preview = struct {
     comment_guard: bool = false,
     background_watchdog: bool = false,
     monitor_events: bool = false,
+    task_evidence: bool = false,
 };
 
 pub const Frontend = struct {

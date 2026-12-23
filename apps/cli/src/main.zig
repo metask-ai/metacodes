@@ -2100,7 +2100,8 @@ const core_help =
     \\  --state-dir <path>        State root for config, credentials, KG, and MCP
     \\  --sessions-dir <path>     Root directory for saved sessions
     \\  --preview[=<list>]        Enable preview features: execute_code, teamwork,
-    \\                            comment_guard, background_watchdog, monitor_events
+    \\                            comment_guard, background_watchdog, monitor_events,
+    \\                            task_evidence
     \\  --no-preview[=<list>]     Disable all or listed preview features, overriding config.json
     \\  --no-theme                Disable terminal colors
     \\  --verbose                 Verbose output

@@ -184,6 +184,42 @@ const SESSION_TASK_UPDATE_PROPS: []const json.PropSpec = &.{
     json.PropSpec{ .name = "addBlockedBy", .type = "array", .description = "Task ids that block this task", .items_type = "string" },
 };
 
+const TASK_BASIS_PROP: json.PropSpec = .{ .name = "basis", .type = "string", .description = "Required with status=completed: the rule, requirement or instruction the conclusion rests on, quoted word for word, and where it is written (file, section, or the task statement)." };
+const TASK_EVIDENCE_PROP: json.PropSpec = .{ .name = "evidence", .type = "string", .description = "Required with status=completed: what you actually observed that meets the basis (file contents, command output, figures), and where." };
+const TASK_OVERTURNED_BY_PROP: json.PropSpec = .{ .name = "overturned_by", .type = "string", .description = "Required to reopen a closed task (status=pending or in_progress): the new evidence or rule text that overturns the recorded basis, quoted, and where it is." };
+const TASK_CONCLUSION_PROP: json.PropSpec = .{ .name = "conclusion", .type = "string", .description = "Required with status=completed: the conclusion you reached. Required with failed or deleted: why the task is dropped." };
+
+const TaskVariant = struct { description: []const u8, prop_specs: []const json.PropSpec };
+
+fn taskEvidenceVariant(name: []const u8, tinykg: bool) ?TaskVariant {
+    if (std.mem.eql(u8, name, "TaskCreate")) return .{
+        .description = if (tinykg) descriptions.TASK_CREATE_TINYKG_EVIDENCE_DESC else descriptions.TASK_CREATE_SESSION_EVIDENCE_DESC,
+        .prop_specs = comptime builtinEntry("TaskCreate").?.input_schema.prop_specs.? ++ &[_]json.PropSpec{
+            .{ .name = "objects", .type = "array", .description = "Create one task per listed object (for example one per claim, file or record), titled \"<subject>: <object>\" with the same description. At most 200.", .items_type = "string" },
+        },
+    };
+    if (std.mem.eql(u8, name, "TaskUpdate")) return if (tinykg) .{
+        .description = descriptions.TASK_UPDATE_TINYKG_EVIDENCE_DESC,
+        .prop_specs = comptime &(withConclusion(builtinEntry("TaskUpdate").?.input_schema.prop_specs.?) ++ [_]json.PropSpec{ TASK_BASIS_PROP, TASK_EVIDENCE_PROP, TASK_OVERTURNED_BY_PROP }),
+    } else .{
+        .description = descriptions.TASK_UPDATE_SESSION_EVIDENCE_DESC,
+        .prop_specs = SESSION_TASK_UPDATE_PROPS ++ &[_]json.PropSpec{ TASK_CONCLUSION_PROP, TASK_BASIS_PROP, TASK_EVIDENCE_PROP, TASK_OVERTURNED_BY_PROP },
+    };
+    if (std.mem.eql(u8, name, "TaskStop")) return .{
+        .description = descriptions.TASK_STOP_EVIDENCE_DESC,
+        .prop_specs = builtinEntry("TaskStop").?.input_schema.prop_specs.?,
+    };
+    return null;
+}
+
+fn withConclusion(comptime specs: []const json.PropSpec) [specs.len]json.PropSpec {
+    var out = specs[0..specs.len].*;
+    for (&out) |*spec| {
+        if (std.mem.eql(u8, spec.name, TASK_CONCLUSION_PROP.name)) spec.* = TASK_CONCLUSION_PROP;
+    }
+    return out;
+}
+
 const MONITOR_EVENTS_PROP_SPECS: []const json.PropSpec = &.{
     .{ .name = "command", .type = "string", .description = "Shell command to run; each stdout line becomes an event" },
     .{ .name = "description", .type = "string", .description = "Short description of what is being monitored, shown in every event notification" },
@@ -916,17 +952,21 @@ pub fn toToolDefinitionsFull(
     for (registry) |*tool| {
         if (!tool.offeredIn(offer)) continue;
         const monitor_events = preview.monitor_events and std.mem.eql(u8, tool.name, "Monitor");
+        const evidence_variant = if (preview.task_evidence) taskEvidenceVariant(tool.name, offer.tinykg) else null;
         const desc: []const u8 = blk: {
             // env override(slot "TOOL_DESC_<UPPER_NAME>")优先于 describe_fn / 静态描述。
             // 用于提示词 A/B 实验:同一二进制按 env 切换工具描述,无需重编译。
             if (overrideToolDesc(allocator, tool.name)) |ov| break :blk ov;
             if (monitor_events) break :blk monitor_tool.EVENTS_DESCRIPTION;
+            if (evidence_variant) |variant| break :blk variant.description;
             if (prompt_ctx) |pc| {
                 if (tool.describe_fn) |df| break :blk try df(allocator, pc);
             }
             break :blk tool.description;
         };
-        const prop_specs = if (!offer.tinykg and std.mem.eql(u8, tool.name, "TaskUpdate"))
+        const prop_specs = if (evidence_variant) |variant|
+            variant.prop_specs
+        else if (!offer.tinykg and std.mem.eql(u8, tool.name, "TaskUpdate"))
             SESSION_TASK_UPDATE_PROPS
         else if (monitor_events)
             MONITOR_EVENTS_PROP_SPECS
@@ -997,6 +1037,12 @@ pub fn redescribeForContext(
             }
             if (t.describe_fn) |df| {
                 d.description = try df(allocator, prompt_ctx);
+            }
+            if (prompt_ctx.preview.task_evidence) {
+                if (taskEvidenceVariant(d.name, prompt_ctx.tinykg_enabled)) |variant| {
+                    d.description = variant.description;
+                    d.input_schema.prop_specs = variant.prop_specs;
+                }
             }
         }
     }
@@ -1632,6 +1678,44 @@ test "Monitor schema and description stay byte-identical unless monitor_events i
         if (std.mem.eql(u8, prop.name, "timeout_ms")) has_timeout = true;
     }
     try std.testing.expect(has_timeout);
+}
+
+test "Task tool definitions change only while task_evidence is enabled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Features = @import("metacodes-ai").preview.Features;
+    for ([_]bool{ true, false }) |tinykg| {
+        const plain = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg });
+        const others = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg, .preview = Features.all.with(.task_evidence, false) });
+        const enabled = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg, .preview = .{ .task_evidence = true } });
+        const redescribed = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg });
+        try redescribeForContext(a, redescribed, &.{ .tinykg_enabled = tinykg, .preview = .{ .task_evidence = true } });
+        for ([_]struct { tool: []const u8, added: []const u8 }{
+            .{ .tool = "TaskCreate", .added = "objects" },
+            .{ .tool = "TaskUpdate", .added = "overturned_by" },
+        }) |case| {
+            try std.testing.expectEqualDeep(definitionNamed(plain, case.tool), definitionNamed(others, case.tool));
+            try std.testing.expectEqualDeep(definitionNamed(enabled, case.tool), definitionNamed(redescribed, case.tool));
+            try std.testing.expect(!hasProp(definitionNamed(plain, case.tool), case.added));
+            try std.testing.expect(hasProp(definitionNamed(enabled, case.tool), case.added));
+        }
+        for (definitionNamed(enabled, "TaskUpdate").input_schema.prop_specs.?, 0..) |prop, index| {
+            for (definitionNamed(enabled, "TaskUpdate").input_schema.prop_specs.?[0..index]) |earlier| {
+                try std.testing.expect(!std.mem.eql(u8, earlier.name, prop.name));
+            }
+        }
+    }
+}
+
+fn definitionNamed(defs: []const json.ToolDefinition, name: []const u8) json.ToolDefinition {
+    for (defs) |def| if (std.mem.eql(u8, def.name, name)) return def;
+    unreachable;
+}
+
+fn hasProp(def: json.ToolDefinition, name: []const u8) bool {
+    for (def.input_schema.prop_specs.?) |prop| if (std.mem.eql(u8, prop.name, name)) return true;
+    return false;
 }
 
 test "toToolDefinitionsWithDyn appends dynamic tools after static (no server-tool web_search)" {

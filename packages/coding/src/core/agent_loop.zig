@@ -33,6 +33,7 @@ const Conversation = conversation_mod.Conversation;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const ReadState = @import("read_state.zig").ReadState;
 const api_stream = @import("metacodes-ai").api.stream;
+const leaked_tool_call = @import("metacodes-ai").api.leaked_tool_call;
 const tool_error = @import("tool_error.zig");
 const context_pressure_mod = @import("metacodes-ai").core.context_pressure;
 const context_caps = @import("context_caps.zig");
@@ -102,6 +103,9 @@ const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop re
 
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
+const RESEND_LEAKED_TOOL_CALL = "Your last reply wrote a tool call inside your reasoning, where it cannot be run, and it was not executed. Send it again as a real tool call.";
+const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls inside its reasoning instead of sending them, so they could not be run.";
+const MAX_LEAKED_CALL_RESENDS: u32 = 3;
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
 /// How long a re-issue of an attempt that showed output waits after its
@@ -1374,6 +1378,32 @@ fn lastCallWithoutRequiredArguments(blocks: []const msg.Block, tool_defs: []cons
     return null;
 }
 
+fn mayHoldLeakedCall(draft: *const kernel.AssistantDraft, stop_reason: api_stream.StopReason) bool {
+    if (stop_reason == .max_tokens or stop_reason.isAbnormalTerminal()) return false;
+    if (draft.tool_uses.items.len != 0 or draft.blocks.items.len != 0) return false;
+    return std.mem.trim(u8, draft.text.items, " \t\r\n").len == 0;
+}
+
+fn replaceLeakWithCalls(
+    draft: *kernel.AssistantDraft,
+    reasoning_len: usize,
+    calls: []const leaked_tool_call.Call,
+    rid: log.RequestId,
+) !void {
+    try draft.tool_uses.ensureUnusedCapacity(draft.gpa, calls.len);
+    for (calls, 0..) |call, index| {
+        const id = try std.fmt.allocPrint(draft.gpa, "call_{s}_{d}", .{ rid.asSlice(), index });
+        errdefer draft.gpa.free(id);
+        const name = try draft.gpa.dupe(u8, call.name);
+        errdefer draft.gpa.free(name);
+        const input = try draft.gpa.dupe(u8, call.input);
+        draft.tool_uses.appendAssumeCapacity(.{ .id = id, .name = name, .input = input });
+    }
+    draft.thinking.shrinkRetainingCapacity(reasoning_len);
+    for (draft.reasoning.items) |signed_copy| draft.gpa.free(signed_copy);
+    draft.reasoning.clearRetainingCapacity();
+}
+
 fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
     if (id_len == 0) {
         return tool_error.errorToJson(
@@ -2595,6 +2625,7 @@ fn runCounted(
     // 就归零。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
     // 第 4 次截断时直接判为 max_tokens_exhausted。
     var continuation_streak: u32 = 0;
+    var leaked_call_resends: u32 = 0;
     // 上一轮以 max_tokens 续写提示收尾 → 下一个 turn 边界不消费 UI 队列(见 drainUiEvents)。
     var continuation_pending = false;
     // 输出语义通道:每个 provider stream 一个可见输出段,定性在 loop **真正知道**时才发。
@@ -2608,6 +2639,10 @@ fn runCounted(
     // the Run's count. The per-request allowance is counted per turn below.
     var stream_turn_retries: u8 = 0;
     var requirement_ledger_state = requirement_ledger_mod.State{};
+    var pending_task_review: ?usize = if (opts.preview.task_evidence)
+        if (opts.tasks) |store| store.closureCount() else null
+    else
+        null;
     var delivery_cadence_state = delivery_cadence_mod.State{};
     // 进度更新义务(#114):沉默段 = 连续"只调工具不说话"的轮数 + 距上一次可见文本的时长;任何可见
     // 文本或一次决策归零。终局记录与交付节奏门同款(评测 trace 据此归因 host 注入)。
@@ -2728,12 +2763,14 @@ fn runCounted(
         .environment_faults = &environment_faults,
         .continuations = continuations,
         .continuation_streak = &continuation_streak,
+        .leaked_call_resends = &leaked_call_resends,
         .continuation_pending = &continuation_pending,
         .output_channel = &output_channel,
         .verification_nudges = &verification_nudges,
         .required_first_repairs = &required_first_repairs,
         .stream_turn_retries = &stream_turn_retries,
         .requirement_ledger_state = &requirement_ledger_state,
+        .pending_task_review = &pending_task_review,
         .delivery_cadence_state = &delivery_cadence_state,
         .progress_state = &progress_state,
         .stall_state = stall_state,
@@ -2801,12 +2838,14 @@ const TurnDriver = struct {
     environment_faults: *u32,
     continuations: *u32,
     continuation_streak: *u32,
+    leaked_call_resends: *u32,
     continuation_pending: *bool,
     output_channel: *OutputChannel,
     verification_nudges: *u8,
     required_first_repairs: *u8,
     stream_turn_retries: *u8,
     requirement_ledger_state: *requirement_ledger_mod.State,
+    pending_task_review: *?usize,
     delivery_cadence_state: *delivery_cadence_mod.State,
     progress_state: *progress_updates_mod.State,
     stall_state: ?*stall_gate_mod.State,
@@ -2902,6 +2941,7 @@ const TurnDriver = struct {
         var total_tool_calls = driver.total_tool_calls.*;
         var environment_faults = driver.environment_faults.*;
         var continuation_streak = driver.continuation_streak.*;
+        var leaked_call_resends = driver.leaked_call_resends.*;
         var continuation_pending = driver.continuation_pending.*;
         var verification_nudges = driver.verification_nudges.*;
         var required_first_repairs = driver.required_first_repairs.*;
@@ -2926,6 +2966,7 @@ const TurnDriver = struct {
             driver.total_tool_calls.* = total_tool_calls;
             driver.environment_faults.* = environment_faults;
             driver.continuation_streak.* = continuation_streak;
+            driver.leaked_call_resends.* = leaked_call_resends;
             driver.continuation_pending.* = continuation_pending;
             driver.verification_nudges.* = verification_nudges;
             driver.required_first_repairs.* = required_first_repairs;
@@ -3473,6 +3514,7 @@ const TurnDriver = struct {
         // request may still draw on, and how many of its re-issues it made.
         const run_stream_retries_at_request = stream_turn_retries;
         var turn_stop_reason: api_stream.StopReason = .unknown;
+        var leaked_call_lost = false;
         var rid_for_turn: log.RequestId = undefined;
         // Re-issue counter for this turn. A context recovery or a mid-stream
         // retry produces a *different* Provider response, so it opens a new
@@ -4172,6 +4214,31 @@ const TurnDriver = struct {
                 stream_error,
             });
 
+            const stream_completed = !candidate_rejected and !aborted_during_stream and !stream_error;
+            if (stream_completed and mayHoldLeakedCall(&draft, turn_stop_reason)) {
+                var leak_arena = std.heap.ArenaAllocator.init(allocator);
+                defer leak_arena.deinit();
+                switch (try leaked_tool_call.inspect(leak_arena.allocator(), draft.thinking.items, gated_tool_defs)) {
+                    .none => {},
+                    .unrecoverable => leaked_call_lost = true,
+                    .recovered => |leak| {
+                        log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the reasoning", .{leak.calls.len});
+                        try replaceLeakWithCalls(&draft, leak.reasoning_len, leak.calls, rid);
+                        turn_stop_reason = .tool_use;
+                        for (draft.tool_uses.items) |call| {
+                            if (observeCandidate(opts.response_observer, candidate, .{ .tool_use = .{
+                                .id = call.id,
+                                .name = call.name,
+                                .input = call.input,
+                            } }) == .reject) {
+                                candidate_rejected = true;
+                                break;
+                            }
+                        }
+                    },
+                }
+            }
+
             // A runtime policy refused this candidate. Treat it exactly like a
             // discarded partial — the visible bytes are withdrawn, nothing is
             // committed, no further tool effect starts — and end the Run
@@ -4477,6 +4544,23 @@ const TurnDriver = struct {
             continuation_streak = @min(continuation_streak + 1, MAX_CONTINUATIONS);
         } else if (turn_stop_reason != .max_tokens or has_tool_use) continuation_streak = 0;
 
+        if (!leaked_call_lost) {
+            leaked_call_resends = 0;
+        } else {
+            backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+            if (leaked_call_resends == MAX_LEAKED_CALL_RESENDS) {
+                output_channel.close(.partial, assistant_text.items);
+                log.warnId("agent", rid, "tool call leaked into the reasoning again after {d} resend request(s); stopping", .{leaked_call_resends});
+                model_error.ensureAbnormalStop(.unknown, "malformed_tool_call", LEAKED_TOOL_CALLS_EXHAUSTED);
+                return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
+            }
+            leaked_call_resends += 1;
+            output_channel.close(.commentary, assistant_text.items);
+            log.warnId("agent", rid, "tool call leaked into the reasoning could not be recovered; asking for it again {d}/{d}", .{ leaked_call_resends, MAX_LEAKED_CALL_RESENDS });
+            try conversation.appendHostText(RESEND_LEAKED_TOOL_CALL);
+            return .continue_run;
+        }
+
         if (!has_tool_use) {
             // A verifier leads round ended (isolated_verifier.zig §6): its
             // reply is the leads text (commentary; the answer before the
@@ -4696,6 +4780,17 @@ const TurnDriver = struct {
                         try conversation.appendHostText(requirement_ledger_mod.SHALLOW_NUDGE_TEXT);
                         return .continue_run;
                     },
+                }
+            }
+            if (driver.pending_task_review.*) |first_closure| {
+                if (try opts.tasks.?.renderClosureReview(allocator, first_closure)) |review| {
+                    defer allocator.free(review);
+                    driver.pending_task_review.* = null;
+                    output_channel.close(.commentary, assistant_text.items);
+                    log.infoId("agent", rid, "task review of the conclusions closed in this run", .{});
+                    backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
+                    try conversation.appendHostText(review);
+                    return .continue_run;
                 }
             }
             // 任务义务门:author 上一轮为本任务学得的收尾义务未满足 →
@@ -12038,6 +12133,9 @@ const ScriptedStopRun = struct {
     segments: CandidateSegments,
     detail: ?model_error.Detail = null,
     sends: u32 = 0,
+    max_turns: u32 = 1,
+    permission_mode: types.PermissionMode = .bypass_permissions,
+    tool_defs: []const json_mod.ToolDefinition = &.{},
 
     fn init(self: *ScriptedStopRun) !void {
         const a = std.testing.allocator;
@@ -12065,9 +12163,9 @@ const ScriptedStopRun = struct {
         const a = std.testing.allocator;
         var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason };
         const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
-        const perm = permission_mod.createContext(.bypass_permissions, a);
+        const perm = permission_mod.createContext(self.permission_mode, a);
         defer self.sends = fake.sends;
-        return run(&self.conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
+        return run(&self.conversation, fake.provider(), self.tool_defs, &perm, .{ .max_turns = self.max_turns, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
     }
 
     fn wrote(self: *ScriptedStopRun) bool {
@@ -12287,4 +12385,54 @@ test "a signed reasoning item goes with the turn when an unrecognized stop meets
         try std.testing.expectEqual(@as(usize, @intFromBool(!malformed)), kept);
         if (malformed) try std.testing.expectEqual(@as(usize, 1), fixture.conversation.len());
     }
+}
+
+const WRITE_TOOL = [_]json_mod.ToolDefinition{.{ .name = "Write", .description = "", .input_schema = .{ .required = &.{ "file_path", "content" } } }};
+const LEAKED_WRITE = "Write it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{s}/out.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">whole</｜DSML｜ parameter>";
+
+test "a tool call leaked into the reasoning runs as a real call and leaves the reasoning" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.tool_defs = &WRITE_TOOL;
+    const result = try fixture.go(.end_turn, &.{
+        .{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) },
+        .{ .reasoning = "{\"signature\":\"covers the leak\"}" },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+    try std.testing.expectEqual(@as(usize, 3), fixture.conversation.len());
+    const reply = fixture.conversation.messages.items[1].blocks;
+    try std.testing.expectEqual(@as(usize, 2), reply.len);
+    try std.testing.expectEqualStrings("Write it.", reply[0].thinking);
+    try std.testing.expectEqualStrings("Write", reply[1].tool_use.name);
+}
+
+test "a leaked tool call is still subject to the permission mode" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.tool_defs = &WRITE_TOOL;
+    fixture.permission_mode = .dont_ask;
+    _ = try fixture.go(.end_turn, &.{.{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) }});
+    try std.testing.expect(!fixture.wrote());
+    try std.testing.expect(fixture.conversation.messages.items[2].blocks[0].tool_result.is_error);
+}
+
+test "a leaked tool call that cannot be recovered is asked for again and then stops the run" {
+    var fixture: ScriptedStopRun = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.max_turns = 10;
+    const result = try fixture.go(.end_turn, &.{.{ .thinking = "import numpy\nPY</｜DSML｜ parameter>" }});
+    try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+    try std.testing.expectEqual(MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+    const request = fixture.conversation.messages.items[2].blocks;
+    try std.testing.expectEqualStrings(RESEND_LEAKED_TOOL_CALL, request[request.len - 1].text);
+    try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+    try std.testing.expectEqualStrings(LEAKED_TOOL_CALLS_EXHAUSTED, fixture.detail.?.view().message);
 }

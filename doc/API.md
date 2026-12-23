@@ -135,6 +135,7 @@ Preview features default to disabled, and each has its own switch:
 | `comment_guard` | The no-comment instruction and the editors' comment check |
 | `background_watchdog` | A time limit on background Bash jobs (`timeout`, default 30 minutes, at most 2 hours) and a one-time notice when a background job seems to wait for interactive input |
 | `monitor_events` | `Monitor` pushes each batch of stdout lines to the model as a `<task-notification>` event |
+| `task_evidence` | A task closes only with a conclusion, its basis and the evidence; reopening it needs a reason; the conclusions are reviewed once before the final answer |
 
 `--preview` enables every feature and `--no-preview` disables every feature.
 `--preview=<list>` and `--no-preview=<list>` take comma-separated feature names
@@ -188,7 +189,7 @@ out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
 AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
-`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
 `new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
@@ -204,6 +205,32 @@ text with a known baseline and up to 512 KiB on each side. It uses the bundled
 highlighter's string and comment rules, so language-specific constructs can be
 misclassified. It skips Bash sources containing `<<`, and YAML and CSS files entirely. Writes by shell commands,
 external tools and edits to unsupported formats rely on the prompt guidance.
+
+`task_evidence` ties each decision to the task it settles. It changes the
+`Task*` tools and adds one message at the end of a Run:
+
+- `TaskUpdate` with `status=completed` requires `conclusion`, `basis` (the rule
+  or requirement, quoted, with its source) and `evidence` (what was observed);
+  `failed` and `deleted` require `conclusion`. A call that lacks one fails with
+  `TaskEvidenceRequired` and changes nothing. A persistent `kg-*` task stores
+  all three as its closure evidence; `TaskGet` returns them as `closure` for an
+  in-session task.
+- A closed task is reopened with `status=in_progress` or `pending` and
+  `overturned_by`, the evidence or rule text that overturns the old basis. An
+  in-session task keeps its id. A `kg-*` task is terminal in TinyKG, so a
+  successor task linked by `derived_from` continues it, and the result names it
+  in `reopened_as`.
+- `TaskCreate` accepts `objects`, up to 200 names, and creates one task for
+  each, titled `<subject>: <object>`.
+- `TaskStop` stops background agent jobs only.
+- When the model ends its turn, a Run that closed at least one task as
+  completed gets one `[task review]` message listing the conclusions closed in
+  that Run with their basis and evidence, and the model compares them with its
+  final answer and files.
+
+The runtime checks that the fields are present, not that a quotation is
+accurate or that the conclusion follows from it. The list behind the review is
+kept in memory: conclusions closed before a restart are in TinyKG only.
 
 `monitor_events` turns `Monitor` from a job the model polls with `BashOutput`
 into an event stream. Each non-empty stdout line of the monitored command is an
@@ -2749,7 +2776,15 @@ A stop identifier metacodes does not recognize counts as a finished answer, with
 one exception: when a tool call of that response has arguments that are not valid
 JSON, no tool runs and the turn ends with `api_error` and `code`
 `malformed_tool_call`. After a recognized normal stop such arguments are repaired
-and the call runs. A Chat Completions endpoint that finishes with
+and the call runs.
+
+DeepSeek sometimes writes a tool call into its reasoning and sends neither a tool
+call nor text. When the call is complete and names a tool offered in that request,
+it runs like any other call, permission checks included. When it is not, the
+model is asked to send it again; the fourth such reply in a row ends the turn
+with `api_error` and `code` `malformed_tool_call`.
+
+A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
 reports a failure of its own, and `code` is that word. The first is retried like
 an overloaded service. The others are sent again only where a Run may repeat any
