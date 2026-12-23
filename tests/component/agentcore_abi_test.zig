@@ -24061,6 +24061,63 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), "{\"cwd\":\"relative/dir\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
 }
 
+test "L2 transcript: a saved session with four 3,750,000-byte images and a Read image result lists, pages and restores" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    const cwd_json = try quoted(&fixture, cwd);
+    const transcript = fixture.api.transcript();
+    const base64_len = core.types.MAX_IMAGE_BASE64_BYTES;
+
+    const sid = core.session_id.gen();
+    var conversation = core.conversation.Conversation.init(a);
+    defer conversation.deinit();
+    const user_blocks = try a.alloc(core.message.Block, 5);
+    user_blocks[0] = .{ .text = try a.dupe(u8, "look") };
+    for (user_blocks[1..], "ABCD") |*block, fill| {
+        const data = try a.alloc(u8, base64_len);
+        @memset(data, fill);
+        block.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conversation.append(.{ .role = .user, .blocks = user_blocks });
+    const call_blocks = try a.alloc(core.message.Block, 1);
+    call_blocks[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Read"), .input = try a.dupe(u8, "{\"file_path\":\"shot.png\"}") } };
+    try conversation.append(.{ .role = .assistant, .blocks = call_blocks });
+    const result_prefix = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"";
+    const result_content = try a.alloc(u8, result_prefix.len + base64_len + 2);
+    @memcpy(result_content[0..result_prefix.len], result_prefix);
+    @memset(result_content[result_prefix.len..][0..base64_len], 'E');
+    @memcpy(result_content[result_prefix.len + base64_len ..], "\"}");
+    const result_blocks = try a.alloc(core.message.Block, 1);
+    result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = result_content, .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = result_blocks });
+    try conversation.appendText(.assistant, "seen");
+    {
+        var writer = try core.transcript.Writer.init(a, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+    }
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, sid);
+    const saved = try readSessionFileBytes(arena, dir, "transcript.jsonl");
+    try std.testing.expect(std.mem.indexOfScalar(u8, saved, '\n').? > 16 * 1024 * 1024);
+
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 1), listed.get("sessions").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 4), listed.get("sessions").?.array.items[0].object.get("message_count").?.integer);
+
+    const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ cwd_json, sid.asSlice() })));
+    try std.testing.expectEqual(@as(i64, 4), page.get("total").?.integer);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), &session));
+    destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqualStrings(saved, try readSessionFileBytes(arena, dir, "transcript.jsonl"));
+}
+
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
     return openTranscriptSessionWithTools(fixture, fixture.runtime, url, root, persist, saved_session_id, &.{}, session);
 }
@@ -35411,7 +35468,7 @@ test "L2 saved-session ABI contract: invalid meta fails closed before lock and w
     try core.util_fs.mkdirParents(repair_src_dir);
     const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
     const repair_suffix = "\"}]}\n";
-    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line_len: usize = 128 * 1024 * 1024 - 1;
     const repair_line = try arena.alloc(u8, repair_line_len + 1);
     const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
     @memcpy(repair_line[0..repair_prefix.len], repair_prefix);

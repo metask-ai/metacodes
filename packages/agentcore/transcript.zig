@@ -1044,7 +1044,7 @@ fn writeExtraMembers(out: *Writer, arena: std.mem.Allocator, raw_members: []cons
         if (next_type == .object_end) break;
         if (next_type != .string) return;
         const key_start = scanner.cursor;
-        const key_tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return;
+        const key_tok = scanner.nextAllocMax(arena, .alloc_if_needed, wrapped.len) catch return;
         const key_end = scanner.cursor;
         const key_raw = std.mem.trim(u8, wrapped[key_start..key_end], " \t\r\n");
         const key_str: []const u8 = switch (key_tok) {

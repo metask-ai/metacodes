@@ -98,7 +98,7 @@ pub fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInf
 /// contains an unbounded line. Normal sessions are far smaller; this is a
 /// fail-closed parser limit, not a prompt/output limit.
 const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024 * 1024;
-const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES: usize = MAX_TRANSCRIPT_BYTES;
 pub const LEGACY_TITLE_SCAN_BYTES: usize = 512 * 1024;
 pub const MAX_META_BYTES: usize = 1 * 1024 * 1024;
 pub const MAX_CUSTOM_TITLE_BYTES: usize = 256;
@@ -1204,7 +1204,7 @@ fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8
     var seen_args = false;
 
     while (true) {
-        const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+        const key_tok = nextJsonToken(&scanner, allocator) catch return null;
         defer freeJsonToken(allocator, key_tok);
         if (key_tok == .object_end) break;
         const key = tokenAsString(key_tok) orelse return null;
@@ -1221,7 +1221,7 @@ fn expandSkillInvocationExcerpt(allocator: std.mem.Allocator, record: []const u8
             if (seen_args or (scanner.next() catch return null) != .object_begin) return null;
             seen_args = true;
             while (true) {
-                const arg_key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return null;
+                const arg_key_tok = nextJsonToken(&scanner, allocator) catch return null;
                 defer freeJsonToken(allocator, arg_key_tok);
                 if (arg_key_tok == .object_end) break;
                 const arg_key = tokenAsString(arg_key_tok) orelse return null;
@@ -2125,6 +2125,10 @@ fn appendExtraEntry(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, key_r
     try appendSingleLineJson(buf, allocator, val_raw);
 }
 
+fn nextJsonToken(scanner: *std.json.Scanner, allocator: std.mem.Allocator) std.json.Scanner.AllocError!std.json.Token {
+    return scanner.nextAllocMax(allocator, .alloc_if_needed, MAX_TRANSCRIPT_LINE_BYTES);
+}
+
 fn isValidJsonObject(line: []const u8, allocator: std.mem.Allocator) bool {
     var scanner = std.json.Scanner.initCompleteInput(allocator, line);
     defer scanner.deinit();
@@ -2140,14 +2144,14 @@ fn scanObjectKeyRawAndDecoded(scanner: *std.json.Scanner, allocator: std.mem.All
     tok: std.json.Token,
 } {
     const start = scanner.cursor;
-    const tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+    const tok = try nextJsonToken(scanner, allocator);
     errdefer freeJsonToken(allocator, tok);
     if (tokenAsString(tok) == null) return error.InvalidTranscript;
     return .{ .key_raw = scanner.input[start..scanner.cursor], .tok = tok };
 }
 
 fn readRequiredStringToken(scanner: *std.json.Scanner, allocator: std.mem.Allocator) ![]u8 {
-    const tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+    const tok = try nextJsonToken(scanner, allocator);
     switch (tok) {
         .string => |s| return try allocator.dupe(u8, s),
         .allocated_string => |s| return s,
@@ -2159,7 +2163,7 @@ fn readRequiredStringToken(scanner: *std.json.Scanner, allocator: std.mem.Alloca
 }
 
 fn readBoolToken(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !bool {
-    const tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+    const tok = try nextJsonToken(scanner, allocator);
     defer freeJsonToken(allocator, tok);
     return switch (tok) {
         .true => true,
@@ -2187,7 +2191,7 @@ fn parseBlockRaw(block_raw: []const u8, allocator: std.mem.Allocator) !ParsedBlo
                 break;
             }
             if (next_type != .string) return error.InvalidTranscript;
-            const key_tok = try scan1.nextAlloc(allocator, .alloc_if_needed);
+            const key_tok = try nextJsonToken(&scan1, allocator);
             defer freeJsonToken(allocator, key_tok);
             const key = tokenAsString(key_tok) orelse return error.InvalidTranscript;
             if (std.mem.eql(u8, key, "type")) {
@@ -2400,7 +2404,7 @@ fn parseMessageLine(line: []const u8, allocator: std.mem.Allocator) !msg_mod.Mes
         const key = tokenAsString(kv.tok) orelse return error.InvalidTranscript;
 
         if (std.mem.eql(u8, key, "role")) {
-            const val_tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+            const val_tok = try nextJsonToken(&scanner, allocator);
             defer freeJsonToken(allocator, val_tok);
             const rs = tokenAsString(val_tok) orelse return error.InvalidTranscript;
             if (std.mem.eql(u8, rs, "user")) {
@@ -2413,7 +2417,7 @@ fn parseMessageLine(line: []const u8, allocator: std.mem.Allocator) !msg_mod.Mes
         } else if (std.mem.eql(u8, key, "delivered")) {
             msg_delivered = try readBoolToken(&scanner, allocator);
         } else if (std.mem.eql(u8, key, "origin")) {
-            const val_tok = try scanner.nextAlloc(allocator, .alloc_if_needed);
+            const val_tok = try nextJsonToken(&scanner, allocator);
             defer freeJsonToken(allocator, val_tok);
             const os = tokenAsString(val_tok) orelse return error.InvalidTranscript;
             if (std.meta.stringToEnum(msg_mod.Message.Origin, os)) |known_origin| {
@@ -2812,7 +2816,7 @@ fn scanPartialFormatVersion(bytes: []const u8, allocator: std.mem.Allocator) err
     var saw_confirmed_v1 = false;
     while (true) {
         const key_start = scanner.cursor;
-        const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch |err| {
+        const key_tok = nextJsonToken(&scanner, allocator) catch |err| {
             if (saw_future) return .future;
             if (err == error.UnexpectedEndOfInput and saw_confirmed_v1 and !trailingKeyCouldBeFormatVersion(input[key_start..])) {
                 return .truncated_v1;
@@ -2825,7 +2829,7 @@ fn scanPartialFormatVersion(bytes: []const u8, allocator: std.mem.Allocator) err
         }
         const key = tokenAsString(key_tok) orelse return .invalid;
         if (std.mem.eql(u8, key, "format_version")) {
-            const val_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return if (saw_future) .future else .invalid;
+            const val_tok = nextJsonToken(&scanner, allocator) catch return if (saw_future) .future else .invalid;
             defer freeJsonToken(allocator, val_tok);
             const raw_num = switch (val_tok) {
                 .number, .allocated_number => |s| s,
@@ -4062,6 +4066,96 @@ test "image + thinking 块 transcript roundtrip(issue #10 会话恢复语义)" {
     const asst_blocks = conv2.messages.items[1].blocks;
     try std.testing.expectEqualStrings("推理内容", asst_blocks[0].thinking);
     try std.testing.expectEqualStrings("两张图分别是…", asst_blocks[1].text);
+}
+
+test "a session with four 3,750,000-byte images and a Read image result reopens past the 16 MiB line and 4 MiB string bounds" {
+    const a = std.testing.allocator;
+    const max_image_bytes = types.MAX_IMAGE_BYTES;
+    const base64_len = std.base64.standard.Encoder.calcSize(max_image_bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+
+    var writer = try Writer.init(a, "/dummy", .{ .path = root_buf[0..root_len] }, "m", genSessionId());
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+
+    const user_blocks = try a.alloc(msg_mod.Block, 5);
+    user_blocks[0] = .{ .text = try a.dupe(u8, "look") };
+    for (user_blocks[1..], 0..) |*block, i| {
+        const data = try a.alloc(u8, base64_len);
+        @memset(data, "ABCD"[i]);
+        block.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = user_blocks });
+
+    const call_blocks = try a.alloc(msg_mod.Block, 1);
+    call_blocks[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Read"), .input = try a.dupe(u8, "{\"path\":\"shot.png\"}") } };
+    try conv.append(.{ .role = .assistant, .blocks = call_blocks });
+
+    const result_prefix = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"";
+    const result_content = try a.alloc(u8, result_prefix.len + base64_len + 2);
+    @memcpy(result_content[0..result_prefix.len], result_prefix);
+    @memset(result_content[result_prefix.len..][0..base64_len], 'E');
+    @memcpy(result_content[result_prefix.len + base64_len ..], "\"}");
+    const result_blocks = try a.alloc(msg_mod.Block, 1);
+    result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = result_content, .is_error = false } };
+    try conv.append(.{ .role = .user, .blocks = result_blocks });
+
+    writer.flush(&conv);
+
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fmt.bufPrint(&root_buf, "{s}/transcript.jsonl", .{writer.dir}), a, .limited(MAX_TRANSCRIPT_BYTES));
+    defer a.free(bytes);
+    const first_line = bytes[0..std.mem.indexOfScalar(u8, bytes, '\n').?];
+    try std.testing.expect(first_line.len > 16 * 1024 * 1024);
+    try std.testing.expect(result_content.len > 4 * 1024 * 1024);
+
+    try ensureLoadable(a, conv.messages.items);
+
+    var resumed = Conversation.init(a);
+    defer resumed.deinit();
+    try loadTranscriptForResume(&resumed, writer.dir, a, &writer.session_lock);
+    try std.testing.expectEqual(@as(usize, 3), resumed.len());
+    const images = resumed.messages.items[0].blocks;
+    try std.testing.expectEqual(@as(usize, 5), images.len);
+    for (images[1..], user_blocks[1..]) |got, want| try std.testing.expectEqualStrings(want.image.data, got.image.data);
+    try std.testing.expectEqualStrings(result_content, resumed.messages.items[2].blocks[0].tool_result.content);
+
+    const prepared = try prepareTranscriptImport(bytes, a);
+    defer if (prepared.repaired_bytes) |b| a.free(b);
+    try std.testing.expectEqual(@as(usize, 3), prepared.message_count);
+    try std.testing.expect(prepared.repaired_bytes == null);
+}
+
+test "a transcript line just under the 128 MiB file bound loads" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const dir = try sessionDir(a, .{ .path = root_buf[0..root_len] }, "/dummy/cwd", genSessionId());
+    defer a.free(dir);
+    try util_fs.mkdirParents(dir);
+
+    const prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"";
+    const suffix = "\",\"is_error\":false}]}\n";
+    const line = try a.alloc(u8, MAX_TRANSCRIPT_BYTES);
+    defer a.free(line);
+    @memcpy(line[0..prefix.len], prefix);
+    const payload = line[prefix.len .. line.len - suffix.len];
+    var i: usize = 0;
+    while (i + 1 < payload.len) : (i += 2) @memcpy(payload[i..][0..2], "\\\"");
+    if (i < payload.len) payload[i] = 'x';
+    @memcpy(line[line.len - suffix.len ..], suffix);
+    try writeTestFile(a, dir, "transcript.jsonl", line);
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try loadTranscript(&conv, dir, a);
+    try std.testing.expectEqual(@as(usize, 1), conv.len());
+    try std.testing.expectEqual(payload.len / 2 + payload.len % 2, conv.messages.items[0].blocks[0].tool_result.content.len);
 }
 
 test "reasoning_item 块 transcript roundtrip(issue #23 跨 resume 的推理续传)" {
@@ -5328,16 +5422,24 @@ test "UTF-8 repair rejects post-repair line and file size overflow in import and
         }
     }.make;
 
-    const line_over = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES + 1, true);
+    {
+        const line_over = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES + 1, true);
+        defer a.free(line_over);
+        try std.testing.expectError(error.TranscriptTooLarge, prepareTranscriptImport(line_over, a));
+    }
+
+    const line_over = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 1, true);
     defer a.free(line_over);
     try std.testing.expectError(error.TranscriptLineTooLarge, prepareTranscriptImport(line_over, a));
 
-    const line_fit = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 1, true);
-    defer a.free(line_fit);
-    const prepared_fit = try prepareTranscriptImport(line_fit, a);
-    defer if (prepared_fit.repaired_bytes) |b| a.free(b);
-    try std.testing.expectEqual(@as(usize, 1), prepared_fit.message_count);
-    try std.testing.expectEqual(MAX_TRANSCRIPT_LINE_BYTES + 1, prepared_fit.repaired_bytes.?.len);
+    {
+        const line_fit = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 3, true);
+        defer a.free(line_fit);
+        const prepared_fit = try prepareTranscriptImport(line_fit, a);
+        defer if (prepared_fit.repaired_bytes) |b| a.free(b);
+        try std.testing.expectEqual(@as(usize, 1), prepared_fit.message_count);
+        try std.testing.expectEqual(MAX_TRANSCRIPT_LINE_BYTES - 1, prepared_fit.repaired_bytes.?.len);
+    }
 
     const chunk_len: usize = 15 * 1024 * 1024;
     const clean_chunk = try buildLine(a, chunk_len, false);
