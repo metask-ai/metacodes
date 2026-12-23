@@ -822,9 +822,9 @@ const KgTaskEdit = struct {
                 };
             }
         }
+        if (self.subject != null or self.description != null) try self.rewriteText(ctx, kg, node_id);
         for (self.blocked_by) |blocker| try addKgDependency(ctx, kg, node_id, blocker);
         for (self.blocks) |blocked| try addKgDependency(ctx, kg, blocked, node_id);
-        if (self.subject != null or self.description != null) try self.rewriteText(ctx, kg, node_id);
     }
 
     fn rewriteText(self: *KgTaskEdit, ctx: *const ToolContext, kg: *KgClient, node_id: u64) !void {
@@ -838,7 +838,7 @@ const KgTaskEdit = struct {
         else
             subject;
         kg.updateTaskText(node_id, text) catch |e| {
-            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}", .{ node_id, @errorName(e), kg.detail() });
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "Updating the text of kg-{d} failed ({s}): {s}. Nothing was changed. Status and dependencies can still be updated without subject and description; to change the wording, create a new task and close this one.", .{ node_id, @errorName(e), kg.detail() });
             return error.KgUpdateFailed;
         };
     }

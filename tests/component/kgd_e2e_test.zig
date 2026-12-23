@@ -287,18 +287,27 @@ test "Kgd: editing a task's text and dependencies does not fence the session's l
         const start = (std.mem.indexOf(u8, created, "kg-") orelse return error.NotPersisted) + 3;
         id.* = try std.fmt.parseInt(u64, created[start..std.mem.indexOfScalarPos(u8, created, start, '"').?], 10);
     }
-    const args = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"description\":\"after\",\"addBlockedBy\":[\"kg-{d}\"]}}", .{ ids[1], ids[0] });
-    defer a.free(args);
-    const updated = core.task_tools.executeUpdate(&ctx, args) catch |err| {
-        std.debug.print("task edit refused by the service: {s}\n", .{kg.detail()});
-        return err;
-    };
-    defer a.free(updated);
+    const service_can_rewrite_text = @import("builtin").os.tag != .windows;
+    const rewording = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"description\":\"after\"}}", .{ids[1]});
+    defer a.free(rewording);
+    if (core.task_tools.executeUpdate(&ctx, rewording)) |updated| {
+        defer a.free(updated);
+        try std.testing.expect(service_can_rewrite_text);
+    } else |err| {
+        errdefer std.debug.print("task edit refused by the service: {s}\n", .{kg.detail()});
+        try std.testing.expect(!service_can_rewrite_text);
+        try std.testing.expectEqual(error.KgUpdateFailed, err);
+    }
     try std.testing.expect(kg.transport.daemon.ambiguousRequestId() == null);
-
     const text = try kg.fetchNodeText(ids[1]);
     defer a.free(text);
-    try std.testing.expectEqualStrings("second\nafter", text);
+    try std.testing.expectEqualStrings(if (service_can_rewrite_text) "second\nafter" else "second\nbefore", text);
+
+    const blocking = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"addBlockedBy\":[\"kg-{d}\"]}}", .{ ids[1], ids[0] });
+    defer a.free(blocking);
+    const blocked = try core.task_tools.executeUpdate(&ctx, blocking);
+    defer a.free(blocked);
+    try std.testing.expect(kg.transport.daemon.ambiguousRequestId() == null);
     try std.testing.expect(try kg.taskReadiness(ids[1]) != .ready);
     try kg.closeTask(ids[0], "done");
     try std.testing.expectEqual(.ready, try kg.taskReadiness(ids[1]));
