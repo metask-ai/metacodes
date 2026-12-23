@@ -872,6 +872,59 @@ test "L2 a refusal in words nobody listed: one request without signatures, and t
     }
 }
 
+const LEAKED_CALL_TURN = anthropicStream(&.{
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Check the time.</think>\\n\\n<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"get_time\\\">\\n</｜DSML｜ invoke>\\n</｜DSML｜ calls>\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG-LEAK\"}}",
+    STOP,
+}, "end_turn");
+
+test "L2 a tool call recovered from the reasoning stays in the session when a later refusal in words nobody listed removes the signatures" {
+    const a = testing.allocator;
+    var server = try harness.MockServer.startCassetteRejecting(&.{ LEAKED_CALL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN }, STRANGE_RULE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, "DeepSeek-V4.1-Flash-1017", url, dialect_mod.Vendor.metask);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+
+    try expectRuns(server, &session, owned.provider(), &.{2});
+    const recovered = session.conversation.messages.items[1].blocks;
+    var call_id: ?[]const u8 = null;
+    for (recovered) |b| {
+        try testing.expect(b != .reasoning_item);
+        if (b == .tool_use) {
+            try testing.expectEqualStrings("get_time", b.tool_use.name);
+            call_id = b.tool_use.id;
+        }
+    }
+    const id = call_id orelse return error.TestExpectedRecoveredCall;
+    const use_marker = try std.fmt.allocPrint(a, "\"type\":\"tool_use\",\"id\":\"{s}\"", .{id});
+    defer a.free(use_marker);
+    const result_marker = try std.fmt.allocPrint(a, "\"tool_use_id\":\"{s}\"", .{id});
+    defer a.free(result_marker);
+    const after_tool = server.requestAt(1).?.body();
+    try testing.expect(!carriesSignature(server, 1));
+    try testing.expect(!has(after_tool, "DSML"));
+    try testing.expect(has(after_tool, use_marker));
+    try testing.expect(has(after_tool, result_marker));
+
+    try expectRuns(server, &session, owned.provider(), &.{4});
+    try testing.expect(carriesSignature(server, 2));
+    try testing.expect(!carriesSignature(server, 3));
+    const resent = server.requestAt(3).?.body();
+    try testing.expect(has(resent, use_marker));
+    try testing.expect(has(resent, result_marker));
+    var still_there = false;
+    for (session.conversation.messages.items[1].blocks) |b| {
+        if (b == .tool_use and std.mem.eql(u8, b.tool_use.id, id)) still_there = true;
+    }
+    try testing.expect(still_there);
+    try testing.expect(session.failure == null);
+}
+
 test "L2 a 400 that is not about signatures: they stay, the first failure is reported, and the next message asks once more only" {
     const a = testing.allocator;
     const cut = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
