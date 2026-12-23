@@ -117,6 +117,10 @@ fn a_plain_session_keeps_the_conservative_defaults() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1782: on Windows hooks run in PowerShell, and this hook is written for a POSIX shell"
+)]
 fn hooks_load_at_start_and_slash_hooks_reloads_changes() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
