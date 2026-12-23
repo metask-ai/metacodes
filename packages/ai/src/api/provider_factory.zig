@@ -1007,15 +1007,15 @@ test "base_url protocol: a base_url names a protocol only by the end of its path
     );
 }
 
+const silent_port: u16 = 9;
+
 const SilentFirstLookup = struct {
     const platform = @import("platform");
     const HostName = std.Io.net.HostName;
 
-    var silent_port: std.atomic.Value(u16) = .init(0);
     var live_port: std.atomic.Value(u16) = .init(0);
 
-    fn install(silent: u16, live: u16) void {
-        silent_port.store(silent, .release);
+    fn install(live: u16) void {
         live_port.store(live, .release);
         platform.name_lookup.replaceSystemLookupForTest(resolve);
     }
@@ -1026,13 +1026,38 @@ const SilentFirstLookup = struct {
 
     fn resolve(_: HostName, io: std.Io, answers: *platform.name_lookup.Answers, _: HostName.LookupOptions) HostName.LookupError!void {
         defer answers.close(io);
-        answers.putOne(io, .{ .address = loopbackAt(silent_port.load(.acquire)) }) catch return;
+        answers.putOne(io, .{ .address = loopbackAt(silent_port) }) catch return;
         const live = live_port.load(.acquire);
         if (live != 0) answers.putOne(io, .{ .address = loopbackAt(live) }) catch return;
     }
 
     fn loopbackAt(port: u16) std.Io.net.IpAddress {
         return .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+    }
+};
+
+const SilentConnect = struct {
+    const give_up_ms = 30_000;
+
+    var base_vtable: *const std.Io.VTable = undefined;
+    var table: std.Io.VTable = undefined;
+
+    fn wrap(base: std.Io) std.Io {
+        base_vtable = base.vtable;
+        table = base.vtable.*;
+        table.netConnectIp = connect;
+        return .{ .userdata = base.userdata, .vtable = &table };
+    }
+
+    fn connect(
+        userdata: ?*anyopaque,
+        address: *const std.Io.net.IpAddress,
+        options: std.Io.net.IpAddress.ConnectOptions,
+    ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        if (address.getPort() != silent_port) return base_vtable.netConnectIp(userdata, address, options);
+        const base: std.Io = .{ .userdata = userdata, .vtable = base_vtable };
+        try base.sleep(.fromMilliseconds(give_up_ms), .awake);
+        return error.Timeout;
     }
 };
 
@@ -1056,7 +1081,7 @@ const SilentFirstRequest = struct {
     }
 
     fn open(self: *SilentFirstRequest) !i64 {
-        var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = platform.name_lookup.cancelable(self.io) };
+        var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = self.io };
         defer client.deinit();
         var url_buffer: [64]u8 = undefined;
         const uri = try std.Uri.parse(try std.fmt.bufPrint(&url_buffer, "http://silent-first.test:{d}/v1/messages", .{self.port}));
@@ -1080,21 +1105,22 @@ const SilentFirstRequest = struct {
     }
 };
 
+fn providerTestIo(threaded: *std.Io.Threaded) std.Io {
+    return SilentConnect.wrap(@import("platform").name_lookup.cancelable(threaded.io()));
+}
+
 test "a provider Io whose default async limit is 1 or 3 starts a request within 2 s when the first resolved address never answers" {
-    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     const platform = @import("platform");
-    var silent = try platform.test_support.SilentListener.open();
-    defer silent.close();
     const live = try platform.net.listenLoopback(0, 128);
     defer platform.net.closeSocket(live.sock);
-    SilentFirstLookup.install(silent.listener.port, live.port);
+    SilentFirstLookup.install(live.port);
     defer SilentFirstLookup.remove();
 
     for ([_]usize{ 1, 3 }) |default_limit| {
         var io_rt = providerIo(std.testing.allocator, .{ .async_limit = .limited(default_limit) });
         defer io_rt.deinit();
         try std.testing.expect(@intFromEnum(io_rt.async_limit) >= async_floor);
-        var request = SilentFirstRequest{ .io = io_rt.io(), .port = live.port };
+        var request = SilentFirstRequest{ .io = providerTestIo(&io_rt), .port = live.port };
         request.run();
         errdefer std.debug.print("default limit {d}: elapsed {d} ms, failure {s}\n", .{ default_limit, request.elapsed_ms, request.failureName() });
         try std.testing.expect(request.failure == null);
@@ -1104,21 +1130,19 @@ test "a provider Io whose default async limit is 1 or 3 starts a request within 
 }
 
 test "eight requests at once on one provider Io each start within 2 s when the first resolved address never answers" {
-    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
     const platform = @import("platform");
-    var silent = try platform.test_support.SilentListener.open();
-    defer silent.close();
     const live = try platform.net.listenLoopback(0, 128);
     defer platform.net.closeSocket(live.sock);
-    SilentFirstLookup.install(silent.listener.port, live.port);
+    SilentFirstLookup.install(live.port);
     defer SilentFirstLookup.remove();
 
     var io_rt = providerIo(std.testing.allocator, .{ .async_limit = .limited(1) });
     defer io_rt.deinit();
+    const io = providerTestIo(&io_rt);
     var requests: [8]SilentFirstRequest = undefined;
     var threads: [8]std.Thread = undefined;
     for (&requests, &threads) |*request, *thread| {
-        request.* = .{ .io = io_rt.io(), .port = live.port };
+        request.* = .{ .io = io, .port = live.port };
         thread.* = try std.Thread.spawn(.{}, SilentFirstRequest.run, .{request});
     }
     for (threads) |thread| thread.join();
@@ -1131,17 +1155,13 @@ test "eight requests at once on one provider Io each start within 2 s when the f
 }
 
 test "aborting a provider request whose only address never answers returns at once" {
-    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const platform = @import("platform");
     const util_time = @import("metacodes-base").util.time;
-    var silent = try platform.test_support.SilentListener.open();
-    defer silent.close();
-    SilentFirstLookup.install(silent.listener.port, 0);
+    SilentFirstLookup.install(0);
     defer SilentFirstLookup.remove();
 
     var io_rt = providerIo(std.testing.allocator, .{ .async_limit = .limited(1) });
     defer io_rt.deinit();
-    var request = SilentFirstRequest{ .io = io_rt.io(), .port = silent.listener.port };
+    var request = SilentFirstRequest{ .io = providerTestIo(&io_rt), .port = silent_port };
     const thread = try std.Thread.spawn(.{}, SilentFirstRequest.run, .{&request});
     try io_rt.io().sleep(.fromMilliseconds(200), .awake);
     const aborted_at = util_time.nowMs();

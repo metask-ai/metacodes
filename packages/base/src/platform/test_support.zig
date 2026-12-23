@@ -116,58 +116,6 @@ pub const TickServicedClock = struct {
     }
 };
 
-pub const SilentListener = struct {
-    const net = @import("net.zig");
-    const pfs = @import("fs.zig");
-    const max_held = 64;
-    const settle_ms = 300;
-
-    listener: net.Listener,
-    held: [max_held]net.Socket = undefined,
-    held_len: usize = 0,
-
-    pub fn open() !SilentListener {
-        if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-        var self: SilentListener = .{ .listener = try net.listenLoopback(0, 0) };
-        errdefer self.close();
-        while (self.held_len < max_held) {
-            const pending = try connectPending(self.listener.port);
-            self.held[self.held_len] = pending;
-            self.held_len += 1;
-            if (!net.pollWritable(pending, settle_ms)) return self;
-        }
-        return error.TestUnexpectedResult;
-    }
-
-    pub fn address(self: *const SilentListener) std.Io.net.IpAddress {
-        return net.loopback(self.listener.port);
-    }
-
-    pub fn close(self: *SilentListener) void {
-        for (self.held[0..self.held_len]) |held| net.closeSocket(held);
-        self.held_len = 0;
-        net.closeSocket(self.listener.sock);
-    }
-
-    fn connectPending(port: u16) !net.Socket {
-        if (comptime builtin.os.tag == .windows) {
-            return error.SkipZigTest;
-        } else {
-            const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
-            if (fd < 0) return error.SocketFailed;
-            errdefer net.closeSocket(fd);
-            if (!net.setNonblocking(fd, true)) return error.SocketFailed;
-            const target: std.c.sockaddr.in = .{
-                .port = std.mem.nativeToBig(u16, port),
-                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
-            };
-            if (std.c.connect(fd, @ptrCast(&target), @sizeOf(std.c.sockaddr.in)) < 0 and !pfs.lastErrnoIs(.INPROGRESS))
-                return error.ConnectFailed;
-            return fd;
-        }
-    }
-};
-
 pub const StalledNameLookup = struct {
     const name_lookup = @import("name_lookup.zig");
     const Io = std.Io;
