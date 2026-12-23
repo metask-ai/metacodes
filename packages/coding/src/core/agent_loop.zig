@@ -1745,6 +1745,15 @@ const ToolAdmission = struct {
                 return dslot;
             }
         };
+        if (try @import("../tools/file_target.zig").unsupportedPathRefusal(allocator, canonical_name, eff_input)) |content| return .{
+            .decision = .denied,
+            .name = tu.name,
+            .id = tu.id,
+            .input = eff_input,
+            .admitted_input = eff_input,
+            .content = content,
+            .is_error = true,
+        };
         const offered_category = if (opts.tool_dispatcher) |dispatcher| dispatcher.category(tu.name) else null;
         const not_offered = if (opts.tool_dispatcher) |dispatcher|
             dispatcher.unknown_tool_policy == .reject and offered_category == null

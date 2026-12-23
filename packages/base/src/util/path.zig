@@ -195,13 +195,35 @@ pub fn containsTraversal(path: []const u8) bool {
     return false;
 }
 
-/// normalize + traversal 校验(归一化在前)。工具调用点用这个。
+pub const ToolPathForm = union(enum) {
+    plain,
+    verbatim_drive: []const u8,
+    network_or_device,
+};
+
+pub fn toolPathForm(path: []const u8, windows: bool) ToolPathForm {
+    if (!windows) return .plain;
+    const text = std.mem.trimStart(u8, path, " \t\r\n");
+    if (text.len < 2 or !isSep(text[0]) or !isSep(text[1])) return .plain;
+    if (text.len >= 4 and text[2] == '?' and isSep(text[3])) {
+        const rest = text[4..];
+        if (rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and (rest.len == 2 or isSep(rest[2])))
+            return .{ .verbatim_drive = rest };
+    }
+    return .network_or_device;
+}
+
 pub fn normalizeChecked(
     allocator: std.mem.Allocator,
     path: []const u8,
     opts: NormalizeOptions,
-) (PathError || error{PathTraversal})![]u8 {
-    const norm = try normalize(allocator, path, opts);
+) (PathError || error{ PathTraversal, UnsupportedNetworkPath })![]u8 {
+    const input = switch (toolPathForm(path, builtin.os.tag == .windows)) {
+        .plain => path,
+        .verbatim_drive => |drive_path| drive_path,
+        .network_or_device => return error.UnsupportedNetworkPath,
+    };
+    const norm = try normalize(allocator, input, opts);
     errdefer allocator.free(norm);
     if (containsTraversal(norm)) return error.PathTraversal;
     return norm;
@@ -324,6 +346,48 @@ test "containsTraversal: 真 traversal 命中" {
     try testing.expect(containsTraversal(".."));
     try testing.expect(containsTraversal("a/.."));
     try testing.expect(containsTraversal("/a/../b"));
+}
+
+test "toolPathForm: on Windows a share or device path is refused and a verbatim drive path loses its prefix" {
+    for ([_][]const u8{
+        "\\\\server\\share\\x",
+        "//server/share/x",
+        "\\\\?\\UNC\\server\\share\\x",
+        "\\\\.\\C:\\x",
+        "\\\\.\\pipe\\name",
+        "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\x",
+        "//?/UNC/server/share",
+        "  \\\\server\\share",
+    }) |path| {
+        try testing.expect(toolPathForm(path, true) == .network_or_device);
+        try testing.expect(toolPathForm(path, false) == .plain);
+    }
+    try testing.expectEqualStrings("C:\\work\\a.txt", toolPathForm("\\\\?\\C:\\work\\a.txt", true).verbatim_drive);
+    try testing.expectEqualStrings("d:/x", toolPathForm("//?/d:/x", true).verbatim_drive);
+    try testing.expectEqualStrings("C:", toolPathForm("\\\\?\\C:", true).verbatim_drive);
+    for ([_][]const u8{ "C:\\work\\a.txt", "\\work\\a.txt", "/work/a.txt", "a\\\\b", "rel/a.txt", "~/a.txt", "" }) |path| {
+        try testing.expect(toolPathForm(path, true) == .plain);
+    }
+}
+
+test "normalizeChecked: a POSIX path that starts with two slashes keeps folding as before" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const got = try normalizeChecked(testing.allocator, "//server/share/x", .{ .home = "" });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("/server/share/x", got);
+}
+
+test "normalizeChecked: on Windows a share path is refused and a verbatim drive path is normalized" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    try testing.expectError(error.UnsupportedNetworkPath, normalizeChecked(testing.allocator, "\\\\server\\share\\x", .{ .home = "" }));
+    try testing.expectError(error.UnsupportedNetworkPath, normalizeChecked(testing.allocator, "//server/share/x", .{ .home = "" }));
+    try testing.expectError(error.UnsupportedNetworkPath, normalizeChecked(testing.allocator, "\\\\.\\C:\\x", .{ .home = "" }));
+    const got = try normalizeChecked(testing.allocator, "\\\\?\\C:\\work\\.\\a.txt", .{ .home = "" });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("C:/work/a.txt", got);
+    const relative = try normalizeChecked(testing.allocator, "src\\a.txt", .{ .home = "", .base_dir = "\\\\localhost\\C$\\work" });
+    defer testing.allocator.free(relative);
+    try testing.expectEqualStrings("src/a.txt", relative);
 }
 
 test "normalizeChecked: 归一化在前,traversal 在后" {
