@@ -17,6 +17,7 @@ STACK_OVERFLOW = (0xC00000FD, -1073741571)
 KIB = 1024
 STEP = 16 * KIB
 FLOOR = 64 * KIB
+CEILING = 16 * KIB * KIB
 
 
 def stack_reserve_offset(data):
@@ -57,7 +58,7 @@ def trial(exe, extra_env, args, reserve):
             except AssertionError as timed_out:
                 return "timeout", str(timed_out)[-400:]
         text = out.decode("utf-8", "replace")
-        if code in STACK_OVERFLOW:
+        if code in STACK_OVERFLOW or "Stack overflow" in text or "has overflowed its stack" in text:
             return "overflow", text[-400:]
         if code == 0 and ANSWER in text:
             return "ok", ""
@@ -82,10 +83,13 @@ def probe(label, exe, extra_env, args):
         return outcome
 
     try:
-        if run(original) != "ok":
-            print(f"   {label}: the unmodified image did not finish the session; no measurement")
-            return None
-        low, high = FLOOR, original
+        start = original
+        if run(start) != "ok":
+            start = CEILING
+            if start == original or run(start) != "ok":
+                print(f"   {label}: even a {start // KIB} KiB stack did not finish the session; no measurement")
+                return None
+        low, high = FLOOR, start
         if run(low) == "ok":
             print(f"   {label}: a {low // KIB} KiB stack is enough")
             return low
