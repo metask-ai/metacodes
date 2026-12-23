@@ -382,6 +382,7 @@ test "L2 session_migrate: unwritable target falls back cleanly to legacy root wi
 
 test "L2 session_migrate: a read-only target that still holds its .migration.lock falls back unless it can hold sessions" {
     if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
