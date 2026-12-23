@@ -721,16 +721,17 @@ const NetworkDrive = struct {
         };
         errdefer a.free(unc_root);
         if (!existsPath(a, unc_root)) return skip("'{s}' is not reachable", .{unc_root});
-        const letter = for ("ZYXWVUTSRQPONMLKJ") |candidate| {
-            const probe = [_:0]u8{ candidate, ':', '\\' };
-            if (!pfs.exists(&probe)) break candidate;
-        } else return skip("no drive letter is free", .{});
-        const drive = [2:0]u8{ letter, ':' };
         const unc_z = try a.dupeZ(u8, unc_root);
         defer a.free(unc_z);
-        runNet(a, &.{ "net.exe", "use", &drive, unc_z.ptr, "/persistent:no", null }) catch
-            return skip("mapping {s} onto '{s}' failed", .{ &drive, unc_root });
-        var mapped: NetworkDrive = .{ .a = a, .unc_root = unc_root, .drive = drive, .share_name = share_name };
+        const letter = for ("IHGFE") |candidate| {
+            const probe = [_:0]u8{ candidate, ':', '\\' };
+            if (pfs.exists(&probe)) continue;
+            const candidate_drive = [2:0]u8{ candidate, ':' };
+            runNet(a, &.{ "net.exe", "use", &candidate_drive, unc_z.ptr, "/persistent:no", null }) catch continue;
+            break candidate;
+        } else return skip("no drive letter from I: down to E: could be mapped onto '{s}'", .{unc_root});
+        const drive = [2:0]u8{ letter, ':' };
+        const mapped: NetworkDrive = .{ .a = a, .unc_root = unc_root, .drive = drive, .share_name = share_name };
         errdefer runNet(a, &.{ "net.exe", "use", &mapped.drive, "/delete", "/y", null }) catch {};
         const drive_root = [_:0]u8{ letter, ':', '\\' };
         var final_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -786,14 +787,10 @@ test "Write, ApplyPatch, Edit and NotebookEdit work on a network drive, and a wr
     defer a.free(drive_root);
 
     const server_end = std.mem.indexOfScalarPos(u8, network.unc_root, 2, '\\').?;
-    const share_end = std.mem.indexOfScalarPos(u8, network.unc_root, server_end + 1, '\\') orelse network.unc_root.len;
-    var root_prefix_refused = false;
-    for ([_][]const u8{ "\\", network.unc_root[0..server_end], network.unc_root[0..share_end] }) |prefix| {
-        const prefix_z = try a.dupeZ(u8, prefix);
-        defer a.free(prefix_z);
-        if (pfs.mkdir(prefix_z.ptr, 0o755) != 0 and !pfs.lastErrnoIs(.EXIST)) root_prefix_refused = true;
-    }
-    try std.testing.expect(root_prefix_refused);
+    const server_z = try a.dupeZ(u8, network.unc_root[0..server_end]);
+    defer a.free(server_z);
+    try std.testing.expect(pfs.mkdir(server_z.ptr, 0o755) != 0);
+    try std.testing.expect(!pfs.lastErrnoIs(.EXIST));
 
     var rs = read_state.ReadState.init(a);
     defer rs.deinit();

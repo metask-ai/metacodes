@@ -1,1 +1,1 @@
-- Write and ApplyPatch create missing directories again in a project on a mapped network drive on Windows. Creating directories now starts inside the share for UNC paths (`\\server\share`, `\\?\UNC\server\share`), and when a missing directory cannot be created, the Write and ApplyPatch error says why.
+- On Windows, creating missing directories under a UNC path (`\\server\share\...`, `\\?\UNC\server\share\...`) now starts inside the share instead of failing at the server name. When Write or ApplyPatch cannot create a missing parent directory, the error now says why.

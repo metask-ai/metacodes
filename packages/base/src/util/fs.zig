@@ -874,7 +874,12 @@ test "mkdir -p on Windows starts below the drive, the UNC share and the device r
     try expectMkdirSequence("\\\\?\\UNC\\srv\\share\\a", .windows, &.{"\\\\?\\UNC\\srv\\share\\a"});
     try expectMkdirSequence("\\\\?\\unc\\srv\\share\\a\\b", .windows, &.{ "\\\\?\\unc\\srv\\share\\a", "\\\\?\\unc\\srv\\share\\a\\b" });
     try expectMkdirSequence("\\\\?\\C:\\a\\b", .windows, &.{ "\\\\?\\C:\\a", "\\\\?\\C:\\a\\b" });
+    try expectMkdirSequence("\\\\?\\C:\\", .windows, &.{"\\\\?\\C:\\"});
+    try expectMkdirSequence("\\\\.\\C:\\a", .windows, &.{"\\\\.\\C:\\a"});
+    try expectMkdirSequence("\\\\?\\UNC\\srv\\share", .windows, &.{"\\\\?\\UNC\\srv\\share"});
     try expectMkdirSequence("\\\\srv", .windows, &.{"\\\\srv"});
+    try expectMkdirSequence("\\\\srv\\", .windows, &.{"\\\\srv\\"});
+    try expectMkdirSequence("C:", .windows, &.{"C:"});
     try expectMkdirSequence("C:\\a\\b", .windows, &.{ "C:\\a", "C:\\a\\b" });
     try expectMkdirSequence("C:/a/b", .windows, &.{ "C:/a", "C:/a/b" });
     try expectMkdirSequence("a\\b\\c", .windows, &.{ "a", "a\\b", "a\\b\\c" });
