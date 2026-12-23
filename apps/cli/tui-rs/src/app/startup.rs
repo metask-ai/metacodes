@@ -18,6 +18,7 @@ pub const MODEL_UNCHOSEN_LINE: &str = "no model chosen — /model";
 pub const GUIDE_URL: &str = "https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
 pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";
+pub const SESSIONS_ROOT_ENV: &str = "METACODES_TUI_SESSIONS_ROOT";
 
 pub fn normalize_recovered(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.to_string())
@@ -27,6 +28,12 @@ pub fn take_recovered_from_process() -> Option<String> {
     let handed = std::env::var(RECOVERED_ENV).ok();
     unsafe { std::env::remove_var(RECOVERED_ENV) };
     handed.as_deref().and_then(normalize_recovered)
+}
+
+pub fn take_sessions_root_from_process() -> Option<String> {
+    let handed = std::env::var(SESSIONS_ROOT_ENV).ok();
+    unsafe { std::env::remove_var(SESSIONS_ROOT_ENV) };
+    handed.filter(|root| !root.is_empty())
 }
 
 pub fn push_recovered_notice(state: &mut UiState, text: &str) {

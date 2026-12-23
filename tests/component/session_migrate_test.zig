@@ -380,6 +380,46 @@ test "L2 session_migrate: unwritable target falls back cleanly to legacy root wi
     try std.testing.expectEqualStrings("safe", listed[0].title);
 }
 
+test "L2 session_migrate: a read-only target that still holds its .migration.lock falls back unless it can hold sessions" {
+    if (is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    try util_fs.mkdirParents(old_root);
+    const target = try std.fmt.allocPrint(a, "{s}/metask/sessions", .{base});
+    defer a.free(target);
+    try writeFile(a, target, session_migrate.MIGRATION_LOCK_NAME, "");
+    const target_z = try a.dupeZ(u8, target);
+    defer a.free(target_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(target_z.ptr, 0o500));
+    {
+        defer _ = pfs.chmod(target_z.ptr, 0o700);
+        var outcome = try session_migrate.runStartupMigration(a, old_root, target);
+        defer outcome.deinit(a);
+        try std.testing.expect(outcome.used_fallback);
+        try std.testing.expectEqualStrings(old_root, outcome.effective_sessions_root);
+        try std.testing.expect(std.mem.indexOf(u8, outcome.warning.?, "is not writable; falling back") != null);
+    }
+
+    const projects = try std.fmt.allocPrint(a, "{s}/projects", .{target});
+    defer a.free(projects);
+    try util_fs.mkdirParents(projects);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(target_z.ptr, 0o500));
+    defer _ = pfs.chmod(target_z.ptr, 0o700);
+    var outcome = try session_migrate.runStartupMigration(a, old_root, target);
+    defer outcome.deinit(a);
+    try std.testing.expect(!outcome.used_fallback);
+    try std.testing.expectEqualStrings(target, outcome.effective_sessions_root);
+    const probe = try std.fmt.allocPrint(a, "{s}/.migration-probe", .{projects});
+    defer a.free(probe);
+    try std.testing.expect(!try pathExists(a, probe));
+}
+
 test "L2 session_migrate: transitional dual-dir merge gives new root precedence and migrates legacy-only session on resume" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
