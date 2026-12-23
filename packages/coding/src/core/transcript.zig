@@ -1795,9 +1795,22 @@ fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     close_needed = false;
 }
 
+const MAX_IMPORTED_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+fn longestBlockString(block: msg_mod.Block) usize {
+    return switch (block) {
+        .text, .thinking, .unknown => |s| s.len,
+        .tool_use => |u| @max(u.input.len, @max(u.id.len, u.name.len)),
+        .tool_result => |r| @max(r.content.len, r.tool_use_id.len),
+        .image => |i| @max(i.data.len, i.media_type.len),
+        .reasoning_item => |r| @max(r.json.len, r.model.len),
+    };
+}
+
 pub fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void {
     var total: usize = 0;
     for (messages) |*m| {
+        for (m.blocks) |block| if (longestBlockString(block) > MAX_IMPORTED_STRING_BYTES) return error.SessionTooLarge;
         var record: std.Io.Writer.Allocating = .init(gpa);
         defer record.deinit();
         Writer.renderMessageJson(&record.writer, m) catch return error.OutOfMemory;
@@ -4127,6 +4140,67 @@ test "a session with four 3,750,000-byte images and a Read image result reopens 
     defer if (prepared.repaired_bytes) |b| a.free(b);
     try std.testing.expectEqual(@as(usize, 3), prepared.message_count);
     try std.testing.expect(prepared.repaired_bytes == null);
+}
+
+test "a session an earlier version saved with a tool result of 5 MiB or 20 MiB once escaped reads back through resume, inspect, import and list" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 5 * 1024 * 1024, 20 * 1024 * 1024 }) |escaped_len| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root: StateRoot = .{ .path = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)] };
+        const dir = try sessionDir(a, root, "/dummy/cwd", genSessionId());
+        defer a.free(dir);
+        try util_fs.mkdirParents(dir);
+
+        const content = try a.alloc(u8, escaped_len / 2);
+        defer a.free(content);
+        for (content, 0..) |*c, i| c.* = if (i % 2 == 0) '"' else '\\';
+        var call_blocks = [_]msg_mod.Block{.{ .tool_use = .{ .id = @constCast("t1"), .name = @constCast("Bash"), .input = @constCast("{\"command\":\"cat out\"}") } }};
+        var result_blocks = [_]msg_mod.Block{.{ .tool_result = .{ .tool_use_id = @constCast("t1"), .content = content, .is_error = false } }};
+        const messages = [_]msg_mod.Message{
+            .{ .role = .assistant, .blocks = &call_blocks },
+            .{ .role = .user, .blocks = &result_blocks },
+        };
+        var rendered: std.Io.Writer.Allocating = .init(a);
+        defer rendered.deinit();
+        for (&messages) |*m| {
+            try Writer.renderMessageJson(&rendered.writer, m);
+            try rendered.writer.writeByte('\n');
+        }
+        try std.testing.expect(rendered.written().len > escaped_len);
+        try writeTestFile(a, dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"kernel_version\":\"0.18.2\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":2,\"title_guess\":\"cat out\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+        try writeTestFile(a, dir, "transcript.jsonl", rendered.written());
+
+        {
+            var held = try session_lock.SessionLock.acquire(dir);
+            defer held.release();
+            var resumed = Conversation.init(a);
+            defer resumed.deinit();
+            try loadTranscriptForResume(&resumed, dir, a, &held);
+            try std.testing.expectEqualStrings(content, resumed.messages.items[1].blocks[0].tool_result.content);
+        }
+        {
+            var claim = try Claim.acquire(a, dir);
+            defer claim.release();
+            var inspected = try claim.inspect(a);
+            defer inspected.deinit(a);
+            try std.testing.expect(inspected.present.complete);
+            try std.testing.expectEqualStrings(content, inspected.present.conversation.messages.items[1].blocks[0].tool_result.content);
+        }
+        const prepared = try prepareTranscriptImport(rendered.written(), a);
+        defer if (prepared.repaired_bytes) |b| a.free(b);
+        try std.testing.expectEqual(@as(usize, 2), prepared.message_count);
+        try ensureLoadable(a, &messages);
+
+        const list = try listSessions("/dummy/cwd", root, a);
+        defer freeSessionList(list, a);
+        try std.testing.expectEqual(@as(usize, 1), list.len);
+
+        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fmt.bufPrint(&root_buf, "{s}/transcript.jsonl", .{dir}), a, .limited(MAX_TRANSCRIPT_BYTES));
+        defer a.free(after);
+        try std.testing.expectEqualStrings(rendered.written(), after);
+    }
 }
 
 test "a transcript line just under the 128 MiB file bound loads" {
