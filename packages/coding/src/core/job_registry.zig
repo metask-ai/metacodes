@@ -3077,13 +3077,6 @@ fn neverPrivate(pinned: pfs.PinnedDir, path: []const u8, owner: u32) bool {
     return false;
 }
 
-fn expectEmptyDir(path: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
-    defer dir.close(std.testing.io);
-    var it = dir.iterate();
-    try std.testing.expect((try it.next(std.testing.io)) == null);
-}
-
 test "a temp dir that keeps no permission bits moves the spool to the next parent, creating it, and logs why" {
     const a = std.testing.allocator;
     var fixture: SpoolFixture = .{ .tmp = undefined };
@@ -3112,7 +3105,7 @@ test "a temp dir that keeps no permission bits moves the spool to the next paren
         defer a.free(expected_prefix);
         try std.testing.expect(std.mem.startsWith(u8, r.base_dir, expected_prefix));
         try std.testing.expect(r.spool_dir.ownedPrivately(effectiveOwner()));
-        try expectEmptyDir(lossy);
+        try std.testing.expectEqual(@as(usize, 0), try countEntries(lossy));
         try expectSpoolWorks(&r);
 
         var buf: [4096]u8 = undefined;
@@ -3132,7 +3125,6 @@ test "a private temp dir keeps the spool where it always was even with fallbacks
     try fixture.init();
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(std.testing.io, "temp");
-    try fixture.tmp.dir.createDirPath(std.testing.io, "fallback");
     const temp = try fixture.path(a, "temp");
     defer a.free(temp);
     const fallback = try fixture.path(a, "fallback");
@@ -3144,7 +3136,7 @@ test "a private temp dir keeps the spool where it always was even with fallbacks
     const expected_prefix = try std.fs.path.join(a, &.{ temp, "metacodes-jobs-4242" });
     defer a.free(expected_prefix);
     try std.testing.expect(std.mem.startsWith(u8, r.base_dir, expected_prefix));
-    try expectEmptyDir(fallback);
+    try std.testing.expectError(error.NotFound, pfs.statNoFollow(fallback.ptr));
 }
 
 test "no parent that keeps a private spool directory still fails with SpoolDirUnavailable and leaves nothing behind" {
@@ -3158,12 +3150,28 @@ test "no parent that keeps a private spool directory still fails with SpoolDirUn
     defer a.free(temp);
     const fallback = try fixture.path(a, "fallback");
     defer a.free(fallback);
-    const previous_log = log.snapshotForTest();
-    defer log.restoreForTest(previous_log);
-    log.setStderrEnabled(false);
+    const log_path = try fixture.path(a, "spool.log");
+    defer a.free(log_path);
+    const log_fd = pfs.open(log_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o600);
+    try std.testing.expect(log_fd >= 0);
+    defer pfs.close(log_fd);
+    {
+        const previous_log = log.setLogFileFdForTest(log_fd);
+        defer log.restoreForTest(previous_log);
+        log.setLevel(.err);
+        log.setStderrEnabled(false);
 
-    const parents = [_]SpoolParent{ .{ .path = temp }, .{ .path = fallback, .create = true } };
-    try std.testing.expectError(error.SpoolDirUnavailable, JobRegistry.initAmong(a, &parents, TEST_UID, effectiveOwner(), neverPrivate));
-    try expectEmptyDir(temp);
-    try expectEmptyDir(fallback);
+        const parents = [_]SpoolParent{ .{ .path = temp }, .{ .path = fallback, .create = true } };
+        try std.testing.expectError(error.SpoolDirUnavailable, JobRegistry.initAmong(a, &parents, TEST_UID, effectiveOwner(), neverPrivate));
+    }
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(temp));
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(fallback));
+
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqual(@as(i64, 0), pfs.lseek(log_fd, 0, .set));
+    const n = pfs.read(log_fd, &buf);
+    try std.testing.expect(n > 0);
+    const expected_line = try std.fmt.allocPrint(a, "no private spool directory could be created under {s}\n", .{temp});
+    defer a.free(expected_line);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], expected_line) != null);
 }

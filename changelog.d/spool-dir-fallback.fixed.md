@@ -3,6 +3,6 @@
   owner or permission information (FAT32 or exFAT, some network shares), the
   background job output folder now moves to the next place that passes the
   same owner-only check: `/tmp` and then the state root on Linux and macOS,
-  `%LOCALAPPDATA%` on Windows. A warning in the log names the folder used and
-  why the temp directory was refused. Where the temp directory works, nothing
-  changes.
+  `%LOCALAPPDATA%` on Windows. A warning in the log (shown with
+  `METACODES_LOG=warn`) names the folder used and why the temp directory was
+  refused. Where the temp directory works, nothing changes.

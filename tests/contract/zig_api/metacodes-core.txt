@@ -4381,6 +4381,7 @@ metacodes-core.job_registry.JobRegistry.sweeper: ?std.Thread = null
 metacodes-core.job_registry.JobRegistry.sweeper_quit: bool = false
 metacodes-core.job_registry.JobRegistry.sweeper_wake: sync.Condition = .{}
 metacodes-core.job_registry.JobRegistry.init: fn init(allocator: std.mem.Allocator) !JobRegistry
+metacodes-core.job_registry.JobRegistry.initFor: fn initFor(allocator: std.mem.Allocator, state_root: []const u8) !JobRegistry
 metacodes-core.job_registry.JobRegistry.initIn: fn initIn(allocator: std.mem.Allocator, temp_dir: []const u8) !JobRegistry
 metacodes-core.job_registry.JobRegistry.deinit: fn deinit(self: *JobRegistry) void
 metacodes-core.job_registry.JobRegistry.releaseSpool: fn releaseSpool(self: *JobRegistry, id: []const u8) void

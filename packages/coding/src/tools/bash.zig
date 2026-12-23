@@ -917,7 +917,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     if (hidden) {
         const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
         if (ctx.jobs) |registry| return runHidden(ctx, command, cwd_opt, timeout_ms, registry);
-        var transient_jobs = try @import("../core/job_registry.zig").JobRegistry.init(allocator);
+        var transient_jobs = try @import("../core/job_registry.zig").JobRegistry.initFor(allocator, ctx.state_root);
         defer transient_jobs.deinit();
         return runHidden(ctx, command, cwd_opt, timeout_ms, &transient_jobs);
     }
@@ -958,7 +958,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // for this synchronous call; never fall back to the 16MiB pipe buffer when
     // the kernel has a recoverable result plane available.
     if (ctx.artifact_root.len != 0) {
-        var transient_jobs = try @import("../core/job_registry.zig").JobRegistry.init(allocator);
+        var transient_jobs = try @import("../core/job_registry.zig").JobRegistry.initFor(allocator, ctx.state_root);
         defer transient_jobs.deinit();
         const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
         return runAutoBackgroundable(
