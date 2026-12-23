@@ -9,14 +9,14 @@ const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
 
 /// 解析 file_path 为绝对路径(LSP 需绝对做 workspace 检测/URI)。写进 buf(须 max_path_bytes)。
-pub fn absPath(file_path: []const u8, buf: []u8) ?[]const u8 {
+pub fn absPath(ctx: *const ToolContext, file_path: []const u8, buf: []u8) ?[]const u8 {
     if (std.fs.path.isAbsolute(file_path)) {
         if (file_path.len > buf.len) return null;
         @memcpy(buf[0..file_path.len], file_path);
         return buf[0..file_path.len];
     }
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = pfs.getCwd(&cwd_buf) orelse return null; // 哨兵与 Windows 宽字符 cwd 都在 pfs 里
+    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return null; // 哨兵与 Windows 宽字符 cwd 都在 pfs 里
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ cwd, file_path }) catch null;
 }
 
@@ -24,7 +24,7 @@ pub fn absPath(file_path: []const u8, buf: []u8) ?[]const u8 {
 pub fn snapshotBaseline(ctx: *const ToolContext, file_path: []const u8, old_content: []const u8) void {
     const svc = ctx.lsp orelse return;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const ap = absPath(file_path, &buf) orelse return;
+    const ap = absPath(ctx, file_path, &buf) orelse return;
     svc.snapshotBaseline(ap, old_content);
 }
 
@@ -32,7 +32,7 @@ pub fn snapshotBaseline(ctx: *const ToolContext, file_path: []const u8, old_cont
 pub fn getDiagnostics(ctx: *const ToolContext, alloc: std.mem.Allocator, file_path: []const u8, new_content: []const u8) []u8 {
     const svc = ctx.lsp orelse return alloc.dupe(u8, "") catch "";
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const ap = absPath(file_path, &buf) orelse return alloc.dupe(u8, "") catch "";
+    const ap = absPath(ctx, file_path, &buf) orelse return alloc.dupe(u8, "") catch "";
     return svc.getDiagnostics(alloc, ap, new_content);
 }
 

@@ -95,6 +95,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         if (filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
+    const read_file = pfs.fileInfo(fd) catch {
+        _ = pfs.close(fd);
+        return error.FileNotFound;
+    };
     const original = blk: {
         defer _ = pfs.close(fd);
         const sz = read_state.statFd(fd) catch null;
@@ -117,7 +121,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             try nc.appendSlice(allocator, original[0..range.start]);
             try nc.appendSlice(allocator, new_unesc);
             try nc.appendSlice(allocator, original[range.end..]);
-            return try finalizeWrite(ctx, allocator, file_path, original, nc.items);
+            return try finalizeWrite(ctx, allocator, file_path, read_file, original, nc.items);
         }
         setDetail(ctx, allocator, "{s}", .{notFoundDetail(original, old_unesc)});
         return error.StringNotFound;
@@ -154,7 +158,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         try new_content.appendSlice(allocator, original[i + old_string.len ..]);
     }
 
-    return try finalizeWrite(ctx, allocator, file_path, original, new_content.items);
+    return try finalizeWrite(ctx, allocator, file_path, read_file, original, new_content.items);
 }
 
 /// 写入新内容 + 刷新 ReadState mtime + 返回结果 JSON（含 structuredPatch + gitDiff）。
@@ -163,10 +167,12 @@ fn finalizeWrite(
     ctx: *const ToolContext,
     allocator: std.mem.Allocator,
     file_path: []const u8,
+    read_file: pfs.FileInfo,
     old_content: []const u8,
     content: []const u8,
 ) ![]u8 {
     try @import("comment_check.zig").checkFile(ctx, file_path, old_content, content);
+    try filesystem.expectSameFile(ctx, file_path, read_file);
     const write_fd = filesystem.openForWrite(ctx, "Edit", file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
