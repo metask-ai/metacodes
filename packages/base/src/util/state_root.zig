@@ -973,6 +973,9 @@ test "fallbackSessionsRootToStateRoot switches cached sessions root to state roo
     try std.testing.expectEqual(SessionRootSource.state_root, fb.source);
     try std.testing.expect(legacySessionsRoot() == null);
     try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metacodes", (try resolveSessionsRoot()).path);
+    try adoptFlagOverrides("/tmp/mc-pr3-fallback-home/.metacodes", "/tmp/mc-pr3-fallback-home/.metacodes");
+    try std.testing.expectError(error.SessionsRootAlreadyResolved, adoptFlagOverrides("/tmp/mc-pr3-fallback-home/.metacodes", "/tmp/mc-pr3-fallback-home/.metask/sessions"));
+    try std.testing.expectEqualStrings("/tmp/mc-pr3-fallback-home/.metacodes", (try resolveSessionsRoot()).path);
 }
 
 test "Windows: unset default sessions root resolves to %USERPROFILE%\\.metask\\sessions while explicit state_dir stays state_root" {
