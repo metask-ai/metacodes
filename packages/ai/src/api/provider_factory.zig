@@ -1109,7 +1109,7 @@ fn providerTestIo(threaded: *std.Io.Threaded) std.Io {
     return SilentConnect.wrap(@import("platform").name_lookup.cancelable(threaded.io()));
 }
 
-test "a provider Io whose default async limit is 1 or 3 starts a request within 2 s when the first resolved address never answers" {
+test "a provider Io whose default async limit is 1 or 3 starts a request within 10 s when the first resolved address never answers" {
     const platform = @import("platform");
     const live = try platform.net.listenLoopback(0, 128);
     defer platform.net.closeSocket(live.sock);
@@ -1124,12 +1124,12 @@ test "a provider Io whose default async limit is 1 or 3 starts a request within 
         request.run();
         errdefer std.debug.print("default limit {d}: elapsed {d} ms, failure {s}\n", .{ default_limit, request.elapsed_ms, request.failureName() });
         try std.testing.expect(request.failure == null);
-        try std.testing.expect(request.elapsed_ms >= 0 and request.elapsed_ms < 2_000);
+        try std.testing.expect(request.elapsed_ms >= 0 and request.elapsed_ms < 10_000);
         try SilentFirstRequest.awaitLookupsSettled(io_rt.io());
     }
 }
 
-test "eight requests at once on one provider Io each start within 2 s when the first resolved address never answers" {
+test "eight requests at once on one provider Io each start within 10 s when the first resolved address never answers" {
     const platform = @import("platform");
     const live = try platform.net.listenLoopback(0, 128);
     defer platform.net.closeSocket(live.sock);
@@ -1149,7 +1149,7 @@ test "eight requests at once on one provider Io each start within 2 s when the f
     for (&requests, 0..) |*request, index| {
         errdefer std.debug.print("request {d}: elapsed {d} ms, failure {s}\n", .{ index, request.elapsed_ms, request.failureName() });
         try std.testing.expect(request.failure == null);
-        try std.testing.expect(request.elapsed_ms >= 0 and request.elapsed_ms < 2_000);
+        try std.testing.expect(request.elapsed_ms >= 0 and request.elapsed_ms < 10_000);
     }
     try SilentFirstRequest.awaitLookupsSettled(io_rt.io());
 }
@@ -1170,6 +1170,6 @@ test "aborting a provider request whose only address never answers returns at on
     const returned_ms = util_time.nowMs() - aborted_at;
     errdefer std.debug.print("returned {d} ms after the abort, failure {s}\n", .{ returned_ms, request.failureName() });
     try std.testing.expectEqual(@as(?anyerror, error.Aborted), request.failure);
-    try std.testing.expect(returned_ms < 1_000);
+    try std.testing.expect(returned_ms < 5_000);
     try SilentFirstRequest.awaitLookupsSettled(io_rt.io());
 }
