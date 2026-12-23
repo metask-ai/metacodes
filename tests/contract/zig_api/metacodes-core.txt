@@ -7244,6 +7244,7 @@ metacodes-core.kg_client.KgClient.closeTaskAs: fn closeTaskAs(self: *KgClient, t
 metacodes-core.kg_client.KgClient.failTask: fn failTask(self: *KgClient, task_id: u64, evidence: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.failTaskAs: fn failTaskAs(self: *KgClient, task_id: u64, evidence: []const u8, agent_ident: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.deleteTask: fn deleteTask(self: *KgClient, task_id: u64) KgError!void
+metacodes-core.kg_client.KgClient.updateTaskText: fn updateTaskText(self: *KgClient, task_id: u64, text: []const u8) KgError!void
 metacodes-core.kg_client.KgClient.taskReadiness: fn taskReadiness(self: *KgClient, task_id: u64) KgError!FrontierRow.Readiness
 metacodes-core.kg_client.KgClient.tagProvenance: fn tagProvenance(self: *KgClient, node_id: u64, session_id: []const u8) void
 metacodes-core.kg_client.KgClient.recall: fn recall(self: *KgClient, query: []const u8, limit: usize, include_tasks: bool) KgError![]RecallHit
