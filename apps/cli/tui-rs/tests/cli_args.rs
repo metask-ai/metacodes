@@ -318,7 +318,8 @@ fn a_real_start_without_a_state_root_uses_dot_metacodes_in_home() {
 
 #[cfg(all(windows, feature = "kernel"))]
 #[test]
-fn the_interface_starts_in_and_from_a_drive_root_folder_whose_name_starts_with_a_non_ascii_character() {
+fn the_interface_starts_in_and_from_a_drive_root_folder_whose_name_starts_with_a_non_ascii_character()
+ {
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -330,10 +331,7 @@ fn the_interface_starts_in_and_from_a_drive_root_folder_whose_name_starts_with_a
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let root = std::path::PathBuf::from(format!(
-        "{drive}\\工作-{}-{stamp}",
-        std::process::id()
-    ));
+    let root = std::path::PathBuf::from(format!("{drive}\\工作-{}-{stamp}", std::process::id()));
     if let Err(err) = std::fs::create_dir(&root) {
         eprintln!("skipped: cannot create {}: {err}", root.display());
         return;

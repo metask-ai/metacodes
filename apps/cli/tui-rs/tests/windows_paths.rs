@@ -110,7 +110,10 @@ fn a_verbatim_path_whose_first_folder_starts_with_a_non_ascii_character_loses_it
         (r"\\?\D:\工作\repo", r"D:\工作\repo"),
         (r"\\?\E:\é\x", r"E:\é\x"),
         (r"\\?\D:\😀\x", r"D:\😀\x"),
-        (r"\\?\D:\软件\metacodes\bin\metacodes-tui.exe", r"D:\软件\metacodes\bin\metacodes-tui.exe"),
+        (
+            r"\\?\D:\软件\metacodes\bin\metacodes-tui.exe",
+            r"D:\软件\metacodes\bin\metacodes-tui.exe",
+        ),
         (r"\\?\UNC\服务器\共享\repo", r"\\服务器\共享\repo"),
     ] {
         assert_eq!(
@@ -118,7 +121,13 @@ fn a_verbatim_path_whose_first_folder_starts_with_a_non_ascii_character_loses_it
             PathBuf::from(plain)
         );
     }
-    for path in [r"\\?\工作\repo", r"\\?\é", r"\\?\😀", r"\\?\UN", r"\\?\UNé\x"] {
+    for path in [
+        r"\\?\工作\repo",
+        r"\\?\é",
+        r"\\?\😀",
+        r"\\?\UN",
+        r"\\?\UNé\x",
+    ] {
         assert_eq!(without_verbatim(PathBuf::from(path)), PathBuf::from(path));
     }
 }
