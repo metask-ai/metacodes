@@ -1552,9 +1552,8 @@ A tool call without its result and a result without its call are dropped,
 messages of one role in a row are merged and the conversation starts at the
 first user message, so the provider accepts the history. The session's model
 reads `imported:<source>`. A file that is not that source's session, and a
-session larger than the transcript loader reads back (16 MiB per message, 128
-MiB in all), exit 1 and store nothing. Every
-NDJSON line is valid UTF-8: string fields go through the repository's JSON
+session larger than the transcript loader reads back (128 MiB in all, 16 MiB
+for one text, tool input or result), exit 1 and store nothing. Every NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
 `input_bytes` keep counting the raw payload; a `text`/`thinking` delta cut
@@ -2150,6 +2149,18 @@ items ends a row. The count lives in memory with the conversation, per endpoint
 and model. Compaction and a copy of the conversation keep it; a sub-agent and a
 resumed session start without it. This covers Bedrock's items too.
 
+A 400 worded in any other way may be the same refusal, and so may an error
+frame inside an accepted stream that stands for a 400 and comes before any
+output. When the refused request carried such items and the answer names no
+other cause the agent loop knows (context window, output limit, image, rate
+limit, quota, billing or credit, authentication, model, unsupported endpoint,
+`cache_control`), the loop sends it once more with the items left out of the
+request only. Once that answer starts to stream normally, the items leave the
+conversation and the refusal counts as above. If it fails too, whatever the
+reason, the items stay, nothing is counted and the first failure is the one
+reported. A request without such items is never sent again for this. OpenAI
+Responses' encrypted reasoning takes the same path.
+
 Each item counts as 2,048 tokens in the conversation's own estimate, like the
 Responses items. The estimate and the AgentCore byte budget that serialize the
 request in the Anthropic shape count an Anthropic item's real bytes and leave
@@ -2443,6 +2454,12 @@ keep their stricter names, plus `full_access` and `full-access` for
 the file in one warning: a startup notice in the Rust TUI, a line on stderr
 for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
+
+Rules in the older `permission_rules` array of that `config.json` are enforced by
+`-p` and not by the Rust TUI. When the array holds a `deny` or `ask` rule that
+`-p` would load, the TUI says so in one warning at startup, on stderr in line
+mode, and `/permissions` marks each rule `not enforced here`
+([rewriting them](LOCAL_CONFIG.md#permission_rules-in-configjson)).
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare case-insensitively, so `.ENV`,

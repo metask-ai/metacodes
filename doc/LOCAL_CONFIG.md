@@ -38,20 +38,43 @@ file is `.env` in it.
 
 Saved sessions (`projects/<cwd hash>/<session id>/`, including `meta.json`,
 `transcript.jsonl`, `session.lock`, `spans.jsonl`, and session `tool-results/`
-artifacts) default to the resolved state root, and can be separated from
-product configuration and credentials with `--sessions-dir <dir>` or
-`METACODES_SESSIONS_DIR=<dir>` (CLI precedence: `--sessions-dir` >
-`METACODES_SESSIONS_DIR` > resolved state root). Credentials, `.env`,
-`config.json`, MCP configuration, `models.toml`, TinyKG (`kg/`), and `memory/`
-stay under the state root.
+artifacts) are not kept in the state root by default: they go to
+`~/.metask/sessions` (`%USERPROFILE%\.metask\sessions` on Windows), which
+every install on the machine shares (see below). The precedence is
+`--sessions-dir <dir>` > `METACODES_SESSIONS_DIR=<dir>` > `METASK_HOME`
+(`$METASK_HOME/sessions`) > an explicit `--state-dir` or `METACODES_HOME`
+(sessions stay under that state root) > `~/.metask/sessions`. Credentials,
+`.env`, `config.json`, MCP configuration, `models.toml`, TinyKG (`kg/`), and
+`memory/` stay under the state root.
 
-`METACODES_CONFIG_FILE=<file>` reads and writes that file in place of
-`<state root>/config.json`. As with the other path variables, an empty value
+`METACODES_CONFIG_FILE=<file>` moves only the provider and model-selection
+part of `config.json` to that file: `providers`, `custom_providers` (what
+`metacodes providers` writes), `aliases`, the saved model selection,
+`presets`, `directory_presets` and `global_default`. Headless runs (`-p`,
+`serve`) and `metacodes providers` read and write those keys there. Everything
+else still comes from `<state root>/config.json`: `preview`, `auto_title`,
+`lean_kernel`, `mcpServers` (also where `metacodes mcp add` and `mcp remove`
+write), and every setting of the interactive terminal interface. The
+interactive interface does not follow the variable: it chooses its route from
+the `presets`, `directory_presets` and `global_default` in
+`<state root>/config.json`, so when the two files differ, an interactive
+session and a `-p` run can use different models or accounts. In particular,
+`"global_default": false` in the file the variable names does not turn off
+steps 4 to 6 of
+[Which provider and model are used](#which-provider-and-model-are-used) in the
+interactive interface; only the same setting in `<state root>/config.json`
+does. As with the other path variables, an empty value
 (`METACODES_CONFIG_FILE=`) is the same as not setting it, and
 `<state root>/config.json` is used.
 
-Side-by-side installs keep separate files. MetaWork keeps its own state
-elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
+Side-by-side installs keep separate state roots, and so separate credentials,
+`.env` and `config.json`, but they share saved sessions in
+`~/.metask/sessions`: a session started in one install shows up in `/resume`
+of another, run in the same directory. To keep an install's sessions apart, start it with
+`--sessions-dir <dir>`, or set `METACODES_SESSIONS_DIR=<dir>` or
+`METASK_HOME=<dir>` (sessions in `<dir>/sessions`) in its environment; an
+explicit `--state-dir` or `METACODES_HOME` also keeps them under that state
+root. MetaWork keeps its own state elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
 resolves the state root, and no `RuntimeSettingsV1.state_dir`, keeps its
 per-session tool-output files under `METACODES_HOME` (#1291). A host that sets
 neither, or sets `METACODES_HOME` only after the first resolution, keeps them
@@ -780,6 +803,64 @@ The Rust TUI picks dark or light colors from the terminal background.
 `--no-theme` draws without colors and with ASCII rules, and `NO_COLOR=1` draws
 without colors. A `theme` key at the top level of `config.json` is ignored
 with one startup notice that names the file.
+
+## `permission_rules` in `config.json`
+
+`permission_rules` is an older rule format. `metacodes -p` enforces it, but the
+interactive interface, full-screen or line by line, does not: when the array
+holds a `deny` or `ask` rule, the start says so in one warning, and
+`/permissions` marks every rule in it, `allow` included, `not enforced here`.
+`--web` and `serve` widen an old `deny` or `ask` rule to its whole tool.
+
+Rules under `permissions` in a settings file work everywhere. `config.json`
+applies to every project, so its rules belong in `~/.claude/settings.json`. This:
+
+```json
+{"permission_rules": [
+  {"match": {"tool": "Bash", "command_prefix": "rm "}, "decision": "deny"},
+  {"match": {"tool": "Write", "path_glob": "/etc/**"}, "decision": "deny"},
+  {"match": {"tool": "Write", "path_glob": "secrets/**"}, "decision": "ask"},
+  {"match": {"tool": "WebFetch"}, "decision": "ask"}
+]}
+```
+
+becomes:
+
+```json
+{"permissions": {
+  "deny": ["Bash(rm *)", "Write(//etc/**)", "Edit(//etc/**)"],
+  "ask": ["Write(secrets/**)", "Edit(secrets/**)", "WebFetch"]
+}}
+```
+
+Then delete `permission_rules` from `config.json`. Check each rule instead of
+copying it, because the two formats differ:
+
+- **Order.** The first old rule in the array that matches decides. The order of
+  the new rules does not matter: `deny` comes before `ask`, and `ask` before
+  `allow`. An old `allow` for `git push origin docs` ahead of a `deny` for
+  `git push` was an exception; as new rules, the `deny` wins and the exception is
+  lost, so write a narrower `deny`. (`metacodes -p` still looks at `allow` before
+  `ask`.)
+- **Commands.** `Bash(rm *)` matches `rm` alone or followed by a space, and
+  `Bash(git push*)` anything that starts with `git push`. A new rule is compared
+  with each command of a compound line, so an old prefix that spans `|`, `&&` or
+  `;` needs one rule per command. A new `allow` is wider: `Bash(git *)` also
+  allows `timeout 5 git status`, `nice git status` and `nohup git status`, which
+  an old `allow` for `git ` did not.
+- **Paths.** An old `path_glob` is compared with the path as the call wrote it:
+  `secrets/**` misses the same file written as an absolute path, and `./src/**`
+  never matches. A new path has a base: `//etc/**` is `/etc` on the disk,
+  `/src/**` is `src` in the project, `src/**` is `src` in the working directory,
+  and `~/notes/**` is in the home directory. On Windows, write
+  `Write(//C:/secrets/**)`. `?` is a wildcard in the old form only.
+  A new `allow` is wider here too. It matches a file however the call spells it,
+  relative, absolute or with `~/`, where the old rule matched one spelling. And a
+  pattern without `/` matches at any depth: `Write(*.md)` covers every
+  subdirectory of the working directory, where the old `*.md` matched only a call
+  that wrote a bare file name.
+- **Tools.** A rule for `Write` does not cover `Edit`, so the example names both.
+  Only `Read`, `Write` and `Edit` take a path in the new form.
 
 ## Checking it
 

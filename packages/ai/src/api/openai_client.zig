@@ -387,13 +387,14 @@ pub const OpenAIClient = struct {
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(placeholder_ids);
+        model_error.noteReplayed(report.replayed());
         while (true) {
             var retry_hint = client_mod.RetryHint{};
             if (self.doStreamWithAuthReplay(body, abort, dialect, content_chunks, placeholder_ids, generation_tokens, &retry_hint)) |opened| {
                 var handle = opened;
                 const stream: *OpenAIStream = @ptrCast(@alignCast(handle.ctx));
                 if (report.request_prefix) |prefix| stream.reasoning_details = .init(self.allocator, prefix);
-                handle.signed_thinking_sent = report.signed_thinking_sent;
+                handle.signed_thinking_sent = report.replayed() != .none;
                 return handle;
             } else |err| {
                 const policy = retry orelse return err;
@@ -2388,6 +2389,7 @@ fn serializeResponsesInputItems(
             if (!first.*) try out.append(allocator, ',');
             first.* = false;
             try out.appendSlice(allocator, item.json);
+            report.encrypted_reasoning_sent = true;
         },
         else => {},
     };

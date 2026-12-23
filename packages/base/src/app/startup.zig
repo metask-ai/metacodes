@@ -217,7 +217,7 @@ pub const Frontend = struct {
 
     pub const Terminal = struct {
         command: *const fn (std.process.Init, std.mem.Allocator, Directories, Commands) anyerror!?u8,
-        offerUpdate: *const fn (std.process.Init, std.mem.Allocator, []const u8, ?[:0]const u8) void,
+        offerUpdate: *const fn (std.process.Init, std.mem.Allocator, []const u8, ?[:0]const u8, ?[]const u8) void,
         ctx: *anyopaque,
         startKernel: *const fn (KernelStart) void,
         interrupt: *const fn () void,

@@ -282,6 +282,7 @@ pub const BedrockClient = struct {
         // for the next one.
         const placeholder_ids = try report.placeholder_ids.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(placeholder_ids);
+        model_error.noteReplayed(report.replayed());
         while (true) {
             var retry_hint = client_mod.RetryHint{};
             if (self.doStream(model, body, abort, placeholder_ids, &retry_hint)) |opened| {

@@ -935,7 +935,11 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"Prompt with {field} placeholders substituted per item. {{ }} are literal braces."},
 "items":{
 "type":"array",
-"description":"Array of objects; each spawns one subagent with the template filled from its fields."},
+"description":"Array of objects; each spawns one subagent with the template filled from its fields.",
+"items":{
+"type":"object",
+"properties":{
+}}},
 "subagent_type":{
 "type":"string",
 "description":"Agent type for all items (Explore/Plan/general-purpose/custom); defaults to general-purpose"},
@@ -1004,10 +1008,14 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"The search query to use."},
 "allowed_domains":{
 "type":"array",
-"description":"Restrict search results to these domains."},
+"description":"Restrict search results to these domains.",
+"items":{
+"type":"string"}},
 "blocked_domains":{
 "type":"array",
-"description":"Exclude these domains from final returned results."}},
+"description":"Exclude these domains from final returned results.",
+"items":{
+"type":"string"}}},
 "required":[
 "query"]}}],
 "cache_control":{

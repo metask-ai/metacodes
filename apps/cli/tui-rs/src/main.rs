@@ -9,6 +9,7 @@ fn main() -> ExitCode {
             .and_then(|value| value.into_string().ok()),
         newline: metacodes_tui::term::newline::take_from_process(),
         recovered: metacodes_tui::app::startup::take_recovered_from_process(),
+        sessions_root: metacodes_tui::app::startup::take_sessions_root_from_process(),
     };
     let code = run_os_args(std::env::args_os().skip(1).collect(), handoff);
     ExitCode::from(u8::try_from(code).unwrap_or(1))

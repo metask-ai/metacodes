@@ -93,6 +93,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 ) catch null,
                 else => null,
             } else null;
+            if (slot.* == null and err == error.MkdirFailed) slot.* = std.fmt.allocPrint(
+                ctx.allocator,
+                "cannot create the parent directories of '{s}' (errno {d}, {s}).",
+                .{ path, errno_raw, pfs.errnoName(errno_raw) },
+            ) catch null;
         }
         return error.WriteError;
     };
@@ -294,6 +299,32 @@ test "WriteTool EACCES detail names the unwritable directory (errno through erro
     try std.testing.expectError(error.WriteError, execute(&ctx, args));
     try std.testing.expect(detail != null);
     defer if (detail) |d| a.free(d);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "permission denied") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, path) != null);
+}
+
+test "WriteTool says why a missing parent directory could not be created" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+    var dbuf: [256]u8 = undefined;
+    const dir = tt.path(&dbuf, "ro-parent-5d2a");
+    try std.testing.expect(pfs.mkdir(dir.ptr, 0o500) == 0);
+    defer {
+        _ = pfs.chmod(dir.ptr, 0o700);
+        _ = pfs.rmdir(dir.ptr);
+    }
+    var pbuf: [256]u8 = undefined;
+    const path = tt.path(&pbuf, "ro-parent-5d2a/sub/x.txt");
+    const args = try writeArgsFor(a, path, "x");
+    defer a.free(args);
+    try std.testing.expectError(error.WriteError, execute(&ctx, args));
+    try std.testing.expect(detail != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "permission denied") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, path) != null);
 }
@@ -660,6 +691,162 @@ test "WriteTool creates files at the root of a drive mapped onto a directory, a 
         var got_buf: [8]u8 = undefined;
         try std.testing.expectEqualStrings("x", try tmp.dir.readFile(io, case[1], &got_buf));
     }
+}
+
+const NetworkDrive = struct {
+    a: std.mem.Allocator,
+    unc_root: []u8,
+    drive: [2:0]u8,
+    share_name: ?[:0]u8,
+
+    fn map(a: std.mem.Allocator, root: []const u8) !NetworkDrive {
+        if (root.len < 3 or root[1] != ':') return skip("temporary directory '{s}' is not on a drive letter", .{root});
+        var share_name: ?[:0]u8 = null;
+        errdefer if (share_name) |name| removeShare(a, name);
+        const admin = try std.fmt.allocPrint(a, "\\\\localhost\\{c}$\\{s}", .{ root[0], root[3..] });
+        const unc_root = if (existsPath(a, admin)) admin else shared: {
+            a.free(admin);
+            const name = try std.fmt.allocPrintSentinel(a, "mcunc{d}", .{@import("platform").process.currentPid()}, 0);
+            const grant = std.fmt.allocPrintSentinel(a, "{s}={s}", .{ name, root }, 0) catch |err| {
+                a.free(name);
+                return err;
+            };
+            defer a.free(grant);
+            runNet(a, &.{ "net.exe", "share", grant.ptr, "/GRANT:Everyone,FULL", null }) catch {
+                a.free(name);
+                return skip("neither the administrative share of drive {c} nor a temporary share is available", .{root[0]});
+            };
+            share_name = name;
+            break :shared try std.fmt.allocPrint(a, "\\\\localhost\\{s}", .{name});
+        };
+        errdefer a.free(unc_root);
+        if (!existsPath(a, unc_root)) return skip("'{s}' is not reachable", .{unc_root});
+        const unc_z = try a.dupeZ(u8, unc_root);
+        defer a.free(unc_z);
+        const letter = for ("IHGFE") |candidate| {
+            const probe = [_:0]u8{ candidate, ':', '\\' };
+            if (pfs.exists(&probe)) continue;
+            const candidate_drive = [2:0]u8{ candidate, ':' };
+            runNet(a, &.{ "net.exe", "use", &candidate_drive, unc_z.ptr, "/persistent:no", null }) catch continue;
+            break candidate;
+        } else return skip("no drive letter from I: down to E: could be mapped onto '{s}'", .{unc_root});
+        const drive = [2:0]u8{ letter, ':' };
+        const mapped: NetworkDrive = .{ .a = a, .unc_root = unc_root, .drive = drive, .share_name = share_name };
+        errdefer runNet(a, &.{ "net.exe", "use", &mapped.drive, "/delete", "/y", null }) catch {};
+        const drive_root = [_:0]u8{ letter, ':', '\\' };
+        var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const final = std.mem.span(pfs.finalPath(&drive_root, &final_buf) orelse return skip("{s} has no final path", .{&drive}));
+        if (!std.mem.startsWith(u8, final, "\\\\")) return skip("{s} resolves to '{s}', not to a UNC path", .{ &drive, final });
+        return mapped;
+    }
+
+    fn unmap(self: *NetworkDrive) void {
+        runNet(self.a, &.{ "net.exe", "use", &self.drive, "/delete", "/y", null }) catch {};
+        if (self.share_name) |name| removeShare(self.a, name);
+        self.a.free(self.unc_root);
+    }
+
+    fn removeShare(a: std.mem.Allocator, name: [:0]u8) void {
+        runNet(a, &.{ "net.exe", "share", name.ptr, "/delete", "/y", null }) catch {};
+        a.free(name);
+    }
+
+    fn skip(comptime fmt: []const u8, args: anytype) error{SkipZigTest} {
+        std.debug.print("network drive test skipped: " ++ fmt ++ "\n", args);
+        return error.SkipZigTest;
+    }
+
+    fn existsPath(a: std.mem.Allocator, path: []const u8) bool {
+        const z = a.dupeZ(u8, path) catch return false;
+        defer a.free(z);
+        return pfs.exists(z.ptr);
+    }
+
+    fn runNet(a: std.mem.Allocator, argv: []const ?[*:0]const u8) !void {
+        const result = try @import("platform").process.capture(argv, a, .{ .timeout_ms = 30_000, .max_bytes = 16 << 10 });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        if (result.exit_code != 0) {
+            std.debug.print("net.exe exited {d}: {s}{s}\n", .{ result.exit_code, result.stdout, result.stderr });
+            return error.NetCommandFailed;
+        }
+    }
+};
+
+test "Write, ApplyPatch, Edit and NotebookEdit work on a network drive, and a write to its UNC path creates missing directories" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var network = try NetworkDrive.map(a, root);
+    defer network.unmap();
+    const drive_root = try std.fmt.allocPrint(a, "{s}\\", .{&network.drive});
+    defer a.free(drive_root);
+
+    const server_end = std.mem.indexOfScalarPos(u8, network.unc_root, 2, '\\').?;
+    const server_z = try a.dupeZ(u8, network.unc_root[0..server_end]);
+    defer a.free(server_z);
+    try std.testing.expect(pfs.mkdir(server_z.ptr, 0o755) != 0);
+    try std.testing.expect(!pfs.lastErrnoIs(.EXIST));
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail, .cwd_abs = drive_root };
+    var got_buf: [256]u8 = undefined;
+
+    const written = try std.fmt.allocPrint(a, "{s}w1\\w2\\new.txt", .{drive_root});
+    defer a.free(written);
+    const write_args = try writeArgsFor(a, written, "written");
+    defer a.free(write_args);
+    const write_out = try execute(&ctx, write_args);
+    defer a.free(write_out);
+    try std.testing.expectEqualStrings("written", try tmp.dir.readFile(io, "w1/w2/new.txt", &got_buf));
+
+    const unc_target = try std.fmt.allocPrint(a, "{s}\\u1\\u2\\new.txt", .{network.unc_root});
+    defer a.free(unc_target);
+    const unc_fd = try filesystem.openForWrite(&ctx, "Write", unc_target, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true);
+    const unc_written = pfs.write(unc_fd, "unc");
+    _ = pfs.close(unc_fd);
+    try std.testing.expectEqual(@as(isize, 3), unc_written);
+    try std.testing.expectEqualStrings("unc", try tmp.dir.readFile(io, "u1/u2/new.txt", &got_buf));
+
+    const patch = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}p1\\p2\\added.txt\n+patched\n*** End Patch\n", .{drive_root});
+    defer a.free(patch);
+    const patch_args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(patch_args);
+    const patched = try @import("apply_patch.zig").execute(&ctx, patch_args);
+    defer a.free(patched);
+    try std.testing.expectEqualStrings("patched\n", try tmp.dir.readFile(io, "p1/p2/added.txt", &got_buf));
+
+    const existing = try std.fmt.allocPrint(a, "{s}w1\\w2\\new.txt", .{drive_root});
+    defer a.free(existing);
+    const read_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = existing }, .{});
+    defer a.free(read_args);
+    const read_out = try @import("read.zig").execute(&ctx, read_args);
+    a.free(read_out);
+    const edit_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = existing, .old_string = "written", .new_string = "edited" }, .{});
+    defer a.free(edit_args);
+    const edited = try @import("edit.zig").execute(&ctx, edit_args);
+    defer a.free(edited);
+    try std.testing.expectEqualStrings("edited", try tmp.dir.readFile(io, "w1/w2/new.txt", &got_buf));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "nb.ipynb",
+        .data = "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"source\":\"x = 1\",\"outputs\":[],\"execution_count\":null}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}",
+    });
+    const notebook = try std.fmt.allocPrint(a, "{s}nb.ipynb", .{drive_root});
+    defer a.free(notebook);
+    const nb_args = try std.json.Stringify.valueAlloc(a, .{ .notebook_path = notebook, .cell_id = "c1", .new_source = "x = 42" }, .{});
+    defer a.free(nb_args);
+    const nb_out = try @import("notebook_edit.zig").execute(&ctx, nb_args);
+    defer a.free(nb_out);
+    var nb_buf: [512]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile(io, "nb.ipynb", &nb_buf), "x = 42") != null);
 }
 
 test "WriteTool writes when the file system reports no drive path, falls back to the volume and device names, and refuses with neither" {

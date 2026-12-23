@@ -753,6 +753,99 @@ fn appendImageTurn(c: *cc.conversation.Conversation, al: std.mem.Allocator, id: 
     try c.append(.{ .role = .user, .blocks = blocks });
 }
 
+fn appendLargeImageTurn(c: *cc.conversation.Conversation, al: std.mem.Allocator, id: []const u8, fill: u8, base64_len: usize) !void {
+    const tu = try al.alloc(cc.core_message.Block, 1);
+    tu[0] = .{ .tool_use = .{ .id = try al.dupe(u8, id), .name = try al.dupe(u8, "Read"), .input = try al.dupe(u8, "{}") } };
+    try c.append(.{ .role = .assistant, .blocks = tu });
+    const prefix = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"";
+    const img = try al.alloc(u8, prefix.len + base64_len + 2);
+    @memcpy(img[0..prefix.len], prefix);
+    @memset(img[prefix.len..][0..base64_len], fill);
+    @memcpy(img[prefix.len + base64_len ..], "\"}");
+    const blocks = try al.alloc(cc.core_message.Block, 1);
+    blocks[0] = .{ .tool_result = .{ .tool_use_id = try al.dupe(u8, id), .content = img, .is_error = false } };
+    try c.append(.{ .role = .user, .blocks = blocks });
+}
+
+fn appendLargeTextTurn(c: *cc.conversation.Conversation, al: std.mem.Allocator, id: []const u8, len: usize) !void {
+    const tu = try al.alloc(cc.core_message.Block, 1);
+    tu[0] = .{ .tool_use = .{ .id = try al.dupe(u8, id), .name = try al.dupe(u8, "Read"), .input = try al.dupe(u8, "{}") } };
+    try c.append(.{ .role = .assistant, .blocks = tu });
+    const text = try al.alloc(u8, len);
+    @memset(text, 'x');
+    const blocks = try al.alloc(cc.core_message.Block, 1);
+    blocks[0] = .{ .tool_result = .{ .tool_use_id = try al.dupe(u8, id), .content = text, .is_error = false } };
+    try c.append(.{ .role = .user, .blocks = blocks });
+}
+
+fn requestContentLength(request: harness.CapturedRequest) !usize {
+    const head_end = std.mem.indexOf(u8, request.raw, "\r\n\r\n") orelse return error.NoHead;
+    var lines = std.mem.splitSequence(u8, request.raw[0..head_end], "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "content-length"))
+            return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10);
+    }
+    return error.NoContentLength;
+}
+
+fn runOneImageTurn(conv: *cc.conversation.Conversation, a: std.mem.Allocator, srv: *harness.MockServer) !cc.agent_loop.RunResult {
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    return cc.agent_loop.run(conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+}
+
+test "L2 image budget: a history whose images fill the image cap while its text pushes the request past 16 MiB gives up its oldest delivered images and the request fits" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    const notes = try a.alloc(u8, 400 * 1024);
+    defer a.free(notes);
+    @memset(notes, 'x');
+    try conv.appendText(.user, notes);
+    try appendLargeTextTurn(&conv, a, "t0", 1024);
+    for ([_][]const u8{ "t1", "t2", "t3", "t4" }, "ABCD") |id, fill| try appendLargeImageTurn(&conv, a, id, fill, 4_150_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try appendLargeImageTurn(&conv, a, "t5", 'E', 4_150_000);
+
+    const result = try runOneImageTurn(&conv, a, srv);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(try requestContentLength(srv.lastRequest().?) <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    const items = conv.messages.items;
+    try std.testing.expect(std.mem.startsWith(u8, items[4].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(!std.mem.startsWith(u8, items[12].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+}
+
+test "L2 image budget: a history well under 16 MiB keeps every image" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer srv.stop();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "look at the screenshots");
+    for ([_][]const u8{ "t1", "t2", "t3" }, "ABC") |id, fill| try appendLargeImageTurn(&conv, a, id, fill, 4_000_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+
+    const result = try runOneImageTurn(&conv, a, srv);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    for ([_]usize{ 2, 4, 6 }) |index| {
+        try std.testing.expect(!std.mem.startsWith(u8, conv.messages.items[index].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
+    }
+    try std.testing.expect(try requestContentLength(srv.lastRequest().?) > 12_000_000);
+}
+
 test "L2 ㉔: 已送达的用户图片不再永久挤占工具图片额度——先被裁成占位文本,新读入的图片结果正常上 wire" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

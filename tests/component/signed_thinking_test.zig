@@ -430,6 +430,8 @@ const Session = struct {
     a: std.mem.Allocator,
     dyn: cc.tools_dynamic.DynRegistry,
     conversation: cc.conversation.Conversation,
+    failure: ?cc.api_model_error.Detail = null,
+    abort_after_refusal: ?*cc.abort.AbortSignal = null,
 
     fn init(a: std.mem.Allocator) !Session {
         var self = Session{ .a = a, .dyn = .init(a), .conversation = .init(a) };
@@ -449,14 +451,28 @@ const Session = struct {
         defer self.a.free(defs);
         const perm = cc.permission.createContext(.bypass_permissions, self.a);
         var render = cc.writer_backend.WriterBackend.initNull();
-        const be = render.backend();
+        const be = if (self.abort_after_refusal != null)
+            cc.ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = abortOnRefusal, .poll = noUiEvent }
+        else
+            render.backend();
         const result = try cc.agent_loop.run(&self.conversation, provider, defs, &perm, .{
+            .model_error_out = &self.failure,
+            .abort = self.abort_after_refusal,
             .max_turns = 4,
             .dyn_registry = &self.dyn,
             .system_prompt = system,
             .auto_compact_threshold = std.math.maxInt(usize),
         }, &be, self.a);
         return result.stop_reason;
+    }
+
+    fn abortOnRefusal(ctx: *anyopaque, _: cc.session_id.SessionId, event: cc.ui_backend.CoreEvent) void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (event == .diag_model_request and std.mem.eql(u8, event.diag_model_request.outcome, "api_error")) self.abort_after_refusal.?.abort(.user_interrupt);
+    }
+
+    fn noUiEvent(_: *anyopaque, _: cc.session_id.SessionId) ?cc.ui_event.UiEvent {
+        return null;
     }
 
     fn signedItems(self: *Session) usize {
@@ -806,4 +822,311 @@ test "L2 a signed block survives the transcript byte for byte and is sent by the
     const body = server.requestAt(2).?.body();
     try testing.expect(has(body, ANTHROPIC_TOOL_MESSAGE));
     try testing.expect(has(body, "SIG-3"));
+}
+
+const STRANGE_REFUSAL = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"reasoning replay verification failed\"}}";
+const STRANGE_RULE = harness.MockServer.RejectRule{
+    .needle = REFUSED_SIGNATURE.needle,
+    .status_line = "HTTP/1.1 400 Bad Request",
+    .body = STRANGE_REFUSAL,
+};
+const OK_LINE = "HTTP/1.1 200 OK";
+const BAD_REQUEST_LINE = "HTTP/1.1 400 Bad Request";
+
+fn expectFirstFailure(session: *Session) !void {
+    const view = session.failure.?.view();
+    try testing.expectEqualStrings("reasoning replay verification failed", view.message);
+    try testing.expectEqual(@as(?u16, 400), view.http_status);
+    try testing.expectEqualStrings("invalid_request", @tagName(view.category));
+    var summary: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+    try testing.expect(has(cc.api_last_error.take(&summary).?, "reasoning replay verification failed"));
+}
+
+test "L2 a refusal in words nobody listed: one request without signatures, and the session keeps none once it is accepted" {
+    const a = testing.allocator;
+    inline for (.{
+        .{ CLAUDE, null },
+        .{ "kimi-k3.1-pro", dialect_mod.Vendor.kimi },
+        .{ "claude-sonnet-4-6", dialect_mod.Vendor.metask },
+        .{ "DeepSeek-V4.1-Flash-1017", dialect_mod.Vendor.metask },
+        .{ "GLM-5.3-Flash-Nice", dialect_mod.Vendor.metask },
+        .{ "kimi-k3.1-pro", dialect_mod.Vendor.metask },
+    }) |case| {
+        const answers = [_][]const u8{ANTHROPIC_TOOL_TURN} ++ [_][]const u8{ANTHROPIC_FINAL_TURN} ** 4;
+        var server = try harness.MockServer.startCassetteRejecting(&answers, STRANGE_RULE);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var owned = try anthropicProvider(a, case[0], url, case[1]);
+        defer owned.deinit();
+        var session = try Session.init(a);
+        defer session.deinit();
+        const epoch = session.conversation.shrink_epoch;
+        try expectRuns(server, &session, owned.provider(), &.{3});
+        try testing.expect(session.conversation.shrink_epoch != epoch);
+        for (session.conversation.messages.items[1].blocks) |b| try testing.expect(b != .reasoning_item);
+        try testing.expectEqual(@as(usize, 1), session.signedItems());
+        try expectRuns(server, &session, owned.provider(), &.{ 5, 6, 7 });
+        for ([_]bool{ false, true, false, true, false, false, false }, 0..) |sent, i| try testing.expectEqual(sent, carriesSignature(server, i));
+        try testing.expect(session.failure == null);
+    }
+}
+
+const LEAKED_CALL_TURN = anthropicStream(&.{
+    "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Check the time.</think>\\n\\n<｜DSML｜ calls>\\n<｜DSML｜ invoke name=\\\"get_time\\\">\\n</｜DSML｜ invoke>\\n</｜DSML｜ calls>\"}}",
+    "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG-LEAK\"}}",
+    STOP,
+}, "end_turn");
+
+test "L2 a tool call recovered from the reasoning stays in the session when a later refusal in words nobody listed removes the signatures" {
+    const a = testing.allocator;
+    var server = try harness.MockServer.startCassetteRejecting(&.{ LEAKED_CALL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN }, STRANGE_RULE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, "DeepSeek-V4.1-Flash-1017", url, dialect_mod.Vendor.metask);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+
+    try expectRuns(server, &session, owned.provider(), &.{2});
+    const recovered = session.conversation.messages.items[1].blocks;
+    var call_id: ?[]const u8 = null;
+    for (recovered) |b| {
+        try testing.expect(b != .reasoning_item);
+        if (b == .tool_use) {
+            try testing.expectEqualStrings("get_time", b.tool_use.name);
+            call_id = b.tool_use.id;
+        }
+    }
+    const id = call_id orelse return error.TestExpectedRecoveredCall;
+    const use_marker = try std.fmt.allocPrint(a, "\"type\":\"tool_use\",\"id\":\"{s}\"", .{id});
+    defer a.free(use_marker);
+    const result_marker = try std.fmt.allocPrint(a, "\"tool_use_id\":\"{s}\"", .{id});
+    defer a.free(result_marker);
+    const after_tool = server.requestAt(1).?.body();
+    try testing.expect(!carriesSignature(server, 1));
+    try testing.expect(!has(after_tool, "DSML"));
+    try testing.expect(has(after_tool, use_marker));
+    try testing.expect(has(after_tool, result_marker));
+
+    try expectRuns(server, &session, owned.provider(), &.{4});
+    try testing.expect(carriesSignature(server, 2));
+    try testing.expect(!carriesSignature(server, 3));
+    const resent = server.requestAt(3).?.body();
+    try testing.expect(has(resent, use_marker));
+    try testing.expect(has(resent, result_marker));
+    var still_there = false;
+    for (session.conversation.messages.items[1].blocks) |b| {
+        if (b == .tool_use and std.mem.eql(u8, b.tool_use.id, id)) still_there = true;
+    }
+    try testing.expect(still_there);
+    try testing.expect(session.failure == null);
+}
+
+test "L2 a 400 that is not about signatures: they stay, the first failure is reported, and the next message asks once more only" {
+    const a = testing.allocator;
+    const cut = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
+    inline for (.{
+        .{ BAD_REQUEST_LINE, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the assistant message must start with a thinking block\"}}" },
+        .{ BAD_REQUEST_LINE, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" ++ BOUND_ELSEWHERE ++ "\"}}" },
+        .{ BAD_REQUEST_LINE, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 250000 tokens > 200000 maximum\"}}" },
+        .{ "HTTP/1.1 429 Too Many Requests", "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}" },
+        .{ "HTTP/1.1 503 Service Unavailable", "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}" },
+        .{ OK_LINE, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n" },
+        .{ OK_LINE, cut },
+    }) |second| {
+        var server = try harness.MockServer.startHttpCassette(
+            &.{ ANTHROPIC_TOOL_TURN, STRANGE_REFUSAL, second[1], STRANGE_REFUSAL, second[1], ANTHROPIC_FINAL_TURN },
+            &.{ OK_LINE, BAD_REQUEST_LINE, second[0], BAD_REQUEST_LINE, second[0], OK_LINE },
+        );
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var owned = try anthropicProvider(a, CLAUDE, url, null);
+        defer owned.deinit();
+        var session = try Session.init(a);
+        defer session.deinit();
+        const epoch = session.conversation.shrink_epoch;
+        for ([_]usize{ 3, 5 }) |count| {
+            try testing.expectEqual(cc.agent_loop.StopReason.api_error, try session.run(owned.provider(), "what time is it", "sys"));
+            try testing.expectEqual(count, server.requestCount());
+            try testing.expect(carriesSignature(server, count - 2));
+            try testing.expect(!carriesSignature(server, count - 1));
+            try testing.expectEqual(@as(usize, 1), session.signedItems());
+            try expectFirstFailure(&session);
+        }
+        try testing.expectEqual(epoch, session.conversation.shrink_epoch);
+        try testing.expectEqual(cc.agent_loop.StopReason.end_turn, try session.run(owned.provider(), "again", "sys"));
+        try testing.expectEqual(@as(usize, 6), server.requestCount());
+        try testing.expect(carriesSignature(server, 5));
+    }
+}
+
+test "L2 a 400 with a cause of its own, or to a request that carried no signature, is not sent again" {
+    const a = testing.allocator;
+    inline for (.{
+        "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens: 999999 > 128000, which is the maximum\"}}",
+        "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low\"}}",
+        "{\"error\":{\"type\":\"authentication_error\",\"message\":\"no\"}}",
+        "{\"error\":{\"code\":\"model_not_found\",\"message\":\"no\"}}",
+    }) |known| {
+        var server = try harness.MockServer.startHttpCassette(&.{ ANTHROPIC_TOOL_TURN, known }, &.{ OK_LINE, BAD_REQUEST_LINE });
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var owned = try anthropicProvider(a, CLAUDE, url, null);
+        defer owned.deinit();
+        var session = try Session.init(a);
+        defer session.deinit();
+        try testing.expectEqual(cc.agent_loop.StopReason.api_error, try session.run(owned.provider(), "what time is it", "sys"));
+        try testing.expectEqual(@as(usize, 2), server.requestCount());
+        try testing.expectEqual(@as(usize, 1), session.signedItems());
+    }
+    var server = try harness.MockServer.startWithStatus(STRANGE_REFUSAL, 0, BAD_REQUEST_LINE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, CLAUDE, url, null);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    try testing.expectEqual(cc.agent_loop.StopReason.api_error, try session.run(owned.provider(), "what time is it", "sys"));
+    try testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+test "L2 a cancel before the request without signatures is a cancel, and the signatures stay" {
+    const a = testing.allocator;
+    var server = try harness.MockServer.startHttpCassette(&.{ ANTHROPIC_TOOL_TURN, STRANGE_REFUSAL, ANTHROPIC_FINAL_TURN }, &.{ OK_LINE, BAD_REQUEST_LINE, OK_LINE });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, CLAUDE, url, null);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    var signal = cc.abort.AbortSignal.init();
+    session.abort_after_refusal = &signal;
+    try testing.expectEqual(cc.agent_loop.StopReason.aborted, try session.run(owned.provider(), "what time is it", "sys"));
+    try testing.expectEqual(@as(usize, 2), server.requestCount());
+    try testing.expectEqual(@as(usize, 1), session.signedItems());
+}
+
+test "L2 a stream that breaks after the request without signatures was accepted takes the ordinary re-issue, without them" {
+    const a = testing.allocator;
+    const broken = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"it \"}}\n\n";
+    var server = try harness.MockServer.startHttpCassette(&.{ ANTHROPIC_TOOL_TURN, STRANGE_REFUSAL, broken, ANTHROPIC_FINAL_TURN }, &.{ OK_LINE, BAD_REQUEST_LINE, OK_LINE, OK_LINE });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try anthropicProvider(a, CLAUDE, url, null);
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    try expectRuns(server, &session, owned.provider(), &.{4});
+    try testing.expect(!carriesSignature(server, 3));
+    for (session.conversation.messages.items[1].blocks) |b| try testing.expect(b != .reasoning_item);
+}
+
+test "L2 a resumed session refused on its first request recovers, and its transcript no longer holds the signatures" {
+    const a = testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const home = cc.util_fs.testing.perPidDir(&home_buf, "cc-zig-strange-refusal");
+    _ = @import("platform").fs.mkdir(home.ptr, 0o755);
+    defer cc.util_fs.testing.rmrfBestEffort(home);
+    var writer = try cc.transcript.Writer.init(a, "/some/cwd", .{ .path = home }, CLAUDE, cc.transcript.genSessionId());
+    const dir = try a.dupe(u8, writer.dir);
+    defer a.free(dir);
+    {
+        defer writer.deinit();
+        var server = try harness.MockServer.startCassette(&.{ ANTHROPIC_TOOL_TURN, ANTHROPIC_FINAL_TURN }, 0);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var owned = try anthropicProvider(a, CLAUDE, url, null);
+        defer owned.deinit();
+        var session = try Session.init(a);
+        defer session.deinit();
+        try expectRuns(server, &session, owned.provider(), &.{2});
+        writer.flush(&session.conversation);
+    }
+    {
+        var resumed = try Session.init(a);
+        defer resumed.deinit();
+        try cc.transcript.loadTranscript(&resumed.conversation, dir, a);
+        try testing.expectEqual(@as(usize, 2), resumed.signedItems());
+        var server = try harness.MockServer.startCassetteRejecting(&.{ ANTHROPIC_FINAL_TURN, ANTHROPIC_FINAL_TURN }, STRANGE_RULE);
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var owned = try anthropicProvider(a, CLAUDE, url, null);
+        defer owned.deinit();
+        var again = try cc.transcript.Writer.openExisting(a, try a.dupe(u8, dir), CLAUDE, resumed.conversation.messages.items.len);
+        defer again.deinit();
+        try expectRuns(server, &resumed, owned.provider(), &.{2});
+        try testing.expect(carriesSignature(server, 0));
+        try testing.expect(!carriesSignature(server, 1));
+        again.flush(&resumed.conversation);
+    }
+    var reloaded = try Session.init(a);
+    defer reloaded.deinit();
+    try cc.transcript.loadTranscript(&reloaded.conversation, dir, a);
+    try testing.expectEqual(@as(usize, 6), reloaded.conversation.messages.items.len);
+    try testing.expectEqual(@as(usize, 1), reloaded.signedItems());
+    try testing.expect(reloaded.conversation.messages.items[5].blocks[0] == .reasoning_item);
+}
+
+test "L2 OpenRouter: a refusal in words nobody listed is recovered too, as a status or inside the stream" {
+    const a = testing.allocator;
+    inline for (.{
+        .{ BAD_REQUEST_LINE, "{\"error\":{\"message\":\"Provider returned error\",\"code\":400,\"metadata\":{\"raw\":\"reasoning replay verification failed\"}}}" },
+        .{ OK_LINE, "data: {\"error\":{\"message\":\"reasoning replay verification failed\",\"code\":400},\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}\n\n" },
+    }) |refusal| inline for (.{ "anthropic/claude-opus-5.6", "google/gemini-3.8-flash", "openai/gpt-6-astra" }) |model| {
+        var server = try harness.MockServer.startCassetteRejecting(&.{ OPENROUTER_TOOL_TURN, OPENROUTER_FINAL_TURN, OPENROUTER_FINAL_TURN }, .{
+            .needle = "SIG-1",
+            .status_line = refusal[0],
+            .body = refusal[1],
+        });
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var owned = try openRouterProvider(a, model, url);
+        defer owned.deinit();
+        var session = try Session.init(a);
+        defer session.deinit();
+        try expectRecovered(server, &session, owned.provider(), "SIG-1");
+    };
+}
+
+const RESPONSES_TOOL_TURN =
+    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"OPAQUE-1\"}}\n\n" ++
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"get_time\",\"arguments\":\"\"}}\n\n" ++
+    "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"output_index\":1,\"arguments\":\"{}\"}\n\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n";
+const RESPONSES_FINAL_TURN =
+    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"it is 42\"}\n\n" ++
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\n\n";
+
+test "L2 OpenAI Responses: refused encrypted reasoning is recovered the same way, and an endpoint that keeps refusing stops getting it" {
+    const a = testing.allocator;
+    const answers = [_][]const u8{ RESPONSES_TOOL_TURN, RESPONSES_FINAL_TURN } ** 3;
+    var server = try harness.MockServer.startCassetteRejecting(&answers, .{
+        .needle = "OPAQUE-1",
+        .status_line = BAD_REQUEST_LINE,
+        .body = "{\"error\":{\"message\":\"The encrypted content for item rs_1 could not be verified.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_encrypted_content\"}}",
+    });
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var owned = try cc.api_provider_factory.makeProviderWithOptions(a, .openai, .{ .fixed = "test-key" }, "gpt-5.2", url, .responses, .builtin(), .{});
+    defer owned.deinit();
+    var session = try Session.init(a);
+    defer session.deinit();
+    try expectRuns(server, &session, owned.provider(), &.{ 3, 6, 8 });
+    for ([_]bool{ false, true, false, false, true, false, false, false }, 0..) |sent, i|
+        try testing.expectEqual(sent, has(server.requestAt(i).?.body(), "OPAQUE-1"));
+    try testing.expect(has(server.requestAt(2).?.body(), "\"call_id\":\"call_1\""));
 }

@@ -22,7 +22,9 @@ pub const LaunchOptions = extern struct {
     has_invoked_command: u8 = 0,
     has_newline: u8 = 0,
     has_recovered_state: u8 = 0,
-    _reserved: [5]u8 = .{ 0, 0, 0, 0, 0 },
+    has_sessions_root: u8 = 0,
+    _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+    sessions_root: Slice = .empty,
 };
 
 pub const Entry = *const fn (*const LaunchOptions) callconv(.c) c_int;
@@ -44,6 +46,7 @@ pub fn buildOptions(
     invoked_command: ?[]const u8,
     newline: ?[]const u8,
     recovered_state: ?[]const u8,
+    sessions_root: ?[]const u8,
 ) error{OutOfMemory}!LaunchOptions {
     var opts: LaunchOptions = .{};
     if (args.len > 0) {
@@ -70,6 +73,12 @@ pub fn buildOptions(
             opts.recovered_state = Slice.fromBytes(rec);
         }
     }
+    if (sessions_root) |root| {
+        if (root.len > 0) {
+            opts.has_sessions_root = 1;
+            opts.sessions_root = Slice.fromBytes(root);
+        }
+    }
     return opts;
 }
 
@@ -88,8 +97,10 @@ comptime {
     if (@offsetOf(LaunchOptions, "has_invoked_command") != 9 * @sizeOf(usize)) @compileError("has_invoked_command offset mismatch");
     if (@offsetOf(LaunchOptions, "has_newline") != 9 * @sizeOf(usize) + 1) @compileError("has_newline offset mismatch");
     if (@offsetOf(LaunchOptions, "has_recovered_state") != 9 * @sizeOf(usize) + 2) @compileError("has_recovered_state offset mismatch");
-    if (@offsetOf(LaunchOptions, "_reserved") != 9 * @sizeOf(usize) + 3) @compileError("_reserved offset mismatch");
-    const expected_size = if (@sizeOf(usize) == 8) 80 else 44;
+    if (@offsetOf(LaunchOptions, "has_sessions_root") != 9 * @sizeOf(usize) + 3) @compileError("has_sessions_root offset mismatch");
+    if (@offsetOf(LaunchOptions, "_reserved") != 9 * @sizeOf(usize) + 4) @compileError("_reserved offset mismatch");
+    if (@offsetOf(LaunchOptions, "sessions_root") != 9 * @sizeOf(usize) + 8) @compileError("sessions_root offset mismatch");
+    const expected_size = if (@sizeOf(usize) == 8) 96 else 52;
     if (@sizeOf(LaunchOptions) != expected_size) @compileError("LaunchOptions size mismatch");
     if (@alignOf(LaunchOptions) != @alignOf(usize)) @compileError("LaunchOptions align mismatch");
 }
@@ -97,7 +108,7 @@ comptime {
 test "buildOptions leaves disabled slices zeroed and sets active slices" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const opts = try buildOptions(arena_state.allocator(), &.{ "--model", "x" }, "metacodes", "shift-enter", null);
+    const opts = try buildOptions(arena_state.allocator(), &.{ "--model", "x" }, "metacodes", "shift-enter", null, null);
     try std.testing.expectEqual(@sizeOf(LaunchOptions), opts.struct_size);
     try std.testing.expectEqual(@as(usize, 2), opts.args_len);
     try std.testing.expectEqual(@as(u8, 1), opts.has_invoked_command);
@@ -105,6 +116,21 @@ test "buildOptions leaves disabled slices zeroed and sets active slices" {
     try std.testing.expectEqual(@as(u8, 0), opts.has_recovered_state);
     try std.testing.expect(opts.recovered_state.ptr == null);
     try std.testing.expectEqual(@as(usize, 0), opts.recovered_state.len);
+    try std.testing.expectEqual(@as(u8, 0), opts.has_sessions_root);
+    try std.testing.expect(opts.sessions_root.ptr == null);
+    try std.testing.expectEqual(@as(usize, 0), opts.sessions_root.len);
+}
+
+test "buildOptions hands over the sessions root the runner decided" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const decided = "/home/u/.metacodes";
+    const opts = try buildOptions(arena_state.allocator(), &.{}, null, null, null, decided);
+    try std.testing.expectEqual(@as(u8, 1), opts.has_sessions_root);
+    try std.testing.expectEqualStrings(decided, opts.sessions_root.ptr.?[0..opts.sessions_root.len]);
+    const empty = try buildOptions(arena_state.allocator(), &.{}, null, null, null, "");
+    try std.testing.expectEqual(@as(u8, 0), empty.has_sessions_root);
+    try std.testing.expect(empty.sessions_root.ptr == null);
 }
 
 test "exitCodeFromC clamps out of range codes to 1" {

@@ -776,7 +776,7 @@ pub const registry: []const ToolEntry = &.{
         .description = "Fan out a batch of subagents in parallel: one subagent per item, each running the same prompt template with the item's fields substituted. Use `{field}` placeholders in prompt_template (e.g. \"Review the file {path} for {concern}\") and pass items as an array of objects. Prefer this over emitting many individual Task calls when running the SAME task over a list of inputs — it guarantees parallel fan-out, avoids repeating the prompt, and returns aggregated results. Runs up to 8 concurrently; max 32 items. Results are returned inline (not persisted); for long-running detached work use Task with run_in_background.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "prompt_template", .type = "string", .description = "Prompt with {field} placeholders substituted per item. {{ }} are literal braces." },
-            .{ .name = "items", .type = "array", .description = "Array of objects; each spawns one subagent with the template filled from its fields." },
+            .{ .name = "items", .type = "array", .description = "Array of objects; each spawns one subagent with the template filled from its fields.", .items_type = "object" },
             .{ .name = "subagent_type", .type = "string", .description = "Agent type for all items (Explore/Plan/general-purpose/custom); defaults to general-purpose" },
             .{ .name = "max_turns", .type = "integer", .description = "Max agent loop turns per subagent (default 20)" },
         }, .required = &.{ "prompt_template", "items" } },
@@ -823,8 +823,8 @@ pub const registry: []const ToolEntry = &.{
         .description = "Searches the web and returns matching results. allowed_domains narrows the search scope; blocked_domains filters final returned results.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "query", .type = "string", .description = "The search query to use." },
-            .{ .name = "allowed_domains", .type = "array", .description = "Restrict search results to these domains." },
-            .{ .name = "blocked_domains", .type = "array", .description = "Exclude these domains from final returned results." },
+            .{ .name = "allowed_domains", .type = "array", .description = "Restrict search results to these domains.", .items_type = "string" },
+            .{ .name = "blocked_domains", .type = "array", .description = "Exclude these domains from final returned results.", .items_type = "string" },
         }, .required = &.{"query"} },
         .execute = .{ .legacy_inline = web_search_tool.execute },
         .display_name = "Web Search",
@@ -1675,6 +1675,67 @@ test "toToolDefinitions keeps every builtin resident and always offers ToolSearc
     try std.testing.expect(found_ws);
     try std.testing.expect(found_tool_search);
     try std.testing.expect(found_call_tool);
+}
+
+fn collectArraysWithoutItems(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    path: []const u8,
+    out: *std.ArrayList(u8),
+) !void {
+    switch (value) {
+        .object => |object| {
+            if (object.get("type")) |ty| {
+                const is_array = switch (ty) {
+                    .string => |s| std.mem.eql(u8, s, "array"),
+                    .array => |types| for (types.items) |t| {
+                        if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+                    } else false,
+                    else => false,
+                };
+                if (is_array and object.get("items") == null) {
+                    try out.appendSlice(arena, path);
+                    try out.append(arena, '\n');
+                }
+            }
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                const child = try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, entry.key_ptr.* });
+                try collectArraysWithoutItems(arena, entry.value_ptr.*, child, out);
+            }
+        },
+        .array => |items| for (items.items, 0..) |item, i| {
+            const child = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, i });
+            try collectArraysWithoutItems(arena, item, child, out);
+        },
+        else => {},
+    }
+}
+
+test "every builtin tool schema declares items for each array at any depth" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const skill_tool = @import("skills/runtime/model_tool.zig");
+
+    const Named = struct { name: []const u8, schema: json.InputSchema };
+    var schemas: std.ArrayList(Named) = .empty;
+    for (registry) |tool| try schemas.append(arena, .{ .name = tool.name, .schema = tool.input_schema });
+    try schemas.append(arena, .{ .name = "TaskUpdate(session)", .schema = .{ .prop_specs = SESSION_TASK_UPDATE_PROPS } });
+    try schemas.append(arena, .{ .name = "Monitor(monitor_events)", .schema = .{ .prop_specs = MONITOR_EVENTS_PROP_SPECS } });
+    try schemas.append(arena, .{ .name = skill_tool.TOOL_NAME, .schema = .{ .prop_specs = &skill_tool.INPUT_PROPERTIES } });
+
+    const offer_pc = PromptContext{ .preview = @import("metacodes-ai").preview.Features.all, .agent_teams = true };
+    for (try toToolDefinitionsFull(arena, null, &offer_pc)) |def| try schemas.append(arena, .{ .name = def.name, .schema = def.input_schema });
+
+    var missing: std.ArrayList(u8) = .empty;
+    for (schemas.items) |named| {
+        var buf: std.ArrayList(u8) = .empty;
+        try @import("metacodes-ai").api.request.serializeInputSchema(named.schema, &buf, arena);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, buf.items, .{});
+        try collectArraysWithoutItems(arena, parsed, named.name, &missing);
+    }
+    try std.testing.expectEqualStrings("", missing.items);
 }
 
 fn monitorDefinition(defs: []const json.ToolDefinition) !json.ToolDefinition {
