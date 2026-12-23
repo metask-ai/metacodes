@@ -119,7 +119,11 @@ fn conversation(of: &str) -> Vec<SavedMessage> {
 }
 
 fn driver(sharing: bool, titles: [&str; 2]) -> Driver {
-    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    driver_with("", sharing, titles)
+}
+
+fn driver_with(script: &str, sharing: bool, titles: [&str; 2]) -> Driver {
+    let mut d = Driver::new(script, 100, 30, Path::new("/work/project"));
     d.kernel.share.on = sharing;
     d.state.share.on = sharing;
     d.kernel.sessions_json = Some(
@@ -338,6 +342,124 @@ fn a_message_sent_while_the_startup_session_opens_waits_in_the_prompt_when_it_do
     press(&mut d, KeyCode::Esc);
     assert_eq!(d.state.composer.text(), "for the first work");
     assert_eq!(d.kernel.inputs, Vec::<String>::new());
+}
+
+#[test]
+fn esc_while_the_session_named_at_startup_opens_goes_to_the_list() {
+    let mut d = driver(true, ["first work", "second work"]);
+    d.kernel.share.hold_jobs = true;
+    named_at_startup(&mut d);
+    press(&mut d, KeyCode::Esc);
+    shows(&d, LIST);
+    hides(&d, "Started a new session.");
+    d.state.clock += attach::VIEW_PROBE;
+    d.event(Event::Tick);
+    d.kernel.share.hold_jobs = false;
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    assert_eq!(d.kernel.still_open(), 0);
+    press(&mut d, KeyCode::Enter);
+    hides(&d, LIST);
+    shows(&d, "first answer");
+    send(&mut d, "go on");
+    assert_eq!(d.kernel.inputs, vec!["go on".to_string()]);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(FIRST));
+    assert_eq!(d.kernel.share.misuse, Vec::<String>::new());
+}
+
+const REPLYING: &str = "assistant working\nend\nawait-input\nassistant next\nend\n";
+
+fn replying_with_a_resume_waiting(sharing: bool, root: &Path) -> Driver {
+    let mut d = driver_with(REPLYING, sharing, ["first work", "second work"]);
+    d.state.state_root = Some(root.to_path_buf());
+    d.kernel.resume_id = Some(SECOND.into());
+    send(&mut d, "go");
+    assert!(d.state.is_generating());
+    send(&mut d, "/resume");
+    press(&mut d, KeyCode::Enter);
+    assert!(d.state.resume_picker.is_none());
+    d
+}
+
+#[test]
+fn messages_waiting_behind_a_resume_that_fails_go_back_to_the_prompt_in_order() {
+    let pasted: String = (0..40).map(|n| format!("pasted line {n}\n")).collect();
+    for sharing in [false, true] {
+        let root = tempfile::tempdir().expect("state root");
+        let mut d = replying_with_a_resume_waiting(sharing, root.path());
+        d.event(Event::Paste("look at ".into()));
+        d.event(Event::Paste(pasted.clone()));
+        press(&mut d, KeyCode::Enter);
+        send(&mut d, "!ls");
+        send(&mut d, "then the tests");
+        d.event(Event::Paste("half a thought".into()));
+        d.kernel.saved_sessions.clear();
+        fails_to_open(&mut d, TOO_LARGE);
+        d.advance(2);
+        d.event(Event::Tick);
+        shows(&d, "Could not open 'first work': ");
+        shows(&d, "You are still in the session you had open.");
+        shows(
+            &d,
+            "What was waiting to be sent was not sent; it is back in the prompt.",
+        );
+        shows(&d, "!ls was cancelled");
+        hides(&d, "can no longer be read");
+        assert_eq!(d.kernel.inputs, vec!["go".to_string()], "{sharing}");
+        assert!(d.state.queued.is_empty(), "{:#?}", d.state.queued);
+        let draft = d.state.composer.text().to_string();
+        assert!(draft.starts_with("look at [Pasted text #"), "{draft}");
+        assert!(
+            draft.ends_with("lines]\n\nthen the tests\nhalf a thought"),
+            "{draft}"
+        );
+        press(&mut d, KeyCode::Enter);
+        assert_eq!(d.kernel.inputs.len(), 2, "{sharing}");
+        let sent = &d.kernel.inputs[1];
+        assert!(sent.starts_with("look at pasted line 0\n"), "{sent}");
+        assert!(sent.contains("pasted line 39"), "{sent}");
+        assert!(sent.ends_with("then the tests\nhalf a thought"), "{sent}");
+    }
+}
+
+#[test]
+fn a_pasted_text_that_is_gone_is_named_when_the_message_comes_back() {
+    let root = tempfile::tempdir().expect("state root");
+    let mut d = replying_with_a_resume_waiting(true, root.path());
+    let pasted: String = (0..40).map(|n| format!("pasted line {n}\n")).collect();
+    d.event(Event::Paste(pasted));
+    press(&mut d, KeyCode::Enter);
+    std::fs::remove_dir_all(root.path().join("pastes")).expect("drop the pasted text");
+    fails_to_open(&mut d, TOO_LARGE);
+    d.advance(2);
+    d.event(Event::Tick);
+    shows(
+        &d,
+        "1 pasted text in it can no longer be read; paste it again.",
+    );
+    assert!(d.state.composer.text().starts_with("[Pasted text #"));
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+}
+
+#[test]
+fn esc_while_the_waiting_resume_opens_gives_the_waiting_messages_back() {
+    let root = tempfile::tempdir().expect("state root");
+    let mut d = replying_with_a_resume_waiting(true, root.path());
+    send(&mut d, "for the first work");
+    d.kernel.share.hold_jobs = true;
+    d.advance(2);
+    d.event(Event::Tick);
+    assert!(d.state.share.opening());
+    press(&mut d, KeyCode::Esc);
+    d.kernel.share.hold_jobs = false;
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    d.event(Event::Tick);
+    assert_eq!(d.state.composer.text(), "for the first work");
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(SECOND));
 }
 
 #[test]

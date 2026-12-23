@@ -163,6 +163,18 @@ pub fn expand(state_root: Option<&Path>, input: &str, session: &[usize]) -> Stri
     out
 }
 
+pub fn lost(state_root: Option<&Path>, input: &str, session: &[usize]) -> usize {
+    let Some(root) = state_root else {
+        return 0;
+    };
+    input
+        .match_indices(MARKER)
+        .map(|(at, _)| &input[at..])
+        .filter(|tail| placeholder_id(tail).is_some_and(|id| session.contains(&id)))
+        .filter(|tail| block(root, tail, session).is_none())
+        .count()
+}
+
 fn block(root: &Path, tail: &str, session: &[usize]) -> Option<(String, usize)> {
     let body = tail.strip_prefix(MARKER)?;
     let (id, after_id) = leading_number(body)?;

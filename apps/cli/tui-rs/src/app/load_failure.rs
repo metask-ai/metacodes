@@ -115,6 +115,16 @@ fn not_opened(label: &str, reason: String) -> String {
 pub const STILL_HERE: &str = "You are still in the session you had open.";
 pub const NEXT_STEP: &str = "Press enter to open the selected session, or esc to start a new one.";
 
+pub const BACK_IN_THE_PROMPT: &str =
+    "What was waiting to be sent was not sent; it is back in the prompt.";
+
+pub fn lost_pastes(count: usize) -> String {
+    match count {
+        1 => "1 pasted text in it can no longer be read; paste it again.".to_string(),
+        n => format!("{n} pasted texts in it can no longer be read; paste them again."),
+    }
+}
+
 pub fn during_a_session(label: &str, why: &str) -> String {
     format!("{} {STILL_HERE}", not_opened(label, reason(why, why)))
 }

@@ -2314,7 +2314,7 @@ fn esc_while_taking_over_withdraws_the_request_and_lets_the_session_go() {
 }
 
 #[test]
-fn esc_while_the_startup_session_opens_starts_a_new_one() {
+fn esc_while_the_startup_session_opens_goes_to_the_list_where_esc_starts_a_new_one() {
     for held in [false, true] {
         let mut d = shared("");
         if held {
@@ -2337,7 +2337,12 @@ fn esc_while_the_startup_session_opens_starts_a_new_one() {
         d.apply_effects(fx);
         d.drain();
         press(&mut d, KeyCode::Esc);
+        assert!(d.state.resume_picker.is_some(), "{held}");
+        assert!(!writable(&d), "{held}");
+        press(&mut d, KeyCode::Esc);
+        assert!(d.state.resume_picker.is_none(), "{held}");
         assert!(writable(&d), "{held}");
+        shows(&d, "Started a new session.");
         assert_eq!(d.kernel.resume_id, None);
         late(&mut d);
         assert!(writable(&d), "{held}");
@@ -2686,6 +2691,8 @@ fn what_the_start_had_to_say_stays_visible_once_the_named_session_is_shown() {
         d.apply_effects(fx);
         d.drain();
         if way == "left" {
+            press(&mut d, KeyCode::Esc);
+            shows(&d, warning);
             press(&mut d, KeyCode::Esc);
             hides(&d, "answer 1");
         } else {

@@ -965,16 +965,8 @@ pub fn settle_box(state: &mut UiState) {
         }
         state.search = None;
         state.help_open = false;
-    } else if let Some(kept) = state.share.draft.take() {
-        settle_typing(state);
-        let restored = kept.before(boxed_draft(state));
-        clear_box(state);
-        state.set_draft(&restored.text);
-        let cursor = restored
-            .cursor
-            .saturating_sub(usize::from(state.shell_mode));
-        state.composer.set_cursor(cursor);
-        state.menu_dismissed = Some(state.composer.text().to_string());
+    } else {
+        restore_draft(state);
     }
     if card && !state.share.card_up {
         state.share.gate = gate::Gate::new(state.answer_timing);
@@ -982,6 +974,37 @@ pub fn settle_box(state: &mut UiState) {
         state.share.card_fresh = true;
     }
     state.share.card_up = card;
+}
+
+fn restore_draft(state: &mut UiState) {
+    let Some(kept) = state.share.draft.take() else {
+        return;
+    };
+    settle_typing(state);
+    let restored = kept.before(boxed_draft(state));
+    clear_box(state);
+    state.set_draft(&restored.text);
+    let cursor = restored
+        .cursor
+        .saturating_sub(usize::from(state.shell_mode));
+    state.composer.set_cursor(cursor);
+    state.menu_dismissed = Some(state.composer.text().to_string());
+}
+
+fn keep_before_draft(state: &mut UiState, text: String) {
+    let kept = state.share.draft.take().unwrap_or_default();
+    let returned = Draft {
+        cursor: text.len(),
+        text,
+    };
+    state.share.draft = Some(returned.before(kept));
+}
+
+pub fn put_before_draft(state: &mut UiState, text: String) {
+    keep_before_draft(state, text);
+    if !state.share.shows_card() {
+        restore_draft(state);
+    }
 }
 
 fn clear_box(state: &mut UiState) {
@@ -996,12 +1019,7 @@ fn clear_box(state: &mut UiState) {
 
 fn give_back(state: &mut UiState, held: Held) {
     if let Held::Line(line) = held {
-        let kept = state.share.draft.take().unwrap_or_default();
-        let returned = Draft {
-            cursor: line.len(),
-            text: line,
-        };
-        state.share.draft = Some(returned.before(kept));
+        keep_before_draft(state, line);
     }
 }
 
@@ -1939,17 +1957,16 @@ fn cancel_opening(state: &mut UiState) -> Vec<Effect> {
             }
         }
     }
-    unqueue(state);
-    if state.start.choosing() {
+    if state.start != Start::Settled {
+        state.start = Start::Choosing(None);
         fx.extend(sessions::choose_again());
         return fx;
     }
-    if let Some(viewer) = state.share.viewer_mut() {
-        if viewer.shown.is_none() && viewer.load_failed.is_none() {
-            fx.push(Effect::NewSession);
-        } else if fx.is_empty() {
-            fx.push(probe(viewer, now));
-        }
+    super::give_back_queued(state);
+    if fx.is_empty()
+        && let Some(viewer) = state.share.viewer_mut()
+    {
+        fx.push(probe(viewer, now));
     }
     fx.push(Effect::Redraw);
     fx
@@ -2560,6 +2577,7 @@ pub fn tick(state: &mut UiState) -> Vec<Effect> {
     let opening = state.share.opening();
     let generating = state.is_generating();
     let wakeups = host_wakeups(state);
+    let settled = state.start == Start::Settled;
     match &mut state.share.attachment {
         Attachment::Viewer(viewer) => {
             if viewer.flash_until.is_some_and(|until| now >= until) {
@@ -2581,7 +2599,7 @@ pub fn tick(state: &mut UiState) -> Vec<Effect> {
                     view: viewer.target.id.clone(),
                 }));
             }
-            if due && !opening && viewer.remote != Remote::Gone {
+            if due && settled && !opening && viewer.remote != Remote::Gone {
                 fx.push(probe(viewer, now));
             }
         }
@@ -2610,10 +2628,10 @@ pub fn focus(state: &mut UiState, focused: bool) -> Vec<Effect> {
     state.share.list.checked_at = None;
     let mut fx: Vec<Effect> = probe_list(state).into_iter().collect();
     let now = state.clock;
-    let opening = state.share.opening();
+    let idle = state.start == Start::Settled && !state.share.opening();
     if let Some(viewer) = state.share.viewer_mut()
         && viewer.remote != Remote::Gone
-        && !opening
+        && idle
     {
         fx.push(probe(viewer, now));
     }

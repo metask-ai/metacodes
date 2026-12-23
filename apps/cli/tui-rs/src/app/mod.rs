@@ -1056,6 +1056,7 @@ impl UiState {
                 show_archived: picker.show_archived,
                 renaming: picker.renaming.clone(),
                 notice: picker.notice.clone(),
+                unlisted: picker.unlisted.clone(),
                 start: self.start.clone(),
             };
         }
@@ -1148,6 +1149,7 @@ enum OverlaySignature {
         show_archived: bool,
         renaming: Option<sessions::RenameDraft>,
         notice: Option<String>,
+        unlisted: Option<String>,
         start: load_failure::Start,
     },
     Teamwork,
@@ -2565,6 +2567,36 @@ fn cancel_held_commands(state: &mut UiState) {
 
 pub fn cancelled_note(text: &str) -> String {
     format!("{} was cancelled", command_label(text))
+}
+
+pub fn give_back_queued(state: &mut UiState) {
+    let queued = std::mem::take(&mut state.queued);
+    if queued.is_empty() {
+        return;
+    }
+    state.pending_resume = None;
+    let (commands, messages): (Vec<Queued>, Vec<Queued>) = queued
+        .into_iter()
+        .partition(|q| runs_alone(state, &q.text) || q.text.trim_start().starts_with('!'));
+    sessions::note_dropped(state, commands);
+    if messages.is_empty() {
+        return;
+    }
+    let text = messages
+        .into_iter()
+        .map(|q| q.text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    state
+        .transcript
+        .push(CellKind::Notice, load_failure::BACK_IN_THE_PROMPT);
+    let lost = paste::lost(state.state_root.as_deref(), &text, &state.session_pastes);
+    if lost > 0 {
+        state
+            .transcript
+            .push(CellKind::ResultWarn, &load_failure::lost_pastes(lost));
+    }
+    attach::put_before_draft(state, text);
 }
 
 fn runs_alone(state: &UiState, text: &str) -> bool {

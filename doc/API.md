@@ -1487,13 +1487,18 @@ screen, and starts a new one only when the user chooses to:
   the failed session selected. `Enter` opens the selected session (or tries the
   same one again) and `Esc` starts a new session, which is then said in the
   transcript. A title that matches no session, or several, opens the picker the
-  same way, filtered by that title when anything matches. `Esc` while a session
-  chosen in this picker is still being opened goes back to the picker.
+  same way, filtered by that title when anything matches. `Esc` while the named
+  or chosen session is still being opened goes to the picker too. When the saved
+  sessions cannot be listed, the picker says why, and `Enter` tries again.
 - **During a session**, `/resume` leaves the open session as it was and says
   `Could not open '<title>': <reason>. You are still in the session you had open.`
+  Messages queued behind it are not sent: they go back to the prompt in order,
+  before anything already typed there, with their pasted texts. Queued commands
+  are cancelled, each with a line that says so, and stay in the input history.
 - **Without a full-screen terminal** the command prints
   `error: cannot resume session '<title>': <reason>` and exits 1; its input is
-  not read.
+  not read. A terminal that cannot show the picker for a value-less `--resume`
+  ends the command the same way.
 
 The reason says what is wrong (the saved file is damaged, larger than metacodes
 can load, not found, not readable, or written by a newer version) and keeps the
@@ -1528,8 +1533,8 @@ computer, and only one of them can change it at a time. In `metacodes-tui`:
   `/exit`, `/help`, `/status`, `/transcript`, `/model` (to look) and
   `/terminal-setup`.
 - `Esc` also leaves a session that is still being opened or copied: the current
-  session stays, a message that was waiting for it goes back to the prompt, and
-  a session named with `--resume` gives way to a new one.
+  session stays and a message that was waiting for it goes back to the prompt.
+  At startup it goes to the picker instead, where `Esc` starts a new session.
 - When the other side closes the session or ends, the prompt comes back with
   the draft. The session is taken again only when a message is sent. What the
   other side wrote is shown first: a message sent at the very moment new content

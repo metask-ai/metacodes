@@ -213,6 +213,7 @@ pub struct Picker {
     pub top: usize,
     pub renaming: Option<RenameDraft>,
     pub notice: Option<String>,
+    pub unlisted: Option<String>,
 }
 
 pub fn list_rows(term_rows: usize) -> usize {
@@ -236,6 +237,7 @@ impl Picker {
             top: 0,
             renaming: None,
             notice: None,
+            unlisted: None,
         }
     }
 
@@ -260,6 +262,7 @@ impl Picker {
 
     pub fn apply_sessions(&mut self, sessions: Vec<SessionEntry>, now_ns: i128) {
         self.sessions = sessions;
+        self.unlisted = None;
         self.now_ns = now_ns;
         if self.sessions.is_empty() {
             self.sel = 0;
@@ -439,6 +442,7 @@ impl Picker {
                     Step::None
                 }
             }
+            Key::Enter if self.unlisted.is_some() => Step::Query,
             Key::Enter => {
                 let Some(entry) = self.sessions.get(self.sel) else {
                     return Step::None;
@@ -719,6 +723,7 @@ pub fn not_opened(state: &mut UiState, id: &str, line: &str, why: &str) -> Vec<E
             CellKind::CommandResult,
             &load_failure::during_a_session(label, why),
         );
+        super::give_back_queued(state);
         state.transcript.scroll_to_bottom();
         return vec![Effect::Redraw];
     }
@@ -738,7 +743,8 @@ pub fn unlisted(state: &mut UiState, why: &str) -> Vec<Effect> {
         .resume_picker
         .take()
         .unwrap_or_else(|| Picker::new(Vec::new(), now_ns()));
-    picker.notice = Some(format!("{UNLISTED}{}", shown(why)));
+    picker.apply_sessions(Vec::new(), now_ns());
+    picker.unlisted = Some(format!("{UNLISTED}{}.", shown(why)));
     state.resume_picker = Some(picker);
     vec![Effect::Redraw]
 }
@@ -820,17 +826,11 @@ pub fn hint_target(
 }
 
 pub fn open_initial_picker<K: crate::kernel::Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
+    state.start = Start::Choosing(None);
     match list(kernel, "") {
-        Ok(list) => {
-            state.resume_picker = Some(Picker::new(list, now_ns()));
-            state.start = Start::Choosing(None);
-        }
+        Ok(list) => state.resume_picker = Some(Picker::new(list, now_ns())),
         Err(err) => {
-            state.transcript.push(
-                CellKind::ResultDanger,
-                &format!("{UNLISTED}{}", shown(&err)),
-            );
-            state.transcript.scroll_to_bottom();
+            unlisted(state, &err);
         }
     }
 }

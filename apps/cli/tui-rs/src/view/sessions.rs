@@ -30,6 +30,7 @@ pub const RENAME_HINT: &str = "enter save · esc cancel · empty resets title";
 const MODEL_MAX: usize = 24;
 pub const START_HINT: &str =
     "↑/↓ select · enter resume · esc new session · tab source · ctrl+s sort · ctrl+r rename";
+pub const LIST_AGAIN: &str = "Press enter to try again, or esc to start a new session.";
 pub const EMPTY_START_HINT: &str = "esc new session · tab source · ctrl+s sort";
 
 fn failure_lines(start: &Start, cols: u16) -> Vec<Line<'static>> {
@@ -126,6 +127,11 @@ pub fn lines_for(
 
     p.blank();
     let total = d.sessions.len();
+    if let Some(unlisted) = &d.unlisted {
+        p.paragraph(theme::warn(), unlisted);
+        p.paragraph(theme::dim(), LIST_AGAIN);
+        return p.lines;
+    }
     if total == 0 {
         if !d.query.is_empty() || d.source != SourceTab::All {
             p.text(NO_MATCH);

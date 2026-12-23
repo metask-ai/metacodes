@@ -1460,18 +1460,40 @@ fn a_resume_the_engine_refuses_shows_its_reason() {
 }
 
 #[test]
-fn a_bare_resume_at_startup_whose_listing_fails_says_why() {
+fn a_bare_resume_at_startup_whose_listing_fails_says_why_and_waits_for_a_choice() {
     let mut d = driver("");
     d.kernel.open_resume_picker = true;
     start_up(&mut d);
+    assert!(d.state.resume_picker.is_some());
+    assert!(
+        screen(&d).contains("Could not list saved sessions: Unsupported."),
+        "{}",
+        screen(&d)
+    );
+    assert!(
+        screen(&d).contains("Press enter to try again, or esc to start a new session."),
+        "{}",
+        screen(&d)
+    );
+    assert!(
+        !screen(&d).contains(metacodes_tui::app::sessions::EMPTY),
+        "{}",
+        screen(&d)
+    );
+    d.event(key(KeyCode::Char('h')));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.resume_picker.is_some());
+    assert!(d.kernel.inputs.is_empty(), "{:#?}", d.kernel.inputs);
+    d.event(key(KeyCode::Backspace));
+    d.kernel.sessions_json = Some(listing("fix the build"));
+    d.event(key(KeyCode::Enter));
+    assert!(screen(&d).contains("fix the build"), "{}", screen(&d));
+    assert!(!screen(&d).contains("Could not list"), "{}", screen(&d));
+    assert!(resumed(&d).is_empty());
+    d.event(key(KeyCode::Esc));
     assert!(d.state.resume_picker.is_none());
     assert!(
-        d.state
-            .transcript
-            .cells()
-            .iter()
-            .any(|c| c.kind == CellKind::ResultDanger
-                && c.text == "Could not list saved sessions: Unsupported"),
+        screen(&d).contains("Started a new session."),
         "{}",
         screen(&d)
     );
