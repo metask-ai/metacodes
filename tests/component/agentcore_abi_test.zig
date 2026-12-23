@@ -24309,9 +24309,13 @@ test "L2 image budget: a Session that reads one 3,145,000-byte screenshot per Ru
         try std.testing.expect(std.mem.startsWith(u8, block.get("content").?.string, "{\"type\":\"image\""));
     }
     try std.testing.expectEqual(@as(usize, 2 * runs), server.requestCount());
+    var images_on_wire: usize = 0;
     for (0..2 * runs) |i| {
-        try std.testing.expect(try requestContentLength(server.requestAt(i).?) <= core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+        const request = server.requestAt(i).?;
+        try std.testing.expect(try requestContentLength(request) <= core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+        if (i == 2 * runs - 1) images_on_wire = std.mem.count(u8, request.body(), "\"type\":\"image\"");
     }
+    try std.testing.expect(images_on_wire >= 1);
 }
 
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {

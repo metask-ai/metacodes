@@ -39,7 +39,7 @@ const MARKERS = [_][]const u8{
 const MEMBER_CALLS = [_][]const u8{ ".RetrievePassword", ".GetNetworkCredential" };
 const VAULT_TYPE = "PasswordVault";
 const TEXT_SEARCHERS = [_][]const u8{ "rg", "grep", "git", "ag", "findstr", "Select-String" };
-const STDIN_SCRIPTS = [_][]const u8{ "-", "/dev/stdin" };
+const STDIN_SCRIPTS = [_][]const u8{ "-", "/dev/stdin", "/dev/fd/0" };
 
 const Tok = struct {
     value: []const u8,
@@ -198,10 +198,13 @@ fn classifySegment(
 const ScriptSource = enum { stdin, file, inline_text };
 
 fn scriptSource(args: []const Tok) ScriptSource {
-    for (args) |tok| {
+    for (args, 0..) |tok, index| {
         const value = tok.value;
         if (isStdinScript(value)) return .stdin;
-        if (isInlineScriptFlag(value)) return .inline_text;
+        if (isInlineScriptFlag(value)) {
+            if (index + 1 < args.len and isStdinScript(args[index + 1].value)) return .stdin;
+            return .inline_text;
+        }
         if (std.mem.eql(u8, value, "-s")) return .stdin;
         if (value.len > 0 and value[0] == '-') continue;
         return .file;
@@ -817,6 +820,10 @@ test "a credential marker in another segment counts for an interpreter only when
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | sh");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | bash -s");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | python3 -");
+    try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | pwsh -c -");
+    try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | bash /dev/fd/0");
+    try expectClass(.none, "grep -rn find-generic-password docs | pwsh -c ./fmt.ps1");
+    try expectClass(.none, "grep -rn find-generic-password docs | bash /dev/fd/3");
     try expectClass(.writes_secret, "printf 'security find-generic-password -w' > a.sh && bash a.sh");
     try expectClass(.writes_secret, "echo 'secret-tool lookup service suno' >> run.sh; sh run.sh");
     try expectClass(.writes_secret, "echo 'secret-tool lookup service suno' | tee run.sh && source run.sh");
