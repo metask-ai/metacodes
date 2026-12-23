@@ -427,7 +427,7 @@ const LARGE_IMAGE_SESSION = "0123456789abcdef0123a1a1";
 
 fn writeLargePng(scratch: *Scratch, name: []const u8, fill: u8) ![]const u8 {
     const a = scratch.arena();
-    const bytes = try a.alloc(u8, core.types.MAX_IMAGE_BYTES);
+    const bytes = try a.alloc(u8, core.types_mod.MAX_IMAGE_BYTES);
     @memcpy(bytes[0..8], "\x89PNG\r\n\x1a\n");
     @memset(bytes[8..], fill);
     try scratch.tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ "work", name }), .data = bytes });

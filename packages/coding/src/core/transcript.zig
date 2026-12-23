@@ -5428,17 +5428,17 @@ test "UTF-8 repair rejects post-repair line and file size overflow in import and
         try std.testing.expectError(error.TranscriptTooLarge, prepareTranscriptImport(line_over, a));
     }
 
-    const line_over = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 1, true);
+    const line_over = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES, true);
     defer a.free(line_over);
     try std.testing.expectError(error.TranscriptLineTooLarge, prepareTranscriptImport(line_over, a));
 
     {
-        const line_fit = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 3, true);
+        const line_fit = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 2, true);
         defer a.free(line_fit);
         const prepared_fit = try prepareTranscriptImport(line_fit, a);
         defer if (prepared_fit.repaired_bytes) |b| a.free(b);
         try std.testing.expectEqual(@as(usize, 1), prepared_fit.message_count);
-        try std.testing.expectEqual(MAX_TRANSCRIPT_LINE_BYTES - 1, prepared_fit.repaired_bytes.?.len);
+        try std.testing.expectEqual(MAX_TRANSCRIPT_LINE_BYTES, prepared_fit.repaired_bytes.?.len);
     }
 
     const chunk_len: usize = 15 * 1024 * 1024;

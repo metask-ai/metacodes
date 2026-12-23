@@ -193,7 +193,7 @@ fn describe(err: anyerror) []const u8 {
         error.InvalidSession => "the attached transcript is not a session metacodes can load; nothing was restored",
         error.UnsupportedTranscriptFormat => "the attached session uses a newer saved-session format version than this build supports; upgrade metacodes before restoring it",
         error.EmptySession => "the attached session holds no messages; nothing was restored",
-        error.SessionTooLarge, error.SessionFileTooLarge => "the attached session is larger than metacodes can load (16 MiB per message, 128 MiB in all)",
+        error.SessionTooLarge, error.SessionFileTooLarge => "the attached session is larger than metacodes can load (128 MiB)",
         error.FileNotReadable => "the attached session could not be read after extraction",
         error.WriteFailed => "the restored session could not be saved under the state root",
         error.UnsafeBundleEntry => "the bundle has an entry other than report.json and files/<name>; nothing was extracted",

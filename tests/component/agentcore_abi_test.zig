@@ -24101,7 +24101,8 @@ test "L2 transcript: a saved session with four 3,750,000-byte images and a Read 
         writer.flush(&conversation);
     }
     const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, cwd, sid);
-    const saved = try readSessionFileBytes(arena, dir, "transcript.jsonl");
+    const transcript_path = try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" });
+    const saved = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024));
     try std.testing.expect(std.mem.indexOfScalar(u8, saved, '\n').? > 16 * 1024 * 1024);
 
     const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
@@ -24115,7 +24116,7 @@ test "L2 transcript: a saved session with four 3,750,000-byte images and a Read 
     defer destroyTranscriptSession(&fixture, &session);
     try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), &session));
     destroyTranscriptSession(&fixture, &session);
-    try std.testing.expectEqualStrings(saved, try readSessionFileBytes(arena, dir, "transcript.jsonl"));
+    try std.testing.expect(std.mem.eql(u8, saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024))));
 }
 
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {

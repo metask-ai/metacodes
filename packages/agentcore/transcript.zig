@@ -119,7 +119,7 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         error.SessionFileTooLarge => importRefused(failure, "the session file is larger than 256 MiB", "file_too_large", request),
         error.InvalidSession => importRefused(failure, "the file is not a session this source writes", "not_a_session", request),
         error.EmptySession => importRefused(failure, "the session holds no messages", "empty_session", request),
-        error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (16 MiB per message, 128 MiB in all)", "session_too_large", request),
+        error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (128 MiB)", "session_too_large", request),
         error.UnsupportedTranscriptFormat => unsupportedImportRefused(arena, failure, request),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };

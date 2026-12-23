@@ -657,7 +657,7 @@ test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered me
 
     const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
     const repair_suffix = "\"}]}\n";
-    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line_len: usize = 128 * 1024 * 1024 - 1;
     const repair_line = try testing.allocator.alloc(u8, repair_line_len + 1);
     defer testing.allocator.free(repair_line);
     const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
