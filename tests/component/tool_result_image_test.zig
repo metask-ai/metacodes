@@ -828,6 +828,77 @@ test "L2 image budget: a history whose images fill the image cap while its text 
     try std.testing.expect(!std.mem.startsWith(u8, items[12].blocks[0].tool_result.content, cc.conversation.TOOL_RESULT_CLEARED_STUB));
 }
 
+fn parallelReadSse(allocator: std.mem.Allocator, paths: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (paths, 0..) |path, index| {
+        try out.print(allocator, "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_read_{d}\",\"name\":\"Read\",\"input\":{{}}}}}}\n\n", .{ index, index });
+        try out.print(allocator, "data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"file_path\\\":\\\"{s}\\\"}}\"}}}}\n\n", .{ index, path });
+        try out.print(allocator, "data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try out.appendSlice(allocator, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice(allocator);
+}
+
+test "L2 image budget: four screenshots read in one turn that would pass 16 MiB with the rest of the request leave one as an artifact and the next request fits" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const raw = try a.alloc(u8, 3_145_002);
+    defer a.free(raw);
+    var paths: [4][]const u8 = undefined;
+    for (&paths, 0..) |*path, index| {
+        @memset(raw, @as(u8, 0x41) + @as(u8, @intCast(index)));
+        @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
+        path.* = try std.fmt.allocPrint(a, "{s}/shot{d}.png", .{ root, index });
+        const path_z = try a.dupeZ(u8, path.*);
+        defer a.free(path_z);
+        try writeFixture(path_z, raw);
+    }
+    defer for (paths) |path| a.free(path);
+
+    const tool_sse = try parallelReadSse(a, &paths);
+    defer a.free(tool_sse);
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ tool_sse, ANTHROPIC_OK_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "read the four screenshots");
+
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(defs);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+        .max_turns = 3,
+        .cwd_abs = root,
+        .home_dir = root,
+        .artifact_root = root,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expect(try requestContentLength(srv.requestAt(1).?) <= cc.types_mod.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    var images: usize = 0;
+    var artifacts: usize = 0;
+    for (conv.messages.items[2].blocks) |block| {
+        if (std.mem.startsWith(u8, block.tool_result.content, "{\"type\":\"image\"")) images += 1 else artifacts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), images);
+    try std.testing.expectEqual(@as(usize, 1), artifacts);
+}
+
 test "L2 image budget: a history well under 16 MiB keeps every image" {
     const a = std.testing.allocator;
     var srv = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);

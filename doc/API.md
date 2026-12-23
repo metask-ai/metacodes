@@ -1792,18 +1792,23 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
-(16 MiB, under every wired provider's inline-image request limit): the
-projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop clears the oldest
-already-delivered images — both image tool results and first-class user
-`.image` blocks — until the active history fits
-(`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). A cleared user image is replaced in place
+on the wire are capped separately: a request's images get what
+`types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
+`provider_request_cap_bytes`, under every wired provider's inline-image
+request limit) leaves after the request's other bytes — system prompt, tool
+definitions and conversation text, measured the way the AgentCore budget
+measures them — and 128 KiB of headroom, and never more than
+`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+loop clears the oldest already-delivered images — both image tool results
+and first-class user `.image` blocks — until the active history fits, and
+the projection spills the largest images of the current turn that would not
+fit, estimated from the last request's other bytes, into artifact envelopes.
+A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
+the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
-what the cap leaves after undelivered (non-trimmable) images.
+what is left after undelivered (non-trimmable) images.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
