@@ -1454,7 +1454,7 @@ pub const App = struct {
         }
 
         // 初始化 job registry
-        app.jobs = JobRegistry.init(allocator) catch |err| blk: {
+        app.jobs = JobRegistry.initFor(allocator, app.stateRoot()) catch |err| blk: {
             @import("metacodes-internal").util.log.warn("job", "registry init failed: {s}", .{@errorName(err)});
             break :blk null;
         };
