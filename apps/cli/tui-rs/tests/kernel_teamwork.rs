@@ -408,3 +408,47 @@ fn leaving_during_the_interview_does_not_wait_for_the_interviewer() {
         );
     });
 }
+
+#[cfg(windows)]
+#[test]
+fn on_windows_teamwork_says_it_cannot_run_here_and_the_session_carries_on() {
+    kernel_support::run_on_big_stack(|| {
+        let (_sandbox, mut kernel, mut inbox, mut state, provider) = start_with(
+            preview::TEAMWORK,
+            vec![kernel_support::Step::Text("still here".into())],
+        );
+        let fx = metacodes_tui::commands::dispatch(
+            &mut state,
+            "/teamwork [skip-interview] tidy the tree",
+        )
+        .unwrap();
+        pump(&mut state, &mut kernel, fx);
+        let (kind, text) = last(&state);
+        assert_eq!(kind, CellKind::ResultDanger, "{text}");
+        assert!(text.contains("teamwork cannot run on this host"), "{text}");
+        assert!(state.teamwork.is_none());
+        assert!(!kernel.is_running());
+        assert!(provider.bodies().is_empty());
+
+        kernel.run_input("are you there").expect("a plain message");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let reply: String = inbox
+            .seen
+            .iter()
+            .filter_map(|m| match m {
+                KernelMsg::Event(metacodes_tui::kernel::CoreEvent::TextChunk(t)) => {
+                    Some(t.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "still here");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            kernel_support::user_texts(&bodies[0])
+                .iter()
+                .any(|t| t.contains("are you there"))
+        );
+    });
+}

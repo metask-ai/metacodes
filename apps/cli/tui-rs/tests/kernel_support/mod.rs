@@ -593,6 +593,9 @@ pub fn bundle_tools_env() -> Vec<(String, String)> {
 }
 
 pub fn teamwork_unavailable() -> Option<&'static str> {
+    if cfg!(windows) {
+        return Some("teamwork does not run on Windows (packages/teamwork/src/manager.zig)");
+    }
     if !cfg!(target_os = "linux") {
         return None;
     }
