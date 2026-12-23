@@ -42,6 +42,34 @@ impl Drop for EnvRestore {
     }
 }
 
+struct TempHome {
+    _restore: EnvRestore,
+    dir: tempfile::TempDir,
+}
+
+impl TempHome {
+    fn enter() -> Self {
+        let restore = EnvRestore::capture(&["HOME", "METACODES_HOME"]);
+        let dir = tempfile::tempdir().expect("temp home");
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("METACODES_HOME", dir.path().join(".metacodes"));
+        }
+        Self {
+            _restore: restore,
+            dir,
+        }
+    }
+
+    fn assert_untouched(&self) {
+        let entries: Vec<_> = std::fs::read_dir(self.dir.path())
+            .expect("read temp home")
+            .map(|entry| entry.expect("temp home entry").file_name())
+            .collect();
+        assert!(entries.is_empty(), "{entries:?}");
+    }
+}
+
 extern "C" fn panic_with_static_str() -> c_int {
     catch_boundary(|| panic!("static payload boom"))
 }
@@ -189,6 +217,8 @@ fn assert_rejected(options: *const MetacodesTuiLaunchOptions, reason: &str) {
 
 #[test]
 fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = TempHome::enter();
     assert_rejected(std::ptr::null(), "null launch options pointer");
 
     let buf =
@@ -323,6 +353,7 @@ fn c_entry_rejects_malformed_launch_options_with_exit_code_two() {
         bad_rec.recovered_state = slice;
         assert_rejected(&bad_rec, "non-empty slice for disabled recovered_state");
     }
+    home.assert_untouched();
 }
 
 #[test]
@@ -391,6 +422,7 @@ fn c_entry_absent_invoked_command_ignores_env_var() {
 fn c_entry_does_not_remove_handoff_env_vars_when_called_with_struct_options() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = EnvRestore::capture(&[INVOKED_COMMAND_ENV, NEWLINE_ENV, RECOVERED_ENV]);
+    let home = TempHome::enter();
 
     unsafe {
         std::env::set_var(INVOKED_COMMAND_ENV, "env-cmd");
@@ -434,4 +466,5 @@ fn c_entry_does_not_remove_handoff_env_vars_when_called_with_struct_options() {
         std::env::var(RECOVERED_ENV).ok().as_deref(),
         Some("env-recovered")
     );
+    home.assert_untouched();
 }
