@@ -633,7 +633,7 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskUpdate",
         .category = .read,
-        .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Close every claimed task with a verified conclusion and actual acts_on/uses/produces when known, then inspect the returned frontier.",
+        .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Set completed only after a check run in this session showed the result, and give that result as the conclusion; work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.",
         .describe_fn = descriptions.describeTaskUpdate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The id of the task to update" },
@@ -644,7 +644,7 @@ pub const registry: []const ToolEntry = &.{
             .{ .name = "owner", .type = "string", .description = "New owner (agent name)" },
             .{ .name = "addBlocks", .type = "array", .description = "Task ids that this task blocks", .items_type = "string" },
             .{ .name = "addBlockedBy", .type = "array", .description = "Task ids that block this task", .items_type = "string" },
-            .{ .name = "conclusion", .type = "string", .description = "On completion: one-line summary of what this task accomplished (used as closure evidence)." },
+            .{ .name = "conclusion", .type = "string", .description = "On completion: one line with what was done and the result its check showed (used as closure evidence)." },
             .{ .name = "acts_on", .type = "array", .description = "On completion: objects/files/modules this task actually acted on (KG projection).", .items_type = "string" },
             .{ .name = "uses", .type = "array", .description = "On completion: methods/concepts/tools this task actually used (KG projection).", .items_type = "string" },
             .{ .name = "produces", .type = "array", .description = "On completion: artifacts/outputs this task produced (KG projection).", .items_type = "string" },
@@ -654,7 +654,7 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskStop",
         .category = .read,
-        .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed).",
+        .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed, under the same condition: a check run in this session showed the result).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The task id (todo id or agent_* job id) to stop" },
             .{ .name = "agent_job_id", .type = "string", .description = "Alternative: the backgrounded agent job id to terminate" },

@@ -21,7 +21,7 @@ pub const CHECKPOINT_TEXT =
     "does not prove the statement is satisfied (test suites routinely cover " ++
     "less than what was asked).\n" ++
     "2. Compare the implementation and exact user-visible behavior with the nearest existing repository tests/contracts.\n" ++
-    "3. If the requested behavior is satisfied, run at most one proportionate regression check and finish.\n" ++
+    "3. If the requested behavior is satisfied and every limit the task states has been measured on the current code, run at most one proportionate regression check and finish.\n" ++
     "4. Continue editing only when a concrete failure or unmet requirement justifies it.\n" ++
     "Do not add unrelated tests, docs, or refactors.";
 
@@ -29,9 +29,12 @@ pub const FINAL_GATE_TEXT =
     "[verification obligation]\n" ++
     "You are about to finish, but the last file mutation has not been " ++
     "followed by a successful verification run. Before your final answer:\n" ++
-    "1. Run the most relevant verification command (the project's tests, the " ++
-    "task's acceptance checks, or a direct execution of the changed code).\n" ++
-    "2. If it fails, fix the code and verify again.\n" ++
+    "1. Re-run every check the task's requirements rest on, not only the " ++
+    "tests: the project's tests, the task's acceptance checks, and the " ++
+    "measurement of each limit the task states (time, memory, size, volume). " ++
+    "Results from before the last mutation no longer count.\n" ++
+    "2. If any check fails, exceeds its limit or reports no value, fix it " ++
+    "and re-run them all.\n" ++
     "3. Only then give your final answer.\n" ++
     "If no verification command can exist for this change, state that " ++
     "explicitly in your final answer instead of implying it was verified.";
@@ -45,7 +48,8 @@ pub const FINAL_GATE_KNOWN_FAILING_TEXT =
     "You are about to finish, but the last verification attempt after your " ++
     "file mutations FAILED and no successful verification has followed. " ++
     "Before your final answer:\n" ++
-    "1. Fix the failure and re-run the verification, or\n" ++
+    "1. Fix the failure and re-run every check the task's requirements rest " ++
+    "on, including the measurement of each limit the task states, or\n" ++
     "2. If the failure is expected or out of scope, state the failing status " ++
     "explicitly and honestly in your final answer.\n" ++
     "Do not imply the change was verified.";
@@ -57,7 +61,8 @@ pub const FRESHNESS_TEXT =
     "[verification freshness]\n" ++
     "This mutation happened after a successful verification; that " ++
     "verification no longer covers the current state.\n" ++
-    "1. Re-run the relevant verification before finishing.\n" ++
+    "1. Before finishing, re-run every check the task's requirements rest " ++
+    "on, including the measurement of each limit the task states.\n" ++
     "2. Verification is for confirming behavior — do not rewrite " ++
     "already-passing implementations without a concrete failing reason.";
 
