@@ -613,6 +613,8 @@ pub fn prepare_state<K: Kernel>(
         if let Some(title) = entry.as_ref().and_then(super::sessions::session_title) {
             state.session_title = Some(title);
         }
+    } else if let Some(failed) = kernel.failed_start() {
+        super::sessions::choose_after_failed_start(&mut state, kernel, &failed);
     } else if kernel.wants_resume_picker() {
         super::sessions::open_initial_picker(&mut state, kernel);
     }
@@ -624,6 +626,8 @@ pub fn prepare_state<K: Kernel>(
     }
     state
 }
+
+pub const NO_PICKER_HERE: &str = "error: --resume: this terminal cannot show the session list. Run --resume \"<title>\" to name the session.";
 
 fn run_line_mode<K: Kernel>(
     mut kernel: K,
@@ -641,6 +645,12 @@ fn run_line_mode<K: Kernel>(
     };
     crate::term::own_lines();
     kernel.open_startup_target().map_err(io::Error::other)?;
+    if let Some(failed) = kernel.failed_start() {
+        return Err(io::Error::other(failed.refusal()));
+    }
+    if kernel.wants_resume_picker() {
+        return Err(io::Error::other(NO_PICKER_HERE));
+    }
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
     if let Some(text) = state
         .state_root

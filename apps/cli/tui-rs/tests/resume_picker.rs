@@ -1453,7 +1453,7 @@ fn a_resume_the_engine_refuses_shows_its_reason() {
     assert_eq!(resumed(&d), vec![FIRST.to_string()]);
     assert!(
         d.state.transcript.cells().iter().any(|c| c.text
-            == "load failed: InvalidArgument: session_not_found (session state unchanged)"),
+            == "Could not open 'fix the build': its saved file was not found (InvalidArgument: session_not_found). You are still in the session you had open."),
         "{}",
         screen(&d)
     );

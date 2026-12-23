@@ -1,6 +1,7 @@
 use super::Command;
 use crate::app::Effect;
 use crate::app::UiState;
+use crate::app::load_failure::Start;
 use crate::transcript::CellKind;
 
 pub const COMMAND: Command = Command {
@@ -23,6 +24,9 @@ pub fn answered(state: &mut UiState, answer: Result<(), String>) -> Vec<Effect> 
                 .transcript
                 .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
             state.transcript.scroll_to_bottom();
+            if state.start.choosing() {
+                return crate::app::sessions::choose_again();
+            }
             vec![Effect::Redraw]
         }
     }
@@ -46,7 +50,13 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.agents.clear();
     state.switcher = crate::app::agents::AgentSwitcher::default();
     state.push_banner();
-    state.echo_user("/clear");
+    if std::mem::take(&mut state.start) == Start::Settled {
+        state.echo_user("/clear");
+    } else {
+        state
+            .transcript
+            .push(CellKind::ResultDim, crate::app::sessions::NEW_SESSION);
+    }
     crate::app::attach::left_for_new_session(state);
     let mut fx = crate::app::feedback::new_session(state);
     fx.push(Effect::ClearAndRedraw);

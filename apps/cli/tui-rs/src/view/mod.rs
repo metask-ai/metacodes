@@ -90,9 +90,10 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
         return Some(skills::lines(dialog, width, state.height));
     }
     if let Some(picker) = &state.resume_picker {
-        return Some(sessions::lines(
+        return Some(sessions::lines_for(
             picker,
             &state.share.list.seen,
+            &state.start,
             width,
             state.height,
         ));

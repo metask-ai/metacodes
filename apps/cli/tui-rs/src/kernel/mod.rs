@@ -512,6 +512,9 @@ pub trait Kernel {
     fn wants_resume_picker(&self) -> bool {
         false
     }
+    fn failed_start(&self) -> Option<crate::app::load_failure::FailedStart> {
+        None
+    }
     fn poll_events(&mut self) -> Result<(), String> {
         Ok(())
     }

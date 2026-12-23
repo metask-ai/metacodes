@@ -9,6 +9,8 @@ use super::pane::Pane;
 use super::pane::Row;
 use super::pane::clipped;
 use super::theme;
+use crate::app::load_failure::NEXT_STEP;
+use crate::app::load_failure::Start;
 use crate::app::sessions::EMPTY;
 use crate::app::sessions::NO_MATCH;
 use crate::app::sessions::Picker;
@@ -26,6 +28,23 @@ pub const HINT: &str =
 pub const EMPTY_HINT: &str = "tab source · ctrl+s sort · esc close";
 pub const RENAME_HINT: &str = "enter save · esc cancel · empty resets title";
 const MODEL_MAX: usize = 24;
+pub const START_HINT: &str =
+    "↑/↓ select · enter resume · esc new session · tab source · ctrl+s sort · ctrl+r rename";
+pub const EMPTY_START_HINT: &str = "esc new session · tab source · ctrl+s sort";
+
+fn failure_lines(start: &Start, cols: u16) -> Vec<Line<'static>> {
+    let Some(failure) = start.failure() else {
+        return Vec::new();
+    };
+    let mut p = Pane::new(cols as usize);
+    p.paragraph(theme::warn(), &failure.text);
+    p.paragraph(theme::dim(), NEXT_STEP);
+    p.lines
+}
+
+pub fn failure_rows(start: &Start, cols: u16) -> usize {
+    failure_lines(start, cols).len()
+}
 
 pub fn lines(
     picker: &Picker,
@@ -33,12 +52,29 @@ pub fn lines(
     cols: u16,
     rows: u16,
 ) -> Vec<Line<'static>> {
+    lines_for(picker, marks, &Start::Settled, cols, rows)
+}
+
+pub fn lines_for(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+) -> Vec<Line<'static>> {
     let mut d = picker.clone();
-    let visible = list_rows(rows as usize);
+    let failure = failure_lines(start, cols);
+    let visible = list_rows((rows as usize).saturating_sub(failure.len()));
     d.scroll_into_view(visible);
+    let (hint, empty_hint) = if start.choosing() {
+        (START_HINT, EMPTY_START_HINT)
+    } else {
+        (HINT, EMPTY_HINT)
+    };
     let mut p = Pane::new(cols as usize);
     p.rule();
     p.title(TITLE);
+    p.lines.extend(failure);
     let mut tabs: Vec<(Style, String)> = Vec::new();
     for (idx, tab) in [SourceTab::All, SourceTab::Metacodes, SourceTab::Metawork]
         .into_iter()
@@ -73,7 +109,7 @@ pub fn lines(
     } else {
         let total = d.sessions.len();
         if total == 0 {
-            p.dim(EMPTY_HINT);
+            p.dim(empty_hint);
         } else if !d.query.is_empty() {
             p.dim(&format!(
                 "{total} match{} — keep typing, press enter, or Ctrl+R to rename",
@@ -81,8 +117,9 @@ pub fn lines(
             ));
         } else {
             p.dim(&format!(
-                "{total} session{} · {HINT}",
-                if total == 1 { "" } else { "s" }
+                "{total} session{} · {}",
+                if total == 1 { "" } else { "s" },
+                hint
             ));
         }
     }

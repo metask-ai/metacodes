@@ -9,6 +9,7 @@ pub mod gateway_list;
 pub mod goal;
 pub mod help;
 pub mod lines;
+pub mod load_failure;
 pub mod login;
 pub mod login_flow;
 pub mod mcp;
@@ -510,6 +511,7 @@ pub struct UiState {
     pub skills_dialog: Option<skills::SkillsDialog>,
     pub resume_picker: Option<sessions::Picker>,
     pub warning_after_resume: Option<String>,
+    pub start: load_failure::Start,
     pub login_dialog: Option<login::LoginDialog>,
     pub metask_dialog: Option<metask::MetaskDialog>,
     pub metask_kept: Option<metask::KeptBox>,
@@ -636,6 +638,7 @@ impl UiState {
             skills_dialog: None,
             resume_picker: None,
             warning_after_resume: None,
+            start: load_failure::Start::default(),
             login_dialog: None,
             metask_dialog: None,
             metask_kept: None,
@@ -1053,6 +1056,7 @@ impl UiState {
                 show_archived: picker.show_archived,
                 renaming: picker.renaming.clone(),
                 notice: picker.notice.clone(),
+                start: self.start.clone(),
             };
         }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
@@ -1144,6 +1148,7 @@ enum OverlaySignature {
         show_archived: bool,
         renaming: Option<sessions::RenameDraft>,
         notice: Option<String>,
+        start: load_failure::Start,
     },
     Teamwork,
     Picker {

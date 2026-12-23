@@ -1,0 +1,204 @@
+mod common;
+
+use std::path::Path;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::gate::Timing;
+use metacodes_tui::app::load_failure::FailedStart;
+use metacodes_tui::app::load_failure::Problem;
+use metacodes_tui::app::run::RunOptions;
+use metacodes_tui::app::run::prepare_state;
+use metacodes_tui::app::sessions;
+use metacodes_tui::app::settings::CliPermissions;
+use metacodes_tui::app::startup::SuggestionGit;
+
+const FIRST: &str = "aaaa00000000000000000001";
+const SECOND: &str = "bbbb00000000000000000002";
+
+fn press(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn flat(d: &Driver) -> String {
+    d.rows()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn started_after(failed: FailedStart, listed: bool) -> Driver {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel.sessions_json = listed.then(|| {
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": "fix the build", "message_count": 2, "last_modified_ns": 5},
+                {"session_id": SECOND, "title": "older notes", "message_count": 2, "last_modified_ns": 4},
+            ]
+        })
+        .to_string()
+    });
+    d.kernel.failed_start = Some(failed);
+    let options = RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: true,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+        first_choice_allowed: false,
+        recovered: None,
+    };
+    let mut state = prepare_state(&mut d.kernel, &options, 100, 30, &mut SuggestionGit::off());
+    state.answer_timing = Timing::IMMEDIATE;
+    d.state = state;
+    d
+}
+
+fn unresolved(query: &str) -> FailedStart {
+    FailedStart::Unresolved {
+        query: query.into(),
+        detail: format!(
+            "error: --resume: no session matching '{query}' (2 sessions in this directory). Run --resume in a terminal to pick one."
+        ),
+    }
+}
+
+fn damaged() -> FailedStart {
+    FailedStart::NotOpened {
+        id: SECOND.into(),
+        label: "older notes".into(),
+        detail: "core error: SyntaxError".into(),
+        status_line: "CoreError: core error: SyntaxError".into(),
+    }
+}
+
+#[test]
+fn a_title_that_matches_no_session_opens_the_list_with_what_comes_close() {
+    for (query, prefilled, rows) in [("build", "build", 1), ("nothing like it", "", 2)] {
+        let d = started_after(unresolved(query), true);
+        let shown = flat(&d);
+        assert!(
+            shown.contains(&format!(
+                "Could not open '{query}': no session matching '{query}' (2 sessions in this directory)."
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("Run --resume in a terminal"), "{shown}");
+        let picker = d.state.resume_picker.as_ref().expect("the list");
+        assert_eq!(picker.query, prefilled);
+        assert_eq!(picker.sessions.len(), rows);
+    }
+}
+
+#[test]
+fn a_title_that_several_sessions_share_opens_the_list() {
+    let d = started_after(
+        FailedStart::Unresolved {
+            query: "fix the build".into(),
+            detail: "error: --resume: 2 sessions match 'fix the build':\n  fix the build · 12-19 16:56\n  fix the build · 12-20 09:01".into(),
+        },
+        true,
+    );
+    let shown = flat(&d);
+    assert!(
+        shown.contains("Could not open 'fix the build': 2 sessions match 'fix the build'."),
+        "{shown}"
+    );
+    assert_eq!(
+        d.state.resume_picker.as_ref().map(|p| p.query.as_str()),
+        Some("fix the build")
+    );
+}
+
+#[test]
+fn a_session_the_kernel_could_not_open_at_startup_is_selected_in_the_list() {
+    let mut d = started_after(damaged(), true);
+    let shown = flat(&d);
+    assert!(
+        shown.contains(
+            "Could not open 'older notes': its saved file is damaged (core error: SyntaxError)."
+        ),
+        "{shown}"
+    );
+    let picker = d.state.resume_picker.as_ref().expect("the list");
+    assert_eq!(picker.sessions[picker.sel].session_id, SECOND);
+    press(&mut d, KeyCode::Esc);
+    assert!(d.state.resume_picker.is_none());
+    assert!(flat(&d).contains("Started a new session."));
+}
+
+#[test]
+fn a_list_that_cannot_be_read_still_waits_for_a_choice() {
+    let mut d = started_after(damaged(), false);
+    let shown = flat(&d);
+    assert!(shown.contains("Could not open 'older notes': "), "{shown}");
+    assert!(
+        shown.contains("Could not list saved sessions: Unsupported"),
+        "{shown}"
+    );
+    press(&mut d, KeyCode::Char('h'));
+    press(&mut d, KeyCode::Enter);
+    assert!(d.state.resume_picker.is_some());
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+}
+
+#[test]
+fn the_refusal_without_a_full_screen_says_why_and_keeps_the_engine_reason() {
+    assert_eq!(
+        damaged().refusal(),
+        "error: cannot resume session 'older notes': its saved file is damaged (core error: SyntaxError)"
+    );
+    assert_eq!(
+        sessions::resume_failure("a\u{1b}[31mb", "session is in use in MetaWork (pid 7)", ""),
+        "error: cannot resume session 'ab': session is in use in MetaWork (pid 7)"
+    );
+    assert!(
+        metacodes_tui::entry::start_refusal(metacodes_tui::app::run::NO_PICKER_HERE)
+            .0
+            .starts_with("error: --resume: ")
+    );
+}
+
+#[test]
+fn engine_reasons_map_to_the_problem_they_name() {
+    for (line, problem) in [
+        (
+            "CoreError: core error: TranscriptLineTooLarge",
+            Some(Problem::TooLarge),
+        ),
+        (
+            "CoreError: core error: UnexpectedEndOfInput",
+            Some(Problem::Damaged),
+        ),
+        ("CoreError: core error: InvalidMeta", Some(Problem::Damaged)),
+        (
+            "CoreError: core error: OpenFailed",
+            Some(Problem::Unreadable),
+        ),
+        (
+            "InvalidArgument: invalid argument: TranscriptNotFound",
+            Some(Problem::Missing),
+        ),
+        (
+            "InvalidArgument: no saved session with this id in this directory",
+            Some(Problem::Missing),
+        ),
+        ("UnsupportedTranscriptFormat: upgrade", Some(Problem::Newer)),
+        ("LogicalSessionConflict: session is already open", None),
+        ("OutOfMemory", None),
+    ] {
+        assert_eq!(Problem::of(line), problem, "{line}");
+    }
+}

@@ -521,7 +521,7 @@ impl RealKernel {
         let Some(target) = self.host.startup.take() else {
             return Ok(());
         };
-        let label = target.line.strip_prefix("/resume ").unwrap_or_default();
+        let label = crate::app::sessions::line_label(&target.line);
         self.persisted = false;
         self.dispatch_call(&super::super::Call::Resume(target.id.clone()))
             .map(|_| ())

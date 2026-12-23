@@ -489,6 +489,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::SessionsQuery(q) => match outcome {
             Ok(Reply::Json(json)) => super::sessions::listed(state, &q.query, &json),
             Ok(_) => Vec::new(),
+            Err(err) if state.start.choosing() => super::sessions::unlisted(state, &err),
             Err(err) => result(
                 state,
                 CellKind::CommandResult,
@@ -515,14 +516,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 fx
             }
             Ok(_) => Vec::new(),
-            Err(err) => result(
-                state,
-                CellKind::CommandResult,
-                &format!(
-                    "load failed: {} (session state unchanged)",
-                    super::sessions::shown(&err)
-                ),
-            ),
+            Err(err) => super::sessions::not_opened(state, &id, &line, &err),
         },
         Ask::Goal(call) => super::goal::reply(state, &call, outcome),
         Ask::GoalRun(n) => super::goal::run_reply(state, n, outcome),

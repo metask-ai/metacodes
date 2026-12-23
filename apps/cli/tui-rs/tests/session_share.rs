@@ -335,7 +335,7 @@ fn choosing_a_held_session_opens_it_read_only_with_its_history() {
         &d,
         "c continue here · f fork · r refresh · esc back · ⌃c exit",
     );
-    hides(&d, "load failed");
+    hides(&d, "Could not open");
     hides(&d, metacodes_tui::view::PLACEHOLDER);
     assert_eq!(opens(&d), 0);
     assert_eq!(
@@ -1624,7 +1624,7 @@ fn status_codes_lead_to_reading_or_to_a_handover() {
         d.drain();
         shows(&d, expected);
         shows(&d, "answer 1");
-        hides(&d, "load failed");
+        hides(&d, "Could not open");
         assert_eq!(opens(&d), 1, "{status}");
     }
 }
@@ -1639,7 +1639,7 @@ fn an_open_that_fails_outright_keeps_the_current_session() {
     choose_other(&mut d);
     shows(
         &d,
-        "load failed: CoreError: broken (session state unchanged)",
+        "Could not open 'their work': CoreError: broken. You are still in the session you had open.",
     );
     assert!(writable(&d));
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
@@ -2164,7 +2164,7 @@ fn a_job_that_dies_ends_every_waiting_state() {
     let mut d = shared("");
     d.kernel.share.job_failures.push_back(died());
     choose_other(&mut d);
-    shows(&d, "load failed: the job panicked");
+    shows(&d, "Could not open 'their work': the job panicked.");
     assert!(writable(&d));
 
     let mut d = shared("");

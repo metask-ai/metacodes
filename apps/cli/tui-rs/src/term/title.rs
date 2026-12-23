@@ -129,7 +129,7 @@ fn is_title_whitespace(c: char) -> bool {
     )
 }
 
-fn is_disallowed(c: char) -> bool {
+pub fn is_disallowed(c: char) -> bool {
     let cp = c as u32;
     if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
         return true;

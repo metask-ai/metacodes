@@ -9,6 +9,10 @@ use serde::Deserialize;
 use super::Effect;
 use super::UiState;
 use super::calls::Ask;
+use super::load_failure;
+use super::load_failure::FailedStart;
+use super::load_failure::Failure;
+use super::load_failure::Start;
 use super::model_picker::Key;
 use super::model_picker::key_from_event;
 use crate::kernel::OpenTarget;
@@ -100,6 +104,8 @@ pub const EMPTY: &str = "No previous sessions in this project.";
 pub const NO_MATCH: &str = "no session matches the filter";
 pub const NO_TITLE: &str = "(untitled session)";
 pub const DISMISSED: &str = "Resume picker dismissed";
+pub const NEW_SESSION: &str = "Started a new session.";
+const UNLISTED: &str = "Could not list saved sessions: ";
 pub const LINE_MODE_HINT: &str =
     "Run `metacodes --resume \"<title>\"` to resume, or open an interactive terminal to search.";
 
@@ -230,6 +236,16 @@ impl Picker {
             top: 0,
             renaming: None,
             notice: None,
+        }
+    }
+
+    pub fn select(&mut self, session_id: Option<&str>) {
+        if let Some(at) = self
+            .sessions
+            .iter()
+            .position(|entry| Some(entry.session_id.as_str()) == session_id)
+        {
+            self.sel = at;
         }
     }
 
@@ -685,14 +701,93 @@ pub fn current_title<K: crate::kernel::Kernel + ?Sized>(
 }
 
 pub fn resume_failure(label: &str, detail: &str, status_line: &str) -> String {
-    let clean = crate::term::title::sanitize(label);
-    let label = if clean.is_empty() { NO_TITLE } else { &clean };
-    let reason = if detail.trim().is_empty() {
-        status_line
-    } else {
-        detail
+    format!(
+        "error: cannot resume session '{}': {}",
+        load_failure::named(label),
+        load_failure::reason(detail, status_line)
+    )
+}
+
+pub fn line_label(line: &str) -> &str {
+    line.strip_prefix("/resume ").unwrap_or_default()
+}
+
+pub fn not_opened(state: &mut UiState, id: &str, line: &str, why: &str) -> Vec<Effect> {
+    let label = line_label(line);
+    if state.start == Start::Settled {
+        state.transcript.push(
+            CellKind::CommandResult,
+            &load_failure::during_a_session(label, why),
+        );
+        state.transcript.scroll_to_bottom();
+        return vec![Effect::Redraw];
+    }
+    state.start = Start::Choosing(Some(Failure::opening(id, label, why)));
+    choose_again()
+}
+
+pub fn choose_again() -> Vec<Effect> {
+    vec![
+        Effect::Kernel(Ask::SessionsQuery(SessionListQuery::default())),
+        Effect::Redraw,
+    ]
+}
+
+pub fn unlisted(state: &mut UiState, why: &str) -> Vec<Effect> {
+    let mut picker = state
+        .resume_picker
+        .take()
+        .unwrap_or_else(|| Picker::new(Vec::new(), now_ns()));
+    picker.notice = Some(format!("{UNLISTED}{}", shown(why)));
+    state.resume_picker = Some(picker);
+    vec![Effect::Redraw]
+}
+
+fn list<K: crate::kernel::Kernel + ?Sized>(
+    kernel: &mut K,
+    query: &str,
+) -> Result<Vec<SessionEntry>, String> {
+    let query = SessionListQuery {
+        query: query.to_string(),
+        ..Default::default()
     };
-    format!("error: cannot resume session '{label}': {}", shown(reason))
+    match kernel.call(&crate::kernel::Call::ListSessionsQuery(query))? {
+        crate::kernel::Reply::Json(json) => parse(&json),
+        _ => Err("no session list".to_string()),
+    }
+}
+
+pub fn choose_after_failed_start<K: crate::kernel::Kernel + ?Sized>(
+    state: &mut UiState,
+    kernel: &mut K,
+    failed: &FailedStart,
+) {
+    let failure = Failure::from(failed);
+    let query = failed.query().unwrap_or_default();
+    let listed = match list(kernel, query) {
+        Ok(found) if found.is_empty() && !query.is_empty() => {
+            list(kernel, "").map(|all| (all, String::new()))
+        }
+        Ok(found) => Ok((found, query.to_string())),
+        Err(why) => Err(why),
+    };
+    let failed_id = failure.session_id.clone();
+    state.start = Start::Choosing(Some(failure));
+    match listed {
+        Ok((sessions, query)) => {
+            let mut picker = Picker::with_query(sessions, query, now_ns());
+            picker.select(failed_id.as_deref());
+            state.resume_picker = Some(picker);
+        }
+        Err(why) => {
+            unlisted(state, &why);
+        }
+    }
+}
+
+pub fn visible_rows(state: &UiState) -> usize {
+    let failure = crate::view::sessions::failure_rows(&state.start, state.width);
+    list_rows((state.height as usize).saturating_sub(failure))
 }
 
 pub fn hint_target(
@@ -725,18 +820,15 @@ pub fn hint_target(
 }
 
 pub fn open_initial_picker<K: crate::kernel::Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
-    let query = SessionListQuery::default();
-    let listed = match kernel.call(&crate::kernel::Call::ListSessionsQuery(query)) {
-        Ok(crate::kernel::Reply::Json(json)) => parse(&json),
-        Ok(_) => Err("no session list".to_string()),
-        Err(err) => Err(err),
-    };
-    match listed {
-        Ok(list) => state.resume_picker = Some(Picker::new(list, now_ns())),
+    match list(kernel, "") {
+        Ok(list) => {
+            state.resume_picker = Some(Picker::new(list, now_ns()));
+            state.start = Start::Choosing(None);
+        }
         Err(err) => {
             state.transcript.push(
                 CellKind::ResultDanger,
-                &format!("Could not list saved sessions: {}", shown(&err)),
+                &format!("{UNLISTED}{}", shown(&err)),
             );
             state.transcript.scroll_to_bottom();
         }
@@ -794,6 +886,16 @@ fn renames(key: &KeyEvent) -> bool {
     key_from_event(*key, true, true) == Some(Key::Retry)
 }
 
+fn leave_for_new_session(state: &mut UiState) -> Vec<Effect> {
+    if state.share.viewer().is_some() {
+        return vec![Effect::NewSession, Effect::Redraw];
+    }
+    state.start = Start::Settled;
+    state.transcript.push(CellKind::ResultDim, NEW_SESSION);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
 fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
     match step {
         Step::None => Vec::new(),
@@ -809,6 +911,9 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
         }
         Step::Close => {
             state.resume_picker = None;
+            if state.start.choosing() {
+                return leave_for_new_session(state);
+            }
             state.close_segment();
             state.transcript.push(CellKind::ResultDim, DISMISSED);
             state.transcript.scroll_to_bottom();
@@ -824,6 +929,9 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
             let session_title = session_title(entry);
             let untitled = entry.untitled();
             state.close_segment();
+            if state.start.choosing() {
+                state.start = Start::Choosing(None);
+            }
             if state.is_generating() {
                 return super::hold_confirmed_resume(
                     state,
@@ -870,6 +978,7 @@ pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         .filter(|picker| picker.renaming.is_none())
         .and_then(|picker| picker.sessions.get(picker.sel))
         .and_then(|entry| super::attach::row_holder(state, &entry.session_id));
+    let rows = visible_rows(state);
     let Some(picker) = &mut state.resume_picker else {
         return Vec::new();
     };
@@ -878,16 +987,17 @@ pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         return vec![Effect::Redraw];
     }
     let step = picker.key(key);
-    picker.scroll_into_view(list_rows(state.height as usize));
+    picker.scroll_into_view(rows);
     apply_step(state, step)
 }
 
 pub fn paste(state: &mut UiState, text: &str) -> Vec<Effect> {
+    let rows = visible_rows(state);
     let Some(picker) = &mut state.resume_picker else {
         return Vec::new();
     };
     let step = picker.paste(text);
-    picker.scroll_into_view(list_rows(state.height as usize));
+    picker.scroll_into_view(rows);
     apply_step(state, step)
 }
 
@@ -906,13 +1016,18 @@ fn say(state: &mut UiState, text: &str) -> Vec<Effect> {
 pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
     let list = match parse(json) {
         Ok(list) => list,
+        Err(err) if state.start.choosing() => return unlisted(state, &err),
         Err(err) => return say(state, &format!("listSessions failed: {err}")),
     };
     let now = now_ns();
     if let Some(picker) = &mut state.resume_picker {
         picker.apply_sessions(list, now);
     } else {
-        state.resume_picker = Some(Picker::with_query(list, arg.trim().to_string(), now));
+        let failed = state.start.failure().and_then(|f| f.session_id.clone());
+        let mut picker = Picker::with_query(list, arg.trim().to_string(), now);
+        picker.select(failed.as_deref());
+        picker.scroll_into_view(visible_rows(state));
+        state.resume_picker = Some(picker);
     }
     let mut fx = vec![Effect::Redraw];
     fx.extend(super::attach::probe_list(state));
@@ -976,6 +1091,7 @@ pub fn note_dropped(state: &mut UiState, dropped: Vec<super::Queued>) {
 
 pub fn reset(state: &mut UiState, untitled: bool) -> Vec<super::Queued> {
     let dropped = std::mem::take(&mut state.queued);
+    state.start = Start::Settled;
     state.pending_resume = None;
     state.pending_skill_changes.clear();
     state.transcript.clear();

@@ -1,0 +1,425 @@
+mod common;
+
+use std::path::Path;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::attach;
+use metacodes_tui::app::gate::Timing;
+use metacodes_tui::app::run::RunOptions;
+use metacodes_tui::app::run::prepare_state;
+use metacodes_tui::app::settings::CliPermissions;
+use metacodes_tui::app::startup::SuggestionGit;
+use metacodes_tui::kernel::OpenTarget;
+use metacodes_tui::kernel::event::SavedBlock;
+use metacodes_tui::kernel::event::SavedMessage;
+use metacodes_tui::kernel::fake_share::Bound;
+use metacodes_tui::kernel::fake_share::Disk;
+use metacodes_tui::kernel::share::OpenRefusal;
+
+const FIRST: &str = "aaaa00000000000000000001";
+const SECOND: &str = "bbbb00000000000000000002";
+const LIST: &str = "Resume a session";
+const TOO_LARGE: &str = "CoreError: core error: TranscriptTooLarge";
+const TOO_LARGE_SAID: &str = "it is larger than metacodes can load (16 MiB per message, 128 MiB in all) (CoreError: core error: TranscriptTooLarge)";
+
+const REASONS: [(&str, &str); 7] = [
+    (
+        "CoreError: core error: SyntaxError",
+        "its saved file is damaged",
+    ),
+    (
+        "CoreError: core error: InvalidTranscript",
+        "its saved file is damaged",
+    ),
+    (
+        TOO_LARGE,
+        "it is larger than metacodes can load (16 MiB per message, 128 MiB in all)",
+    ),
+    (
+        "CoreError: core error: AccessDenied",
+        "its saved files could not be opened; check that you may read and write them",
+    ),
+    (
+        "InvalidArgument: session_not_found",
+        "its saved file was not found",
+    ),
+    (
+        "UnsupportedTranscriptFormat: saved session uses format_version 2",
+        "it was saved by a newer version; update metacodes to open it",
+    ),
+    (
+        "CoreError: core error: SessionLockFailed",
+        "CoreError: core error: SessionLockFailed",
+    ),
+];
+
+fn press(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn types(d: &mut Driver, text: &str) {
+    for c in text.chars() {
+        press(d, KeyCode::Char(c));
+    }
+}
+
+fn send(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    press(d, KeyCode::Enter);
+}
+
+fn flat(d: &Driver) -> String {
+    d.rows()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[track_caller]
+fn shows(d: &Driver, text: &str) {
+    assert!(
+        flat(d).contains(text),
+        "{text:?} not in\n{}",
+        d.rows().join("\n")
+    );
+}
+
+#[track_caller]
+fn hides(d: &Driver, text: &str) {
+    assert!(
+        !flat(d).contains(text),
+        "{text:?} in\n{}",
+        d.rows().join("\n")
+    );
+}
+
+fn said(role: &str, text: &str) -> SavedMessage {
+    SavedMessage {
+        role: role.into(),
+        origin: "participant".into(),
+        blocks: vec![SavedBlock {
+            kind: "text".into(),
+            text: text.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn conversation(of: &str) -> Vec<SavedMessage> {
+    vec![
+        said("user", &format!("{of} question")),
+        said("assistant", &format!("{of} answer")),
+    ]
+}
+
+fn driver(sharing: bool, titles: [&str; 2]) -> Driver {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    d.kernel.share.on = sharing;
+    d.state.share.on = sharing;
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": FIRST, "title": titles[0], "auto_title": titles[0], "message_count": 2, "last_modified_ns": 5},
+                {"session_id": SECOND, "title": titles[1], "auto_title": titles[1], "message_count": 2, "last_modified_ns": 4},
+            ]
+        })
+        .to_string(),
+    );
+    for (id, name) in [(FIRST, "first"), (SECOND, "second")] {
+        d.kernel
+            .share
+            .disk
+            .insert(id.into(), Disk::new(conversation(name)));
+        d.kernel
+            .saved_sessions
+            .insert(id.into(), conversation(name));
+    }
+    d
+}
+
+fn options() -> RunOptions {
+    RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: true,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+        first_choice_allowed: false,
+        recovered: None,
+    }
+}
+
+fn started_with_the_list(sharing: bool) -> Driver {
+    let mut d = driver(sharing, ["first work", "second work"]);
+    d.kernel.open_resume_picker = true;
+    let mut state = prepare_state(
+        &mut d.kernel,
+        &options(),
+        100,
+        30,
+        &mut SuggestionGit::off(),
+    );
+    state.debug_keys = true;
+    state.answer_timing = Timing::IMMEDIATE;
+    state.share.on = sharing;
+    d.state = state;
+    d
+}
+
+fn fails_to_open(d: &mut Driver, why: &str) {
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Failed(why.into()));
+}
+
+fn named_at_startup(d: &mut Driver) {
+    d.kernel.share.bound = Bound::None {
+        viewing: FIRST.into(),
+    };
+    d.kernel.resume_id = Some(FIRST.into());
+    let fx = attach::start_up(
+        &mut d.state,
+        OpenTarget {
+            id: FIRST.into(),
+            line: "/resume first work".into(),
+            title: Some("first work".into()),
+            untitled: false,
+        },
+    );
+    d.apply_effects(fx);
+    d.drain();
+}
+
+#[track_caller]
+fn only_a_chosen_new_session_takes_messages(d: &mut Driver) {
+    assert!(d.state.resume_picker.is_some(), "{}", flat(d));
+    shows(d, LIST);
+    types(d, "hello");
+    press(d, KeyCode::Enter);
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    assert!(d.state.resume_picker.is_some(), "{}", flat(d));
+    press(d, KeyCode::Esc);
+    shows(d, LIST);
+    press(d, KeyCode::Esc);
+    hides(d, LIST);
+    shows(d, "Started a new session.");
+    assert_eq!(d.kernel.resume_id, None);
+    send(d, "a fresh start");
+    assert_eq!(d.kernel.inputs, vec!["a fresh start".to_string()]);
+    assert_eq!(d.kernel.share.misuse, Vec::<String>::new());
+}
+
+#[test]
+fn a_session_chosen_at_startup_that_does_not_open_brings_the_list_back_with_the_reason() {
+    let mut d = started_with_the_list(true);
+    fails_to_open(&mut d, TOO_LARGE);
+    press(&mut d, KeyCode::Enter);
+    shows(
+        &d,
+        &format!("Could not open 'first work': {TOO_LARGE_SAID}."),
+    );
+    shows(
+        &d,
+        "Press enter to open the selected session, or esc to start a new one.",
+    );
+    only_a_chosen_new_session_takes_messages(&mut d);
+
+    let mut d = started_with_the_list(false);
+    d.kernel.saved_sessions.clear();
+    press(&mut d, KeyCode::Enter);
+    shows(
+        &d,
+        "Could not open 'first work': its saved file was not found (InvalidArgument: session_not_found).",
+    );
+    only_a_chosen_new_session_takes_messages(&mut d);
+}
+
+#[test]
+fn a_session_named_at_startup_that_does_not_open_leads_to_the_list_with_the_reason() {
+    for missing in [false, true] {
+        let mut d = driver(true, ["first work", "second work"]);
+        if missing {
+            d.kernel.share.disk.remove(FIRST);
+        } else {
+            fails_to_open(&mut d, TOO_LARGE);
+        }
+        named_at_startup(&mut d);
+        shows(&d, "Could not open 'first work': ");
+        if missing {
+            shows(&d, "its saved file was not found (session_not_found).");
+        } else {
+            shows(&d, TOO_LARGE_SAID);
+        }
+        only_a_chosen_new_session_takes_messages(&mut d);
+    }
+}
+
+#[test]
+fn another_session_can_be_chosen_after_one_did_not_open() {
+    for named in [false, true] {
+        let mut d = if named {
+            let mut d = driver(true, ["first work", "second work"]);
+            fails_to_open(&mut d, TOO_LARGE);
+            named_at_startup(&mut d);
+            d
+        } else {
+            let mut d = started_with_the_list(true);
+            fails_to_open(&mut d, TOO_LARGE);
+            press(&mut d, KeyCode::Enter);
+            d
+        };
+        let picker = d.state.resume_picker.as_ref().expect("the list");
+        assert_eq!(picker.sessions[picker.sel].session_id, FIRST);
+        press(&mut d, KeyCode::Down);
+        shows(&d, "Could not open 'first work': ");
+        fails_to_open(&mut d, "CoreError: core error: SyntaxError");
+        press(&mut d, KeyCode::Enter);
+        shows(
+            &d,
+            "Could not open 'second work': its saved file is damaged",
+        );
+        hides(&d, "Could not open 'first work'");
+        let picker = d.state.resume_picker.as_ref().expect("the list");
+        assert_eq!(picker.sessions[picker.sel].session_id, SECOND);
+        press(&mut d, KeyCode::Enter);
+        hides(&d, LIST);
+        shows(&d, "second answer");
+        send(&mut d, "go on");
+        assert_eq!(d.kernel.inputs, vec!["go on".to_string()]);
+        assert_eq!(d.kernel.resume_id.as_deref(), Some(SECOND));
+        assert_eq!(d.kernel.share.misuse, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn esc_while_a_session_from_the_startup_list_opens_goes_back_to_the_list() {
+    let mut d = started_with_the_list(true);
+    d.kernel.share.hold_jobs = true;
+    press(&mut d, KeyCode::Enter);
+    hides(&d, LIST);
+    press(&mut d, KeyCode::Esc);
+    shows(&d, LIST);
+    d.kernel.share.hold_jobs = false;
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    assert_eq!(d.kernel.still_open(), 0);
+    only_a_chosen_new_session_takes_messages(&mut d);
+}
+
+#[test]
+fn a_message_sent_while_the_startup_session_opens_waits_in_the_prompt_when_it_does_not_open() {
+    let mut d = driver(true, ["first work", "second work"]);
+    d.kernel.share.hold_jobs = true;
+    named_at_startup(&mut d);
+    send(&mut d, "for the first work");
+    fails_to_open(&mut d, TOO_LARGE);
+    d.kernel.share.hold_jobs = false;
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    shows(&d, LIST);
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    press(&mut d, KeyCode::Esc);
+    assert_eq!(d.state.composer.text(), "for the first work");
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+}
+
+#[test]
+fn a_resume_that_fails_during_a_session_says_so_and_the_session_goes_on() {
+    for (engine, told) in REASONS {
+        let mut d = driver(true, ["first work", "second work"]);
+        d.kernel.resume_id = Some(SECOND.into());
+        d.kernel.history = conversation("second");
+        metacodes_tui::app::replay(&mut d.state, &conversation("second"));
+        send(&mut d, "/resume");
+        fails_to_open(&mut d, engine);
+        press(&mut d, KeyCode::Enter);
+        assert!(d.state.resume_picker.is_none(), "{engine}");
+        shows(&d, &format!("Could not open 'first work': {told}"));
+        shows(&d, engine);
+        shows(&d, "You are still in the session you had open.");
+        shows(&d, "second answer");
+        send(&mut d, "go on");
+        assert_eq!(d.kernel.inputs, vec!["go on".to_string()]);
+        assert_eq!(d.kernel.resume_id.as_deref(), Some(SECOND));
+        assert_eq!(d.kernel.share.misuse, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn titles_and_reasons_are_cleaned_before_they_are_shown() {
+    let title = "bad\u{1b}]0;pwn\u{7}\u{1b}[31m\u{202e}title";
+    let engine = "CoreError: \u{1b}]0;pwn\u{7}\u{9b}2J/work/\u{202e}dir";
+    for at_startup in [false, true] {
+        let mut d = driver(true, [title, "second work"]);
+        if at_startup {
+            fails_to_open(&mut d, engine);
+            named_at_startup(&mut d);
+            shows(&d, "Could not open 'first work': CoreError: ");
+        } else {
+            send(&mut d, "/resume");
+            fails_to_open(&mut d, engine);
+            press(&mut d, KeyCode::Enter);
+            shows(&d, "Could not open 'badtitle': CoreError: ");
+        }
+        shows(&d, "/work/dir");
+        let shown = d.rows().join("\n");
+        for raw in ['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}'] {
+            assert!(!shown.contains(raw), "{raw:?} in {shown:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_list_keeps_the_failed_session_and_the_reason_on_a_small_screen() {
+    let mut d = driver(true, ["first work", "second work"]);
+    let sessions: Vec<_> = (0..40)
+        .map(|n| {
+            let id = if n == 30 {
+                FIRST.to_string()
+            } else {
+                format!("cccc{n:020x}")
+            };
+            serde_json::json!({"session_id": id, "title": format!("work {n}"), "message_count": 2, "last_modified_ns": 100 - n})
+        })
+        .collect();
+    d.kernel.sessions_json =
+        Some(serde_json::json!({"project_dir": "/p", "sessions": sessions}).to_string());
+    d.state.width = 60;
+    d.state.height = 20;
+    fails_to_open(&mut d, TOO_LARGE);
+    named_at_startup(&mut d);
+    shows(&d, "Could not open 'first work': ");
+    shows(&d, "or esc to start a new one.");
+    let rows = d.rows();
+    assert!(
+        rows.iter().any(|r| r.contains("❯ work 30")),
+        "{}",
+        rows.join("\n")
+    );
+    for _ in 0..9 {
+        press(&mut d, KeyCode::Down);
+    }
+    let rows = d.rows();
+    assert!(
+        rows.iter().any(|r| r.contains("❯ work 39")),
+        "{}",
+        rows.join("\n")
+    );
+}

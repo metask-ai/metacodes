@@ -35,6 +35,7 @@ use super::protections::ReopenSteps;
 use super::protections::RunJournal;
 use super::protections::RunSource;
 use super::protections::StallGate;
+use crate::app::load_failure::FailedStart;
 use sharing::SyncGate;
 
 mod sharing;
@@ -364,6 +365,7 @@ pub struct RealConfig {
     pub announce_resume: bool,
     pub open_resume_picker: bool,
     pub view_when_held: bool,
+    pub pick_when_refused: bool,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub cost_budget_usd: Option<f64>,
@@ -421,6 +423,7 @@ impl RealConfig {
             announce_resume: false,
             open_resume_picker: false,
             view_when_held: false,
+            pick_when_refused: false,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             cost_budget_usd: None,
@@ -916,6 +919,7 @@ pub struct RealKernel {
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
     announced_resume_label: Option<String>,
+    failed_start: Option<FailedStart>,
     host: sharing::Host,
 }
 
@@ -989,12 +993,27 @@ impl RealKernel {
             problems: super::ConfigProblems::default(),
             start_input: None,
             announced_resume_label: None,
+            failed_start: None,
             host: sharing::Host::default(),
         };
         let resolved = if kernel.config.resume_latest {
             Some(kernel.resolve_session("", true, false)?)
         } else if let Some(query) = kernel.config.resume_session_id.take() {
-            Some(kernel.resolve_session(&query, false, false)?)
+            match kernel.resolve_session(&query, false, false) {
+                Ok(entry) => Some(entry),
+                Err(err) if kernel.config.pick_when_refused => {
+                    kernel.failed_start = Some(FailedStart::Unresolved {
+                        query,
+                        detail: if err.detail.is_empty() {
+                            err.to_string()
+                        } else {
+                            err.detail
+                        },
+                    });
+                    None
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
@@ -1057,7 +1076,7 @@ impl RealKernel {
                 preset: chosen.preset,
             });
         }
-        let resume = kernel.config.resume_session_id.clone();
+        let mut resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
@@ -1073,6 +1092,29 @@ impl RealKernel {
             Some(id) => kernel.explain_refusal(id, err),
             None => err,
         });
+        let refused = match (&created, &resume, &resume_label) {
+            (Err(err), Some(id), Some(label)) if kernel.config.pick_when_refused => {
+                Some(FailedStart::NotOpened {
+                    id: id.clone(),
+                    label: label.clone(),
+                    detail: err.detail.clone(),
+                    status_line: err.to_string(),
+                })
+            }
+            _ => None,
+        };
+        let replaced =
+            refused.and_then(|failed| Some((failed, kernel.create_session(None, None).ok()?)));
+        let created = match replaced {
+            Some((failed, empty)) => {
+                kernel.failed_start = Some(failed);
+                kernel.persisted = false;
+                kernel.config.resume_session_id = None;
+                resume = None;
+                Ok(empty)
+            }
+            None => created,
+        };
         (kernel.session, kernel.journal) = created.map_err(|err| match &resume_label {
             Some(label) => KernelError {
                 status: err.status,
@@ -3068,6 +3110,10 @@ impl Kernel for RealKernel {
 
     fn wants_resume_picker(&self) -> bool {
         self.config.open_resume_picker
+    }
+
+    fn failed_start(&self) -> Option<FailedStart> {
+        self.failed_start.clone()
     }
 
     fn poll_events(&mut self) -> Result<(), String> {

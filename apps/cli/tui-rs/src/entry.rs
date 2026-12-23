@@ -462,7 +462,8 @@ fn run_fake(args: Args, handoff: LaunchHandoff) -> i32 {
                 std::thread::sleep(wait);
             }
             let mut kernel = FakeKernel::new(script, pace, sink);
-            kernel.open_resume_picker = matches!(args.resume, Some(ResumeArg::Latest));
+            kernel.open_resume_picker =
+                matches!(args.resume, Some(ResumeArg::Latest)) && has_full_screen();
             Ok(kernel)
         },
     ) {
@@ -474,9 +475,19 @@ fn run_fake(args: Args, handoff: LaunchHandoff) -> i32 {
     }
 }
 
+fn has_full_screen() -> bool {
+    crate::app::lines::draws_tui(
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        std::env::var("TERM").ok().as_deref(),
+    )
+}
+
+fn refuses_resume(detail: &str) -> bool {
+    detail.starts_with("error: --resume:") || detail.starts_with("error: cannot resume session ")
+}
+
 pub fn start_refusal(detail: &str) -> (String, i32) {
-    if detail.starts_with("error: --resume:") || detail.starts_with("error: cannot resume session ")
-    {
+    if refuses_resume(detail) {
         (format!("{detail}\n"), EXIT_FAILURE)
     } else {
         (format!("error: {detail}\n"), EXIT_USAGE)
@@ -578,10 +589,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     config.bypass_disabled = places.bypass_disabled();
     config.auto_disabled = places.auto_disabled();
     config.startup_notices = startup.notices;
-    let interactive_tty = crate::app::lines::draws_tui(
-        std::io::IsTerminal::is_terminal(&std::io::stdin()),
-        std::env::var("TERM").ok().as_deref(),
-    );
+    let interactive_tty = has_full_screen();
     match args.resume {
         Some(ResumeArg::Latest) if interactive_tty => {
             config.open_resume_picker = true;
@@ -593,6 +601,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
             config.resume_session_id = Some(query);
             config.announce_resume = !interactive_tty;
             config.view_when_held = interactive_tty;
+            config.pick_when_refused = interactive_tty;
         }
         None => {}
     }
@@ -646,7 +655,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     );
     match result {
         Ok(()) => EXIT_OK,
-        Err(err) if refused.get() => {
+        Err(err) if refused.get() || refuses_resume(&err.to_string()) => {
             let (line, code) = start_refusal(&err.to_string());
             write_stderr(&line);
             code

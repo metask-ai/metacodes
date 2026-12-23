@@ -1277,7 +1277,9 @@ removable by running uninstall again), and 2 means a usage error.
   has no full-screen terminal); without a full-screen terminal it prints
   `Resuming: <display_label>` to stderr in both cases, and a query the engine
   refuses exits 1 with the engine's single `error: --resume: ...` line, as the
-  CLI does. `metacodes-tui` exits 2
+  CLI does; on a full-screen terminal it opens the picker with the reason
+  ([when a session does not open](#when-a-session-does-not-open)).
+  `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
@@ -1474,6 +1476,29 @@ a run or compact is in progress.`, a session another application has open says
 `In use in <app>. Continue here first.`, and one written in a newer transcript
 format gets its own one-line hint. A session in a newer format is marked
 `[v<N> read-only]` and `Enter` only says to upgrade.
+
+#### When a session does not open
+
+`metacodes-tui` never sends a message to another session than the one on
+screen, and starts a new one only when the user chooses to:
+
+- **At startup**, with `--resume <title>` or a session chosen in the picker, the
+  picker comes back with `Could not open '<title>': <reason>` above the list and
+  the failed session selected. `Enter` opens the selected session (or tries the
+  same one again) and `Esc` starts a new session, which is then said in the
+  transcript. A title that matches no session, or several, opens the picker the
+  same way, filtered by that title when anything matches. `Esc` while a session
+  chosen in this picker is still being opened goes back to the picker.
+- **During a session**, `/resume` leaves the open session as it was and says
+  `Could not open '<title>': <reason>. You are still in the session you had open.`
+- **Without a full-screen terminal** the command prints
+  `error: cannot resume session '<title>': <reason>` and exits 1; its input is
+  not read.
+
+The reason says what is wrong (the saved file is damaged, larger than metacodes
+can load, not found, not readable, or written by a newer version) and keeps the
+engine's own words in parentheses; any other reason is shown as the engine gives
+it. A session that is in use elsewhere is opened read-only instead, as below.
 
 A saved session can be open in several terminals and applications of one
 computer, and only one of them can change it at a time. In `metacodes-tui`:

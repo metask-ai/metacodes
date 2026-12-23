@@ -425,6 +425,7 @@ pub struct FakeKernel {
     pub resume_id: Option<String>,
     pub resume_hint_target: Option<String>,
     pub open_resume_picker: bool,
+    pub failed_start: Option<crate::app::load_failure::FailedStart>,
     pub rename_error: Option<String>,
     pub poll_events_calls: usize,
     pub pending_poll_events: std::collections::VecDeque<CoreEvent>,
@@ -544,6 +545,7 @@ impl FakeKernel {
             resume_id: None,
             resume_hint_target: None,
             open_resume_picker: false,
+            failed_start: None,
             rename_error: None,
             poll_events_calls: 0,
             pending_poll_events: std::collections::VecDeque::new(),
@@ -1001,6 +1003,10 @@ impl Kernel for FakeKernel {
 
     fn wants_resume_picker(&self) -> bool {
         self.open_resume_picker
+    }
+
+    fn failed_start(&self) -> Option<crate::app::load_failure::FailedStart> {
+        self.failed_start.clone()
     }
 
     fn poll_events(&mut self) -> Result<(), String> {

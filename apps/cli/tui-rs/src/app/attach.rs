@@ -13,6 +13,7 @@ use super::Event;
 use super::UiState;
 use super::gate;
 use super::goal;
+use super::load_failure::Start;
 use super::sessions;
 use super::share_text as text;
 use super::share_text::App;
@@ -1036,6 +1037,7 @@ pub fn open(state: &mut UiState, target: OpenTarget) -> Vec<Effect> {
 pub fn start_up(state: &mut UiState, target: OpenTarget) -> Vec<Effect> {
     let viewer = Viewer::of(target.clone(), Came::Opened, state.clock);
     state.share.become_viewer(viewer);
+    state.start = Start::Opening;
     state.share.kept_notices = state
         .transcript
         .cells()
@@ -1132,19 +1134,11 @@ fn not_opened(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<Effect
         .filter(|v| v.target.id == target.id)
     {
         viewer.load_failed = Some(why.to_string());
-        return vec![Effect::Redraw];
+        if state.start == Start::Settled {
+            return vec![Effect::Redraw];
+        }
     }
-    unqueue(state);
-    say(
-        state,
-        CellKind::CommandResult,
-        &format!(
-            "load failed: {} (session state unchanged)",
-            sessions::shown(why)
-        ),
-    );
-    state.transcript.scroll_to_bottom();
-    vec![Effect::Redraw]
+    sessions::not_opened(state, &target.id, &target.line, why)
 }
 
 const NOT_FOUND: &str = "session_not_found";
@@ -1946,6 +1940,10 @@ fn cancel_opening(state: &mut UiState) -> Vec<Effect> {
         }
     }
     unqueue(state);
+    if state.start.choosing() {
+        fx.extend(sessions::choose_again());
+        return fx;
+    }
     if let Some(viewer) = state.share.viewer_mut() {
         if viewer.shown.is_none() && viewer.load_failed.is_none() {
             fx.push(Effect::NewSession);
@@ -2500,7 +2498,7 @@ fn list_ids(state: &UiState) -> Vec<String> {
     let Some(picker) = &state.resume_picker else {
         return Vec::new();
     };
-    let visible = sessions::list_rows(state.height as usize);
+    let visible = sessions::visible_rows(state);
     picker
         .sessions
         .iter()
