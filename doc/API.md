@@ -2776,7 +2776,15 @@ A stop identifier metacodes does not recognize counts as a finished answer, with
 one exception: when a tool call of that response has arguments that are not valid
 JSON, no tool runs and the turn ends with `api_error` and `code`
 `malformed_tool_call`. After a recognized normal stop such arguments are repaired
-and the call runs. A Chat Completions endpoint that finishes with
+and the call runs.
+
+DeepSeek sometimes writes a tool call into its reasoning and sends neither a tool
+call nor text. When the call is complete and names a tool offered in that request,
+it runs like any other call, permission checks included. When it is not, the
+model is asked to send it again; the fourth such reply in a row ends the turn
+with `api_error` and `code` `malformed_tool_call`.
+
+A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
 reports a failure of its own, and `code` is that word. The first is retried like
 an overloaded service. The others are sent again only where a Run may repeat any
