@@ -897,7 +897,7 @@ test "a session the transcript loader could not read back is refused and nothing
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
-    const big = try testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    const big = try testing.allocator.alloc(u8, 128 * 1024 * 1024);
     defer testing.allocator.free(big);
     @memset(big, 'a');
     const bytes = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{s}\"}}}}\n", .{big});

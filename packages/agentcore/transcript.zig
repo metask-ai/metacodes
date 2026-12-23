@@ -119,7 +119,7 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         error.SessionFileTooLarge => importRefused(failure, "the session file is larger than 256 MiB", "file_too_large", request),
         error.InvalidSession => importRefused(failure, "the file is not a session this source writes", "not_a_session", request),
         error.EmptySession => importRefused(failure, "the session holds no messages", "empty_session", request),
-        error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (16 MiB per message, 128 MiB in all)", "session_too_large", request),
+        error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (128 MiB)", "session_too_large", request),
         error.UnsupportedTranscriptFormat => unsupportedImportRefused(arena, failure, request),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
@@ -1044,7 +1044,7 @@ fn writeExtraMembers(out: *Writer, arena: std.mem.Allocator, raw_members: []cons
         if (next_type == .object_end) break;
         if (next_type != .string) return;
         const key_start = scanner.cursor;
-        const key_tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return;
+        const key_tok = scanner.nextAllocMax(arena, .alloc_if_needed, wrapped.len) catch return;
         const key_end = scanner.cursor;
         const key_raw = std.mem.trim(u8, wrapped[key_start..key_end], " \t\r\n");
         const key_str: []const u8 = switch (key_tok) {

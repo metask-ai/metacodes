@@ -4263,7 +4263,7 @@ symlink, which is never followed) return `CORE_ERROR`
 `saved_session_id`. It is refused, storing nothing, as `invalid_source`,
 `invalid_path` (not absolute), `file_not_readable`, `file_too_large` (over
 256 MiB), `not_a_session`, `empty_session` or `session_too_large` (more than a
-saved session can hold, 16 MiB per message and 128 MiB in all), each with
+saved session can hold, 128 MiB), each with
 `source` and `path`.
 
 The source `metacodes` restores a session MetaCodes itself saved: `path` is a
