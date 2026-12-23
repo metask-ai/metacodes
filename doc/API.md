@@ -244,7 +244,8 @@ kept in memory: conclusions closed before a restart are in TinyKG only.
   `TaskNotVerified`, and the task stays open, until exactly that command has run
   through `Bash` in this session, in an earlier turn and after the last observed
   file change, and exited 0. The last run of a command decides. A background run
-  counts once `BashOutput` reports that it exited.
+  counts once `BashOutput` reports that it exited. Files written by running a
+  task's verification command, such as build output, do not void other runs.
 - A command that hides its exit code (an unquoted `;`, `|`, `||`, `&` or line
   break) or only prints text is refused when the verification is set.
 - A persistent `kg-*` task stores the criteria, the command and its output with

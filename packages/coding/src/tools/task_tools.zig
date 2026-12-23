@@ -315,7 +315,12 @@ fn verificationArgument(ctx: *const ToolContext, allocator: std.mem.Allocator, a
         common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{task_verification.explain(err)});
         return err;
     }) orelse return null;
-    if (verificationMode(ctx) != .unavailable) return verification;
+    if (verificationMode(ctx) != .unavailable) {
+        errdefer verification.deinit();
+        const store = try requireStore(ctx);
+        try store.verification_runs.declareCheck(store.allocator, verification.value.command);
+        return verification;
+    }
     verification.deinit();
     common.setErrorDetail(ctx.error_detail, ctx.allocator, "a verification needs Bash to run its command, and Bash is not available here. Leave verification out", .{});
     return error.VerificationUnavailable;
@@ -376,7 +381,9 @@ fn requirePassedVerification(ctx: *const ToolContext, id: []const u8, task_text:
     };
     errdefer verification.deinit();
     const command = verification.value.command;
-    const state = ctx.tasks.?.verification_runs.latest(command) orelse {
+    const store = ctx.tasks.?;
+    try store.verification_runs.declareCheck(store.allocator, command);
+    const state = store.verification_runs.latest(command) orelse {
         common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: its verification has not run in this session since the last file change. Run exactly this command with Bash, then complete the task in a later turn: {s}\nIf this is no longer the right check, replace it with TaskUpdate(verification) first", .{ id, command });
         return error.TaskNotVerified;
     };

@@ -2,6 +2,7 @@ const std = @import("std");
 const tool_exec = @import("tool_exec.zig");
 const verification_progress = @import("verification_progress.zig");
 const util_json = @import("metacodes-base").util.json;
+const file_change = @import("metacodes-guard").core.file_change;
 
 pub const MAX_COMMAND_BYTES = 4096;
 const LINE_PREFIX = "[verification] ";
@@ -116,6 +117,7 @@ pub const RunState = union(enum) {
 
 pub const RunLedger = struct {
     runs: std.ArrayList(Run) = .empty,
+    checks: std.StringHashMapUnmanaged(void) = .empty,
 
     const Run = struct {
         command: []const u8,
@@ -130,6 +132,16 @@ pub const RunLedger = struct {
     pub fn deinit(self: *RunLedger, gpa: std.mem.Allocator) void {
         self.forgetAll(gpa);
         self.runs.deinit(gpa);
+        var commands = self.checks.keyIterator();
+        while (commands.next()) |command| gpa.free(command.*);
+        self.checks.deinit(gpa);
+    }
+
+    pub fn declareCheck(self: *RunLedger, gpa: std.mem.Allocator, command: []const u8) error{OutOfMemory}!void {
+        if (self.checks.contains(command)) return;
+        const owned = try gpa.dupe(u8, command);
+        errdefer gpa.free(owned);
+        try self.checks.put(gpa, owned, {});
     }
 
     pub fn latest(self: *const RunLedger, command: []const u8) ?RunState {
@@ -138,12 +150,18 @@ pub const RunLedger = struct {
     }
 
     pub fn observeTurn(self: *RunLedger, gpa: std.mem.Allocator, slots: []const tool_exec.Slot) void {
-        var changing_slots: usize = 0;
-        for (slots) |slot| changing_slots += @intFromBool(changedFiles(slot));
-        if (changing_slots > 0) self.forgetAll(gpa);
-        for (slots) |slot| {
-            const changed_by_others = changing_slots > @intFromBool(changedFiles(slot));
-            if (changed_by_others or slot.decision != .run or slot.pending) continue;
+        var edits: usize = 0;
+        var editor: ?usize = null;
+        for (slots, 0..) |slot, index| {
+            if (!self.editsWork(gpa, slot)) continue;
+            edits += 1;
+            editor = index;
+        }
+        if (edits > 0) self.forgetAll(gpa);
+        if (edits > 1) return;
+        for (slots, 0..) |slot, index| {
+            const edited_by_another = if (editor) |editing| editing != index else false;
+            if (edited_by_another or slot.decision != .run or slot.pending) continue;
             if (std.mem.eql(u8, slot.name, "Bash")) {
                 self.observeCommand(gpa, slot);
             } else if (std.mem.eql(u8, slot.name, "BashOutput")) {
@@ -152,11 +170,25 @@ pub const RunLedger = struct {
         }
     }
 
+    fn editsWork(self: *const RunLedger, gpa: std.mem.Allocator, slot: tool_exec.Slot) bool {
+        return changedFiles(slot) and !self.runsCheck(gpa, slot);
+    }
+
+    fn runsCheck(self: *const RunLedger, gpa: std.mem.Allocator, slot: tool_exec.Slot) bool {
+        if (std.mem.eql(u8, slot.name, "BashOutput")) {
+            const job_id = util_json.topLevelStringField(slot.content orelse return false, "job_id") orelse return false;
+            const index = self.indexOfJob(job_id) orelse return false;
+            return self.checks.contains(self.runs.items[index].command);
+        }
+        if (!std.mem.eql(u8, slot.name, "Bash")) return false;
+        const command = (commandOf(gpa, slot) catch return false) orelse return false;
+        defer gpa.free(command);
+        return self.checks.contains(command);
+    }
+
     fn observeCommand(self: *RunLedger, gpa: std.mem.Allocator, slot: tool_exec.Slot) void {
-        const raw_command = util_json.topLevelStringField(slot.input, "command") orelse return;
-        const unescaped = util_json.unescapeString(raw_command, gpa) catch return self.forgetAll(gpa);
-        defer gpa.free(unescaped);
-        const command = std.mem.trim(u8, unescaped, " \t\r\n");
+        const command = (commandOf(gpa, slot) catch return self.forgetAll(gpa)) orelse return;
+        defer gpa.free(command);
         self.forgetCommand(gpa, command);
         const content = slot.content orelse return;
         const state = runState(gpa, content) catch return orelse return;
@@ -215,6 +247,13 @@ pub const RunLedger = struct {
         self.runs.clearRetainingCapacity();
     }
 };
+
+fn commandOf(gpa: std.mem.Allocator, slot: tool_exec.Slot) !?[]u8 {
+    const raw = util_json.topLevelStringField(slot.input, "command") orelse return null;
+    const unescaped = try util_json.unescapeString(raw, gpa);
+    defer gpa.free(unescaped);
+    return try gpa.dupe(u8, std.mem.trim(u8, unescaped, " \t\r\n"));
+}
 
 fn changedFiles(slot: tool_exec.Slot) bool {
     if (verification_progress.isRealizedMutation(slot.effect, slot.effect_valid)) return true;
@@ -323,6 +362,40 @@ test "the last run of a command decides, and a file change voids earlier runs" {
     try testing.expect(ledger.latest("make test") == null);
     ledger.observeTurn(testing.allocator, &.{ editSlot(), passed });
     try testing.expect(ledger.latest("make test") == null);
+}
+
+test "files written by a declared check void no check, but other changes still do" {
+    const gpa = testing.allocator;
+    const record = [_]file_change.Record{.{
+        .locator = .{ .workspace_path = "build/out.bin" },
+        .kind = .created,
+        .status = .applied,
+        .tool = "Bash",
+        .tool_use_id = "b",
+        .agent_depth = 0,
+        .before_bytes = 0,
+        .after_bytes = 1,
+    }};
+    var build = bashSlot("{\"command\":\"make build\"}", "{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}");
+    build.file_changes = @constCast(&record);
+    var package = bashSlot("{\"command\":\"make package\"}", "{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}");
+    package.file_changes = @constCast(&record);
+    const lint = bashSlot("{\"command\":\"make lint\"}", "{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}");
+
+    var ledger = RunLedger{};
+    defer ledger.deinit(gpa);
+    ledger.observeTurn(gpa, &.{ build, lint, package });
+    try testing.expect(ledger.latest("make lint") == null);
+
+    for ([_][]const u8{ "make build", "make package" }) |command| try ledger.declareCheck(gpa, command);
+    ledger.observeTurn(gpa, &.{ build, lint, package });
+    ledger.observeTurn(gpa, &.{build});
+    for ([_][]const u8{ "make build", "make lint", "make package" }) |command| {
+        try testing.expectEqual(@as(i64, 0), ledger.latest(command).?.exited.code);
+    }
+    ledger.observeTurn(gpa, &.{ build, editSlot() });
+    try testing.expect(ledger.latest("make lint") == null);
+    try testing.expect(ledger.latest("make build") == null);
 }
 
 test "a background run counts once its exit is read, unless a file changed meanwhile" {

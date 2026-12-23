@@ -206,6 +206,20 @@ test "L2 a file change after the verification requires running it again" {
     try expectOpen(&session);
 }
 
+test "L2 files written by one task's check do not void another task's passed check" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    const create_build = Step{ .tool = "TaskCreate", .input = "{\"subject\":\"build\",\"description\":\"d\",\"verification\":{\"criteria\":\"builds\",\"command\":\"date > built.txt && test -s built.txt\"}}" };
+    const build = Step{ .tool = "Bash", .input = "{\"command\":\"date > built.txt && test -s built.txt\"}" };
+    const complete_build = Step{ .tool = "TaskUpdate", .input = "{\"taskId\":\"2\",\"status\":\"completed\"}" };
+    const other_change = Step{ .tool = "Bash", .input = "{\"command\":\"date > notes.txt\"}" };
+    _ = try session.lastResultAfter(null, &.{ try session.write("ready.txt", "x"), CREATE, create_build });
+    try expectContains(try session.lastResultAfter(null, &.{ CHECK, other_change, COMPLETE }), "since the last file change");
+    try expectContains(try session.lastResultAfter(null, &.{ CHECK, build, COMPLETE }), "\"ok\":true");
+    try expectContains(try session.lastResultAfter(null, &.{complete_build}), "\"ok\":true");
+}
+
 test "L2 the model can replace the verification, and only the new command counts" {
     var session: Session = undefined;
     try session.init();
