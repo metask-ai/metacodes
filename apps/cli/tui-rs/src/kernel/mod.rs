@@ -641,7 +641,7 @@ pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
         return path;
     };
     if let Some(rest) = text.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if starts_with_ignore_ascii_case(rest, r"UNC\") {
             return std::path::PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         if rest.as_bytes().get(1) == Some(&b':') {
@@ -649,6 +649,12 @@ pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
         }
     }
     path
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
@@ -776,7 +782,7 @@ fn is_win32_reserved_name(component: &str) -> bool {
         return true;
     }
     for prefix in ["COM", "LPT"] {
-        if stem.len() > prefix.len() && stem[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if stem.len() > prefix.len() && starts_with_ignore_ascii_case(stem, prefix) {
             let suffix = &stem[prefix.len()..];
             if [
                 "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{00B9}", "\u{00B2}",
@@ -831,7 +837,7 @@ fn is_unsupported_verbatim(path: &std::path::Path) -> bool {
         return !plain_win32_components(&rest[3..], 0)
             || rest.encode_utf16().count() > WIN32_MAX_PLAIN_PATH_UNITS;
     }
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+    if starts_with_ignore_ascii_case(rest, r"UNC\") {
         let tail = &rest[4..];
         if tail == "?" || tail.starts_with(r"?\") {
             return true;
