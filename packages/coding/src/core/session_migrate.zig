@@ -15,6 +15,7 @@ const file_lock = @import("metacodes-base").util.file_lock;
 const is_windows = builtin.os.tag == .windows;
 
 pub const MIGRATION_LOCK_NAME = ".migration.lock";
+const MIGRATION_PROBE_NAME = ".migration-probe";
 pub const STATE_FILE_NAME = ".migration-state";
 pub const STAGING_PREFIX = ".migrating-";
 const STATE_SCHEMA = "metacodes-session-migration-v1";
@@ -445,7 +446,28 @@ const MigrationLock = struct {
                 error.LockFailed => error.Unwritable,
             };
         };
+        const writable = canCreateInProjects(allocator, target_sessions_root) catch |err| {
+            pfs.close(fd);
+            return err;
+        };
+        if (!writable) {
+            pfs.close(fd);
+            return error.Unwritable;
+        }
         return .{ .fd = fd };
+    }
+
+    fn canCreateInProjects(allocator: std.mem.Allocator, target_sessions_root: []const u8) error{OutOfMemory}!bool {
+        const projects = try std.fmt.allocPrint(allocator, "{s}/projects", .{target_sessions_root});
+        defer allocator.free(projects);
+        util_fs.mkdirParents(projects) catch return false;
+        const probe_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ projects, MIGRATION_PROBE_NAME }, 0);
+        defer allocator.free(probe_path);
+        const probe = pfs.open(probe_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o600));
+        if (probe < 0) return false;
+        pfs.close(probe);
+        pfs.unlinkPath(probe_path.ptr) catch {};
+        return true;
     }
 
     fn release(self: *MigrationLock) void {
