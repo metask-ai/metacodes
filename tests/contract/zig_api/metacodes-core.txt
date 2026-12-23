@@ -1596,6 +1596,7 @@ metacodes-core.tool_exec.Slot.id: []const u8
 metacodes-core.tool_exec.Slot.input: []const u8
 metacodes-core.tool_exec.Slot.admitted_input: ?[]u8 = null
 metacodes-core.tool_exec.Slot.write_binding: tools_mod.WriteBinding = .none
+metacodes-core.tool_exec.Slot.admitted_root: []const u8 = ""
 metacodes-core.tool_exec.Slot.content: ?[]u8 = null
 metacodes-core.tool_exec.Slot.sealed: tool_result.SealedHandles = .{}
 metacodes-core.tool_exec.Slot.is_error: bool = false
@@ -10533,6 +10534,7 @@ metacodes-core.tools.ToolContext.kg_projects_dir: []const u8 = ""
 metacodes-core.tools.ToolContext.memdir_abs: []const u8 = ""
 metacodes-core.tools.ToolContext.error_detail: ?*?[]const u8 = null
 metacodes-core.tools.ToolContext.write_binding: WriteBinding = .none
+metacodes-core.tools.ToolContext.readmit: ?Readmit = null
 metacodes-core.tools.ToolContext.pending_request: ?*?PendingRequest = null
 metacodes-core.tools.ToolContext.read_state: ?*ReadState = null
 metacodes-core.tools.ToolContext.lsp: ?*@import("service.zig").Service = null
@@ -10622,6 +10624,9 @@ metacodes-core.tools.BoundPath.path: []const u8
 metacodes-core.tools.BoundPath.follow_final_link: bool
 metacodes-core.tools.BoundPath.physical: ?[]const u8
 metacodes-core.tools.BoundPath.dangling_link: bool = false
+metacodes-core.tools.Readmit: struct
+metacodes-core.tools.Readmit.ctx: *anyopaque
+metacodes-core.tools.Readmit.readmitFn: *const fn (ctx: *anyopaque, slot: *anyopaque) error{OutOfMemory}!void
 metacodes-core.tools.ToolDispatcher: struct
 metacodes-core.tools.ToolDispatcher.ctx: *const anyopaque
 metacodes-core.tools.ToolDispatcher.unknown_tool_policy: enum { reject, forward_to_client } = .reject
@@ -11048,6 +11053,7 @@ metacodes-core.tool_context.ToolSetExecutionPolicy.definitions: []const ToolDefi
 metacodes-core.tool_context.ToolSetExecutionPolicy.parent: ?ToolExecutionPolicy = null
 metacodes-core.tool_context.ToolSetExecutionPolicy.executionPolicy: fn executionPolicy(self: *const ToolSetExecutionPolicy) ToolExecutionPolicy
 metacodes-core.tool_context.BoundPath = metacodes-core.tools.BoundPath
+metacodes-core.tool_context.Readmit = metacodes-core.tools.Readmit
 metacodes-core.tool_context.WriteBinding = metacodes-core.tools.WriteBinding
 metacodes-core.tool_context.ToolContext = metacodes-core.tools.ToolContext
 metacodes-core.tool_file_target: file
@@ -11400,6 +11406,7 @@ metacodes-core.permission_rule_spec.PhysicalPath.dangling_link
 metacodes-core.permission_rule_spec.physicalPath: fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.permission_rule_spec.BoundPath = metacodes-core.tools.BoundPath
 metacodes-core.permission_rule_spec.bound_paths: var []const BoundPath = &.{}
+metacodes-core.permission_rule_spec.boundTarget: fn boundTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?PhysicalPath
 metacodes-core.permission_rule_spec.physicalTarget: fn physicalTarget(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!PhysicalPath
 metacodes-core.permission_rule_spec.commandFromArgs: fn commandFromArgs(gpa: std.mem.Allocator, args: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.permission_rule_spec.matchesBashPattern: fn matchesBashPattern(pattern: []const u8, cmd: []const u8) bool

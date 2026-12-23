@@ -8993,7 +8993,11 @@ test "a write later in the same batch as EnterWorktree is checked again and land
     const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true, .host_services = host }, &pc, &backend);
     var slots: [2]tool_exec_mod.Slot = undefined;
-    slots[0] = try admission.admit(.{ .id = "e", .name = "EnterWorktree", .input = "{\"path\":\"checkout\"}" }, a);
+    const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
+    defer a.free(checkout);
+    const enter_input = try std.json.Stringify.valueAlloc(a, .{ .path = checkout }, .{});
+    defer a.free(enter_input);
+    slots[0] = try admission.admit(.{ .id = "e", .name = "EnterWorktree", .input = enter_input }, a);
     defer slots[0].deinit(a);
     slots[1] = try admission.admit(.{ .id = "w", .name = "Write", .input = "{\"file_path\":\"inside.txt\",\"content\":\"inside\"}" }, a);
     defer slots[1].deinit(a);
