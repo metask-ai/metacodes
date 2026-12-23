@@ -2776,6 +2776,36 @@ fn runCounted(
     return result;
 }
 
+const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
+
+fn imageAllowance(image_cap: usize, non_image_bytes: usize) usize {
+    return @min(image_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
+}
+
+fn lastAssistantBytes(conversation: *const Conversation) usize {
+    var index = conversation.messages.items.len;
+    while (index > conversation.activeStart()) {
+        index -= 1;
+        const m = conversation.messages.items[index];
+        if (m.role == .assistant) return messageNonImageBytes(m);
+    }
+    return 0;
+}
+
+fn messageNonImageBytes(m: msg.Message) usize {
+    var total: usize = 0;
+    for (m.blocks) |block| switch (block) {
+        .image => {},
+        .tool_result => |result| if (json_mod.extractImageResult(result.content) == null) {
+            total +|= result.content.len +| result.tool_use_id.len;
+        },
+        .text, .thinking, .unknown => |text| total +|= text.len,
+        .tool_use => |use| total +|= use.input.len +| use.name.len +| use.id.len,
+        .reasoning_item => |item| total +|= item.json.len,
+    };
+    return total;
+}
+
 const TurnDriver = struct {
     conversation: *Conversation,
     provider: provider_mod.Provider,
@@ -2834,6 +2864,16 @@ const TurnDriver = struct {
     cache_detector: *@import("cache_break.zig").CacheBreakDetector,
     context_warning_emitted: *bool,
     compact_summary_reserve_tokens: *usize,
+    last_request_non_image_bytes: usize = 0,
+
+    fn turnImageAllowance(driver: *@This(), items: []const result_projection.Item) usize {
+        var pending: usize = 0;
+        for (items) |item| {
+            if (json_mod.extractImageResult(item.content.*) == null) pending +|= item.content.*.len;
+        }
+        const non_image = driver.last_request_non_image_bytes +| lastAssistantBytes(driver.conversation) +| pending;
+        return imageAllowance(driver.opts.image_request_bytes_cap, non_image +| non_image / 8) -| driver.conversation.nonTrimmableImageBytes();
+    }
 
     fn turnLimit(driver: *@This()) u32 {
         return driver.opts.max_turns +| driver.kg_coverage_borrowed_turns.* +| driver.learning_borrowed_turns.* +| driver.verifier_borrowed_turns.*;
@@ -3593,19 +3633,30 @@ const TurnDriver = struct {
             }
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
-            const image_trim = result_projection.trimDeliveredImageBytes(conversation, opts.image_request_bytes_cap);
-            if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, opts.image_request_bytes_cap });
-            }
-            if (image_trim.remaining_over_cap > 0) {
-                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, opts.image_request_bytes_cap });
-            }
             const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
             var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                 .harnessmm = harnessmm_enabled,
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const image_cap = image_cap: {
+                const est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                defer allocator.free(est.body);
+                driver.last_request_non_image_bytes = est.body.len;
+                break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
+            };
+            const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
+            if (image_trim.reduction.changed()) {
+                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+                freeApiMessages(&api_messages, allocator);
+                api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                    .harnessmm = harnessmm_enabled,
+                    .rsi = opts.rsi,
+                }, history_images);
+            }
+            if (image_trim.remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
+            }
             const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
             if (conversation.signed_replays.stopped(signed_route))
                 try rejected_thinking.withholdSigned(allocator, api_messages.items);
@@ -5479,7 +5530,7 @@ const TurnDriver = struct {
             const suspended_projection_stats = try result_projection.project(allocator, suspended_items, .{
                 .session_root = opts.artifact_root,
                 .budget = toolResultBudget(provider, opts),
-                .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
+                .per_turn_image_bytes = driver.turnImageAllowance(suspended_items),
             });
             if (opts.tool_result_metrics) |metrics| metrics.recordProjection(suspended_projection_stats);
             // result_blocks 这轮不提交(挂起不落 partial user 消息);释放已 append 的(本应为空)。
@@ -5624,7 +5675,7 @@ const TurnDriver = struct {
         const projection_stats = try result_projection.project(allocator, projection_items, .{
             .session_root = opts.artifact_root,
             .budget = toolResultBudget(provider, opts),
-            .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
+            .per_turn_image_bytes = driver.turnImageAllowance(projection_items),
         });
         if (opts.tool_result_metrics) |metrics| metrics.recordProjection(projection_stats);
         if (projection_stats.changed() or projection_stats.budget_exhausted) {

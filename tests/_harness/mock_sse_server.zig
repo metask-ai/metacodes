@@ -682,6 +682,13 @@ pub const MockServer = struct {
                 if (n <= 0) break;
                 total += @intCast(n);
             }
+            var unread = content_length -| (total - he);
+            var discard: [64 * 1024]u8 = undefined;
+            while (unread > 0) {
+                const n = net.recv(conn, discard[0..@min(unread, discard.len)]);
+                if (n <= 0) break;
+                unread -= @intCast(n);
+            }
         }
         return total;
     }

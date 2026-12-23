@@ -24061,6 +24061,96 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), "{\"cwd\":\"relative/dir\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
 }
 
+fn imageReadBodies(comptime count: usize) [2 * count][]const u8 {
+    var bodies: [2 * count][]const u8 = undefined;
+    inline for (0..count) |i| {
+        const n = std.fmt.comptimePrint("{d}", .{i + 1});
+        bodies[2 * i] = teamToolSse("r" ++ n, "Read", "{\\\"file_path\\\":\\\"shot" ++ n ++ ".png\\\"}");
+        bodies[2 * i + 1] = teamTextSse("seen " ++ n);
+    }
+    return bodies;
+}
+
+fn requestContentLength(request: harness.CapturedRequest) !usize {
+    const head_end = std.mem.indexOf(u8, request.raw, "\r\n\r\n") orelse return error.NoHead;
+    var lines = std.mem.splitSequence(u8, request.raw[0..head_end], "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " "), "content-length"))
+            return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10);
+    }
+    return error.NoContentLength;
+}
+
+test "L2 image budget: a Session that reads one 3,145,000-byte screenshot per Run keeps every request under 16 MiB and never runs out of checkpoint budget" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = try transcriptWorkspace(&fixture);
+    const runs = 6;
+    const png = try a.alloc(u8, 3_145_000);
+    defer a.free(png);
+    @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
+    for (0..runs) |i| {
+        @memset(png[8..], @as(u8, 'a') + @as(u8, @intCast(i)));
+        var dir = try std.Io.Dir.cwd().openDir(std.testing.io, root, .{});
+        defer dir.close(std.testing.io);
+        try dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.allocPrint(fixture.arena(), "shot{d}.png", .{i + 1}), .data = png });
+    }
+    const bodies = imageReadBodies(runs);
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &tools;
+    runtime_config.builtin_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer _ = fixture.api.runtime().destroy()(runtime.?, &diagnostic);
+
+    const capabilities = [_]wire.ModelCapabilityV1{modelCapability("vision-test-model", wire.CAPABILITY_SUPPORTED)};
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.allowed_tools = &tools;
+    host_config.allowed_tool_count = tools.len;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.model_capabilities = &capabilities;
+    host_config.model_capability_count = capabilities.len;
+    var config = sessionCreateConfig(&host_config, "vision-test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime.?, &config, &callbacks, &session, &diagnostic));
+
+    for (0..runs) |i| {
+        const result = try runTranscriptTextResult(&fixture, session, i + 1, "look at the next screenshot");
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    }
+    try std.testing.expectEqual(@as(usize, 2 * runs), server.requestCount());
+    var images_on_wire: usize = 0;
+    for (0..2 * runs) |i| {
+        const request = server.requestAt(i).?;
+        try std.testing.expect(try requestContentLength(request) <= core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+        if (i == 2 * runs - 1) images_on_wire = std.mem.count(u8, request.body(), "\"type\":\"image\"");
+    }
+    try std.testing.expect(images_on_wire >= 1);
+}
+
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
     return openTranscriptSessionWithTools(fixture, fixture.runtime, url, root, persist, saved_session_id, &.{}, session);
 }
