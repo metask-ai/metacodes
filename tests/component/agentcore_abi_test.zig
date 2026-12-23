@@ -24289,6 +24289,7 @@ test "L2 image budget: a Session that reads one 3,145,000-byte screenshot per Ru
     host_config.model_capabilities = &capabilities;
     host_config.model_capability_count = capabilities.len;
     var config = sessionCreateConfig(&host_config, "vision-test-model");
+    config.persist_transcript = 1;
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
     callbacks.on_event = acceptEvent;
@@ -24296,9 +24297,16 @@ test "L2 image budget: a Session that reads one 3,145,000-byte screenshot per Ru
     defer destroyTranscriptSession(&fixture, &session);
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(runtime.?, &config, &callbacks, &session, &diagnostic));
 
+    const cwd_json = try quoted(&fixture, root);
     for (0..runs) |i| {
         const result = try runTranscriptTextResult(&fixture, session, i + 1, "look at the next screenshot");
         try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s}}}", .{cwd_json})));
+        const sid = listed.get("sessions").?.array.items[0].object.get("session_id").?.string;
+        const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), try std.fmt.allocPrint(fixture.arena(), "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":{d},\"limit\":1}}", .{ cwd_json, sid, 4 * i + 2 })));
+        const block = page.get("messages").?.array.items[0].object.get("blocks").?.array.items[0].object;
+        try std.testing.expectEqualStrings("tool_result", block.get("type").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, block.get("content").?.string, "{\"type\":\"image\""));
     }
     try std.testing.expectEqual(@as(usize, 2 * runs), server.requestCount());
     var images_on_wire: usize = 0;

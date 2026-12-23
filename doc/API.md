@@ -1819,18 +1819,23 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
-(16 MiB, under every wired provider's inline-image request limit): the
-projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop clears the oldest
-already-delivered images — both image tool results and first-class user
-`.image` blocks — until the active history fits
-(`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). A cleared user image is replaced in place
+on the wire are capped separately: a request's images get what
+`types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
+`provider_request_cap_bytes`, under every wired provider's inline-image
+request limit) leaves after the request's other bytes — system prompt, tool
+definitions and conversation text, measured the way the AgentCore budget
+measures them — and 128 KiB of headroom, and never more than
+`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+loop clears the oldest already-delivered images — both image tool results
+and first-class user `.image` blocks — until the active history fits, and
+the projection spills the largest images of the current turn that would not
+fit, estimated from the last request's other bytes, into artifact envelopes.
+A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
+the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
-what the cap leaves after undelivered (non-trimmable) images.
+what is left after undelivered (non-trimmable) images.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -2548,6 +2553,21 @@ permission modes such a read asks first. A call that writes a password to a file
 or exports a keychain asks in every mode, including full access, and offers no
 "always allow". Its permission request carries `"reason":"credential_to_file"`
 (also on the wire v1 `permission` request); every other request has no `reason`.
+A `source`, `.` or `eval` of a variable or a command substitution, or a
+`bash -c`, `python3 -c`, `node -e` or `pwsh -Command` whose script holds one,
+counts as such a read only when the command's text names a credential tool
+somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
+...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
+`source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
+`bash -c "cd $DIR && make"` run like any other command, with their output.
+A program taken from a variable counts only when its first non-option
+argument is a credential tool. `.RetrievePassword(` and
+`.GetNetworkCredential(` count as calls and `PasswordVault` only as a type in
+brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
+`git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
+part of the command counts for an interpreter only when the interpreter reads
+its script from standard input or runs a script after that part wrote to a
+file.
 
 ### Permission modes the settings disable
 

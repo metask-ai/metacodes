@@ -512,6 +512,35 @@ fn level_3_a_directory_preset_written_another_way_matches_once_resolved() {
 }
 
 #[test]
+fn level_3_a_directory_preset_key_with_non_ascii_folder_names_is_resolved_without_a_panic() {
+    let case = Case::new()
+        .env("METASK_API_KEY", "sk-unit-metask")
+        .env("MOONSHOT_API_KEY", "sk-unit-deepseek-shell")
+        .stored_default("metask", "glm-5")
+        .work_file(".git/HEAD", "ref: refs/heads/main\n")
+        .work_file("sub/.keep", "")
+        .state_file("工作/.keep", "")
+        .state_file("😀/.keep", "");
+    let elsewhere = case.state().join("工作").display().to_string();
+    let emoji = case.state().join("😀").display().to_string();
+    let directory = case.work().join("sub").join("..").display().to_string();
+    let case = case.state_file(
+        "config.json",
+        &json!({
+            "presets": {
+                "here": {"target": {"kind": "auto_route", "selector": "kimi/kimi-k2"}},
+                "elsewhere": {"target": {"kind": "auto_route", "selector": "deepseek/deepseek-pro"}}
+            },
+            "directory_presets": {elsewhere: "elsewhere", emoji: "elsewhere", directory: "here"}
+        })
+        .to_string(),
+    );
+    let chosen = case.chosen();
+    assert_eq!(chosen.decision, Decision::DirectoryPreset);
+    assert_eq!(bound(&chosen).0, "kimi");
+}
+
+#[test]
 fn level_4_the_stored_default_comes_before_metask_and_dotenv() {
     let case = Case::new()
         .env("METASK_API_KEY", "sk-unit-metask")

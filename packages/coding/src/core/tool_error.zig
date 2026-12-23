@@ -154,6 +154,7 @@ const ERROR_MAP = [_]ErrorSpec{
     // A sealed result could not be published at the batch commit boundary (#45): a storage problem, not the tool's fault; retrying the call may succeed.
     .{ .name = "ArtifactPublishFailed", .code = .io_error, .category = .system_error, .recoverable = true },
     .{ .name = "PathTraversal", .code = .path_traversal, .category = .safety, .recoverable = false },
+    .{ .name = "UnsupportedNetworkPath", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "DangerousCommand", .code = .dangerous_command, .category = .safety, .recoverable = false },
     .{ .name = "PermissionDenied", .code = .permission_denied, .category = .safety, .recoverable = false },
     // A permission prompt that timed out or was cancelled before anyone
