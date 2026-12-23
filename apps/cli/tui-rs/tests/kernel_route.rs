@@ -641,6 +641,10 @@ fn a_metask_sign_in_goes_to_its_gateway_with_its_token_and_model() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the kernel reads METASK_SITE_URL through the CRT copy of the environment, so on Windows the renewal can reach the real Metask site"
+)]
 fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
     locked(|| {
         let site = MockProvider::start(vec![Step::Json(
