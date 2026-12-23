@@ -2409,8 +2409,7 @@ class TuiKernelTest(unittest.TestCase):
                          ["Change scope"])
         rows = job["strategy"]["matrix"]["include"]
         self.assertEqual({(row["os"], row["runner"], row["target"]) for row in rows},
-                         {("Linux", "ubuntu-latest", "x86_64-linux-gnu"), ("macOS", "macos-latest", "aarch64-macos"),
-                          ("Windows", "windows-latest", "x86_64-windows-msvc")})
+                         {("Linux", "ubuntu-latest", "x86_64-linux-gnu"), ("macOS", "macos-latest", "aarch64-macos")})
         for row in rows:
             for switch, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
                 with self.subTest(os=row["os"], switch=switch):
