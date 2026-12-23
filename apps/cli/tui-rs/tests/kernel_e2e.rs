@@ -903,9 +903,10 @@ fn slow_mcp_session(provider: &MockProvider) -> (Session, tempfile::TempDir) {
     let state = tempfile::tempdir().expect("state");
     let script = state.path().join("slow-server.sh");
     std::fs::write(&script, SLOW_SERVER).unwrap();
+    let (command, args) = kernel_support::sh_command(&[script.display().to_string()]);
     let config = json!({"mcpServers": {"slow": {
-        "command": "/bin/sh",
-        "args": [script.display().to_string()],
+        "command": command,
+        "args": args,
     }}});
     std::fs::write(state.path().join("config.json"), config.to_string()).unwrap();
     let dir = tempfile::tempdir().expect("workspace");

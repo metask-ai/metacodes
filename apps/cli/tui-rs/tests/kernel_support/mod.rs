@@ -580,6 +580,22 @@ pub fn bundle_bin() -> PathBuf {
         .join("bin")
 }
 
+pub fn sh_command(script_args: &[String]) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        let busybox = bundle_bin().join(exe("busybox"));
+        assert!(
+            busybox.is_file(),
+            "{} runs the POSIX shell scripts on Windows",
+            busybox.display()
+        );
+        let mut args = vec!["sh".to_string()];
+        args.extend(script_args.iter().cloned());
+        (busybox.display().to_string(), args)
+    } else {
+        ("/bin/sh".to_string(), script_args.to_vec())
+    }
+}
+
 pub fn bundle_tools_env() -> Vec<(String, String)> {
     let bin = bundle_bin();
     let helper = bin.join(exe("metacodes-fs-helper"));
