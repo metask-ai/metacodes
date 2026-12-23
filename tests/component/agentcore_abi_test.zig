@@ -24119,6 +24119,50 @@ test "L2 transcript: a saved session with four 3,750,000-byte images and a Read 
     try std.testing.expect(std.mem.eql(u8, saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, arena, .limited(128 * 1024 * 1024))));
 }
 
+test "L2 transcript: a saved session with a tool result of 5 MiB or 20 MiB once escaped lists, pages and restores" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const transcript = fixture.api.transcript();
+    for ([_]usize{ 5 * 1024 * 1024, 20 * 1024 * 1024 }, 0..) |escaped_len, round| {
+        const raw_cwd = try std.fs.path.join(arena, &.{ fixture.settings.root, try std.fmt.allocPrint(arena, "escaped-{d}", .{round}) });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, raw_cwd);
+        const cwd = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, raw_cwd, arena);
+        const cwd_json = try quoted(&fixture, cwd);
+        const sid = core.session_id.gen();
+        var conversation = core.conversation.Conversation.init(a);
+        defer conversation.deinit();
+        try conversation.appendText(.user, "cat out");
+        const call_blocks = try a.alloc(core.message.Block, 1);
+        call_blocks[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Bash"), .input = try a.dupe(u8, "{\"command\":\"cat out\"}") } };
+        try conversation.append(.{ .role = .assistant, .blocks = call_blocks });
+        const content = try a.alloc(u8, escaped_len / 2);
+        for (content, 0..) |*c, i| c.* = if (i % 2 == 0) '"' else '\\';
+        const result_blocks = try a.alloc(core.message.Block, 1);
+        result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = content, .is_error = false } };
+        try conversation.append(.{ .role = .user, .blocks = result_blocks });
+        try conversation.appendText(.assistant, "done");
+        {
+            var writer = try core.transcript.Writer.init(a, cwd, .{ .path = fixture.settings.root }, "test-model", sid);
+            defer writer.deinit();
+            writer.flush(&conversation);
+        }
+
+        const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+        try std.testing.expectEqual(@as(usize, 1), listed.get("sessions").?.array.items.len);
+        const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, transcript.readMessages(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":2,\"limit\":1}}", .{ cwd_json, sid.asSlice() })));
+        try std.testing.expectEqual(@as(i64, 4), page.get("total").?.integer);
+        try std.testing.expectEqual(content.len, page.get("messages").?.array.items[0].object.get("blocks").?.array.items[0].object.get("content").?.string.len);
+
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, "http://127.0.0.1:9", cwd, 1, sid.asSlice(), &session));
+        destroyTranscriptSession(&fixture, &session);
+    }
+}
+
 fn openTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, persist: u32, saved_session_id: []const u8, session: *?*wire.SessionHandle) !u32 {
     return openTranscriptSessionWithTools(fixture, fixture.runtime, url, root, persist, saved_session_id, &.{}, session);
 }

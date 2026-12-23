@@ -6,6 +6,7 @@ const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const session_id = @import("metacodes-kernel").session_id;
+const msg_mod = @import("metacodes-kernel").message;
 const transcript = @import("transcript.zig");
 const session_import = @import("session_import.zig");
 
@@ -504,6 +505,51 @@ test "restore copies an exported session into a new one that loads with the same
     const restored_transcript = try readTestFile(list[0].path, transcript_name);
     defer testing.allocator.free(restored_transcript);
     try testing.expectEqualStrings(bundle.files[0].redacted.text, restored_transcript);
+}
+
+test "export and restore keep a tool result of 20 MiB once escaped on a line past 16 MiB" {
+    var state: TestState = .{ .tmp = undefined };
+    try state.init();
+    defer state.deinit();
+    const content = try testing.allocator.alloc(u8, 10 * 1024 * 1024);
+    for (content, 0..) |*c, i| c.* = if (i % 2 == 0) '"' else '\\';
+    var conversation = Conversation.init(testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "cat out");
+    const call_blocks = try testing.allocator.alloc(msg_mod.Block, 1);
+    call_blocks[0] = .{ .tool_use = .{ .id = try testing.allocator.dupe(u8, "t1"), .name = try testing.allocator.dupe(u8, "Bash"), .input = try testing.allocator.dupe(u8, "{\"command\":\"cat out\"}") } };
+    try conversation.append(.{ .role = .assistant, .blocks = call_blocks });
+    const result_blocks = try testing.allocator.alloc(msg_mod.Block, 1);
+    result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try testing.allocator.dupe(u8, "t1"), .content = content, .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = result_blocks });
+    const sid = session_id.gen();
+    {
+        var writer = try transcript.Writer.init(testing.allocator, "/work/project", state.stateRoot(), "test-model", sid);
+        defer writer.deinit();
+        writer.flush(&conversation);
+        try testing.expect(!writer.needs_repair);
+    }
+    const dir = try transcript.sessionDir(testing.allocator, state.stateRoot(), "/work/project", sid);
+    defer testing.allocator.free(dir);
+    var bundle = try collect(testing.allocator, dir);
+    defer bundle.deinit(testing.allocator);
+    try testing.expect(bundle.files[0].redacted.text.len > 20 * 1024 * 1024);
+    try state.tmp.dir.createDirPath(testing.io, "out");
+    const dest = try std.fmt.allocPrint(testing.allocator, "{s}/out", .{state.root()});
+    defer testing.allocator.free(dest);
+    try writeNew(testing.allocator, &bundle, dest);
+    const exported = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dest, transcript_name });
+    defer testing.allocator.free(exported);
+
+    const restored = try restore(testing.allocator, state.stateRoot(), "/other/project", exported, null);
+    try testing.expectEqual(@as(usize, 3), restored.message_count);
+    const list = try transcript.listSessions("/other/project", state.stateRoot(), testing.allocator);
+    defer transcript.freeSessionList(list, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), list.len);
+    var reloaded = Conversation.init(testing.allocator);
+    defer reloaded.deinit();
+    try transcript.loadTranscript(&reloaded, list[0].path, testing.allocator);
+    try testing.expectEqualStrings(content, reloaded.messages.items[2].blocks[0].tool_result.content);
 }
 
 test "restore without a report id keeps the title, and a transcript without meta.json gets its own" {
