@@ -622,6 +622,28 @@ pub fn publishRejectedTargets(ctx: *const ToolContext, args: []const u8) void {
     }
 }
 
+pub fn firstUnsupportedPath(arena: std.mem.Allocator, args: []const u8, windows: bool) error{OutOfMemory}!?[]const u8 {
+    const patch_raw = common.extractJsonArg(args, "patch") orelse
+        common.extractJsonArg(args, "input") orelse return null;
+    const patch_text = util_json.unescapeString(patch_raw, arena) catch return error.OutOfMemory;
+    const hunks = Parser.parse(arena, patch_text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    for (hunks.items) |h| {
+        const paths: [2]?[]const u8 = switch (h) {
+            .add_file => |af| .{ af.path, null },
+            .delete_file => |df| .{ df.path, null },
+            .update_file => |uf| .{ uf.path, uf.move_path },
+        };
+        for (paths) |maybe| {
+            const raw = maybe orelse continue;
+            if (path_mod.toolPathForm(raw, windows) == .network_or_device) return raw;
+        }
+    }
+    return null;
+}
+
 pub fn plannedTargets(gpa: std.mem.Allocator, ctx: *const ToolContext, args: []const u8) error{OutOfMemory}!?[]filesystem.Target {
     const patch_raw = common.extractJsonArg(args, "patch") orelse
         common.extractJsonArg(args, "input") orelse return null;
