@@ -2526,6 +2526,21 @@ permission modes such a read asks first. A call that writes a password to a file
 or exports a keychain asks in every mode, including full access, and offers no
 "always allow". Its permission request carries `"reason":"credential_to_file"`
 (also on the wire v1 `permission` request); every other request has no `reason`.
+A `source`, `.` or `eval` of a variable or a command substitution, or a
+`bash -c`, `python3 -c`, `node -e` or `pwsh -Command` whose script holds one,
+counts as such a read only when the command's text names a credential tool
+somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
+...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
+`source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
+`bash -c "cd $DIR && make"` run like any other command, with their output.
+A program taken from a variable counts only when its first non-option
+argument is a credential tool. `.RetrievePassword(` and
+`.GetNetworkCredential(` count as calls and `PasswordVault` only as a type in
+brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
+`git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
+part of the command counts for an interpreter only when the interpreter reads
+its script from standard input or runs a script after that part wrote to a
+file.
 
 ### Permission modes the settings disable
 

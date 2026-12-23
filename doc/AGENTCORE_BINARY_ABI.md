@@ -3225,7 +3225,10 @@ name the model sees.
    `Get-StoredCredential`) asks in every mode except full access, and its
    output is hidden from every Host. Classes are judged after quote removal
    and on the subcommand the shell computes; a subcommand or argument taken
-   from a variable or a substitution counts as a read.
+   from a variable or a substitution counts as a read. A `source`, `.` or
+   `eval` of a variable or a substitution, or a `bash -c` or `python3 -c`
+   whose script holds one, counts as a read only when the command's text
+   names a credential tool somewhere.
 4. A matching Session deny grant (`session_deny`).
 5. Any matching **ask** rule (`explicit_ask`).
 6. Any matching **allow** rule (`explicit_allow`).
