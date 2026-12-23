@@ -82,7 +82,10 @@ pub const TaskText = struct {
     }
 
     pub fn verification(self: TaskText, allocator: std.mem.Allocator) ArgumentError!?Parsed {
-        return try parse(allocator, self.encoded orelse return null);
+        const parsed = try parse(allocator, self.encoded orelse return null);
+        errdefer parsed.deinit();
+        try validate(parsed.value);
+        return parsed;
     }
 };
 

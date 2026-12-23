@@ -1859,13 +1859,6 @@ pub const KgClient = struct {
         return id;
     }
 
-    pub fn updateTaskText(self: *KgClient, task_id: u64, text: []const u8) KgError!void {
-        var idbuf: [24]u8 = undefined;
-        const id_str = std.fmt.bufPrint(&idbuf, "{d}", .{task_id}) catch unreachable;
-        const out = try self.runCheckedWrite(&.{ "update-node", self.store.argvSlot(), id_str, "task", text });
-        self.freeOut(out);
-    }
-
     /// 建边(contain/depends_on/blocks…)。环检测由 tinykg dag 层强制 → data 错透传。
     pub fn addEdge(self: *KgClient, src: u64, rel: []const u8, dst: u64) KgError!void {
         var sbuf: [24]u8 = undefined;
@@ -2380,6 +2373,13 @@ pub const KgClient = struct {
     /// 显式治理删除。TaskUpdate 不调用：持久 task 的 failed/cancelled 必须保留稳定 id。
     pub fn deleteTask(self: *KgClient, task_id: u64) KgError!void {
         return self.forget(task_id);
+    }
+
+    pub fn updateTaskText(self: *KgClient, task_id: u64, text: []const u8) KgError!void {
+        var idbuf: [24]u8 = undefined;
+        const id_str = std.fmt.bufPrint(&idbuf, "{d}", .{task_id}) catch unreachable;
+        const out = try self.runCheckedWrite(&.{ "update-node", self.store.argvSlot(), id_str, "task", text });
+        self.freeOut(out);
     }
 
     /// 单任务 readiness(TaskList 排序/看板用)。

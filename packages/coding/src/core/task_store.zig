@@ -21,6 +21,7 @@ const pfs = @import("platform").fs;
 const file_lock = @import("metacodes-base").util.file_lock;
 const util_json = @import("metacodes-base").util.json;
 const task_verification = @import("task_verification.zig");
+const task_evidence = @import("task_evidence.zig");
 
 const max_mirror_bytes = 4 * 1024 * 1024;
 
@@ -137,6 +138,7 @@ pub const TaskStore = struct {
     next_id: u64 = 1,
     /// 终态处置后被移除的 KG 镜像任务终身计数(见 ledgerCounts/noteKgMirrorClosed)。
     kg_closed: usize = 0,
+    evidence: task_evidence.Log,
     /// **task#19**:driver 单线程改 tasks;attach 快照(HTTP 线程)要跨线程读 → mutex 串行,免
     /// grow-during-iterate 悬挂 / torn 读 task 内容。所有**改 tasks / 改 task 内容**的公开方法锁内跑;
     /// get() 无锁(driver 内部/单线程用 + 被上锁方法内部调,不能重入)。snapshotTasks 锁内 dup 值语义。
@@ -151,7 +153,7 @@ pub const TaskStore = struct {
     verification_runs: task_verification.RunLedger = .{},
 
     pub fn init(allocator: std.mem.Allocator) TaskStore {
-        return .{ .allocator = allocator, .tasks = .empty };
+        return .{ .allocator = allocator, .tasks = .empty, .evidence = .init(allocator) };
     }
 
     /// 配置 mirror 路径(owned dupe)。传入空串等价关闭。仅调用一次(初始化期);
@@ -365,6 +367,7 @@ pub const TaskStore = struct {
         if (self.mirror_path) |p| self.allocator.free(p);
         if (self.claimer) |c| self.allocator.free(c);
         self.verification_runs.deinit(self.allocator);
+        self.evidence.deinit();
     }
 
     /// 调用方已持有 `mutex`；若启用 mirror，同时获取跨进程锁并重放磁盘最新值。
@@ -856,6 +859,36 @@ pub const TaskStore = struct {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
         self.kg_closed += 1;
+    }
+
+    pub fn recordClosure(self: *TaskStore, closure: task_evidence.Closure) !void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        try self.evidence.record(closure);
+    }
+
+    pub fn latestClosure(self: *TaskStore, id: []const u8) ?task_evidence.Closure {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        return if (self.evidence.latest(id)) |closure| closure.* else null;
+    }
+
+    pub fn noteReopened(self: *TaskStore, id: []const u8, reason: []const u8, successor_id: []const u8) !void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        try self.evidence.noteReopened(id, reason, successor_id);
+    }
+
+    pub fn closureCount(self: *TaskStore) usize {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        return self.evidence.closures.items.len;
+    }
+
+    pub fn renderClosureReview(self: *TaskStore, allocator: std.mem.Allocator, first: usize) !?[]u8 {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        return task_evidence.renderReview(allocator, self.evidence.closures.items[first..]);
     }
 
     pub fn updateStatus(self: *TaskStore, id: []const u8, status: TaskStatus) !void {

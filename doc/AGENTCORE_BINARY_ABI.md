@@ -202,7 +202,7 @@ optional-capability negotiation, or compatibility shim:
   commentary to a person: the reminder costs tokens and changes the requests.
   `preview` is a set of `PREVIEW_*` bits, one per preview feature in the
   order of `PreviewFeature` (`EXECUTE_CODE` 1, `TEAMWORK` 2, `COMMENT_GUARD`
-  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16; `PREVIEW_ALL` is 31); a bit
+  4, `BACKGROUND_WATCHDOG` 8, `MONITOR_EVENTS` 16, `TASK_EVIDENCE` 32; `PREVIEW_ALL` is 63); a bit
   outside `PREVIEW_ALL` is `INVALID_ARGUMENT`. Each bit enables its feature
   alone: without `EXECUTE_CODE`, `ExecuteCode` stays out of the catalog and
   selecting it explicitly is rejected; with it, `ExecuteCode` is admitted,
@@ -1374,7 +1374,10 @@ already have been prefetched). Its `model_error` reads:
   through its dedicated refusal field has no such identifier and reports
   `refusal`. An unrecognized stop identifier is accepted as a completed answer,
   except when a tool call's arguments are not valid JSON: that reports
-  `malformed_tool_call`.
+  `malformed_tool_call`. So does a Run whose model wrote an incomplete tool call
+  into its reasoning four replies in a row
+  ([API.md](API.md#why-a-model-turn-failed)); those replies stay in the
+  conversation.
 - `message`: the provider's explanation when it sent one (OpenAI's refusal text,
   Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
   `blockReasonMessage`), else a sentence of AgentCore's own.

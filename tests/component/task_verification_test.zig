@@ -260,15 +260,16 @@ test "L2 a TinyKG task keeps its verification and stores the run as closing evid
     const complete = Step{ .tool = "TaskUpdate", .input = try std.fmt.allocPrint(arena, "{{\"taskId\":\"kg-{s}\",\"status\":\"completed\",\"conclusion\":\"checked\"}}", .{id}) };
     const stop = Step{ .tool = "TaskStop", .input = try std.fmt.allocPrint(arena, "{{\"taskId\":\"kg-{s}\"}}", .{id}) };
     const replace = Step{ .tool = "TaskUpdate", .input = try std.fmt.allocPrint(arena, "{{\"taskId\":\"kg-{s}\",\"verification\":{{\"criteria\":\"peak, in MB\",\"command\":\"test 1 -eq 1 && echo \\\"4.2 MB\\\"\"}}}}", .{id}) };
+    const reword = Step{ .tool = "TaskUpdate", .input = try std.fmt.allocPrint(arena, "{{\"taskId\":\"kg-{s}\",\"description\":\"stay below 4 MB\"}}", .{id}) };
     const new_check = Step{ .tool = "Bash", .input = "{\"command\":\"test 1 -eq 1 && echo \\\"4.2 MB\\\"\"}" };
 
     try expectContains(try session.lastResultAfter(&kg, &.{complete}), "test -f ready.txt");
     try expectContains(try session.lastResultAfter(&kg, &.{stop}), "stays open");
-    try expectContains(try session.lastResultAfter(&kg, &.{replace}), "verification_updated");
+    try expectContains(try session.lastResultAfter(&kg, &.{ replace, reword }), "\"updated\":true");
     const node = try std.fmt.parseInt(u64, id, 10);
     const text = try kg.fetchNodeText(node);
     defer kg.allocator.free(text);
-    try expectContains(text, "limit memory\nstay below the limit\n[verification] ");
+    try expectContains(text, "limit memory\nstay below 4 MB\n[verification] {\"criteria\":\"peak, in MB\"");
     try expectContains(try session.lastResultAfter(&kg, &.{ new_check, complete }), "\"closed\":true");
     try std.testing.expectEqual(.completed, try kg.taskStatus(node));
     const evidence = try closingEvidence(arena, &kg, node);

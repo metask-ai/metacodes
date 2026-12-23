@@ -252,6 +252,17 @@ const TASK_UPDATE_SESSION_DESC =
 const TASK_UPDATE_TINYKG_DESC =
     "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Complete a task only by passing its verification: run its verification command with Bash, then set completed in a later turn with the result as the conclusion; the host refuses otherwise. When the right check changes, replace the verification first. Work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.";
 
+const TASK_OBJECTS_GUIDANCE =
+    " When the same question has to be decided for several objects, pass them in objects so that each gets its own task and its own conclusion.";
+const TASK_CLOSING_GUIDANCE =
+    " status=completed requires conclusion, basis (the rule or requirement quoted word for word, with its source) and evidence (what you observed); dropping a task requires conclusion. To change a recorded conclusion, reopen the closed task with status=in_progress and overturned_by: the new evidence or rule text that overturns the old basis.";
+pub const TASK_CREATE_SESSION_EVIDENCE_DESC = TASK_CREATE_SESSION_DESC ++ TASK_OBJECTS_GUIDANCE;
+pub const TASK_CREATE_TINYKG_EVIDENCE_DESC = TASK_CREATE_TINYKG_DESC ++ TASK_OBJECTS_GUIDANCE;
+pub const TASK_UPDATE_SESSION_EVIDENCE_DESC = TASK_UPDATE_SESSION_DESC ++ TASK_CLOSING_GUIDANCE;
+pub const TASK_UPDATE_TINYKG_EVIDENCE_DESC = TASK_UPDATE_TINYKG_DESC ++ TASK_CLOSING_GUIDANCE ++ " A reopened kg-* task continues under a new id returned as reopened_as.";
+pub const TASK_STOP_EVIDENCE_DESC =
+    "Stop a backgrounded agent job (agent_* id, or agent_job_id arg): requests termination of the running subagent. It does not close task-list items; close those with TaskUpdate.";
+
 pub fn describeTaskGet(allocator: std.mem.Allocator, ctx: *const PromptContext) anyerror![]u8 {
     return allocator.dupe(u8, if (ctx.tinykg_enabled) TASK_GET_TINYKG_DESC else TASK_GET_SESSION_DESC);
 }

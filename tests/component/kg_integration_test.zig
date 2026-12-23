@@ -2817,6 +2817,101 @@ test "L2 KG: 目标导向投影 — 任务闭合经工具写 acts_on/uses/produc
     try std.testing.expect(std.mem.indexOf(u8, nb_b, "\"state\":\"tentative\"") != null);
 }
 
+test "L2 KG: TaskUpdate changes the text and dependencies of a persistent task" {
+    const a = std.testing.allocator;
+    const bin = findBin(a) orelse return error.SkipZigTest;
+    defer a.free(bin);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(std.testing.io, &pbuf);
+    _ = harness.normalizeSlashes(pbuf[0..dir_len]);
+    const project_dir = pbuf[0..dir_len];
+    const store_path = try std.fmt.allocPrint(a, "{s}/kg-task-fields.kg", .{project_dir});
+    defer a.free(store_path);
+    var kg = try makeClient(a, bin, store_path, "proj-task-fields");
+    defer kg.deinit();
+    kg.ensureReady();
+    if (!kg.ready) return error.SkipZigTest;
+
+    var tasks = core.core_task_store.TaskStore.init(a);
+    defer tasks.deinit();
+    const ctx = core.tool_context.ToolContext{
+        .allocator = a,
+        .tasks = &tasks,
+        .kg = &kg,
+        .kg_projects_dir = project_dir,
+    };
+    const Call = struct {
+        fn create(context: *const core.tool_context.ToolContext, subject: []const u8) !u64 {
+            const args = try std.fmt.allocPrint(std.testing.allocator, "{{\"subject\":\"{s}\",\"description\":\"before\",\"activeForm\":\"Doing {s}\"}}", .{ subject, subject });
+            defer std.testing.allocator.free(args);
+            const out = try core.task_tools.executeCreate(context, args);
+            defer std.testing.allocator.free(out);
+            const start = (std.mem.indexOf(u8, out, "kg-") orelse return error.NotPersisted) + 3;
+            const end = std.mem.indexOfScalarPos(u8, out, start, '"').?;
+            return std.fmt.parseInt(u64, out[start..end], 10);
+        }
+
+        fn update(context: *const core.tool_context.ToolContext, id: u64, fields: []const u8) ![]u8 {
+            const args = try std.fmt.allocPrint(std.testing.allocator, "{{\"taskId\":\"kg-{d}\",{s}}}", .{ id, fields });
+            defer std.testing.allocator.free(args);
+            return core.task_tools.executeUpdate(context, args);
+        }
+    };
+
+    const first = try Call.create(&ctx, "first");
+    const second = try Call.create(&ctx, "second");
+    const third = try Call.create(&ctx, "third");
+    var idbuf: [24]u8 = undefined;
+    const second_id = try std.fmt.bufPrint(&idbuf, "kg-{d}", .{second});
+    try std.testing.expectEqualStrings("Doing second", tasks.get(second_id).?.active_form.?);
+
+    const subject_only = try Call.update(&ctx, second, "\"subject\":\"renamed\"");
+    defer a.free(subject_only);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"updated\":true}", subject_only);
+    const renamed = try kg.fetchNodeText(second);
+    defer a.free(renamed);
+    try std.testing.expectEqualStrings("renamed\nbefore", renamed);
+    try std.testing.expectEqualStrings("renamed", tasks.get(second_id).?.subject);
+
+    var fieldbuf: [160]u8 = undefined;
+    const claimed = try Call.update(&ctx, second, "\"status\":\"in_progress\",\"description\":\"after\",\"owner\":\"me\"");
+    defer a.free(claimed);
+    try std.testing.expect(std.mem.indexOf(u8, claimed, "\"claimed\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, claimed, "\"not_applied\":{\"owner\"") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, claimed, .{});
+    parsed.deinit();
+    const rewritten = try kg.fetchNodeText(second);
+    defer a.free(rewritten);
+    try std.testing.expectEqualStrings("renamed\nafter", rewritten);
+    const released = try Call.update(&ctx, second, try std.fmt.bufPrint(&fieldbuf, "\"status\":\"pending\",\"addBlockedBy\":[\"kg-{d}\"]", .{first}));
+    defer a.free(released);
+    try std.testing.expect(try kg.taskReadiness(second) != .ready);
+
+    const blocks = try Call.update(&ctx, first, try std.fmt.bufPrint(&fieldbuf, "\"addBlocks\":[\"kg-{d}\"]", .{third}));
+    defer a.free(blocks);
+    try std.testing.expect(try kg.taskReadiness(third) != .ready);
+    try std.testing.expectError(error.KgClaimHeld, Call.update(&ctx, third, "\"status\":\"in_progress\""));
+
+    try std.testing.expectError(error.InvalidTaskDependency, Call.update(&ctx, first, try std.fmt.bufPrint(&fieldbuf, "\"status\":\"in_progress\",\"addBlockedBy\":[\"kg-{d}\"]", .{second})));
+    try std.testing.expectEqual(core.kg_client.TaskStatus.open, try kg.taskStatus(first));
+    try std.testing.expectError(error.InvalidTaskDependency, Call.update(&ctx, first, "\"subject\":\"kept\",\"addBlockedBy\":[\"7\"]"));
+    try std.testing.expectError(error.TaskNotFound, Call.update(&ctx, first, "\"subject\":\"kept\",\"addBlockedBy\":[\"kg-999999\"]"));
+    const untouched = try kg.fetchNodeText(first);
+    defer a.free(untouched);
+    try std.testing.expectEqualStrings("first\nbefore", untouched);
+
+    const closed = try Call.update(&ctx, first, "\"status\":\"completed\",\"description\":\"closing note\"");
+    defer a.free(closed);
+    const closed_text = try kg.fetchNodeText(first);
+    defer a.free(closed_text);
+    try std.testing.expectEqualStrings("first\nbefore", closed_text);
+    try std.testing.expectEqual(.ready, try kg.taskReadiness(third));
+    try std.testing.expectError(error.TaskAlreadyClosed, Call.update(&ctx, first, "\"subject\":\"late\""));
+    try std.testing.expectError(error.InvalidStatus, Call.update(&ctx, third, "\"owner\":\"me\""));
+}
+
 test "L2 KG ontology feedback: successful host execution projects without model self-report" {
     const a = std.testing.allocator;
     const bin = findBin(a) orelse return error.SkipZigTest;

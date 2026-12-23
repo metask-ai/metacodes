@@ -72,6 +72,7 @@ pub const core = struct {
     pub const rejected_thinking = @import("core/rejected_thinking.zig");
     pub const request_gate = @import("core/request_gate.zig");
     pub const requirement_ledger = @import("core/requirement_ledger.zig");
+    pub const task_evidence = @import("core/task_evidence.zig");
     pub const response_candidate = @import("core/response_candidate.zig");
     pub const result_projection = @import("core/result_projection.zig");
     pub const rule_author = @import("core/rule_author.zig");
