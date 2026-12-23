@@ -242,6 +242,18 @@ pub const OwnedProvider = struct {
     }
 };
 
+const max_parallel_requests = 8;
+const request_tasks = 2;
+const connect_tasks = 2;
+const connected_addresses = 8;
+pub const async_floor: usize = max_parallel_requests * (request_tasks + connect_tasks + connected_addresses);
+
+pub fn providerIo(gpa: std.mem.Allocator, options: std.Io.Threaded.InitOptions) std.Io.Threaded {
+    var threaded = @import("platform").signal.threadedIo(gpa, options);
+    threaded.async_limit = threaded.async_limit.max(.limited(async_floor));
+    return threaded;
+}
+
 /// Opaque capability for creating a per-call provider. ToolContext carries this
 /// instead of API keys/base URLs, so concurrent tools can ask their owner for an
 /// isolated client without leaking provider configuration across the tool API.
@@ -364,7 +376,7 @@ pub fn makeProviderWithOptions(
     const io_rt = try a.create(std.Io.Threaded);
     errdefer a.destroy(io_rt);
     @import("metacodes-base").util.log.info("mp", "io_rt created, calling Threaded.init", .{});
-    io_rt.* = @import("platform").signal.threadedIo(a, .{});
+    io_rt.* = providerIo(a, .{});
     errdefer io_rt.deinit();
     @import("metacodes-base").util.log.info("mp", "Threaded.init done, creating client", .{});
 
@@ -993,4 +1005,171 @@ test "base_url protocol: a base_url names a protocol only by the end of its path
         "base_url ends in the OpenAI Chat Completions endpoint path, but provider_kind and openai_protocol select OpenAI Responses",
         mismatch.message("provider_kind and openai_protocol"),
     );
+}
+
+const silent_port: u16 = 9;
+
+const SilentFirstLookup = struct {
+    const platform = @import("platform");
+    const HostName = std.Io.net.HostName;
+
+    var live_port: std.atomic.Value(u16) = .init(0);
+
+    fn install(live: u16) void {
+        live_port.store(live, .release);
+        platform.name_lookup.replaceSystemLookupForTest(resolve);
+    }
+
+    fn remove() void {
+        platform.name_lookup.replaceSystemLookupForTest(null);
+    }
+
+    fn resolve(_: HostName, io: std.Io, answers: *platform.name_lookup.Answers, _: HostName.LookupOptions) HostName.LookupError!void {
+        defer answers.close(io);
+        answers.putOne(io, .{ .address = loopbackAt(silent_port) }) catch return;
+        const live = live_port.load(.acquire);
+        if (live != 0) answers.putOne(io, .{ .address = loopbackAt(live) }) catch return;
+    }
+
+    fn loopbackAt(port: u16) std.Io.net.IpAddress {
+        return .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+    }
+};
+
+const SilentConnect = struct {
+    const give_up_ms = 30_000;
+
+    var base_vtable: *const std.Io.VTable = undefined;
+    var table: std.Io.VTable = undefined;
+
+    fn wrap(base: std.Io) std.Io {
+        base_vtable = base.vtable;
+        table = base.vtable.*;
+        table.netConnectIp = connect;
+        return .{ .userdata = base.userdata, .vtable = &table };
+    }
+
+    fn connect(
+        userdata: ?*anyopaque,
+        address: *const std.Io.net.IpAddress,
+        options: std.Io.net.IpAddress.ConnectOptions,
+    ) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        if (address.getPort() != silent_port) return base_vtable.netConnectIp(userdata, address, options);
+        const base: std.Io = .{ .userdata = userdata, .vtable = base_vtable };
+        try base.sleep(.fromMilliseconds(give_up_ms), .awake);
+        return error.Timeout;
+    }
+};
+
+const SilentFirstRequest = struct {
+    const platform = @import("platform");
+    const http_connection = @import("http_connection.zig");
+    const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+    const util_time = @import("metacodes-base").util.time;
+
+    io: std.Io,
+    port: u16,
+    abort: AbortSignal = AbortSignal.init(),
+    elapsed_ms: i64 = -1,
+    failure: ?anyerror = null,
+
+    fn run(self: *SilentFirstRequest) void {
+        self.elapsed_ms = self.open() catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+
+    fn open(self: *SilentFirstRequest) !i64 {
+        var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = self.io };
+        defer client.deinit();
+        var url_buffer: [64]u8 = undefined;
+        const uri = try std.Uri.parse(try std.fmt.bufPrint(&url_buffer, "http://silent-first.test:{d}/v1/messages", .{self.port}));
+        const started = util_time.nowMs();
+        var request = try http_connection.openRequest(&client, .GET, uri, .{}, &self.abort);
+        const elapsed = util_time.nowMs() - started;
+        request.deinit();
+        return elapsed;
+    }
+
+    fn failureName(self: *const SilentFirstRequest) []const u8 {
+        return if (self.failure) |failure| @errorName(failure) else "none";
+    }
+
+    fn awaitLookupsSettled(io: std.Io) !void {
+        var waited_ms: u32 = 0;
+        while (platform.name_lookup.inFlight() != 0) : (waited_ms += 5) {
+            if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+};
+
+fn providerTestIo(threaded: *std.Io.Threaded) std.Io {
+    return SilentConnect.wrap(@import("platform").name_lookup.cancelable(threaded.io()));
+}
+
+test "a provider Io whose default async limit is 1 or 3 starts a request within 2 s when the first resolved address never answers" {
+    const platform = @import("platform");
+    const live = try platform.net.listenLoopback(0, 128);
+    defer platform.net.closeSocket(live.sock);
+    SilentFirstLookup.install(live.port);
+    defer SilentFirstLookup.remove();
+
+    for ([_]usize{ 1, 3 }) |default_limit| {
+        var io_rt = providerIo(std.testing.allocator, .{ .async_limit = .limited(default_limit) });
+        defer io_rt.deinit();
+        try std.testing.expect(@intFromEnum(io_rt.async_limit) >= async_floor);
+        var request = SilentFirstRequest{ .io = providerTestIo(&io_rt), .port = live.port };
+        request.run();
+        errdefer std.debug.print("default limit {d}: elapsed {d} ms, failure {s}\n", .{ default_limit, request.elapsed_ms, request.failureName() });
+        try std.testing.expect(request.failure == null);
+        try std.testing.expect(request.elapsed_ms >= 0 and request.elapsed_ms < 2_000);
+        try SilentFirstRequest.awaitLookupsSettled(io_rt.io());
+    }
+}
+
+test "eight requests at once on one provider Io each start within 2 s when the first resolved address never answers" {
+    const platform = @import("platform");
+    const live = try platform.net.listenLoopback(0, 128);
+    defer platform.net.closeSocket(live.sock);
+    SilentFirstLookup.install(live.port);
+    defer SilentFirstLookup.remove();
+
+    var io_rt = providerIo(std.testing.allocator, .{ .async_limit = .limited(1) });
+    defer io_rt.deinit();
+    const io = providerTestIo(&io_rt);
+    var requests: [8]SilentFirstRequest = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&requests, &threads) |*request, *thread| {
+        request.* = .{ .io = io, .port = live.port };
+        thread.* = try std.Thread.spawn(.{}, SilentFirstRequest.run, .{request});
+    }
+    for (threads) |thread| thread.join();
+    for (&requests, 0..) |*request, index| {
+        errdefer std.debug.print("request {d}: elapsed {d} ms, failure {s}\n", .{ index, request.elapsed_ms, request.failureName() });
+        try std.testing.expect(request.failure == null);
+        try std.testing.expect(request.elapsed_ms >= 0 and request.elapsed_ms < 2_000);
+    }
+    try SilentFirstRequest.awaitLookupsSettled(io_rt.io());
+}
+
+test "aborting a provider request whose only address never answers returns at once" {
+    const util_time = @import("metacodes-base").util.time;
+    SilentFirstLookup.install(0);
+    defer SilentFirstLookup.remove();
+
+    var io_rt = providerIo(std.testing.allocator, .{ .async_limit = .limited(1) });
+    defer io_rt.deinit();
+    var request = SilentFirstRequest{ .io = providerTestIo(&io_rt), .port = silent_port };
+    const thread = try std.Thread.spawn(.{}, SilentFirstRequest.run, .{&request});
+    try io_rt.io().sleep(.fromMilliseconds(200), .awake);
+    const aborted_at = util_time.nowMs();
+    request.abort.abort(.user_interrupt);
+    thread.join();
+    const returned_ms = util_time.nowMs() - aborted_at;
+    errdefer std.debug.print("returned {d} ms after the abort, failure {s}\n", .{ returned_ms, request.failureName() });
+    try std.testing.expectEqual(@as(?anyerror, error.Aborted), request.failure);
+    try std.testing.expect(returned_ms < 1_000);
+    try SilentFirstRequest.awaitLookupsSettled(io_rt.io());
 }
