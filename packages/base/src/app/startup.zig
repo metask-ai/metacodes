@@ -201,6 +201,7 @@ pub const Preview = struct {
     background_watchdog: bool = false,
     monitor_events: bool = false,
     task_evidence: bool = false,
+    task_verification: bool = false,
 };
 
 pub const Frontend = struct {

@@ -12,6 +12,7 @@ pub const PreviewFeature = enum {
     background_watchdog,
     monitor_events,
     task_evidence,
+    task_verification,
 
     pub fn parse(name: []const u8) ?PreviewFeature {
         return std.meta.stringToEnum(PreviewFeature, name);
@@ -25,7 +26,8 @@ pub const PreviewFeatures = packed struct(u8) {
     background_watchdog: bool = false,
     monitor_events: bool = false,
     task_evidence: bool = false,
-    _unused: u2 = 0,
+    task_verification: bool = false,
+    _unused: u1 = 0,
 
     comptime {
         for (@typeInfo(PreviewFeatures).@"struct".fields) |field| {

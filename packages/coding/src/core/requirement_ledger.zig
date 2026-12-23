@@ -33,13 +33,9 @@ pub const LEDGER_PROMPT_TEXT =
     "Your Definition of Done: every acceptance criterion verified by a check " ++
     "you actually executed in this session (a command, a test, an observed " ++
     "output) — asserting it works without running anything is not " ++
-    "verification. Give every item a verification: the criteria that count " ++
-    "as passing and the command that exits 0 only when they hold. An item " ++
-    "completes only after that command has passed; when you learn that a " ++
-    "different check is the right one, replace the verification with " ++
-    "TaskUpdate. Mark inapplicable items deleted (failed for kg-* tasks) " ++
-    "with a short reason; \"cannot be measured or compared\" is not such a " ++
-    "reason. Keep the ledger current as you work.\n" ++
+    "verification. Close inapplicable items with a short reason; \"cannot " ++
+    "be measured or compared\" is not such a reason. Keep the ledger " ++
+    "current as you work.\n" ++
     "Each limit the task states on time, memory, size or volume is its own " ++
     "item. Complete it only with a number measured on the current code at " ++
     "the scale the task implies. When the value to compare against is not " ++
@@ -68,10 +64,9 @@ pub const LEDGER_PROMPT_TEXT =
 pub const OPEN_NUDGE_FMT =
     "[requirement ledger]\n" ++
     "You are about to finish, but {d} item(s) on your task ledger are still " ++
-    "open. Before your final answer: finish each remaining item, run its " ++
-    "verification command and mark it completed, or mark it deleted (failed " ++
-    "for kg-* tasks) with an explicit reason why the task does not ask for " ++
-    "it. An item you have not " ++
+    "open. Before your final answer: finish each remaining item and mark it " ++
+    "completed with the result its check showed, or close it with an " ++
+    "explicit reason why the task does not ask for it. An item you have not " ++
     "measured or verified still applies: run its check now. If it still " ++
     "cannot be verified, leave it open and say so in your final answer. Do " ++
     "not silently drop declared requirements.";

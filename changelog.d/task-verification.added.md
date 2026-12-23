@@ -1,1 +1,6 @@
-- `TaskCreate` and `TaskUpdate` take a `verification`: the criteria that count as passing and the command that checks them. While Bash is available, `TaskUpdate status=completed` and `TaskStop` are refused until that exact command has run through Bash in this session, after the last observed file change, and exited 0; the criteria, command and output are stored as the closing evidence. `TaskUpdate` can replace the verification at any time before the task is closed.
+- Preview feature `task_verification` (`--preview=task_verification`, off by
+  default): `TaskCreate` and `TaskUpdate` take a `verification`, the criteria
+  that count as passing and the command that checks them, and a task completes
+  only after exactly that command has run through Bash in this session, after
+  the last observed file change, and exited 0. `TaskUpdate` can replace the
+  verification while the task is open.

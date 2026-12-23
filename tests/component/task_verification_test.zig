@@ -35,6 +35,7 @@ const Session = struct {
     tmp: std.testing.TmpDir,
     root: []const u8 = "",
     bash: bool = true,
+    preview: cc.types_mod.PreviewFeatures = .{ .task_verification = true },
     store: cc.task_store.TaskStore,
 
     fn init(self: *Session) !void {
@@ -87,6 +88,7 @@ const Session = struct {
         const backend = writer.backend();
         const result = try cc.agent_loop.run(&conversation, client.provider(), offered, &permission, .{
             .max_turns = 20,
+            .preview = self.preview,
             .system_prompt = "STABLE-PREFIX",
             .tasks = &self.store,
             .kg = kg,
@@ -160,6 +162,18 @@ test "L2 a task without a verification cannot be completed by TaskUpdate or Task
         defer session.deinit();
         try expectContains(try session.lastResultAfter(null, &.{ create, closing }), "has no verification");
         try expectOpen(&session);
+    }
+}
+
+test "L2 task_verification alone decides whether a completion is checked" {
+    const Features = cc.types_mod.PreviewFeatures;
+    for ([_]Features{ .none, Features.all.with(.task_verification, false).with(.task_evidence, false) }) |preview| {
+        var session: Session = undefined;
+        try session.init();
+        defer session.deinit();
+        session.preview = preview;
+        try expectContains(try session.lastResultAfter(null, &.{ CREATE, COMPLETE }), "\"ok\":true");
+        try std.testing.expectEqual(.completed, session.store.get("1").?.status);
     }
 }
 

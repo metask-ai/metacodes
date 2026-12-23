@@ -112,7 +112,7 @@ test "L2 task evidence: a persistent task stores its basis and reopens as a link
 
     var tasks = TaskStore.init(a);
     defer tasks.deinit();
-    const ctx = ToolContext{ .allocator = a, .tasks = &tasks, .kg = &kg, .kg_projects_dir = project_dir, .preview = .{ .task_evidence = true } };
+    const ctx = ToolContext{ .allocator = a, .tasks = &tasks, .kg = &kg, .kg_projects_dir = project_dir, .preview = .{ .task_evidence = true, .task_verification = true } };
     const created = try core.task_tools.executeCreate(&ctx, "{\"subject\":\"Decide A\",\"description\":\"d\",\"verification\":{\"criteria\":\"A decided\",\"command\":\"test -f a.txt\"}}");
     defer a.free(created);
     const first = try kgId(created, "\"id\":\"kg-");

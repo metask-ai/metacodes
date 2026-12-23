@@ -166,16 +166,12 @@ test "L2 open ledger items nudge a premature final and closure then satisfies" {
     const root = harness.normalizeSlashes(buf[0..try tmp.dir.realPath(std.testing.io, &buf)]);
     const create = try createTaskSse(a, "task_1", "first requirement");
     defer a.free(create);
-    const verify = try toolSse(a, "task_2", "TaskUpdate", "{\"taskId\":\"1\",\"verification\":{\"criteria\":\"exits 0\",\"command\":\"exit 0\"}}");
-    defer a.free(verify);
-    const check = try toolSse(a, "task_3", "Bash", "{\"command\":\"exit 0\"}");
-    defer a.free(check);
-    const close = try toolSse(a, "task_4", "TaskUpdate", "{\"taskId\":\"1\",\"status\":\"completed\"}");
+    const close = try toolSse(a, "task_2", "TaskUpdate", "{\"taskId\":\"1\",\"status\":\"completed\"}");
     defer a.free(close);
-    // create item → premature final (nudged: 1 open) → verify and close item → final.
-    var run = try runLedger(a, root, true, false, &.{ create, END_TURN, verify, check, close, END_TURN });
+    // create item → premature final (nudged: 1 open) → close item → final.
+    var run = try runLedger(a, root, true, false, &.{ create, END_TURN, close, END_TURN });
     defer run.deinit(a);
-    try std.testing.expectEqual(@as(usize, 6), run.requests);
+    try std.testing.expectEqual(@as(usize, 4), run.requests);
     try std.testing.expect(run.prompt_request != null);
     try std.testing.expect(run.nudge_request != null);
     try std.testing.expect(
@@ -367,18 +363,16 @@ test "L2 the loop claims under its KG identity and a close lists only its own ot
 
     const create_old = try createTaskSse(a, "t1", "own old");
     defer a.free(create_old);
-    const create_cur = try toolSse(a, "t2", "TaskCreate", "{\"subject\":\"own current\",\"description\":\"own current\",\"verification\":{\"criteria\":\"exits 0\",\"command\":\"exit 0\"}}");
+    const create_cur = try createTaskSse(a, "t2", "own current");
     defer a.free(create_cur);
     const claim_old = try toolSse(a, "t3", "TaskUpdate", "{\"taskId\":\"1\",\"status\":\"in_progress\"}");
     defer a.free(claim_old);
     const claim_cur = try toolSse(a, "t4", "TaskUpdate", "{\"taskId\":\"2\",\"status\":\"in_progress\"}");
     defer a.free(claim_cur);
-    const check_cur = try toolSse(a, "t5", "Bash", "{\"command\":\"exit 0\"}");
-    defer a.free(check_cur);
-    const close_cur = try toolSse(a, "t6", "TaskUpdate", "{\"taskId\":\"2\",\"status\":\"completed\"}");
+    const close_cur = try toolSse(a, "t5", "TaskUpdate", "{\"taskId\":\"2\",\"status\":\"completed\"}");
     defer a.free(close_cur);
 
-    var server = try harness.MockServer.startCassette(&.{ create_old, create_cur, claim_old, claim_cur, check_cur, close_cur, END_TURN }, 0);
+    var server = try harness.MockServer.startCassette(&.{ create_old, create_cur, claim_old, claim_cur, close_cur, END_TURN }, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
@@ -410,8 +404,8 @@ test "L2 the loop claims under its KG identity and a close lists only its own ot
     try std.testing.expectEqualStrings("teammate@team", store.get("teammate-1").?.claimed_by.?);
 
     // 关闭 2 之后的那次请求带着它的工具结果:只列本 agent 的 1,不列队友的行。
-    try std.testing.expectEqual(@as(usize, 7), server.requestCount());
-    const after_close = server.requestAt(6).?.body();
+    try std.testing.expectEqual(@as(usize, 6), server.requestCount());
+    const after_close = server.requestAt(5).?.body();
     try std.testing.expect(std.mem.indexOf(u8, after_close, "still_in_progress\\\":{\\\"tasks\\\":[{\\\"id\\\":\\\"1\\\",\\\"subject\\\":\\\"own old\\\"}]") != null);
     for (0..server.requestCount()) |index| {
         try std.testing.expect(std.mem.indexOf(u8, server.requestAt(index).?.body(), "TEAMMATE-ROW") == null);

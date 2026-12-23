@@ -2101,7 +2101,7 @@ const core_help =
     \\  --sessions-dir <path>     Root directory for saved sessions
     \\  --preview[=<list>]        Enable preview features: execute_code, teamwork,
     \\                            comment_guard, background_watchdog, monitor_events,
-    \\                            task_evidence
+    \\                            task_evidence, task_verification
     \\  --no-preview[=<list>]     Disable all or listed preview features, overriding config.json
     \\  --no-theme                Disable terminal colors
     \\  --verbose                 Verbose output

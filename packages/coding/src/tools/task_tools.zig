@@ -310,6 +310,7 @@ fn writeTaskJson(
 // ============================================================================
 
 fn verificationArgument(ctx: *const ToolContext, allocator: std.mem.Allocator, args: []const u8) !?task_verification.Parsed {
+    if (!ctx.preview.task_verification) return null;
     const verification = (task_verification.fromArguments(allocator, args) catch |err| {
         common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{task_verification.explain(err)});
         return err;
@@ -345,10 +346,11 @@ fn revisedDescription(
     return try taskTextWith(ctx.allocator, description orelse current.body, verification, current.encoded);
 }
 
-const VerificationMode = enum { enforced, unavailable, outside_agent_loop };
+const VerificationMode = enum { off, enforced, unavailable };
 
 fn verificationMode(ctx: *const ToolContext) VerificationMode {
-    const menu = ctx.request_tools orelse return .outside_agent_loop;
+    if (!ctx.preview.task_verification) return .off;
+    const menu = ctx.request_tools orelse return .off;
     return if (ctx.tasks != null and menu.advertises("Bash")) .enforced else .unavailable;
 }
 
@@ -361,7 +363,7 @@ fn requirePassedVerification(ctx: *const ToolContext, id: []const u8, task_text:
     const split = task_verification.TaskText.split(task_text);
     switch (verificationMode(ctx)) {
         .enforced => {},
-        .outside_agent_loop => return null,
+        .off => return null,
         .unavailable => {
             if (split.encoded == null) return null;
             common.setErrorDetail(ctx.error_detail, ctx.allocator, "task {s} stays open: its verification command needs Bash, which is not available here. Report the result to an agent that has Bash and let it complete the task", .{id});
@@ -392,7 +394,7 @@ fn requirePassedVerification(ctx: *const ToolContext, id: []const u8, task_text:
 }
 
 fn verifiedConclusion(ctx: *const ToolContext, kg: *KgClient, node_id: u64, conclusion: []const u8) ![]u8 {
-    if (verificationMode(ctx) == .outside_agent_loop) return ctx.allocator.dupe(u8, conclusion);
+    if (verificationMode(ctx) == .off) return ctx.allocator.dupe(u8, conclusion);
     const text = kg.fetchNodeText(node_id) catch return error.TaskNotFound;
     defer kg.allocator.free(text);
     var idbuf: [24]u8 = undefined;
