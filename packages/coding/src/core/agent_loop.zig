@@ -494,7 +494,9 @@ pub const Options = struct {
     auto_compact_threshold: ?usize = null,
     /// Wire-size safety net for image results (they bypass the byte budgets):
     /// before each request the oldest *delivered* image results are stubbed
-    /// until the active history's image bytes fit under this cap. Defaults to
+    /// until the active history's image bytes fit under this cap and under
+    /// what types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST leaves after the request's
+    /// non-image bytes and a headroom. Defaults to
     /// types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST; tests lower it.
     image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST,
     /// 自动 compact 保留的消息数（最新的 N 条）
