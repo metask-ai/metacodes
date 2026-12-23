@@ -695,6 +695,49 @@ end
     }
 
     #[test]
+    fn a_drive_root_folder_whose_name_starts_with_a_non_ascii_character_resolves_to_a_plain_path() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = PathBuf::from(format!("{drive}\\工作-{}-{stamp}", std::process::id()));
+        if let Err(err) = std::fs::create_dir(&root) {
+            eprintln!("skipped: cannot create {}: {err}", root.display());
+            return;
+        }
+        let _cleanup = Cleanup(root.clone());
+        let bin = root.join("软件").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("metacodes-tui.exe");
+        std::fs::write(&exe, b"").unwrap();
+        for path in [&root, &bin, &exe] {
+            let resolved = real_path(path).unwrap();
+            assert!(plain(&resolved), "{}", resolved.display());
+            assert!(
+                resolved.ends_with(path.strip_prefix(&root).unwrap()),
+                "{}",
+                resolved.display()
+            );
+            assert!(
+                resolved.display().to_string().contains("工作-"),
+                "{}",
+                resolved.display()
+            );
+        }
+        eprintln!(
+            "resolved a drive-root non-ASCII folder: {}",
+            real_path(&root).unwrap().display()
+        );
+    }
+
+    #[test]
     fn the_running_exe_resolves_to_a_plain_path() {
         let exe = real_path(&std::env::current_exe().unwrap()).unwrap();
         assert!(plain(&exe), "{}", exe.display());
