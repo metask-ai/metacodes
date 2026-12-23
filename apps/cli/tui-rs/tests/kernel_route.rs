@@ -3291,8 +3291,11 @@ fn bundle_predates_1559() -> bool {
     if kernel_binds_chat_only_metask_models(version) {
         return false;
     }
-    eprintln!(
-        "skipped: AgentCore {version} predates #1559 (cold offers read the kept Metask list, the sign-in lists Chat-only models)"
+    kernel_support::record_skip(
+        kernel_support::SkipKind::Version,
+        &format!(
+            "AgentCore {version} predates #1559 (cold offers read the kept Metask list, the sign-in lists Chat-only models)"
+        ),
     );
     true
 }
