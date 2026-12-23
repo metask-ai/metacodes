@@ -171,12 +171,23 @@ changes. Event tags this package does not know reach `on_event` unchanged.
 and waits for it first. That includes a `stream()` the loop stopped early with
 `break`. A background sub-agent's Host tool call can still be running after its
 Run returned; `close()` waits for that call to return as well, and a Host call
-that never returns keeps it waiting.
+that never returns keeps it waiting. Such a call, and the Session's `on_event`
+listener, may call back into the Session while `close()` or
+`stop_background_work()` runs; once `close()` has begun those calls raise
+RuntimeError instead of waiting. The package handles AgentCore's
+`background_host_calls_closing` notice itself and does not pass it to
+`on_event`. A call on the Session already made from another thread, such as
+`submit()` or `abort()`, returns before the Session is destroyed.
+
+A Runtime you drop without closing stays alive, with its Sessions, until
+`close()`, so a background sub-agent can still call its Host tools; the
+Runtimes still open when the interpreter exits are closed then.
 
 Abort is cooperative, so a tool or `on_ui_request` that blocks keeps
 `close()` waiting too. An `on_ui_request` waiting for the thread that is
 closing never returns. `close(timeout=seconds)` raises TimeoutError instead,
-and leaves the Session open. The abort has been requested by then, so the run
+also when a call made from another thread has not returned, and leaves the
+Session open. The abort has been requested by then, so the run
 still ends `aborted` once the blocking call returns.
 
 The handle is dropped only once AgentCore has destroyed the Session. If

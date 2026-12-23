@@ -630,6 +630,201 @@ print(json.dumps(requests))
                 releaser.join()
                 self.assertTrue(release.is_set())
 
+    def run_child(self, body: str, timeout: float = 60) -> subprocess.CompletedProcess:
+        tests_dir = Path(__file__).resolve().parent
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        source_path = "" if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") == "1" else f"sys.path.insert(0, {str(src_dir)!r})"
+        script = "\n".join([
+            "import gc, json, sys, threading, weakref",
+            source_path,
+            f"sys.path.insert(0, {str(tests_dir)!r})",
+            "import metacodes",
+            "from metacodes import _native",
+            "from mock_provider import MockProvider",
+            f"root = {str(self.root)!r}",
+            body,
+        ])
+        try:
+            return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as expired:
+            self.fail("the child did not finish within %ss (deadlock)\nstdout:\n%s\nstderr:\n%s" % (timeout, expired.stdout, expired.stderr))
+
+    CALLBACKS_CALL_BACK_DURING = """
+entered = threading.Event()
+noticed = threading.Event()
+box = {"listener": [], "tool": []}
+original_event = metacodes.Session._event
+
+def watched_event(self, ctx, run, view):
+    if not run and b"background_host_calls_closing" in _native.view_bytes(view):
+        noticed.set()
+    return original_event(self, ctx, run, view)
+
+metacodes.Session._event = watched_event
+
+def list_jobs(record):
+    try:
+        box["session"].list_jobs()
+        record.append("listed")
+    except RuntimeError as error:
+        record.append(str(error))
+
+def on_event(event):
+    tag = next(iter(event))
+    if tag == "background_host_calls_closing":
+        box["listener"].append(tag)
+    if not noticed.is_set():
+        return
+    list_jobs(box["listener"])
+
+@metacodes.tool(description="Waits for the closing notice, then lists the jobs.")
+def hold(_arguments):
+    entered.set()
+    noticed.wait(30)
+    list_jobs(box["tool"])
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+with MockProvider(script) as provider:
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto", on_event=on_event)
+    box["session"] = session
+    session.run("PARENT delegate", max_turns=1)
+    assert entered.wait(30)
+    %s
+    noticed_once = noticed.is_set()
+    runtime.close()
+print(json.dumps({"noticed": noticed_once, "listener": box["listener"], "tool": box["tool"]}))
+"""
+
+    def test_close_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
+        child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.close()")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        outcome = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertTrue(outcome["noticed"])
+        self.assertNotIn("background_host_calls_closing", outcome["listener"])
+        self.assertEqual(outcome["tool"], ["the Session is closing"])
+
+    def test_stop_background_work_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
+        child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.stop_background_work()")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        outcome = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertTrue(outcome["noticed"])
+        self.assertNotIn("background_host_calls_closing", outcome["listener"])
+        self.assertEqual(outcome["tool"], ["listed"])
+
+    def test_a_dropped_runtime_keeps_the_host_tool_a_background_job_calls_later(self) -> None:
+        child = self.run_child("""
+collected = threading.Event()
+called = threading.Event()
+
+@metacodes.tool(description="Echo a value.")
+def echo(_arguments):
+    called.set()
+    return "host-ok"
+
+def start(provider):
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[echo])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+    session.run("PARENT delegate", max_turns=1)
+
+script = [
+    ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+    ("wait", collected, ("tool", "echo", {})),
+    ("echo",),
+]
+with MockProvider(script) as provider:
+    start(provider)
+    gc.collect()
+    collected.set()
+    print(json.dumps({"called": called.wait(30)}), flush=True)
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"called": True})
+
+    def test_submit_and_abort_on_another_thread_return_before_close_destroys(self) -> None:
+        for operation in ("submit", "abort"):
+            with self.subTest(operation=operation):
+                self.assertEqual(self.call_racing_close(operation), [operation, "destroy"])
+
+    def call_racing_close(self, operation: str) -> list:
+        in_tool = threading.Event()
+        entered = threading.Event()
+        go = threading.Event()
+        closing = threading.Event()
+        order = []
+        caller = {}
+
+        @metacodes.tool(description="Waits for the other thread's call.")
+        def hold(_arguments):
+            in_tool.set()
+            entered.wait(30)
+            return "held"
+
+        with MockProvider([("tool", "hold", {}), ("text", "done")]) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[hold]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                library = session._lib
+                table = library.api.session.contents
+
+                def held(name, real):
+                    def call(*args):
+                        if threading.current_thread() is not caller.get("thread"):
+                            return real(*args)
+                        entered.set()
+                        go.wait(30)
+                        if "destroy" in order:
+                            order.append(operation + " after destroy")
+                            return _native.STATUS_INVALID_STATE
+                        status = real(*args)
+                        order.append(operation)
+                        return status
+                    return call
+
+                def destroy(*args):
+                    order.append("destroy")
+                    closing.set()
+                    return table.destroy(*args)
+
+                class Watched(threading.Condition):
+                    def wait(self, timeout=None):
+                        closing.set()
+                        return super().wait(timeout)
+
+                session._handle_idle = Watched(session._handle_lock)
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(
+                    wraps=table, submit_input=held("submit", table.submit_input), abort=held("abort", table.abort), destroy=destroy,
+                )
+                runner = threading.Thread(target=session.run, args=("go",))
+                runner.start()
+                self.assertTrue(in_tool.wait(30))
+
+                def call():
+                    try:
+                        if operation == "submit":
+                            session.submit("more")
+                        else:
+                            session.abort()
+                    except (RuntimeError, metacodes.AgentCoreError):
+                        pass
+
+                caller["thread"] = threading.Thread(target=call)
+                caller["thread"].start()
+                runner.join(30)
+                closer = threading.Thread(target=session.close)
+                closer.start()
+                self.assertTrue(closing.wait(30))
+                go.set()
+                caller["thread"].join(30)
+                closer.join(30)
+                self.assertFalse(closer.is_alive())
+        return order
+
     def test_builtin_read_tool_reads_the_workspace(self) -> None:
         (self.root / "notes.txt").write_text("the secret is 42\n", encoding="utf-8")
         script = [("tool", "Read", {"file_path": "notes.txt"}), ("echo",)]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import ctypes
 import json
 import os
@@ -40,6 +42,27 @@ DEFAULT_MAX_TURNS = 400
 _CALLBACK = threading.local()
 
 _TOOL_CALLS = threading.local()
+
+_CLOSING_NOTICES = (
+    b'{"background_host_calls_closing":{"reason":"destroy"}}',
+    b'{"background_host_calls_closing":{"reason":"stop_background"}}',
+)
+
+_LIVE_RUNTIMES: Dict[int, "Runtime"] = {}
+_LIVE_RUNTIMES_LOCK = threading.Lock()
+
+
+def _close_live_runtimes() -> None:
+    with _LIVE_RUNTIMES_LOCK:
+        runtimes = list(_LIVE_RUNTIMES.values())
+    for runtime in runtimes:
+        try:
+            runtime.close()
+        except BaseException:
+            pass
+
+
+atexit.register(_close_live_runtimes)
 
 
 @dataclass(frozen=True)
@@ -486,6 +509,8 @@ class Runtime:
         self._lib.check("runtime.create", status, diagnostic)
         self._handle = handle
         self._sessions: List["Session"] = []
+        with _LIVE_RUNTIMES_LOCK:
+            _LIVE_RUNTIMES[id(self)] = self
 
     def _publish(self, owned: n.OwnedBytes, data: bytes) -> None:
         if not data:
@@ -535,9 +560,7 @@ class Runtime:
 
     def session(self, model: str, **options: Any) -> "Session":
         """Create a :class:`Session`; see its constructor for ``options``."""
-        session = Session(self, model, **options)
-        self._sessions.append(session)
-        return session
+        return Session(self, model, **options)
 
     def connect_configured(self, request: Dict[str, Any]) -> Dict[str, Any]:
         if not self._handle:
@@ -600,6 +623,8 @@ class Runtime:
         status = self._lib.api.runtime.contents.destroy(self._handle, ctypes.byref(diagnostic))
         if status == n.STATUS_OK:
             self._handle = ctypes.c_void_p()
+            with _LIVE_RUNTIMES_LOCK:
+                _LIVE_RUNTIMES.pop(id(self), None)
         self._lib.check("runtime.destroy", status, diagnostic)
 
     def __enter__(self) -> "Runtime":
@@ -781,9 +806,10 @@ class Session:
         self._on_event = on_event
         self._on_ui_request = on_ui_request
         self._run_lock = threading.Lock()
-        # Held around update_credential's call and around destroy, so a
-        # credential update never races the handle's release.
         self._handle_lock = threading.Lock()
+        self._handle_idle = threading.Condition(self._handle_lock)
+        self._handle_calls = 0
+        self._closing = False
         self._next_run_id = 1
         self._active_run_id = 0
         self._active_run: Optional[_RunAbort] = None
@@ -876,14 +902,39 @@ class Session:
                 self._lib.take_diagnostic(destroyed)
                 self._handle = ctypes.c_void_p()
                 raise
+        runtime._sessions.append(self)
+
+    def _enter_handle(self) -> Optional[ctypes.c_void_p]:
+        with self._handle_lock:
+            if self._closing or not self._handle:
+                return None
+            self._handle_calls += 1
+            return self._handle
+
+    def _leave_handle(self) -> None:
+        with self._handle_lock:
+            self._handle_calls -= 1
+            if not self._handle_calls:
+                self._handle_idle.notify_all()
+
+    @contextlib.contextmanager
+    def _borrow_handle(self) -> Iterator[ctypes.c_void_p]:
+        handle = self._enter_handle()
+        if handle is None:
+            raise RuntimeError("the Session is closing" if self._closing else "the Session is closed")
+        try:
+            yield handle
+        finally:
+            self._leave_handle()
 
     def _set_route(self, route: Dict[str, Any]) -> Dict[str, Any]:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.set_route(
-            self._handle, arena.view(json.dumps(route)), ctypes.byref(output), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.set_route(
+                handle, arena.view(json.dumps(route)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
         data = self._lib.take_bytes(output)
         self._lib.check("session.set_route", status, diagnostic)
         return json.loads(data.decode("utf-8"))
@@ -891,6 +942,8 @@ class Session:
     # Callbacks run on AgentCore threads; ctypes takes the GIL for them.
 
     def _event(self, _ctx: Any, _run: Any, view: n.BytesView) -> int:
+        if not _run and n.view_bytes(view) in _CLOSING_NOTICES:
+            return n.EVENT_CONTINUE
         with _InCallback(self._handle.value):
             if _run:
                 self._resend_abort(_run.contents)
@@ -1000,12 +1053,16 @@ class Session:
                 record.delivered = True
 
     def _send_abort(self, run_id: int) -> Optional[int]:
-        if not self._handle:
+        handle = self._enter_handle()
+        if handle is None:
             return None
-        diagnostic = n.OwnedBytes()
-        status = self._lib.api.session.contents.abort(
-            self._handle, run_id, n.ABORT_USER_REQUEST, ctypes.byref(diagnostic)
-        )
+        try:
+            diagnostic = n.OwnedBytes()
+            status = self._lib.api.session.contents.abort(
+                handle, run_id, n.ABORT_USER_REQUEST, ctypes.byref(diagnostic)
+            )
+        finally:
+            self._leave_handle()
         self._lib.take_diagnostic(diagnostic)
         return status
 
@@ -1187,7 +1244,8 @@ class Session:
         if table.struct_size < 88 or not table.abort_shell:
             raise RuntimeError("the AgentCore library has no shell abort extension")
         diagnostic = n.OwnedBytes()
-        status = table.abort_shell(self._handle, int(operation_id), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = table.abort_shell(handle, int(operation_id), ctypes.byref(diagnostic))
         self._lib.check("session.abort_shell", status, diagnostic)
 
     def submit(self, text: str) -> int:
@@ -1202,9 +1260,10 @@ class Session:
         submitted.text = arena.view(text)
         receipt = n.InputReceipt(struct_size=ctypes.sizeof(n.InputReceipt))
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session.contents.submit_input(
-            self._handle, run_id, ctypes.byref(submitted), ctypes.byref(receipt), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session.contents.submit_input(
+                handle, run_id, ctypes.byref(submitted), ctypes.byref(receipt), ctypes.byref(diagnostic)
+            )
         self._lib.check("session.submit_input", status, diagnostic)
         return receipt.sequence
 
@@ -1215,17 +1274,16 @@ class Session:
         of a Run already going, a retry, a compaction, a Skill, a request
         still waiting for a connection. A request already sent keeps the old
         key and is not interrupted. Safe from any thread and from this Session's own
-        callbacks (a host tool, ``on_event``, ``on_ui_request``). The provider,
+        callbacks (a host tool, ``on_event``, ``on_ui_request``); while
+        :meth:`close` is destroying the Session it raises RuntimeError. The provider,
         endpoint and model stay. ``api_key`` is 1 to 16384 bytes of printable
         ASCII; anything else raises AgentCoreError and keeps the previous key.
         """
         arena = n.ViewArena()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
+        with self._borrow_handle() as handle:
             status = self._lib.api.session.contents.update_credential(
-                self._handle, arena.view(api_key), ctypes.byref(diagnostic)
+                handle, arena.view(api_key), ctypes.byref(diagnostic)
             )
         self._lib.check("session.update_credential", status, diagnostic)
 
@@ -1233,9 +1291,10 @@ class Session:
         """The Session's description as AgentCore reports it (JSON)."""
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.describe(
-            self._handle, ctypes.byref(output), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.describe(
+                handle, ctypes.byref(output), ctypes.byref(diagnostic)
+            )
         if status != n.STATUS_OK:
             self._lib.take_bytes(output)
         self._lib.check("session.describe", status, diagnostic)
@@ -1250,11 +1309,9 @@ class Session:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
+        with self._borrow_handle() as handle:
             status = control.rename_session(
-                self._handle, arena.view(json.dumps({"custom_title": custom_title})), ctypes.byref(output), ctypes.byref(diagnostic)
+                handle, arena.view(json.dumps({"custom_title": custom_title})), ctypes.byref(output), ctypes.byref(diagnostic)
             )
         data = self._lib.take_bytes(output)
         self._lib.check("session.rename_session", status, diagnostic)
@@ -1264,11 +1321,9 @@ class Session:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
+        with self._borrow_handle() as handle:
             status = self._lib.api.session_control.contents.set_run_policy(
-                self._handle, arena.view(json.dumps(policy)), ctypes.byref(output), ctypes.byref(diagnostic)
+                handle, arena.view(json.dumps(policy)), ctypes.byref(output), ctypes.byref(diagnostic)
             )
         data = self._lib.take_bytes(output)
         self._lib.check("session.set_run_policy", status, diagnostic)
@@ -1277,15 +1332,17 @@ class Session:
     def set_model(self, model: str) -> None:
         arena = n.ViewArena()
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.set_model(
-            self._handle, arena.view(model), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.set_model(
+                handle, arena.view(model), ctypes.byref(diagnostic)
+            )
         self._lib.check("session.set_model", status, diagnostic)
         self.model = model
 
     def poll_events(self) -> None:
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.poll_events(self._handle, ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.poll_events(handle, ctypes.byref(diagnostic))
         self._lib.check("session.poll_events", status, diagnostic)
         self._raise_idle_callback_error()
 
@@ -1315,17 +1372,16 @@ class Session:
             record.parts = ctypes.cast(parts, ctypes.c_void_p)
             record.part_count = len(parts)
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.append_input(
-            self._handle, ctypes.byref(record), ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.append_input(
+                handle, ctypes.byref(record), ctypes.byref(diagnostic)
+            )
         self._lib.check("session.append_input", status, diagnostic)
 
     def stop_background_work(self) -> None:
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
-            status = self._lib.api.jobs.contents.stop_all(self._handle, ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = self._lib.api.jobs.contents.stop_all(handle, ctypes.byref(diagnostic))
         self._lib.check("jobs.stop_all", status, diagnostic)
 
     def list_tasks(self) -> Dict[str, Any]:
@@ -1341,10 +1397,8 @@ class Session:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
-        with self._handle_lock:
-            if not self._handle:
-                raise RuntimeError("the Session is closed")
-            status = call(self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
+        with self._borrow_handle() as handle:
+            status = call(handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
         if status != n.STATUS_OK:
             self._lib.take_bytes(output)
         self._lib.check(operation, status, diagnostic)
@@ -1355,9 +1409,10 @@ class Session:
         if permission_code is None:
             raise ValueError("permission_mode must be one of %s" % ", ".join(n.PERMISSION_MODES))
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.update_permission_mode(
-            self._handle, permission_code, ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.update_permission_mode(
+                handle, permission_code, ctypes.byref(diagnostic)
+            )
         self._lib.check("session.update_permission_mode", status, diagnostic)
         self._raise_idle_callback_error()
 
@@ -1380,9 +1435,10 @@ class Session:
         if position >= 1 << 64:
             raise ValueError("position must fit in 64 bits")
         diagnostic = n.OwnedBytes()
-        status = self._lib.api.session_control.contents.rewind_to_user_message(
-            self._handle, position, ctypes.byref(diagnostic)
-        )
+        with self._borrow_handle() as handle:
+            status = self._lib.api.session_control.contents.rewind_to_user_message(
+                handle, position, ctypes.byref(diagnostic)
+            )
         self._lib.check("session.rewind_to_user_message", status, diagnostic)
 
     def close(self, timeout: Optional[float] = None) -> None:
@@ -1392,10 +1448,12 @@ class Session:
         :meth:`run` on another thread) is aborted and waited for first, since
         AgentCore refuses to destroy a Session with an active Run. Abort is
         cooperative: a host tool or ``on_ui_request`` that blocks keeps the
-        Run, and so ``close()``, waiting. With ``timeout`` (seconds) a Run
-        that has not returned by then raises TimeoutError and the Session
-        stays open; the abort stays requested, so that Run still ends
-        ``aborted``. The handle is dropped only once AgentCore has destroyed
+        Run, and so ``close()``, waiting. Calls on the Session already made
+        from other threads are waited for too; once those have returned,
+        new calls raise RuntimeError until AgentCore has answered. With
+        ``timeout`` (seconds) a Run or call that has not returned by then
+        raises TimeoutError and the Session stays open; the abort stays
+        requested, so that Run still ends ``aborted``. The handle is dropped only once AgentCore has destroyed
         the Session; on a refusal it is kept, so the Session stays usable and
         ``close()`` can be retried. Calling it from one of this Session's own
         callbacks, or from a callback of a child Session's Run that one of
@@ -1414,13 +1472,24 @@ class Session:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("the active Run did not return within %ss; the Session stays open" % timeout)
         try:
-            if not self._handle:
-                return
-            diagnostic = n.OwnedBytes()
             with self._handle_lock:
-                status = self._lib.api.session.contents.destroy(self._handle, ctypes.byref(diagnostic))
-                if status == n.STATUS_OK:
-                    self._handle = ctypes.c_void_p()
+                if not self._handle:
+                    return
+                self._closing = True
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if not self._handle_idle.wait_for(lambda: not self._handle_calls, remaining):
+                    self._closing = False
+                    raise TimeoutError("a call on the Session did not return within %ss; the Session stays open" % timeout)
+                handle = self._handle
+            diagnostic = n.OwnedBytes()
+            status = None
+            try:
+                status = self._lib.api.session.contents.destroy(handle, ctypes.byref(diagnostic))
+            finally:
+                with self._handle_lock:
+                    if status == n.STATUS_OK:
+                        self._handle = ctypes.c_void_p()
+                    self._closing = False
             if status == n.STATUS_OK:
                 if self in self._runtime._sessions:
                     self._runtime._sessions.remove(self)

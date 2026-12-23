@@ -185,7 +185,7 @@ optional-capability negotiation, or compatibility shim:
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
   `SessionRestoreConfigV1`, `RunInputV1`, and `RunResultV1` are respectively
-  96, 168, 64, 64, 104, and 72 bytes on the required 64-bit ABI;
+  96, 168, 88, 64, 104, and 72 bytes on the required 64-bit ABI;
   `RuntimeConfigV1` replaces one reserved word with `enable_teams` (offset 64),
   the flag that admits the team tools. Revision 29 consumed the next reserved
   word for `preview` (offset 72). Revision 30 consumes the last two: one for
@@ -209,7 +209,7 @@ optional-capability negotiation, or compatibility shim:
   subject to Session tool selection and ordinary kernel admission. The set
   propagates to children. It is runtime configuration, never a
   model-controlled wire field.
-- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 120 and 72 bytes
+- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 136 and 72 bytes
   (see "Runtime settings");
   `RunInputPartV1` is 72 bytes, and `RunInputV1` replaces two former reserved
   words with the `parts` pointer (offset 72) and `part_count` (offset 80) of
@@ -4660,8 +4660,16 @@ pending background Host calls: the wait for the job threads cannot finish while 
 callback is still blocked, so a Host whose callback thread waits for that wait to
 end (a JavaScript thread blocked inside `destroy`, for example) must answer those
 calls in `on_event` on this notice. The Node addon does that on the calling
-thread and refuses later calls with `session closing`; a Host with no such calls
-ignores the notice, and the C, Python and Rust SDKs need no change. The notice
+thread and refuses later calls with `session closing`. A Host with no such calls
+ignores the notice, but must not call `destroy` or `stop_all` while holding a
+lock that its callbacks take: the notice reaches `on_event` on that thread, and
+the call waits for the job threads whose background Host tools run there, so a
+callback that takes the lock waits for the call that waits for it. The Python
+package keeps the notice from its
+listeners, calls `destroy` and `stop_all` without holding a lock that its other
+methods take, waits for calls already made on the Session before `destroy`, and
+has those methods raise `RuntimeError` once `close()` has begun. The C, Rust and
+Zig SDKs leave callbacks and locking to the Host and change nothing. The notice
 does not depend on any callback flag and does not go through `poll_events`.
 If the Host's `on_event` returns anything other than `EVENT_CONTINUE` for the
 notice, the cleanup still runs to its end. `stop_all` then returns
