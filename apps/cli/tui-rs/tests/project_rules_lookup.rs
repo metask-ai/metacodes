@@ -72,7 +72,11 @@ fn strings(value: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-const EXPECTED_UNKNOWN_FORMS: &[&str] = &[];
+const EXPECTED_UNKNOWN_FORMS: &[&str] = &[
+    "no_session_rules_beside_sessions_under_canonical_hash",
+    "no_session_rules_beside_sessions_under_legacy_raw_hash",
+    "no_session_missing_sessions_root_is_no_rules",
+];
 
 const KNOWN_KEYS: &[&str] = &[
     "name",

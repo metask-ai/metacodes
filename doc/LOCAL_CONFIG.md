@@ -297,10 +297,27 @@ object in `<state root>/config.json`:
   stops the loop with the reason and leaves the goal active. Headless (`-p`)
   refuses a Run before any request when the project has active rules and its
   session directory cannot be opened, since the rule checks could not be
-  recorded. Two gaps remain for now: in the interactive interface a
-  `context: fork` Skill the user invokes directly is refused
-  (`ProjectRulesUnsupportedForIsolatedRun`) even when the project has no
-  active rules, and Teamwork (preview) seats run outside the project rules.
+  recorded. A `context: fork` Skill the user invokes directly runs its own
+  loop outside the gate, so it is checked first: with no active project
+  rules it runs; with active rules it is refused
+  (`ProjectRulesUnsupportedForIsolatedRun`) and the refusal names the rules
+  directory; a location the lookup cannot check refuses it with
+  `ProjectRulesLookupUnavailable` and that path. Teamwork (preview) seats
+  also run outside the gate, so on a Session that enforces project rules
+  Teamwork refuses to prepare, interview or start while the project has
+  active rules (`ProjectRulesUnsupportedForTeamwork`, naming the rules
+  directory) or while the lookup cannot check a location (the path is in
+  the refusal); this covers `/teamwork` in the interactive interface.
+  `metacodes teamwork run`, `resume` and `mcp` check the same locations for
+  the working directory (the state root, the repository root, the working
+  directory, the legacy root, and, as there is no session directory, the
+  location beside a session derived from the sessions root and the working
+  directory's canonical and legacy hashes; a sessions root that does not
+  exist holds no rules) and exit 1 with the same messages; `resume` also
+  checks the repository of the saved run, so resuming from another
+  directory is refused the same way. They exit
+  before any model request; `metacodes teamwork status` keeps working, so a
+  run that is already going can still be inspected.
 - Headless (`-p`) writes progress and failure hints as single lines to stderr
   only, keeping stdout and `--json` clean. The full-screen TUI shows a transient
   single-line `Preparing the Lean component…` indicator only while a Run is
@@ -312,7 +329,10 @@ Offline management commands:
 - `metacodes lean status [--json]`: report state (`installed_ok`,
   `not_installed`, `disabled_by_config`, `downloading`, `corrupt`,
   `digest_mismatch`, `env_override`), location, path, digest, provenance, and
-  source without making network requests.
+  source without making network requests. `--json` also reports
+  `active_rules`: whether any project under the state root or the sessions
+  root has active project rules (what `update` and `install --upgrade` use to
+  decide whether to download the new version's kernel).
 - `metacodes lean install [--from <path>]`: download and verify the pinned Lean
   kernel, or install from a local unpacked directory or archive matching this
   build's pin. Development builds without an archive pin reject network
@@ -322,6 +342,29 @@ Offline management commands:
   an unpacked directory; `.tar.gz` is accepted only when the build pins it.
 - `metacodes lean remove`: remove installed Lean kernel files and installer
   leftovers while preserving `<state root>/project-rules/`.
+
+The kernel goes into `<prefix>/libexec/metacodes/` when that directory can be
+created and written, and into `<state root>/components/lean-kernel/` otherwise
+(a read-only install, or only its `libexec` read-only); when neither can be
+written, `lean install` names both directories and why. An installed kernel in
+either place is used before `auto_download` is looked at: the switch only
+decides whether a missing kernel may be downloaded.
+
+A development install (`scripts/install.sh --dev`) carries no Lean kernel, and
+the archive its pin names is not published. The script ends with the command
+that installs the kernel it built (`<prefix>/bin/metacodes lean install --from
+<checkout>/zig-out/dev-unit-lean`), and when such a build cannot download its
+archive, the error names the same command.
+
+An installed kernel that no longer matches this build's pin (left by an
+upgrade, replaced by hand, or damaged; `lean status` and `doctor` report
+`corrupt` or `digest_mismatch`) is reinstalled the next time Lean is needed,
+through the same verified download and atomic publish, unless
+`auto_download` is false. A damaged kernel in the prefix never hides a valid
+one in `<state root>/components/lean-kernel/`: it is removed and the valid one
+is used, without a download. A process older than its install (the install's
+`manifest.json` pins another kernel) never reinstalls its own kernel; its
+checks fail closed until it is restarted.
 
 In `metacodes doctor`, each Lean kernel check reports a `state` field. An
 absent Lean kernel (`not_installed`, `disabled_by_config`, or `downloading`) is

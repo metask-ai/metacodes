@@ -644,6 +644,7 @@ pub const Session = struct {
         var result = std.mem.zeroes(wire.CompactResultV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         const status = self.api.sessionControl().compact()(self.handle, operation_id, &result, &diagnostic);
+        if (status == wire.STATUS_OK) self.refusal.set(if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "");
         try self.settle(status, &diagnostic);
         return result;
     }

@@ -1350,7 +1350,7 @@ fn the_screen_answers_during_compact_and_escape_cancels_it() {
     s.wait_for("queued below", |s| screen_has(s, "⏳ queued"));
     s.send(b"\x1b");
     s.wait_for("cancelled", |s| {
-        screen_has(s, "Compaction was interrupted; nothing changed.")
+        screen_has(s, "Compaction cancelled; history was not changed.")
     });
     assert!(!gate.released());
     s.wait_for("queued input sent", |s| screen_has(s, "⏺ AFTER-CANCEL"));

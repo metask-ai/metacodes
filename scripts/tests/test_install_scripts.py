@@ -418,6 +418,44 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("--shared-state", argv)
 
+    def broken_unit(self, body):
+        unit = self.unit("0.19.0", True, shared_state=True)
+        exe = unit / "bin" / "metacodes"
+        exe.write_text("#!/bin/sh\necho call >> \"$STUB_CALLS\"\n" + body, encoding="utf-8")
+        exe.chmod(0o755)
+        return unit
+
+    def test_a_unit_whose_help_crashes_or_prints_nothing_stops_the_install_and_changes_nothing(self):
+        home = self.tmp / "home"
+        prefix = home / ".local" / "opt" / "metacodes"
+        calls = self.tmp / "calls"
+        for name, body, detail in (
+            ("crash", "kill -SEGV $$\n", "killed by signal 11"),
+            ("empty", "exit 0\n", "exit 0 with no output"),
+            ("failure", "echo oops >&2\nexit 3\n", "exit code 3"),
+        ):
+            with self.subTest(case=name):
+                if calls.exists():
+                    calls.unlink()
+                code, err, argv = self.install(self.broken_unit(body), prefix, env={"STUB_CALLS": str(calls)})
+                self.assertNotEqual(code, 0, err)
+                self.assertIn("the program in this package cannot run on this machine", err)
+                self.assertIn(detail, err)
+                self.assertIn("nothing was changed", err)
+                self.assertIsNone(argv)
+                self.assertEqual(calls.read_text(encoding="utf-8").count("call"), 2)
+                self.assertFalse(prefix.exists())
+                self.assertFalse((home / ".metacodes").exists())
+                self.assertFalse((home / ".metask").exists())
+
+    def test_an_older_unit_whose_help_works_but_lacks_shared_state_still_installs_without_it(self):
+        prefix = self.tmp / "home" / ".local" / "opt" / "metacodes"
+        code, err, argv = self.install(self.unit("0.18.2", True, sources=True), prefix)
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(argv)
+        self.assertNotIn("--shared-state", argv)
+        self.assertNotIn("cannot run on this machine", err)
+
     def test_an_earlier_unit_is_held_to_the_installers_version_order(self):
         cases = order_cases()
         for shell in posix_shells():
@@ -904,6 +942,8 @@ class InstallShTest(unittest.TestCase):
         archive = recorded["kernel_pins-archive"][recorded["kernel_pins-archive"].index("--archive") + 1]
         self.assertTrue(Path(archive).name.startswith("metacodes-lean-kernel-0.9.0-dev+0123456789ab-"))
         self.assertIn("-Dlean-kernel-archive-name=lean.tar.xz", verify)
+        prefix = argv[argv.index("--prefix") + 1]
+        self.assertIn(f"install.sh: the Lean kernel is not installed; to add it, run: {prefix}/bin/metacodes lean install --from {lean_prefix}", err)
 
     def test_a_failed_dev_build_prints_the_last_40_lines_of_its_log_and_keeps_the_exit_code(self):
         for shell in posix_shells():
@@ -1294,6 +1334,57 @@ class InstallPs1Test(unittest.TestCase):
         for (candidate, installed, older), answer in zip(cases, answers):
             with self.subTest(candidate=candidate, installed=installed):
                 self.assertEqual(answer, str(older))
+
+
+    def test_install_ps1_stops_when_the_units_help_crashes_or_prints_nothing_and_accepts_an_older_unit(self):
+        text = INSTALL_PS1.read_text(encoding="utf-8")
+        match = re.search(r"^function Get-UnitHelp\(.*?^\}$", text, re.S | re.M)
+        self.assertIsNotNone(match)
+        if os.name == "nt":
+            suffix = ".cmd"
+            bodies = (
+                ("failure", "@echo oops 1>&2\r\n@exit /b 3\r\n"),
+                ("empty", "@exit /b 0\r\n"),
+                ("older", "@echo usage: metacodes install --prefix ^<dir^> [--upgrade] [--allow-downgrade]\r\n@exit /b 0\r\n"),
+            )
+        else:
+            suffix = ""
+            bodies = (
+                ("crash", "#!/bin/sh\nkill -SEGV $$\n"),
+                ("failure", "#!/bin/sh\necho oops >&2\nexit 3\n"),
+                ("empty", "#!/bin/sh\nexit 0\n"),
+                ("older", "#!/bin/sh\necho 'usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]'\nexit 0\n"),
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            units = {}
+            for name, body in bodies:
+                exe = Path(directory) / (name + suffix)
+                exe.write_text(body, encoding="utf-8")
+                exe.chmod(0o755)
+                units[name] = exe
+            script = match.group(0) + "\n" + "".join(
+                f"try {{ $h = Get-UnitHelp '{exe}'; '{name}: ok ' + ($h -match '--allow-downgrade') }} catch {{ '{name}: ' + $_.Exception.Message }}\n"
+                for name, exe in units.items()
+            )
+            path = Path(directory) / "probe.ps1"
+            path.write_text(script, encoding="utf-8-sig")
+            completed = subprocess.run(
+                [powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        lines = {line.split(":", 1)[0]: line for line in completed.stdout.splitlines() if ":" in line}
+        for name in [name for name, _ in bodies if name != "older"]:
+            self.assertIn("cannot run on this machine", lines[name])
+            self.assertIn("nothing was changed", lines[name])
+        self.assertIn("exit 0 with no output", lines["empty"])
+        self.assertIn("exit code 3", lines["failure"])
+        self.assertEqual(lines["older"], "older: ok True")
 
 
 if __name__ == "__main__":

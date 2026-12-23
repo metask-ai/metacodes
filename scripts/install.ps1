@@ -79,6 +79,26 @@ function Get-UnitRoot([string]$Directory) {
     throw "install.ps1: $Directory holds no release manifest.json"
 }
 
+function Get-UnitHelp([string]$Exe) {
+    $status = $null
+    foreach ($attempt in 1..2) {
+        $savedPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $code = $null
+        try {
+            $text = & $Exe install --help 2>&1 | Out-String
+            $code = $LASTEXITCODE
+        } catch {
+            $status = "could not start: $($_.Exception.Message)"
+        } finally { $ErrorActionPreference = $savedPreference }
+        if ($null -ne $code) {
+            if ($code -eq 0 -and $text.Trim()) { return $text }
+            $status = if ($code -eq 0) { 'exit 0 with no output' } else { "exit code $code" }
+        }
+    }
+    throw "install.ps1: the program in this package cannot run on this machine: ``metacodes install --help`` failed twice ($status); nothing was changed"
+}
+
 function Expand-Unit([string]$Path, [string]$Name, [string]$Work) {
     if (Test-Path -LiteralPath $Path -PathType Container) { return Get-UnitRoot $Path }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "install.ps1: $Path does not exist" }
@@ -178,11 +198,8 @@ try {
     # A unit refuses to replace a newer install with an older version, but only
     # units released after 0.5.0 carry that check (their `install --help` names
     # --allow-downgrade). For an earlier unit this script makes the same check;
-    # a unit that carries it decides for itself. Windows PowerShell turns a
-    # native command's redirected stderr into errors, hence 'Continue'.
-    $savedPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try { $help = & $exe install --help 2>&1 | Out-String } finally { $ErrorActionPreference = $savedPreference }
+    # a unit that carries it decides for itself.
+    $help = Get-UnitHelp $exe
     $unitGuards = $help -match '--allow-downgrade'
     $unitSources = $help -match '--release-base'
     $record = Join-Path $Prefix 'etc\metacodes\install.json'

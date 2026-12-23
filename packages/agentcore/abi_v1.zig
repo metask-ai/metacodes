@@ -2142,7 +2142,7 @@ const AbiSession = struct {
         if (phase == .poisoned) self.facade_poisoned.store(true, .release);
         if (!self.emitTerminalRunStateIfOpen(session_id, run_id, phase))
             return self.failOnRecordedCallbackFailure(out_error);
-        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -3637,18 +3637,25 @@ const AbiSession = struct {
         // `budget_provider` when Core returns. Wait for it on every exit:
         // the provider lives in this frame, and until it drains Core answers
         // BUSY to the measurement below, which would poison the facade.
-        const report = self.core_session.compactUsingBorrowedProvider(
+        var report = self.core_session.compactUsingBorrowedProvider(
             operation_id,
-            .{ .commit_guard = .{
-                .ctx = &compact_guard,
-                .allowFn = CompactGuard.allows,
-            } },
+            .{
+                .commit_guard = .{
+                    .ctx = &compact_guard,
+                    .allowFn = CompactGuard.allows,
+                },
+                .on_summary_failure = .keep_history,
+            },
             budget_provider.provider(),
         ) catch |err| {
             self.core_session.awaitProviderCancelsDrained();
             return err;
         };
         self.core_session.awaitProviderCancelsDrained();
+        if (report.outcome == .summary_failed and controller.outcome() != .none) {
+            report.outcome = .refused;
+            report.summary_failure = .budget;
+        }
         self.recordTerminal(.compact, operation_id);
         const usage = self.measureDurableUsage() catch |err| {
             self.facade_poisoned.store(true, .release);
@@ -11271,8 +11278,13 @@ fn sessionCompact(
     const out = out_result orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
     self.syncMetaskCatalog(false);
-    const report = self.compactBudgeted(operation_id) catch |err|
-        return failError(compactStatus(err), err, out_error);
+    var model_failure = core.api_model_error.Capture{};
+    const report = report: {
+        const scope = core.api_model_error.Scope.enter(&model_failure);
+        defer scope.exit();
+        break :report self.compactBudgeted(operation_id) catch |err|
+            return failError(compactStatus(err), err, out_error);
+    };
     const persist_outcome = self.persistTranscript();
     compact_persisted = true;
     const window_tokens = self.core_session.provider.provider().maxInputTokens();
@@ -11284,7 +11296,7 @@ fn sessionCompact(
             .degraded => wire.COMPACT_DEGRADED,
             // A budget refusal of the replacement reports as the frozen v1
             // ABORTED code; the budget outcome carries the reason.
-            .aborted, .budget, .refused => wire.COMPACT_ABORTED,
+            .aborted, .budget, .refused, .summary_failed => wire.COMPACT_ABORTED,
         },
         .before_context_tokens = @intCast(report.before_tokens),
         .after_context_tokens = @intCast(report.after_tokens),
@@ -11298,7 +11310,32 @@ fn sessionCompact(
         .transcript_error_code = transcriptErrorCode(persist_outcome),
         .reserved = [_]u64{0} ** 1,
     };
+    var diagnostic: [1536]u8 = undefined;
+    const failure: ?core.compact_kernel.SummaryFailure = switch (report.outcome) {
+        .compacted, .no_change, .degraded, .aborted => null,
+        .summary_failed => report.summary_failure orelse .{ .request_failed = .empty },
+        .budget, .refused => .budget,
+    };
+    if (failure) |cause| writeDiagnostic(allocator, compactFailureText(&diagnostic, cause, &model_failure), out_error);
     return wire.STATUS_OK;
+}
+
+fn compactFailureText(
+    buf: []u8,
+    failure: core.compact_kernel.SummaryFailure,
+    model_failure: *const core.api_model_error.Capture,
+) []const u8 {
+    const unchanged = "the Conversation is unchanged";
+    if (failure == .request_failed and failure.request_failed == .err and model_failure.has_failure) {
+        const detail = model_failure.failure.view();
+        if (detail.http_status) |http_status|
+            return std.fmt.bufPrint(buf, "compact: the summary request failed with HTTP {d}: {s}; " ++ unchanged, .{ http_status, detail.message }) catch
+                "compact: the summary request failed; " ++ unchanged;
+        return std.fmt.bufPrint(buf, "compact: the summary request failed: {s}; " ++ unchanged, .{detail.message}) catch
+            "compact: the summary request failed; " ++ unchanged;
+    }
+    return std.fmt.bufPrint(buf, "compact: {f}; " ++ unchanged, .{failure}) catch
+        "compact: the summary could not be made; " ++ unchanged;
 }
 
 fn sessionAbortCompact(
@@ -11715,10 +11752,28 @@ fn sessionReloadHooks(self: *AbiSession, request: []const u8, failure: *auth_log
     return run_controls.reloadHooks(self.core_session, failure);
 }
 
+fn refuseTeamworkUnderProjectRules(self: *AbiSession, failure: *auth_login.Failure) auth_login.Error!void {
+    if (self.core_session.run_control.project_rules != .enforced) return;
+    var found = self.core_session.activeProjectRules(allocator) catch |err| switch (err) {
+        error.OutOfMemory => return auth_login.outOfMemory(failure),
+        else => return auth_login.refuse(failure, wire.STATUS_INVALID_STATE, @errorName(err)),
+    };
+    defer found.deinit(allocator);
+    const message = switch (found) {
+        .none => return,
+        .found => |rules| std.fmt.allocPrint(allocator, core.project_rule_activation.teamwork_refused_format, .{rules.directory}),
+        .unavailable => |path| std.fmt.allocPrint(allocator, core.project_rule_activation.lookup_unavailable_format, .{path}),
+    } catch return auth_login.outOfMemory(failure);
+    const refused = auth_login.refuse(failure, wire.STATUS_INVALID_STATE, message);
+    failure.owned_message = message;
+    return refused;
+}
+
 fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
         self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
@@ -11735,6 +11790,7 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
@@ -11750,6 +11806,7 @@ fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    try refuseTeamworkUnderProjectRules(self, failure);
     self.syncMetaskCatalog(false);
     return teamwork_session.start(&self.teamwork, request, failure);
 }

@@ -170,54 +170,120 @@ pub fn summarizeAbortableWithGate(
     usage_out: *UsageDelta,
     gate: ?@import("request_gate.zig").Gate,
 ) error{ Aborted, RequestBudgetDenied }!?[]u8 {
+    return switch (attemptSummary(allocator, provider, drop_msgs, model_override, abort, usage_out, gate)) {
+        .summary => |summary| summary,
+        .failed => |failure| switch (failure) {
+            .cancelled => error.Aborted,
+            .budget => error.RequestBudgetDenied,
+            .request_failed, .declined => null,
+        },
+    };
+}
+
+pub const RequestFailure = union(enum) {
+    err: anyerror,
+    stopped: StopReason,
+    empty,
+};
+
+pub const SummaryFailure = union(enum) {
+    request_failed: RequestFailure,
+    declined: StopReason,
+    cancelled,
+    budget,
+
+    pub fn format(self: SummaryFailure, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .request_failed => |cause| switch (cause) {
+                .err => |err| try w.print("the summary request failed: {s}", .{@errorName(err)}),
+                .stopped => |stop| try w.print("the summary request ended with stop reason {s}", .{@tagName(stop)}),
+                .empty => try w.writeAll("the summary request returned no text"),
+            },
+            .declined => |stop| try w.print("the model declined to write the summary (stop reason {s})", .{@tagName(stop)}),
+            .cancelled => try w.writeAll("the summary request was cancelled"),
+            .budget => try w.writeAll("the checkpoint budget does not allow the summary"),
+        }
+    }
+};
+
+pub const SummaryAttempt = union(enum) {
+    summary: []u8,
+    failed: SummaryFailure,
+};
+
+fn requestFailed(err: anyerror) SummaryAttempt {
+    return .{ .failed = .{ .request_failed = .{ .err = err } } };
+}
+
+fn unadoptedFailure(text: []const u8, stop_reason: StopReason) SummaryFailure {
+    return switch (stop_reason) {
+        .refusal, .content_filtered => .{ .declined = stop_reason },
+        else => if (stop_reason == .tool_use or stop_reason.isAbnormalTerminal())
+            .{ .request_failed = .{ .stopped = stop_reason } }
+        else if (text.len == 0)
+            .{ .request_failed = .empty }
+        else
+            .{ .request_failed = .{ .err = error.OutOfMemory } },
+    };
+}
+
+pub fn attemptSummary(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    drop_msgs: []const msg.Message,
+    model_override: ?[]const u8,
+    abort: *const AbortSignal,
+    usage_out: *UsageDelta,
+    gate: ?@import("request_gate.zig").Gate,
+) SummaryAttempt {
     usage_out.* = .{};
-    if (drop_msgs.len == 0) return null;
-    if (abort.isAborted()) return error.Aborted;
+    if (drop_msgs.len == 0) return .{ .failed = .{ .request_failed = .empty } };
+    if (abort.isAborted()) return .{ .failed = .cancelled };
 
     var transcript_buf: std.ArrayList(u8) = .empty;
     defer transcript_buf.deinit(allocator);
     for (drop_msgs) |m| {
         const role = if (m.role == .user) "User" else "Assistant";
-        transcript_buf.appendSlice(allocator, role) catch return null;
-        transcript_buf.appendSlice(allocator, ": ") catch return null;
+        transcript_buf.appendSlice(allocator, role) catch |err| return requestFailed(err);
+        transcript_buf.appendSlice(allocator, ": ") catch |err| return requestFailed(err);
         for (m.blocks) |b| switch (b) {
-            .text => |t| transcript_buf.appendSlice(allocator, t) catch return null,
+            .text => |t| transcript_buf.appendSlice(allocator, t) catch |err| return requestFailed(err),
             .tool_use => |tu| {
-                transcript_buf.appendSlice(allocator, "[tool ") catch return null;
-                transcript_buf.appendSlice(allocator, tu.name) catch return null;
-                transcript_buf.appendSlice(allocator, "]") catch return null;
+                transcript_buf.appendSlice(allocator, "[tool ") catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, tu.name) catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, "]") catch |err| return requestFailed(err);
             },
             .tool_result => |tr| {
-                const cap = utf8.repairInvalidUtf8(allocator, utf8.pagePrefix(tr.content, 500)) catch return null;
+                const cap = utf8.repairInvalidUtf8(allocator, utf8.pagePrefix(tr.content, 500)) catch |err| return requestFailed(err);
                 defer allocator.free(cap);
-                transcript_buf.appendSlice(allocator, "[result: ") catch return null;
-                transcript_buf.appendSlice(allocator, cap) catch return null;
-                transcript_buf.appendSlice(allocator, "]") catch return null;
+                transcript_buf.appendSlice(allocator, "[result: ") catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, cap) catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, "]") catch |err| return requestFailed(err);
             },
             .thinking => {},
             .reasoning_item => {},
             .unknown => {},
             .image => |img| {
                 // 总结输入的占位标记(被压缩前缀整体替换为摘要,非 model-visible 会话内容)。
-                transcript_buf.appendSlice(allocator, "[image ") catch return null;
-                transcript_buf.appendSlice(allocator, img.media_type) catch return null;
-                transcript_buf.appendSlice(allocator, "]") catch return null;
+                transcript_buf.appendSlice(allocator, "[image ") catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, img.media_type) catch |err| return requestFailed(err);
+                transcript_buf.appendSlice(allocator, "]") catch |err| return requestFailed(err);
             },
         };
-        transcript_buf.append(allocator, '\n') catch return null;
+        transcript_buf.append(allocator, '\n') catch |err| return requestFailed(err);
     }
 
     const user_text = std.fmt.allocPrint(
         allocator,
         "Summarize this conversation for compaction:\n\n{s}",
         .{transcript_buf.items},
-    ) catch return null;
+    ) catch |err| return requestFailed(err);
     defer allocator.free(user_text);
     const system_prompt = loadTemplateOrDefault(
         allocator,
         COMPACT_PROMPT_FILE_ENV,
         DEFAULT_COMPACT_SYSTEM,
-    ) catch return null;
+    ) catch |err| return requestFailed(err);
     defer allocator.free(system_prompt);
     const api_msgs = [_]types.ApiMessage{.{
         .role = .user,
@@ -225,7 +291,7 @@ pub fn summarizeAbortableWithGate(
     }};
     if (gate) |request_gate| {
         const reserve = @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64);
-        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return error.RequestBudgetDenied;
+        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return .{ .failed = .budget };
     }
     var stream = provider.sendStream(
         &api_msgs,
@@ -236,25 +302,25 @@ pub fn summarizeAbortableWithGate(
         null,
         "",
     ) catch |err| {
-        if (abort.isAborted() or err == error.Aborted) return error.Aborted;
+        if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
         log.warn("compact", "summary stream failed: {s} (falling back to keep-recent)", .{@errorName(err)});
-        return null;
+        return requestFailed(err);
     };
     defer stream.deinit();
 
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(allocator);
     while (true) {
-        if (abort.isAborted()) return error.Aborted;
+        if (abort.isAborted()) return .{ .failed = .cancelled };
         const event = stream.next() catch |err| {
-            if (abort.isAborted() or err == error.Aborted) return error.Aborted;
+            if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
             log.warn("compact", "summary stream read failed: {s} (falling back to keep-recent)", .{@errorName(err)});
-            return null;
+            return requestFailed(err);
         } orelse break;
         switch (event) {
             .text => |bytes| {
                 defer allocator.free(bytes);
-                text.appendSlice(allocator, bytes) catch return null;
+                text.appendSlice(allocator, bytes) catch |err| return requestFailed(err);
             },
             .thinking => |bytes| allocator.free(bytes), // 思考过程不进 summary
             // 摘要子请求是一次性的,没有下一轮可回传;续传项就地释放。
@@ -273,8 +339,11 @@ pub fn summarizeAbortableWithGate(
             .done => {},
         }
     }
-    if (abort.isAborted()) return error.Aborted;
-    return adoptSummary(allocator, text.items, stream.stopReason());
+    if (abort.isAborted()) return .{ .failed = .cancelled };
+    const stop_reason = stream.stopReason();
+    const summary = adoptSummary(allocator, text.items, stop_reason) orelse
+        return .{ .failed = unadoptedFailure(text.items, stop_reason) };
+    return .{ .summary = summary };
 }
 
 fn accumulateUsage(total: *UsageDelta, delta: UsageDelta) void {

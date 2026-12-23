@@ -78,6 +78,7 @@ pub const Options = struct {
     /// `.env` itself is never created or touched. Null writes none.
     local_config_template: ?[]const u8 = null,
     home: ?[]const u8 = null,
+    skip_lean: bool = false,
 };
 
 pub const SourceChoice = union(enum) {
@@ -156,7 +157,20 @@ pub const UnitManifest = struct {
         strip: ?bool = null,
         tui: ?[]const u8 = null,
     } = .{},
+    components: []const Component = &.{},
     files: []const FileEntry,
+
+    pub const Component = struct {
+        name: []const u8 = "",
+        sha256: []const u8 = "",
+    };
+
+    fn leanKernelSha256(self: UnitManifest) ?[]const u8 {
+        for (self.components) |component| {
+            if (std.mem.eql(u8, component.name, "lean_kernel")) return component.sha256;
+        }
+        return null;
+    }
 };
 
 pub const SdkManifest = struct {
@@ -263,6 +277,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     const recorded_root = if (migration.keepsLegacyRoot()) "state" else chosen_root;
     const resolved_root = if (std.fs.path.isAbsolute(recorded_root)) recorded_root else try std.fs.path.join(arena, &.{ prefix, recorded_root });
     try util_fs.mkdirParents(resolved_root);
+    const had_lean = !in_place and try leanPresent(arena, io, prefix, resolved_root);
     const update_source: UpdateSource = switch (options.update_source) {
         .set => |chosen| recordedSource(chosen),
         .keep => keepUpdateSource(try previousUpdateSource(arena, io, prefix, log), manifest.release.channel),
@@ -328,6 +343,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .keep => {},
     }
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, detail_log);
+    if (!in_place and !manifestHasPath(manifest, lean_kernel_rel)) refreshLean(arena, executable, version, had_lean, options.skip_lean, log, detail_log);
     const recovered = try recoverOrphanedState(arena, io, legacy_root, resolved_root, options.home orelse @import("platform").paths.homeDir(), options.bundled_models);
     if (options.self_check) try selfCheck(arena, io, outcome, log);
     switch (migration) {
@@ -660,7 +676,7 @@ fn checkPrefix(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, version
 
     const record_path = try std.fs.path.join(arena, &.{ prefix, install_manifest_rel });
     const bytes = cwd.readFileAlloc(io, record_path, arena, .limited(64 << 10)) catch |err| switch (err) {
-        error.FileNotFound => return if (force) {} else error.PrefixOccupied,
+        error.FileNotFound => return if (force or holdsOnlyLeanFiles(io, prefix)) {} else error.PrefixOccupied,
         else => return err,
     };
     const record = std.json.parseFromSliceLeaky(InstallRecord, arena, bytes, .{ .ignore_unknown_fields = true }) catch
@@ -948,11 +964,134 @@ fn removeDroppedWithOps(
     ops: RemoveOps,
 ) !void {
     const pid = ops.pid orelse @as(u64, @intCast(@import("platform").process.currentPid()));
+    const keep_lean = try leanMatchesManifest(arena, io, prefix, new);
     for (old.files) |file| {
         checkRelative(file.path) catch continue;
         if (manifestHasPath(new, file.path)) continue;
+        if (keep_lean and isLeanKernelFile(file.path)) continue;
         try removeFileWithOps(arena, io, prefix, file.path, log, ops, pid);
     }
+    removeIfEmpty(io, try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" }));
+    removeIfEmpty(io, try std.fs.path.join(arena, &.{ prefix, "libexec" }));
+}
+
+const lean_kernel_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
+const lean_kernel_rel = "libexec/metacodes/" ++ lean_kernel_name;
+const lean_kernel_files = [_][]const u8{
+    lean_kernel_rel,
+    lean_kernel_rel ++ ".provenance.json",
+    lean_kernel_rel ++ ".build-receipt.json",
+};
+
+fn isLeanKernelFile(path: []const u8) bool {
+    for (lean_kernel_files) |rel| {
+        if (std.mem.eql(u8, path, rel)) return true;
+    }
+    return false;
+}
+
+fn isLeanOwnedName(name: []const u8) bool {
+    for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", lean_kernel_name ++ ".build-receipt.json", "install.lock", "staging", "downloads" }) |owned| {
+        if (std.mem.eql(u8, name, owned)) return true;
+    }
+    return std.mem.startsWith(u8, name, "retired-") or std.mem.startsWith(u8, name, ".tmp-lean-") or std.mem.endsWith(u8, name, ".old");
+}
+
+fn onlyEntry(io: std.Io, parent: std.Io.Dir, name: []const u8) ?std.Io.Dir {
+    var it = parent.iterate();
+    const first = (it.next(io) catch return null) orelse return null;
+    if (first.kind != .directory or !std.mem.eql(u8, first.name, name)) return null;
+    if ((it.next(io) catch return null) != null) return null;
+    return parent.openDir(io, name, .{ .iterate = true }) catch null;
+}
+
+fn holdsOnlyLeanFiles(io: std.Io, prefix: []const u8) bool {
+    var root = std.Io.Dir.cwd().openDir(io, prefix, .{ .iterate = true }) catch return false;
+    defer root.close(io);
+    var libexec = onlyEntry(io, root, "libexec") orelse return false;
+    defer libexec.close(io);
+    var owned = onlyEntry(io, libexec, "metacodes") orelse return false;
+    defer owned.close(io);
+    var it = owned.iterate();
+    while (it.next(io) catch return false) |entry| {
+        if (!isLeanOwnedName(entry.name)) return false;
+    }
+    return true;
+}
+
+fn leanMatchesManifest(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, manifest: UnitManifest) !bool {
+    const pinned = manifest.leanKernelSha256() orelse return false;
+    const digest = fileDigest(io, try std.fs.path.join(arena, &.{ prefix, lean_kernel_rel })) catch return false;
+    return std.mem.eql(u8, &digest, pinned);
+}
+
+fn leanPresent(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, resolved_state_root: []const u8) !bool {
+    const cwd = std.Io.Dir.cwd();
+    var candidates: std.ArrayList([]const u8) = .empty;
+    try candidates.append(arena, try std.fs.path.join(arena, &.{ prefix, lean_kernel_rel }));
+    try candidates.append(arena, try std.fs.path.join(arena, &.{ resolved_state_root, "components", "lean-kernel", "current" }));
+    for (candidates.items) |path| {
+        if (cwd.access(io, path, .{})) return true else |_| {}
+    }
+    return false;
+}
+
+const LeanStatusJson = struct {
+    state: []const u8 = "",
+    source: []const u8 = "",
+    auto_download: ?bool = null,
+    active_rules: bool = false,
+};
+
+const lean_install_hint = "run `metacodes lean install` when you are online, or `metacodes lean install --from <archive>` with this release's metacodes-lean-kernel archive";
+
+fn refreshLean(arena: std.mem.Allocator, executable: []const u8, version: []const u8, had_lean: bool, skip: bool, log: *std.Io.Writer, detail_log: *std.Io.Writer) void {
+    refreshLeanOrWarn(arena, executable, version, had_lean, skip, log, detail_log) catch |err| {
+        if (had_lean) log.print("warning: the Lean component for metacodes {s} was not checked ({s}); {s}\n", .{ version, @errorName(err), lean_install_hint }) catch {};
+    };
+}
+
+fn refreshLeanOrWarn(arena: std.mem.Allocator, executable: []const u8, version: []const u8, had_lean: bool, skip: bool, log: *std.Io.Writer, detail_log: *std.Io.Writer) !void {
+    const process = @import("platform").process;
+    const exe_z = try arena.dupeZ(u8, executable);
+    const status_argv = [_]?[*:0]const u8{ exe_z.ptr, "lean", "status", "--json", null };
+    const status_run = try process.capture(&status_argv, arena, .{ .timeout_ms = 60_000, .inherit_env = true });
+    if (status_run.exit_code != 0) return error.LeanStatusFailed;
+    const status = std.json.parseFromSliceLeaky(LeanStatusJson, arena, status_run.stdout, .{ .ignore_unknown_fields = true }) catch return error.LeanStatusUnreadable;
+    if (std.mem.eql(u8, status.state, "installed_ok")) {
+        if (had_lean) try detail_log.print("kept the Lean component: it matches metacodes {s}\n", .{version});
+        return;
+    }
+    if (std.mem.eql(u8, status.source, "env")) {
+        try detail_log.writeAll("left the Lean component to METACODES_LEAN_KERNEL_PATH\n");
+        return;
+    }
+    if (!had_lean and !status.active_rules) return;
+    if (skip) {
+        try log.print("the Lean component for metacodes {s} is not installed (--skip-lean); run `metacodes lean install` when you need it\n", .{version});
+        return;
+    }
+    if (status.auto_download == false) {
+        try log.print("the Lean component for metacodes {s} is not installed: lean_kernel.auto_download is false; run `metacodes lean install` when you need it\n", .{version});
+        return;
+    }
+    const install_argv = [_]?[*:0]const u8{ exe_z.ptr, "lean", "install", null };
+    const install_run = try process.capture(&install_argv, arena, .{ .timeout_ms = 180_000, .inherit_env = true });
+    if (install_run.exit_code == 0) {
+        try detail_log.print("installed the Lean component for metacodes {s}\n", .{version});
+        return;
+    }
+    try log.print("warning: the Lean component for metacodes {s} could not be installed ({s}); formal checks fail closed until it is. To repair it, {s}\n", .{ version, firstPrintableLine(arena, install_run.stderr, install_run.stdout), lean_install_hint });
+}
+
+fn firstPrintableLine(arena: std.mem.Allocator, primary: []const u8, secondary: []const u8) []const u8 {
+    const text = if (std.mem.trim(u8, primary, " \t\r\n").len > 0) primary else secondary;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const line = trimmed[0 .. std.mem.indexOfAny(u8, trimmed, "\r\n") orelse trimmed.len];
+    if (line.len == 0) return "no details";
+    const clean = arena.alloc(u8, @min(line.len, 300)) catch return "no details";
+    for (clean, line[0..clean.len]) |*out, byte| out.* = if (byte < 0x20 or byte >= 0x7f) '?' else byte;
+    return clean;
 }
 
 fn removeLegacyTuiWithOps(
@@ -3825,6 +3964,94 @@ test "install selfCheck warns and succeeds when pinned kernel is missing" {
     try testing.expect(std.mem.indexOf(u8, log.written(), lean_kernel_warning) != null);
 }
 
+test "install selfCheck passes without a word when the on-demand Lean kernel is not installed" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const prefix = try fixture.path(arena, "opt/mc");
+    const state = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const not_installed_formal = "{\"name\":\"formal_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const not_installed_project = "{\"name\":\"project_kernel\",\"resolved_path\":null,\"sha256\":null,\"expected_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"match\":false,\"source\":null,\"provenance\":null,\"state\":\"not_installed\"}";
+    const json_doc = try doctorJsonFixture(arena, state, true, not_installed_formal, not_installed_project);
+    const unit = try kernelDoctorUnit(&fixture, arena, "0.4.0", state, json_doc, 0);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix }, &log.writer);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "warning") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "self-check") == null);
+}
+
+test "install keeps a Lean kernel an older unit listed when it matches the new unit's pin, and removes one that does not" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const cwd = std.Io.Dir.cwd();
+    const Entry = struct { rel: []const u8, data: []const u8 };
+    const writeUnit = struct {
+        fn call(alloc: std.mem.Allocator, dir: []const u8, ver: []const u8, entries: []const Entry, lean_pin: []const u8) !void {
+            const c = std.Io.Dir.cwd();
+            var files: std.ArrayList(FileEntry) = .empty;
+            for (entries) |e| {
+                const full = try std.fs.path.join(alloc, &.{ dir, e.rel });
+                try c.createDirPath(testing.io, std.fs.path.dirname(full).?);
+                try c.writeFile(testing.io, .{ .sub_path = full, .data = e.data });
+                var d: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(e.data, &d, .{});
+                try files.append(alloc, .{ .path = e.rel, .sha256 = try alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower)) });
+            }
+            const m = try std.json.Stringify.valueAlloc(alloc, .{
+                .schema_version = 2,
+                .name = "metacodes-cli",
+                .release = .{ .version = ver, .channel = "stable" },
+                .build = .{ .tui = "embedded" },
+                .components = &[_]UnitManifest.Component{.{ .name = "lean_kernel", .sha256 = lean_pin }},
+                .files = files.items,
+            }, .{ .whitespace = .indent_2 });
+            try c.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "manifest.json" }), .data = m });
+        }
+    }.call;
+    const digest = struct {
+        fn of(alloc: std.mem.Allocator, data: []const u8) ![]const u8 {
+            var d: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(data, &d, .{});
+            return alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower));
+        }
+    }.of;
+    for ([_]struct { pinned: []const u8, kept: bool }{ .{ .pinned = "dev-kernel", .kept = true }, .{ .pinned = "release-kernel", .kept = false } }, 0..) |case, i| {
+        const prefix = try std.fs.path.join(a, &.{ root, try std.fmt.allocPrint(a, "prefix-{d}", .{i}) });
+        const old_unit = try std.fs.path.join(a, &.{ root, try std.fmt.allocPrint(a, "old-{d}", .{i}) });
+        const new_unit = try std.fs.path.join(a, &.{ root, try std.fmt.allocPrint(a, "new-{d}", .{i}) });
+        try writeUnit(a, old_unit, "0.19.0-dev", &.{
+            .{ .rel = "bin/metacodes", .data = "old-bin" },
+            .{ .rel = lean_kernel_rel, .data = "dev-kernel" },
+            .{ .rel = lean_kernel_rel ++ ".provenance.json", .data = "{}" },
+        }, try digest(a, "dev-kernel"));
+        try writeUnit(a, new_unit, "0.19.0", &.{.{ .rel = "bin/metacodes", .data = "new-bin" }}, try digest(a, case.pinned));
+        var log_buf: [1024]u8 = undefined;
+        var discarding: std.Io.Writer.Discarding = .init(&log_buf);
+        _ = try run(a, testing.io, old_unit, .{ .prefix = prefix, .self_check = false }, &discarding.writer);
+        _ = try run(a, testing.io, new_unit, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &discarding.writer);
+        const kernel = try std.fs.path.join(a, &.{ prefix, lean_kernel_rel });
+        const sidecar = try std.fs.path.join(a, &.{ prefix, lean_kernel_rel ++ ".provenance.json" });
+        if (case.kept) {
+            try testing.expectEqualStrings("dev-kernel", try cwd.readFileAlloc(testing.io, kernel, a, .limited(1024)));
+            try cwd.access(testing.io, sidecar, .{});
+        } else {
+            try testing.expectError(error.FileNotFound, cwd.access(testing.io, kernel, .{}));
+            try testing.expectError(error.FileNotFound, cwd.access(testing.io, sidecar, .{}));
+            try testing.expectError(error.FileNotFound, cwd.access(testing.io, try std.fs.path.join(a, &.{ prefix, "libexec" }), .{}));
+        }
+    }
+}
+
 test "install selfCheck warns and succeeds when pinned kernel bytes are corrupt" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -4362,5 +4589,32 @@ test "readUnitManifest accepts schema 2 with optional Lean fields and rejects un
         });
         try testing.expectError(error.UnsupportedManifest, readUnitManifest(a, testing.io, root));
         try testing.expectError(error.UnsupportedManifest, readInstalledUnitManifest(a, testing.io, root));
+    }
+}
+
+test "install into a prefix that holds only Lean component files an earlier uninstall left succeeds without --force, and one with other files is still refused" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    const unit = try fixture.unit(arena, "0.4.0", &unit_files);
+    for ([_]bool{ false, true }) |foreign| {
+        const prefix = try fixture.path(arena, if (foreign) "opt/foreign" else "opt/lean-only");
+        for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", "install.lock", "downloads/archive.partial", "retired-0123/x", lean_kernel_name ++ ".4242.old" }) |rel| {
+            const path = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", rel });
+            try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "x" });
+        }
+        if (foreign) try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes", "notes.txt" }), .data = "mine" });
+        var log: std.Io.Writer.Allocating = .init(arena);
+        if (foreign) {
+            try testing.expectError(error.PrefixOccupied, run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer));
+        } else {
+            const outcome = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+            try testing.expectEqualStrings("0.4.0", outcome.version);
+        }
     }
 }

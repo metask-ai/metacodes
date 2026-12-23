@@ -81,8 +81,13 @@ own `install.sh --dev`.
 - **Repairs.** It repairs an install whose files no longer match its
   manifest.
 - **Running sessions.** Exit the sessions of the install first, or pass
-  `--ignore-running` (not on Windows). Restart them afterwards: their next
-  formal-kernel check fails closed.
+  `--ignore-running` (not on Windows). Restart them afterwards: until then
+  their Lean checks fail closed.
+- **Lean component.** When the install had a downloaded Lean kernel or any
+  project has active project rules, the update downloads the new version's
+  (`--skip-lean` skips it); otherwise it downloads nothing. When that download
+  fails, the update still succeeds and says how to repair it: `metacodes lean
+  install`, or `metacodes lean install --from <archive>` offline.
 
 `--check` only reports (exit 3 when there is something to do), `--version
 X.Y.Z` picks a release, and `--json` prints the result. Downloads go through
@@ -96,9 +101,13 @@ or skip that version (`3`). It learns about a release from a background check
 at most once a day, so the notice shows from the start after the check.
 `METACODES_NO_UPDATE_CHECK=1` turns it off.
 
-The release unit is complete on every supported platform: the TUI, TinyKG (CLI
-and daemon) and both Lean governance kernels under `libexec/metacodes/`, each
-pinned into the executable ([release/LAYOUT.md](../release/LAYOUT.md)). Runtime
+The release unit is complete on every supported platform: the TUI and TinyKG
+(CLI and daemon), each pinned into the executable
+([release/LAYOUT.md](../release/LAYOUT.md)). The Lean governance kernel ships
+as a separate archive of the same release, pinned into the executable too, and
+is downloaded into `libexec/metacodes/` the first time a project activates
+project rules (`metacodes lean install [--from <archive>]` installs it
+offline; see [LOCAL_CONFIG.md](LOCAL_CONFIG.md#lean-kernel)). Runtime
 resolution checks the environment-variable pair first, then the adjacent file
 with its compiled-in digest, and `metacodes doctor` reports every runtime asset
 and the state root.
@@ -473,15 +482,18 @@ zig build test
 zig build test:lib -Doptimize=ReleaseSafe
 ```
 
-With a Lean toolchain (elan) on the machine, `zig build test` also builds both
-governance kernels from this checkout (`kernels:stage`, cached on the Lean
-sources) and runs every kernel-gated test against them; `-Dlean-kernels=on`
+With a Lean toolchain (elan) on the machine, `zig build test` also builds the
+governance kernel from this checkout (`kernels:stage`, cached on the Lean
+sources) and runs every kernel-gated test against it; `-Dlean-kernels=on`
 turns a missing toolchain into a failure, `off` skips the kernels. On Windows
 the kernel scripts run under Git for Windows' bash, never WSL's. A release
-unit from source is `zig build kernels:stage --prefix <u>` followed by
+unit from source builds the kernel into a prefix of its own, `zig build
+kernels:stage --prefix <lean>`, archives it with `python3
+scripts/release_archive.py --kind lean-kernel <lean> <dist> ...`, and then runs
 `zig build release:verify -Drelease-layout=true --prefix <u> $(python3
-scripts/kernel_pins.py <u>)`; `<u>/bin/metacodes install --prefix <dir>` then
-installs it. `scripts/install.sh --dev` does all three, plus the AgentCore SDK
+scripts/kernel_pins.py <lean> --archive <lean-archive>)`; `<u>/bin/metacodes
+install --prefix <dir>` then installs it, without the kernel (`metacodes lean
+install --from <lean>` adds it). `scripts/install.sh --dev` does all of that, plus the AgentCore SDK
 and, with `cargo` on `PATH` and a Rust build that works, the statically
 linked Rust terminal interface (`release-build.sh --staticlib`, passed as
 `-Dtui-lib` and `-Dtui-notices` on `release:verify`).

@@ -455,10 +455,10 @@ pub fn loadProvisionalGateWithLeanOptions(
     defer arena.deinit();
     const envelopes = collectEnvelopes(arena.allocator(), kg) catch return null;
     if (envelopes.len == 0) return null;
-    const config = switch (kernel.loadConfig()) {
-        .configured => |value| value,
+    const loaded = kernel.loadConfig();
+    const config = switch (loaded) {
         .invalid => return null,
-        .missing => blk: {
+        .configured, .missing => blk: {
             const explicit_state: []const u8 = if (state_root) |sr| sr else "";
             var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
             var opts = lean_opts_override orelse lean_trigger.EnsureOptions{
@@ -468,6 +468,7 @@ pub fn loadProvisionalGateWithLeanOptions(
             };
             if (opts.state_root.len == 0) opts.state_root = explicit_state;
             if (opts.state_root.len == 0) {
+                if (loaded == .configured) break :blk loaded.configured;
                 log.warn("self-evolution", "state_root unavailable for provisional gate lean download", .{});
                 return null;
             }
@@ -928,11 +929,11 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     const identity_root = rules_target.identity_root;
 
     var source = evolution.KgClientSource.init(deps.kg);
-    const kernel_config: ?kernel.Config = switch (kernel.loadConfig()) {
-        .configured => |value| value,
+    const loaded_kernel = kernel.loadConfig();
+    const kernel_config: ?kernel.Config = switch (loaded_kernel) {
         .invalid => null,
-        .missing => blk: {
-            if (!bundle_mod.hasActive(rules_dir)) break :blk null;
+        .configured, .missing => blk: {
+            if (!bundle_mod.hasActive(rules_dir)) break :blk if (loaded_kernel == .configured) loaded_kernel.configured else null;
             const explicit_state: []const u8 = if (deps.state_root) |sr| sr else "";
             var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
             var opts = deps.lean_opts_override orelse lean_trigger.EnsureOptions{
@@ -941,7 +942,7 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
                 .abort = deps.abort,
             };
             if (opts.state_root.len == 0) opts.state_root = explicit_state;
-            if (opts.state_root.len == 0) break :blk null;
+            if (opts.state_root.len == 0) break :blk if (loaded_kernel == .configured) loaded_kernel.configured else null;
             if (opts.abort == null) opts.abort = deps.abort;
             var threaded = platform_signal.threadedIo(allocator, .{});
             defer threaded.deinit();

@@ -25,8 +25,16 @@ pub const Error = error{
     AutoDownloadDisabled,
     ConfigInvalid,
     KernelEnvInvalid,
+    KernelStale,
     OutOfMemory,
 } || lean_installer.Error;
+
+pub const LoadState = enum {
+    missing,
+    invalid,
+    env,
+    adjacent,
+};
 
 pub const EnsureResult = enum {
     not_needed,
@@ -50,6 +58,7 @@ pub const EnsureOptions = struct {
     progress_cb: ?curl_download.ProgressFn = null,
     progress_interval_ms: u64 = curl_download.default_progress_interval_ms,
     inject_fallback_path: bool = true,
+    load_override: ?LoadState = null,
 };
 
 pub const KernelKind = enum {
@@ -71,6 +80,25 @@ pub fn isRefusalError(err: anyerror) bool {
 }
 
 pub fn formatFailure(buf: []u8, err: Error) []const u8 {
+    var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return formatFailureIn(buf, err, base_version.semver, detectPrefixDir(&prefix_buf));
+}
+
+pub fn formatFailureIn(buf: []u8, err: Error, version: []const u8, prefix_dir: ?[]const u8) []const u8 {
+    if (lean_installer.isArchiveUnavailable(err) and lean_installer.isDevelopmentVersion(version)) {
+        if (prefix_dir) |prefix| {
+            var scratch: [16 * 1024]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+            if (lean_installer.devInstallCommand(fixed.allocator(), prefix)) |command| {
+                if (std.fmt.bufPrint(buf, "{s}{s}", .{ lean_installer.dev_archive_missing_hint, command })) |message| {
+                    for (message) |*byte| if (byte.* < 0x20 or byte.* == 0x7f) {
+                        byte.* = '?';
+                    };
+                    return message;
+                } else |_| {}
+            }
+        }
+    }
     return switch (err) {
         error.AutoDownloadDisabled => std.fmt.bufPrint(
             buf,
@@ -83,6 +111,7 @@ pub fn formatFailure(buf: []u8, err: Error) []const u8 {
             .{lean_installer.install_from_hint},
         ) catch "lean_kernel configuration in config.json is invalid; run metacodes lean install --from <path>",
         error.KernelEnvInvalid => "METACODES_LEAN_KERNEL_PATH/SHA256/TIMEOUT_MS is invalid; fix the environment override or run metacodes lean install",
+        error.KernelStale => "this metacodes process is older than the install it runs from; restart it to use the installed Lean component",
         error.Timeout => "Lean component download timed out; retry or run metacodes lean install",
         error.Aborted => "Lean component download was cancelled; retry or run metacodes lean install",
         else => lean_installer.errorHint(@errorCast(err)),
@@ -149,19 +178,74 @@ pub const StderrProgress = struct {
     }
 };
 
-fn loadStatus(kind: KernelKind) enum { missing, invalid, configured } {
+fn loadState(kind: KernelKind, opts: EnsureOptions) LoadState {
+    if (opts.load_override) |state| return state;
     return switch (kind) {
         .formal => switch (formal_runtime.loadConfig()) {
             .missing => .missing,
             .invalid => .invalid,
-            .configured => .configured,
+            .configured => |config| if (config.source == .env) .env else .adjacent,
         },
         .project => switch (project_runtime.loadConfig()) {
             .missing => .missing,
             .invalid => .invalid,
-            .configured => .configured,
+            .configured => |config| if (config.source == .env) .env else .adjacent,
         },
     };
+}
+
+fn expectedBinarySha(opts: EnsureOptions) ?[64]u8 {
+    if (opts.pin_override) |pin| return pin.binary_sha256;
+    const raw = opts.binary_sha256_override orelse build_options.lean_kernel_expected_sha256 orelse return null;
+    if (!lean_installer.isLowerHex64(raw)) return null;
+    return raw[0..64].*;
+}
+
+fn needsRepair(allocator: std.mem.Allocator, io: std.Io, opts: EnsureOptions) error{OutOfMemory}!bool {
+    const expected = expectedBinarySha(opts) orelse return false;
+    var status = try lean_installer.inspectStatus(allocator, io, .{
+        .prefix_dir = opts.prefix_dir,
+        .state_root = opts.state_root,
+        .expected_sha256 = expected,
+    });
+    defer status.deinit(allocator);
+    return switch (status.kind) {
+        .corrupt, .digest_mismatch => true,
+        .installed_ok, .not_installed, .env_override => false,
+    };
+}
+
+fn alreadyInstalled(allocator: std.mem.Allocator, io: std.Io, opts: EnsureOptions) Error!bool {
+    const expected = expectedBinarySha(opts) orelse return false;
+    var pin: lean_installer.Pin = .{ .version = "", .binary_sha256 = expected };
+    if (opts.pin_override) |override| pin.binary_bytes = override.binary_bytes;
+    var found = (try lean_installer.locateInstalled(allocator, io, opts.prefix_dir, opts.state_root, pin, opts.inject_fallback_path)) orelse return false;
+    found.deinit(allocator);
+    return true;
+}
+
+const InstalledManifest = struct {
+    components: []const struct {
+        name: []const u8 = "",
+        sha256: []const u8 = "",
+    } = &.{},
+};
+
+fn installedManifestPin(arena: std.mem.Allocator, io: std.Io, prefix_dir: []const u8) ?[64]u8 {
+    const path = std.fs.path.join(arena, &.{ prefix_dir, "manifest.json" }) catch return null;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch return null;
+    const manifest = std.json.parseFromSliceLeaky(InstalledManifest, arena, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    for (manifest.components) |component| {
+        if (std.mem.eql(u8, component.name, "lean_kernel") and lean_installer.isLowerHex64(component.sha256)) return component.sha256[0..64].*;
+    }
+    return null;
+}
+
+fn refuseStale(arena: std.mem.Allocator, io: std.Io, prefix_dir: ?[]const u8, pin: lean_installer.Pin) Error!void {
+    const prefix = prefix_dir orelse return;
+    if (prefix.len == 0) return;
+    const installed = installedManifestPin(arena, io, prefix) orelse return;
+    if (!std.mem.eql(u8, &installed, &pin.binary_sha256)) return error.KernelStale;
 }
 
 fn resolvePinFromValues(
@@ -220,15 +304,17 @@ fn ensureKernel(
     kind: KernelKind,
     opts: EnsureOptions,
 ) Error!EnsureResult {
-    switch (loadStatus(kind)) {
-        .configured => return .ready,
+    switch (loadState(kind, opts)) {
+        .env => return .ready,
         .invalid => return error.KernelEnvInvalid,
-        .missing => {},
+        .adjacent => if (!try needsRepair(allocator, io, opts)) return .ready,
+        .missing => if (try alreadyInstalled(allocator, io, opts)) return .ready,
     }
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const pin = try checkPolicyAndPin(arena_state.allocator(), opts);
+    try refuseStale(arena_state.allocator(), io, opts.prefix_dir, pin);
 
     var outcome = try lean_installer.ensureInstalled(allocator, io, .{
         .prefix_dir = opts.prefix_dir,
@@ -247,8 +333,8 @@ fn ensureKernel(
     });
     defer outcome.deinit(allocator);
 
-    return switch (loadStatus(kind)) {
-        .configured => if (outcome.status == .installed) .installed else .ready,
+    return switch (loadState(kind, opts)) {
+        .env, .adjacent => if (outcome.status == .installed) .installed else .ready,
         .invalid => error.KernelEnvInvalid,
         .missing => error.BinaryMissingInArchive,
     };
@@ -343,6 +429,9 @@ fn runPrefetch(job: *PrefetchJob) void {
     }
     var threaded = platform_signal.threadedIo(allocator, .{});
     defer threaded.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    refuseStale(arena_state.allocator(), threaded.io(), job.prefix_dir, job.toPin()) catch return;
     var outcome = lean_installer.ensureInstalled(allocator, threaded.io(), .{
         .prefix_dir = job.prefix_dir,
         .state_root = job.state_root,
@@ -372,7 +461,10 @@ pub const Prefetcher = struct {
         var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_state.deinit();
         if (!bundle.hasActive(rules_dir)) return false;
-        if (loadStatus(.project) != .missing) return false;
+        switch (loadState(.project, opts)) {
+            .missing, .adjacent => {},
+            .env, .invalid => return false,
+        }
         const pin = checkPolicyAndPin(arena_state.allocator(), opts) catch return false;
 
         self.mutex.lock();
@@ -967,4 +1059,259 @@ test "resolvePinFromValues reads injected build archive pin and rejects partial 
     try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "../evil.tar.xz", arc_sha, 10));
     try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", "bad", 10));
     try testing.expectError(error.InvalidArchivePin, resolvePinFromValues("0.19.0", bin_sha, "a.tar.xz", arc_sha, 0));
+}
+
+fn placeInstalledKernel(arena: std.mem.Allocator, prefix: []const u8, binary_data: []const u8, sidecar_data: []const u8) ![]const u8 {
+    const dir = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, dir);
+    const bin = try std.fs.path.join(arena, &.{ dir, lean_installer.kernel_binary_name });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = bin, .data = binary_data });
+    const bin_sha = sha256Hex(sidecar_data);
+    const manifest = try kernel_fixtures.leanKernelManifest(arena, &bin_sha, sidecar_data.len);
+    const receipt = try kernel_fixtures.leanKernelBuildReceipt(arena, manifest, &bin_sha);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}.provenance.json", .{bin}), .data = manifest });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "{s}.build-receipt.json", .{bin}), .data = receipt });
+    return bin;
+}
+
+fn prefixStatus(prefix: []const u8, state: []const u8, pin: lean_installer.Pin) !lean_installer.StatusKind {
+    var status = try lean_installer.inspectStatus(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .expected_sha256 = pin.binary_sha256,
+    });
+    defer status.deinit(testing.allocator);
+    return status.kind;
+}
+
+test "an installed Lean kernel that no longer matches the pin is reinstalled by the next ensure, a matching one is reused without a request" {
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ state, "project-rules" }));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "project-rules", "active.json" }), .data = "{}" });
+
+    const new_kernel = "lean-trigger-new-pin";
+    const test_bundle = try buildTestBundle(arena, base_version.semver, new_kernel);
+    var server = TriggerTestServer{ .listener = undefined, .mode = .ok, .bytes = test_bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    const Case = struct { name: []const u8, binary: []const u8, sidecar: []const u8, before: lean_installer.StatusKind };
+    const cases = [_]Case{
+        .{ .name = "older-pin", .binary = "lean-trigger-old-pin", .sidecar = "lean-trigger-old-pin", .before = .digest_mismatch },
+        .{ .name = "appended", .binary = new_kernel ++ "xx", .sidecar = new_kernel, .before = .corrupt },
+    };
+    for (cases) |case| {
+        const prefix = try std.fs.path.join(arena, &.{ root, case.name });
+        const bin = try placeInstalledKernel(arena, prefix, case.binary, case.sidecar);
+        try testing.expectEqual(case.before, try prefixStatus(prefix, state, test_bundle.pin));
+        const before_requests = server.requests.load(.acquire);
+        const opts = EnsureOptions{
+            .prefix_dir = prefix,
+            .state_root = state,
+            .pin_override = test_bundle.pin,
+            .primary_base_override = base,
+            .fallback_base_override = base,
+            .use_env_overrides = false,
+            .inject_fallback_path = false,
+            .load_override = .adjacent,
+        };
+        try testing.expectEqual(EnsureResult.installed, try ensureForStateRootRulesForTest(testing.allocator, testing.io, opts));
+        try testing.expect(server.requests.load(.acquire) > before_requests);
+        try testing.expectEqual(lean_installer.StatusKind.installed_ok, try prefixStatus(prefix, state, test_bundle.pin));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, bin, arena, .limited(1024));
+        try testing.expectEqualStrings(new_kernel, bytes);
+
+        const after_requests = server.requests.load(.acquire);
+        try testing.expectEqual(EnsureResult.ready, try ensureForStateRootRulesForTest(testing.allocator, testing.io, opts));
+        try testing.expectEqual(after_requests, server.requests.load(.acquire));
+    }
+}
+
+test "a process whose pin differs from the pin its install's manifest names does not repair the Lean kernel and fails closed" {
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, state);
+
+    const old_bundle = try buildTestBundle(arena, base_version.semver, "lean-trigger-running-pin");
+    const installed_kernel = "lean-trigger-installed-pin";
+    const bin = try placeInstalledKernel(arena, prefix, installed_kernel, installed_kernel);
+    const manifest = try std.fmt.allocPrint(arena, "{{\"schema_version\":2,\"components\":[{{\"name\":\"lean_kernel\",\"sha256\":\"{s}\",\"delivery\":\"on_demand\"}}]}}", .{&sha256Hex(installed_kernel)});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ prefix, "manifest.json" }), .data = manifest });
+
+    var server = TriggerTestServer{ .listener = undefined, .mode = .ok, .bytes = old_bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    try testing.expectError(error.KernelStale, ensureProjectKernel(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin_override = old_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .load_override = .adjacent,
+    }));
+    try testing.expectEqual(@as(u32, 0), server.requests.load(.acquire));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, bin, arena, .limited(1024));
+    try testing.expectEqualStrings(installed_kernel, bytes);
+    var msg_buf: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, formatFailure(&msg_buf, error.KernelStale), "restart") != null);
+}
+
+test "the background prefetch also reinstalls an installed Lean kernel that no longer matches the pin" {
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ state, "project-rules" }));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "project-rules", "active.json" }), .data = "{}" });
+
+    const new_kernel = "lean-trigger-prefetch-new";
+    const test_bundle = try buildTestBundle(arena, base_version.semver, new_kernel);
+    _ = try placeInstalledKernel(arena, prefix, "lean-trigger-prefetch-old", "lean-trigger-prefetch-old");
+    var server = TriggerTestServer{ .listener = undefined, .mode = .ok, .bytes = test_bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    var prefetcher = Prefetcher{};
+    try testing.expect(startForStateRootRulesForTest(&prefetcher, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin_override = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .load_override = .adjacent,
+    }));
+    prefetcher.join();
+    prefetcher.deinit();
+    try testing.expect(server.requests.load(.acquire) >= 1);
+    try testing.expectEqual(lean_installer.StatusKind.installed_ok, try prefixStatus(prefix, state, test_bundle.pin));
+}
+
+test "a Lean kernel already installed in the state fallback is used with auto_download false, without a request" {
+    clearKernelEnv();
+    defer clearKernelEnv();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ state, "project-rules" }));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "project-rules", "active.json" }), .data = "{}" });
+
+    const test_bundle = try buildTestBundle(arena, base_version.semver, "lean-trigger-fallback-offline");
+    var server = TriggerTestServer{ .listener = undefined, .mode = .ok, .bytes = test_bundle.archive_bytes };
+    try server.start();
+    defer server.deinit();
+    const base = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{server.listener.port});
+
+    var placed = try lean_installer.ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = null,
+        .state_root = state,
+        .pin = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer placed.deinit(testing.allocator);
+    try testing.expectEqual(lean_installer.InstallLocation.state_fallback, placed.location);
+    const requests = server.requests.load(.acquire);
+
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ state, "config.json" }), .data = "{\"lean_kernel\":{\"auto_download\":false}}" });
+    try testing.expectEqual(EnsureResult.ready, try ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin_override = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .load_override = .missing,
+    }));
+    try testing.expectEqual(requests, server.requests.load(.acquire));
+
+    try std.Io.Dir.cwd().deleteTree(testing.io, try lean_installer.fallbackRoot(arena, state));
+    try testing.expectError(error.AutoDownloadDisabled, ensureForStateRootRulesForTest(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin_override = test_bundle.pin,
+        .primary_base_override = base,
+        .fallback_base_override = base,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+        .load_override = .missing,
+    }));
+}
+
+test "a development build whose Lean archive is not published names the lean install --from command for its checkout" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const checkout = try std.fs.path.join(arena, &.{ root, "checkout" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes" }));
+    const record = try std.json.Stringify.valueAlloc(arena, .{ .schema_version = "1", .version = "0.18.3-dev+0123456789ab", .state_root = "state", .update_source = .{ .kind = "checkout", .path = checkout } }, .{});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ prefix, "etc", "metacodes", "install.json" }), .data = record });
+    const command = try std.fmt.allocPrint(arena, "{s} lean install --from {s}", .{
+        try std.fs.path.join(arena, &.{ prefix, "bin", if (@import("builtin").os.tag == .windows) "metacodes.exe" else "metacodes" }),
+        try std.fs.path.join(arena, &.{ checkout, "zig-out", "dev-unit-lean" }),
+    });
+
+    var buf: [1024]u8 = undefined;
+    for ([_]Error{ error.HttpStatus, error.MissingOnMirror, error.ArchivePinMissing }) |err| {
+        const message = formatFailureIn(&buf, err, "0.18.3-dev+0123456789ab", prefix);
+        try testing.expect(std.mem.indexOf(u8, message, "this development build's Lean archive is not published") != null);
+        try testing.expect(std.mem.indexOf(u8, message, command) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, formatFailureIn(&buf, error.HttpStatus, "0.18.3", prefix), "development") == null);
+    try testing.expect(std.mem.indexOf(u8, formatFailureIn(&buf, error.Timeout, "0.18.3-dev+0123456789ab", prefix), "development") == null);
+    try testing.expect(std.mem.indexOf(u8, formatFailureIn(&buf, error.HttpStatus, "0.18.3-dev+0123456789ab", root), "development") == null);
 }

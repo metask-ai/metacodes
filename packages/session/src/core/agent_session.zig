@@ -1489,6 +1489,7 @@ pub const CompactOptions = struct {
     /// the existing Conversation replacement linearization point. Default
     /// callers retain the canonical degraded-compaction behavior.
     commit_guard: ?CompactCommitGuard = null,
+    on_summary_failure: compact_kernel.SummaryFailurePolicy = .degrade,
 };
 
 /// Synchronous isolated execution hook used by a facade that needs a fresh
@@ -1902,11 +1903,11 @@ pub const AdmittedRun = struct {
             _ = try self.finishWithoutConversation();
             return error.InvalidSessionState;
         }
-        // The executor runs its own loop, out of the project rule gate's
-        // reach: refused before anything changes, the Session still usable.
         if (self.constraints.project_rules orelse (self.session.run_control.project_rules == .enforced)) {
-            _ = try self.finishWithoutConversation();
-            return error.ProjectRulesUnsupportedForIsolatedRun;
+            if (self.session.isolatedRunRefusal()) |refusal| {
+                _ = try self.finishWithoutConversation();
+                return refusal;
+            }
         }
         try self.session.claimAdmittedRun(self.identity_value);
         self.completed = true;
@@ -4414,6 +4415,7 @@ pub const AgentSession = struct {
                     .ctx = &commit_context,
                     .commit_fn = commitCompact,
                 },
+                .on_summary_failure = options.on_summary_failure,
             },
         );
     }
@@ -5351,6 +5353,33 @@ pub const AgentSession = struct {
         if (self.rules_state_root.len > 0) return self.rules_state_root;
         if (self.require_rules_state_root) return "";
         return self.workspace.state_root;
+    }
+
+    pub fn activeProjectRules(self: *const AgentSession, allocator: std.mem.Allocator) !project_rule_activation.RulesLookupResult {
+        const state_root = self.effectiveRulesStateRoot();
+        if (state_root.len == 0 and self.require_rules_state_root) return error.ProjectRulesStateRootUnavailable;
+        return project_rule_activation.lookupActiveRules(allocator, self.rulesLookup(if (state_root.len > 0) state_root else null));
+    }
+
+    fn isolatedRunRefusal(self: *AgentSession) ?anyerror {
+        self.clearRunRefusal();
+        var found = self.activeProjectRules(self.allocator) catch |err| {
+            const report: tool_observation_journal.OpenReport = .{};
+            self.noteRunRefusal(err, &report);
+            return err;
+        };
+        defer found.deinit(self.allocator);
+        switch (found) {
+            .none => return null,
+            .found => |rules| {
+                self.run_refusal_notice = std.fmt.allocPrint(self.allocator, project_rule_activation.isolated_run_refused_format, .{rules.directory}) catch null;
+                return error.ProjectRulesUnsupportedForIsolatedRun;
+            },
+            .unavailable => |path| {
+                self.noteLookupUnavailable(path);
+                return error.ProjectRulesLookupUnavailable;
+            },
+        }
     }
 
     fn rulesLookup(self: *const AgentSession, state_root: ?[]const u8) project_rule_activation.RulesLookup {

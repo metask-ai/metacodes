@@ -214,7 +214,13 @@ fn a_session_switch_waits_for_the_compaction_and_then_takes_over() {
 }
 
 #[test]
-fn a_failed_summary_request_falls_back_and_keeps_the_latest_turn() {
+fn a_failed_summary_request_keeps_history_and_says_why() {
+    if kernel_support::skip_below_kernel_version(
+        (0, 23, 1),
+        "a manual compact that keeps history when its summary fails",
+    ) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let gate = Gate::new();
@@ -238,14 +244,17 @@ fn a_failed_summary_request_falls_back_and_keeps_the_latest_turn() {
         gate.open();
         let report = compacted(&mut inbox).expect("compact");
         kernel.compact_finished();
-        assert_eq!(report.outcome, CompactOutcome::Degraded, "{report:?}");
-        assert_eq!(
-            metacodes_tui::app::calls::compact_report(&report),
-            "Compaction fell back to dropping older messages; the summary could not be made."
+        assert_eq!(report.outcome, CompactOutcome::Aborted, "{report:?}");
+        let text = metacodes_tui::app::calls::compact_report(&report);
+        assert!(
+            text.starts_with("Compaction failed: ") && text.contains("400"),
+            "{text}"
         );
-        let after = messages(&mut kernel);
-        let last = |m: &[SavedMessage]| m.last().map(|m| (m.role.clone(), m.blocks.clone()));
-        assert_eq!(last(&after), last(&before));
+        assert!(
+            text.ends_with("; history was not changed. Run /compact to try again."),
+            "{text}"
+        );
+        assert_eq!(messages(&mut kernel), before);
         kernel.run_input("after the failed summary").expect("run");
         ended(&mut inbox);
     });

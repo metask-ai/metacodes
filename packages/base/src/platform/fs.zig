@@ -571,7 +571,7 @@ pub fn statFd(fd: Fd) !StatInfo {
     if (is_windows) {
         var st: Stat64 = undefined;
         if (_fstat64(fd, &st) != 0) return error.StatFailed;
-        return .{ .mtime_ns = @as(i128, st.st_mtime) * std.time.ns_per_s, .size = @intCast(st.st_size) };
+        return .{ .mtime_ns = windowsModifiedNs(fd) orelse @as(i128, st.st_mtime) * std.time.ns_per_s, .size = @intCast(st.st_size) };
     }
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
@@ -1484,6 +1484,23 @@ test "fileInfo reports when a file was last written, on the wall clock" {
     // After 2020-09-13 (1.6e18 ns), and in the order the files were written.
     try std.testing.expect(written_a > 1_600_000_000 * std.time.ns_per_s);
     try std.testing.expect(written_b >= written_a);
+}
+
+test "statFd and statPath report the same write time for one file, to the nanosecond" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buffer);
+    const path = try std.fmt.allocPrintSentinel(allocator, "{s}/stamped", .{root_buffer[0..root_len]}, 0);
+    defer allocator.free(path);
+    try writeWholeFile(path, "stamped contents");
+    const fd = open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    const by_handle = try statFd(fd);
+    const by_path = try statPath(path);
+    try std.testing.expectEqual(by_path.mtime_ns, by_handle.mtime_ns);
+    try std.testing.expectEqual(by_path.size, by_handle.size);
 }
 
 test "Windows: a plain open reader (no FILE_SHARE_DELETE) does block renameReplace" {

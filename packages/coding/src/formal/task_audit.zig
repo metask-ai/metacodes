@@ -205,23 +205,31 @@ pub fn executeWithLeanOptions(
     lean_opts: lean_trigger.EnsureOptions,
 ) anyerror![]u8 {
     return switch (runtime.loadConfig()) {
-        .configured => |config| executeWithConfig(ctx, args_json, config, null),
+        .configured => |config| if (config.source == .env) executeWithConfig(ctx, args_json, config, null) else ensureThenExecute(ctx, args_json, lean_opts),
         .invalid => renderPreflight(ctx, args_json, .config_invalid, null),
-        .missing => blk: {
-            var threaded = platform_signal.threadedIo(ctx.allocator, .{});
-            defer threaded.deinit();
-            var opts = lean_opts;
-            if (opts.abort == null) opts.abort = ctx.abort;
-            _ = lean_trigger.ensureFormalKernel(ctx.allocator, threaded.io(), opts) catch |err| {
-                var msg_buf: [256]u8 = undefined;
-                break :blk renderPreflight(ctx, args_json, .config_missing, lean_trigger.formatFailure(&msg_buf, err));
-            };
-            break :blk switch (runtime.loadConfig()) {
-                .configured => |config| executeWithConfig(ctx, args_json, config, null),
-                .invalid => renderPreflight(ctx, args_json, .config_invalid, null),
-                .missing => renderPreflight(ctx, args_json, .config_missing, "Lean component is not installed; run metacodes lean install"),
-            };
-        },
+        .missing => ensureThenExecute(ctx, args_json, lean_opts),
+    };
+}
+
+fn ensureThenExecute(
+    ctx: *const ToolContext,
+    args_json: []const u8,
+    lean_opts: lean_trigger.EnsureOptions,
+) anyerror![]u8 {
+    return blk: {
+        var threaded = platform_signal.threadedIo(ctx.allocator, .{});
+        defer threaded.deinit();
+        var opts = lean_opts;
+        if (opts.abort == null) opts.abort = ctx.abort;
+        _ = lean_trigger.ensureFormalKernel(ctx.allocator, threaded.io(), opts) catch |err| {
+            var msg_buf: [256]u8 = undefined;
+            break :blk renderPreflight(ctx, args_json, .config_missing, lean_trigger.formatFailure(&msg_buf, err));
+        };
+        break :blk switch (runtime.loadConfig()) {
+            .configured => |config| executeWithConfig(ctx, args_json, config, null),
+            .invalid => renderPreflight(ctx, args_json, .config_invalid, null),
+            .missing => renderPreflight(ctx, args_json, .config_missing, "Lean component is not installed; run metacodes lean install"),
+        };
     };
 }
 
