@@ -334,6 +334,7 @@ fn revisedDescription(
     verification: ?task_verification.Parsed,
 ) !?[]u8 {
     if (description == null and verification == null) return null;
+    try store.loadFromMirror();
     const task = store.get(id) orelse return error.TaskNotFound;
     const current = task_verification.TaskText.split(task.description);
     const body = description orelse current.body;
@@ -425,6 +426,7 @@ fn verifiedConclusion(ctx: *const ToolContext, kg: *KgClient, node_id: u64, conc
 }
 
 fn requireSessionTaskVerified(ctx: *const ToolContext, store: *task_store.TaskStore, id: []const u8) !void {
+    try store.loadFromMirror();
     const task = store.get(id) orelse return error.TaskNotFound;
     const passed = (try requirePassedVerification(ctx, id, task.description)) orelse return;
     passed.verification.deinit();

@@ -205,6 +205,21 @@ test "L2 the model can replace the verification, and only the new command counts
     try expectContains(try session.lastResultAfter(null, &.{ new_check, COMPLETE }), "\"ok\":true");
 }
 
+test "L2 a task another process added to the shared list is checked by its current verification" {
+    var session: Session = undefined;
+    try session.init();
+    defer session.deinit();
+    const mirror = try std.fmt.allocPrint(session.arena.allocator(), "{s}/tasks.json", .{session.root});
+    try session.store.setMirror(mirror);
+    try session.store.loadFromMirror();
+    var teammate = cc.task_store.TaskStore.init(std.testing.allocator);
+    defer teammate.deinit();
+    try teammate.setMirror(mirror);
+    _ = try teammate.create("shared", "shared work\n[verification] {\"criteria\":\"ready\",\"command\":\"test -f ready.txt\"}", null);
+    try expectContains(try session.lastResultAfter(null, &.{COMPLETE}), "test -f ready.txt");
+    try expectContains(try session.lastResultAfter(null, &.{ try session.write("ready.txt", "x"), CHECK, COMPLETE }), "\"ok\":true");
+}
+
 test "L2 without Bash plain tasks complete, but a task that has a verification stays open" {
     var session: Session = undefined;
     try session.init();
