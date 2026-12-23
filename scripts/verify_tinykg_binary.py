@@ -80,8 +80,8 @@ def native_bundle_key() -> str:
         return f"macos-{arch}"
     if sys.platform.startswith("linux") and arch in {"aarch64", "x86_64"}:
         return f"linux-{arch}"
-    if sys.platform == "win32" and arch == "x86_64":
-        return "windows-x86_64"
+    if sys.platform == "win32" and arch in {"aarch64", "x86_64"}:
+        return f"windows-{arch}"
     raise StageError(f"no bundled TinyKG for native platform: {sys.platform}/{arch}")
 
 

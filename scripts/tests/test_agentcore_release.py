@@ -714,6 +714,25 @@ class NodeBundleTest(unittest.TestCase):
     def bundle(self, **fixture) -> Path:
         return release_archive._sdk_fixture(Path(tempfile.mkdtemp(dir=self._tmp.name)), "linux", TARGET, **fixture)
 
+    def test_the_addon_is_not_built_for_another_operating_system(self) -> None:
+        version = release.contract.sdk_version(ROOT)
+        version = version.replace("-dev", "-dev+0123456789ab") if version.endswith("-dev") else version
+        other, target = ("linux", "x86_64-linux-gnu") if os.name == "nt" else ("windows", "x86_64-windows-msvc")
+        bundle = release_archive._sdk_fixture(Path(tempfile.mkdtemp(dir=self._tmp.name)), other, target, version=version)
+        manifest_path = bundle / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["contract"]["binary_abi_revision"] = release.contract.abi_revision(ROOT)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        built = Path(self._tmp.name) / "built"
+        proc = subprocess.run(
+            ["node", str(ROOT / "sdk" / "node" / "scripts" / "build.js"), "--bundle", str(bundle), "--out", str(built)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(f"the bundle is for {target}", proc.stderr)
+        self.assertFalse(built.exists())
+
     def test_a_matching_bundle_passes(self) -> None:
         self.assertEqual(self.verify(self.bundle(version="0.13.0-dev+0123456789ab")).returncode, 0)
         self.declare("0.13.0", 26)
@@ -1633,7 +1652,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count("agentcore_release.py package-base"), 1)
         self.assertIn('agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer', self.text)
         self.assertIn('base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"', self.text)
-        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 2)
+        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 3)
         self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 0)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
@@ -2151,6 +2170,7 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         self.assertNotIn("continue-on-error", posix)
         self.assertEqual(set(publish["needs"]), {
             "release-source", "test-macos-intel", "build-posix", "build-windows", "windows-arm-cross",
+            "test-windows-arm",
         })
         self.assertNotRegex(publish["if"], r"\b(always|failure)\s*\(")
         for need in publish["needs"]:
@@ -2201,6 +2221,31 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         self.assertFalse(any(s.get("uses", "").startswith("actions/upload-artifact@")
                              for s in job["steps"]))
 
+    def test_the_windows_arm64_sdk_is_packaged_and_run_before_it_is_published(self) -> None:
+        build = self.jobs["build-windows-arm"]
+        test = self.jobs["test-windows-arm"]
+        self.assertEqual(build["if"], "needs.release-source.outputs.product != 'metacodes'")
+        self.assertEqual(build["runs-on"], "windows-latest")
+        self.assertEqual(test["runs-on"], "windows-11-arm")
+        self.assertIn("build-windows-arm", test["needs"])
+        archive, = [s for s in build["steps"] if "agentcore:archive" in s.get("run", "")]
+        self.assertIn("-Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe", archive["run"])
+        self.assertIn("%KERNEL_BIN_PIN%", archive["run"])
+        self.assertFalse([s for s in build["steps"] if "release_archive.py" in s.get("run", "")])
+        upload, = [s for s in build["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+        download, = [s for s in test["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual(upload["with"]["name"], download["with"]["name"])
+        self.assertTrue(upload["with"]["name"].startswith("archives-"))
+        self.assertIn("scripts/ci_windows_sdk_archives.sh", test["steps"][-1]["run"])
+        for job in (build, test):
+            self.assertNotIn("continue-on-error", job)
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step)
+        for name, need in (("npm-stage", "build-windows-arm"), ("publish", "test-windows-arm")):
+            with self.subTest(job=name):
+                self.assertIn(need, self.jobs[name]["needs"])
+                self.assertIn(f"(needs.{need}.result == 'success' || needs.release-source.outputs.product == 'metacodes')", self.jobs[name]["if"])
+
     def test_only_the_packaging_leg_produces_intel_release_archives(self) -> None:
         tests = self.jobs["test-macos-intel"]["steps"]
         posix = self.jobs["build-posix"]["steps"]
@@ -2223,7 +2268,7 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
     def test_builds_tests_and_the_draft_check_out_the_same_source_commit(self) -> None:
         pin = "${{ needs.release-source.outputs.sha }}"
         self.assertIn("sha", self.jobs["release-source"]["outputs"])
-        for name in ("build-posix", "test-macos-intel", "build-windows", "windows-arm-cross", "publish"):
+        for name in ("build-posix", "test-macos-intel", "build-windows", "windows-arm-cross", "build-windows-arm", "test-windows-arm", "publish"):
             with self.subTest(job=name):
                 job = self.jobs[name]
                 needs = job["needs"]
@@ -2263,6 +2308,7 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                     archives += [dist / f"{lean_prefix}-{target[: -len('.tar.gz')]}.tar.xz" for target in targets]
                     archives.append(dist / f"{lean_prefix}-x86_64-windows-gnu.zip")
                 if product == "agentcore":
+                    archives.append(dist / f"{prefix}-aarch64-windows-msvc.zip")
                     archives.append(dist / "metacodes_base-0.19.0.tar.gz")
                 for archive in archives:
                     archive.write_bytes(b"archive")

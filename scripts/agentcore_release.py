@@ -50,6 +50,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract as contract  # noqa: E402  (same directory, stdlib only)
 import kernel_pins  # noqa: E402
+import npm_publish  # noqa: E402
 import release_archive  # noqa: E402
 import release_common as common  # noqa: E402
 import verify_install_prefix  # noqa: E402
@@ -463,6 +464,7 @@ def package_languages(sdk_prefix: Path, dist: Path, node: bool, formal: bool, ro
     the checkout: a `prebuilds/` inside it would mark the tree dirty for the
     release steps that follow."""
     bundle = single_bundle(sdk_prefix)
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     made = []
     wheel = load_build_wheel().build(bundle, dist, "", formal=formal, root=root)
     write_sidecar(wheel)
@@ -471,9 +473,7 @@ def package_languages(sdk_prefix: Path, dist: Path, node: bool, formal: bool, ro
         with tempfile.TemporaryDirectory() as scratch:
             package = Path(scratch) / "node"
             shutil.copytree(root / "sdk" / "node", package, ignore=shutil.ignore_patterns("prebuilds", "test", "node_modules"))
-            platform_dir = subprocess.run(
-                ["node", "-p", "process.platform + '-' + process.arch"], capture_output=True, check=True
-            ).stdout.decode("utf-8").strip()
+            platform_dir = npm_publish.platform_suffix(manifest["target"]["id"])
             build = ["node", str(root / "sdk" / "node" / "scripts" / "build.js"), "--bundle", str(bundle), "--out", str(package / "prebuilds" / platform_dir)]
             if formal:
                 build.append("--release")
@@ -481,7 +481,6 @@ def package_languages(sdk_prefix: Path, dist: Path, node: bool, formal: bool, ro
             npm = shutil.which("npm") or "npm"
             packed = subprocess.run([npm, "pack", "--silent", "--pack-destination", scratch], cwd=str(package), capture_output=True, check=True)
             source = Path(scratch) / packed.stdout.decode("utf-8").strip().splitlines()[-1]
-            manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
             target = dist / node_package_name(manifest["version"], manifest["target"]["id"])
             shutil.copyfile(source, target)
         write_sidecar(target)

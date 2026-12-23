@@ -40,6 +40,7 @@ NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
     "aarch64-linux-gnu": ("linux", "arm64"),
     "x86_64-windows-gnu": ("win32", "x64"),
     "x86_64-windows-msvc": ("win32", "x64"),
+    "aarch64-windows-msvc": ("win32", "arm64"),
 }
 POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
 PLAN_FILE = "packages.json"
@@ -97,7 +98,7 @@ class Product:
     targets: Tuple[str, ...]
 
 
-AGENTCORE = Product("agentcore", "AgentCore for Node.js, C, Zig and Rust", POSIX_TARGETS + ("x86_64-windows-msvc",))
+AGENTCORE = Product("agentcore", "AgentCore for Node.js, C, Zig and Rust", POSIX_TARGETS + ("x86_64-windows-msvc", "aarch64-windows-msvc"))
 METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
 PRODUCTS = (AGENTCORE, METACODES)
 

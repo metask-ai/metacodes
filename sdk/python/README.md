@@ -237,7 +237,8 @@ network, no API key. Without a library they skip, unless
 
 Experimental, like the AgentCore ABI it wraps: the package pins one exact ABI
 revision and follows it. Not yet published to PyPI; build the wheel as above.
-Windows is not covered by CI. Skills, MCP, checkpoints, goals and teams exist in
-the ABI but are not wrapped yet; contributions welcome.
+On Windows only the ARM64 wheel is tested, by the release workflow. Skills, MCP,
+checkpoints, goals and teams exist in the ABI but are not wrapped yet;
+contributions welcome.
 
 Use `Session.abort_teamwork_interview(run_id)` from another thread to interrupt an active interview. `Session.list_jobs()["teamwork"]` returns the pending proposal ID and the liveness of this Session’s teamwork workers.
