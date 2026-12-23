@@ -1821,3 +1821,71 @@ test "diagnostics: OOM while reporting leaks nothing" {
         }
     }.run, .{src});
 }
+
+fn preFromSettings(alloc: std.mem.Allocator, settings: []const u8) !PreHookResult {
+    var diag = Diagnostics.init(alloc);
+    defer diag.deinit();
+    var set = try parseOneReported(alloc, settings, &diag);
+    defer set.deinit();
+    return preAtExit(&set, alloc, null);
+}
+
+fn expectPreFromSettings(settings: []const u8, want: HookDecision) !void {
+    const r = try preFromSettings(testing.allocator, settings);
+    defer if (r.modified_input) |mi| testing.allocator.free(mi);
+    try testing.expectEqual(want, r.decision());
+}
+
+test "exec form: the program gets its args, so a guard that exits 2 blocks and one that exits 0 or 1 proceeds" {
+    const exec_hook = if (builtin.os.tag == .windows)
+        \\{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"cmd","args":["/c","exit {s}"]}]}]}}
+    else
+        \\{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh","args":["-c","cat >/dev/null; exit {s}"]}]}]}}
+    ;
+    const cases = [_]struct { []const u8, HookDecision }{ .{ "2", .block }, .{ "0", .proceed }, .{ "1", .proceed } };
+    for (cases) |case| {
+        const settings = try std.mem.replaceOwned(u8, testing.allocator, exec_hook, "{s}", case[0]);
+        defer testing.allocator.free(settings);
+        try expectPreFromSettings(settings, case[1]);
+    }
+}
+
+test "exec form: each args element reaches the program as one argument, spaces included" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"sh","args":["-c","cat >/dev/null; test \"$1\" = 'a b' && exit 2; exit 0","sh","a b"]}]}]}}
+    , .block);
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"sh","args":["-c","cat >/dev/null; test \"$1\" = 'a b' && exit 2; exit 0","sh","a  b"]}]}]}}
+    , .proceed);
+}
+
+test "exec form: a program that is not on PATH blocks as not started" {
+    const r = try preFromSettings(testing.allocator,
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"metacodes-no-such-program","args":[]}]}]}}
+    );
+    try expectLost(r, .not_started);
+}
+
+test "a hook with an invalid shell or args value blocks PreToolUse and runs for no other event" {
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","shell":"zsh"}]}]}}
+    , .block);
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","args":"--fix"}]}]}}
+    , .block);
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","args":[1]}]}]}}
+    , .block);
+
+    const alloc = testing.allocator;
+    var diag = Diagnostics.init(alloc);
+    defer diag.deinit();
+    var set = try parseOneReported(alloc,
+        \\{"hooks":{"Stop":[{"hooks":[{"command":"exit 2","shell":"zsh"},{"command":"exit 2","args":{}}]}]}}
+    , &diag);
+    defer set.deinit();
+    var stop = runStopHooks(set.stop, alloc, "{}", null);
+    defer stop.deinit(alloc);
+    try testing.expect(!stop.blocked);
+}
