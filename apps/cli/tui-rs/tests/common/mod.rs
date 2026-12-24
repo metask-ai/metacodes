@@ -1109,6 +1109,15 @@ impl Driver {
                 | Effect::WriteStderr(_)
                 | Effect::Panic => {}
             }
+            if let Some(bound) = self.kernel.take_rebound_skills() {
+                let now = self.state.clock;
+                let fx = metacodes_tui::app::dispatch(
+                    &mut self.state,
+                    metacodes_tui::app::Event::SkillsBound(bound),
+                    now,
+                );
+                self.apply(fx);
+            }
         }
     }
 

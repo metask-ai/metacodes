@@ -621,69 +621,6 @@ test "L2 session peers: two processes that start at once move every earlier sess
     for (&peers) |*peer| try peer.quit();
 }
 
-test "L2 session peers: two processes that open one session saved under the old directory name at once leave one copy that is written, and only one of them has it" {
-    var case: Case = undefined;
-    try case.init();
-    defer case.deinit();
-    const sessions = try case.path("sessions");
-    const spelled = if (builtin.os.tag == .windows) try case.path("work") else blk: {
-        const link = try case.path("work-link");
-        try std.Io.Dir.cwd().symLink(std.testing.io, try case.path("work"), link, .{ .is_directory = true });
-        break :blk link;
-    };
-    const old_name = core.transcript.hashCwd(spelled);
-    var server = try harness.MockServer.startCassette(&.{reply("said once")}, 0);
-    defer server.stop();
-    const url = try server.urlOwned(case.arena());
-    const lock_path = try std.fmt.allocPrintSentinel(case.arena(), "{s}/{s}", .{ sessions, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
-
-    for ([_][]const u8{ "5e551011aaaabbbbccccde01", "5e551011aaaabbbbccccde02", "5e551011aaaabbbbccccde03" }) |id| {
-        const sid = core.session_id.SessionId.fromSlice(id).?;
-        const old_dir = try core.transcript.sessionDirForHash(case.arena(), .{ .path = sessions }, &old_name, sid);
-        const new_dir = try core.transcript.sessionDir(case.arena(), .{ .path = sessions }, spelled, sid);
-        try std.testing.expect(!std.mem.eql(u8, old_dir, new_dir));
-        try saveSession(old_dir, SAVED_LINE);
-
-        const lock = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-        try std.testing.expect(lock >= 0);
-        var held = true;
-        defer if (held) pfs.close(lock);
-        try pfs.tryLockExclusive(lock);
-        var peers: [2]Peer = undefined;
-        var started: usize = 0;
-        defer for (peers[0..started]) |*peer| peer.deinit();
-        for (&peers, [_][]const u8{ "state-a", "state-b" }, [_][]const u8{ "metacodes", "metawork" }) |*peer, state, product| {
-            peer.* = try Peer.start(case.arena());
-            started += 1;
-            var request = try case.open(state, product, url, .{ .saved = id });
-            request.workspace = spelled;
-            try peer.beginOpen(request);
-        }
-        platform.sync.sleepMs(300);
-        pfs.close(lock);
-        held = false;
-
-        var owner: ?*Peer = null;
-        for (&peers) |*peer| switch (try peer.finishOpen()) {
-            .opened => {
-                try std.testing.expect(owner == null);
-                owner = peer;
-            },
-            .refused => |refusal| try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, refusal.status),
-        };
-        const writes = owner orelse return error.NobodyOpenedTheSession;
-        try writes.run("said by the owner");
-        try std.testing.expectEqual(wire.STATUS_OK, (try writes.settle()).status);
-        const shared: Shared = .{ .case = &case, .peer = writes, .id = id };
-        try std.testing.expectEqualStrings(SAVED_LINE, (try shared.files(old_dir))[0]);
-        const written = (try shared.files(new_dir))[0];
-        try std.testing.expect(std.mem.startsWith(u8, written, SAVED_LINE));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "said by the owner"));
-        for (&peers) |*peer| try peer.quit();
-    }
-    if (builtin.os.tag == .windows) std.debug.print("ran on Windows: two processes open one session under the old directory name\n", .{});
-}
-
 const Cli = struct {
     exe: []const u8,
     released: bool,

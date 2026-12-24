@@ -3586,17 +3586,15 @@ fn is_too_large(d: &mut Driver) {
 fn a_message_that_never_started_does_not_come_back_again_with_a_later_turn_that_is_too_large() {
     use metacodes_tui::app::Effect;
     for (later, box_text) in [(None, ""), (Some("second"), "second")] {
-        let mut d = shared("");
-        their_request(&mut d);
-        wait(&mut d, attach::HANDOFF_POLL);
+        let mut d = being_handed_over_with(RUN);
+        d.kernel.share.prepared.push_back(Prepared::RetryLater);
         d.state.start_generating();
         d.state.run_draft = Some("first".into());
         d.apply_effects(vec![Effect::RunInput("first".into())]);
         assert_eq!(d.state.composer.text(), "first");
         assert_eq!(d.kernel.inputs, Vec::<String>::new());
 
-        disk(&mut d, OWN).request = None;
-        wait(&mut d, attach::VIEW_PROBE);
+        late(&mut d);
         assert!(d.state.share.accepts_work());
         d.state.set_draft("");
         match later {
