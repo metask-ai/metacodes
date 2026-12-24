@@ -4198,6 +4198,21 @@ metacodes-core.read_state.Entry.byte_size: u64
 metacodes-core.read_state.Entry.read_at_ns: i128
 metacodes-core.read_state.Entry.content_hash: u64 = 0
 metacodes-core.read_state.Entry.hinted: bool = false
+metacodes-core.read_state.Entry.seen: Seen = .whole
+metacodes-core.read_state.LineSpan: struct
+metacodes-core.read_state.LineSpan.first: u64
+metacodes-core.read_state.LineSpan.end: u64
+metacodes-core.read_state.Seen: union(enum)
+metacodes-core.read_state.Seen.whole
+metacodes-core.read_state.Seen.lines: LineSet
+metacodes-core.read_state.LineSet: struct
+metacodes-core.read_state.LineSet.capacity: const = 8
+metacodes-core.read_state.LineSet.total: ?u64
+metacodes-core.read_state.LineSet.spans: [capacity]LineSpan = undefined
+metacodes-core.read_state.LineSet.len: u8 = 0
+metacodes-core.read_state.LineSet.items: fn items(self: *const LineSet) []const LineSpan
+metacodes-core.read_state.LineSet.firstUnread: fn firstUnread(self: *const LineSet) u64
+metacodes-core.read_state.LineSet.writeUnread: fn writeUnread(self: *const LineSet, writer: *std.Io.Writer) std.Io.Writer.Error!void
 metacodes-core.read_state.ReadState: struct
 metacodes-core.read_state.ReadState.allocator: std.mem.Allocator
 metacodes-core.read_state.ReadState.map: std.StringHashMap(Entry)
@@ -4206,6 +4221,8 @@ metacodes-core.read_state.ReadState.init: fn init(allocator: std.mem.Allocator) 
 metacodes-core.read_state.ReadState.deinit: fn deinit(self: *ReadState) void
 metacodes-core.read_state.ReadState.record: fn record(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64) !void
 metacodes-core.read_state.ReadState.recordHashed: fn recordHashed(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void
+metacodes-core.read_state.ReadState.recordLines: fn recordLines(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, span: LineSpan, total: ?u64) !void
+metacodes-core.read_state.ReadState.recordEdited: fn recordEdited(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void
 metacodes-core.read_state.ReadState.markHinted: fn markHinted(self: *ReadState, path: []const u8) void
 metacodes-core.read_state.ReadState.wasHinted: fn wasHinted(self: *ReadState, path: []const u8) bool
 metacodes-core.read_state.ReadState.get: fn get(self: *ReadState, path: []const u8) ?Entry

@@ -122,9 +122,15 @@ fn buildImageUserMessage(
                 std.debug.print("error: --image {s}: unsupported image type (png/jpg/jpeg/gif/webp)\n", .{path});
                 return error.UnsupportedImageType;
             };
-            const fd = pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0) catch {
+            const fd = switch (pfs.openForReading(path) catch {
                 std.debug.print("error: --image {s}: FileNotFound\n", .{path});
                 return error.FileNotFound;
+            }) {
+                .file => |fd| fd,
+                .special => |kind| {
+                    std.debug.print("error: --image {s}: it is a {s}, not a regular file\n", .{ path, kind.label() });
+                    return error.NotRegularFile;
+                },
             };
             defer _ = pfs.close(fd);
             const raw = common.readAllFromFdCapped(fd, allocator, read_tool.MAX_IMAGE_BYTES) catch |err| {
@@ -1494,6 +1500,19 @@ test "buildImageUserMessage rejects non-image .png and relabels JPEG bytes in .p
     try std.testing.expectEqual(@as(usize, 2), m.blocks.len);
     try std.testing.expectEqualStrings("image/jpeg", m.blocks[1].image.media_type);
     try std.testing.expectEqualStrings("/9j/4AAQ", m.blocks[1].image.data);
+}
+
+test "buildImageUserMessage refuses an image path that names a device" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(std.testing.io, "/dev/null", "shot.png", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "shot.png" });
+    defer a.free(path);
+    try std.testing.expectError(error.NotRegularFile, buildImageUserMessage(a, "t", path));
 }
 
 test "headless ensureRunControlLean skips when no active rules and writes stderr only on failure" {
