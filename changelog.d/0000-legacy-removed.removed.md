@@ -63,11 +63,11 @@
   `METACODES_WEB_TOKEN` stay and now shape `serve` only; without `serve` they
   are an argument error, as before without `--web` or `serve`
   ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
-- **`config.json` has no `permission_mode` any more, and `FileConfig.permission_mode`
-  is gone from the Zig source API:** the field was read and never applied. A
-  `config.json` that still holds it at the top level is ignored with one startup
-  warning that names the file; set the start mode with `--permission` or
-  `permissions.defaultMode` in `.claude/settings.json`
+- **`config.json` has no `permission_mode`, and `FileConfig.permission_mode`
+  is removed from the Zig source API:** a `config.json` that still holds it
+  at the top level is ignored with one startup warning that names the file;
+  set the start mode with `--permission` or `permissions.defaultMode` in
+  `.claude/settings.json`
   ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
 - **`metacodes-tui` has no `/theme` command, and a saved `theme` is ignored:**
   the colors follow the terminal background, dark or light, as an `auto`

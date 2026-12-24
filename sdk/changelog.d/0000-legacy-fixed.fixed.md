@@ -1,10 +1,11 @@
 - A Session's PreToolUse hooks (loaded with `reload_hooks`) refuse the tool
   call when the hook gives no complete verdict: it times out, the call's hooks
   use up their shared time, its shell cannot be started, its output passes
-  4 KB and is cut off, or the Run is stopped while it runs. Before, the call
-  went ahead. `on_event` then receives a `notification` that names the hook
-  and the cause. A hook's time limit now starts when its command starts, so a
-  slow PowerShell start on Windows no longer uses it up.
+  4 KB and is cut off, or the Run is stopped while it runs. `on_event` then
+  receives a `notification` that names the hook and the cause. A hook's time
+  limit starts when its command starts; the time before the shell starts the
+  command (such as starting PowerShell on Windows) counts only against the
+  shared time of the call's hooks.
 - `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
   at once and fetches and keeps the gateway's model list once on a library
   thread when no listing is cached under `cache/models/` (renewing an expired
@@ -18,9 +19,8 @@
   no migration
   ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
   [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
-- `set_route` now zeroes its JSON parsing arena with `std.crypto.secureZero`
-  before freeing it, so copies of the route's `api_key` and `web_search`
-  backend `api_key` decoded into the arena are not left in freed memory
+- `set_route` zeroes its JSON parsing arena with `std.crypto.secureZero`
+  before freeing it
   ([#1588](https://github.com/metask-ai/metacodes/issues/1588)). Detached
   providers (`OwnedRoute`) now own copies of both the route's and the
   `web_search` backend's `auth_scheme` header names and prefixes, preventing
