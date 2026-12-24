@@ -3089,7 +3089,11 @@ fn declines(d: &Driver, reason: HostReason) -> usize {
 }
 
 fn being_handed_over() -> Driver {
-    let mut d = shared("");
+    being_handed_over_with("")
+}
+
+fn being_handed_over_with(script: &str) -> Driver {
+    let mut d = shared(script);
     d.kernel.share.hold_jobs = true;
     their_request(&mut d);
     wait(&mut d, attach::HANDOFF_POLL);
@@ -3175,7 +3179,7 @@ fn a_wakeup_that_arrives_during_the_handover_is_cancelled_by_it_or_runs_when_it_
     assert!(d.state.pending_cron.is_empty());
     assert_eq!(d.kernel.inputs, Vec::<String>::new());
 
-    let mut d = being_handed_over();
+    let mut d = being_handed_over_with(RUN);
     d.kernel.share.prepared.push_back(Prepared::RetryLater);
     d.event(Event::CronDue(Ok(vec!["check the build".into()])));
     late(&mut d);
@@ -3262,6 +3266,8 @@ fn a_message_that_waits_in_the_queue_does_not_start_during_a_handover() {
 #[test]
 fn a_command_from_the_queue_starts_before_a_request_is_looked_at() {
     let mut d = shared("");
+    d.kernel.compact_failure = Some("CoreError: summary refused".into());
+    d.kernel.compact_held = true;
     d.kernel.share.hold_jobs = true;
     d.state.queued.push(metacodes_tui::app::Queued {
         local: 99,
