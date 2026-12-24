@@ -1299,7 +1299,7 @@ fn split_arrow(s: &mut Session, stalls: &Stalls, resize: bool, rest: &[u8]) -> O
         let cols = if s.cols == 80 { 70 } else { 80 };
         s.parser.screen_mut().set_size(s.rows, cols);
         s.cols = cols;
-        s.master
+        s.master()
             .resize(portable_pty::PtySize {
                 rows: s.rows,
                 cols,

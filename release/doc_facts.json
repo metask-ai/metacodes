@@ -280,10 +280,6 @@
           "regex": "\\| 24 \\| `runtime` \\| non-null (\\d+)-byte table \\|"
         },
         {
-          "file": "sdk/CHANGELOG.md",
-          "regex": "The Runtime table \\((\\d+) bytes"
-        },
-        {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
           "regex": "tables are respectively\\n  (\\d+),"
         }

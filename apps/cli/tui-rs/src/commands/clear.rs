@@ -47,6 +47,7 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.switcher = crate::app::agents::AgentSwitcher::default();
     state.push_banner();
     state.echo_user("/clear");
+    crate::app::attach::left_for_new_session(state);
     let mut fx = crate::app::feedback::new_session(state);
     fx.push(Effect::ClearAndRedraw);
     fx

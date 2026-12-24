@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import agentcore_contract as contract  # noqa: E402
 import agentcore_release as release  # noqa: E402
 import check_version_state  # noqa: E402
+import npm_publish  # noqa: E402
 import release_archive  # noqa: E402
 import release_common as common  # noqa: E402
 import release_cut as rc  # noqa: E402
@@ -1318,7 +1319,7 @@ class NotesTest(Tree):
         self.assertTrue(notes.startswith("## AgentCore 0.13.0\n"))
         self.assertIn("the C ABI library, binary ABI v1 revision 26", notes)
         self.assertIn("`metacodes_base-0.13.0.tar.gz`", notes)
-        self.assertIn("`metacodes` 0.13.0 on Python", notes)
+        self.assertIn("`metacodes` 0.13.0 on Python and `@metask-labs/agentcore` 0.13.0 on npm.", notes)
         self.assertIn("#### Added", notes)
         self.assertIn("- a Host-visible feature.", notes)
         self.assertIn("#### Migration", notes)
@@ -1620,6 +1621,51 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(door, self.text.index("scripts/release_sums.py \"$RUNNER_TEMP/dist\""))
         self.assertLess(door, self.text.index("gh release create"))
         self.assertLess(door, self.text.index("gh release upload"))
+
+    def node_removal(self) -> tuple[list[dict], dict]:
+        import yaml
+        steps = yaml.safe_load(self.text)["jobs"]["publish"]["steps"]
+        step, = [s for s in steps if "metacodes-node-" in s.get("run", "")]
+        return steps, step
+
+    def test_the_node_packages_pass_the_door_and_are_not_drafted(self) -> None:
+        steps, removal = self.node_removal()
+
+        def at(command: str) -> int:
+            return next(i for i, step in enumerate(steps) if command in step.get("run", ""))
+
+        self.assertEqual(removal["if"], "env.RELEASE_PRODUCT == 'agentcore'")
+        self.assertNotIn("continue-on-error", removal)
+        self.assertLess(at("agentcore_release.py verify-dist"), steps.index(removal))
+        self.assertLess(steps.index(removal), at("scripts/release_sums.py"))
+        self.assertLess(steps.index(removal), at("gh release create"))
+
+    @unittest.skipIf(os.name == "nt", "the job runs in bash on Linux")
+    def test_only_the_node_packages_are_removed(self) -> None:
+        _, removal = self.node_removal()
+        kept = {
+            "metask-agentcore-0.13.0-x86_64-linux-gnu.tar.gz",
+            "metacodes-0.13.0-py3-none-manylinux_2_31_x86_64.whl",
+            "metacodes_base-0.13.0.tar.gz",
+        }
+        nodes = {"metacodes-node-0.13.0-x86_64-linux-gnu.tgz", "metacodes-node-0.13.0-aarch64-windows-msvc.tgz"}
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            for name in kept | nodes:
+                (dist / name).write_bytes(b"x")
+                (dist / f"{name}.sha256").write_bytes(b"x")
+            command = ["bash", "-e", "-c", removal["run"]]
+            env = dict(os.environ, RUNNER_TEMP=tmp)
+            subprocess.run(command, env=env, check=True)
+            self.assertEqual({path.name for path in dist.iterdir()}, kept | {f"{name}.sha256" for name in kept})
+            self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
+
+    def test_a_manual_publish_names_the_artifact_npm_stage_uploads(self) -> None:
+        import yaml
+        steps = yaml.safe_load(self.text)["jobs"]["npm-stage"]["steps"]
+        upload, = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual(upload["with"]["name"], npm_publish.NPM_ARTIFACT)
 
     def test_a_job_after_a_skippable_job_checks_its_own_needs(self) -> None:
         import yaml

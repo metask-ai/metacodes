@@ -82,6 +82,7 @@ pub const PermissionContext = struct {
     /// 写此子树内文件任何模式豁免(对齐 cc isAutoMemPath),deny/protected 仍优先。
     memdir_abs: []const u8 = "",
     sessions_root_abs: []const u8 = "",
+    state_root_abs: []const u8 = "",
     /// Session 级权限记忆(always-allow / session-deny)。指针:*const ctx 仍可经它 remember。
     /// null = 无记忆(单测/库消费者不接)→ 每次都问。每 session 一个实例(多 Session 不串台)。
     session_rules: ?*@import("permission/session_rules.zig").SessionRules = null,
@@ -248,6 +249,7 @@ pub fn checkPermissionClassified(
         .memdir_allocator = ctx.allocator,
         .path_check_allocator = ctx.allocator,
         .sessions_root_abs = ctx.sessions_root_abs,
+        .state_root_abs = ctx.state_root_abs,
     };
     const previous_publishes = active_publishes_policy_decision;
     active_publishes_policy_decision = ctx.publishes_policy_decision;

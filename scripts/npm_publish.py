@@ -44,6 +44,7 @@ NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
 }
 POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
 PLAN_FILE = "packages.json"
+NPM_ARTIFACT = "npm-packages"
 
 METACODES_LAUNCHER = """#!/usr/bin/env node
 'use strict';
@@ -436,11 +437,8 @@ def publish(directory: Path, dry_run: bool, runner: Runner = run, manual: bool =
 
 def release_patterns(tag: str) -> List[str]:
     if tag.startswith("agentcore-v"):
-        names = [f"metacodes-node-*-{target}.tgz" for target in AGENTCORE.targets]
-        names.append("metacodes-node-*-x86_64-windows-gnu.tgz")
-        names += [f"metask-agentcore-[0-9]*-{target}{'.zip' if '-windows-' in target else '.tar.gz'}" for target in AGENTCORE.targets]
-    else:
-        names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
+        raise NpmError(f"{tag} is published from the {NPM_ARTIFACT} artifact of its release.yml run, not from the release's archives")
+    names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
     return [pattern for name in names for pattern in (name, name + ".sha256")]
 
 
@@ -458,10 +456,11 @@ def verify_checksums(dist: Path) -> List[str]:
 
 
 def fetch(tags: Sequence[str], dist: Path, attached: Runner = run_attached) -> List[str]:
+    patterns = {tag: release_patterns(tag) for tag in tags}
     dist.mkdir(parents=True, exist_ok=True)
     for tag in tags:
         argv = [shutil.which("gh") or "gh", "release", "download", tag, "-R", GITHUB_REPOSITORY, "-D", str(dist), "--skip-existing"]
-        for pattern in release_patterns(tag):
+        for pattern in patterns[tag]:
             argv += ["-p", pattern]
         if attached(argv, None).returncode != 0:
             raise NpmError(f"gh release download {tag} failed")

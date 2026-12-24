@@ -156,6 +156,14 @@ PY
 由 `zig build layer:check` 强制;`apps/cli/tests/` 属于 `cli_tests` 包(可以用 `cli`、harness 和 `tests`),
 只改它的 PR 由 `scripts/ci_scope.py` 算作 cli 包的改动,跑 `test:cli`。
 
+`session_peer`(`apps/cli/tests/_harness/session_peer.zig`)是给跨进程会话测试用的小程序:从标准输入收命令,
+能用当前的锁或 0.18.2 的锁占住一个会话目录,也能经 AgentCore ABI 打开会话、跑一轮、报告自己在运行还是空闲。
+测试用 `apps/cli/tests/helpers/session_peer.zig` 启动它,让它退出或杀掉它;三个平台跑同一套场景
+(`session_peer_process_test.zig`)。`session_lock_0_18_2.zig` 是 0.18.2 的锁代码原文,只删了测试没用到的部分,不要跟着产品代码改。
+只要这个小程序、不跑测试时用 `zig build session-peer --prefix <目录>`,产物是 `<目录>/bin/session_peer`(Windows 上带 `.exe`)。
+要用真实的已发布版本再跑一遍同样的场景,把可执行文件的路径写进 `METACODES_TEST_RELEASED_CLI_BINS`
+(多个用系统的路径分隔符隔开)再跑 `zig build test:cli -Dtfilter="session peers"`;不设时只测刚构建的 CLI。
+
 `apps/cli/tests/component/vterm.zig` 是 `apps/cli/tui-rs/tests/support/screen.py` 的 Zig 移植(行列网格、
 光标、SGR、ED/EL、autowrap pending-wrap、DEC 2026 帧、alt-screen、宽字符、底部滚入 scrollback,外加有界的
 scrollback 内容缓冲),`vterm_test.zig` 用 `tests/fixtures/vterm/screen_parity.jsonl` 钉住两者一致。

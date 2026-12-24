@@ -10,6 +10,7 @@ refuses any other library.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import sys
 from pathlib import Path
@@ -17,10 +18,12 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 37
+ABI_REVISION = 38
 AUTO_TITLE_DEFAULT = 0
 AUTO_TITLE_ON = 1
 AUTO_TITLE_OFF = 2
+SYNC_GATE_OFF = 0
+SYNC_GATE_ON = 1
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -60,6 +63,7 @@ STATUS_NAMES = {
     34: "CONFIG_CONFLICT",
     35: "CHECKPOINT_SUPERSEDED",
     36: "TRANSCRIPT_FORMAT_UNSUPPORTED",
+    37: "SESSION_HANDOFF_IN_PROGRESS",
 }
 STATUS_OK = 0
 STATUS_CALLBACK_FAILED = 8
@@ -397,7 +401,7 @@ class SessionCreateConfig(ctypes.Structure):
         ("saved_session_id", BytesView),
         ("new_session_id", BytesView),
         ("auto_title_code", ctypes.c_uint32),
-        ("reserved1", ctypes.c_uint32),
+        ("sync_gate_code", ctypes.c_uint32),
     ]
 
 
@@ -409,7 +413,7 @@ class SessionInitializeConfig(ctypes.Structure):
         ("restore_config", ctypes.c_void_p),
         ("initial_goal_json", BytesView),
         ("restore_transcript", ctypes.c_uint32),
-        ("reserved1", ctypes.c_uint32),
+        ("sync_gate_code", ctypes.c_uint32),
     ]
 
 
@@ -555,6 +559,7 @@ class RuntimeApi(ctypes.Structure):
         ("destroy", RuntimeDestroyFn),
         ("lock_process_spawn", ProcessSpawnLockFn),
         ("unlock_process_spawn", ProcessSpawnLockFn),
+        ("describe_directories", JsonRequestFn),
     ]
 
 
@@ -629,6 +634,7 @@ class SessionControlApi(ctypes.Structure):
         ("rollback_for_retry", ctypes.c_void_p),
         ("export_increment", ctypes.c_void_p),
         ("rename_session", SessionJsonRequestFn),
+        ("handoff", SessionJsonRequestFn),
     ]
 
 
@@ -691,6 +697,9 @@ class TranscriptApi(ctypes.Structure):
         ("rename_session", JsonRequestFn),
         ("set_archived", JsonRequestFn),
         ("migrate_sessions", JsonRequestFn),
+        ("session_occupancy", JsonRequestFn),
+        ("request_handoff", JsonRequestFn),
+        ("import_progress", JsonRequestFn),
     ]
 KgApi = _slot_table("KgApi", 3)
 
@@ -732,6 +741,14 @@ class ApiV1(ctypes.Structure):
     ]
 
 
+def covers_slot(table, slot):
+    return table.struct_size >= getattr(type(table), slot).offset + ctypes.sizeof(ctypes.c_void_p)
+
+
+def optional_slot(table, slot):
+    return (getattr(table, slot) or None) if covers_slot(table, slot) else None
+
+
 assert ctypes.sizeof(ApiV1) == 144, "AgentCore root is 144 bytes"
 assert ctypes.sizeof(SessionApi) == 88, "AgentCore Session table is 88 bytes"
 assert SessionApi.run_input_constrained.offset == 72
@@ -741,14 +758,16 @@ assert RunConstraints.on_request.offset == 32
 assert ctypes.sizeof(RequestBound) == 24
 assert ctypes.sizeof(SessionCreateConfig) == 88
 assert SessionCreateConfig.auto_title_code.offset == 80
-assert SessionCreateConfig.reserved1.offset == 84
-assert ctypes.sizeof(SessionControlApi) == 184, "AgentCore extended Session Control table is 184 bytes"
+assert SessionCreateConfig.sync_gate_code.offset == 84
+assert ctypes.sizeof(SessionControlApi) == 192, "AgentCore extended Session Control table is 192 bytes"
 assert SessionControlApi.export_state.offset == 152
 assert SessionControlApi.initialize.offset == 144
 assert SessionControlApi.rename_session.offset == 176
+assert SessionControlApi.handoff.offset == 184
 assert ctypes.sizeof(SessionInitializeConfig) == 48
 assert SessionInitializeConfig.initial_goal_json.offset == 24
 assert SessionInitializeConfig.restore_transcript.offset == 40
+assert SessionInitializeConfig.sync_gate_code.offset == 44
 assert SessionControlApi.poll_events.offset == 128
 assert ctypes.sizeof(SessionCallbacks) == 88
 assert SessionCallbacks.on_pending_input.offset == 80
@@ -758,16 +777,21 @@ assert ctypes.sizeof(RunOptions) == 40, "AgentCore RunOptionsV1 is 40 bytes"
 assert ctypes.sizeof(RunResult) == 72, "AgentCore RunResultV1 is 72 bytes"
 assert RunResult.transcript_outcome_code.offset == 48
 assert RunResult.transcript_error_code.offset == 52
-assert ctypes.sizeof(TranscriptApi) == 80, "AgentCore TranscriptApiV1 is 80 bytes"
+assert ctypes.sizeof(TranscriptApi) == 104, "AgentCore TranscriptApiV1 is 104 bytes"
 assert TranscriptApi.rename_session.offset == 56
 assert TranscriptApi.set_archived.offset == 64
 assert TranscriptApi.migrate_sessions.offset == 72
+assert TranscriptApi.session_occupancy.offset == 80
+assert TranscriptApi.request_handoff.offset == 88
+assert TranscriptApi.import_progress.offset == 96
+assert RuntimeApi.describe_directories.offset == 40
 
 
 class AgentCoreError(RuntimeError):
     """An AgentCore call returned a non-OK status."""
 
-    def __init__(self, operation: str, status: int, diagnostic: str = "") -> None:
+    def __init__(self, operation: str, status: int, diagnostic: str = "", refusal: Optional[dict] = None) -> None:
+        self.refusal = refusal
         self.operation = operation
         self.status = status
         self.status_name = STATUS_NAMES.get(status, "UNKNOWN_%d" % status)
@@ -849,7 +873,7 @@ class Library:
             ("kg", KgApi),
             ("teamwork", TeamworkApi),
         )
-        prefixes = {"session": 72, "session_control": 144}
+        prefixes = {"session": 72, "session_control": 144, "transcript": 96}
         for name, layout in tables:
             pointer = getattr(api, name)
             if not pointer:
@@ -867,9 +891,11 @@ class Library:
                     continue
                 if name == "session_control" and field in ("initialize", "export_state", "rollback_for_retry", "export_increment"):
                     continue
-                if name == "session_control" and field == "rename_session":
-                    if table.struct_size < SessionControlApi.rename_session.offset + ctypes.sizeof(ctypes.c_void_p):
+                if name == "session_control" and field in ("rename_session", "handoff"):
+                    if not covers_slot(table, field):
                         continue
+                if name == "transcript" and field == "import_progress":
+                    continue
                 slot = getattr(table, field)
                 if not slot:
                     problems.append("null %s.%s" % (name, field))
@@ -902,10 +928,17 @@ class Library:
             owned.ptr = None
             owned.len = 0
 
-    def check(self, operation: str, status: int, diagnostic: OwnedBytes) -> None:
+    def check(self, operation: str, status: int, diagnostic: OwnedBytes, refusal: bytes = b"") -> None:
         text = self.take_diagnostic(diagnostic)
         if status != STATUS_OK:
-            raise AgentCoreError(operation, status, text)
+            raise AgentCoreError(operation, status, text, decode_refusal(refusal))
+
+
+def decode_refusal(refusal: bytes) -> Optional[dict]:
+    try:
+        return json.loads(refusal.decode("utf-8")) if refusal else None
+    except ValueError:
+        return None
 
 
 _loaded: Optional[Library] = None

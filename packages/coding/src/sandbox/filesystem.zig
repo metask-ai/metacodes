@@ -489,7 +489,8 @@ fn expectBound(ctx: *const ToolContext, path: []const u8, absolute: []const u8, 
 
 fn recheckPathRules(ctx: *const ToolContext, tool_name: []const u8, path: []const u8, physical: []const u8) anyerror!void {
     const pctx = ctx.permission_ctx orelse return;
-    if (decision.isProtectedSessionTarget(ctx.allocator, pctx.sessions_root_abs, physical)) {
+    const roots: decision.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
+    if (roots.protects(ctx.allocator, physical)) {
         return refuse(ctx, "writing '{s}' refused: it resolves to protected session metadata.", path);
     }
     const args = if (std.mem.eql(u8, tool_name, "NotebookEdit"))
