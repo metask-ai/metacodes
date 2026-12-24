@@ -556,6 +556,35 @@ fn a_session_that_may_not_be_read_names_the_directory_wherever_it_is_opened() {
 }
 
 #[test]
+fn a_long_directory_is_shown_whole_in_the_list() {
+    let dir = format!(
+        "/work/{}/{}",
+        "0123456789abcdef".repeat(4),
+        "long/".repeat(12)
+    );
+    let why = format!("CoreError: {}", mark_denied("refused", &dir));
+    let whole = |d: &Driver| {
+        let shown: String = d.rows().concat().split_whitespace().collect();
+        assert!(
+            shown.contains(&dir),
+            "{dir} not in\n{}",
+            d.rows().join("\n")
+        );
+    };
+    let mut d = started_with_the_list(true);
+    fails_to_open(&mut d, &why);
+    press(&mut d, KeyCode::Enter);
+    whole(&d);
+    let mut d = started_with_the_list(true);
+    d.state.resume_picker = None;
+    d.event(Event::KernelReply {
+        ask: Ask::SessionsQuery(SessionListQuery::default()),
+        result: Err(why),
+    });
+    whole(&d);
+}
+
+#[test]
 fn a_session_that_may_not_be_looked_for_says_so() {
     let mut d = started_with_the_list(true);
     d.kernel.share.denied = true;

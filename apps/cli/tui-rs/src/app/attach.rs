@@ -1320,11 +1320,15 @@ fn probed(state: &mut UiState, seen: Result<Option<Probed>, String>) -> Vec<Effe
             return with(fx, Effect::Redraw);
         }
         Err(why) => {
-            if waiting.is_none()
-                && !matches!(viewer.remote, Remote::Unavailable(_))
-                && let Some(told) = load_failure::denied(&why)
-            {
-                viewer.remote = Remote::Unavailable(text::denied(&told));
+            if waiting.is_none() {
+                if !matches!(viewer.remote, Remote::Unavailable(_))
+                    && let Some(told) = load_failure::denied(&why)
+                {
+                    viewer.remote = Remote::Unavailable(text::denied(&told));
+                }
+                if matches!(viewer.remote, Remote::Unavailable(_)) {
+                    viewer.takeover = Takeover::None;
+                }
             }
             return match waiting {
                 Some((_, true)) => withdraw(state, Some(Fail::NoResponse)),
@@ -1680,13 +1684,11 @@ fn requested(state: &mut UiState, answer: HandoffAnswer) -> Vec<Effect> {
         HandoffAnswer::Pending => viewer.remote = Remote::HandingOver(App::Unknown),
         HandoffAnswer::NotFound => {
             viewer.remote = Remote::Unavailable(text::UNAVAILABLE.to_string());
+            viewer.takeover = Takeover::Failed(Fail::Other(NOT_FOUND.to_string()));
             viewer.probed_at = None;
             return vec![probe(viewer, now), Effect::Redraw];
         }
-        HandoffAnswer::Failed(why) => match load_failure::denied(&why) {
-            Some(told) => viewer.remote = Remote::Unavailable(text::denied(&told)),
-            None => viewer.takeover = Takeover::Failed(Fail::Other(why)),
-        },
+        HandoffAnswer::Failed(why) => viewer.takeover = Takeover::Failed(Fail::Other(why)),
     }
     vec![Effect::Redraw]
 }

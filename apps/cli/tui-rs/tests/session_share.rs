@@ -1090,20 +1090,25 @@ const NOT_FOUND: &str = "InvalidArgument: no saved session with this id in this 
 #[test]
 fn a_session_the_engine_cannot_find_is_not_called_deleted() {
     let mut d = viewing(holder("metawork", HolderPhase::Idle));
-    d.kernel.share.handoff_answer = Some(HandoffAnswer::NotFound);
+    d.kernel.share.unreachable = true;
     char(&mut d, 'c');
-    shows(&d, "○ Session unavailable");
-    shows(
-        &d,
-        "The session was not found, or it cannot be read; check permissions.",
-    );
-    hides(&d, "deleted");
-    hides(&d, "c continue here");
-    hides(&d, "f fork");
-    shows(&d, "Press r to check again, or esc to start a new session.");
-    shows(&d, "r refresh · esc back · ⌃c exit");
+    for _ in 0..3 {
+        shows(&d, "○ Session unavailable");
+        shows(
+            &d,
+            "The session was not found, or it cannot be read; check permissions.",
+        );
+        hides(&d, "deleted");
+        hides(&d, "c continue here");
+        hides(&d, "f fork");
+        shows(&d, "Press r to check again, or esc to start a new session.");
+        shows(&d, "r refresh · esc back · ⌃c exit");
+        wait(&mut d, attach::VIEW_PROBE);
+    }
+    d.kernel.share.unreachable = false;
     char(&mut d, 'r');
     shows(&d, "○ In use in MetaWork");
+    hides(&d, "not found");
 
     d.kernel.share.fork_error = Some(ForkFailure::Failed(NOT_FOUND.into()));
     char(&mut d, 'f');
@@ -1116,6 +1121,70 @@ fn a_session_the_engine_cannot_find_is_not_called_deleted() {
         share_text::load_failed(NOT_FOUND),
         "The session was released. Press r to try again. (session not found, or it cannot be read; check permissions)"
     );
+    unharmed(&d);
+}
+
+#[test]
+fn the_reason_a_request_failed_stays_while_the_session_is_still_seen_elsewhere() {
+    let dir = "/work/sessions/0001";
+    let refused = format!(
+        "CoreError: {}",
+        mark_denied("this process may not read them", dir)
+    );
+    for (answer, told) in [
+        (
+            HandoffAnswer::NotFound,
+            "session not found, or it cannot be read; check permissions".to_string(),
+        ),
+        (
+            HandoffAnswer::Failed(refused),
+            format!("no permission to read {dir}: CoreError: this process may not read them"),
+        ),
+    ] {
+        let mut d = viewing(holder("metawork", HolderPhase::Idle));
+        d.kernel.share.handoff_answer = Some(answer);
+        char(&mut d, 'c');
+        for _ in 0..3 {
+            shows(&d, "○ In use in MetaWork");
+            shows(&d, &told);
+            shows(
+                &d,
+                "c continue here · f fork · r refresh · esc back · ⌃c exit",
+            );
+            hides(&d, "deleted");
+            hides(&d, "session_access_denied");
+            wait(&mut d, attach::VIEW_PROBE);
+        }
+        char(&mut d, 'r');
+        hides(&d, &told);
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_long_directory_is_shown_whole_on_the_card() {
+    let dir = format!(
+        "/work/{}/{}",
+        "0123456789abcdef".repeat(4),
+        "long/".repeat(12)
+    );
+    let refused = format!("CoreError: {}", mark_denied("refused", &dir));
+    let whole = |d: &Driver| {
+        let shown: String = screen(d).split_whitespace().collect();
+        assert!(shown.contains(&dir), "{dir} not in\n{}", screen(d));
+    };
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.fork_error = Some(ForkFailure::Failed(refused.clone()));
+    char(&mut d, 'f');
+    whole(&d);
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.handoff_answer = Some(HandoffAnswer::Failed(refused.clone()));
+    char(&mut d, 'c');
+    whole(&d);
+    d.kernel.share.probe_error = Some(refused);
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "○ Session unavailable");
+    whole(&d);
 }
 
 #[test]

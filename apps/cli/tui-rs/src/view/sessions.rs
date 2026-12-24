@@ -5,9 +5,11 @@ use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
 
 use super::pane::Columns;
+use super::pane::INDENT;
 use super::pane::Pane;
 use super::pane::Row;
 use super::pane::clipped;
+use super::readonly::wrapped;
 use super::theme;
 use crate::app::load_failure::NEXT_STEP;
 use crate::app::load_failure::Start;
@@ -33,13 +35,20 @@ pub const START_HINT: &str =
 pub const LIST_AGAIN: &str = "Press enter to try again, or esc to start a new session.";
 pub const EMPTY_START_HINT: &str = "esc new session · tab source · ctrl+s sort";
 
+fn told(p: &mut Pane, style: Style, value: &str) {
+    let room = p.cols.saturating_sub(INDENT.len() + 1);
+    for line in wrapped(value, room) {
+        p.line(style, &line);
+    }
+}
+
 fn failure_lines(start: &Start, cols: u16) -> Vec<Line<'static>> {
     let Some(failure) = start.failure() else {
         return Vec::new();
     };
     let mut p = Pane::new(cols as usize);
-    p.paragraph(theme::warn(), &failure.text);
-    p.paragraph(theme::dim(), NEXT_STEP);
+    told(&mut p, theme::warn(), &failure.text);
+    told(&mut p, theme::dim(), NEXT_STEP);
     p.lines
 }
 
@@ -128,8 +137,8 @@ pub fn lines_for(
     p.blank();
     let total = d.sessions.len();
     if let Some(unlisted) = &d.unlisted {
-        p.paragraph(theme::warn(), unlisted);
-        p.paragraph(theme::dim(), LIST_AGAIN);
+        told(&mut p, theme::warn(), unlisted);
+        told(&mut p, theme::dim(), LIST_AGAIN);
         return p.lines;
     }
     if total == 0 {

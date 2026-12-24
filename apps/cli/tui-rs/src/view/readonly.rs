@@ -259,7 +259,7 @@ fn key_lines(keys: &[(&'static str, &'static str)], cols: usize) -> Vec<Line<'st
     rows
 }
 
-fn wrapped(value: &str, width: usize) -> Vec<String> {
+pub(super) fn wrapped(value: &str, width: usize) -> Vec<String> {
     let mut rest = value.trim();
     let mut out = Vec::new();
     while !rest.is_empty() {
@@ -292,7 +292,11 @@ fn draw(
         if viewer.read_failed() {
             out.push(body_line(theme::warn(), text::READ_FAILED, room));
         } else if let Some(note) = viewer.note() {
-            out.push(body_line(theme::dim(), note, room));
+            out.extend(
+                wrapped(note, room)
+                    .iter()
+                    .map(|line| body_line(theme::dim(), line, room)),
+            );
         }
     }
     out.push(Line::styled(
