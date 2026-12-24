@@ -168,6 +168,30 @@ test "L2 sandboxed tools: a file that was only partly read is not replaced as a 
     try std.testing.expect(!try b.exists("ws/from.txt"));
 }
 
+test "L2 sandboxed tools: a file denyRead covers is not written by a file tool either, and keeps its content" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    const text = "private words\nold\n";
+    try b.put("ws/blind.txt", text);
+    try b.put("ws/blind.ipynb", text);
+    try b.put("ws/from.txt", "from\n");
+    const blind = try b.path("ws/blind.txt");
+    const book = try b.path("ws/blind.ipynb");
+    b.settings.deny_read = try b.arena().dupe([]const u8, &.{ blind, book });
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("Read", .{ .file_path = blind }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("Write", .{ .file_path = blind, .content = "new\n" }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("Edit", .{ .file_path = blind, .old_string = "old", .new_string = "new" }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("NotebookEdit", .{ .notebook_path = book, .cell_id = "c1", .new_source = "new" }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Update File: blind.txt\n@@\n-old\n+new"));
+    try b.expectDetail(&.{ "cannot update 'blind.txt' in the sandbox", "does not let this session read it", "No file was changed" });
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Update File: from.txt\n*** Move to: blind.txt\n@@\n-from\n+new"));
+    try b.expectDetail(&.{ "cannot move onto 'blind.txt' in the sandbox", "does not let this session read it", "No file was changed" });
+    try b.expectFile("ws/blind.txt", text);
+    try b.expectFile("ws/blind.ipynb", text);
+    try b.expectFile("ws/from.txt", "from\n");
+}
+
 test "L2 sandboxed tools: a file whose permission bits allow only writing is still written" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
