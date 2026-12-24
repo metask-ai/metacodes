@@ -9,13 +9,18 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::attach;
+use metacodes_tui::app::oversize;
 use metacodes_tui::app::run::translate;
 use metacodes_tui::app::share_text;
 use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::GoalAction;
 use metacodes_tui::kernel::GoalCall;
+use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::OpenTarget;
+use metacodes_tui::kernel::RunEnd;
 use metacodes_tui::kernel::Slot;
+use metacodes_tui::kernel::StopReason;
 use metacodes_tui::kernel::event::SavedBlock;
 use metacodes_tui::kernel::event::SavedMessage;
 use metacodes_tui::kernel::fake_share::Bound;
@@ -3555,6 +3560,56 @@ fn a_turn_whose_start_was_held_back_goes_back_to_the_box() {
     assert!(d.state.is_generating());
     assert_eq!(d.kernel.inputs, vec!["hello".to_string()]);
     unharmed(&d);
+}
+
+fn is_too_large(d: &mut Driver) {
+    let event = serde_json::json!({
+        "model_error": {
+            "category": "context_window",
+            "code": oversize::MESSAGE_TOO_LARGE,
+            "message": "The message is too large.",
+        }
+    });
+    d.event(Event::Kernel(KernelMsg::Event(
+        CoreEvent::decode(&event.to_string()).unwrap(),
+    )));
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+        StopReason::ApiError,
+        0,
+        0,
+    ))));
+    assert!(!d.state.is_generating());
+    shows(d, "Not sent: The message is too large.");
+}
+
+#[test]
+fn a_message_that_never_started_does_not_come_back_again_with_a_later_turn_that_is_too_large() {
+    use metacodes_tui::app::Effect;
+    for (later, box_text) in [(None, ""), (Some("second"), "second")] {
+        let mut d = shared("");
+        their_request(&mut d);
+        wait(&mut d, attach::HANDOFF_POLL);
+        d.state.start_generating();
+        d.state.run_draft = Some("first".into());
+        d.apply_effects(vec![Effect::RunInput("first".into())]);
+        assert_eq!(d.state.composer.text(), "first");
+        assert_eq!(d.kernel.inputs, Vec::<String>::new());
+
+        disk(&mut d, OWN).request = None;
+        wait(&mut d, attach::VIEW_PROBE);
+        assert!(d.state.share.accepts_work());
+        d.state.set_draft("");
+        match later {
+            Some(text) => send(&mut d, text),
+            None => {
+                d.state.start_generating();
+                d.apply_effects(vec![Effect::RunMacro("check the build".into())]);
+            }
+        }
+        assert_eq!(d.kernel.inputs.len(), 1);
+        is_too_large(&mut d);
+        assert_eq!(d.state.composer.text(), box_text);
+    }
 }
 
 fn not_opened_while_replying(due: &str) -> Driver {

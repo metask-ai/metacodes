@@ -295,10 +295,11 @@ fn a_shared_session_opened_from_where_an_older_version_kept_it_still_has_its_goa
             };
             saved.a_new_goal_is_written_only_where_the_session_is_now(&mut kernel);
             let old = saved.old_goal_files();
-            let exit = kernel.settle_for_exit(&ExitClock::fixed(Duration::from_secs(20)), &mut |wait| {
-                std::thread::sleep(wait);
-                false
-            });
+            let exit =
+                kernel.settle_for_exit(&ExitClock::fixed(Duration::from_secs(20)), &mut |wait| {
+                    std::thread::sleep(wait);
+                    false
+                });
             assert!(matches!(exit, Exit::Settled(_)), "{exit:?}");
             assert!(saved.now.join("goal.anchor").is_file(), "{place:?}");
             assert_eq!(objective(&saved.now).as_deref(), Some(NEW_GOAL));
