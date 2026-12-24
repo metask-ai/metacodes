@@ -62,8 +62,8 @@
   the whole text. Its last line break stays inside the paste, so the
   placeholder is never split and nothing is sent.
 - **A hook's time limit now starts when its command starts, not when its
-  shell is launched:** on Windows the hook runs in PowerShell, whose start can
-  take several seconds on a busy machine, and that time counted against the
+  shell is launched:** on Windows when a hook runs in PowerShell, whose start can
+  take several seconds on a busy machine, that time counted against the
   hook's 5 s limit. A hook that should have blocked a call with `exit 2` could
   be stopped before it ran. The time before the shell starts the command now
   counts only against the shared time of the call's hooks.
