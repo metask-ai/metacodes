@@ -9455,7 +9455,11 @@ metacodes-core.api_metask_oauth.DeviceCode.expires_in: u32
 metacodes-core.api_metask_oauth.DeviceCode.interval: u32
 metacodes-core.api_metask_oauth.DeviceCode.expires_at: ?i64 = null
 metacodes-core.api_metask_oauth.Error: const = error{ InvalidUrl, RequestFailed, MalformedResponse, AuthorizationPending, SlowDown, ExpiredToken, AccessDenied, InvalidGrant, TimedOut, }
+metacodes-core.api_metask_oauth.SITE_URL_ENV: const = "METASK_SITE_URL"
+metacodes-core.api_metask_oauth.GATEWAY_URL_ENV: const = "METASK_GATEWAY_URL"
 metacodes-core.api_metask_oauth.siteUrl: fn siteUrl() []const u8
+metacodes-core.api_metask_oauth.gatewayOverride: fn gatewayOverride() ?[]const u8
+metacodes-core.api_metask_oauth.addressOnly: fn addressOnly(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8
 metacodes-core.api_metask_oauth.modelGateway: fn modelGateway(stored: ?[]const u8) Error!?[]const u8
 metacodes-core.api_metask_oauth.usesGateway: fn usesGateway(allocator: std.mem.Allocator, state_root: []const u8, base_url: ?[]const u8) bool
 metacodes-core.api_metask_oauth.deviceCodeUrl: fn deviceCodeUrl(site: []const u8, buffer: []u8) ![]const u8
@@ -9587,6 +9591,7 @@ metacodes-core.auth.OAUTH_AUTHORIZE_URL_ENV: const = "METACODE_OAUTH_AUTHORIZE_U
 metacodes-core.auth.OAUTH_CLIENT_ID_ENV: const = "METACODE_OAUTH_CLIENT_ID"
 metacodes-core.auth.OAUTH_SCOPE_ENV: const = "METACODE_OAUTH_SCOPE"
 metacodes-core.auth.METASK_SITE_URL: const = "https://www.metask-ai.com"
+metacodes-core.auth.overrideFromEnv: fn overrideFromEnv(name: []const u8) ?[]const u8
 metacodes-core.auth.METASK_OAUTH_TOKEN_URL: const = METASK_SITE_URL ++ "/api/oauth/token"
 metacodes-core.auth.METASK_OAUTH_AUTHORIZE_URL: const = METASK_SITE_URL ++ "/oauth/authorize"
 metacodes-core.auth.OAUTH_CLIENT_ID: const = "metacodes"
