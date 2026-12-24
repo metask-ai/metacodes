@@ -89,6 +89,7 @@ test "the first settings file that turns the sandbox on counts, in the order -p 
         var found = (try turnedOn(testing.allocator, places)).?;
         defer testing.allocator.free(found.path);
         defer found.settings.deinit();
-        try testing.expect(std.mem.endsWith(u8, found.path, file) and found.settings.fail_if_unavailable);
+        try testing.expectEqualStrings(try std.fs.path.resolve(arena, &.{ root, file }), try std.fs.path.resolve(arena, &.{found.path}));
+        try testing.expect(found.settings.fail_if_unavailable);
     }
 }
