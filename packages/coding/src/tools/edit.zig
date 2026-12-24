@@ -181,18 +181,13 @@ fn finalizeWrite(
 ) ![]u8 {
     try @import("comment_check.zig").checkFile(ctx, file_path, old_content, content);
     try filesystem.expectSameFile(ctx, file_path, read_file);
-    const write_fd = filesystem.openForWrite(ctx, "Edit", file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
+    const write_fd = filesystem.openForReplace(ctx, "Edit", file_path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
     defer _ = pfs.close(write_fd);
 
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const written = pfs.write(write_fd, content[pos..]);
-        if (written <= 0) return error.WriteError;
-        pos += @intCast(written);
-    }
+    try filesystem.replaceContents(ctx, file_path, write_fd, content);
 
     return finalizeCommittedWrite(
         ctx,
@@ -264,7 +259,7 @@ fn executeWholeFileExact(
     }
 
     try @import("comment_check.zig").checkFile(ctx, file_path, observed, new_content);
-    replaceWholeFileFd(fd, observed, new_content) catch |err| {
+    replaceWholeFileFd(ctx, file_path, fd, observed, new_content) catch |err| {
         // A short write may already have changed the inode. Publish the
         // intended mutation so executeOne's mandatory re-observation records
         // the mismatch instead of accepting an invisible partial effect. The
@@ -297,29 +292,19 @@ fn executeWholeFileExact(
     );
 }
 
-fn writeWholeFileFd(fd: pfs.Fd, content: []const u8) error{WriteError}!void {
-    if (pfs.lseek(fd, 0, .set) != 0) return error.WriteError;
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const written = pfs.write(fd, content[pos..]);
-        if (written <= 0) return error.WriteError;
-        pos += @intCast(written);
-    }
-    pfs.setSize(fd, @intCast(content.len)) catch return error.WriteError;
-}
-
 fn replaceWholeFileFd(
+    ctx: *const ToolContext,
+    file_path: []const u8,
     fd: pfs.Fd,
     original: []const u8,
     replacement: []const u8,
-) error{WriteError}!void {
-    writeWholeFileFd(fd, replacement) catch {
-        writeWholeFileFd(fd, original) catch {};
+) error{ OutOfMemory, WriteError }!void {
+    filesystem.replaceContents(ctx, file_path, fd, replacement) catch |err| {
         pfs.fsyncChecked(fd) catch {};
-        return error.WriteError;
+        return err;
     };
     pfs.fsyncChecked(fd) catch {
-        writeWholeFileFd(fd, original) catch {};
+        filesystem.replaceContents(ctx, file_path, fd, original) catch {};
         pfs.fsyncChecked(fd) catch {};
         return error.WriteError;
     };

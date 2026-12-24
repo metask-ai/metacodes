@@ -85,11 +85,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
     if (before != .unknown) try @import("comment_check.zig").checkFile(ctx, path, old_content orelse "", content);
     const write_flags: pfs.O = if (ctx.project_write_exclusive_create)
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .EXCL = true }
+        .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }
     else
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-    // Parent creation and O_TRUNC happen only after the helper is confined.
-    const fd = filesystem.openForWrite(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
+        .{ .ACCMODE = .RDWR, .CREAT = true };
+    // Parent creation happens only after the helper is confined.
+    const fd = filesystem.openForReplace(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         // EACCES/EROFS 与其他 open 失败对模型是不同的可行动作:权限失败应换目标
         // 路径或报告权限问题,而不是盲目重试。带 errno 的富 detail 走 error_detail
@@ -121,13 +121,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     };
     defer _ = pfs.close(fd);
 
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const remaining = content.len - pos;
-        const n = pfs.write(fd, content[pos..][0..remaining]);
-        if (n <= 0) return error.WriteError;
-        pos += @as(usize, @intCast(n));
-    }
+    try filesystem.replaceContents(ctx, path, fd, content);
 
     ctx.reportFileMutation(path, before, content);
 
@@ -166,7 +160,7 @@ fn describePartlyRead(ctx: *const ToolContext, path: []const u8, lines: read_sta
 }
 
 /// Capture the exact bytes observed immediately before Write opens the target
-/// with TRUNC. This is evidence of the tool's observation, not a claim that the
+/// to replace its content. This is evidence of the tool's observation, not a claim that the
 /// path stayed unchanged across the unavoidable open/read/write interval.
 fn captureBeforeContent(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) !observation.BeforeContent {
     const fd = filesystem.openRead(ctx, path) catch |err| {

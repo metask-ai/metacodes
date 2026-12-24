@@ -876,7 +876,7 @@ fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, path: []cons
 }
 
 fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8, mode: ?u32) !void {
-    const fd = filesystem.openForWrite(ctx, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
+    const fd = filesystem.openForReplace(ctx, "Write", abs, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, true) catch |err| switch (err) {
         error.PermissionDenied => return err,
         error.MkdirFailed => {
             const errno_raw = pfs.lastErrno();
@@ -886,18 +886,7 @@ fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const
         else => return error.WriteError,
     };
     defer _ = pfs.close(fd);
-    // 循环写:write(2) 允许短写(EINTR / ENOSPC 写到一半返回部分字节数,非负)。不循环会静默截断
-    // 文件却报成功(对齐 write.zig 的正确写法)。
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const n = pfs.write(fd, content[pos..][0 .. content.len - pos]);
-        if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
-            return error.WriteError;
-        }
-        if (n == 0) return error.WriteError; // 防死循环
-        pos += @intCast(n);
-    }
+    try filesystem.replaceContents(ctx, abs, fd, content);
     if (comptime @import("builtin").os.tag != .windows) {
         if (mode) |bits| try keepMode(fd, bits);
     }
