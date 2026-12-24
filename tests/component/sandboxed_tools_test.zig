@@ -192,6 +192,49 @@ test "L2 sandboxed tools: a file denyRead covers is not written by a file tool e
     try b.expectFile("ws/from.txt", "from\n");
 }
 
+test "L2 sandboxed tools: a covered file keeps its content whatever its permission bits, and nothing is left beside it" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.tmp.dir.createDirPath(io, "ws/priv");
+    b.settings.deny_read = try b.arena().dupe([]const u8, &.{try b.path("ws/priv/kept.txt")});
+    for ([_]c_uint{ 0o644, 0o200 }) |mode| {
+        try b.put("ws/priv/kept.txt", "private words\n");
+        const kept = try b.arena().dupeZ(u8, try b.path("ws/priv/kept.txt"));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(kept.ptr, mode));
+        try std.testing.expectError(error.SandboxAccessDenied, b.call("Write", .{ .file_path = kept, .content = "new\n" }));
+        try std.testing.expectError(error.SandboxAccessDenied, b.call("Edit", .{ .file_path = kept, .old_string = "private", .new_string = "new" }));
+        try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Add File: priv/kept.txt\n+new"));
+        try std.testing.expectEqual(@as(?u32, mode), if (pfs.statMode(kept.ptr, true)) |bits| bits & 0o7777 else null);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(kept.ptr, 0o644));
+        try b.expectFile("ws/priv/kept.txt", "private words\n");
+        try b.expectNames("ws/priv", &.{"kept.txt"});
+    }
+}
+
+test "L2 sandboxed tools: a new file below a denyRead directory is written whole or not left behind" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.tmp.dir.createDirPath(io, "ws/priv");
+    b.settings.deny_read = try b.arena().dupe([]const u8, &.{ try b.path("ws/priv"), try b.path("ws/named.txt") });
+    const made = try b.path("ws/priv/made.txt");
+    const named = try b.path("ws/named.txt");
+    if (@import("builtin").os.tag != .macos) {
+        if (b.call("Write", .{ .file_path = made, .content = "made\n" })) |_| return error.ExpectedRefusal else |_| {}
+        if (b.patch("*** Add File: priv/added.txt\n+added")) |_| return error.ExpectedRefusal else |_| {}
+        return b.expectNames("ws/priv", &.{});
+    }
+    _ = try b.call("Write", .{ .file_path = made, .content = "made\n" });
+    _ = try b.call("Write", .{ .file_path = named, .content = "named\n" });
+    _ = try b.patch("*** Add File: priv/added.txt\n+added");
+    for ([_][]const u8{ made, named }) |path| try std.testing.expectError(error.SandboxAccessDenied, b.call("Write", .{ .file_path = path, .content = "again\n" }));
+    try b.expectFile("ws/priv/made.txt", "made\n");
+    try b.expectFile("ws/named.txt", "named\n");
+    try b.expectFile("ws/priv/added.txt", "added\n");
+    try b.expectNames("ws/priv", &.{ "added.txt", "made.txt" });
+}
+
 test "L2 sandboxed tools: a file whose permission bits allow only writing is still written" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;

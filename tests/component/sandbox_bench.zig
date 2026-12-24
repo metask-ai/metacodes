@@ -72,6 +72,19 @@ pub const Bench = struct {
         return pfs.pathKindNoFollow(z.ptr) != .missing;
     }
 
+    pub fn expectNames(self: *Bench, rel: []const u8, expected: []const []const u8) !void {
+        var dir = try self.tmp.dir.openDir(io, rel, .{ .iterate = true });
+        defer dir.close(io);
+        var found: usize = 0;
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| : (found += 1) {
+            for (expected) |name| {
+                if (std.mem.eql(u8, entry.name, name)) break;
+            } else return error.TestUnexpectedFile;
+        }
+        try std.testing.expectEqual(expected.len, found);
+    }
+
     pub fn removeIfPresent(self: *Bench, rel: []const u8) !void {
         self.tmp.dir.deleteFile(io, rel) catch |err| if (err != error.FileNotFound) return err;
     }
