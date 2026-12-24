@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("test_core");
+const runner = @import("test_runner");
 const pfs = @import("platform").fs;
 const paths = @import("platform").paths;
 
@@ -380,6 +381,239 @@ test "L2 credential read on Windows: a PowerShell credential cmdlet's output is 
     const result = try cc.tools_bash.execute(&ctx, "{\"command\":\"Get-StoredCredential -Target example -AsPlainText\"}");
     defer a.free(result);
     try std.testing.expect(std.mem.startsWith(u8, result, NOTE));
+}
+
+const ENV_SCRIPT = "export BUILD_MARK=built-ok\n";
+const BUILD_MARK = "built-ok";
+
+fn writeEnvScript(env: *FakeEnv) !void {
+    try env.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/env.sh", .data = ENV_SCRIPT });
+}
+
+fn waitForJob(jobs: *cc.job_registry.JobRegistry, job_id: []const u8) !void {
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        jobs.reapExited();
+        const job = jobs.get(job_id) orelse return error.JobNotFound;
+        if (job.status != .running) return;
+        cc.util_time.sleepMs(10);
+    }
+    return error.JobStillRunning;
+}
+
+test "L2 credential read, dynamic evaluator: a sourced environment script with a dynamic path runs in full access and auto, and its output and build log reach the model" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    const commands = [_][]const u8{
+        ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > \"$HOME/build.log\" && cat \"$HOME/build.log\"",
+        ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" | tee \"$HOME/tee.log\"",
+        "eval \"$(cat \"$HOME/env.sh\")\" && bash -c \"echo $BUILD_MARK\"",
+    };
+    for ([_]Mode{ .bypass_permissions, .auto }) |mode| {
+        for (commands) |command| {
+            errdefer std.debug.print("mode={s} command={s}\n", .{ @tagName(mode), command });
+            var got = try runBash(a, command, mode);
+            defer got.deinit(a);
+            try std.testing.expect(std.mem.indexOf(u8, got.result, NOTE) == null);
+            try std.testing.expect(std.mem.indexOf(u8, got.result, BUILD_MARK) != null);
+            try std.testing.expect(std.mem.indexOf(u8, got.second_request, BUILD_MARK) != null);
+        }
+    }
+    const log_path = try std.fmt.allocPrint(a, "{s}/build.log", .{env.home});
+    defer a.free(log_path);
+    const log = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, log_path, a, .limited(64));
+    defer a.free(log);
+    try std.testing.expectEqualStrings(BUILD_MARK ++ "\n", log);
+}
+
+test "L2 credential read, dynamic evaluator: a credential command stored in a variable and evaluated is still hidden" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    var got = try runBash(a, "X=\"security find-generic-password -s example -w\"; . \"$HOME/env.sh\"; eval \"$X\"", .bypass_permissions);
+    defer got.deinit(a);
+    try expectNote(got.result, 0);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, NOTE) != null);
+}
+
+test "L2 credential read, dynamic evaluator: a sourced environment script in a background Bash call: BashOutput returns its output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const started = try cc.tools_bash.execute(&ctx, "{\"command\":\". \\\"$HOME/env.sh\\\" && echo \\\"$BUILD_MARK\\\"\",\"run_in_background\":true}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+    try waitForJob(&jobs, job_id);
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job_id});
+    defer a.free(args);
+    const output = try cc.tools_bash_output.execute(&ctx, args);
+    defer a.free(output);
+    try std.testing.expect(std.mem.indexOf(u8, output, NOTE) == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, BUILD_MARK) != null);
+}
+
+test "L2 credential read, dynamic evaluator: a Monitor that sources an environment script with a dynamic path is not hidden and writes its lines" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    var jobs = try cc.job_registry.JobRegistry.init(a);
+    defer jobs.deinit();
+    var ctx = cc.tool_context.ToolContext.simple(a);
+    ctx.jobs = &jobs;
+    const started = try cc.tools_monitor.execute(&ctx, "{\"command\":\". \\\"$HOME/env.sh\\\" && echo \\\"$BUILD_MARK\\\"\",\"description\":\"watch\"}");
+    defer a.free(started);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, started, .{});
+    defer parsed.deinit();
+    const job_id = parsed.value.object.get("job_id").?.string;
+    try std.testing.expect(!(jobs.get(job_id) orelse return error.JobNotFound).output_hidden);
+    try waitForJob(&jobs, job_id);
+    const spool = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, jobs.get(job_id).?.stdout_path, a, .limited(1 << 16));
+    defer a.free(spool);
+    try std.testing.expect(std.mem.indexOf(u8, spool, BUILD_MARK) != null);
+}
+
+const HeadlessCall = struct { id: []const u8, command: []const u8 };
+
+fn headlessToolTurn(a: std.mem.Allocator, calls: []const HeadlessCall) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tools\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (calls, 0..) |call, index| {
+        const args = try bashArgsOwned(a, call.command);
+        defer a.free(args);
+        try w.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n", .{ index, call.id });
+        try w.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{ index, std.json.fmt(args, .{}) });
+        try w.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn headlessToolResult(arena: std.mem.Allocator, body: []const u8, id: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const messages = parsed.object.get("messages") orelse return error.MissingMessages;
+    for (messages.array.items) |message| {
+        const content = message.object.get("content") orelse continue;
+        if (content != .array) continue;
+        for (content.array.items) |block| {
+            if (block != .object) continue;
+            const kind = block.object.get("type") orelse continue;
+            if (!std.mem.eql(u8, kind.string, "tool_result")) continue;
+            const tool_use_id = block.object.get("tool_use_id") orelse continue;
+            if (!std.mem.eql(u8, tool_use_id.string, id)) continue;
+            return std.json.Stringify.valueAlloc(arena, block, .{});
+        }
+    }
+    return error.MissingToolResult;
+}
+
+fn runHeadless(arena: std.mem.Allocator, env: *FakeEnv, work_path: []const u8, mode: [*:0]const u8, calls: []const HeadlessCall) ![]const u8 {
+    const turn = try headlessToolTurn(arena, calls);
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try arena.dupeZ(u8, try server.urlOwned(arena));
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "-p", "build", "--permission", mode, "--base-url", url.ptr, "--model", "test-model" }, arena, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = try std.fs.path.join(arena, &.{ env.jobs_root, "state" });
+    const previous_cwd = try cc.util_fs.getCwd(arena);
+    const work_z = try arena.dupeZ(u8, work_path);
+    if (pfs.chdir(work_z.ptr) != 0) return error.ChdirFailed;
+    defer {
+        const back = arena.dupeZ(u8, previous_cwd) catch unreachable;
+        _ = pfs.chdir(back.ptr);
+    }
+    var io_runtime = @import("platform").signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+    _ = try runner.repl_headless.run(app, arena, "build it", null, false, null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    return arena.dupe(u8, server.requestAt(1).?.body());
+}
+
+fn noHelp() void {}
+
+test "L2 credential read, dynamic evaluator: headless -p with a dynamic source or eval with a build log runs in full access, and in dontAsk under an allow rule, while an evaluated keychain command is still refused" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try FakeEnv.init(a);
+    defer env.deinit(a);
+    try writeEnvScript(&env);
+    try env.tmp.dir.createDirPath(std.testing.io, "home/.claude");
+    try env.tmp.dir.createDirPath(std.testing.io, "state");
+    try env.tmp.dir.createDirPath(std.testing.io, "work");
+    try env.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "home/.claude/settings.json", .data = "{\"permissions\":{\"allow\":[\"Bash\"]}}" });
+    const work_path = try std.fs.path.join(arena, &.{ env.jobs_root, "work" });
+    const overrides = [_]struct { name: []const u8, value: ?[]const u8 }{
+        .{ .name = "METACODES_NO_PROBE", .value = "1" },
+        .{ .name = "METACODES_KG_AUTOSTART", .value = "0" },
+        .{ .name = "CODEX_HOME", .value = null },
+    };
+    var saved: [overrides.len]?[:0]u8 = undefined;
+    for (overrides, 0..) |override, index| {
+        saved[index] = try paths.envOwnedZ(a, override.name);
+        try paths.setEnvUtf8(override.name, override.value);
+    }
+    defer for (overrides, 0..) |override, index| {
+        paths.setEnvUtf8(override.name, if (saved[index]) |value| @as([]const u8, value) else null) catch {};
+        if (saved[index]) |value| a.free(value);
+    };
+
+    const full_calls = [_]HeadlessCall{
+        .{ .id = "tu_source_log", .command = ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\" > build.log" },
+        .{ .id = "tu_eval_tee", .command = "eval \"$(cat \"$HOME/env.sh\")\" && echo \"$BUILD_MARK\" | tee tee.log" },
+        .{ .id = "tu_keychain_file", .command = "X=\"security find-generic-password -s example -w\"; eval \"$X\" > pw.txt" },
+    };
+    const full = try runHeadless(arena, &env, work_path, "bypassPermissions", &full_calls);
+    errdefer std.debug.print("full access follow-up:\n{s}\n", .{full});
+    for (full_calls[0..2]) |call| {
+        const text = try headlessToolResult(arena, full, call.id);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\"is_error\":true") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, NOTE) == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, try headlessToolResult(arena, full, "tu_eval_tee"), BUILD_MARK) != null);
+    try std.testing.expect(std.mem.indexOf(u8, try headlessToolResult(arena, full, "tu_keychain_file"), "\"is_error\":true") != null);
+    var work = try std.Io.Dir.cwd().openDir(std.testing.io, work_path, .{});
+    defer work.close(std.testing.io);
+    for ([_][]const u8{ "build.log", "tee.log" }) |name| {
+        const written = try work.readFileAlloc(std.testing.io, name, arena, .limited(64));
+        try std.testing.expectEqualStrings(BUILD_MARK ++ "\n", written);
+    }
+    try std.testing.expectError(error.FileNotFound, work.access(std.testing.io, "pw.txt", .{}));
+
+    const dont_ask_calls = [_]HeadlessCall{
+        .{ .id = "tu_source_echo", .command = ". \"$HOME/env.sh\" && echo \"$BUILD_MARK\"" },
+        .{ .id = "tu_keychain_read", .command = "X=\"security find-generic-password -s example -w\"; eval \"$X\"" },
+    };
+    const dont_ask = try runHeadless(arena, &env, work_path, "dontAsk", &dont_ask_calls);
+    errdefer std.debug.print("dontAsk follow-up:\n{s}\n", .{dont_ask});
+    const echoed = try headlessToolResult(arena, dont_ask, "tu_source_echo");
+    try std.testing.expect(std.mem.indexOf(u8, echoed, "\"is_error\":true") == null);
+    try std.testing.expect(std.mem.indexOf(u8, echoed, BUILD_MARK) != null);
+    const refused = try headlessToolResult(arena, dont_ask, "tu_keychain_read");
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"is_error\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dont_ask, SECRET) == null);
 }
 
 test "L2 credential-to-file write approved in full access runs once and keeps its output out of the run" {

@@ -974,6 +974,9 @@ pub fn resumed(
     }
     state.transcript.scroll_to_bottom();
     let mut fx = super::feedback::new_session(state);
+    if let Some(text) = state.warning_after_resume.take() {
+        state.transcript.push(CellKind::ResultWarn, &text);
+    }
     fx.push(Effect::Kernel(Ask::GoalRefresh {
         epoch: state.session_epoch,
     }));

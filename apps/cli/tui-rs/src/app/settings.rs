@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -10,6 +11,7 @@ use serde::de::Visitor;
 use serde_json::value::RawValue;
 
 pub use crate::kernel::PermissionRules as Rules;
+use crate::transcript::tool_card::printable_text;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Startup {
@@ -482,10 +484,32 @@ impl PermissionPlaces {
     }
 }
 
-pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
+const LEGACY_RULES_ANCHOR: &str = "permission_rules-in-configjson";
+
+struct LegacyRule {
+    restricts: bool,
+    line: String,
+}
+
+fn repeats_a_key(raw: &RawValue) -> bool {
+    if let Ok(Ordered(entries)) = serde_json::from_str::<Ordered>(raw.get()) {
+        let mut seen = HashSet::new();
+        entries
+            .iter()
+            .any(|(key, value)| !seen.insert(key.as_str()) || repeats_a_key(value))
+    } else {
+        serde_json::from_str::<Vec<Box<RawValue>>>(raw.get())
+            .is_ok_and(|items| items.iter().any(|item| repeats_a_key(item)))
+    }
+}
+
+fn legacy_rules(state_root: &Path) -> Option<Vec<LegacyRule>> {
     let text = fs::read_to_string(state_root.join("config.json")).ok()?;
     let root: serde_json::Value = serde_json::from_str(&text).ok()?;
     let rules = root.as_object()?.get("permission_rules")?.as_array()?;
+    if repeats_a_key(&serde_json::from_str::<Box<RawValue>>(&text).ok()?) {
+        return None;
+    }
     let mut out = Vec::new();
     for rule in rules {
         let Some(rule) = rule.as_object() else {
@@ -510,9 +534,56 @@ pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
         if let Some(glob) = matcher.get("path_glob").and_then(|v| v.as_str()) {
             line.push_str(&format!(" path_glob=\"{glob}\""));
         }
-        out.push(line);
+        out.push(LegacyRule {
+            restricts: decision != "allow",
+            line,
+        });
     }
     Some(out)
+}
+
+pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
+    let rules = legacy_rules(state_root)?;
+    Some(
+        rules
+            .into_iter()
+            .map(|rule| format!("{} · not enforced here", rule.line))
+            .collect(),
+    )
+}
+
+pub fn unenforced_rules_warning(state_root: &Path) -> Option<String> {
+    let count = legacy_rules(state_root)?
+        .iter()
+        .filter(|rule| rule.restricts)
+        .count();
+    let (rules, are, them) = match count {
+        0 => return None,
+        1 => ("rule", "is", "it"),
+        _ => ("rules", "are", "them"),
+    };
+    let path = printable_text(&state_root.join("config.json").display().to_string())
+        .replace(['\n', '\t'], "\u{FFFD}");
+    Some(format!(
+        "{path}: {count} deny or ask {rules} in permission_rules {are} not enforced in the interactive interface; rewrite {them} under permissions in ~/.claude/settings.json. How to: {}#{LEGACY_RULES_ANCHOR}",
+        super::startup::GUIDE_URL
+    ))
+}
+
+pub fn show_unenforced_rules_warning(state: &mut super::UiState) {
+    let Some(text) = state
+        .state_root
+        .as_deref()
+        .and_then(unenforced_rules_warning)
+    else {
+        return;
+    };
+    state
+        .transcript
+        .push(crate::transcript::CellKind::ResultWarn, &text);
+    if state.resume_picker.is_some() {
+        state.warning_after_resume = Some(text);
+    }
 }
 
 fn disabled_at_startup(mode: &str) -> String {

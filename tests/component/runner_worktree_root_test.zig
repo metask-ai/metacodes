@@ -151,3 +151,212 @@ test "L2 EnterWorktree without a path creates a named git worktree and the headl
     try expectContains(worktrees, worktree);
     try expectContains(worktrees, "branch refs/heads/wt-named");
 }
+
+const ToolCall = struct { id: []const u8, name: []const u8, input: []const u8 };
+
+fn toolUses(a: std.mem.Allocator, calls: []const ToolCall) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tools\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (calls, 0..) |call, index| {
+        try w.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n", .{ index, call.id, call.name });
+        try w.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{ index, std.json.fmt(call.input, .{}) });
+        try w.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn bashInput(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![]u8 {
+    const command = try std.fmt.allocPrint(a, fmt, args);
+    return std.json.Stringify.valueAlloc(a, .{ .command = command }, .{});
+}
+
+fn anyToolResultText(a: std.mem.Allocator, server: *harness.MockServer, id: []const u8) ![]const u8 {
+    var index: usize = 0;
+    while (index < server.requestCount()) : (index += 1) {
+        const request = server.requestAt(index) orelse continue;
+        return toolResultText(a, request.body(), id) catch |err| switch (err) {
+            error.MissingToolResult => continue,
+            else => return err,
+        };
+    }
+    return error.MissingToolResult;
+}
+
+fn readFileAlloc(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1 << 20));
+}
+
+fn expectLacks(haystack: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) != null) {
+        std.debug.print("expected not to find\n  {s}\nin\n  {s}\n", .{ needle, haystack });
+        return error.TestUnexpectedSubstring;
+    }
+}
+
+const RootSwitch = enum { enter, exit };
+
+const SwitchFixture = struct {
+    root: []const u8,
+    repo: []const u8,
+    worktree: []const u8,
+    ready: []const u8,
+    done: []const u8,
+
+    fn spawnRoot(self: SwitchFixture, root_switch: RootSwitch) []const u8 {
+        return switch (root_switch) {
+            .enter => self.repo,
+            .exit => self.worktree,
+        };
+    }
+
+    fn otherRoot(self: SwitchFixture, root_switch: RootSwitch) []const u8 {
+        return switch (root_switch) {
+            .enter => self.worktree,
+            .exit => self.repo,
+        };
+    }
+};
+
+const SwitchRun = struct {
+    fixture: SwitchFixture,
+    server: *harness.MockServer,
+};
+
+fn runBackgroundSubagentAcrossRootSwitch(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    root_switch: RootSwitch,
+    subagent_calls: []const ToolCall,
+) !SwitchRun {
+    const repo = try std.fs.path.join(arena, &.{ root, "repo" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, repo);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, try std.fs.path.join(arena, &.{ root, ".metacodes" }));
+    _ = try runGit(arena, repo, &.{ "init", "-q" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "a.txt" }), .data = "committed needle\n" });
+    _ = try runGit(arena, repo, &.{ "add", "a.txt" });
+    _ = try runGit(arena, repo, &.{ "-c", "user.email=t@metacodes.local", "-c", "user.name=t", "commit", "-q", "-m", "seed" });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ repo, "a.txt" }), .data = "local needle\n" });
+    const fixture: SwitchFixture = .{
+        .root = root,
+        .repo = repo,
+        .worktree = try std.fmt.allocPrint(arena, "{s}/.metacodes/worktrees/wt-switch", .{repo}),
+        .ready = try std.fs.path.join(arena, &.{ root, "ready" }),
+        .done = try std.fs.path.join(arena, &.{ root, "done" }),
+    };
+
+    const home_z = try arena.dupeZ(u8, root);
+    const guards = [_]EnvGuard{
+        try EnvGuard.set("HOME", home_z.ptr),
+        try EnvGuard.set("METACODES_NO_PROBE", "1"),
+        try EnvGuard.set("METACODES_KG_AUTOSTART", "0"),
+        try EnvGuard.set("CODEX_HOME", null),
+    };
+    defer for (guards) |guard| guard.restore();
+
+    const spawn_agent: ToolCall = .{ .id = "tu_agent", .name = "Agent", .input = "{\"subagent_type\":\"general-purpose\",\"description\":\"work on a.txt\",\"prompt\":\"work on a.txt\",\"run_in_background\":true}" };
+    const hand_over: ToolCall = .{ .id = "tu_hand_over", .name = "Bash", .input = try bashInput(
+        arena,
+        "touch '{s}' && i=0 && while [ ! -e '{s}' ]; do i=$((i+1)); if [ $i -gt 600 ]; then exit 1; fi; sleep 0.05; done",
+        .{ fixture.ready, fixture.done },
+    ) };
+    const wait_for_switch: ToolCall = .{ .id = "tu_wait", .name = "Bash", .input = try bashInput(
+        arena,
+        "i=0; while [ ! -e '{s}' ]; do i=$((i+1)); if [ $i -gt 600 ]; then exit 1; fi; sleep 0.05; done",
+        .{fixture.ready},
+    ) };
+    const signal_done: ToolCall = .{ .id = "tu_done", .name = "Bash", .input = try bashInput(arena, "touch '{s}'", .{fixture.done}) };
+
+    var subagent: std.ArrayList(ToolCall) = .empty;
+    try subagent.appendSlice(arena, subagent_calls);
+    try subagent.append(arena, signal_done);
+    const subagent_waits = try toolUses(arena, &.{wait_for_switch});
+    const subagent_turn = try toolUses(arena, subagent.items);
+
+    const bodies: []const []const u8 = switch (root_switch) {
+        .enter => &.{
+            try toolUses(arena, &.{ spawn_agent, .{ .id = "tu_enter", .name = "EnterWorktree", .input = "{\"name\":\"wt-switch\"}" }, hand_over }),
+            subagent_waits,
+            subagent_turn,
+            FINAL_SSE,
+        },
+        .exit => &.{
+            try toolUses(arena, &.{.{ .id = "tu_enter", .name = "EnterWorktree", .input = "{\"name\":\"wt-switch\"}" }}),
+            try toolUses(arena, &.{ spawn_agent, .{ .id = "tu_exit", .name = "ExitWorktree", .input = "{\"action\":\"keep\"}" }, hand_over }),
+            subagent_waits,
+            subagent_turn,
+            FINAL_SSE,
+        },
+    };
+    var server = try harness.MockServer.startCassette(try arena.dupe([]const u8, bodies), 0);
+    errdefer server.stop();
+    const url = try arena.dupeZ(u8, try server.urlOwned(arena));
+    var config = runner.startup.parseArgsForTest(&.{ "metacodes", "--permission", "bypassPermissions", "--base-url", url.ptr, "--model", "test-model" }, arena, noHelp);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = try std.fs.path.join(arena, &.{ root, ".metacodes" });
+
+    const previous_cwd = try core.util_fs.getCwd(arena);
+    try chdirTo(repo);
+    defer chdirTo(previous_cwd) catch {};
+
+    var io_runtime = @import("platform").signal.threadedIo(arena, .{});
+    defer io_runtime.deinit();
+    const app = try runner.app_module.App.init(arena, io_runtime.io(), config, "test-key");
+    defer app.deinit();
+
+    const code = try runner.repl_headless.run(app, arena, "switch roots while a background agent works", null, false, null);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(@import("platform").fs.exists((try arena.dupeZ(u8, fixture.done)).ptr));
+    return .{ .fixture = fixture, .server = server };
+}
+
+fn expectEditStaysAtSpawnRoot(root_switch: RootSwitch) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+
+    const run = try runBackgroundSubagentAcrossRootSwitch(arena, root, root_switch, &.{
+        .{ .id = "tu_read", .name = "Read", .input = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "tu_edit", .name = "Edit", .input = "{\"file_path\":\"a.txt\",\"old_string\":\"needle\",\"new_string\":\"edited\"}" },
+    });
+    defer run.server.stop();
+    const spawn_root = run.fixture.spawnRoot(root_switch);
+    const other_root = run.fixture.otherRoot(root_switch);
+    const spawn_before = switch (root_switch) {
+        .enter => "local needle\n",
+        .exit => "committed needle\n",
+    };
+    const spawn_after = switch (root_switch) {
+        .enter => "local edited\n",
+        .exit => "committed edited\n",
+    };
+    const other_before = switch (root_switch) {
+        .enter => "committed needle\n",
+        .exit => "local needle\n",
+    };
+
+    const read = try anyToolResultText(arena, run.server, "tu_read");
+    try expectContains(read, std.mem.trimEnd(u8, spawn_before, "\n"));
+    try expectLacks(read, std.mem.trimEnd(u8, other_before, "\n"));
+    const edited = try anyToolResultText(arena, run.server, "tu_edit");
+    try expectLacks(edited, "refused");
+    try std.testing.expectEqualStrings(spawn_after, try readFileAlloc(arena, try std.fs.path.join(arena, &.{ spawn_root, "a.txt" })));
+    try std.testing.expectEqualStrings(other_before, try readFileAlloc(arena, try std.fs.path.join(arena, &.{ other_root, "a.txt" })));
+}
+
+test "L2 a background subagent spawned before EnterWorktree reads and edits a relative path in the root it started in and leaves the worktree's file untouched" {
+    try expectEditStaysAtSpawnRoot(.enter);
+}
+
+test "L2 a background subagent spawned in a worktree before ExitWorktree reads and edits a relative path in that worktree and leaves the original checkout's file untouched" {
+    try expectEditStaysAtSpawnRoot(.exit);
+}

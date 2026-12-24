@@ -95,6 +95,10 @@ fn quit(s: &mut Session) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the frame mark arrives before the screen it marks"
+)]
 fn real_kernel_conversation_with_permission_through_the_ui() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
@@ -177,6 +181,10 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the resumed first frame is not on the screen when its mark arrives"
+)]
 fn real_kernel_interrupt_and_resume_through_the_ui() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
@@ -255,6 +263,10 @@ fn type_line(s: &mut Session, text: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the task panel layout check reads a screen that is not redrawn yet"
+)]
 fn model_task_tools_fill_the_task_panel_above_the_input_box() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
@@ -400,7 +412,7 @@ fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String)
     let layout = tempfile::tempdir().expect("layout");
     let bin = layout.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin");
-    let program = bin.join("metacodes-tui");
+    let program = bin.join(kernel_support::exe("metacodes-tui"));
     runnable::copy(std::path::Path::new(BIN), &program);
     let bundle = kernel_support::bundle_bin();
     let mut tools = vec!["metacodes-fs-helper"];
@@ -408,9 +420,15 @@ fn bin_layout_with(with_rg: bool, with_cli: bool) -> (tempfile::TempDir, String)
         tools.push("rg");
     }
     for tool in tools {
-        runnable::copy(&bundle.join(tool), &bin.join(tool));
+        let name = kernel_support::exe(tool);
+        let source = bundle.join(&name);
+        if tool == "metacodes-fs-helper" && !source.is_file() {
+            continue;
+        }
+        runnable::copy(&source, &bin.join(&name));
     }
     if with_cli {
+        #[cfg(unix)]
         runnable::script(&bin.join("metacodes"), "exit 0\n");
     }
     (layout, program.display().to_string())
@@ -485,6 +503,7 @@ fn without_rg_beside_it_the_start_names_the_missing_ripgrep() {
     assert!(provider.bodies().is_empty());
 }
 
+#[cfg(unix)]
 fn grep_with_an_old_rg_on_path(with_cli: bool) -> String {
     let (_layout, program) = bin_layout_with(true, with_cli);
     let old = tempfile::tempdir().expect("old rg");
@@ -509,7 +528,7 @@ fn grep_with_an_old_rg_on_path(with_cli: bool) -> String {
         (MARKS_ENV.to_string(), "1".to_string()),
         (
             "PATH".to_string(),
-            format!("{}:{}", old.path().display(), kernel_support::SYSTEM_PATH),
+            kernel_support::search_path_with(old.path()),
         ),
     ];
     let mut s = Session::start(spec, dir);
@@ -523,6 +542,7 @@ fn grep_with_an_old_rg_on_path(with_cli: bool) -> String {
     provider.bodies()[1]["messages"].to_string()
 }
 
+#[cfg(unix)]
 #[test]
 fn installed_beside_metacodes_the_bundled_rg_beats_an_old_one_on_path() {
     let sent = grep_with_an_old_rg_on_path(true);
@@ -530,6 +550,7 @@ fn installed_beside_metacodes_the_bundled_rg_beats_an_old_one_on_path() {
     assert!(!sent.contains("old-rg-was-used"), "{sent}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_development_build_takes_the_rg_on_path_first() {
     let sent = grep_with_an_old_rg_on_path(false);
@@ -537,6 +558,10 @@ fn a_development_build_takes_the_rg_on_path_first() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the resumed first frame is not on the screen when its mark arrives"
+)]
 fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
     if !metacodes_tui::kernel::real::SUPPORTS_SESSIONS_DIR {
         return;
@@ -628,9 +653,12 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
     );
 }
 
+#[cfg(unix)]
 const STORED_PASSWORD: &str = "pw-4711-SECRET";
+#[cfg(unix)]
 const HIDDEN_NOTE: &str = "Output hidden: this command read a stored password.";
 
+#[cfg(unix)]
 fn files_containing(root: &std::path::Path, needle: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -891,9 +919,10 @@ fn slow_mcp_session(provider: &MockProvider) -> (Session, tempfile::TempDir) {
     let state = tempfile::tempdir().expect("state");
     let script = state.path().join("slow-server.sh");
     std::fs::write(&script, SLOW_SERVER).unwrap();
+    let (command, args) = kernel_support::sh_command(&[script.display().to_string()]);
     let config = json!({"mcpServers": {"slow": {
-        "command": "/bin/sh",
-        "args": [script.display().to_string()],
+        "command": command,
+        "args": args,
     }}});
     std::fs::write(state.path().join("config.json"), config.to_string()).unwrap();
     let dir = tempfile::tempdir().expect("workspace");
@@ -924,6 +953,10 @@ fn send_and_wait_for_the_server(s: &mut Session) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the screen still shows the connecting notice after Escape"
+)]
 fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     let provider = MockProvider::start(vec![Step::Text("answered after the server".into())]);
     let (mut s, _state) = slow_mcp_session(&provider);
@@ -979,6 +1012,7 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     assert!(provider.bodies().is_empty());
 }
 
+#[cfg(unix)]
 fn session_dir(state: &std::path::Path) -> std::path::PathBuf {
     let project = std::fs::read_dir(state.join("projects"))
         .expect("projects dir")
@@ -994,6 +1028,7 @@ fn session_dir(state: &std::path::Path) -> std::path::PathBuf {
         .expect("a session with a journal")
 }
 
+#[cfg(unix)]
 fn journal_kinds(session: &std::path::Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(session.join("tool-observations.jsonl"))
         .unwrap()
@@ -1002,10 +1037,12 @@ fn journal_kinds(session: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[cfg(unix)]
 fn kind(event: &serde_json::Value) -> String {
     event.as_object().unwrap().keys().next().unwrap().clone()
 }
 
+#[cfg(unix)]
 fn signalled_mid_run(
     signal: libc::c_int,
     name: &str,
@@ -1069,6 +1106,7 @@ fn signalled_mid_run(
     (state, workspace, id)
 }
 
+#[cfg(unix)]
 fn resume_and_answer(
     state: &std::path::Path,
     dir: tempfile::TempDir,
@@ -1083,6 +1121,7 @@ fn resume_and_answer(
     quit(&mut s);
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_or_sighup_mid_run_closes_the_journal_and_the_resume_is_not_abandoned() {
     for (signal, name) in [(libc::SIGTERM, "Terminated"), (libc::SIGHUP, "Hangup")] {
@@ -1102,6 +1141,7 @@ fn sigterm_or_sighup_mid_run_closes_the_journal_and_the_resume_is_not_abandoned(
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() {
     use std::io::Write;
@@ -1144,6 +1184,7 @@ fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() 
     drop(lease);
 }
 
+#[cfg(unix)]
 fn open_skills(s: &mut Session) {
     type_line(s, "/skills");
     s.wait_for("the skills dialog", |s| {
@@ -1154,6 +1195,7 @@ fn open_skills(s: &mut Session) {
     });
 }
 
+#[cfg(unix)]
 fn open_login(s: &mut Session) {
     type_line(s, "/login chatgpt-codex");
     s.wait_for("the sign-in waiting for the browser", |s| {
@@ -1161,6 +1203,7 @@ fn open_login(s: &mut Session) {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn sigterm_and_sighup_while_skills_or_a_browser_sign_in_is_open_restore_the_terminal() {
     for open in [open_skills as fn(&mut Session), open_login] {
@@ -1279,6 +1322,10 @@ fn keeps_the_whole_conversation(body: &serde_json::Value) -> bool {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1783: the bracketed paste this test writes is not a paste in the Windows console"
+)]
 fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
@@ -1324,6 +1371,10 @@ fn a_mode_chosen_during_compact_is_in_force_once_it_ends() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1783: the bracketed paste this test writes is not a paste in the Windows console"
+)]
 fn the_screen_answers_during_compact_and_escape_cancels_it() {
     let state = tempfile::tempdir().expect("state");
     let dir = tempfile::tempdir().expect("workspace");
@@ -1624,6 +1675,10 @@ fn metacodes_auto_title_0_keeps_the_session_to_its_own_requests() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1785: under ConPTY the Ctrl-C it writes does not always reach the interface"
+)]
 fn a_bare_resume_in_a_terminal_lists_the_real_saved_sessions_and_enter_resumes_the_latest() {
     if kernel_support::skip_below_abi_revision(37) {
         return;

@@ -93,9 +93,11 @@ fn the_permission_dialog_for_an_mcp_tool_names_the_server_and_the_tool() {
         let script = sandbox.dir.path().join("srv.sh");
         let log = sandbox.dir.path().join("calls.log");
         std::fs::write(&script, SERVER).unwrap();
+        let (command, args) =
+            kernel_support::sh_command(&[script.display().to_string(), log.display().to_string()]);
         let config = json!({"mcpServers": {"srv": {
-            "command": "/bin/sh",
-            "args": [script.display().to_string(), log.display().to_string()],
+            "command": command,
+            "args": args,
         }}});
         std::fs::write(sandbox.state.join("config.json"), config.to_string()).unwrap();
         let provider = MockProvider::start(vec![Step::Tool(TOOL.into(), json!({"text": "hi"}))]);

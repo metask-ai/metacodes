@@ -557,7 +557,20 @@ pub struct Sandbox {
     pub workspace: PathBuf,
 }
 
+#[cfg(not(windows))]
 pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+#[cfg(windows)]
+pub const SYSTEM_PATH: &str = r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0;C:\Program Files\Git\cmd";
+
+pub const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+pub fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+pub fn search_path_with(first: &std::path::Path) -> String {
+    format!("{}{PATH_SEPARATOR}{SYSTEM_PATH}", first.display())
+}
 
 pub fn bundle_bin() -> PathBuf {
     std::env::var_os("METASK_AGENTCORE_BUNDLE_DIR")
@@ -567,19 +580,40 @@ pub fn bundle_bin() -> PathBuf {
         .join("bin")
 }
 
+pub fn sh_command(script_args: &[String]) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        let busybox = bundle_bin().join(exe("busybox"));
+        assert!(
+            busybox.is_file(),
+            "{} runs the POSIX shell scripts on Windows",
+            busybox.display()
+        );
+        let mut args = vec!["sh".to_string()];
+        args.extend(script_args.iter().cloned());
+        (busybox.display().to_string(), args)
+    } else {
+        ("/bin/sh".to_string(), script_args.to_vec())
+    }
+}
+
 pub fn bundle_tools_env() -> Vec<(String, String)> {
     let bin = bundle_bin();
-    vec![
-        ("RG_BIN".into(), bin.join("rg").display().to_string()),
-        (
+    let helper = bin.join(exe("metacodes-fs-helper"));
+    let mut env = vec![("RG_BIN".into(), bin.join(exe("rg")).display().to_string())];
+    if helper.is_file() {
+        env.push((
             "METACODES_SANDBOX_HELPER".into(),
-            bin.join("metacodes-fs-helper").display().to_string(),
-        ),
-        ("PATH".into(), SYSTEM_PATH.into()),
-    ]
+            helper.display().to_string(),
+        ));
+    }
+    env.push(("PATH".into(), SYSTEM_PATH.into()));
+    env
 }
 
 pub fn teamwork_unavailable() -> Option<&'static str> {
+    if cfg!(windows) {
+        return Some("teamwork does not run on Windows (packages/teamwork/src/manager.zig)");
+    }
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -595,7 +629,7 @@ pub fn teamwork_unavailable() -> Option<&'static str> {
 pub fn skip_without_teamwork_host() -> bool {
     match teamwork_unavailable() {
         Some(why) => {
-            eprintln!("skipped: {why}");
+            record_skip(SkipKind::Environment, why);
             true
         }
         None => false,
@@ -612,7 +646,7 @@ static PROCESS_ROOT: OnceLock<ProcessRoot> = OnceLock::new();
 fn process_root() -> &'static ProcessRoot {
     PROCESS_ROOT.get_or_init(|| {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let root = metacodes_tui::kernel::real_path(dir.path()).expect("canonical tempdir");
         let state = root.join("state");
         let home = root.join("home");
         for d in [&state, &home] {
@@ -631,15 +665,81 @@ fn process_root() -> &'static ProcessRoot {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipKind {
+    Revision,
+    Version,
+    Environment,
+}
+
+impl SkipKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SkipKind::Revision => "revision",
+            SkipKind::Version => "version",
+            SkipKind::Environment => "environment",
+        }
+    }
+}
+
+pub const SKIP_LOG_ENV: &str = "METACODES_TUI_SKIP_LOG";
+
+pub fn skip_log_line(kind: SkipKind, test: &str, why: &str) -> String {
+    let flat = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+    format!("{}\t{}\t{}\n", kind.label(), flat(test), flat(why))
+}
+
+pub fn record_skip(kind: SkipKind, why: &str) {
+    eprintln!("skipped: {why}");
+    let Some(path) = std::env::var_os(SKIP_LOG_ENV) else {
+        return;
+    };
+    let current = thread::current();
+    let test = current.name().unwrap_or("unnamed test");
+    let line = skip_log_line(kind, test, why);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("open the skip log {}: {e}", PathBuf::from(&path).display()));
+    file.write_all(line.as_bytes())
+        .unwrap_or_else(|e| panic!("write the skip log: {e}"));
+}
+
+pub fn abi_revision_from_bindings(raw_rs: &str) -> u32 {
+    raw_rs
+        .lines()
+        .find_map(|line| line.strip_prefix("pub const METASK_AGENTCORE_ABI_REVISION: u32 = "))
+        .and_then(|rest| rest.trim_end_matches(';').parse().ok())
+        .expect("METASK_AGENTCORE_ABI_REVISION in the Rust bindings")
+}
+
+pub fn tree_abi_revision() -> u32 {
+    abi_revision_from_bindings(include_str!("../../../../../sdk/rust/src/raw.rs"))
+}
+
+pub fn skips_for_abi_revision(needed: u32, linked: u32, tree: u32) -> Result<bool, String> {
+    if needed > tree {
+        return Err(format!(
+            "this test needs ABI revision {needed}, newer than this tree's {tree}; it would skip on every kernel, this tree's included"
+        ));
+    }
+    Ok(linked < needed)
+}
+
 pub fn skip_below_abi_revision(revision: u32) -> bool {
     let linked = metacodes_tui::kernel::real::ABI_REVISION;
-    if linked < revision {
-        eprintln!(
-            "skipped: the linked kernel has ABI revision {linked}, this test needs {revision}"
-        );
-        return true;
+    match skips_for_abi_revision(revision, linked, tree_abi_revision()) {
+        Err(why) => panic!("{why}"),
+        Ok(false) => false,
+        Ok(true) => {
+            record_skip(
+                SkipKind::Revision,
+                &format!("the linked kernel has ABI revision {linked}, this test needs {revision}"),
+            );
+            true
+        }
     }
-    false
 }
 
 pub fn skip_below_kernel_version(min: (u32, u32, u32), needs: &str) -> bool {
@@ -655,16 +755,17 @@ pub fn skip_below_kernel_version(min: (u32, u32, u32), needs: &str) -> bool {
         linked, tree,
         "AgentCore {version} is this tree's own kernel; a test that needs {needs} must run on it, not skip"
     );
-    eprintln!("skipped: AgentCore {version} predates {needs}");
+    record_skip(
+        SkipKind::Version,
+        &format!("AgentCore {version} predates {needs}"),
+    );
     true
 }
 
 pub fn sandbox() -> Sandbox {
     let state = process_root().state.clone();
     let dir = tempfile::tempdir().expect("tempdir");
-    let workspace = dir
-        .path()
-        .canonicalize()
+    let workspace = metacodes_tui::kernel::real_path(dir.path())
         .expect("canonical tempdir")
         .join("work");
     std::fs::create_dir_all(&workspace).expect("mkdir");

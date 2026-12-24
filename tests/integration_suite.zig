@@ -59,6 +59,7 @@ test {
     _ = @import("component/user_context_inject_test.zig");
     _ = @import("component/verification_final_gate_test.zig");
     _ = @import("component/requirement_ledger_test.zig");
+    _ = @import("component/task_verification_test.zig");
     _ = @import("component/check_gate_test.zig");
     _ = @import("component/learning_turn_test.zig");
     _ = @import("component/test_integrity_test.zig");
@@ -178,6 +179,7 @@ test {
     _ = @import("component/plugin_process_test.zig");
     _ = @import("component/plugin_runtime_test.zig");
     _ = @import("component/prompt_tool_coupling_test.zig");
+    _ = @import("component/task_evidence_test.zig");
     _ = @import("component/provider_oauth_login_test.zig");
     _ = @import("component/provider_login_wire_test.zig");
     _ = @import("component/provider_key_check_test.zig");

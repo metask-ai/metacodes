@@ -57,7 +57,7 @@ IMPORTANT: You must NEVER generate or guess URLs for the user unless you are con
 \n
 # Completing and validating your work\n
  - Keep going until the task is fully resolved before ending your turn. Do not stop at analysis or a partial fix; carry the change through implementation and verification. If a tool call fails, diagnose and continue — do not give up early.\n
- - After your FINAL edit, re-run the narrowest check that covers what you changed (the failing test, the file's test module, or a quick build). Never end the turn with the workspace failing to build, or with a check you ran earlier now failing — fix it, or revert to the last working state, before finishing.\n
+ - After your FINAL edit, re-run the narrowest check that covers what you changed (the failing test, the file's test module, or a quick build). When the task states limits such as time, memory or size, measure each of them again too. Never end the turn with the workspace failing to build, or with a check you ran earlier now failing — fix it, or revert to the last working state, before finishing.\n
  - Run the most specific test first, then broaden only as needed for confidence. Do not re-read a file you just edited merely to verify a successful edit; spend that step running a real check instead.\n
  - Fix problems at the root cause rather than papering over symptoms. Do not fix unrelated bugs or failing tests you did not cause; mention them in your final message instead.\n
 \n
@@ -799,7 +799,7 @@ Keep hooks, signing and Git configuration intact. Preserve existing history and 
 ]}},
 {
 "name":"TaskUpdate",
-"description":"Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Close every claimed task with a verified conclusion and actual acts_on/uses/produces when known, then inspect the returned frontier.",
+"description":"Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Set completed only after a check run in this session showed the result, and give that result as the conclusion; work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.",
 "input_schema":{
 "type":"object",
 "properties":{
@@ -839,7 +839,7 @@ Keep hooks, signing and Git configuration intact. Preserve existing history and 
 "type":"string"}},
 "conclusion":{
 "type":"string",
-"description":"On completion: one-line summary of what this task accomplished (used as closure evidence)."},
+"description":"On completion: one line with what was done and the result its check showed (used as closure evidence)."},
 "acts_on":{
 "type":"array",
 "description":"On completion: objects/files/modules this task actually acted on (KG projection).",
@@ -859,7 +859,7 @@ Keep hooks, signing and Git configuration intact. Preserve existing history and 
 "taskId"]}},
 {
 "name":"TaskStop",
-"description":"Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed).",
+"description":"Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed, under the same condition: a check run in this session showed the result).",
 "input_schema":{
 "type":"object",
 "properties":{
@@ -934,7 +934,11 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"Prompt with {field} placeholders substituted per item. {{ }} are literal braces."},
 "items":{
 "type":"array",
-"description":"Array of objects; each spawns one subagent with the template filled from its fields."},
+"description":"Array of objects; each spawns one subagent with the template filled from its fields.",
+"items":{
+"type":"object",
+"properties":{
+}}},
 "subagent_type":{
 "type":"string",
 "description":"Agent type for all items (Explore/Plan/general-purpose/custom); defaults to general-purpose"},
@@ -1003,10 +1007,14 @@ When using the Task tool, specify a subagent_type parameter to select which agen
 "description":"The search query to use."},
 "allowed_domains":{
 "type":"array",
-"description":"Restrict search results to these domains."},
+"description":"Restrict search results to these domains.",
+"items":{
+"type":"string"}},
 "blocked_domains":{
 "type":"array",
-"description":"Exclude these domains from final returned results."}},
+"description":"Exclude these domains from final returned results.",
+"items":{
+"type":"string"}}},
 "required":[
 "query"]}},
 {

@@ -5,6 +5,7 @@ const SignedReplays = kernel.conversation.SignedReplays;
 const msg = kernel.message;
 const ai = @import("metacodes-ai");
 const model_error = ai.api.model_error;
+const ReplayedReasoning = model_error.ReplayedReasoning;
 const types = ai.types;
 const reasoning_item = ai.api.request.reasoning_item;
 
@@ -15,15 +16,30 @@ pub fn recover(conversation: *Conversation, route: SignedReplays.Route) error{Ou
     return removed;
 }
 
+pub fn confirmRefused(conversation: *Conversation, route: SignedReplays.Route, kind: ReplayedReasoning) error{OutOfMemory}!usize {
+    const removed = try removeReplayed(conversation, kind);
+    if (removed > 0) conversation.signed_replays.noteRefused(route);
+    return removed;
+}
+
+pub fn withholdReplayed(allocator: std.mem.Allocator, messages: []types.ApiMessage) error{OutOfMemory}!void {
+    try withhold(allocator, messages, .signed_thinking);
+    try withhold(allocator, messages, .encrypted_reasoning);
+}
+
 pub fn withholdSigned(allocator: std.mem.Allocator, messages: []types.ApiMessage) error{OutOfMemory}!void {
+    return withhold(allocator, messages, .signed_thinking);
+}
+
+fn withhold(allocator: std.mem.Allocator, messages: []types.ApiMessage, kind: ReplayedReasoning) error{OutOfMemory}!void {
     for (messages) |*m| {
         var signed: usize = 0;
-        for (m.content) |part| signed += @intFromBool(isSignedPart(part));
+        for (m.content) |part| signed += @intFromBool(isReplayedPart(part, kind));
         if (signed == 0) continue;
         const kept = try allocator.alloc(types.ApiContent, m.content.len - signed);
         var next: usize = 0;
         for (m.content) |part| {
-            if (isSignedPart(part)) continue;
+            if (isReplayedPart(part, kind)) continue;
             kept[next] = part;
             next += 1;
         }
@@ -32,11 +48,24 @@ pub fn withholdSigned(allocator: std.mem.Allocator, messages: []types.ApiMessage
     }
 }
 
-fn isSignedPart(part: types.ApiContent) bool {
-    return part == .reasoning_item and reasoning_item.wireOf(part.reasoning_item.json).carriesClaudeSignature();
+fn isReplayedPart(part: types.ApiContent, kind: ReplayedReasoning) bool {
+    return part == .reasoning_item and carries(part.reasoning_item.json, kind);
+}
+
+fn carries(json: []const u8, kind: ReplayedReasoning) bool {
+    const wire = reasoning_item.wireOf(json);
+    return switch (kind) {
+        .none => false,
+        .signed_thinking => wire.carriesClaudeSignature(),
+        .encrypted_reasoning => wire == .openai_responses,
+    };
 }
 
 pub fn removeSigned(conversation: *Conversation) error{OutOfMemory}!usize {
+    return removeReplayed(conversation, .signed_thinking);
+}
+
+fn removeReplayed(conversation: *Conversation, kind: ReplayedReasoning) error{OutOfMemory}!usize {
     const gpa = conversation.allocator;
     conversation.lockSnapshot();
     defer conversation.unlockSnapshot();
@@ -47,16 +76,16 @@ pub fn removeSigned(conversation: *Conversation) error{OutOfMemory}!usize {
         conversation.mutation_version +%= 1;
     };
     for (conversation.messages.items) |*m| {
-        const drop = countSigned(m.blocks);
+        const drop = countReplayed(m.blocks, kind);
         if (drop == 0 or drop == m.blocks.len) continue;
         const kept = try gpa.alloc(msg.Block, m.blocks.len - drop);
         errdefer gpa.free(kept);
-        const extras = try gpa.alloc(msg.BlockExtra, keptExtras(m.*));
+        const extras = try gpa.alloc(msg.BlockExtra, keptExtras(m.*, kind));
         errdefer comptime unreachable;
         var next: usize = 0;
         var next_extra: usize = 0;
         for (m.blocks, 0..) |block, index| {
-            const signed = isSigned(block);
+            const signed = isReplayed(block, kind);
             for (m.block_extras) |entry| {
                 if (entry.block_index != index) continue;
                 if (signed) {
@@ -83,21 +112,21 @@ pub fn removeSigned(conversation: *Conversation) error{OutOfMemory}!usize {
     return removed;
 }
 
-fn isSigned(block: msg.Block) bool {
-    return block == .reasoning_item and reasoning_item.wireOf(block.reasoning_item.json).carriesClaudeSignature();
+fn isReplayed(block: msg.Block, kind: ReplayedReasoning) bool {
+    return block == .reasoning_item and carries(block.reasoning_item.json, kind);
 }
 
-fn keptExtras(m: msg.Message) usize {
+fn keptExtras(m: msg.Message, kind: ReplayedReasoning) usize {
     var n: usize = 0;
     for (m.block_extras) |entry| {
-        if (entry.block_index < m.blocks.len and !isSigned(m.blocks[entry.block_index])) n += 1;
+        if (entry.block_index < m.blocks.len and !isReplayed(m.blocks[entry.block_index], kind)) n += 1;
     }
     return n;
 }
 
-fn countSigned(blocks: []const msg.Block) usize {
+fn countReplayed(blocks: []const msg.Block, kind: ReplayedReasoning) usize {
     var n: usize = 0;
-    for (blocks) |block| n += @intFromBool(isSigned(block));
+    for (blocks) |block| n += @intFromBool(isReplayed(block, kind));
     return n;
 }
 
@@ -243,4 +272,17 @@ fn withholdUnderPressure(allocator: std.mem.Allocator) !void {
 
 test "withholdSigned leaves the signed items out of the request alone, and frees everything when an allocation fails" {
     try testing.checkAllAllocationFailures(testing.allocator, withholdUnderPressure, .{});
+}
+
+test "confirmRefused drops the kind that was refused only, and counts it against the route once" {
+    var c = Conversation.init(testing.allocator);
+    defer c.deinit();
+    try appendAssistant(&c, &.{ SIGNED, RESPONSES }, "answer");
+    try testing.expectEqual(@as(usize, 1), try confirmRefused(&c, .of("e", "m"), .encrypted_reasoning));
+    try testing.expectEqual(@as(usize, 2), c.messages.items[0].blocks.len);
+    try testing.expectEqualStrings(SIGNED, c.messages.items[0].blocks[0].reasoning_item.json);
+    try testing.expectEqual(@as(usize, 0), try confirmRefused(&c, .of("e", "m"), .encrypted_reasoning));
+    try testing.expect(!c.signed_replays.stopped(.of("e", "m")));
+    try testing.expectEqual(@as(usize, 1), try confirmRefused(&c, .of("e", "m"), .signed_thinking));
+    try testing.expect(c.signed_replays.stopped(.of("e", "m")));
 }

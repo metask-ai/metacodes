@@ -1225,6 +1225,7 @@ pub const Client = struct {
                 .reasoning_effort = client.reasoning_effort,
                 .cache_control = client.cacheControl(),
             }, client.allocator, dialect, &report);
+            model_error.noteReplayed(report.replayed());
             // doRequest 内部 sendBodyComplete 是同步全发,返回后 body 即可释放(stream/error 都)。
             defer client.allocator.free(req_body);
             break client.doRequestWithAuthReplay(req_body, true, abort, retry_hint, max_tokens) catch |err| {

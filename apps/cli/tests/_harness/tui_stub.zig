@@ -17,6 +17,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (builtin.os.tag == .windows and env.get("METACODES_TUI_STUB_CP") != null) try line.print(arena, " cp={d}", .{GetConsoleOutputCP()});
     if (env.get("METACODES_TUI_STUB_NEWLINE") != null) try line.print(arena, " newline={s}", .{env.get("METACODES_TUI_NEWLINE") orelse "-"});
     if (env.get("METACODES_TUI_STUB_RECOVERED") != null) try line.print(arena, " recovered={s}", .{env.get("METACODES_RECOVERED_STATE") orelse "-"});
+    if (env.get("METACODES_TUI_STUB_SESSIONS_ROOT") != null) try line.print(arena, " sessions_root={s}", .{env.get("METACODES_TUI_SESSIONS_ROOT") orelse "-"});
     for (args.items) |arg| try line.print(arena, " [{s}]", .{arg});
     try line.append(arena, '\n');
     if (env.get("METACODES_TUI_STUB_LOG")) |log_path| {

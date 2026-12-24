@@ -43,7 +43,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
         .resolve_relative = ctx.resolve_relative_paths,
     });
     defer allocator.free(path);
-    if (!filesystem.enabled(ctx)) _ = read_state.statPath(path) catch {
+    if (!filesystem.enabled(ctx)) _ = filesystem.statPath(ctx, path) catch {
         common.setErrorDetail(ctx.error_detail, allocator, "path not found: '{s}' (用绝对路径或 ~/...?)", .{path});
         return error.PathNotFound;
     };
@@ -75,7 +75,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
         ctx.spawn_tick_fn,
         artifact_store.MAX_ARTIFACT_BYTES,
         STDERR_CAPTURE_BYTES,
-        null,
+        filesystem.spawnCwd(ctx),
     );
     defer spawned.deinit();
 
@@ -179,7 +179,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     });
     defer allocator.free(path);
     // 存在性检查:--no-messages 会把"路径不存在"静默成空结果 → 先拦给明确错误。
-    if (!filesystem.enabled(ctx)) _ = read_state.statPath(path) catch {
+    if (!filesystem.enabled(ctx)) _ = filesystem.statPath(ctx, path) catch {
         common.setErrorDetail(ctx.error_detail, allocator, "path not found: '{s}' (用绝对路径或 ~/...?)", .{path});
         return error.PathNotFound;
     };
@@ -213,7 +213,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         0,
         ctx.spawn_tick_fn,
         common.MAX_SPAWN_CAPTURE_BYTES,
-        null,
+        filesystem.spawnCwd(ctx),
     );
     defer allocator.free(spawned.stderr);
     if (grep.classifyExit(spawned.exit_code, spawned.stdout.len) == .failed) {

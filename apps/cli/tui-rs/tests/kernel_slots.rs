@@ -65,7 +65,9 @@ fn slot_commands_against_the_real_kernel() {
             "---\nname: tidy\ndescription: Tidies files\ntools: Read, Edit\n---\nTidy up.\n",
         )
         .unwrap();
-        let extra = sandbox.dir.path().canonicalize().unwrap().join("extra");
+        let extra = metacodes_tui::kernel::real_path(sandbox.dir.path())
+            .unwrap()
+            .join("extra");
         std::fs::create_dir_all(&extra).unwrap();
         let provider = MockProvider::start(vec![]);
         let (sink, _inbox) = kernel_support::channel_sink();

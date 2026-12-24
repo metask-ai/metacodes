@@ -904,6 +904,7 @@ def observe_execution_ontology_feedback(repo: Path) -> Observation:
 
     projection = zig_function_slice(sources["task_tools"], "writeClosureProjection") or ""
     update_task = zig_function_slice(sources["task_tools"], "updateKgTask") or ""
+    set_status = zig_function_slice(sources["task_tools"], "setKgTaskStatus") or ""
     fail_task = zig_function_slice(sources["task_tools"], "failKgTask") or ""
     stop_task = zig_function_slice(sources["task_tools"], "executeStop") or ""
     closure_checks = {
@@ -919,8 +920,9 @@ def observe_execution_ontology_feedback(repo: Path) -> Observation:
             for marker in ("observed", "projected", "failed", "dropped", "retained")
         ),
         "TaskUpdate completion consumes projection": (
-            "const projection = writeClosureProjection" in update_task
-            and "appendProjectionReport" in update_task
+            "setKgTaskStatus(" in update_task
+            and "const projection = writeClosureProjection" in set_status
+            and "appendProjectionReport" in set_status
         ),
         "failed and stop closures consume projection": (
             "writeClosureProjection" in fail_task

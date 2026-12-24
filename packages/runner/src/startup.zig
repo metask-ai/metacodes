@@ -244,6 +244,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
     }
     var migration_notice: ?[]const u8 = null;
+    var decided_sessions_root: ?[]const u8 = null;
     if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, config.state_root)) {
         const migrates_legacy = blk: {
             const resolved_sessions = state_root_mod.resolveSessionsRoot() catch break :blk false;
@@ -260,13 +261,14 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             defer if (mig) |*m| m.deinit(allocator);
             if (mig) |m| {
                 if (m.used_fallback) {
-                    if (m.warning) |w| std.debug.print("{s}\n", .{w});
                     _ = state_root_mod.fallbackSessionsRootToStateRoot() catch {};
                     config.sessions_root = config.state_root;
                 } else {
                     state_root_mod.setLegacySessionsRoot(config.state_root) catch {};
                 }
-                if (m.notice) |n| migration_notice = allocator.dupe(u8, n) catch null;
+                decided_sessions_root = config.sessions_root;
+                const warning: ?[:0]const u8 = if (m.used_fallback) if (m.warning) |w| allocator.dupeZ(u8, w) catch null else null else null;
+                migration_notice = joinStartupNotices(allocator, warning, m.notice);
             }
         } else {
             @import("metacodes-internal").util.fs.mkdirParents(config.sessions_root) catch |err| {
@@ -321,7 +323,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         },
     };
     if (interactive_tui) if (terminal) |ui| {
-        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null);
+        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null, decided_sessions_root);
         if (hands_recovered_over) {
             std.debug.print("{s}\n", .{recovered_state.?});
         }

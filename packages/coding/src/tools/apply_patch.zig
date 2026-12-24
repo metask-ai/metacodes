@@ -468,7 +468,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .add_file => |af| {
                 const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                 // Add File 撞已存在文件 → 报错(不静默 TRUNC 覆盖,那会把 diff 画成"新建"却毁掉旧文件)。
-                if ((read_state.statPath(abs) catch null) != null) {
+                if (statResolved(ctx, arena, abs) != null) {
                     setDetail(ctx, allocator, "apply_patch: cannot add '{s}' (already exists)", .{af.path});
                     return error.AddFileExists;
                 }
@@ -476,7 +476,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .delete_file => |df| {
                 const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const old = readFileArena(arena, abs) catch {
+                const old = readFileArena(ctx, arena, abs) catch {
                     setDetail(ctx, allocator, "apply_patch: cannot delete '{s}' (not found)", .{df.path});
                     return error.FileNotFound;
                 };
@@ -484,7 +484,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .update_file => |uf| {
                 const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const original = readFileArena(arena, abs) catch {
+                const original = readFileArena(ctx, arena, abs) catch {
                     setDetail(ctx, allocator, "apply_patch: cannot update '{s}' (not found)", .{uf.path});
                     return error.FileNotFound;
                 };
@@ -622,6 +622,28 @@ pub fn publishRejectedTargets(ctx: *const ToolContext, args: []const u8) void {
     }
 }
 
+pub fn firstUnsupportedPath(arena: std.mem.Allocator, args: []const u8, windows: bool) error{OutOfMemory}!?[]const u8 {
+    const patch_raw = common.extractJsonArg(args, "patch") orelse
+        common.extractJsonArg(args, "input") orelse return null;
+    const patch_text = util_json.unescapeString(patch_raw, arena) catch return error.OutOfMemory;
+    const hunks = Parser.parse(arena, patch_text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    for (hunks.items) |h| {
+        const paths: [2]?[]const u8 = switch (h) {
+            .add_file => |af| .{ af.path, null },
+            .delete_file => |df| .{ df.path, null },
+            .update_file => |uf| .{ uf.path, uf.move_path },
+        };
+        for (paths) |maybe| {
+            const raw = maybe orelse continue;
+            if (path_mod.toolPathForm(raw, windows) == .network_or_device) return raw;
+        }
+    }
+    return null;
+}
+
 pub fn plannedTargets(gpa: std.mem.Allocator, ctx: *const ToolContext, args: []const u8) error{OutOfMemory}!?[]filesystem.Target {
     const patch_raw = common.extractJsonArg(args, "patch") orelse
         common.extractJsonArg(args, "input") orelse return null;
@@ -681,7 +703,7 @@ fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
             if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, from);
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
             if (ctx.read_state) |rs| {
-                if (read_state.statPath(pl.path) catch null) |st| {
+                if (statResolved(ctx, ctx.allocator, pl.path)) |st| {
                     rs.recordHashed(pl.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, pl.new_content)) catch {};
                 }
             }
@@ -752,8 +774,15 @@ fn buildResult(allocator: std.mem.Allocator, arena: std.mem.Allocator, plans: []
 }
 
 // ── 文件 IO helpers ──────────────────────────────────────────────────────────
-fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
-    const fd = pfs.openZ(abs, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+fn statResolved(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ?read_state.StatInfo {
+    const absolute = filesystem.absolutePath(ctx, allocator, path) catch return null;
+    defer allocator.free(absolute);
+    return read_state.statPath(absolute) catch null;
+}
+
+fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ![]u8 {
+    const absolute = filesystem.absolutePath(ctx, arena, path) catch return error.FileNotFound;
+    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
     defer _ = pfs.close(fd);
     if (read_state.statFd(fd) catch null) |s| {
         if (s.size > MAX_PATCH_FILE_SIZE) return error.FileTooLarge;
@@ -764,6 +793,11 @@ fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
 fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8) !void {
     const fd = filesystem.openForWrite(ctx, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
         error.PermissionDenied => return err,
+        error.MkdirFailed => {
+            const errno_raw = pfs.lastErrno();
+            setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
+            return error.WriteError;
+        },
         else => return error.WriteError,
     };
     defer _ = pfs.close(fd);
@@ -1073,6 +1107,36 @@ test "execute e2e: Move(重命名到新目录)写新 + 删旧(codex fixture 004)
     defer a.free(moved);
     try testing.expectEqualStrings("new content\n", moved);
     try testing.expectError(error.FileNotFound, readWhole(a, src));
+}
+
+test "execute e2e: Add File says why a missing parent directory could not be created" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    var db: [256]u8 = undefined;
+    const dir = tt.path(&db, "ap-ro-parent-3e9c");
+    try testing.expect(pfs.mkdir(dir.ptr, 0o500) == 0);
+    defer {
+        _ = pfs.chmod(dir.ptr, 0o700);
+        _ = pfs.rmdir(dir.ptr);
+    }
+    var pb: [256]u8 = undefined;
+    const fpath = tt.path(&pb, "ap-ro-parent-3e9c/sub/new.txt");
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.error_detail = &detail;
+    const patch_body = try std.fmt.allocPrint(a, "*** Begin Patch\\n*** Add File: {s}\\n+new\\n*** End Patch\\n", .{fpath});
+    defer a.free(patch_body);
+    const args = try std.fmt.allocPrint(a, "{{\"patch\":\"{s}\"}}", .{patch_body});
+    defer a.free(args);
+
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "cannot create the parent directories") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "ACCES") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, fpath) != null);
 }
 
 test "execute e2e: Add File 撞已存在文件 → 报错不覆盖(比 codex 更安全)" {

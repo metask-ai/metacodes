@@ -390,6 +390,12 @@ pub const SerializationReport = struct {
     placeholder_ids: std.ArrayList([]const u8) = .empty,
     request_prefix: ?reasoning_item.Digest = null,
     signed_thinking_sent: bool = false,
+    encrypted_reasoning_sent: bool = false,
+
+    pub fn replayed(self: *const SerializationReport) @import("model_error.zig").ReplayedReasoning {
+        if (self.signed_thinking_sent) return .signed_thinking;
+        return if (self.encrypted_reasoning_sent) .encrypted_reasoning else .none;
+    }
 
     pub fn deinit(self: *SerializationReport, allocator: std.mem.Allocator) void {
         self.placeholder_ids.deinit(allocator);
