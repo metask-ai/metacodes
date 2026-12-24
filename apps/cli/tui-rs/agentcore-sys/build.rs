@@ -48,6 +48,8 @@ fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {
     println!("cargo:rustc-check-cfg=cfg(agentcore_has_sessions_dir)");
     println!("cargo:rustc-check-cfg=cfg(agentcore_has_auto_title)");
     println!("cargo:rustc-check-cfg=cfg(agentcore_has_rename_session)");
+    println!("cargo:rustc-check-cfg=cfg(agentcore_has_shared_sessions)");
+    println!("cargo:rustc-check-cfg=cfg(agentcore_has_import_progress)");
     println!("cargo:rerun-if-env-changed={RELEASE_ENV}");
     let source = |name: &str| -> Result<String, String> {
         let path = bundle.join("bindings/rust/src").join(name);
@@ -66,6 +68,12 @@ fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {
     }
     if features.rename_session {
         println!("cargo:rustc-cfg=agentcore_has_rename_session");
+    }
+    if features.shared_sessions {
+        println!("cargo:rustc-cfg=agentcore_has_shared_sessions");
+    }
+    if features.import_progress {
+        println!("cargo:rustc-cfg=agentcore_has_import_progress");
     }
     if env::var_os(RELEASE_ENV).is_some_and(|v| v == "1") {
         if let Some(gap) = features.release_gap() {

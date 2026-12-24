@@ -132,6 +132,9 @@ pub const Stored = struct {
         if (self.fd >= 0) pfs.close(self.fd);
         if (self.guard) |guard| pfs.close(guard);
         self.gpa.free(self.prefix);
+        self.fd = -1;
+        self.guard = null;
+        self.prefix = &.{};
     }
 
     pub fn next(self: *Stored, out: []u8) error{CheckpointIo}!usize {

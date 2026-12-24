@@ -53,6 +53,14 @@ pub const File = struct {
         return bytes;
     }
 
+    pub fn keepSuperseded(self: *const File, digest: [32]u8) Error!void {
+        const kept = std.fmt.allocPrint(self.gpa, "{s}.superseded-{x}", .{ self.path, digest[0..8] }) catch return error.OutOfMemory;
+        defer self.gpa.free(kept);
+        const bytes = self.load() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CheckpointIo;
+        defer self.gpa.free(bytes);
+        files.writeAtomicPrivate(self.gpa, kept, bytes) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.CheckpointIo;
+    }
+
     pub fn save(self: *const File, api: sdk.Api, session: *wire.SessionHandle, expected: ?[32]u8) Error![32]u8 {
         const export_state = api.sessionControl().exportState() orelse return error.CheckpointPersistenceUnavailable;
         if (std.fs.path.dirname(self.path)) |dir| files.mkdirParents(dir) catch return error.CheckpointIo;
@@ -110,6 +118,48 @@ fn restoreWithRecording(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const
     source.ctx = &input;
     source.read = Reader.read;
     return restoreSource(api, runtime, host, callbacks, &source, record, out, report, diagnostic);
+}
+
+pub const SupersededGoal = union(enum) {
+    none,
+    unreadable,
+    kept: []u8,
+};
+
+pub fn supersededGoal(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, file: *const File) std.mem.Allocator.Error!SupersededGoal {
+    const bytes = file.load() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unreadable;
+    defer gpa.free(bytes);
+    var detached = host.*;
+    detached.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+    detached.team = null;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = ignoreEvent;
+    var handle: ?*wire.SessionHandle = null;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&report);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    if (restore(api, runtime, &detached, &callbacks, bytes, &handle, &report, &diagnostic) != wire.STATUS_OK) return .unreadable;
+    defer {
+        api.bufferRelease()(&diagnostic);
+        _ = api.session().destroy()(handle, &diagnostic);
+    }
+    var encoded = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&encoded);
+    api.bufferRelease()(&diagnostic);
+    if (api.goal().get()(handle, &encoded, &diagnostic) != wire.STATUS_OK) return .unreadable;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var document = sdk.protocol.decodeGoalDocument(arena.allocator(), sdk.borrowedBytes(.{ .ptr = encoded.ptr, .len = encoded.len }) catch return .unreadable) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else .unreadable;
+    if (document.goal == null) return .none;
+    if (document.goal.?.status == .active) document.goal.?.status = .paused;
+    return .{ .kept = try std.json.Stringify.valueAlloc(gpa, document, .{}) };
+}
+
+fn ignoreEvent(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
+    return wire.EVENT_CONTINUE;
 }
 
 pub fn restoreFile(api: sdk.Api, runtime: *wire.RuntimeHandle, host: *const wire.SessionHostConfigV1, callbacks: *const wire.SessionCallbacksV1, saved: *storage.Stored, out: *?*wire.SessionHandle, report: *wire.OwnedBytesV1, diagnostic: *wire.OwnedBytesV1) u32 {

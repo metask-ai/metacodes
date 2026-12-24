@@ -97,6 +97,38 @@ test "doctor: every path variable set to the empty string reports exactly what i
     }
 }
 
+test "doctor: a shared sessions directory that cannot be written is reported with the directory used instead, and is left alone" {
+    if (builtin.os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cli = try cliPath(arena);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "home/.metask/sessions");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const home_env = try std.fmt.allocPrint(arena, "HOME={s}/home", .{root});
+    const shared = try std.fmt.allocPrintSentinel(arena, "{s}/home/.metask/sessions", .{root}, 0);
+    for ([_]c_uint{ 0o700, 0o500 }, [_][]const u8{ "unverified", "fallback" }) |bits, state| {
+        try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(shared.ptr, bits));
+        defer _ = @import("platform").fs.chmod(shared.ptr, 0o700);
+        const run = try runCli(arena, cli, root, &.{home_env}, &.{ "doctor", "--json" });
+        errdefer std.debug.print("{s}{s}\n", .{ run.stdout, run.stderr });
+        const report = try std.json.parseFromSliceLeaky(std.json.Value, arena, run.stdout, .{});
+        const used = report.object.get("sessions_in_use").?.object;
+        try testing.expectEqualStrings(state, used.get("state").?.string);
+        const expected = if (bits == 0o500) try std.fmt.allocPrint(arena, "{s}/home/.metacodes", .{root}) else shared;
+        try testing.expectEqualStrings(expected, used.get("path").?.string);
+        try testing.expectEqualStrings(shared, report.object.get("sessions_root").?.object.get("path").?.string);
+        var listing = try std.Io.Dir.cwd().openDir(testing.io, shared, .{ .iterate = true });
+        defer listing.close(testing.io);
+        var entries = listing.iterate();
+        try testing.expect(try entries.next(testing.io) == null);
+    }
+}
+
 test "providers list: an empty METACODES_CONFIG_FILE reads <state root>/config.json, as an unset one does" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = testing.allocator;

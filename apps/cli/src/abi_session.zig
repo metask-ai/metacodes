@@ -220,6 +220,8 @@ pub const Session = struct {
     next_deferred: ?*Session = null,
     deferred: bool = false,
     checkpoint_digest: ?[32]u8 = null,
+    keeps_superseded_checkpoint: bool = false,
+    open_notice: ?[]const u8 = null,
     persistence: enum { opening, recording, checkpointed } = .opening,
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: OwnedHost) Error!*Session {
@@ -299,11 +301,25 @@ pub const Session = struct {
                 defer api.bufferRelease()(&report);
                 var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
                 const status = checkpoint.restoreFile(api, runtime, &host_config, &callbacks, reader, &self.handle, &report, &diagnostic);
-                try self.settleLifecycle(status, &diagnostic);
-                try self.refresh();
-                if (!std.mem.eql(u8, self.session_id, config.saved_session_id)) return error.Refused;
                 self.checkpoint_digest = reader.digest;
-                restored_checkpoint = true;
+                if (status == wire.STATUS_CHECKPOINT_SUPERSEDED) {
+                    api.bufferRelease()(&diagnostic);
+                    reader.deinit();
+                    self.keeps_superseded_checkpoint = true;
+                    switch (try checkpoint.supersededGoal(gpa, api, runtime, &host_config, &file)) {
+                        .none => {},
+                        .unreadable => self.open_notice = "this conversation was continued elsewhere, so it was opened from disk; the goal saved with it could not be read and is not restored",
+                        .kept => |json| {
+                            initial_goal = json;
+                            self.open_notice = "this conversation was continued elsewhere or saved by an older version, so it was opened from disk; its goal is paused and does not continue by itself";
+                        },
+                    }
+                } else {
+                    try self.settleLifecycle(status, &diagnostic);
+                    try self.refresh();
+                    if (!std.mem.eql(u8, self.session_id, config.saved_session_id)) return error.Refused;
+                    restored_checkpoint = true;
+                }
             } else {
                 initial_goal = try checkpoint.legacyGoal(gpa, directory);
                 if (initial_goal != null and config.saved_session_id.len == 0) return error.Refused;
@@ -334,7 +350,9 @@ pub const Session = struct {
         try self.setAdditionalDirectories(config.additional_directories);
         if (config.reload_hooks) try self.jsonRequest(api.sessionControl().reloadHooks(), "{}");
         try self.refresh();
-        self.persistence = if (restored_checkpoint or initial_goal != null) .checkpointed else .recording;
+        self.persistence = if (restored_checkpoint or initial_goal != null or self.keeps_superseded_checkpoint) .checkpointed else .recording;
+        if (self.keeps_superseded_checkpoint) self.saveCheckpoint() catch |err|
+            log.warn("session", "the superseded checkpoint could not be replaced yet: {s}", .{@errorName(err)});
         return self;
     }
 
@@ -377,6 +395,10 @@ pub const Session = struct {
         defer self.gpa.free(directory);
         var file = try checkpoint.File.init(self.gpa, directory);
         defer file.deinit();
+        if (self.keeps_superseded_checkpoint) if (self.checkpoint_digest) |digest| {
+            try file.keepSuperseded(digest);
+            self.keeps_superseded_checkpoint = false;
+        };
         self.checkpoint_digest = try file.save(self.api, handle, self.checkpoint_digest);
         self.persistence = .checkpointed;
     }
@@ -893,6 +915,11 @@ pub const Session = struct {
         return self.abandoned_notice;
     }
 
+    pub fn takeOpenNotice(self: *Session) ?[]const u8 {
+        defer self.open_notice = null;
+        return self.open_notice;
+    }
+
     fn settle(self: *Session, status: u32, diagnostic: *wire.OwnedBytesV1) Error!void {
         return self.settleInto(status, diagnostic, &self.refusal);
     }
@@ -901,7 +928,7 @@ pub const Session = struct {
         defer self.api.bufferRelease()(diagnostic);
         if (status == wire.STATUS_OK) return;
         refusal.set(if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "");
-        if (status == wire.STATUS_LOGICAL_SESSION_CONFLICT) return error.SessionAlreadyOpen;
+        if (status == wire.STATUS_LOGICAL_SESSION_CONFLICT or status == wire.STATUS_SESSION_HANDOFF_IN_PROGRESS) return error.SessionAlreadyOpen;
         if (status == wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED) return error.UnsupportedTranscriptFormat;
         return error.Refused;
     }

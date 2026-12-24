@@ -298,6 +298,18 @@ impl Transcript {
         }
     }
 
+    pub fn hold_at(&mut self, anchor: Anchor) {
+        self.anchor = Some(anchor);
+        self.unseen = true;
+    }
+
+    pub fn awaits_result(&self, idx: usize) -> bool {
+        self.cells
+            .get(idx)
+            .and_then(|cell| cell.tool.as_ref())
+            .is_some_and(|tool| tool.unanswered)
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.anchor = None;
         self.unseen = false;

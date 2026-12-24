@@ -42,6 +42,7 @@ pub struct ToolCell {
     pub name: String,
     pub input: String,
     pub outcome: Option<ToolOutcome>,
+    pub unanswered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,6 +136,7 @@ impl Cell {
             name: name.to_string(),
             input: input.to_string(),
             outcome: None,
+            unanswered: false,
         });
         cell
     }
@@ -204,6 +206,11 @@ impl Cell {
             transcript: false,
         };
         let name = tool.name.as_str();
+        if tool.unanswered {
+            let mut out = tool_card::start_lines(name, &tool.input);
+            out.extend(gutter(crate::app::share_text::NO_RESULT, theme::dim()));
+            return out;
+        }
         if tool_card::uses_live_card(name) {
             return match &tool.outcome {
                 Some(o) => tool_card::live_done_lines(

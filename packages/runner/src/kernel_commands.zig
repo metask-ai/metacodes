@@ -314,6 +314,15 @@ fn runDoctor(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io:
         std.debug.print("error: doctor could not resolve the runtime binaries ({s})\n", .{@errorName(err)});
         return 1;
     };
+    const roots = @import("metacodes-internal").util.state_root;
+    report.sessions_root = if (roots.resolveSessionsRoot()) |sessions|
+        .{ .path = sessions.path, .source = @tagName(roots.SessionsOrigin.of(sessions.source, if (roots.resolve()) |state| state.source else |_| .home)), .err = null }
+    else |err|
+        .{ .path = null, .source = null, .err = @errorName(err) };
+    report.sessions_in_use = if (roots.resolveSessionsRoot()) |sessions|
+        @import("metacodes-internal").core.session_migrate.sessionsInUse(sessions.path, if (roots.resolve()) |state| roots.legacyStateRootFor(state, sessions) else |_| null)
+    else |_|
+        .unknown;
     report.state_root = if (@import("metacodes-internal").util.state_root.resolve()) |resolved|
         .{ .path = resolved.path, .source = resolved.source.label(), .err = null }
     else |err|

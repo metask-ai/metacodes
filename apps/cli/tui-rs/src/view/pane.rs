@@ -15,7 +15,15 @@ pub struct Row {
     pub number: Option<usize>,
     pub selected: bool,
     pub label: String,
+    pub mark: Option<(Style, String)>,
     pub detail: String,
+}
+
+impl Row {
+    fn label_width(&self) -> usize {
+        let mark = self.mark.as_ref().map_or(0, |(_, m)| m.width() + 1);
+        self.label.width() + mark
+    }
 }
 
 pub struct Columns {
@@ -32,7 +40,7 @@ impl Columns {
                 .filter_map(|r| r.number.map(|n| n.to_string().len()))
                 .max()
                 .unwrap_or(0),
-            label: rows.iter().map(|r| r.label.width()).max().unwrap_or(0),
+            label: rows.iter().map(Row::label_width).max().unwrap_or(0),
             detail: rows.iter().map(|r| r.detail.width()).max().unwrap_or(0),
         }
     }
@@ -236,14 +244,27 @@ impl Pane {
             0
         };
         let label_room = room.saturating_sub(detail_room).min(columns.label).max(1);
-        let (label, used) = clipped(&row.label, label_room);
+        let mark = row.mark.as_ref().map(|(mark_style, mark)| {
+            let spare = label_room.saturating_sub(row.label.width() + 1);
+            let (shown, width) = clipped(mark, spare.max(label_room * 2 / 3).max(1));
+            (*mark_style, shown, width + 1)
+        });
+        let marked = mark.as_ref().map_or(0, |(_, _, width)| *width);
+        let (label, mut used) = clipped(&row.label, label_room.saturating_sub(marked));
         let mut out = vec![Span::raw(INDENT), Span::styled(pointer, style)];
         if !number.is_empty() {
             out.push(Span::styled(number, style));
         }
         out.push(Span::styled(label, style));
+        if let Some((mark_style, mark, width)) = mark {
+            out.push(Span::raw(" "));
+            out.push(Span::styled(mark, mark_style));
+            used += width;
+        }
         if columns.detail > 0 && fixed + label_room + detail_room < self.cols {
-            let gap = label_room - used + 2 + columns.detail.saturating_sub(row.detail.width());
+            let gap = label_room.saturating_sub(used)
+                + 2
+                + columns.detail.saturating_sub(row.detail.width());
             out.push(Span::raw(" ".repeat(gap)));
             out.push(Span::styled(row.detail.clone(), theme::dim()));
         }

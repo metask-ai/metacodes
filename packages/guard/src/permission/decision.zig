@@ -164,6 +164,7 @@ pub const Context = struct {
     /// Bash 免询问判定同理:命令先按 bash.zig 的方式 unescape 再判;null → 栈上定长缓冲。
     path_check_allocator: ?std.mem.Allocator = null,
     sessions_root_abs: []const u8 = "",
+    state_root_abs: []const u8 = "",
 };
 
 /// The mode a permission decision runs under: `mode`, or `default` when the
@@ -659,8 +660,19 @@ pub fn isProtectedSessionTarget(gpa: std.mem.Allocator, sessions_root_abs: []con
     };
 }
 
+pub const SessionRoots = struct {
+    sessions: []const u8,
+    state: []const u8,
+
+    pub fn protects(self: SessionRoots, gpa: std.mem.Allocator, path: []const u8) bool {
+        if (isProtectedSessionTarget(gpa, self.sessions, path)) return true;
+        return !std.mem.eql(u8, self.sessions, self.state) and isProtectedSessionTarget(gpa, self.state, path);
+    }
+};
+
 fn isProtectedSessionWrite(ctx: *const Context, tool_name: []const u8, args: []const u8) bool {
-    if (ctx.sessions_root_abs.len == 0) return false;
+    const roots: SessionRoots = .{ .sessions = ctx.sessions_root_abs, .state = ctx.state_root_abs };
+    if (roots.sessions.len == 0 and roots.state.len == 0) return false;
     if (!(std.mem.eql(u8, tool_name, "Write") or
         std.mem.eql(u8, tool_name, "Edit") or
         std.mem.eql(u8, tool_name, "NotebookEdit"))) return false;
@@ -670,10 +682,10 @@ fn isProtectedSessionWrite(ctx: *const Context, tool_name: []const u8, args: []c
     const gpa = sfa.get();
     const unescaped = util_json_mod.unescapeString(raw, gpa) catch return true;
     defer gpa.free(unescaped);
-    if (isProtectedSessionTarget(gpa, ctx.sessions_root_abs, unescaped)) return true;
+    if (roots.protects(gpa, unescaped)) return true;
     const target = (toolTarget(ctx, tool_name, args, gpa) catch return true) orelse return false;
     defer gpa.free(target);
-    return isProtectedSessionTarget(gpa, ctx.sessions_root_abs, target);
+    return roots.protects(gpa, target);
 }
 
 test "bypass_permissions allows everything including dangerous" {
@@ -1840,6 +1852,83 @@ test "Write, Edit, and NotebookEdit to session metadata or lock are denied in ev
         .path_check_allocator = a,
     };
     try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", ordinary_json));
+}
+
+test "writes to any file the engine keeps in a session directory are denied in every mode, reads and other files are not" {
+    const a = std.testing.allocator;
+    const dir = "/shared/sessions/projects/abcd/0123456789abcdef01234567";
+    const engine = [_][]const u8{
+        "transcript.jsonl",
+        "tool-observations.jsonl",
+        "tool-observations.000001.jsonl",
+        "tool-observations.0123456789abcdef01234567.moved.jsonl",
+        "tool-observations.lock",
+        "agentcore.checkpoint",
+        "goal.json",
+        "goal.anchor",
+        "spans.jsonl",
+        "tool-results/sha256/a/b.blob",
+        "Transcript.JSONL",
+    };
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{ .mode = mode, .sessions_root_abs = "/shared/sessions", .path_check_allocator = a };
+        for (engine) |name| {
+            const path = try std.fs.path.join(a, &.{ dir, name });
+            defer a.free(path);
+            errdefer std.debug.print("mode={s} file={s}\n", .{ @tagName(mode), name });
+            for ([_]struct { []const u8, []const u8, []const u8 }{
+                .{ "Write", "file_path", "\"content\":\"x\"" },
+                .{ "Edit", "file_path", "\"old_string\":\"a\",\"new_string\":\"b\"" },
+                .{ "NotebookEdit", "notebook_path", "\"new_source\":\"x\",\"edit_mode\":\"insert\"" },
+            }) |call| {
+                const args = try jsonPathObject(a, call[1], path, call[2]);
+                defer a.free(args);
+                try std.testing.expectEqual(Decision.deny, check(&ctx, call[0], args));
+            }
+            const read = try jsonPathObject(a, "file_path", path, "\"limit\":1");
+            defer a.free(read);
+            const plain = Context{ .mode = mode, .path_check_allocator = a };
+            try std.testing.expectEqual(check(&plain, "Read", read), check(&ctx, "Read", read));
+        }
+    }
+    const bypass = Context{ .mode = .bypass_permissions, .sessions_root_abs = "/shared/sessions", .path_check_allocator = a };
+    for ([_][]const u8{ dir ++ "/tool-observations.txt", dir ++ "/notes.md", "/shared/sessions/projects/abcd/memory/goal.json", "/repo/transcript.jsonl" }) |path| {
+        const args = try jsonPathObject(a, "file_path", path, "\"content\":\"x\"");
+        defer a.free(args);
+        try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", args));
+    }
+}
+
+test "the earlier sessions root and the shared one have the same write protection in every mode" {
+    const a = std.testing.allocator;
+    const id = "0123456789abcdef01234567";
+    for ([_]Mode{ .default, .accept_edits, .auto, .bypass_permissions, .dont_ask }) |mode| {
+        const ctx = Context{ .mode = mode, .sessions_root_abs = "/shared/sessions", .state_root_abs = "/state", .path_check_allocator = a };
+        for ([_][]const u8{
+            "/shared/sessions/projects/abcd/" ++ id ++ "/transcript.jsonl",
+            "/shared/sessions/.deleted-sessions/" ++ id,
+            "/shared/sessions/.migration-state",
+            "/shared/sessions/projects/.migration-probe",
+            "/state/projects/abcd/" ++ id ++ "/transcript.jsonl",
+            "/state/projects/abcd/" ++ id ++ "/meta.json",
+            "/state/agentcore/sessions/" ++ id ++ "/tool-observations.jsonl",
+            "/state/.migration.lock",
+        }) |path| {
+            errdefer std.debug.print("mode={s} path={s}\n", .{ @tagName(mode), path });
+            const args = try jsonPathObject(a, "file_path", path, "\"content\":\"x\"");
+            defer a.free(args);
+            try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", args));
+            const edit = try jsonPathObject(a, "file_path", path, "\"old_string\":\"a\",\"new_string\":\"b\"");
+            defer a.free(edit);
+            try std.testing.expectEqual(Decision.deny, check(&ctx, "Edit", edit));
+        }
+    }
+    const bypass = Context{ .mode = .bypass_permissions, .sessions_root_abs = "/shared/sessions", .state_root_abs = "/state", .path_check_allocator = a };
+    for ([_][]const u8{ "/state/projects/abcd/memory/topic.md", "/state/config.json", "/repo/projects/abcd/" ++ id ++ "/transcript.jsonl" }) |path| {
+        const args = try jsonPathObject(a, "file_path", path, "\"content\":\"x\"");
+        defer a.free(args);
+        try std.testing.expectEqual(Decision.allow, check(&bypass, "Write", args));
+    }
 }
 
 test "session write protection reads the sessions root the way a normalization-insensitive volume does" {
