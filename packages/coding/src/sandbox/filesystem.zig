@@ -256,7 +256,8 @@ pub fn openForReplace(
     read_write.TRUNC = false;
     return openForWrite(ctx, tool_name, path, read_write, mode, mkdir_parents) catch |err| {
         if (err != error.OpenFailed and err != error.SandboxAccessDenied) return err;
-        if (!pfs.lastErrnoIs(.ACCES) and !pfs.lastErrnoIs(.PERM)) return err;
+        const mode_bits_may_refuse = pfs.lastErrnoIs(.ACCES) or (!enabled(ctx) and pfs.lastErrnoIs(.PERM));
+        if (!mode_bits_may_refuse) return err;
         var write_only = read_write;
         write_only.ACCMODE = .WRONLY;
         return openForWrite(ctx, tool_name, path, write_only, mode, mkdir_parents);
@@ -840,8 +841,11 @@ pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uin
     return fd orelse error.SandboxHelperProtocol;
 }
 
+pub var helper_for_test: ?*const fn (path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd = null;
+
 fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd {
     if (comptime !protocol.supported) return error.SandboxUnavailable;
+    if (builtin.is_test) if (helper_for_test) |answer| return answer(path, operation);
     var refused_with: c_int = 0;
     defer if (refused_with != 0) if (pfs.errnoTag(refused_with)) |tag| pfs.setErrno(tag);
     const allocator = ctx.allocator;

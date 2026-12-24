@@ -17,6 +17,8 @@
   start no configured hooks and fetch no missing objects. The Git status and
   diff of checks, test integrity and a starting child agent run no file
   monitor, and a child agent outside a repository gets no Git status.
+- While the sandbox is on, the file tools leave an existing file that `denyRead`
+  covers as it is.
 - When `denyRead`, `denyWrite` and `allowWrite` name more paths than macOS
   accepts in one set of sandbox rules (about 60 KB), a command does not run and
   the error says so.

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const common = @import("metacodes-guard").tools.common;
 const filesystem = @import("filesystem.zig");
+const protocol = @import("metacodes-guard").sandbox.filesystem_helper;
 const ToolContext = @import("../tools/context.zig").ToolContext;
 
 const testing = std.testing;
@@ -398,4 +399,70 @@ fn expectFailsUnderSizeLimit(fixture: *Fixture, comptime tool: type, args: anyty
         testing.allocator.free(result);
         return error.TestExpectedWriteError;
     } else |err| try testing.expectEqual(error.WriteError, err);
+}
+
+const UnreadableFiles = struct {
+    const covered = "covered";
+
+    fn answer(path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd {
+        const wanted = switch (operation) {
+            .open => |wanted| wanted,
+            .unlink, .rename => return error.TestUnexpectedOperation,
+        };
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const z = try std.fmt.bufPrintZ(&buf, "{s}", .{path});
+        const hidden = std.mem.indexOf(u8, path, covered) != null and pfs.exists(z.ptr);
+        if (hidden and wanted.flags.ACCMODE != .WRONLY) {
+            pfs.setErrno(.PERM);
+            return error.SandboxAccessDenied;
+        }
+        const fd = pfs.open(z.ptr, wanted.flags, wanted.mode);
+        if (fd >= 0) return fd;
+        return if (pfs.lastErrnoIs(.NOENT)) error.FileNotFound else error.SandboxAccessDenied;
+    }
+};
+
+test "a file the sandbox does not let the session read is not changed, and a new one is still created" {
+    if (comptime !protocol.supported) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const settings: @import("metacodes-guard").sandbox.config.SandboxSettings = .{ .enabled = true };
+    fixture.ctx.sandbox = &settings;
+    filesystem.helper_for_test = UnreadableFiles.answer;
+    defer filesystem.helper_for_test = null;
+    const write = @import("../tools/write.zig");
+
+    for ([_]c_uint{ 0o644, 0o200 }) |mode| {
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "covered.txt", .data = original_text });
+        const covered = try fixture.path("covered.txt");
+        defer testing.allocator.free(covered);
+        try testing.expectEqual(@as(c_int, 0), pfs.chmod(covered.ptr, mode));
+        const opened = filesystem.openForReplace(&fixture.ctx, "Write", covered, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o666, true);
+        if (opened) |fd| pfs.close(fd) else |_| {}
+        try testing.expectError(error.SandboxAccessDenied, opened);
+        try testing.expectError(error.SandboxAccessDenied, fixture.run(write, .{ .file_path = "covered.txt", .content = shorter_text }));
+        try testing.expectEqual(@as(?u32, mode), if (pfs.statMode(covered.ptr, true)) |bits| bits & 0o7777 else null);
+        try testing.expectEqual(@as(c_int, 0), pfs.chmod(covered.ptr, 0o644));
+        try expectContent(covered, original_text);
+    }
+
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "drop.txt", .data = original_text });
+    const drop = try fixture.path("drop.txt");
+    defer testing.allocator.free(drop);
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(drop.ptr, 0o200));
+    testing.allocator.free(try fixture.run(write, .{ .file_path = "drop.txt", .content = shorter_text }));
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(drop.ptr, 0o644));
+    try expectContent(drop, shorter_text);
+
+    try fixture.tmp.dir.createDirPath(testing.io, "covered");
+    testing.allocator.free(try fixture.run(write, .{ .file_path = "covered/new.txt", .content = longer_text }));
+    testing.allocator.free(try fixture.run(@import("../tools/apply_patch.zig"), .{ .patch = "*** Begin Patch\n*** Add File: covered/added.txt\n+added\n*** End Patch\n" }));
+    for ([_]struct { []const u8, []const u8 }{ .{ "covered/new.txt", longer_text }, .{ "covered/added.txt", "added\n" } }) |made| {
+        const path = try fixture.path(made[0]);
+        defer testing.allocator.free(path);
+        try expectContent(path, made[1]);
+        try testing.expectError(error.SandboxAccessDenied, fixture.run(write, .{ .file_path = made[0], .content = shorter_text }));
+        try expectContent(path, made[1]);
+    }
 }
