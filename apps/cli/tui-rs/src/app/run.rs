@@ -1309,8 +1309,10 @@ fn apply<K: Kernel>(
             return run_failed(kernel.run_macro(&text));
         }
         Effect::SubmitInput { local, text } => {
-            let input_id = kernel.submit_input(&text).ok();
-            return Some(Event::InputSubmitted { local, input_id });
+            return Some(super::oversize::submitted(
+                local,
+                kernel.submit_input(&text),
+            ));
         }
         Effect::SetPermissionMode(mode) => {
             let result = kernel.set_permission_mode(&mode);

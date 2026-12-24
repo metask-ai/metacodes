@@ -226,8 +226,13 @@ pub fn run(
         const conv_allocator = app.conversation.allocator;
         const user_msg = try buildImageUserMessage(conv_allocator, trimmed, image_paths);
         errdefer user_msg.deinit(conv_allocator);
+        if (refuseOversizedInput(app, allocator, agent_loop.userMessageTokens(user_msg))) {
+            user_msg.deinit(conv_allocator);
+            return 1;
+        }
         try app.conversation.append(user_msg);
     } else {
+        if (refuseOversizedInput(app, allocator, agent_loop.userTextTokens(trimmed))) return 1;
         try app.conversation.appendText(.user, trimmed);
     }
 
@@ -1081,6 +1086,19 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
     };
     if (report.unfinished) |abandoned| std.debug.print("note: {s}\n", .{run_journal.describeAbandoned(&text_buf, &abandoned)});
     return control;
+}
+
+fn refuseOversizedInput(app: *app_mod.App, allocator: std.mem.Allocator, input_tokens: usize) bool {
+    const tool_policy = HeadlessToolPolicy{ .disallowed_rules = app.config.disallowed_tools orelse "" };
+    const room = agent_loop.inputRoom(allocator, app.provider(), null, app.system_prompt, .{
+        .defs = app.tool_defs,
+        .hide_deferred_tools = true,
+        .execution_policy = tool_policy.executionPolicy(),
+    }, &app.conversation) orelse return false;
+    const overflow = agent_loop.inputOverflow(room, &app.conversation, input_tokens) orelse return false;
+    var text: [512]u8 = undefined;
+    std.debug.print("error: {s}\n", .{overflow.describe(&text)});
+    return true;
 }
 
 fn enterNonInteractivePermissionBoundary(ctx: *permission_mod.PermissionContext) bool {

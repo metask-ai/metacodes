@@ -2199,6 +2199,7 @@ pub const AgentSession = struct {
     /// (issue #408). Written by that Run on its own thread and read by whoever
     /// made the run call, before the next one.
     last_model_error: ?model_error.Detail = null,
+    last_run_left_input_out: bool = false,
     /// Issue #277: this Session's team membership, when `SessionConfig.team`
     /// was set. Host-scheduled: the lead's `SpawnTeammate` records requests
     /// the embedding Host fulfils; the runtime never starts a teammate. Null
@@ -5163,6 +5164,20 @@ pub const AgentSession = struct {
         defer rendered_prompt.deinit(self.allocator);
         const system_prompt: ?[]const u8 = rendered_prompt.text;
 
+        if (agent_loop.inputRoom(self.allocator, provider_override orelse self.provider.provider(), null, system_prompt, .{
+            .defs = tool_definitions,
+            .hide_deferred_tools = (if (constraints.policy) |run_policy| run_policy.* else self.run_policy.policy).defer_mcp_tools,
+            .execution_policy = effective_execution_policy,
+        }, &self.conversation)) |room| {
+            if (self.inputOverflow(input, room)) |overflow| {
+                self.leaveInputOut(overflow);
+                const completion = self.finishRunLifecycle();
+                if (completion.callback_failed) return error.CallbackFailed;
+                return .{ .stop_reason = .api_error, .turns = 0, .tool_calls = 0 };
+            }
+            self.run_inputs.limitTokens(room.tokens());
+        }
+
         // #445: the bundled daemon's per-Run control. It opens the durable
         // journal and, under `project_rules = .enforced`, loads and
         // re-attests the active project rule bundle. A journal that cannot
@@ -5611,6 +5626,48 @@ pub const AgentSession = struct {
         self.run_refusal_notice = null;
     }
 
+    pub fn lastRunLeftInputOut(self: *const AgentSession) bool {
+        return self.last_run_left_input_out;
+    }
+
+    fn inputOverflow(self: *AgentSession, input: RunInput, room: agent_loop.InputRoom) ?agent_loop.InputOverflow {
+        const input_tokens: usize = switch (input) {
+            .prompts => |prompts| prompts: {
+                var total: usize = 0;
+                for (prompts) |prompt| total +|= agent_loop.userTextTokens(prompt);
+                break :prompts total;
+            },
+            .led_prompts => |led| led: {
+                var total: usize = agent_loop.userTextTokens(led.lead);
+                for (led.prompts) |prompt| total +|= agent_loop.userTextTokens(prompt);
+                break :led total;
+            },
+            .record => |record| agent_loop.userMessageTokens(record),
+            .resumption, .continue_history => return null,
+        };
+        return agent_loop.inputOverflow(room, &self.conversation, input_tokens);
+    }
+
+    pub fn describeRefusedInput(self: *AgentSession, buf: []u8, text: []const u8) []const u8 {
+        const room = self.run_inputs.tokenRoom() orelse return "The input does not fit in one request of this model; it was not accepted.";
+        var size_buf: [3][24]u8 = undefined;
+        return std.fmt.bufPrint(buf, "The input is about {s} tokens and the inputs still waiting before it about {s}; this Run takes at most {s} tokens of input in one request. It was not accepted.", .{
+            agent_loop.InputOverflow.approxTokens(&size_buf[0], agent_loop.userTextTokens(text)),
+            agent_loop.InputOverflow.approxTokens(&size_buf[1], self.run_inputs.waitingTokens()),
+            agent_loop.InputOverflow.approxTokens(&size_buf[2], room),
+        }) catch "The input does not fit in one request of this model; it was not accepted.";
+    }
+
+    fn leaveInputOut(self: *AgentSession, overflow: agent_loop.InputOverflow) void {
+        var text: [512]u8 = undefined;
+        const message = overflow.describe(&text);
+        log.warn("agent_session", "run input left out: {s} message_tokens={d} limit_tokens={d}", .{ overflow.kind.code(), overflow.message_tokens, overflow.limit_tokens });
+        var detail: model_error.Detail = .{};
+        model_error.Detail.inputLeftOut(&detail, overflow.kind.code(), message);
+        self.last_model_error = detail;
+        self.last_run_left_input_out = true;
+    }
+
     /// The Run's input, appended to the Conversation (#445). A record is
     /// the Conversation's only once this returns; a resumption's results
     /// enter it through `agent_loop.resumeRunWithResults`.
@@ -5738,6 +5795,7 @@ pub const AgentSession = struct {
         self.active_run_id = run_id;
         self.active_run_started = false;
         self.last_run_id = run_id;
+        self.last_run_left_input_out = false;
         self.callback_failed = false;
         self.active_sink = sink;
         self.run_inputs.open(run_id, self.run_input_admission);

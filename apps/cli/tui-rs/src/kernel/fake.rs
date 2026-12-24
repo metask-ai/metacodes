@@ -1192,6 +1192,7 @@ impl Kernel for FakeKernel {
                 Ok(Reply::Done)
             }
             Call::Rewind(position) => {
+                self.writable("rewind")?;
                 let index = (*position as usize).wrapping_sub(1);
                 let Some(m) = self.history.get(index) else {
                     return Err("PositionOutOfRange".into());

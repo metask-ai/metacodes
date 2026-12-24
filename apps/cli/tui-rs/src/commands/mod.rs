@@ -19,6 +19,7 @@ mod permissions;
 mod release;
 mod resume;
 mod retry;
+mod rewind;
 mod skills_cmd;
 mod status;
 pub mod teamwork;
@@ -105,6 +106,7 @@ pub const REGISTRY: &[Command] = &[
     resume::COMMAND,
     retry::COMMAND,
     macros::REVIEW,
+    rewind::COMMAND,
     skills_cmd::COMMAND,
     status::COMMAND,
     teamwork::COMMAND,

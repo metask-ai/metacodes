@@ -3115,6 +3115,7 @@ pub fn needs_session(effect: &Effect) -> bool {
         Effect::AfterFrame(inner) => needs_session(inner),
         Effect::Kernel(ask) => match ask {
             Ask::Retry
+            | Ask::Rewind
             | Ask::Compact
             | Ask::Resume { .. }
             | Ask::Goal(_)
@@ -3219,6 +3220,7 @@ fn never_started(state: &mut UiState, effect: Effect) -> Vec<Effect> {
         _ => return Vec::new(),
     }
     state.phase = super::Phase::Input;
+    state.run_draft = None;
     if state.share.viewer().is_some() {
         cancel_wakeups(state);
     }

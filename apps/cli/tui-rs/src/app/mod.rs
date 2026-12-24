@@ -17,6 +17,7 @@ pub mod metask;
 pub mod model_picker;
 pub mod next_step;
 pub mod openrouter;
+pub mod oversize;
 pub mod preview;
 pub mod pricing;
 pub mod reports;
@@ -311,7 +312,9 @@ pub enum Event {
     InputSubmitted {
         local: u64,
         input_id: Option<u64>,
+        refused: Option<String>,
     },
+    Rewound(Result<oversize::Rewound, String>),
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
     NewlineState(Option<crate::term::newline::Newline>),
@@ -483,6 +486,7 @@ pub struct UiState {
     pub spinner_fed: bool,
     pub discarded_segment: bool,
     pub model_error: Option<ModelError>,
+    pub run_draft: Option<String>,
     pub feedback: feedback::Feedback,
     pub failure_route: Option<next_step::Route>,
     pub verbose: bool,
@@ -610,6 +614,7 @@ impl UiState {
             spinner_fed: false,
             discarded_segment: false,
             model_error: None,
+            run_draft: None,
             feedback: feedback::Feedback::from_env(),
             failure_route: None,
             verbose: false,
@@ -1509,7 +1514,15 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx
         }
         Event::Kernel(msg) => dispatch_kernel(state, msg),
-        Event::InputSubmitted { local, input_id } => {
+        Event::InputSubmitted {
+            local,
+            refused: Some(detail),
+            ..
+        } => oversize::input_refused(state, local, &detail),
+        Event::Rewound(result) => oversize::rewound(state, result),
+        Event::InputSubmitted {
+            local, input_id, ..
+        } => {
             let mut changed = false;
             if let Some(q) = state.queued.iter_mut().find(|q| q.local == local) {
                 let sent = input_id.is_some();
@@ -2221,6 +2234,14 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         )),
         StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
         StopReason::ApiError => {
+            if let Some(left_out) = oversize::left_out(state) {
+                let message = state
+                    .model_error
+                    .as_ref()
+                    .map(|e| e.message.as_str())
+                    .unwrap_or_default();
+                return Some((CellKind::Error, left_out.notice(message)));
+            }
             let next = api_error_next(state);
             Some((
                 CellKind::Error,
@@ -2304,7 +2325,16 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         state.transcript.push(kind, &text);
     }
     metask::note_run_end(state, end.stop);
-    let reported = if end.stop == Some(StopReason::ApiError) {
+    let draft = state.run_draft.take();
+    let left_out = (end.stop == Some(StopReason::ApiError))
+        .then(|| oversize::left_out(state))
+        .flatten();
+    if left_out.is_some()
+        && let Some(draft) = draft
+    {
+        oversize::put_back(state, &draft);
+    }
+    let reported = if end.stop == Some(StopReason::ApiError) && left_out.is_none() {
         feedback::after_model_error(state)
     } else {
         Vec::new()
@@ -2663,7 +2693,7 @@ fn has_block(m: &SavedMessage, kind: &str) -> bool {
     m.blocks.iter().any(|b| b.kind == kind)
 }
 
-fn is_prompt(m: &SavedMessage) -> bool {
+pub(crate) fn is_prompt(m: &SavedMessage) -> bool {
     m.role == "user"
         && m.origin == "participant"
         && !has_block(m, "tool_result")
@@ -3057,6 +3087,7 @@ fn submit_input(
         return fx;
     }
     state.echo_user(&text);
+    let draft = text.clone();
     for part in parts {
         note_unregistered(state, part);
     }
@@ -3071,6 +3102,7 @@ fn submit_input(
     }
     state.start_generating();
     let text = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
+    state.run_draft = Some(draft);
     vec![Effect::RunInput(text), Effect::RedrawNow]
 }
 

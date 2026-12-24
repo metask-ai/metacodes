@@ -10893,7 +10893,7 @@ fn sessionRunInputImpl(
     var autotitle_cleared = false;
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
-        if (admitted_here) {
+        if (admitted_here and !self.core_session.lastRunLeftInputOut()) {
             const persist_outcome = self.persistTranscript();
             if (out_result) |out| {
                 out.transcript_outcome_code = transcriptOutcomeCode(persist_outcome);
@@ -11390,12 +11390,15 @@ fn sessionSubmitInput(
     if (input.text.len > wire.MAX_SUBMITTED_INPUT_BYTES_V1)
         return fail(wire.STATUS_RESOURCE_LIMIT, "input exceeds AgentCore ABI v1 limit", out_error);
     const body = text(input.text) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const sequence = self.core_session.submitInput(run_id, input.input_id, body) catch |err| return failError(switch (err) {
+    const sequence = self.core_session.submitInput(run_id, input.input_id, body) catch |err| return if (err == error.InputExceedsContextWindow) refused: {
+        var refusal: [512]u8 = undefined;
+        break :refused fail(wire.STATUS_RESOURCE_LIMIT, self.core_session.describeRefusedInput(&refusal, body), out_error);
+    } else failError(switch (err) {
         error.StaleRun => wire.STATUS_STALE_RUN,
         error.InputTooLate => wire.STATUS_TOO_LATE,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.InvalidInput, error.DuplicateInputId => wire.STATUS_INVALID_ARGUMENT,
-        error.InputLimitExceeded => wire.STATUS_RESOURCE_LIMIT,
+        error.InputLimitExceeded, error.InputExceedsContextWindow => wire.STATUS_RESOURCE_LIMIT,
         error.BudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         // The Session maps these to the outcomes above; reaching here is a Core bug.
@@ -20747,6 +20750,179 @@ test "issue #430: context-window recovery is bounded and never trims durable his
         const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(core.api_model_error.Category.context_window, recorded.category);
     }
+}
+
+fn expectLeftOut(fixture: *AutoCompactFixture, code: []const u8, phrase: []const u8) !void {
+    try std.testing.expect(fixture.session.core_session.lastRunLeftInputOut());
+    const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
+    const seen = recorded.view();
+    try std.testing.expectEqual(core.api_model_error.Category.context_window, seen.category);
+    try std.testing.expectEqual(core.api_model_error.Retry.not_retryable, seen.retry);
+    try std.testing.expectEqual(@as(?u16, null), seen.http_status);
+    try std.testing.expectEqual(@as(u32, 0), seen.attempts);
+    try std.testing.expectEqualStrings(code, seen.code orelse return error.TestUnexpectedResult);
+    try std.testing.expect(std.mem.indexOf(u8, seen.message, phrase) != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.message, "K tokens") != null);
+}
+
+test "a message that alone does not fit the model's window is left out of the Conversation before any request" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(0, 0, 2);
+    try fixture.setProfile(.{});
+    const huge = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'h');
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-message",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "answer to the small message" }},
+    };
+    const before = fixture.session.core_session.conversation.len();
+    const usage_before = fixture.session.budget_state.durable_usage_bytes;
+    const execution = try fixture.run(1, huge, &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
+    try std.testing.expectEqual(@as(u32, 0), script.sampling_calls);
+    try std.testing.expectEqual(@as(u32, 0), script.summary_calls);
+    try std.testing.expectEqual(before, fixture.session.core_session.conversation.len());
+    try std.testing.expectEqual(usage_before, fixture.session.budget_state.durable_usage_bytes);
+    try expectLeftOut(&fixture, "message_exceeds_context_window", "It was not sent and is not part of the conversation.");
+
+    const next = try fixture.run(2, "a small message", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(next));
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expect(!fixture.session.core_session.lastRunLeftInputOut());
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(&fixture.session.core_session.conversation, "a small message"));
+    try std.testing.expectEqual(before + 2, fixture.session.core_session.conversation.len());
+}
+
+test "an unanswered earlier message that alone does not fit leaves every new message out until it is rewound" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(0, 0, 2);
+    const huge = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'h');
+    try fixture.session.core_session.conversation.appendText(.user, huge);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-pending",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "answer after the rewind" }},
+    };
+    const before = fixture.session.core_session.conversation.len();
+    const execution = try fixture.run(1, "a small follow-up", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
+    try std.testing.expectEqual(@as(u32, 0), script.sampling_calls);
+    try std.testing.expectEqual(@as(u32, 0), script.summary_calls);
+    try std.testing.expectEqual(before, fixture.session.core_session.conversation.len());
+    try std.testing.expectEqual(@as(usize, 0), conversationHasText(&fixture.session.core_session.conversation, "a small follow-up"));
+    try expectLeftOut(&fixture, "pending_message_exceeds_context_window", "(position 3)");
+
+    try fixture.session.core_session.rewindToUserMessage(try core.conversation.MessagePosition.fromOrdinal(3));
+    const next = try fixture.run(2, "a small follow-up", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(next));
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(&fixture.session.core_session.conversation, "a small follow-up"));
+}
+
+test "a large history with a small message still compacts before the first request and keeps the message" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(4, 40 * 1024, 10);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-history",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "done" }},
+    };
+    const execution = try fixture.run(1, "next step", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(execution));
+    try std.testing.expect(!fixture.session.core_session.lastRunLeftInputOut());
+    try std.testing.expectEqual(@as(u32, 1), script.summary_calls);
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expectEqualStrings("pre_sampling_pending_turn_threshold;", fixture.events.causeList());
+    const conversation = &fixture.session.core_session.conversation;
+    try std.testing.expect(conversation.compact_summary != null);
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(conversation, "next step"));
+}
+
+fn submitOversizedInputs(script: *AutoCompactScriptProvider) void {
+    if (script.sampling_calls != 1) return;
+    const facade = script.facade orelse {
+        script.hook_failed = true;
+        return;
+    };
+    const session = facade.core_session;
+    const huge = std.heap.page_allocator.alloc(u8, 200 * 1024) catch {
+        script.hook_failed = true;
+        return;
+    };
+    defer std.heap.page_allocator.free(huge);
+    @memset(huge, 'h');
+    const medium = std.heap.page_allocator.alloc(u8, 72 * 1024) catch {
+        script.hook_failed = true;
+        return;
+    };
+    defer std.heap.page_allocator.free(medium);
+    @memset(medium, 'm');
+    if (session.submitInput(script.run_id, 1, huge)) |_| {
+        script.hook_failed = true;
+    } else |err| if (err != error.InputExceedsContextWindow) {
+        script.hook_failed = true;
+    }
+    const first = session.submitInput(script.run_id, 2, medium) catch 0;
+    if (first != 1) script.hook_failed = true;
+    medium[0] = 'n';
+    if (session.submitInput(script.run_id, 3, medium)) |_| {
+        script.hook_failed = true;
+    } else |err| if (err != error.InputExceedsContextWindow) {
+        script.hook_failed = true;
+    }
+    var refusal: [512]u8 = undefined;
+    if (std.mem.indexOf(u8, session.describeRefusedInput(&refusal, medium), "It was not accepted.") == null)
+        script.hook_failed = true;
+    const small = session.submitInput(script.run_id, 4, "a small interjection") catch 0;
+    if (small != 2) script.hook_failed = true;
+}
+
+test "submit_input refuses an input that does not fit, alone or with the inputs waiting before it, and the Run goes on" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{ .tools = &.{"Read"}, .permission_mode = .bypass_permissions });
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "note" });
+    try fixture.seed(0, 0, 2);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-interjection",
+        .window_tokens = 60_000,
+        .sampling = &.{
+            .{ .tool = .{ .text = "reading", .name = "Read", .input = "{\"file_path\":\"note.txt\"}" } },
+            .{ .text = "done" },
+        },
+        .on_sampling = submitOversizedInputs,
+    };
+    const execution = try fixture.run(1, "start", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(execution));
+    try std.testing.expect(!script.hook_failed);
+    try std.testing.expectEqual(@as(u32, 2), script.sampling_calls);
+    const counts = fixture.session.core_session.runInputReconciliation(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), counts.accepted);
+    try std.testing.expectEqual(@as(u32, 2), counts.adopted);
+    const conversation = &fixture.session.core_session.conversation;
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(conversation, "a small interjection"));
+    for (conversation.messages.items) |message| for (message.blocks) |block| switch (block) {
+        .text => |body| {
+            try std.testing.expect(!std.mem.startsWith(u8, body, "hhhh"));
+            try std.testing.expect(!std.mem.startsWith(u8, body, "nmmm"));
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(session_budget.Outcome.none, fixture.session.budget_state.last_outcome);
+    try std.testing.expectEqual(try fixture.exportedBytes(), fixture.session.budget_state.durable_usage_bytes);
 }
 
 test "issue #430: checkpoint soft pressure compacts; usage is re-measured and pending input survives" {

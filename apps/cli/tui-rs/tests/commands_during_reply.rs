@@ -164,6 +164,7 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ("resume", &[("", Now), ("fix the build", Now)]),
         ("retry", &[("", AfterReply)]),
         ("review", &[("", AfterReply)]),
+        ("rewind", &[("", AfterReply)]),
         ("skills", &[("", Now)]),
         ("status", &[("", Now)]),
         (

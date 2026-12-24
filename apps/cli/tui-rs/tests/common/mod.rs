@@ -856,11 +856,11 @@ impl Driver {
                     }
                 }
                 Effect::SubmitInput { local, text } => {
-                    let input_id = self.kernel.submit_input(&text).ok();
+                    let submitted = self.kernel.submit_input(&text);
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::InputSubmitted { local, input_id },
+                        metacodes_tui::app::oversize::submitted(local, submitted),
                         now,
                     );
                     self.apply(fx);

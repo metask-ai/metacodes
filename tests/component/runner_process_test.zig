@@ -578,3 +578,45 @@ test "L2 runner: --version prints one line, --verbose prints 9-line identity, an
         try std.testing.expectEqual(@as(i32, 2), bad_probe.exit_code);
     }
 }
+
+test "L2 runner -p: a prompt that alone does not fit the model's window fails before any request and is not saved" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "state/models.toml", .data = "[models]\n\"window-model\" = 60000\n" });
+    var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    const prompt = try a.alloc(u8, 120 * 1024);
+    @memset(prompt, 'p');
+    @memcpy(prompt[0..13], "OVERSIZE-MARK");
+
+    const out = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "window-model", "-p", prompt });
+    try std.testing.expect(out.exit_code != 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "error: The message is about ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "K tokens; this model takes at most ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "It was not sent and is not part of the conversation.") != null);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expectError(error.NoTranscript, transcriptContaining(&scratch, "OVERSIZE-MARK"));
+
+    const small = try scratch.run(&.{}, &.{ "--state-dir", scratch.state, "--api-key", "sk-window", "--base-url", url, "--model", "window-model", "-p", "say hi" });
+    try std.testing.expectEqual(@as(i32, 0), small.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+fn transcriptContaining(scratch: *Scratch, needle: []const u8) ![]const u8 {
+    const a = scratch.arena();
+    var dir = try std.Io.Dir.cwd().openDir(io, scratch.state, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.eql(u8, entry.basename, "transcript.jsonl")) continue;
+        const path = try std.fs.path.join(a, &.{ scratch.state, entry.path });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 << 20));
+        if (std.mem.indexOf(u8, bytes, needle) != null) return path;
+    }
+    return error.NoTranscript;
+}

@@ -6717,6 +6717,123 @@ fn pressureWithReserve(
     );
 }
 
+pub const InputOverflow = struct {
+    pub const Kind = enum {
+        message,
+        pending_message,
+
+        pub fn code(self: Kind) []const u8 {
+            return switch (self) {
+                .message => "message_exceeds_context_window",
+                .pending_message => "pending_message_exceeds_context_window",
+            };
+        }
+    };
+
+    kind: Kind,
+    message_tokens: usize,
+    limit_tokens: usize,
+    window_tokens: usize,
+    position: usize = 0,
+
+    pub fn describe(self: InputOverflow, buf: []u8) []const u8 {
+        var size_buf: [3][24]u8 = undefined;
+        const size = approxTokens(&size_buf[0], self.message_tokens);
+        const limit = approxTokens(&size_buf[1], self.limit_tokens);
+        const window = approxTokens(&size_buf[2], self.window_tokens);
+        return switch (self.kind) {
+            .message => std.fmt.bufPrint(buf, "The message is about {s} tokens; this model takes at most {s} tokens for a message in one request (context window {s}). It was not sent and is not part of the conversation.", .{ size, limit, window }),
+            .pending_message => std.fmt.bufPrint(buf, "An earlier message (position {d}) that got no answer is about {s} tokens; this model takes at most {s} tokens for a message in one request (context window {s}). Nothing can be sent until that message is removed; the new message was not sent and is not part of the conversation.", .{ self.position, size, limit, window }),
+        } catch "The message is larger than this model's context window; it was not sent and is not part of the conversation.";
+    }
+
+    pub fn approxTokens(buf: []u8, tokens: usize) []const u8 {
+        if (tokens < 1000) return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "";
+        return std.fmt.bufPrint(buf, "{d}K", .{(tokens + 500) / 1000}) catch "";
+    }
+};
+
+pub fn userTextTokens(text: []const u8) usize {
+    return run_input_mod.recordTokens(text);
+}
+
+pub fn userMessageTokens(message: msg.Message) usize {
+    return estimateMessageTokens(message);
+}
+
+pub const InputRoom = struct {
+    fixed_tokens: usize,
+    limit_tokens: usize,
+    window_tokens: usize,
+
+    pub fn tokens(self: InputRoom) usize {
+        return self.limit_tokens -| self.fixed_tokens;
+    }
+
+    pub fn overflow(self: InputRoom, kind: InputOverflow.Kind, message_tokens: usize) InputOverflow {
+        return .{ .kind = kind, .message_tokens = message_tokens, .limit_tokens = self.tokens(), .window_tokens = self.window_tokens };
+    }
+};
+
+pub const RequestTools = struct {
+    defs: []const json_mod.ToolDefinition,
+    hide_deferred_tools: bool,
+    execution_policy: ?tools_mod.ToolExecutionPolicy,
+};
+
+pub fn inputRoom(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    system_prompt: ?[]const u8,
+    tools: RequestTools,
+    conversation: *const Conversation,
+) ?InputRoom {
+    const fixed = sentFixedTokens(allocator, provider, model_override, system_prompt, tools, conversation) catch
+        estimateNextRequestTokensFallback(&Conversation.init(allocator), system_prompt, null, null, tools.defs);
+    const pressure = pressureFor(provider, model_override, null, fixed);
+    if (pressure.isAtBlockingLimit()) return null;
+    return .{ .fixed_tokens = fixed, .limit_tokens = pressure.blocking_limit, .window_tokens = pressure.raw_context_window };
+}
+
+fn sentFixedTokens(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    system_prompt: ?[]const u8,
+    tools: RequestTools,
+    conversation: *const Conversation,
+) !usize {
+    const window_start = toolWindowStart(conversation, tools.hide_deferred_tools);
+    const tool_window = try tool_window_mod.open(allocator, tools.defs, conversation.messages.items[0..window_start]);
+    defer tool_window.deinit(allocator);
+    var effective_tools = try buildEffectiveToolSet(allocator, tool_window.defs, tools.hide_deferred_tools, tools.execution_policy, provider);
+    defer effective_tools.deinit(allocator);
+    var projected_prompt = ProjectedPrompt{};
+    defer projected_prompt.deinit(allocator);
+    const prompt = try projected_prompt.project(allocator, system_prompt, effective_tools.policy_filtered orelse tool_window.defs, effective_tools.defs);
+    return estimateApiRequestTokens(allocator, provider, &.{}, prompt, effective_tools.defs, model_override);
+}
+
+pub fn inputOverflow(room: InputRoom, conversation: *const Conversation, input_tokens: usize) ?InputOverflow {
+    if (input_tokens >= room.tokens()) return room.overflow(.message, input_tokens);
+    const active = conversation.activeMessages();
+    var index = active.len;
+    while (index > 0) {
+        index -= 1;
+        const message = active[index];
+        if (message.role == .assistant) break;
+        if (!conversation_mod.isUserPrompt(message)) continue;
+        const tokens = estimateMessageTokens(message);
+        if (tokens >= room.tokens()) {
+            var pending = room.overflow(.pending_message, tokens);
+            pending.position = conversation.activeStart() + index + 1;
+            return pending;
+        }
+    }
+    return null;
+}
+
 const OutputCrowding = struct {
     output_tokens: u64,
     window_tokens: u64,
@@ -10340,6 +10457,35 @@ test "buildEffectiveToolSet hides deferred tools for compact estimate" {
     defer effective.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), effective.defs.len);
     try std.testing.expectEqualStrings("Read", effective.defs[0].name);
+}
+
+test "input room: deferred tools the request leaves out do not shrink the room a message has" {
+    const a = std.testing.allocator;
+    const description = "deferred tool description " ** 1024;
+    const deferred = [_]json_mod.ToolDefinition{
+        .{ .name = "Read", .description = "Read file contents", .input_schema = .{} },
+        .{ .name = "mcp__a__one", .description = description, .input_schema = .{}, .deferred = true },
+        .{ .name = "mcp__a__two", .description = description, .input_schema = .{}, .deferred = true },
+        .{ .name = "mcp__a__three", .description = description, .input_schema = .{}, .deferred = true },
+    };
+    const sent = [_]json_mod.ToolDefinition{deferred[0]};
+    var state = TestProviderState{ .max_input_tokens = 60_000 };
+    const provider = testProvider(&state);
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+
+    const hidden = inputRoom(a, provider, null, "system", .{ .defs = &deferred, .hide_deferred_tools = true, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    const only_sent = inputRoom(a, provider, null, "system", .{ .defs = &sent, .hide_deferred_tools = true, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    const shown = inputRoom(a, provider, null, "system", .{ .defs = &deferred, .hide_deferred_tools = false, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(only_sent.fixed_tokens, hidden.fixed_tokens);
+    try std.testing.expect(shown.fixed_tokens >= hidden.fixed_tokens + 3 * Conversation.estimateTokens(description));
+
+    const fitting = hidden.tokens() - 1;
+    try std.testing.expect(fitting >= shown.tokens());
+    try std.testing.expectEqual(@as(?InputOverflow, null), inputOverflow(hidden, &conversation, fitting));
+    const left_out = inputOverflow(hidden, &conversation, hidden.tokens()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(InputOverflow.Kind.message, left_out.kind);
+    try std.testing.expectEqual(hidden.tokens(), left_out.limit_tokens);
 }
 
 test "buildEffectiveToolSet applies an execution policy before provider exposure" {
