@@ -2302,7 +2302,7 @@ pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing 
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 
 fn takes_wakeups(state: &UiState) -> bool {
-    may_take_wakeups(state) && !attach::choosing(state)
+    may_take_wakeups(state) && !attach::box_opened(state)
 }
 
 fn may_take_wakeups(state: &UiState) -> bool {

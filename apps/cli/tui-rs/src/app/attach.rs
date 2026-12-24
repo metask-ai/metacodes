@@ -1855,8 +1855,14 @@ fn read_finished(
             return match result {
                 Ok(mut content) => {
                     show_skill_calls(&mut content.messages);
+                    let waiting = std::mem::take(&mut state.pending_cron);
+                    let stop_owed = state.wakeup_stop_owed;
+                    let wakeups = state.share.wakeups;
                     let mut fx =
                         sessions::resumed(state, &target.line, &content.messages, target.untitled);
+                    state.pending_cron = waiting;
+                    state.wakeup_stop_owed = stop_owed;
+                    state.share.wakeups = wakeups;
                     fx.extend(title_after(state, &target));
                     fx
                 }
@@ -2356,7 +2362,11 @@ pub fn surface_clear(state: &UiState) -> bool {
         && state.viewer.is_none()
 }
 
-pub fn choosing(state: &UiState) -> bool {
+fn choosing(state: &UiState) -> bool {
+    box_opened(state) || super::feedback::asks_by_itself(state)
+}
+
+pub fn box_opened(state: &UiState) -> bool {
     state.picker.is_some()
         || state.skills_dialog.is_some()
         || state.resume_picker.is_some()
@@ -2364,7 +2374,7 @@ pub fn choosing(state: &UiState) -> bool {
         || state.metask_dialog.is_some()
         || state.metask_kept.is_some()
         || state.teamwork.is_some()
-        || super::feedback::active(state)
+        || (super::feedback::active(state) && !super::feedback::asks_by_itself(state))
 }
 
 fn wakeup_waits(state: &UiState) -> bool {

@@ -3850,7 +3850,19 @@ fn a_wakeup_waits_only_behind_a_box_that_takes_an_answer() {
     use metacodes_tui::app::skills::SkillsDialog;
     use metacodes_tui::app::viewer::Viewer;
     type Open = fn(&mut Driver);
-    let boxes: [(&str, bool, Open); 5] = [
+    let boxes: [(&str, bool, Open); 6] = [
+        ("a proposed Teamwork task", false, |d| {
+            d.state.teamwork = Some(metacodes_tui::app::teamwork::Pending {
+                stage: metacodes_tui::app::teamwork::Stage::Deciding,
+                run_id: "run-1".into(),
+                request: "tidy the tree".into(),
+                terms: String::new(),
+                proposal: "Tidy the tree.".into(),
+                approved: None,
+                edit: String::new(),
+                cancelled: false,
+            });
+        }),
         ("transcript", true, |d| {
             d.state.viewer = Some(Viewer::build(&[], 90));
         }),
@@ -3878,4 +3890,27 @@ fn a_wakeup_waits_only_behind_a_box_that_takes_an_answer() {
         assert_eq!(d.kernel.inputs.len(), usize::from(runs), "{name}");
         unharmed(&d);
     }
+}
+
+#[test]
+fn choosing_the_session_that_is_already_open_keeps_its_wakeup() {
+    let mut d = list_open(true);
+    press(&mut d, KeyCode::Down);
+    press(&mut d, KeyCode::Enter);
+    assert!(d.state.resume_picker.is_none());
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    shows(&d, "Resumed");
+    hides(&d, "Scheduled wake-up cancelled");
+    wait(&mut d, Duration::from_secs(1));
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+    run_ends(&mut d);
+
+    d.state.wakeup_stop_owed = true;
+    d.kernel.wakeup = Ok(metacodes_tui::kernel::Wakeup::Unlisted);
+    send(&mut d, "/resume");
+    press(&mut d, KeyCode::Down);
+    press(&mut d, KeyCode::Enter);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    assert!(d.state.wakeup_stop_owed);
+    unharmed(&d);
 }
