@@ -60,7 +60,19 @@ const Chunk = struct {
     change_context: ?[]const u8 = null,
     old_lines: std.ArrayList([]const u8) = .empty,
     new_lines: std.ArrayList([]const u8) = .empty,
+    new_line_old_index: std.ArrayList(?usize) = .empty,
     is_end_of_file: bool = false,
+
+    fn appendContext(self: *Chunk, arena: std.mem.Allocator, line: []const u8) !void {
+        try self.new_line_old_index.append(arena, self.old_lines.items.len);
+        try self.old_lines.append(arena, line);
+        try self.new_lines.append(arena, line);
+    }
+
+    fn appendAdded(self: *Chunk, arena: std.mem.Allocator, line: []const u8) !void {
+        try self.new_line_old_index.append(arena, null);
+        try self.new_lines.append(arena, line);
+    }
 };
 
 const Hunk = union(enum) {
@@ -225,16 +237,12 @@ const Parser = struct {
         if (uf.chunks.items.len == 0) try uf.chunks.append(self.arena, .{});
         const chunk = &uf.chunks.items[uf.chunks.items.len - 1];
         if (line.len == 0) {
-            try chunk.old_lines.append(self.arena, "");
-            try chunk.new_lines.append(self.arena, "");
+            try chunk.appendContext(self.arena, "");
             return;
         }
         switch (line[0]) {
-            ' ' => {
-                try chunk.old_lines.append(self.arena, line[1..]);
-                try chunk.new_lines.append(self.arena, line[1..]);
-            },
-            '+' => try chunk.new_lines.append(self.arena, line[1..]),
+            ' ' => try chunk.appendContext(self.arena, line[1..]),
+            '+' => try chunk.appendAdded(self.arena, line[1..]),
             '-' => try chunk.old_lines.append(self.arena, line[1..]),
             else => return error.UnexpectedLineInUpdateHunk,
         }
@@ -382,7 +390,11 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
             detail.* = std.fmt.allocPrint(arena, "Failed to find expected lines in {s}", .{path}) catch null;
             return error.OldLinesNotFound;
         };
-        try repls.append(arena, .{ .start = idx, .old_len = pattern.len, .new_lines = new_slice, .order = order_ctr });
+        const kept = try arena.alloc([]const u8, new_slice.len);
+        for (new_slice, chunk.new_line_old_index.items[0..new_slice.len], kept) |patch_line, old_index, *line| {
+            line.* = if (old_index) |k| (if (k < pattern.len) lines.items[idx + k] else patch_line) else patch_line;
+        }
+        try repls.append(arena, .{ .start = idx, .old_len = pattern.len, .new_lines = kept, .order = order_ctr });
         order_ctr += 1;
         line_index = idx + pattern.len;
     }
@@ -1070,6 +1082,28 @@ test "deriveNewContents: multi-chunk" {
     var detail: ?[]const u8 = null;
     const out = try deriveNewContents(arena, "a\nb\nc\n", hunks.items[0].update_file.chunks.items, "f.txt", &detail);
     try testing.expectEqualStrings("A\nb\nC\n", out);
+}
+
+test "deriveNewContents: context lines keep the file's own bytes, only changed lines take the patch's" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const makefile_patch = "*** Begin Patch\n*** Update File: Makefile\n@@\n all:\n     gcc -o a a.c\n-    echo old\n+    echo new\n*** End Patch\n";
+    const makefile = try parseOnly(arena, makefile_patch);
+    const makefile_out = try deriveNewContents(arena, "all:\n\tgcc -o a a.c\n\techo old\n", makefile.items[0].update_file.chunks.items, "Makefile", &detail);
+    try testing.expectEqualStrings("all:\n\tgcc -o a a.c\n    echo new\n", makefile_out);
+
+    const ws_patch = "*** Begin Patch\n*** Update File: ws.txt\n@@\n keep\n indented\n-change me\n+changed\n two-space\n end\n*** End Patch\n";
+    const ws = try parseOnly(arena, ws_patch);
+    const ws_out = try deriveNewContents(arena, "keep  \n\tindented\nchange me\n  two-space\nend\n", ws.items[0].update_file.chunks.items, "ws.txt", &detail);
+    try testing.expectEqualStrings("keep  \n\tindented\nchanged\n  two-space\nend\n", ws_out);
+
+    const quote_patch = "*** Begin Patch\n*** Update File: q.txt\n@@\n say('hi')\n-x = 1\n+x = 2\n*** End Patch\n";
+    const quote = try parseOnly(arena, quote_patch);
+    const quote_out = try deriveNewContents(arena, "say(\u{2018}hi\u{2019})\nx = 1\n", quote.items[0].update_file.chunks.items, "q.txt", &detail);
+    try testing.expectEqualStrings("say(\u{2018}hi\u{2019})\nx = 2\n", quote_out);
 }
 
 // ── codex fixture 移植(scenarios/*):input + patch → expected,逐字对齐 codex 黄金基准 ──

@@ -73,6 +73,16 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         else => null,
     };
 
+    if (old_content) |old| {
+        if (!std.unicode.utf8ValidateSlice(old) and std.mem.indexOf(u8, content, "\u{FFFD}") != null) {
+            if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(
+                ctx.allocator,
+                "'{s}' is not valid UTF-8 (it may use GBK, Latin-1 or another encoding), and the new content contains U+FFFD, which is how Read shows its other bytes. Writing it would destroy those bytes. Change only the lines you need with Edit, which keeps the other bytes.",
+                .{path},
+            ) catch null;
+            return error.InvalidUtf8Rewrite;
+        }
+    }
     if (before != .unknown) try @import("comment_check.zig").checkFile(ctx, path, old_content orelse "", content);
     const write_flags: pfs.O = if (ctx.project_write_exclusive_create)
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .EXCL = true }
@@ -527,6 +537,37 @@ test "WriteTool: a CJK path with CJK parent directories is created at exactly th
     try std.testing.expectEqual(@as(usize, 1), try countEntriesNamed(root_z.ptr, "测试目录"));
     try std.testing.expectEqual(@as(usize, 1), try countEntriesNamed(l1.ptr, "子目录"));
     try std.testing.expectEqual(@as(usize, 1), try countEntriesNamed(l2.ptr, "测试.txt"));
+}
+
+test "WriteTool refuses to write replacement characters over a file that is not valid UTF-8" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf.ini", .data = gbk });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\"}}", .{root});
+    defer a.free(read_args);
+    a.free(try @import("read.zig").execute(&ctx, read_args));
+
+    const garbled = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\",\"content\":\"# \\ufffd\\ufffd\\ufffd\\ufffd\\nname = \\\"\\ufffd\\ufffd\\\"\\nvalue = 2\\ncity = \\ufffd\\ufffd\\n\"}}", .{root});
+    defer a.free(garbled);
+    try std.testing.expectError(error.InvalidUtf8Rewrite, execute(&ctx, garbled));
+    const kept = try tmp.dir.readFileAlloc(io, "conf.ini", a, .limited(256));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(gbk, kept);
+
+    const converted = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\",\"content\":\"city = \\u5317\\u4eac\\n\"}}", .{root});
+    defer a.free(converted);
+    a.free(try execute(&ctx, converted));
+    const rewritten = try tmp.dir.readFileAlloc(io, "conf.ini", a, .limited(256));
+    defer a.free(rewritten);
+    try std.testing.expectEqualStrings("city = \u{5317}\u{4eac}\n", rewritten);
 }
 
 test "WriteTool: must-read-first still rejects an existing CJK-path file" {

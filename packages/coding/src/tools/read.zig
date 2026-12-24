@@ -176,7 +176,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 覆盖显式 limit=huge 在 <10MB 文件上绕过守卫返回过多的情形。
     var selected = full[line_start..end];
     var repaired_selected: ?[]u8 = null;
-    if (!std.unicode.utf8ValidateSlice(selected)) {
+    const not_utf8 = !std.unicode.utf8ValidateSlice(selected);
+    if (not_utf8) {
         repaired_selected = try utf8.repairInvalidUtf8(allocator, selected);
         selected = repaired_selected.?;
     }
@@ -200,6 +201,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
             try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (not_utf8) {
+        const noted = try appendNotUtf8Note(allocator, rendered);
         allocator.free(rendered);
         rendered = noted;
     }
@@ -259,6 +265,14 @@ fn appendTruncNote(allocator: std.mem.Allocator, rendered: []const u8, resume_li
         allocator,
         "{s}\n… [output truncated at {d} bytes to protect the context window. To continue, Read this file again with offset={d} (and an optional limit).]",
         .{ rendered, MAX_READ_OUTPUT_BYTES, resume_line },
+    );
+}
+
+fn appendNotUtf8Note(allocator: std.mem.Allocator, rendered: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n\n<system-reminder>This file is not valid UTF-8 (it may use GBK, Latin-1 or another encoding). Bytes that are not UTF-8 are shown as U+FFFD and cannot be written back: change only the lines you need with Edit, which keeps the other bytes, and do not rewrite the whole file with Write.</system-reminder>",
+        .{rendered},
     );
 }
 
@@ -335,7 +349,8 @@ fn readRangeStreaming(
     const total_lines: ?usize = if (at_eof and !capped) line_no - 1 + @intFromBool(last_byte != '\n') else null;
     // 流式未读全文件 → content_hash=0(保守:mtime 变即 stale,强制重读)。
     if (ctx.read_state) |rs| rs.recordLines(path, st.mtime_ns, st.size, 0, .{ .first = offset_1based, .end = offset_1based + lines_shown }, total_lines) catch {};
-    if (!std.unicode.utf8ValidateSlice(out.items)) {
+    const not_utf8 = !std.unicode.utf8ValidateSlice(out.items);
+    if (not_utf8) {
         const repaired = try utf8.repairInvalidUtf8(allocator, out.items);
         out.clearRetainingCapacity();
         try out.appendSlice(allocator, repaired);
@@ -352,6 +367,11 @@ fn readRangeStreaming(
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
             try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (not_utf8) {
+        const noted = try appendNotUtf8Note(allocator, rendered);
         allocator.free(rendered);
         rendered = noted;
     }
@@ -827,6 +847,32 @@ test "ReadTool offset/limit extracts correct slice" {
     const r = try execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\",\"offset\":3,\"limit\":2}}", .{path_cstr}));
     defer std.testing.allocator.free(r);
     try std.testing.expectEqualStrings("     3\tline3\n     4\tline4\n", r);
+}
+
+test "ReadTool says when a file is not valid UTF-8 and leaves a UTF-8 file unmarked" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf.ini", .data = gbk });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf8.ini", .data = "city = \u{5317}\u{4eac}\n" });
+    const ctx = ToolContext.simple(a);
+
+    const gbk_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\"}}", .{root});
+    defer a.free(gbk_args);
+    const gbk_out = try execute(&ctx, gbk_args);
+    defer a.free(gbk_out);
+    try std.testing.expect(std.mem.indexOf(u8, gbk_out, "value = 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gbk_out, "not valid UTF-8") != null);
+
+    const utf8_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/utf8.ini\"}}", .{root});
+    defer a.free(utf8_args);
+    const utf8_out = try execute(&ctx, utf8_args);
+    defer a.free(utf8_out);
+    try std.testing.expect(std.mem.indexOf(u8, utf8_out, "not valid UTF-8") == null);
 }
 
 test "ReadTool first line has line-number prefix 1" {
