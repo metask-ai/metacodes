@@ -1194,6 +1194,14 @@ fn rename_conflicts_and_newer_formats_get_their_own_hints_and_read_only_rows() {
         "{}",
         screen(&d)
     );
+    d.kernel.rename_error =
+        Some("InvalidArgument: no saved session with this id in this directory".into());
+    d.event(key(KeyCode::Enter));
+    assert!(
+        screen(&d).contains("Cannot rename: session not found, or it cannot be read; check"),
+        "{}",
+        screen(&d)
+    );
     d.kernel.rename_error = Some("UnsupportedTranscriptFormat: v2".into());
     d.event(key(KeyCode::Enter));
     assert!(
@@ -1453,7 +1461,7 @@ fn a_resume_the_engine_refuses_shows_its_reason() {
     assert_eq!(resumed(&d), vec![FIRST.to_string()]);
     assert!(
         d.state.transcript.cells().iter().any(|c| c.text
-            == "Could not open 'fix the build': its saved file was not found (InvalidArgument: session_not_found). You are still in the session you had open."),
+            == "Could not open 'fix the build': session not found, or it cannot be read; check permissions (InvalidArgument: session_not_found). You are still in the session you had open."),
         "{}",
         screen(&d)
     );

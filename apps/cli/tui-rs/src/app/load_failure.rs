@@ -63,7 +63,7 @@ impl Problem {
             Self::Unreadable => {
                 "its saved files could not be opened; check that you may read and write them"
             }
-            Self::Missing => "its saved file was not found",
+            Self::Missing => "session not found, or it cannot be read; check permissions",
             Self::Newer => "it was saved by a newer version; update metacodes to open it",
         }
     }
@@ -85,6 +85,13 @@ pub fn reason(detail: &str, status_line: &str) -> String {
     match Problem::of(status_line) {
         Some(problem) => format!("{} ({engine})", problem.says()),
         None => engine,
+    }
+}
+
+pub fn in_words(why: &str) -> String {
+    match Problem::of(why) {
+        Some(Problem::Missing) => Problem::Missing.says().to_string(),
+        _ => clean(why),
     }
 }
 

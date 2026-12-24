@@ -1501,9 +1501,11 @@ screen, and starts a new one only when the user chooses to:
   ends the command the same way.
 
 The reason says what is wrong (the saved file is damaged, larger than metacodes
-can load, not found, not readable, or written by a newer version) and keeps the
+can load, not readable, or written by a newer version) and keeps the
 engine's own words in parentheses; any other reason is shown as the engine gives
-it. A session that is in use elsewhere is opened read-only instead, as below.
+it. The engine answers `session_not_found` both for a session that does not
+exist and for one it may not read, so wherever `metacodes-tui` shows that answer
+it says `session not found, or it cannot be read; check permissions`. A session that is in use elsewhere is opened read-only instead, as below.
 
 A saved session can be open in several terminals and applications of one
 computer, and only one of them can change it at a time. In `metacodes-tui`:

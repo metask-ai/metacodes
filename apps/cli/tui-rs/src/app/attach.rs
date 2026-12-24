@@ -148,6 +148,13 @@ pub enum Remote {
     HandingOver(App),
     Held(Holder),
     Gone,
+    NotFound,
+}
+
+impl Remote {
+    fn missing(&self) -> bool {
+        matches!(self, Remote::Gone | Remote::NotFound)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -641,7 +648,8 @@ impl Viewer {
     }
 
     pub fn can_fork(&self) -> bool {
-        !matches!(self.remote, Remote::HandingOver(_) | Remote::Gone)
+        !self.remote.missing()
+            && !matches!(self.remote, Remote::HandingOver(_))
             && !matches!(
                 self.takeover,
                 Takeover::Requesting { .. } | Takeover::Confirming
@@ -1459,7 +1467,7 @@ fn catch_up(state: &mut UiState) -> Vec<Effect> {
     if viewer.reading.is_some()
         || viewer.disk_hint.is_none()
         || viewer.load_failed.is_some()
-        || viewer.remote == Remote::Gone
+        || viewer.remote.missing()
         || (current && !viewer.read_failed)
     {
         return Vec::new();
@@ -1675,6 +1683,7 @@ fn requested(state: &mut UiState, answer: HandoffAnswer) -> Vec<Effect> {
         }
         HandoffAnswer::Pending => viewer.remote = Remote::HandingOver(App::Unknown),
         HandoffAnswer::NotFound => {
+            viewer.remote = Remote::NotFound;
             viewer.probed_at = None;
             return vec![probe(viewer, now), Effect::Redraw];
         }
@@ -1750,7 +1759,11 @@ fn read_finished(
                 vec![Effect::RedrawNow]
             }
             Err(why) => {
-                say(state, CellKind::ResultDanger, &sessions::shown(&why));
+                say(
+                    state,
+                    CellKind::ResultDanger,
+                    &super::load_failure::in_words(&why),
+                );
                 state.transcript.scroll_to_bottom();
                 vec![Effect::Redraw]
             }
@@ -2630,7 +2643,7 @@ pub fn focus(state: &mut UiState, focused: bool) -> Vec<Effect> {
     let now = state.clock;
     let idle = state.start == Start::Settled && !state.share.opening();
     if let Some(viewer) = state.share.viewer_mut()
-        && viewer.remote != Remote::Gone
+        && !viewer.remote.missing()
         && idle
     {
         fx.push(probe(viewer, now));

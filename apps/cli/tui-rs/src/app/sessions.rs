@@ -12,6 +12,7 @@ use super::calls::Ask;
 use super::load_failure;
 use super::load_failure::FailedStart;
 use super::load_failure::Failure;
+use super::load_failure::Problem;
 use super::load_failure::Start;
 use super::model_picker::Key;
 use super::model_picker::key_from_event;
@@ -105,6 +106,7 @@ pub const NO_MATCH: &str = "no session matches the filter";
 pub const NO_TITLE: &str = "(untitled session)";
 pub const DISMISSED: &str = "Resume picker dismissed";
 pub const NEW_SESSION: &str = "Started a new session.";
+pub const NO_LIST: &str = "no session list";
 const UNLISTED: &str = "Could not list saved sessions: ";
 pub const LINE_MODE_HINT: &str =
     "Run `metacodes --resume \"<title>\"` to resume, or open an interactive terminal to search.";
@@ -759,7 +761,7 @@ fn list<K: crate::kernel::Kernel + ?Sized>(
     };
     match kernel.call(&crate::kernel::Call::ListSessionsQuery(query))? {
         crate::kernel::Reply::Json(json) => parse(&json),
-        _ => Err("no session list".to_string()),
+        _ => Err(NO_LIST.to_string()),
     }
 }
 
@@ -1067,6 +1069,8 @@ pub fn renamed(
                 "Cannot rename: session is open in another process.".to_string()
             } else if err.starts_with("UnsupportedTranscriptFormat") {
                 "Cannot rename: session uses a newer format version (read-only).".to_string()
+            } else if Problem::of(&err) == Some(Problem::Missing) {
+                format!("Cannot rename: {}.", Problem::Missing.says())
             } else {
                 format!("Rename failed: {err}")
             };

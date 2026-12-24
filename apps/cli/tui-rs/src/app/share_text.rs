@@ -9,6 +9,8 @@ use crate::kernel::share::Refusal;
 
 pub const DELETED_TITLE: &str = "Session deleted";
 pub const DELETED: &str = "This session was deleted in another app.";
+pub const UNAVAILABLE_TITLE: &str = "Session unavailable";
+pub const UNAVAILABLE: &str = "The session was not found, or it cannot be read; check permissions.";
 pub const CHECKING_TITLE: &str = "Checking…";
 pub const CHECKING: &str = "Read-only here until the session state is confirmed.";
 pub const HANDING_TITLE: &str = "Being handed over";
@@ -211,7 +213,7 @@ pub fn handing_over(app: &App) -> String {
 }
 
 pub fn load_failed(why: &str) -> String {
-    let why = super::sessions::shown(why);
+    let why = super::load_failure::in_words(why);
     format!("The session was released. Press r to try again. ({why})")
 }
 
@@ -308,7 +310,7 @@ pub fn fork_failed(failure: &ForkFailure) -> String {
     match failure {
         ForkFailure::NoSpace => "Fork failed: not enough disk space.".to_string(),
         ForkFailure::Failed(why) => {
-            let why = super::sessions::shown(why);
+            let why = super::load_failure::in_words(why);
             format!("Fork failed: {}.", why.trim_end_matches('.'))
         }
     }

@@ -136,6 +136,9 @@ fn card_of(state: &UiState, viewer: &Viewer) -> Card {
         Remote::Gone => {
             return Card::new(Dot::Quiet, text::DELETED_TITLE).dim(text::DELETED);
         }
+        Remote::NotFound => {
+            return Card::new(Dot::Quiet, text::UNAVAILABLE_TITLE).dim(text::UNAVAILABLE);
+        }
         Remote::HandingOver(to) if viewer.came() == Came::HandedOver => {
             return Card::new(Dot::Quiet, text::handing_over(to));
         }

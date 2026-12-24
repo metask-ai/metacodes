@@ -8,12 +8,15 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::attach;
+use metacodes_tui::app::calls::Ask;
 use metacodes_tui::app::gate::Timing;
 use metacodes_tui::app::run::RunOptions;
 use metacodes_tui::app::run::prepare_state;
 use metacodes_tui::app::settings::CliPermissions;
 use metacodes_tui::app::startup::SuggestionGit;
 use metacodes_tui::kernel::OpenTarget;
+use metacodes_tui::kernel::Reply;
+use metacodes_tui::kernel::SessionListQuery;
 use metacodes_tui::kernel::event::SavedBlock;
 use metacodes_tui::kernel::event::SavedMessage;
 use metacodes_tui::kernel::fake_share::Bound;
@@ -45,7 +48,7 @@ const REASONS: [(&str, &str); 7] = [
     ),
     (
         "InvalidArgument: session_not_found",
-        "its saved file was not found",
+        "session not found, or it cannot be read; check permissions",
     ),
     (
         "UnsupportedTranscriptFormat: saved session uses format_version 2",
@@ -248,7 +251,7 @@ fn a_session_chosen_at_startup_that_does_not_open_brings_the_list_back_with_the_
     press(&mut d, KeyCode::Enter);
     shows(
         &d,
-        "Could not open 'first work': its saved file was not found (InvalidArgument: session_not_found).",
+        "Could not open 'first work': session not found, or it cannot be read; check permissions (InvalidArgument: session_not_found).",
     );
     only_a_chosen_new_session_takes_messages(&mut d);
 }
@@ -265,12 +268,33 @@ fn a_session_named_at_startup_that_does_not_open_leads_to_the_list_with_the_reas
         named_at_startup(&mut d);
         shows(&d, "Could not open 'first work': ");
         if missing {
-            shows(&d, "its saved file was not found (session_not_found).");
+            shows(
+                &d,
+                "session not found, or it cannot be read; check permissions (session_not_found).",
+            );
         } else {
             shows(&d, TOO_LARGE_SAID);
         }
         only_a_chosen_new_session_takes_messages(&mut d);
     }
+}
+
+#[test]
+fn an_answer_that_is_no_list_still_waits_for_a_choice_at_startup() {
+    let mut d = started_with_the_list(true);
+    d.state.resume_picker = None;
+    d.event(Event::KernelReply {
+        ask: Ask::SessionsQuery(SessionListQuery::default()),
+        result: Ok(Reply::Done),
+    });
+    shows(&d, "Could not list saved sessions: no session list.");
+    shows(
+        &d,
+        "Press enter to try again, or esc to start a new session.",
+    );
+    press(&mut d, KeyCode::Enter);
+    shows(&d, "first work");
+    only_a_chosen_new_session_takes_messages(&mut d);
 }
 
 #[test]

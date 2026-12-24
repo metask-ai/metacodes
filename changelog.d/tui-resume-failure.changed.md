@@ -10,3 +10,6 @@
   Messages queued behind it go back to the prompt instead of being sent there.
 - Without a full-screen terminal, `--resume` says in plain words why a session
   cannot be opened and exits 1 without reading its input.
+- When the engine reports `session_not_found`, the interactive interface says
+  that the session was not found or cannot be read, and to check permissions,
+  instead of saying that it does not exist or was deleted.

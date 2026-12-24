@@ -488,6 +488,9 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         },
         Ask::SessionsQuery(q) => match outcome {
             Ok(Reply::Json(json)) => super::sessions::listed(state, &q.query, &json),
+            Ok(_) if state.start.choosing() => {
+                super::sessions::unlisted(state, super::sessions::NO_LIST)
+            }
             Ok(_) => Vec::new(),
             Err(err) if state.start.choosing() => super::sessions::unlisted(state, &err),
             Err(err) => result(

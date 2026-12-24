@@ -1084,6 +1084,37 @@ fn a_holder_that_crashed_gives_the_box_and_the_draft_back() {
     shows(&d, "MetaWork released this session. You can continue here.");
 }
 
+const NOT_FOUND: &str = "InvalidArgument: no saved session with this id in this directory";
+
+#[test]
+fn a_session_the_engine_cannot_find_is_not_called_deleted() {
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.handoff_answer = Some(HandoffAnswer::NotFound);
+    char(&mut d, 'c');
+    shows(&d, "○ Session unavailable");
+    shows(
+        &d,
+        "The session was not found, or it cannot be read; check permissions.",
+    );
+    hides(&d, "deleted");
+    hides(&d, "c continue here");
+    hides(&d, "f fork");
+    char(&mut d, 'r');
+    shows(&d, "○ In use in MetaWork");
+
+    d.kernel.share.fork_error = Some(ForkFailure::Failed(NOT_FOUND.into()));
+    char(&mut d, 'f');
+    shows(
+        &d,
+        "Fork failed: session not found, or it cannot be read; check permissions.",
+    );
+    hides(&d, "no saved session");
+    assert_eq!(
+        share_text::load_failed(NOT_FOUND),
+        "The session was released. Press r to try again. (session not found, or it cannot be read; check permissions)"
+    );
+}
+
 #[test]
 fn a_deleted_session_can_only_be_left() {
     let mut d = viewing(holder("metawork", HolderPhase::Idle));
