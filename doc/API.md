@@ -2701,8 +2701,10 @@ fields as in Claude Code.
     `pwsh`, `cmd` (with or without `.exe`) or a `.ps1` script, runs in
     PowerShell, and `/hooks` suggests adding `"shell": "powershell"`.
   - A command with other Windows syntax (a drive path with backslashes such
-    as `C:\hooks\guard.exe`, a path that starts with `.\`, or a `.ps1`,
-    `.bat` or `.cmd` file) runs in `sh`, and `/hooks` suggests adding
+    as `C:\hooks\guard.exe`, a path that starts with `.\` or `..\`, a
+    relative backslash path to a script or program such as
+    `.claude\hooks\guard.js`, or a `.ps1`, `.bat` or `.cmd` file) runs in
+    `sh`, and `/hooks` suggests adding
     `"shell": "powershell"` or `"shell": "bash"`.
   - Any other command runs in `sh` with Claude Code's rules.
 

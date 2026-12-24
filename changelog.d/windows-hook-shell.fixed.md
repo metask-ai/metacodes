@@ -10,8 +10,8 @@
   (`$env:`, `$LASTEXITCODE`, `[Console]::`, a `Verb-Noun` cmdlet at the start
   of a statement, a leading `& `) or starts `powershell`, `pwsh`, `cmd` or a
   `.ps1` script still runs in PowerShell. One with other Windows syntax (a
-  backslash path such as `C:\hooks\guard.exe` or `.\guard.exe`, or a
-  `.bat` or `.cmd` file) runs in `sh`. For both, and for any hook that runs in
+  backslash path such as `C:\hooks\guard.exe` or
+  `.claude\hooks\guard.js`, or a `.bat` or `.cmd` file) runs in `sh`. For both, and for any hook that runs in
   PowerShell because neither Git Bash nor the bundled `sh` was found, a
   `PreToolUse` exit code other than 0 or 2 blocks the call, and `/hooks`
   suggests adding `"shell": "powershell"` or `"shell": "bash"`. Any other

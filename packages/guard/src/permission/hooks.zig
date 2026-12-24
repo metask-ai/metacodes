@@ -722,7 +722,27 @@ fn firstWord(command: []const u8) []const u8 {
     return std.mem.trim(u8, trimmed[0..end], "\"'");
 }
 
+const WINDOWS_PATH_EXTENSIONS = [_][]const u8{ ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".pl", ".sh", ".exe", ".com", ".ps1", ".bat", ".cmd" };
+
+fn isWindowsRelativePath(word: []const u8) bool {
+    var separated = false;
+    for (word, 0..) |c, i| {
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_-.\\/:%$", c) != null)) return false;
+        if (c == '\\' and i + 1 < word.len and (std.ascii.isAlphanumeric(word[i + 1]) or word[i + 1] == '_')) separated = true;
+    }
+    if (!separated) return false;
+    if (std.mem.startsWith(u8, word, "..\\")) return true;
+    for (WINDOWS_PATH_EXTENSIONS) |ext| {
+        if (std.ascii.endsWithIgnoreCase(word, ext)) return true;
+    }
+    return false;
+}
+
 fn hasWindowsSyntax(command: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, command, " \t\r\n");
+    while (words.next()) |word| {
+        if (isWindowsRelativePath(std.mem.trim(u8, word, "\"'"))) return true;
+    }
     for (command, 0..) |c, i| {
         const word_start = i == 0 or std.mem.indexOfScalar(u8, " \t\r\n\"'=;|&(", command[i - 1]) != null;
         if (std.ascii.isAlphabetic(c) and i + 2 < command.len and command[i + 1] == ':' and command[i + 2] == '\\' and word_start) return true;
@@ -2522,6 +2542,17 @@ test "windowsShape: Windows syntax, Windows programs and plain POSIX commands" {
         .{ "PWSH.EXE -NoProfile -File x.ps1", .powershell_program },
         .{ "cmd /c guard.bat", .powershell_program },
         .{ "\"cmd.exe\" /c exit 2", .powershell_program },
+        .{ "node .claude\\hooks\\guard.js", .windows_syntax },
+        .{ "node ..\\hooks\\guard.js", .windows_syntax },
+        .{ "python \"hooks\\guard.py\"", .windows_syntax },
+        .{ "hooks\\guard.exe", .windows_syntax },
+        .{ "node ..\\hooks", .windows_syntax },
+        .{ "grep '\\.env' .gitignore", .posix },
+        .{ "grep 'foo\\.js' src", .posix },
+        .{ "sed 's/\\n//' x", .posix },
+        .{ "jq -r '.a\\\"b' x.json", .posix },
+        .{ "printf 'a\\tb'", .posix },
+        .{ "echo hooks\\guard", .posix },
         .{ "Write-Host x", .powershell },
         .{ "& node guard.js", .powershell },
     };
@@ -2569,4 +2600,23 @@ test "hook shell: Windows hooks with no shell that are written for Windows block
     try expectPre(.{ .command = "powershell -NoProfile -Command exit 0" }, .proceed);
     try expectPre(.{ .command = "cmd /c exit 0" }, .proceed);
     try expectPre(.{ .command = "cmd /c exit 2" }, .block);
+}
+
+test "chooseLaunch: on Windows a relative backslash path to a script keeps only 0 and 2, while escaped POSIX text stays a plain sh hook" {
+    const sh: shell_mod.Shell = .{ .kind = .bash, .path = "C:\\Git\\bin\\bash.exe" };
+    const ps: shell_mod.Shell = .{ .kind = .powershell, .path = "C:\\pwsh.exe" };
+    const both: shell_mod.HookShells = .{ .sh = sh, .powershell = ps };
+    const plain = [_][]const u8{ "grep '\\.env' .gitignore", "grep 'foo\\.js' src", "sed 's/\\n//' x", "jq -r '.a\\\"b' x.json", "printf 'a\\tb'" };
+    for (plain) |command| {
+        const chosen = chooseLaunch(.{ .command = command }, both, true).shell;
+        try testing.expectEqual(StrictReason.sh_without_shell, chosen.strict.?);
+        try testing.expect(!strictVerdictLost(chosen.strict.?, 1));
+    }
+    const windows = [_][]const u8{ "node .claude\\hooks\\guard.js", "node ..\\hooks\\guard.js", "python \"hooks\\guard.py\"", "hooks\\guard.exe" };
+    for (windows) |command| {
+        const chosen = chooseLaunch(.{ .command = command }, both, true).shell;
+        try testing.expectEqual(StrictReason.windows_syntax, chosen.strict.?);
+        try testing.expect(strictVerdictLost(chosen.strict.?, 1));
+        try testing.expect(strictVerdictLost(chosen.strict.?, 127));
+    }
 }
