@@ -423,8 +423,11 @@ const PlannedWrite = struct {
     path: []const u8, // 归一化后的路径(arena owned;相对输入归一化后仍相对,靠 openat(AT.FDCWD) 兜底)
     old_content: []const u8, // 空 = 新建
     new_content: []const u8,
-    kind: enum { add, update, delete, move },
+    kind: enum { add, update, delete, move, rename },
     move_from: ?[]const u8 = null, // move:原文件绝对路径(需删除)
+    alias: ?[]const u8 = null,
+    mode: ?u32 = null,
+    replaces_unread: bool = false,
     /// phase 2 落盘时算出的本文件 gitDiff(arena owned)。同时喂稳定文件修改契约与结果 JSON,
     /// 避免同一份 LCS 算两遍。delete 无 diff。
     diff: ?[]const u8 = null,
@@ -467,6 +470,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         switch (h) {
             .add_file => |af| {
                 const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
+                if (try livePlan(ctx, plans.items, abs) != null or try isGone(ctx, plans.items, abs)) return conflict(ctx, allocator, af.path);
                 // Add File 撞已存在文件 → 报错(不静默 TRUNC 覆盖,那会把 diff 画成"新建"却毁掉旧文件)。
                 if (statResolved(ctx, arena, abs) != null) {
                     setDetail(ctx, allocator, "apply_patch: cannot add '{s}' (already exists)", .{af.path});
@@ -476,7 +480,9 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .delete_file => |df| {
                 const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const old = readFileArena(ctx, arena, abs) catch {
+                if (try isGone(ctx, plans.items, abs)) return conflict(ctx, allocator, df.path);
+                const old = readFileArena(ctx, arena, abs) catch |err| {
+                    if (err == error.NotRegularFile) return err;
                     setDetail(ctx, allocator, "apply_patch: cannot delete '{s}' (not found)", .{df.path});
                     return error.FileNotFound;
                 };
@@ -484,7 +490,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .update_file => |uf| {
                 const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const original = readFileArena(ctx, arena, abs) catch {
+                if (try isGone(ctx, plans.items, abs)) return conflict(ctx, allocator, uf.path);
+                const earlier = try livePlan(ctx, plans.items, abs);
+                if (earlier != null and uf.move_path != null) return conflict(ctx, allocator, uf.path);
+                const original = if (earlier) |pl| pl.new_content else readFileArena(ctx, arena, abs) catch |err| {
+                    if (err == error.NotRegularFile) return err;
                     setDetail(ctx, allocator, "apply_patch: cannot update '{s}' (not found)", .{uf.path});
                     return error.FileNotFound;
                 };
@@ -493,9 +503,24 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                     if (detail) |d| setDetail(ctx, allocator, "{s}", .{d});
                     return err;
                 };
-                if (uf.move_path) |mp| {
+                if (earlier) |pl| {
+                    pl.new_content = new_content;
+                } else if (uf.move_path) |mp| {
                     const dst = try path_mod.normalizeChecked(arena, mp, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                    try plans.append(arena, .{ .path = dst, .old_content = original, .new_content = new_content, .kind = .move, .move_from = abs });
+                    if (try livePlan(ctx, plans.items, dst) != null) return conflict(ctx, allocator, mp);
+                    const relation = filesystem.moveRelation(ctx, abs, dst) catch |err| {
+                        if (err != error.NotRegularFile) setDetail(ctx, allocator, "apply_patch: cannot tell whether '{s}' and '{s}' are the same file", .{ uf.path, mp });
+                        return err;
+                    };
+                    switch (relation) {
+                        .distinct, .other_name => try plans.append(arena, .{ .path = dst, .old_content = original, .new_content = new_content, .kind = .move, .move_from = abs, .mode = sourceMode(ctx, arena, abs), .replaces_unread = relation == .distinct and !replaceable(ctx, arena, dst) }),
+                        .same_entry => try plans.append(arena, .{ .path = dst, .old_content = original, .new_content = new_content, .kind = .update, .alias = abs }),
+                        .rename => try plans.append(arena, .{ .path = dst, .old_content = original, .new_content = new_content, .kind = .rename, .move_from = abs }),
+                        .link_to_source => {
+                            setDetail(ctx, allocator, "apply_patch: cannot move '{s}' to '{s}': the destination is a symbolic link to the source file, so the move would delete the file it points to. Nothing was changed.", .{ uf.path, mp });
+                            return error.MoveTargetIsSource;
+                        },
+                    }
                 } else {
                     try plans.append(arena, .{ .path = abs, .old_content = original, .new_content = new_content, .kind = .update });
                 }
@@ -523,7 +548,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         rule_spec.bound_paths = binding.boundPaths();
         defer rule_spec.bound_paths = saved;
         for (plans.items) |pl| {
-            for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
+            for ([_]?[]const u8{ pl.move_from, pl.alias, pl.path }) |touched| {
                 const path = touched orelse continue;
                 const roots: decision_mod.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
                 if (roots.protects(arena, path)) {
@@ -542,7 +567,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                     },
                 }
             }
-            for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
+            for ([_]?[]const u8{ pl.move_from, pl.alias, pl.path }) |touched| {
                 const path = touched orelse continue;
                 const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = path }, .{});
                 if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
@@ -559,6 +584,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         setDetail(ctx, allocator, "apply_patch denied: a planned path changed after its permissions were checked.", .{});
         return error.PermissionDenied;
     }
+    for (plans.items) |pl| if (pl.replaces_unread) {
+        setDetail(ctx, allocator, "apply_patch: cannot move '{s}' to '{s}': the destination already exists and has not been read in full, so the move would replace lines you have not seen. Read all of it first if it should be replaced, or move to another name. Nothing was changed.", .{ pl.move_from.?, pl.path });
+        return error.MoveTargetExists;
+    };
 
     // ── 事务 phase 2:全部校验通过 → 逐个落盘 ──
     // 本阶段**非原子、无回滚**(见文件头)。因此每个文件在自己落盘后立刻上报稳定文件修改契约:
@@ -698,14 +727,21 @@ fn normalizeForReport(arena: std.mem.Allocator, ctx: *const ToolContext, raw: []
 fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
     switch (pl.kind) {
         .delete => try deleteFile(ctx, pl.path),
-        .add, .update, .move => {
-            try writeFileMkParents(ctx, pl.new_content, pl.path);
+        .add, .update, .move, .rename => {
+            try writeFileMkParents(ctx, pl.new_content, pl.path, pl.mode);
             // Move = 写新 + 删旧。删旧失败**不吞**——否则源和目标同时存在(内容重复)却报成功。
-            if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, from);
+            if (pl.kind == .move) if (pl.move_from) |from| {
+                try expectMovedCopy(ctx, from, pl.path, pl.new_content.len);
+                try deleteFile(ctx, from);
+            };
+            if (pl.kind == .rename) if (pl.move_from) |from| filesystem.renameBound(ctx, from, pl.path) catch |err| switch (err) {
+                error.PermissionDenied => return err,
+                else => return error.WriteError,
+            };
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
             if (ctx.read_state) |rs| {
                 if (statResolved(ctx, ctx.allocator, pl.path)) |st| {
-                    rs.recordHashed(pl.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, pl.new_content)) catch {};
+                    rs.recordEdited(pl.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, pl.new_content)) catch {};
                 }
             }
         },
@@ -731,13 +767,13 @@ fn publishPlanChange(
         .add => .created,
         .update => .modified,
         .delete => .deleted,
-        .move => .moved,
+        .move, .rename => .moved,
     };
     // 没落盘的条目不谈"改了什么":diff 只在真写下去时才有意义。
     const diff = if (status.changedDisk()) planDiff(arena, pl) else null;
     ctx.reportFileChange(.{
         .path = pl.path,
-        .from_path = if (pl.kind == .move) pl.move_from else null,
+        .from_path = pl.move_from,
         .kind = kind,
         .status = if (status == .applied and pl.kind == .update and
             std.mem.eql(u8, pl.old_content, pl.new_content))
@@ -760,7 +796,7 @@ fn buildResult(allocator: std.mem.Allocator, arena: std.mem.Allocator, plans: []
     for (plans) |*pl| {
         switch (pl.kind) {
             .add => n_add += 1,
-            .update, .move => n_mod += 1,
+            .update, .move, .rename => n_mod += 1,
             .delete => n_del += 1,
         }
         // phase 2 已算过就直接复用,避免同一份 LCS 跑两遍。
@@ -781,9 +817,45 @@ fn statResolved(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []c
     return read_state.statPath(absolute) catch null;
 }
 
+fn livePlan(ctx: *const ToolContext, plans: []PlannedWrite, path: []const u8) !?*PlannedWrite {
+    var found: ?*PlannedWrite = null;
+    for (plans) |*pl| {
+        if (pl.kind != .delete and try filesystem.sameTarget(ctx, pl.path, path)) found = pl;
+    }
+    return found;
+}
+
+fn isGone(ctx: *const ToolContext, plans: []const PlannedWrite, path: []const u8) !bool {
+    for (plans) |pl| {
+        if (pl.kind == .delete and try filesystem.sameTarget(ctx, pl.path, path)) return true;
+        if (pl.move_from) |from| if (try filesystem.sameTarget(ctx, from, path)) return true;
+    }
+    return false;
+}
+
+fn conflict(ctx: *const ToolContext, allocator: std.mem.Allocator, raw: []const u8) error{PatchSectionsConflict} {
+    setDetail(ctx, allocator, "apply_patch: '{s}' is named by more than one section of this patch in a way that cannot be applied in order (a file deleted or moved away and then used again, a file added twice, two moves onto one name, or a move of a file another section already changes). Nothing was changed; put all changes to one file in one section.", .{raw});
+    return error.PatchSectionsConflict;
+}
+
+fn expectMovedCopy(ctx: *const ToolContext, from: []const u8, to: []const u8, size: usize) !void {
+    switch (try filesystem.moveRelation(ctx, from, to)) {
+        .distinct, .other_name => {},
+        .same_entry, .rename, .link_to_source => {
+            setDetail(ctx, ctx.allocator, "apply_patch: '{s}' was kept: after writing '{s}', the two names lead to the same file, so deleting the source would delete the result.", .{ from, to });
+            return error.MoveTargetIsSource;
+        },
+    }
+    const written = statResolved(ctx, ctx.allocator, to) orelse return error.WriteError;
+    if (written.size != size) return error.WriteError;
+}
+
 fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ![]u8 {
     const absolute = filesystem.absolutePath(ctx, arena, path) catch return error.FileNotFound;
-    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+    const fd = switch (pfs.openForReading(absolute) catch return error.FileNotFound) {
+        .file => |fd| fd,
+        .special => |kind| return filesystem.refuseSpecial(ctx, path, kind),
+    };
     defer _ = pfs.close(fd);
     if (read_state.statFd(fd) catch null) |s| {
         if (s.size > MAX_PATCH_FILE_SIZE) return error.FileTooLarge;
@@ -791,7 +863,7 @@ fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, path: []cons
     return common.readAllFromFd(fd, arena);
 }
 
-fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8) !void {
+fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8, mode: ?u32) !void {
     const fd = filesystem.openForWrite(ctx, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
         error.PermissionDenied => return err,
         error.MkdirFailed => {
@@ -814,6 +886,42 @@ fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const
         if (n == 0) return error.WriteError; // 防死循环
         pos += @intCast(n);
     }
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (mode) |bits| try keepMode(fd, bits);
+    }
+}
+
+pub var fchmod_errno_for_test: ?std.c.E = null;
+
+fn keepMode(fd: pfs.Fd, bits: u32) !void {
+    if (pfs.fileInfo(fd)) |info| {
+        if (info.mode & 0o7777 == bits) return;
+    } else |_| {}
+    const failed: c_int = if (@import("builtin").is_test and fchmod_errno_for_test != null)
+        @intFromEnum(fchmod_errno_for_test.?)
+    else blk: {
+        if (std.c.fchmod(fd, @intCast(bits)) == 0) return;
+        break :blk pfs.lastErrno();
+    };
+    const tag = pfs.errnoTag(failed) orelse return error.WriteError;
+    const unsupported = tag == .PERM or tag == .INVAL or tag == .NOSYS or tag == .OPNOTSUPP or
+        (comptime @hasField(std.c.E, "NOTSUP")) and tag == @field(std.c.E, "NOTSUP");
+    if (!unsupported) return error.WriteError;
+}
+
+fn replaceable(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) bool {
+    const now = statResolved(ctx, arena, path) orelse return true;
+    const rs = ctx.read_state orelse return false;
+    const rec = rs.get(path) orelse return false;
+    return rec.seen == .whole and rec.mtime_ns == now.mtime_ns and rec.byte_size == now.size;
+}
+
+fn sourceMode(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ?u32 {
+    if (comptime @import("builtin").os.tag == .windows) return null;
+    const absolute = filesystem.absolutePath(ctx, arena, path) catch return null;
+    const absolute_z = arena.dupeZ(u8, absolute) catch return null;
+    const bits = pfs.statMode(absolute_z.ptr, true) orelse return null;
+    return bits & 0o7777;
 }
 
 /// 删除文件走 `pfs.unlinkPath`(Windows DeleteFileW):窄字符 `unlink` 按 ANSI 代码页解码路径,删掉
@@ -1484,6 +1592,283 @@ test "execute: ApplyPatch denies edits and moves touching session meta.json or s
     try testing.expectEqualStrings("AFTER\n", updated);
 }
 
+fn applyIn(a: std.mem.Allocator, root: []const u8, patch: []const u8) ![]u8 {
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    return execute(&ctx, args);
+}
+
+fn expectApplied(a: std.mem.Allocator, root: []const u8, patch: []const u8) !void {
+    const result = try applyIn(a, root, patch);
+    a.free(result);
+}
+
+fn entryNames(a: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| try names.append(a, try a.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return std.mem.join(a, " ", names.items);
+}
+
+test "execute: a Move to that names the source again, by the same or an equivalent spelling, edits the file in place" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "same.txt", .data = "alpha\nbeta\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dot.txt", .data = "alpha\nbeta\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: same.txt\n*** Move to: same.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: dot.txt\n*** Move to: ./dot.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+
+    try expectFileHolds(tmp.dir, "same.txt", "ALPHA\nbeta\n");
+    try expectFileHolds(tmp.dir, "dot.txt", "ALPHA\nbeta\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("dot.txt same.txt", names);
+}
+
+test "execute: a Move to that only changes the letter case of the name renames the file and keeps its contents" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "readme.md", .data = "title\nbody\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** End Patch\n");
+
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("README.md", names);
+    try expectFileHolds(tmp.dir, "README.md", "Title\nbody\n");
+}
+
+test "execute: a Move to whose directory differs from the source's only in letter case keeps the file" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "Dir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Dir/inner.txt", .data = "alpha\nbeta\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: Dir/inner.txt\n*** Move to: dir/inner.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+
+    try expectFileHolds(tmp.dir, "dir/inner.txt", "ALPHA\nbeta\n");
+}
+
+test "execute: a Move to onto a symbolic link that points back at the source is refused and leaves both untouched" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s_real.txt", .data = "alpha\nbeta\n" });
+    tmp.dir.symLink(testing.io, "s_real.txt", "s_link.txt", .{}) catch return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: s_real.txt\n*** Move to: s_link.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    try testing.expectError(error.MoveTargetIsSource, execute(&ctx, args));
+    try testing.expect(std.mem.indexOf(u8, detail.?, "symbolic link") != null);
+
+    try expectFileHolds(tmp.dir, "s_real.txt", "alpha\nbeta\n");
+    var link_buf: [64]u8 = undefined;
+    const link_len = try tmp.dir.readLink(testing.io, "s_link.txt", &link_buf);
+    try testing.expectEqualStrings("s_real.txt", link_buf[0..link_len]);
+}
+
+test "execute: a Move to onto another hard link of the source leaves the destination with the new contents" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "h1.txt", .data = "alpha\nbeta\n" });
+    tmp.dir.hardLink("h1.txt", tmp.dir, "h2.txt", testing.io, .{}) catch return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: h1.txt\n*** Move to: h2.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("h2.txt", names);
+    try expectFileHolds(tmp.dir, "h2.txt", "ALPHA\nbeta\n");
+}
+
+test "execute: ApplyPatch on a FIFO returns an error at once, as the file to update and as the file to move onto" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "plain.txt", .data = "alpha\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: pipe.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: plain.txt\n*** Move to: pipe.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: pipe.txt\n*** End Patch\n",
+    }) |patch| {
+        try testing.expectError(error.NotRegularFile, applyIn(a, root, patch));
+    }
+    try expectFileHolds(tmp.dir, "plain.txt", "alpha\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("pipe.txt plain.txt", names);
+}
+
+test "execute: two Update File sections for one file apply one after the other" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo\nthree\nfour\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const result = try applyIn(a, root, "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Update File: a.txt\n@@\n-four\n+FOUR\n*** End Patch\n");
+    defer a.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "\"modified\":1") != null);
+    try expectFileHolds(tmp.dir, "a.txt", "ONE\ntwo\nthree\nFOUR\n");
+
+    const added = try applyIn(a, root, "*** Begin Patch\n*** Add File: c.txt\n+first\n*** Update File: c.txt\n@@\n-first\n+FIRST\n+second\n*** End Patch\n");
+    defer a.free(added);
+    try expectFileHolds(tmp.dir, "c.txt", "FIRST\nsecond\n");
+}
+
+test "execute: a section that cannot follow an earlier section for the same file rejects the whole patch" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d.txt", .data = "one\ntwo\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e1.txt", .data = "one\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e2.txt", .data = "keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Update File: a.txt\n@@\n-one\n+uno\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: d.txt\n*** Update File: d.txt\n@@\n-one\n+ONE\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: e1.txt\n*** Move to: new.txt\n@@\n-one\n+ONE\n*** Update File: e2.txt\n*** Move to: new.txt\n@@\n-keep\n+KEEP\n*** End Patch\n",
+    }) |patch| {
+        if (applyIn(a, root, patch)) |result| {
+            a.free(result);
+            std.debug.print("patch was applied:\n{s}\n", .{patch});
+            return error.TestExpectedRejection;
+        } else |_| {}
+    }
+    try expectFileHolds(tmp.dir, "a.txt", "one\ntwo\n");
+    try expectFileHolds(tmp.dir, "d.txt", "one\ntwo\n");
+    try expectFileHolds(tmp.dir, "e1.txt", "one\n");
+    try expectFileHolds(tmp.dir, "e2.txt", "keep\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("a.txt d.txt e1.txt e2.txt", names);
+}
+
+test "execute: a case-only Move to that cannot be renamed in one step goes through a temporary name, and a failed second step restores the name" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "CaseProbe", .data = "" });
+    const folds_case = if (tmp.dir.access(testing.io, "caseprobe", .{})) |_| true else |_| false;
+    try tmp.dir.deleteFile(testing.io, "CaseProbe");
+    if (!folds_case) return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    filesystem.direct_rename_fails_for_test = true;
+    defer filesystem.direct_rename_fails_for_test = false;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "readme.md", .data = "title\n" });
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** End Patch\n");
+    {
+        const names = try entryNames(a, tmp.dir);
+        defer a.free(names);
+        try testing.expectEqualStrings("README.md", names);
+    }
+    try expectFileHolds(tmp.dir, "README.md", "Title\n");
+
+    filesystem.second_rename_fails_for_test = true;
+    defer filesystem.second_rename_fails_for_test = false;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lower.txt", .data = "x\n" });
+    try testing.expectError(error.WriteError, applyIn(a, root, "*** Begin Patch\n*** Update File: lower.txt\n*** Move to: LOWER.txt\n@@\n-x\n+y\n*** End Patch\n"));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("README.md lower.txt", names);
+    try expectFileHolds(tmp.dir, "lower.txt", "y\n");
+}
+
+test "execute: a Move to onto another file that exists and was not read is refused; once read, the move replaces it" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n" }, .{});
+    defer a.free(args);
+
+    try testing.expectError(error.MoveTargetExists, execute(&ctx, args));
+    try expectFileHolds(tmp.dir, "a.txt", "alpha\n");
+    try expectFileHolds(tmp.dir, "b.txt", "keep\n");
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"b.txt\"}"));
+    a.free(try execute(&ctx, args));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("b.txt", names);
+    try expectFileHolds(tmp.dir, "b.txt", "ALPHA\n");
+}
+
+test "execute: a Move to keeps the permission bits of the file it moves" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "run.sh", .data = "echo one\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const script = try std.fs.path.joinZ(a, &.{ root, "run.sh" });
+    defer a.free(script);
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(script.ptr, 0o750));
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: run.sh\n*** Move to: bin/start.sh\n@@\n-echo one\n+echo two\n*** End Patch\n");
+
+    const moved = try std.fs.path.joinZ(a, &.{ root, "bin", "start.sh" });
+    defer a.free(moved);
+    try testing.expectEqual(@as(?u32, 0o750), if (pfs.statMode(moved.ptr, true)) |bits| bits & 0o7777 else null);
+    try expectFileHolds(tmp.dir, "bin/start.sh", "echo two\n");
+}
+
 test "execute: ApplyPatch leaves every file the engine keeps in a session directory alone, edited, added, deleted or moved over" {
     const a = testing.allocator;
     const permission = @import("metacodes-guard").permission_root;
@@ -1612,4 +1997,120 @@ fn expectSessionPatchDenied(ctx: *const ToolContext, patch: []const u8) !void {
     const args = try std.json.Stringify.valueAlloc(testing.allocator, .{ .patch = patch }, .{});
     defer testing.allocator.free(args);
     try testing.expectError(error.PermissionDenied, execute(ctx, args));
+}
+
+fn foldsCase(dir: std.Io.Dir) !bool {
+    try dir.writeFile(testing.io, .{ .sub_path = "CaseProbe", .data = "" });
+    defer dir.deleteFile(testing.io, "CaseProbe") catch {};
+    return if (dir.access(testing.io, "caseprobe", .{})) |_| true else |_| false;
+}
+
+test "execute: sections naming one file in two letter cases on a case-folding volume are treated as one file" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e1.txt", .data = "one\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e2.txt", .data = "two\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d.txt", .data = "dee\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "first\nsecond\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: e1.txt\n*** Move to: out.txt\n@@\n-one\n+ONE\n*** Update File: e2.txt\n*** Move to: OUT.txt\n@@\n-two\n+TWO\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: new.txt\n+first\n*** Add File: NEW.txt\n+second\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: d.txt\n*** Update File: D.txt\n@@\n-dee\n+DEE\n*** End Patch\n",
+    }) |patch| {
+        try testing.expectError(error.PatchSectionsConflict, applyIn(a, root, patch));
+    }
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: a.txt\n@@\n-first\n+FIRST\n*** Update File: A.txt\n@@\n-second\n+SECOND\n*** End Patch\n");
+
+    try expectFileHolds(tmp.dir, "a.txt", "FIRST\nSECOND\n");
+    try expectFileHolds(tmp.dir, "e1.txt", "one\n");
+    try expectFileHolds(tmp.dir, "e2.txt", "two\n");
+    try expectFileHolds(tmp.dir, "d.txt", "dee\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("a.txt d.txt e1.txt e2.txt", names);
+}
+
+test "execute: two files whose names differ only in letter case on a case-sensitive volume stay two files" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.txt", .data = "lower\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "OUT.txt", .data = "upper\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: out.txt\n@@\n-lower\n+LOWER\n*** Update File: OUT.txt\n@@\n-upper\n+UPPER\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "out.txt", "LOWER\n");
+    try expectFileHolds(tmp.dir, "OUT.txt", "UPPER\n");
+}
+
+test "execute: sections updating two hard links of one file apply one after the other" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "h1.txt", .data = "first\nsecond\n" });
+    tmp.dir.hardLink("h1.txt", tmp.dir, "h2.txt", testing.io, .{}) catch return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: h1.txt\n@@\n-first\n+FIRST\n*** Update File: h2.txt\n@@\n-second\n+SECOND\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "h1.txt", "FIRST\nSECOND\n");
+    try expectFileHolds(tmp.dir, "h2.txt", "FIRST\nSECOND\n");
+}
+
+test "execute: a Move to onto a file that was only partly read is refused" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "one\ntwo\nthree\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"b.txt\",\"offset\":1,\"limit\":1}"));
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    try testing.expectError(error.MoveTargetExists, execute(&ctx, args));
+    try expectFileHolds(tmp.dir, "a.txt", "alpha\n");
+    try expectFileHolds(tmp.dir, "b.txt", "one\ntwo\nthree\n");
+}
+
+test "execute: a Move to onto a volume that cannot set permission bits still moves, and another chmod failure keeps the source" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "run.sh", .data = "echo one\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "keep.sh", .data = "echo keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    for ([_][]const u8{ "run.sh", "keep.sh" }) |name| {
+        const path = try std.fs.path.joinZ(a, &.{ root, name });
+        defer a.free(path);
+        try testing.expectEqual(@as(c_int, 0), pfs.chmod(path.ptr, 0o750));
+    }
+    defer fchmod_errno_for_test = null;
+
+    fchmod_errno_for_test = .PERM;
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: run.sh\n*** Move to: start.sh\n@@\n-echo one\n+echo two\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "start.sh", "echo two\n");
+
+    fchmod_errno_for_test = .IO;
+    try testing.expectError(error.WriteError, applyIn(a, root, "*** Begin Patch\n*** Update File: keep.sh\n*** Move to: moved.sh\n@@\n-echo keep\n+echo moved\n*** End Patch\n"));
+    try expectFileHolds(tmp.dir, "keep.sh", "echo keep\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("keep.sh moved.sh start.sh", names);
 }

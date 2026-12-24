@@ -350,6 +350,32 @@ fn esc_while_a_session_from_the_startup_list_opens_goes_back_to_the_list() {
 }
 
 #[test]
+fn a_wakeup_waits_until_a_session_is_chosen_at_startup() {
+    for sharing in [false, true] {
+        let mut d = started_with_the_list(sharing);
+        d.state.cron_poll = true;
+        d.kernel.due.push("check the build".into());
+        for _ in 0..5 {
+            d.state.clock += attach::HANDOFF_POLL;
+            d.event(Event::Tick);
+        }
+        shows(&d, LIST);
+        assert!(!d.state.is_generating(), "{sharing}");
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{sharing}");
+        press(&mut d, KeyCode::Esc);
+        for _ in 0..5 {
+            d.state.clock += attach::HANDOFF_POLL;
+            d.event(Event::Tick);
+        }
+        assert_eq!(
+            d.kernel.inputs,
+            vec!["check the build".to_string()],
+            "{sharing}"
+        );
+    }
+}
+
+#[test]
 fn a_message_sent_while_the_startup_session_opens_waits_in_the_prompt_when_it_does_not_open() {
     let mut d = driver(true, ["first work", "second work"]);
     d.kernel.share.hold_jobs = true;

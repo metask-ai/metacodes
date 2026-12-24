@@ -57,6 +57,8 @@ use crate::transcript::Cell;
 use crate::transcript::CellKind;
 
 pub const HANDOFF_POLL: Duration = Duration::from_secs(1);
+pub const WAKEUP_REST: Duration = Duration::from_secs(15);
+pub const WAKEUP_REST_TURNED_AWAY: Duration = Duration::from_secs(60);
 pub const TAKEOVER_WAIT: Duration = Duration::from_secs(10);
 pub const TAKEOVER_PROBE: Duration = Duration::from_millis(500);
 pub const VIEW_PROBE: Duration = Duration::from_secs(2);
@@ -319,6 +321,19 @@ impl Default for Attachment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wakeups {
+    Open { turned_away: bool },
+    Running { turned_away: bool },
+    Resting { until: Instant },
+}
+
+impl Default for Wakeups {
+    fn default() -> Self {
+        Self::Open { turned_away: false }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Opening {
     Viewing {
@@ -408,6 +423,7 @@ pub struct Share {
     draft: Option<Draft>,
     card_up: bool,
     card_fresh: bool,
+    wakeups: Wakeups,
     transcript: Option<JobId>,
     renaming: Option<(JobId, String)>,
     born: Instant,
@@ -433,6 +449,7 @@ impl Default for Share {
             draft: None,
             card_up: false,
             card_fresh: false,
+            wakeups: Wakeups::default(),
             transcript: None,
             renaming: None,
             born: Instant::now(),
@@ -763,6 +780,34 @@ impl Yielding {
 }
 
 impl Share {
+    pub fn wakeups_rest(&self, now: Instant) -> bool {
+        matches!(self.wakeups, Wakeups::Resting { until } if now < until)
+    }
+
+    pub fn wakeup_fired(&mut self) {
+        if self.on {
+            let turned_away = self.wakeups == Wakeups::Open { turned_away: true };
+            self.wakeups = Wakeups::Running { turned_away };
+        }
+    }
+
+    fn wakeup_put_back(&mut self) {
+        if let Wakeups::Running { turned_away } = self.wakeups {
+            self.wakeups = Wakeups::Open { turned_away };
+        }
+    }
+
+    pub fn wakeup_ended(&mut self, now: Instant) {
+        if let Wakeups::Running { turned_away } = self.wakeups {
+            let rest = if turned_away {
+                WAKEUP_REST_TURNED_AWAY
+            } else {
+                WAKEUP_REST
+            };
+            self.wakeups = Wakeups::Resting { until: now + rest };
+        }
+    }
+
     fn job(&mut self) -> JobId {
         self.next_job += 1;
         JobId(self.next_job)
@@ -2296,8 +2341,12 @@ pub fn surface_clear(state: &UiState) -> bool {
         && !super::feedback::active(state)
 }
 
+fn wakeup_waits(state: &UiState) -> bool {
+    !state.pending_cron.is_empty() && !state.share.wakeups_rest(state.clock)
+}
+
 pub fn host_idle(state: &UiState) -> Result<(), HostReason> {
-    if !state.queued.is_empty() || !state.pending_cron.is_empty() {
+    if !state.queued.is_empty() || wakeup_waits(state) {
         return Err(HostReason::Queue);
     }
     if surface_clear(state) {
@@ -2312,14 +2361,22 @@ fn host_wakeups(state: &UiState) -> u32 {
 }
 
 fn polled(state: &mut UiState, request: Option<SeenRequest>) -> Vec<Effect> {
-    let Some(request) = request.filter(|_| state.share.ready()) else {
-        return Vec::new();
+    let Some(request) = request else {
+        return super::fire_next_wakeup(state);
     };
+    if !state.share.ready() {
+        return Vec::new();
+    }
     if let Err(reason) = host_idle(state) {
-        return vec![act(Act::Decline {
+        if wakeup_waits(state) {
+            state.share.wakeups = Wakeups::Open { turned_away: true };
+        }
+        let mut fx = vec![act(Act::Decline {
             request: request.request_id,
             reason,
         })];
+        fx.extend(super::fire_next_wakeup(state));
+        return fx;
     }
     let app = App::of(Some(&request.requester_product));
     begin_yield(state, Some((request.request_id, app)))
@@ -2490,10 +2547,12 @@ fn handed_over(state: &mut UiState, outcome: HandedOver) -> Vec<Effect> {
         state.auto_title_polled_at = None;
     }
     let host_loop = state.loop_remaining.take().is_some();
+    let taken = !std::mem::take(&mut state.pending_cron).is_empty();
+    state.share.wakeups = Wakeups::default();
     if app.is_none() {
         state.push_result(&format!("{}\n{}", text::RELEASED, text::SEND_TO_CONTINUE));
     }
-    if host_loop || wakeups > 0 {
+    if host_loop || taken || wakeups > 0 {
         say(
             state,
             CellKind::Notice,
@@ -2589,8 +2648,6 @@ pub fn tick(state: &mut UiState) -> Vec<Effect> {
     }
     let focused = state.share.focused;
     let opening = state.share.opening();
-    let generating = state.is_generating();
-    let wakeups = host_wakeups(state);
     let settled = state.start == Start::Settled;
     match &mut state.share.attachment {
         Attachment::Viewer(viewer) => {
@@ -2617,21 +2674,51 @@ pub fn tick(state: &mut UiState) -> Vec<Effect> {
                 fx.push(probe(viewer, now));
             }
         }
-        Attachment::Writer(Writer::Ready(ready)) => {
-            let due = ready
-                .polled_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= HANDOFF_POLL);
-            if due && !generating {
-                ready.polled_at = Some(now);
-                fx.push(act(Act::Poll {
-                    host_wakeups: wakeups,
-                }));
-            }
-        }
-        Attachment::Writer(Writer::Syncing(_) | Writer::Yielding(_)) => {}
+        Attachment::Writer(_) => {}
     }
     settle_box(state);
     fx
+}
+
+pub fn ask_for_handoff(state: &mut UiState) -> Vec<Effect> {
+    if !state.share.on || state.is_generating() {
+        return Vec::new();
+    }
+    let now = state.clock;
+    let wakeup_ready = !state.pending_cron.is_empty() && super::takes_wakeups(state);
+    let host_wakeups = host_wakeups(state);
+    let Attachment::Writer(Writer::Ready(ready)) = &mut state.share.attachment else {
+        return Vec::new();
+    };
+    let due = ready
+        .polled_at
+        .is_none_or(|at| now.saturating_duration_since(at) >= HANDOFF_POLL);
+    if !due && !wakeup_ready {
+        return Vec::new();
+    }
+    ready.polled_at = Some(now);
+    vec![act(Act::Poll { host_wakeups })]
+}
+
+pub fn wakeup_taken(state: &mut UiState) -> Vec<Effect> {
+    if state.share.viewer().is_some() {
+        return cancel_wakeups(state);
+    }
+    ask_for_handoff(state)
+}
+
+fn cancel_wakeups(state: &mut UiState) -> Vec<Effect> {
+    if std::mem::take(&mut state.pending_cron).is_empty() {
+        return Vec::new();
+    }
+    let app = state.share.viewer().map(|viewer| viewer.app.clone());
+    say(
+        state,
+        CellKind::Notice,
+        &text::loop_stopped(app.as_ref(), false),
+    );
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
 }
 
 pub fn focus(state: &mut UiState, focused: bool) -> Vec<Effect> {
@@ -3083,11 +3170,59 @@ pub fn needs_session(effect: &Effect) -> bool {
     }
 }
 
-pub fn without_session(state: &UiState, mut fx: Vec<Effect>) -> Vec<Effect> {
-    if !state.share.accepts_work() {
-        fx.retain(|effect| !needs_session(effect));
+pub fn without_session(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
+    if state.share.accepts_work() {
+        return fx;
     }
-    fx
+    let (dropped, mut kept): (Vec<Effect>, Vec<Effect>) = fx.into_iter().partition(needs_session);
+    for effect in dropped {
+        kept.extend(never_started(state, effect));
+    }
+    kept
+}
+
+pub fn begins_work(effect: &Effect) -> bool {
+    match effect {
+        Effect::RunInput(_)
+        | Effect::RunMacro(_)
+        | Effect::RunShell(_)
+        | Effect::TakeDue
+        | Effect::SelectOffer(_)
+        | Effect::Kernel(_) => needs_session(effect),
+        _ => false,
+    }
+}
+
+pub fn admit(state: &mut UiState, effect: Effect) -> Result<Effect, Vec<Effect>> {
+    let turn = matches!(
+        effect,
+        Effect::RunInput(_) | Effect::RunMacro(_) | Effect::TakeDue
+    );
+    if !turn || !state.share.on || state.share.accepts_work() {
+        return Ok(effect);
+    }
+    let fx = never_started(state, effect);
+    settle_box(state);
+    Err(fx)
+}
+
+fn never_started(state: &mut UiState, effect: Effect) -> Vec<Effect> {
+    match effect {
+        Effect::RunInput(line) => give_back(state, Held::Line(line)),
+        Effect::RunMacro(prompt) => match crate::commands::macros::command_for(&prompt) {
+            Some(command) => give_back(state, Held::Line(command.to_string())),
+            None => {
+                state.pending_cron.push_front(prompt);
+                state.share.wakeup_put_back();
+            }
+        },
+        _ => return Vec::new(),
+    }
+    state.phase = super::Phase::Input;
+    if state.share.viewer().is_some() {
+        cancel_wakeups(state);
+    }
+    vec![Effect::RedrawNow]
 }
 
 fn look<K: Kernel + ?Sized>(kernel: &mut K, session_id: &str) -> Result<Option<Probed>, String> {
