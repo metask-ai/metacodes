@@ -252,8 +252,8 @@ const MAX_NOTEBOOK_SIZE: usize = 50 * 1024 * 1024;
 
 /// 走轴A统一入口 readAllFromFdCapped(消除各工具本地裸读绕过守卫)。
 fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     defer _ = pfs.close(fd);

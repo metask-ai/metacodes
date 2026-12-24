@@ -91,8 +91,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const new_stripped = try stripLineNumberPrefix(new_unesc, allocator);
     defer allocator.free(new_stripped);
 
-    const fd = filesystem.open(ctx, file_path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, file_path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     var read_file = filesystem.describeOpened(ctx, fd) catch |err| {
@@ -362,7 +362,7 @@ fn finalizeCommittedWrite(
     // 写完后刷新 ReadState 的 mtime + content_hash，避免紧接着再次 Edit 报 stale
     if (ctx.read_state) |rs| {
         const st = read_state.statFd(write_fd) catch null;
-        if (st) |s| rs.recordHashed(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
+        if (st) |s| rs.recordEdited(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
     }
 
     // M2:LSP baseline snapshot 移到**盘写之后**——LSP 用 in-memory old_content 分析(不读盘),故语义

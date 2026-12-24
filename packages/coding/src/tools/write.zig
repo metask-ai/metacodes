@@ -34,6 +34,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     });
     defer allocator.free(path);
 
+    try filesystem.expectRegularOrMissing(ctx, path);
     // must-read-first 校验：若挂了 ReadState（正式 agent 路径），文件存在但没读过 → 拒绝
     // 两个例外：1) 文件不存在（即将创建）；2) ReadState 未挂（单测/dev 路径）
     if (ctx.read_state) |rs| {
@@ -48,6 +49,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             if (rec.mtime_ns != st.mtime_ns) {
                 const cur_hash = try filesystem.hashFileContent(ctx, path);
                 if (rec.content_hash == 0 or cur_hash != rec.content_hash) return error.StaleFile;
+            }
+            switch (rec.seen) {
+                .whole => {},
+                .lines => |lines| {
+                    try describePartlyRead(ctx, path, lines);
+                    return error.PartiallyRead;
+                },
             }
         }
     }
@@ -133,11 +141,26 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 /// 超此值 readAllFromFdCapped 返 error → caller catch null → 无 diff,Write 仍正常写。10MB 对齐 Read 快路径门槛。
 const MAX_WRITE_OLD_SIZE: usize = 10 * 1024 * 1024;
 
+fn describePartlyRead(ctx: *const ToolContext, path: []const u8, lines: read_state.LineSet) !void {
+    const slot = ctx.error_detail orelse return;
+    var text: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer text.deinit();
+    if (lines.len == 0) {
+        try text.writer.print("'{s}' was only partly read before it was last changed. Read all of it again (several Reads with offset are fine) before replacing the whole file with Write, or change it with Edit.", .{path});
+    } else {
+        try text.writer.print("'{s}' was only partly read. Not read yet: ", .{path});
+        try lines.writeUnread(&text.writer);
+        try text.writer.print(". Writing the whole file would replace lines you have not seen. Read them first (Read with offset={d}), or change the file with Edit.", .{lines.firstUnread()});
+    }
+    slot.* = try text.toOwnedSlice();
+}
+
 /// Capture the exact bytes observed immediately before Write opens the target
 /// with TRUNC. This is evidence of the tool's observation, not a claim that the
 /// path stayed unchanged across the unavoidable open/read/write interval.
 fn captureBeforeContent(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) !observation.BeforeContent {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile) return err;
         if (filesystem.enabled(ctx)) return switch (err) {
             error.FileNotFound => .missing,
             // A denied read supplies no before evidence, but must not grant

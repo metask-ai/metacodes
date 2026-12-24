@@ -122,9 +122,15 @@ fn buildImageUserMessage(
                 std.debug.print("error: --image {s}: unsupported image type (png/jpg/jpeg/gif/webp)\n", .{path});
                 return error.UnsupportedImageType;
             };
-            const fd = pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0) catch {
+            const fd = switch (pfs.openForReading(path) catch {
                 std.debug.print("error: --image {s}: FileNotFound\n", .{path});
                 return error.FileNotFound;
+            }) {
+                .file => |fd| fd,
+                .special => |kind| {
+                    std.debug.print("error: --image {s}: it is a {s}, not a regular file\n", .{ path, kind.label() });
+                    return error.NotRegularFile;
+                },
             };
             defer _ = pfs.close(fd);
             const raw = common.readAllFromFdCapped(fd, allocator, read_tool.MAX_IMAGE_BYTES) catch |err| {
