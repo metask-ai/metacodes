@@ -1892,5 +1892,12 @@ fn the_full_screen_says_once_that_a_sandbox_in_the_settings_is_not_used() {
     s.wait_for("the prompt", |s| screen_has(s, PLACEHOLDER));
     assert_eq!(shown(&s), 1, "{}", s.dump());
     quit(&mut s);
-    assert_eq!(shown(&s), 0, "{}", s.dump());
+    s.wait_to_show("the conversation left in the terminal", 1, shown);
+    let beside_it = |s: &Session| {
+        s.lines()
+            .iter()
+            .filter(|l| l.contains(notice) && !l.contains('⎿'))
+            .count()
+    };
+    assert_eq!(beside_it(&s), 0, "{}", s.dump());
 }
