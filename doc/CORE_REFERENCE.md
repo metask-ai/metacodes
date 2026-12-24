@@ -1249,12 +1249,13 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   `stop_details.explanation`、Gemini `finishMessage` / `blockReasonMessage`)。chat 端点以
   `insufficient_system_resource`、`aborted`、`network_error`、`error` 收尾是供应商自己的失败,走流内失败与重发规则,
   不算异常终止。压缩摘要同样拒收异常终止的文本;只被 `max_tokens` 截断的摘要保留并注明被截断。
-- **漏进思考的工具调用不是空回答**:DeepSeek 偶尔把 DSML 格式的工具调用写进思考,正文和 tool_use 都为空。
-  `packages/ai/src/api/leaked_tool_call.zig` 的 `inspect` 只在调用块紧跟最后一个 `</think>`、直到思考末尾、
+- **漏成文字的工具调用不是回答**:DeepSeek 偶尔把 DSML 格式的工具调用写进思考或正文,没有 tool_use。
+  `packages/ai/src/api/leaked_tool_call.zig` 在正文为空时查思考(`inspectReasoning`,调用块须紧跟最后一个
+  `</think>`),否则查正文(`inspectAnswer`,调用块须另起一行、不在代码块里,且是正文中第一处 DSML)。调用块一直写到末尾、
   工具在本轮提供之列、参数标签都已闭合且必填参数齐全时还原(允许缺 `</invoke>` 和 `</calls>`);还原出的调用
-  从思考里移除,走普通的权限检查与执行。有调用标记但不能还原时,注入一条宿主消息让模型重发,连续
-  `MAX_LEAKED_CALL_RESENDS`(3)次后仍如此,以 `api_error` 和 `malformed_tool_call` 收口。只提到该语法的思考不触发;
-  以 `max_tokens` 截断的一轮仍走续写。
+  从思考或正文里移除,走普通的权限检查与执行。已经流出的 `text_chunk` 不撤回。有残缺的调用时,注入一条宿主消息让模型重发,连续
+  `MAX_LEAKED_CALL_RESENDS`(3)次后仍如此,以 `api_error` 和 `malformed_tool_call` 收口。只提到、引用或讲解该语法的
+  思考和正文不触发;以 `max_tokens` 截断的一轮仍走续写。
 - **续写额度用尽后仍被截断 = 显式未完成**(issue #394):一个 `run` 至多**连续**续写
   `MAX_CONTINUATIONS`(3)次;某轮不再以 max-token 收尾,或带了 tool_use 且参数都完整(模型已恢复)时连续计数
   归零,所以长任务里分散的截断不会累计耗尽额度(`RunResult.continuations` 仍记总数)。额度用尽后,没有 tool_use 的一轮仍以 max-token 终止(Anthropic `max_tokens`、chat

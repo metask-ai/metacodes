@@ -2917,11 +2917,13 @@ JSON, no tool runs and the turn ends with `api_error` and `code`
 `malformed_tool_call`. After a recognized normal stop such arguments are repaired
 and the call runs.
 
-DeepSeek sometimes writes a tool call into its reasoning and sends neither a tool
-call nor text. When the call is complete and names a tool offered in that request,
-it runs like any other call, permission checks included. When it is not, the
-model is asked to send it again; the fourth such reply in a row ends the turn
-with `api_error` and `code` `malformed_tool_call`.
+DeepSeek sometimes writes a tool call into its reasoning or its answer as text and
+sends no real tool call. When the call is complete, ends the reply and names a tool
+offered in that request, it runs like any other call, permission checks included.
+When it is incomplete, the model is asked to send it again; the fourth such reply
+in a row ends the turn with `api_error` and `code` `malformed_tool_call`. An answer
+that shows the syntax in a code block, or goes on after it, is left as it is. Text
+already streamed is not withdrawn, so the raw call can stay on the screen.
 
 A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
