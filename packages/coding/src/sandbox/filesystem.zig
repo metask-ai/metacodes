@@ -385,6 +385,26 @@ pub fn moveRelation(ctx: *const ToolContext, from: []const u8, to: []const u8) a
     return .other_name;
 }
 
+pub fn sameTarget(ctx: *const ToolContext, a: []const u8, b: []const u8) anyerror!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (try moveRelation(ctx, a, b) != .distinct) return true;
+    const allocator = ctx.allocator;
+    const abs_a = try absolutePath(ctx, allocator, a);
+    defer allocator.free(abs_a);
+    const abs_b = try absolutePath(ctx, allocator, b);
+    defer allocator.free(abs_b);
+    const entry_a = try resolvePhysical(allocator, abs_a, false);
+    defer if (entry_a) |entry| allocator.free(entry);
+    const entry_b = try resolvePhysical(allocator, abs_b, false);
+    defer if (entry_b) |entry| allocator.free(entry);
+    if (!std.ascii.eqlIgnoreCase(entry_a orelse abs_a, entry_b orelse abs_b)) return false;
+    const a_z = try allocator.dupeZ(u8, abs_a);
+    defer allocator.free(a_z);
+    const b_z = try allocator.dupeZ(u8, abs_b);
+    defer allocator.free(b_z);
+    return !(pfs.exists(a_z.ptr) and pfs.exists(b_z.ptr));
+}
+
 fn sameOpenedFile(allocator: std.mem.Allocator, a: pfs.Fd, b: pfs.Fd) error{OutOfMemory}!bool {
     if (fileIdentity(a)) |left| if (fileIdentity(b)) |right| {
         return left.volume == right.volume and std.mem.eql(u8, &left.id, &right.id);

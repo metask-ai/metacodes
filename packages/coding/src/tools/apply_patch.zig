@@ -470,7 +470,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         switch (h) {
             .add_file => |af| {
                 const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                if (livePlan(plans.items, abs) != null or isGone(plans.items, abs)) return conflict(ctx, allocator, af.path);
+                if (try livePlan(ctx, plans.items, abs) != null or try isGone(ctx, plans.items, abs)) return conflict(ctx, allocator, af.path);
                 // Add File 撞已存在文件 → 报错(不静默 TRUNC 覆盖,那会把 diff 画成"新建"却毁掉旧文件)。
                 if (statResolved(ctx, arena, abs) != null) {
                     setDetail(ctx, allocator, "apply_patch: cannot add '{s}' (already exists)", .{af.path});
@@ -480,7 +480,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .delete_file => |df| {
                 const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                if (isGone(plans.items, abs)) return conflict(ctx, allocator, df.path);
+                if (try isGone(ctx, plans.items, abs)) return conflict(ctx, allocator, df.path);
                 const old = readFileArena(ctx, arena, abs) catch |err| {
                     if (err == error.NotRegularFile) return err;
                     setDetail(ctx, allocator, "apply_patch: cannot delete '{s}' (not found)", .{df.path});
@@ -490,8 +490,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .update_file => |uf| {
                 const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                if (isGone(plans.items, abs)) return conflict(ctx, allocator, uf.path);
-                const earlier = livePlan(plans.items, abs);
+                if (try isGone(ctx, plans.items, abs)) return conflict(ctx, allocator, uf.path);
+                const earlier = try livePlan(ctx, plans.items, abs);
                 if (earlier != null and uf.move_path != null) return conflict(ctx, allocator, uf.path);
                 const original = if (earlier) |pl| pl.new_content else readFileArena(ctx, arena, abs) catch |err| {
                     if (err == error.NotRegularFile) return err;
@@ -507,7 +507,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                     pl.new_content = new_content;
                 } else if (uf.move_path) |mp| {
                     const dst = try path_mod.normalizeChecked(arena, mp, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                    if (livePlan(plans.items, dst) != null) return conflict(ctx, allocator, mp);
+                    if (try livePlan(ctx, plans.items, dst) != null) return conflict(ctx, allocator, mp);
                     const relation = filesystem.moveRelation(ctx, abs, dst) catch |err| {
                         if (err != error.NotRegularFile) setDetail(ctx, allocator, "apply_patch: cannot tell whether '{s}' and '{s}' are the same file", .{ uf.path, mp });
                         return err;
@@ -585,7 +585,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         return error.PermissionDenied;
     }
     for (plans.items) |pl| if (pl.replaces_unread) {
-        setDetail(ctx, allocator, "apply_patch: cannot move '{s}' to '{s}': the destination already exists and has not been read, so the move would replace a file you have not seen. Read it first if it should be replaced, or move to another name. Nothing was changed.", .{ pl.move_from.?, pl.path });
+        setDetail(ctx, allocator, "apply_patch: cannot move '{s}' to '{s}': the destination already exists and has not been read in full, so the move would replace lines you have not seen. Read all of it first if it should be replaced, or move to another name. Nothing was changed.", .{ pl.move_from.?, pl.path });
         return error.MoveTargetExists;
     };
 
@@ -817,18 +817,18 @@ fn statResolved(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []c
     return read_state.statPath(absolute) catch null;
 }
 
-fn livePlan(plans: []PlannedWrite, path: []const u8) ?*PlannedWrite {
+fn livePlan(ctx: *const ToolContext, plans: []PlannedWrite, path: []const u8) !?*PlannedWrite {
     var found: ?*PlannedWrite = null;
     for (plans) |*pl| {
-        if (pl.kind != .delete and std.mem.eql(u8, pl.path, path)) found = pl;
+        if (pl.kind != .delete and try filesystem.sameTarget(ctx, pl.path, path)) found = pl;
     }
     return found;
 }
 
-fn isGone(plans: []const PlannedWrite, path: []const u8) bool {
+fn isGone(ctx: *const ToolContext, plans: []const PlannedWrite, path: []const u8) !bool {
     for (plans) |pl| {
-        if (pl.kind == .delete and std.mem.eql(u8, pl.path, path)) return true;
-        if (pl.move_from) |from| if (std.mem.eql(u8, from, path)) return true;
+        if (pl.kind == .delete and try filesystem.sameTarget(ctx, pl.path, path)) return true;
+        if (pl.move_from) |from| if (try filesystem.sameTarget(ctx, from, path)) return true;
     }
     return false;
 }
@@ -897,7 +897,7 @@ fn replaceable(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const 
     const now = statResolved(ctx, arena, path) orelse return true;
     const rs = ctx.read_state orelse return false;
     const rec = rs.get(path) orelse return false;
-    return rec.mtime_ns == now.mtime_ns and rec.byte_size == now.size;
+    return rec.seen == .whole and rec.mtime_ns == now.mtime_ns and rec.byte_size == now.size;
 }
 
 fn sourceMode(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ?u32 {
@@ -1981,4 +1981,92 @@ fn expectSessionPatchDenied(ctx: *const ToolContext, patch: []const u8) !void {
     const args = try std.json.Stringify.valueAlloc(testing.allocator, .{ .patch = patch }, .{});
     defer testing.allocator.free(args);
     try testing.expectError(error.PermissionDenied, execute(ctx, args));
+}
+
+fn foldsCase(dir: std.Io.Dir) !bool {
+    try dir.writeFile(testing.io, .{ .sub_path = "CaseProbe", .data = "" });
+    defer dir.deleteFile(testing.io, "CaseProbe") catch {};
+    return if (dir.access(testing.io, "caseprobe", .{})) |_| true else |_| false;
+}
+
+test "execute: sections naming one file in two letter cases on a case-folding volume are treated as one file" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e1.txt", .data = "one\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e2.txt", .data = "two\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d.txt", .data = "dee\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "first\nsecond\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: e1.txt\n*** Move to: out.txt\n@@\n-one\n+ONE\n*** Update File: e2.txt\n*** Move to: OUT.txt\n@@\n-two\n+TWO\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: new.txt\n+first\n*** Add File: NEW.txt\n+second\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: d.txt\n*** Update File: D.txt\n@@\n-dee\n+DEE\n*** End Patch\n",
+    }) |patch| {
+        try testing.expectError(error.PatchSectionsConflict, applyIn(a, root, patch));
+    }
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: a.txt\n@@\n-first\n+FIRST\n*** Update File: A.txt\n@@\n-second\n+SECOND\n*** End Patch\n");
+
+    try expectFileHolds(tmp.dir, "a.txt", "FIRST\nSECOND\n");
+    try expectFileHolds(tmp.dir, "e1.txt", "one\n");
+    try expectFileHolds(tmp.dir, "e2.txt", "two\n");
+    try expectFileHolds(tmp.dir, "d.txt", "dee\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("a.txt d.txt e1.txt e2.txt", names);
+}
+
+test "execute: two files whose names differ only in letter case on a case-sensitive volume stay two files" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.txt", .data = "lower\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "OUT.txt", .data = "upper\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: out.txt\n@@\n-lower\n+LOWER\n*** Update File: OUT.txt\n@@\n-upper\n+UPPER\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "out.txt", "LOWER\n");
+    try expectFileHolds(tmp.dir, "OUT.txt", "UPPER\n");
+}
+
+test "execute: sections updating two hard links of one file apply one after the other" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "h1.txt", .data = "first\nsecond\n" });
+    tmp.dir.hardLink("h1.txt", tmp.dir, "h2.txt", testing.io, .{}) catch return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: h1.txt\n@@\n-first\n+FIRST\n*** Update File: h2.txt\n@@\n-second\n+SECOND\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "h1.txt", "FIRST\nSECOND\n");
+    try expectFileHolds(tmp.dir, "h2.txt", "FIRST\nSECOND\n");
+}
+
+test "execute: a Move to onto a file that was only partly read is refused" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "alpha\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "one\ntwo\nthree\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"b.txt\",\"offset\":1,\"limit\":1}"));
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    try testing.expectError(error.MoveTargetExists, execute(&ctx, args));
+    try expectFileHolds(tmp.dir, "a.txt", "alpha\n");
+    try expectFileHolds(tmp.dir, "b.txt", "one\ntwo\nthree\n");
 }
