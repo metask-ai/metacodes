@@ -708,11 +708,18 @@ fn reobserveFileEffect(slot: *tool_observation.EffectSlot) void {
     }
     @memcpy(path_buf[0..path.len], path);
     path_buf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&path_buf), .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) {
+    const opened = pfs.open(@ptrCast(&path_buf), pfs.nonBlocking(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }), 0);
+    if (opened < 0) {
         slot.effect = .{ .file_mutation_v2 = .{ .mutation = mutation, .reobservation = unavailable } };
         return;
     }
+    const fd = switch (pfs.settleOpened(opened)) {
+        .file => |file| file,
+        .special => {
+            slot.effect = .{ .file_mutation_v2 = .{ .mutation = mutation, .reobservation = unavailable } };
+            return;
+        },
+    };
     defer _ = pfs.close(fd);
     const before = pfs.fileInfo(fd) catch {
         slot.effect = .{ .file_mutation_v2 = .{ .mutation = mutation, .reobservation = unavailable } };
@@ -3143,4 +3150,47 @@ test "journal: reset drops the retained session and its budget" {
     try std.testing.expectEqual(@as(usize, 0), journal.count());
     try std.testing.expectEqual(@as(usize, 0), journal.diff_bytes);
     try std.testing.expect(!journal.truncated);
+}
+
+test "tool observation: every file tool refuses a FIFO at once when the model writes it without reading it first" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    for ([_][]const u8{ "pipe.txt", "pipe.ipynb" }) |name| {
+        const fifo = try std.fs.path.joinZ(allocator, &.{ root, name });
+        defer allocator.free(fifo);
+        try std.testing.expectEqual(@as(c_int, 0), platform.fs.makeFifo(fifo.ptr, 0o600));
+    }
+    const calls = [_]struct { tool: []const u8, args: []const u8 }{
+        .{ .tool = "Write", .args = "{\"file_path\":\"pipe.txt\",\"content\":\"x\"}" },
+        .{ .tool = "Edit", .args = "{\"file_path\":\"pipe.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+        .{ .tool = "NotebookEdit", .args = "{\"notebook_path\":\"pipe.ipynb\",\"cell_id\":\"c1\",\"new_source\":\"x\"}" },
+        .{ .tool = "ApplyPatch", .args = "{\"patch\":\"*** Begin Patch\\n*** Update File: pipe.txt\\n@@\\n-a\\n+b\\n*** End Patch\\n\"}" },
+        .{ .tool = "Read", .args = "{\"file_path\":\"pipe.txt\"}" },
+    };
+    for (calls) |call| {
+        var capture = ObservationCapture{};
+        var ctx = tools_mod.ToolContext.simple(allocator);
+        ctx.cwd_abs = root;
+        ctx.resolve_relative_paths = true;
+        ctx.tool_observer = capture.sink();
+        const result = try executeOne(&ctx, call.tool, call.args, "fifo-call", allocator, .{ .bytes = [_]u8{'0'} ** 12 });
+        defer result.freeFileChanges(allocator);
+        switch (result) {
+            .done => |done| {
+                defer if (done.content) |bytes| allocator.free(bytes);
+                defer if (done.file_refs) |refs| {
+                    for (refs) |*ref| ref.deinit(allocator);
+                    allocator.free(refs);
+                };
+                errdefer std.debug.print("{s}: {s}\n", .{ call.tool, done.content orelse "" });
+                try std.testing.expect(done.is_error);
+                try std.testing.expect(std.mem.indexOf(u8, done.content.?, "is a FIFO, not a regular file") != null);
+            },
+            else => return error.UnexpectedToolResult,
+        }
+    }
 }

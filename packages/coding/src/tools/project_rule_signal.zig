@@ -110,8 +110,12 @@ fn readStableRegularFile(
 ) ![]u8 {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) return error.ProjectExactEditTargetUnavailable;
+    const opened = pfs.open(path_z.ptr, pfs.nonBlocking(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }), 0);
+    if (opened < 0) return error.ProjectExactEditTargetUnavailable;
+    const fd = switch (pfs.settleOpened(opened)) {
+        .file => |file| file,
+        .special => return error.ProjectExactEditTargetUnavailable,
+    };
     defer _ = pfs.close(fd);
     pfs.makeCloseOnExec(fd) catch return error.ProjectExactEditTargetUnavailable;
     const before = pfs.fileInfo(fd) catch
@@ -300,8 +304,12 @@ fn observeExactEditMaterial(
 fn hashRegularFile(allocator: std.mem.Allocator, path: []const u8) ?[64]u8 {
     const path_z = allocator.dupeZ(u8, path) catch return null;
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
-    if (fd < 0) return null;
+    const opened = pfs.open(path_z.ptr, pfs.nonBlocking(.{ .ACCMODE = .RDONLY, .NOFOLLOW = true }), 0);
+    if (opened < 0) return null;
+    const fd = switch (pfs.settleOpened(opened)) {
+        .file => |file| file,
+        .special => return null,
+    };
     defer _ = pfs.close(fd);
     const before = pfs.fileInfo(fd) catch return null;
     if (!before.is_regular or before.link_count != 1 or
@@ -442,4 +450,28 @@ test "effective target: directory still fails closed even inside the root" {
     const input = try std.fmt.bufPrint(&input_buf, "{{\"file_path\":\"{s}\"}}", .{sub});
     const obs = observeFileTarget(&ctx, "Edit", input);
     try std.testing.expectEqual(project_rule_spec.FileTargetState.other_existing, obs.state);
+}
+
+test "observePre on a FIFO a Write or Edit names returns at once without a content hash" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const fifo = try std.fs.path.joinZ(allocator, &.{ root, "pipe.txt" });
+    defer allocator.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var ctx = ToolContext.simple(allocator);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    for ([_][2][]const u8{
+        .{ "Write", "{\"file_path\":\"pipe.txt\",\"content\":\"x\"}" },
+        .{ "Edit", "{\"file_path\":\"pipe.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" },
+    }) |call| {
+        const signal = observePre(&ctx, "d1", call[0], call[1]);
+        try std.testing.expect(signal.file_target_state == .other_existing);
+        try std.testing.expect(signal.exact_edit_material.current_sha256 == null);
+    }
+    try std.testing.expectError(error.ProjectExactEditTargetUnavailable, synthesizeExactEditInput(&ctx, "{\"file_path\":\"pipe.txt\",\"content\":\"x\"}"));
 }

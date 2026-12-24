@@ -469,10 +469,13 @@ pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: OpenedFil
     defer allocator.free(physical);
     const physical_z = try allocator.dupeZ(u8, physical);
     defer allocator.free(physical_z);
-    const fd = pfs.openZ(physical_z, .{ .ACCMODE = .RDONLY }, 0) catch {
+    const fd = switch (pfs.openForReading(physical_z) catch {
         if (pfs.lastErrnoIs(.NOENT)) return refuse(ctx, "editing '{s}' refused: the file it read is no longer at that path.", path);
         if (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM)) return expectSamePhysical(ctx, path, read.physical, physical);
         return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+    }) {
+        .file => |file| file,
+        .special => |kind| return refuseSpecial(ctx, path, kind),
     };
     defer _ = pfs.close(fd);
     if (read.identity) |read_identity| if (fileIdentity(fd)) |target| {

@@ -244,7 +244,10 @@ fn renderRow(w: *std.Io.Writer, s: symbols.Symbol, depth: usize) !void {
 fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const absolute = try filesystem.absolutePath(ctx, allocator, path);
     defer allocator.free(absolute);
-    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+    const fd = switch (pfs.openForReading(absolute) catch return error.FileNotFound) {
+        .file => |file| file,
+        .special => return error.NotRegularFile,
+    };
     defer pfs.close(fd);
     return try common.readAllFromFdCapped(fd, allocator, MAX_SOURCE_BYTES);
 }
