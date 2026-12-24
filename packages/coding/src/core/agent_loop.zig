@@ -2693,7 +2693,7 @@ fn runCounted(
     // RunResult。它只用于报告,不用于封顶。
     const continuations = &counters.continuations;
     // 连续续写计数:防止模型一直撞上限导致无限续写,上限 MAX_CONTINUATIONS 次。
-    // 一旦某轮不再以 max_tokens 收尾,或这轮带了 tool_use(模型已恢复并在行动),
+    // 一旦某轮不再以 max_tokens 收尾(也没有写出残缺的工具调用),或这轮带了 tool_use(模型已恢复并在行动),
     // 就归零。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
     // 第 4 次截断时直接判为 max_tokens_exhausted。
     var continuation_streak: u32 = 0;
@@ -4733,7 +4733,7 @@ const TurnDriver = struct {
         progress_state.observeTurn(visible_model_text_bytes, has_tool_use, util_time.nowNs());
         // 本轮跟着工具调用 → 这段文字是执行过程中的可见说明,不是最终答案。
         if (has_tool_use) output_channel.close(.commentary, assistant_text.items);
-        // 模型这一轮恢复了(没被截断,或带着完整的工具调用往下走)→ 连续截断归零。
+        // 模型这一轮恢复了(没被截断也没写出残缺的调用,或带着完整的工具调用往下走)→ 连续截断和重发计数一起归零。
         if (turn_stop_reason == .max_tokens) {
             if (lastCallWithoutRequiredArguments(last_msg.blocks, gated_tool_defs)) |call_index| try repaired_calls.append(allocator, call_index);
         }
