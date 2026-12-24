@@ -60,7 +60,19 @@ const Chunk = struct {
     change_context: ?[]const u8 = null,
     old_lines: std.ArrayList([]const u8) = .empty,
     new_lines: std.ArrayList([]const u8) = .empty,
+    new_line_old_index: std.ArrayList(?usize) = .empty,
     is_end_of_file: bool = false,
+
+    fn appendContext(self: *Chunk, arena: std.mem.Allocator, line: []const u8) !void {
+        try self.new_line_old_index.append(arena, self.old_lines.items.len);
+        try self.old_lines.append(arena, line);
+        try self.new_lines.append(arena, line);
+    }
+
+    fn appendAdded(self: *Chunk, arena: std.mem.Allocator, line: []const u8) !void {
+        try self.new_line_old_index.append(arena, null);
+        try self.new_lines.append(arena, line);
+    }
 };
 
 const Hunk = union(enum) {
@@ -225,16 +237,12 @@ const Parser = struct {
         if (uf.chunks.items.len == 0) try uf.chunks.append(self.arena, .{});
         const chunk = &uf.chunks.items[uf.chunks.items.len - 1];
         if (line.len == 0) {
-            try chunk.old_lines.append(self.arena, "");
-            try chunk.new_lines.append(self.arena, "");
+            try chunk.appendContext(self.arena, "");
             return;
         }
         switch (line[0]) {
-            ' ' => {
-                try chunk.old_lines.append(self.arena, line[1..]);
-                try chunk.new_lines.append(self.arena, line[1..]);
-            },
-            '+' => try chunk.new_lines.append(self.arena, line[1..]),
+            ' ' => try chunk.appendContext(self.arena, line[1..]),
+            '+' => try chunk.appendAdded(self.arena, line[1..]),
             '-' => try chunk.old_lines.append(self.arena, line[1..]),
             else => return error.UnexpectedLineInUpdateHunk,
         }
@@ -382,7 +390,11 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
             detail.* = std.fmt.allocPrint(arena, "Failed to find expected lines in {s}", .{path}) catch null;
             return error.OldLinesNotFound;
         };
-        try repls.append(arena, .{ .start = idx, .old_len = pattern.len, .new_lines = new_slice, .order = order_ctr });
+        const kept = try arena.alloc([]const u8, new_slice.len);
+        for (new_slice, chunk.new_line_old_index.items[0..new_slice.len], kept) |patch_line, old_index, *line| {
+            line.* = if (old_index) |k| (if (k < pattern.len) lines.items[idx + k] else patch_line) else patch_line;
+        }
+        try repls.append(arena, .{ .start = idx, .old_len = pattern.len, .new_lines = kept, .order = order_ctr });
         order_ctr += 1;
         line_index = idx + pattern.len;
     }
