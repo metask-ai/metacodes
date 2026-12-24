@@ -429,7 +429,10 @@ fn deleteBranch(confinement: GitConfinement, allocator: std.mem.Allocator, repo:
 const testing = std.testing;
 
 fn testGit(dir: []const u8, args: []const []const u8) ![]u8 {
-    return gitEnvOutput(.{}, testing.allocator, dir, &COMMIT_ENV, args, null);
+    const identity = [_][]const u8{ "-c", "user.name=t", "-c", "user.email=t@t" };
+    const with_identity = try std.mem.concat(testing.allocator, []const u8, &.{ &identity, args });
+    defer testing.allocator.free(with_identity);
+    return gitOutput(.{}, testing.allocator, dir, with_identity, null);
 }
 
 fn testWrite(dir: []const u8, name: []const u8, bytes: []const u8) !void {
@@ -519,6 +522,7 @@ test "Worktree: without a sandbox, work that is only in a submodule keeps the wo
         try testClone(sub, lib);
         try testWrite(lib, edited, "work\n");
         try testing.expect(worktree.finalize(null));
+        try testing.expectEqual(true, worktree.cleanup_complete);
         const kept = try std.fmt.allocPrint(gpa, "lib/{s}", .{edited});
         defer gpa.free(kept);
         try testing.expect(try testExists(worktree.path, kept));
