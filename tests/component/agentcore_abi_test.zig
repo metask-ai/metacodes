@@ -36583,6 +36583,23 @@ test "L2 sessions_dir migration: cross-product runtime with different state_dir 
     try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "ArtifactNotFound") != null);
 }
 
+fn namesBesideMigrationLock(arena: std.mem.Allocator, dir_path: []const u8) ![]const []const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, dir_path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(std.testing.io)) |entry| {
+        if (std.mem.eql(u8, entry.name, core.session_migrate.MIGRATION_LOCK_NAME)) continue;
+        try names.append(arena, try arena.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.before);
+    return names.items;
+}
+
 test "L2 saved-session: ABI resume on migration failure keeps transcript, artifact_store, and run_journal unified on legacy dir without splitting, and SessionLocked returns conflict" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
@@ -36665,11 +36682,11 @@ test "L2 saved-session: ABI resume on migration failure keeps transcript, artifa
         try std.testing.expect(!pathExists(canonical_new_dir));
     }
 
-    const mig_lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ shared_sessions_dir, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
-    const mig_lock_fd = pfs.open(mig_lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
-    try std.testing.expect(mig_lock_fd >= 0);
-    defer pfs.close(mig_lock_fd);
-    try pfs.tryLockExclusive(mig_lock_fd);
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, try std.fs.path.join(arena, &.{ shared_sessions_dir, "projects" }));
+    try abiWriteFile(arena, shared_sessions_dir, "projects", "not a directory");
+    const shared_before = try namesBesideMigrationLock(arena, shared_sessions_dir);
+    const legacy_journal = try std.fs.path.join(arena, &.{ legacy_saved_dir, core.tool_observation_journal.FILE_NAME });
+    try std.testing.expect(!pathExists(legacy_journal));
 
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
@@ -36711,6 +36728,15 @@ test "L2 saved-session: ABI resume on migration failure keeps transcript, artifa
         .limited(1024 * 1024),
     );
     try std.testing.expect(std.mem.indexOf(u8, legacy_tr, "resume-under-b3-fallback") != null);
+
+    const journal = try core.tool_observation_journal.validate(legacy_saved_dir, sid);
+    try std.testing.expect(journal.complete);
+    const records = try readSessionFileBytes(arena, legacy_saved_dir, core.tool_observation_journal.FILE_NAME);
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"id\":\"b3_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, records, "\"dispatched_name\":\"ReadArtifact\"") != null);
+
+    try std.testing.expectEqualDeep(shared_before, try namesBesideMigrationLock(arena, shared_sessions_dir));
+    try std.testing.expectEqualStrings("not a directory", try readSessionFileBytes(arena, shared_sessions_dir, "projects"));
 }
 
 fn abiSha256Hex(bytes: []const u8) [64]u8 {
