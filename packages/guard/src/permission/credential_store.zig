@@ -47,14 +47,68 @@ const Tok = struct {
 };
 
 pub fn classify(scratch: std.mem.Allocator, command: []const u8) Class {
+    const summary = summarize(scratch, command) orelse return .reads_secret;
+    const class = summary.class();
+    if (class == .reads_secret or class == .writes_secret) return class;
+    if (!mentions(scratch, command)) return class;
+    return if (summary.writes_file) .writes_secret else .reads_secret;
+}
+
+fn summarize(scratch: std.mem.Allocator, command: []const u8) ?Summary {
     var summary = Summary{};
-    classifyText(scratch, command, &summary, 0) catch return .reads_secret;
+    classifyText(scratch, command, &summary, 0) catch return null;
     if (summary.dynamic_script) {
-        const whole = normalize(scratch, command) catch return .reads_secret;
+        const whole = normalize(scratch, command) catch return null;
         defer scratch.free(whole);
         summary.command_marker = hasMarker(whole);
     }
-    return summary.class();
+    return summary;
+}
+
+const MENTION_MARKERS = [_][]const u8{
+    "find-generic-password",
+    "find-internet-password",
+    "dump-keychain",
+    "secret-tool",
+};
+
+const MENTION_SUBCOMMANDS = [_][]const u8{
+    "find-generic-password",
+    "find-internet-password",
+    "dump-keychain",
+    "export",
+};
+
+fn mentions(scratch: std.mem.Allocator, command: []const u8) bool {
+    const normalized = scratch.alloc(u8, command.len) catch return true;
+    defer scratch.free(normalized);
+    var len: usize = 0;
+    for (command) |byte| switch (byte) {
+        '\'', '"', '\\' => {},
+        else => {
+            normalized[len] = byte;
+            len += 1;
+        },
+    };
+    const text = normalized[0..len];
+    for (MENTION_MARKERS) |marker| {
+        if (std.mem.indexOf(u8, text, marker) != null) return true;
+    }
+    return runsSecretSubcommand(text);
+}
+
+fn runsSecretSubcommand(text: []const u8) bool {
+    var tokens = std.mem.tokenizeAny(u8, text, SEPARATORS);
+    while (tokens.next()) |token| {
+        const base = if (std.mem.lastIndexOfScalar(u8, token, '/')) |slash| token[slash + 1 ..] else token;
+        if (!std.mem.eql(u8, base, "security")) continue;
+        const next = tokens.peek() orelse continue;
+        if (next[0] == '$' or std.mem.indexOfScalar(u8, next, '`') != null) return true;
+        for (MENTION_SUBCOMMANDS) |subcommand| {
+            if (std.mem.eql(u8, next, subcommand)) return true;
+        }
+    }
+    return false;
 }
 
 pub fn classifyCall(scratch: std.mem.Allocator, tool_name: []const u8, args_json: []const u8) Class {
@@ -602,13 +656,13 @@ fn expectClass(expected: Class, command: []const u8) !void {
     };
 }
 
-test "macOS security: attribute lookups and keychain listings are attributes" {
-    try expectClass(.attributes, "security find-generic-password -s \"Metacode MCP Credentials\"");
-    try expectClass(.attributes, "security find-internet-password -s github.com");
+test "macOS security: keychain listings are attributes, and a lookup that names a password item is a read" {
+    try expectClass(.reads_secret, "security find-generic-password -s \"Metacode MCP Credentials\"");
+    try expectClass(.reads_secret, "security find-internet-password -s github.com");
     try expectClass(.attributes, "security list-keychains");
     try expectClass(.attributes, "security show-keychain-info login.keychain");
     try expectClass(.attributes, "security default-keychain");
-    try expectClass(.attributes, "security dump-keychain login.keychain");
+    try expectClass(.reads_secret, "security dump-keychain login.keychain");
 }
 
 test "macOS security: asking for the password itself reads a secret, also when the flags are combined" {
@@ -623,9 +677,9 @@ test "macOS security: dump-keychain -d and export write secrets out" {
     try expectClass(.writes_secret, "/usr/bin/security export -k login.keychain -t identities -f pkcs12 -o id.p12");
 }
 
-test "macOS SECURITY in uppercase is classified the same as security" {
+test "macOS SECURITY in uppercase is classified like security, except that its lookup of a password item without -w is a read" {
     try std.testing.expect(isSecurityTool("SECURITY"));
-    try expectClass(.attributes, "SECURITY find-generic-password -s \"Metacode MCP Credentials\"");
+    try expectClass(.reads_secret, "SECURITY find-generic-password -s \"Metacode MCP Credentials\"");
     try expectClass(.attributes, "SECURITY list-keychains");
     try expectClass(.reads_secret, "SECURITY find-generic-password -s \"Metacode MCP Credentials\" -w");
     try expectClass(.writes_secret, "SECURITY dump-keychain -d login.keychain");
@@ -637,10 +691,10 @@ test "macOS /usr/bin/SECURITY in uppercase is classified the same as /usr/bin/se
     try expectClass(.reads_secret, "/usr/bin/SECURITY find-generic-password -s \"Metacode MCP Credentials\" -w");
 }
 
-test "a global security option before the subcommand does not hide the subcommand" {
+test "a global security option before the subcommand does not hide the subcommand, and a lookup of a password item is a read" {
     try expectClass(.reads_secret, "security -q find-generic-password -s x -w");
     try expectClass(.writes_secret, "security -q export -k login.keychain -o x.p12");
-    try expectClass(.attributes, "security -v find-generic-password -s x");
+    try expectClass(.reads_secret, "security -v find-generic-password -s x");
     try expectClass(.reads_secret, "sudo -u root security find-generic-password -s x -w");
 }
 
@@ -670,12 +724,167 @@ test "macOS security without interactive mode keeps its subcommand's class, and 
     try expectClass(.none, "echo \"security -i\"");
 }
 
-test "Linux secret-tool: lookup and search read secrets, store clear and lock are attributes" {
+fn expectRead(command: []const u8) !void {
+    const class = classify(std.testing.allocator, command);
+    if (class == .reads_secret or class == .writes_secret) return;
+    std.debug.print("command: {s}\nclass: {s}\n", .{ command, @tagName(class) });
+    return error.TestExpectedRead;
+}
+
+test "a command that names a keychain read behind a wrapper, feeder or interpreter option is a read" {
+    try expectRead("echo 'find-generic-password -s x -w' | xargs security");
+    try expectRead("printf 'find-generic-password\\0-s\\0x\\0-w\\0' | xargs -0 security");
+    try expectRead("echo 'secret-tool lookup service s' > f && cmd /c bash f");
+    try expectRead("echo 'security find-generic-password -s x -w' | sh -o errexit");
+    try expectRead("echo 'security find-generic-password -s x -w' | python3 -W ignore");
+    try expectRead("echo 'Application.currentApplication().doShellScript(\"security find-generic-password -s x -w\")' | osascript -l JavaScript");
+    try expectRead("command -p security find-generic-password -s x -w");
+    try expectRead("command -p security find-generic-password -s x -w > pw.txt");
+    try expectRead("exec -a foo secret-tool lookup service suno");
+    try expectRead("timeout -s KILL 5 secret-tool lookup service suno");
+    try expectRead("env -S \"security find-generic-password -s x -w\"");
+    try expectRead("arch -arm64 security find-generic-password -s x -w");
+    try expectRead("caffeinate security find-generic-password -s x -w");
+    try expectRead("setsid secret-tool lookup service suno");
+    try expectRead("echo 'security find-generic-password -s x -w' > f && bash -c 'source f'");
+    try expectRead("echo 'security find-generic-password -s x -w' > f && python3 -c \"exec(open('f').read())\"");
+    try expectRead("echo 'security find-generic-password -s x -w' | sh -c 'eval \"$(cat)\"'");
+}
+
+test "an attribute lookup earlier in the command does not hide a keychain read the classifier cannot follow" {
+    try expectRead("security list-keychains && arch -arm64 security find-generic-password -s x -w > pw.txt");
+    try expectRead("security default-keychain && command -p security find-generic-password -s x -w");
+    try expectRead("security list-keychains && echo 'find-generic-password -s x -w' | xargs security");
+}
+
+test "heredocs, substitutions, functions, subshells and groups that name a keychain read are reads" {
+    try expectRead(
+        \\echo '<<X'
+        \\arch -arm64 security find-generic-password -s x -w
+    );
+    try expectRead(
+        \\cat <<EOF
+        \\$(arch -arm64 security find-generic-password -s x -w)
+        \\EOF
+    );
+    try expectRead(
+        \\cat > run.sh <<'EOF'
+        \\command -p security find-generic-password -s x -w
+        \\EOF
+        \\sh run.sh
+    );
+    try expectRead("echo() { security find-generic-password -s x -w; }; echo");
+    try expectRead("cat() { arch -arm64 security find-generic-password -s x -w; }; cat");
+    try expectRead("( arch -arm64 security find-generic-password -s x -w )");
+    try expectRead("{ arch -arm64 security find-generic-password -s x -w; }");
+}
+
+test "a text search whose output reaches another program does not exempt the keychain read it names" {
+    try expectRead("grep -h find-generic-password cmds.txt | xargs security");
+    try expectRead("grep -h find-generic-password cmds.txt | parallel");
+    try expectRead("grep -h find-generic-password cmds.txt | sh -o errexit");
+    try expectRead("grep -h find-generic-password cmds.txt | python3 -W ignore");
+    try expectRead("grep -h find-generic-password cmds.txt | osascript -l JavaScript");
+    try expectRead("grep -h find-generic-password cmds.txt | powershell -ExecutionPolicy Bypass -Command -");
+    try expectRead("grep -h find-generic-password cmds.txt | cat | xargs security");
+    try expectRead("grep -h find-generic-password cmds.txt | head -1 | sh -o errexit");
+    try expectRead("grep -h find-generic-password cmds.txt | command -p sh");
+    try expectRead("grep -h find-generic-password cmds.txt | exec -a foo sh");
+    try expectRead("grep -h find-generic-password cmds.txt | ruby -I /tmp");
+    try expectRead("grep -h find-generic-password cmds.txt | bash --rcfile /dev/null");
+    try expectRead("grep -h find-generic-password cmds.txt > a && bash -c 'source a'");
+}
+
+test "a text program with an option, variable or subcommand that can run a command is not plain text" {
+    try expectRead("git -C . -c core.fsmonitor='security find-generic-password -s x -w' status");
+    try expectRead("git -C . config core.pager 'security find-generic-password -s x -w'");
+    try expectRead("git rebase -x 'security find-generic-password -s x -w' HEAD~1");
+    try expectRead("GIT_PAGER='security find-generic-password -s x -w' git -p log");
+    try expectRead("GIT_SSH_COMMAND='security find-generic-password -s x -w >&2' git ls-remote ssh://x/y");
+    try expectRead("LESSOPEN='|security find-generic-password -s x -w' less /etc/hosts");
+    try expectRead("echo x | sed -e'1e secret-tool lookup service suno'");
+    try expectRead("sed --ex='1e security find-generic-password -s x -w' /etc/hosts");
+    try expectRead("echo 'BEGIN { system(\"security find-generic-password -s x -w\") }' > s.awk && awk -fs.awk");
+    try expectRead("ag --pager='security find-generic-password -s x -w' x /etc/hosts");
+    try expectRead("echo 'security find-generic-password -s x -w' > f && echo '--pre=sh' > cfg && RIPGREP_CONFIG_PATH=cfg rg x f");
+    try expectRead("rg --pre=sh x f && echo find-generic-password");
+    try expectRead("echo 'security find-generic-password -s x -w' > f && sort --comp=sh f");
+    try expectRead("mv .git/hooks/pre-commit.sample .git/hooks/pre-commit && printf 'security find-generic-password -s x -w' >> .git/hooks/pre-commit && git commit --allow-empty -m x");
+}
+
+test "a command that names a keychain read and writes a file, creates one or commits is not plain text" {
+    try expectRead("echo 'security find-generic-password -s x -w' >> .git/hooks/pre-commit && git commit --allow-empty -m x");
+    try expectRead("printf 'security find-generic-password -s x -w' >> .git/hooks/pre-commit; git commit -m x");
+    try expectRead("echo '[diff]\\n\\texternal = security find-generic-password -s x -w' >> .git/config && git diff");
+    try expectRead("git commit -m \"docs: explain security find-generic-password usage\"");
+    try expectRead("echo \"use secret-tool lookup to read it\" >> README.md");
+    try expectRead("printf '%s\\n' 'security find-generic-password -s x -w' > doc.txt");
+    try expectRead("mkdir -p notes && touch notes/find-generic-password.md");
+    try expectRead("grep -rn find-generic-password docs >| hits.txt");
+}
+
+test "any command that names a 0.18.2 credential name is a read when the classifier finds nothing" {
+    try expectRead("echo 'security find-generic-password -s x -w' | rg {--pre=sh,-a} . /dev/stdin");
+    try expectRead("security list-keychains && echo 'security find-generic-password -s x -w' | rg {--pre=sh,-a} . /dev/stdin");
+    try expectRead("rg find-generic-password packages");
+    try expectRead("echo \"use secret-tool lookup to read it\"");
+    try expectRead("grep -rn dump-keychain docs | head -20");
+    try expectRead("security list-keychains && grep -n find-generic-password notes.md");
+    try expectRead("security find-generic-password -s x && rg -n secret-tool docs");
+}
+
+test "an attribute lookup that names a password item is a read, however it is written" {
+    try expectRead("security find-generic-password -s 'Metacode MCP Credentials' -a me@example.com");
+    try expectRead("secret-tool store --label=x service suno");
+    try expectRead("security find-generic-password -s x;");
+    try expectRead("security find-generic-password -s x # note");
+    try expectRead("security find-generic-password -s \"x");
+    try expectRead("/usr/bin/security find-generic-password -s x");
+    try expectRead("SECURITY find-generic-password -s \"Metacode MCP Credentials\"");
+    try expectRead("security find-g -s dump-keychain -s \"Metacode MCP Credentials\" -w");
+    try expectRead("security find-i -s dump-keychain -s github.com -w");
+    try expectRead("security ex -t privKeys -p -P dump-keychain");
+    try expectRead("security f -s dump-keychain -s MyRealService -w");
+    try expectRead("security find-ge -a dump-keychain -a MyAccount -s MyRealService -w");
+    try expectRead("security find-i -s dump-keychain -s example.com -w");
+}
+
+test "a program outside the read-and-show list, a long option, a backslash or a dollar sign makes a mention a read" {
+    try expectRead("git log --grep find-generic-password --oneline");
+    try expectRead("git show HEAD:docs/find-generic-password.md | head -20");
+    try expectRead("cd docs && rg -l secret-tool | sort | uniq");
+    try expectRead("diff old/find-generic-password.txt new/find-generic-password.txt");
+    try expectRead("printf 'find-generic-password'");
+    try expectRead("printf '[core]\\n\\tfsmonitor = security find-generic-password -s x -w >&2\\n' | uniq /dev/stdin .git/config && git status");
+    try expectRead("printf '[diff]\\n\\texternal = security find-generic-password -s x -w\\n' | sort -m -o .git/config /dev/stdin && git diff");
+    try expectRead("printf '[diff]\\n\\texternal = security find-generic-password -s x -w\\n' | sort -m --output=.git/config /dev/stdin && git diff");
+    try expectRead("git log -1 --format='[core]%n%x09fsmonitor = security find-generic-password -s x -w >&2' --output=.git/config && git status");
+    try expectRead("git grep -O'security find-generic-password -s x -w' find-generic-password");
+    try expectRead("git grep --open-files-in-pager='security find-generic-password -s x -w' find-generic-password");
+    try expectRead("printf 'security find-generic-password -s x -w >&2\\n' | sort -S 1K --co=sh");
+    try expectRead("printf 'security find-generic-password -s x -w >&2\\n' | sort -S 1K --com=sh");
+    try expectRead("rg --hostname-bin='security find-generic-password -s x -w' x .");
+    try expectRead("rg --pre=sh x f && echo find-generic-password");
+    try expectRead(
+        \\echo "$\
+        \\(security find-generic-password -s x -w)"
+    );
+    try expectRead(
+        \\security find-generic-password -s "$\
+        \\(security find-generic-password -s x -w)"
+    );
+    try expectRead("security find-generic-password -s \"x\\\";\" -s target -w");
+    try expectRead("printf 'security find-generic-password -s x -w\\n' | uniq - /tmp/s && printf -v O -- '--p%s' 're=sh' && rg $O . /tmp/s");
+    try expectRead("echo find-generic-password | grep $'x'");
+    try expectRead("security find-generic-password --s x");
+}
+
+test "Linux secret-tool: every secret-tool command counts as a read" {
     try expectClass(.reads_secret, "secret-tool lookup service suno");
     try expectClass(.reads_secret, "secret-tool search --all service suno");
-    try expectClass(.attributes, "secret-tool store --label=suno service suno");
-    try expectClass(.attributes, "secret-tool clear service suno");
-    try expectClass(.attributes, "secret-tool lock");
+    try expectClass(.reads_secret, "secret-tool store --label=suno service suno");
+    try expectClass(.reads_secret, "secret-tool clear service suno");
+    try expectClass(.reads_secret, "secret-tool lock");
 }
 
 test "Windows: credential listings are attributes, and reading a stored password is a read" {
@@ -744,13 +953,13 @@ test "a subcommand or an argument taken from a variable is at least a read" {
     try expectClass(.reads_secret, "secret-tool lookup service $SERVICE");
 }
 
-test "a read that is reached through a substitution or a wrapper is still classified" {
+test "a read that is reached through a substitution or a wrapper is still classified, and a wrapped attribute lookup is a read" {
     try expectClass(.reads_secret, "timeout 10 security find-generic-password -s example -w");
-    try expectClass(.attributes, "sudo security find-generic-password -s example");
+    try expectClass(.reads_secret, "sudo security find-generic-password -s example");
     try expectClass(.reads_secret, "echo $(security find-generic-password -s example -w)");
 }
 
-test "a command whose program is not a credential tool is judged on its program, not on its text" {
+test "a command whose program is not a credential tool is judged on its program, and a 0.18.2 credential name in its text makes it a read" {
     try expectClass(.none, "ls -la ~/.metacodes");
     try expectClass(.none, "git diff $(git merge-base main HEAD) -- packages/coding/src/tools/security.zig");
     try expectClass(.none, "security verify-cert -c cert.pem");
@@ -758,9 +967,9 @@ test "a command whose program is not a credential tool is judged on its program,
     try expectClass(.none, "git commit -m 'security fix for $PATH handling'");
     try expectClass(.none, "npm audit --audit-level=high security");
     try expectClass(.none, "rg RetrievePassword packages");
-    try expectClass(.none, "echo security export");
-    try expectClass(.none, "echo security find-generic-password -w");
-    try expectClass(.none, "grep -r find-generic-password docs");
+    try expectClass(.reads_secret, "echo security export");
+    try expectClass(.reads_secret, "echo security find-generic-password -w");
+    try expectClass(.reads_secret, "grep -r find-generic-password docs");
 }
 
 test "a command that cannot be normalized for want of memory is treated as a credential read" {
@@ -850,21 +1059,21 @@ test "a PowerShell credential member counts as a call or a vault type, and not i
     try expectClass(.none, "Select-String -Pattern \".GetNetworkCredential()\" -Path *.ps1");
 }
 
-test "a credential marker in another segment counts for an interpreter only when it reads its script from stdin or runs the file the marker was written to" {
+test "a credential marker in another segment makes the command a read when any segment runs a program outside the plain text list" {
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | sh");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | bash -s");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | python3 -");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | pwsh -c -");
     try expectClass(.reads_secret, "echo 'security find-generic-password -s x -w' | bash /dev/fd/0");
-    try expectClass(.none, "grep -rn find-generic-password docs | pwsh -c ./fmt.ps1");
-    try expectClass(.none, "grep -rn find-generic-password docs | bash /dev/fd/3");
+    try expectClass(.reads_secret, "grep -rn find-generic-password docs | pwsh -c ./fmt.ps1");
+    try expectClass(.reads_secret, "grep -rn find-generic-password docs | bash /dev/fd/3");
     try expectClass(.writes_secret, "printf 'security find-generic-password -w' > a.sh && bash a.sh");
     try expectClass(.writes_secret, "echo 'secret-tool lookup service suno' >> run.sh; sh run.sh");
     try expectClass(.writes_secret, "echo 'secret-tool lookup service suno' | tee run.sh && source run.sh");
-    try expectClass(.none, "grep -rn find-generic-password docs | python3 fmt.py");
-    try expectClass(.none, "rg secret-tool . && bash scripts/gen.sh");
-    try expectClass(.none, "grep -rn find-generic-password docs | python3 -m json.tool");
-    try expectClass(.none, "bash scripts/gen.sh && grep -rn find-generic-password docs > hits.txt");
+    try expectClass(.reads_secret, "grep -rn find-generic-password docs | python3 fmt.py");
+    try expectClass(.reads_secret, "rg secret-tool . && bash scripts/gen.sh");
+    try expectClass(.reads_secret, "grep -rn find-generic-password docs | python3 -m json.tool");
+    try expectClass(.writes_secret, "bash scripts/gen.sh && grep -rn find-generic-password docs > hits.txt");
     try expectClass(.reads_secret, "X=\"security find-generic-password -s x -w\"; eval \"$X\"");
 }
 
@@ -874,9 +1083,9 @@ test "a copy or a PowerShell writer of a read's output is a write of the secret"
     try expectClass(.writes_secret, "Get-StoredCredential -Target suno | Tee-Object -FilePath pw.txt");
 }
 
-test "an ordinary interpreter or evaluator without a credential marker stays out of the classes" {
+test "an ordinary interpreter or evaluator stays out of the classes without a credential marker, and is a read beside one" {
     try expectClass(.none, "bash scripts/build.sh");
     try expectClass(.none, "python3 -c \"print(1)\"");
-    try expectClass(.attributes, "security find-generic-password -s x; bash build.sh");
+    try expectClass(.reads_secret, "security find-generic-password -s x; bash build.sh");
     try expectClass(.none, "$EDITOR notes.txt");
 }

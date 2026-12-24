@@ -2647,7 +2647,12 @@ brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
 `git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
 part of the command counts for an interpreter only when the interpreter reads
 its script from standard input or runs a script after that part wrote to a
-file.
+file. A command that matches none of these but names a keychain read
+(`find-generic-password`, `find-internet-password`, `dump-keychain`,
+`secret-tool`, or `security` followed by one of those subcommands or by
+`export`) counts as a read, and as a write when it also writes a file. This
+includes attribute lookups such as `security find-generic-password -s x`
+without `-w`.
 
 ### Permission modes the settings disable
 
