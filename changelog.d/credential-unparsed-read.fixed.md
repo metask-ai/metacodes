@@ -1,0 +1,1 @@
+- A Bash command that names a keychain read, such as `find-generic-password` or `secret-tool`, is judged as one: it asks before it runs, and in full access its output is hidden. Looking up the attributes of a password item counts as well.

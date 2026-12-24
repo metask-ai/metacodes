@@ -561,6 +561,23 @@ test "security in interactive mode asks over an allow rule like a credential rea
     for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&bare, "Bash", args));
 }
 
+test "a keychain read behind a program the classifier does not follow asks over an allow rule, and so does a text search for it" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\"]}}");
+    defer ms.deinit();
+
+    const hidden = "{\"command\":\"arch -arm64 security find-generic-password -s x -w\"}";
+    const search = "{\"command\":\"rg find-generic-password docs\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto }) |mode| {
+        const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", hidden));
+        try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", search));
+    }
+    const full = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.allow, check(&full, "Bash", hidden));
+    try std.testing.expectEqual(Decision.ask, check(&full, "Bash", "{\"command\":\"arch -arm64 security find-generic-password -s x -w > pw.txt\"}"));
+}
+
 test "a dynamic source, eval or inline script that names no credential store is judged like any other Bash call" {
     const alloc = std.testing.allocator;
     var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\",\"Monitor\"]}}");
@@ -603,7 +620,7 @@ test "the credential classes decide by mode: reads ask unless full access, write
     const table = [_]struct { mode: @import("mode.zig").Mode, expect: Expect }{
         .{ .mode = .default, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
         .{ .mode = .accept_edits, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
-        .{ .mode = .auto, .expect = .{ .attributes = .allow, .reads = .ask, .writes = .ask } },
+        .{ .mode = .auto, .expect = .{ .attributes = .ask, .reads = .ask, .writes = .ask } },
         .{ .mode = .bypass_permissions, .expect = .{ .attributes = .allow, .reads = .allow, .writes = .ask } },
         .{ .mode = .dont_ask, .expect = .{ .attributes = .deny, .reads = .deny, .writes = .ask } },
     };
@@ -958,6 +975,13 @@ test "bypassPermissions keeps settings deny and ask, protected paths and the cre
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w > pw.txt\"}"));
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
+}
+
+test "a Bash command with a line continuation is not auto-allowed as read-only" {
+    const ctx = Context{ .mode = .default, .path_check_allocator = std.testing.allocator };
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"rg -n x src\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"rg -n x \\\\\\n src\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"echo \\\"$\\\\\\n(id)\\\"\"}"));
 }
 
 test "default mode: read allow, write/exec ask" {
