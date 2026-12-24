@@ -160,10 +160,17 @@ test "an output file goes along each time a program hands over to the next one, 
     try std.testing.expect(fd >= 0);
     defer pfs.close(fd);
     const argv = [_:null]?[*:0]const u8{ PROBE, "relay", dir, "2", null };
-    for (0..2) |_| process.reapBlocking(try process.spawnToFiles(&argv, fd, fd, null));
-    const written = try tmp.dir.readFileAlloc(std.testing.io, "output.log", arena, .limited(4096));
-    for ([_][]const u8{ "relay 2\n", "relay 1\n", "relay 0\n" }) |line| {
-        errdefer std.debug.print("{s}\n", .{written});
-        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, line));
+    for (0..2) |_| {
+        const launched = try process.spawnToFiles(&argv, fd, fd, null);
+        defer process.reapBlocking(launched);
+        var polls: usize = 0;
+        while (process.reapNonblock(launched) == .running and polls < READY_POLLS) : (polls += 1) platform.sync.sleepMs(POLL_MS);
     }
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "output.log", arena, .limited(4096));
+    errdefer std.debug.print("{s}\n", .{written});
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, written, "\r\n"), '\n');
+    for ([_][]const u8{ "relay 2", "relay 1", "relay 0" } ** 2) |expected| {
+        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, lines.next() orelse "", "\r"));
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
 }

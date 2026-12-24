@@ -3633,7 +3633,9 @@ test "a file handed to a child as its output is written each time, also when the
     const as_output: []const ?[*:0]const u8 = if (is_windows) &.{ "cmd.exe", "/c", "echo standard output", null } else &.{ "/bin/sh", "-c", "echo standard output", null };
     const as_errors: []const ?[*:0]const u8 = if (is_windows) &.{ "cmd.exe", "/c", "echo standard error 1>&2", null } else &.{ "/bin/sh", "-c", "echo standard error 1>&2", null };
     for (0..2) |_| {
-        reapBlocking(try spawnToFiles(as_output, fd, fd, null));
+        const writer = try spawnToFiles(as_output, fd, fd, null);
+        while (reapNonblock(writer) == .running) psync.sleepMs(5);
+        if (is_windows) reapBlocking(writer);
         var child = try spawnPipesWith(as_errors, .{ .inherit_env = true, .stderr_fd = fd });
         child.closeStdin();
         while (child.tryWait() == .running) psync.sleepMs(5);
