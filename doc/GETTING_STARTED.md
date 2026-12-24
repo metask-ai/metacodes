@@ -373,7 +373,11 @@ on Windows (falling back to bare `metacodes --resume` when a title cannot be
 safely quoted for all Windows shells); inside the TUI, `/resume` lists this
 directory's sessions. A session archived in MetaWork is not listed there and
 `--resume` does not find it; metacodes cannot unarchive it, so unarchive it in
-MetaWork to continue it here. To continue a conversation started in Claude Code, Codex, WorkBuddy
+MetaWork to continue it here. A session that is open in another terminal or
+application opens read-only and follows what happens there; press `c` to
+continue it here once the other side is idle, or type `/release` to let go of
+the one you have open ([API reference](API.md)). To continue a conversation
+started in Claude Code, Codex, WorkBuddy
 or DeepSeek Harness, run `metacodes import <claude-code|codex|workbuddy|dsh>
 <session-file>` in the project directory and resume the session title it prints;
 `metacodes import --help` lists where each agent keeps its sessions.

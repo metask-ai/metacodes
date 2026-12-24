@@ -229,6 +229,56 @@ fn mouse_selection_is_off_under_gnu_screen_and_the_env_switch() {
 }
 
 #[test]
+fn focus_is_asked_for_only_where_it_is_known_to_work() {
+    for (pairs, expected) in [
+        (
+            vec![("TERM", "xterm-256color"), ("TERM_PROGRAM", "iTerm.app")],
+            true,
+        ),
+        (
+            vec![("TERM", "xterm-256color"), ("TERM_PROGRAM", "vscode")],
+            true,
+        ),
+        (vec![("TERM", "xterm-kitty")], true),
+        (
+            vec![("TERM", "tmux-256color"), ("TMUX", "/tmp/s,1,0")],
+            true,
+        ),
+        (
+            vec![
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/s,1,0"),
+                ("TERM_PROGRAM", "Apple_Terminal"),
+            ],
+            true,
+        ),
+        (vec![("TERM", "xterm-256color")], false),
+        (
+            vec![
+                ("TERM", "xterm-256color"),
+                ("TERM_PROGRAM", "Apple_Terminal"),
+            ],
+            false,
+        ),
+        (vec![("TERM", "screen"), ("STY", "1.pts")], false),
+        (
+            vec![
+                ("TERM", "xterm-256color"),
+                ("STY", "1.pts"),
+                ("TERM_PROGRAM", "iTerm.app"),
+            ],
+            false,
+        ),
+        (vec![("TERM", "tmux-256color")], false),
+    ] {
+        assert_eq!(env_of(&pairs).reports_focus(), expected, "{pairs:?}");
+    }
+    let mut windows = env_of(&[("TERM_PROGRAM", "vscode")]);
+    windows.windows = true;
+    assert!(!windows.reports_focus());
+}
+
+#[test]
 fn the_mouse_is_reported_on_windows_too_unless_the_env_switch_is_set() {
     let windows = |pairs: &[(&str, &str)]| {
         let mut env = env_of(pairs);
@@ -1102,16 +1152,16 @@ fn a_sign_in_address_wider_than_the_screen_is_shown_whole_and_copies_as_one_line
 fn a_resize_takes_the_window_size_not_the_size_the_event_reports() {
     use crossterm::event::Event as Ce;
     use metacodes_tui::app::run::translate;
-    let window = translate(Ce::Resize(121, 9001), || Ok((120, 30)));
+    let window = translate(Ce::Resize(121, 9001), false, || Ok((120, 30)));
     assert!(matches!(window, Some(Event::Resize(120, 30))), "{window:?}");
-    let unknown = translate(Ce::Resize(81, 25), || {
+    let unknown = translate(Ce::Resize(81, 25), false, || {
         Err(std::io::Error::other("no console"))
     });
     assert!(
         matches!(unknown, Some(Event::Resize(81, 25))),
         "{unknown:?}"
     );
-    let empty = translate(Ce::Resize(81, 25), || Ok((0, 0)));
+    let empty = translate(Ce::Resize(81, 25), false, || Ok((0, 0)));
     assert!(matches!(empty, Some(Event::Resize(81, 25))), "{empty:?}");
 }
 
@@ -1766,13 +1816,13 @@ fn the_erase_character_comes_from_stdin_then_the_controlling_terminal() {
 fn the_rescue_bytes_give_the_title_back_only_when_titles_are_on() {
     let restore = metacodes_tui::term::title::RESTORE;
     for (mouse, kitty) in [(false, false), (true, true)] {
-        let with = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, true);
-        let without = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, false);
+        let with = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, true, false);
+        let without = metacodes_tui::term::undo::rescue_bytes(mouse, kitty, false, false);
         let modes = metacodes_tui::term::undo::sequence(mouse, kitty);
         assert_eq!(with, format!("{modes}{restore}"));
         assert_eq!(without, modes);
     }
-    assert!(metacodes_tui::term::undo::rescue_bytes(true, true, true).len() <= 128);
+    assert!(metacodes_tui::term::undo::rescue_bytes(true, true, true, true).len() <= 128);
 }
 
 #[cfg(unix)]
