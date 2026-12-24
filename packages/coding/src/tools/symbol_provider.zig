@@ -128,7 +128,7 @@ pub fn extractSymbols(ctx: *const ToolContext, gpa: std.mem.Allocator, file: []c
         .available => {},
     }
     var abuf: [std.fs.max_path_bytes]u8 = undefined;
-    const ap = lsp_diag.absPath(file, &abuf) orelse
+    const ap = lsp_diag.absPath(ctx, file, &abuf) orelse
         return .{ .unavailable = .{ .reason = .path_unresolved } };
 
     var fetched = svc.fetchSymbols(gpa, ap, source);

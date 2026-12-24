@@ -82,6 +82,7 @@ comptime {
     _ = @import("component/config_diagnostics_test.zig");
     _ = @import("component/workspace_root_refresh_test.zig");
     _ = @import("component/worktree_root_test.zig");
+    _ = @import("component/teammate_worktree_permission_test.zig");
     _ = @import("component/kg_state_test.zig");
     _ = @import("component/jev_default_test.zig");
     _ = @import("component/update_test.zig");

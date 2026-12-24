@@ -4083,6 +4083,7 @@ test "a copied session gets the images it refers to, counts them apart, and keep
     const missing: ToolResultDigest = ("0" ** 64).*;
     try std.Io.Dir.cwd().deleteFile(std.testing.io, try std.fmt.allocPrint(a, "{s}/tool-results/sha256/{s}.blob", .{ rig.dir, &damaged }));
     try testWriteFile(a, try std.fmt.allocPrint(a, "{s}/tool-results/sha256", .{rig.dir}), try std.fmt.allocPrint(a, "{s}.blob", .{&damaged}), "changed");
+    const decoy_path = try std.json.Stringify.valueAlloc(a, try std.fmt.allocPrint(a, "{s}/tool-results/sha256/{s}.blob", .{ rig.dir, &decoy }), .{});
     var lines: std.Io.Writer.Allocating = .init(a);
     const named = struct {
         fn id(arena: std.mem.Allocator, digest: *const ToolResultDigest) ![]const u8 {
@@ -4098,7 +4099,7 @@ test "a copied session gets the images it refers to, counts them apart, and keep
         try imageLine(a, .text, "[gone]", try named(a, &missing), ""),
         try imageLine(a, .text, "[damaged]", try named(a, &damaged), ""),
         try imageLine(a, .text, "[bad id]", "sha256:ABC", ""),
-        try std.fmt.allocPrint(a, "{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":\"[not an object]\",\"image_ref\":\"{s}/tool-results/sha256/{s}.blob\"}}]}}\n", .{ rig.dir, &decoy }),
+        try std.fmt.allocPrint(a, "{{\"role\":\"user\",\"blocks\":[{{\"type\":\"text\",\"text\":\"[not an object]\",\"image_ref\":{s}}}]}}\n", .{decoy_path}),
     }) |line| try lines.writer.writeAll(line);
     try rig.save(&.{both}, lines.written());
     const before = try rig.fingerprint();

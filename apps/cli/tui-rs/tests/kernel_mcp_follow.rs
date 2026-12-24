@@ -37,9 +37,10 @@ fn a_server_added_to_the_configuration_between_replies_reaches_the_next_reply() 
         assert!(!provider.bodies()[0].to_string().contains("ping_late_7q"));
         let script = sandbox.dir.path().join("late-server.sh");
         std::fs::write(&script, SERVER).unwrap();
+        let (command, args) = kernel_support::sh_command(&[script.display().to_string()]);
         let config = serde_json::json!({"mcpServers": {"late": {
-            "command": "/bin/sh",
-            "args": [script.display().to_string()],
+            "command": command,
+            "args": args,
         }}});
         std::fs::write(sandbox.state.join("config.json"), config.to_string()).unwrap();
         kernel.run_input("again").expect("run");

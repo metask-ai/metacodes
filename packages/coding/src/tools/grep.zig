@@ -73,7 +73,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
     });
     defer allocator.free(path);
     if (artifact_id == null and !filesystem.enabled(ctx)) {
-        _ = read_state.statPath(path) catch {
+        _ = filesystem.statPath(ctx, path) catch {
             common.setErrorDetail(ctx.error_detail, allocator, "path not found: '{s}' (用绝对路径或 ~/...?)", .{path});
             return error.PathNotFound;
         };
@@ -127,7 +127,7 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
             ctx.spawn_tick_fn,
             artifact_store.MAX_ARTIFACT_BYTES,
             STDERR_CAPTURE_BYTES,
-            null,
+            filesystem.spawnCwd(ctx),
         );
         spawned_valid = true;
         const parse_error = spawned.exit_code == 2 and
@@ -426,7 +426,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     });
     defer allocator.free(path);
     // 存在性检查:rg 的 --no-messages 会把"路径不存在"静默成空结果。这里先拦,给模型明确错误。
-    if (!filesystem.enabled(ctx)) _ = read_state.statPath(path) catch {
+    if (!filesystem.enabled(ctx)) _ = filesystem.statPath(ctx, path) catch {
         common.setErrorDetail(ctx.error_detail, allocator, "path not found: '{s}' (用绝对路径或 ~/...?)", .{path});
         return error.PathNotFound;
     };
@@ -487,7 +487,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             0,
             ctx.spawn_tick_fn,
             common.MAX_SPAWN_CAPTURE_BYTES,
-            null,
+            filesystem.spawnCwd(ctx),
         );
         const parse_error = spawned.exit_code == 2 and
             std.mem.indexOf(u8, spawned.stderr, "regex parse error") != null;

@@ -6473,6 +6473,8 @@ test "a delete that is refused or fails leaves no marker, and one whose marker c
     try rig.init(.{ T.first, T.plain }, .{ T.first, T.plain });
     defer rig.deinit();
     const shared: StateRoot = .{ .path = rig.shared_root };
+    var step: []const u8 = "the session is open";
+    errdefer std.debug.print("failed at: {s}\n", .{step});
     {
         var held = try session_lock.SessionLock.acquire(rig.shared);
         defer held.release();
@@ -6493,6 +6495,7 @@ test "a delete that is refused or fails leaves no marker, and one whose marker c
             path_len = tombstone.len;
         }
     };
+    step = "the rename is refused";
     testing_hooks.before_rename = Occupier.occupy;
     defer testing_hooks.before_rename = null;
     try std.testing.expectError(error.DeleteFailed, deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid));
@@ -6502,6 +6505,7 @@ test "a delete that is refused or fails leaves no marker, and one whose marker c
     testing_hooks.before_rename = null;
     try std.testing.expect(!isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
 
+    step = "there is no room for the marker";
     testing_hooks.marker_room = .nothing;
     defer testing_hooks.marker_room = .record;
     try std.testing.expectError(error.NoSpace, deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid));
@@ -6509,13 +6513,17 @@ test "a delete that is refused or fails leaves no marker, and one whose marker c
     try std.testing.expect(hasTranscriptFile(rig.shared) and !isSessionDeleted(rig.shared_root, rig.sid.asSlice()));
     testing_hooks.marker_room = .record;
 
+    step = "a file is put where the markers go";
     const in_the_way = try std.fmt.allocPrintSentinel(a, "{s}/" ++ DELETED_MARKERS_DIR, .{rig.shared_root}, 0);
     defer a.free(in_the_way);
     try std.Io.Dir.cwd().deleteTree(std.testing.io, in_the_way);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = in_the_way, .data = "" });
+    step = "a file is where the markers go";
     try std.testing.expectError(error.DeleteFailed, deleteSessionEverywhere(a, shared, null, T.cwd, rig.sid));
+    step = "a file is where the markers go, the callers are refused";
     try rig.expectRefused(error.DeleteFailed);
     try std.testing.expect(hasTranscriptFile(rig.shared));
+    step = "the way is clear again";
     try std.Io.Dir.cwd().deleteFile(std.testing.io, in_the_way);
     try rig.expectDeleted();
 }

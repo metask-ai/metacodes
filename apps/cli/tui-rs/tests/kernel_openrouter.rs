@@ -75,6 +75,10 @@ fn openrouter_models(kernel: &mut RealKernel) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1780: the kernel reads METACODES_OPENROUTER_URL from the CRT copy of the environment"
+)]
 fn a_fetched_listing_is_kept_where_the_kernel_reads_it_and_model_lists_it() {
     if std::process::Command::new(listing::CURL)
         .arg("--version")

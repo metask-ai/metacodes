@@ -158,6 +158,7 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_DIRECTORY: u32 = 267;
 
 fn windowsOflag(flags: WindowsO) c_int {
     var o: c_int = _O_BINARY;
@@ -958,6 +959,48 @@ const HandleNames = struct {
         return std.mem.span(plain);
     }
 };
+
+pub fn fdFinalPath(fd: Fd, out: []u8) ?[]const u8 {
+    switch (builtin.os.tag) {
+        .windows => {
+            const raw = _get_osfhandle(fd);
+            if (raw == -1) return null;
+            return firstVolumeSpelling(HandleNames{ .handle = @ptrFromInt(@as(usize, @bitCast(raw))) }, out);
+        },
+        .macos, .ios, .tvos, .watchos, .visionos => {
+            if (out.len < 1024) return null;
+            if (std.c.fcntl(fd, std.c.F.GETPATH, out.ptr) == -1) return null;
+            return std.mem.sliceTo(out, 0);
+        },
+        .linux => {
+            var link_buf: [32]u8 = undefined;
+            const link = std.fmt.bufPrintZ(&link_buf, "/proc/self/fd/{d}", .{fd}) catch return null;
+            const count = std.c.readlink(link.ptr, out.ptr, out.len);
+            if (count <= 0 or @as(usize, @intCast(count)) >= out.len) return null;
+            return out[0..@intCast(count)];
+        },
+        else => return null,
+    }
+}
+
+test "fdFinalPath names the physical file an open descriptor refers to" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "opened.txt", .data = "x" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "opened.txt" });
+    defer std.testing.allocator.free(path);
+    const fd = try openZ(path, .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    const expected_buf = try std.testing.allocator.alloc(u8, std.fs.max_path_bytes);
+    defer std.testing.allocator.free(expected_buf);
+    const expected = finalPathAnyVolume(path.ptr, expected_buf) orelse return error.SkipZigTest;
+    const got_buf = try std.testing.allocator.alloc(u8, std.fs.max_path_bytes);
+    defer std.testing.allocator.free(got_buf);
+    const got = fdFinalPath(fd, got_buf) orelse return error.SkipZigTest;
+    try std.testing.expectEqualStrings(expected, got);
+}
 
 pub fn finalPathAnyVolume(file_name: [*:0]const u8, resolved_name: []u8) ?[]const u8 {
     if (is_windows) {
@@ -2280,7 +2323,7 @@ pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {
         const handle = FindFirstFileW(wide.ptr, &data);
         if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
             const code = GetLastError();
-            return if (code == 2 or code == 3) error.NotFound else error.Unavailable;
+            return if (code == 2 or code == 3 or code == ERROR_DIRECTORY) error.NotFound else error.Unavailable;
         }
         _ = FindClose(handle);
         const is_link = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 and
@@ -2390,6 +2433,22 @@ test "statNoFollow sees a rewrite and does not follow a symlink" {
         defer allocator.free(link);
         if (std.c.symlink(file.ptr, link.ptr) != 0) return error.SymlinkFailed;
         try std.testing.expectEqual(PathStat.Kind.symlink, (try statNoFollow(link.ptr)).kind);
+    }
+}
+
+test "nothing is found below a regular file, whichever stat looks" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = "one" });
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    for ([_][]const u8{ "file/below", "file/below/deeper" }) |below| {
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, below }, 0);
+        defer allocator.free(path);
+        errdefer std.debug.print("path below a file: {s}\n", .{below});
+        try std.testing.expectError(error.NotFound, statNoFollow(path.ptr));
+        try std.testing.expectError(error.NotFound, statNoFollowByHandle(path.ptr));
     }
 }
 

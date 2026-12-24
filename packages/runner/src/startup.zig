@@ -1454,15 +1454,7 @@ pub const TeammateHost = struct {
     }
 
     fn enterWorktree(ctx: *anyopaque, cwd_abs: ?[]u8, project_dir: ?[]u8) void {
-        const self = of(ctx);
-        if (cwd_abs) |new_cwd| {
-            if (self.app.cwd_abs) |old| self.gpa.free(old);
-            self.app.cwd_abs = new_cwd;
-        }
-        if (project_dir) |new_root| {
-            if (self.app.project_dir) |old| self.gpa.free(old);
-            self.app.project_dir = new_root;
-        }
+        of(ctx).app.enterTeammateWorktree(cwd_abs, project_dir);
     }
 
     fn stateRoot(ctx: *anyopaque) []const u8 {
