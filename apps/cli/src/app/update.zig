@@ -1000,8 +1000,8 @@ test "update writeInstallerNotices forwards only warning lines and the recovery 
 
     var recovery: std.Io.Writer.Allocating = .init(testing.allocator);
     defer recovery.deinit();
-    writeInstallerNotices(&recovery.writer, "recovered sign-in from /p/state (left in place)\n  recovered auth.json\nmoved nothing\ncould not recover your sign-in, settings and sessions from /p/state: /p/state (AccessDenied); it is tried again next time\n");
-    try testing.expectEqualStrings("recovered sign-in from /p/state (left in place)\ncould not recover your sign-in, settings and sessions from /p/state: /p/state (AccessDenied); it is tried again next time\n", recovery.written());
+    writeInstallerNotices(&recovery.writer, "recovered settings from /p/state (left in place)\n  recovered config.json\nmoved nothing\ncould not recover your sign-in, settings and sessions from /p/state: /p/state (AccessDenied); it is tried again next time\nthe earlier sign-in and keys stay in /p/state (auth.json): sign in again, or copy them into /h/.metacodes if you need them\n");
+    try testing.expectEqualStrings("recovered settings from /p/state (left in place)\ncould not recover your sign-in, settings and sessions from /p/state: /p/state (AccessDenied); it is tried again next time\nthe earlier sign-in and keys stay in /p/state (auth.json): sign in again, or copy them into /h/.metacodes if you need them\n", recovery.written());
 }
 
 test "update removeOldExecutables removes renamed product executables only" {
