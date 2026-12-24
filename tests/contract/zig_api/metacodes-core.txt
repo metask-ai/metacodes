@@ -5917,6 +5917,7 @@ metacodes-core.context_blocks.Diagnostic.issue: Issue
 metacodes-core.context_blocks.Diagnostic.format: fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
 metacodes-core.context_blocks.validate: fn validate(blocks: []const Block, limits: Limits) ?Diagnostic
 metacodes-core.context_blocks.isRendered: fn isRendered(text: []const u8) bool
+metacodes-core.context_blocks.leadsRun: fn leadsRun(m: message.Message, block_index: usize) bool
 metacodes-core.context_blocks.isRenderedPrefix: fn isRenderedPrefix(text: []const u8) bool
 metacodes-core.context_blocks.render: fn render(allocator: std.mem.Allocator, blocks: []const Block) !?[]u8
 metacodes-core.time_context: file

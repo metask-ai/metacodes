@@ -4418,9 +4418,14 @@ are removed.
 
 `limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
 `participant` or `host`; a `text` block's `host_injected` is true for text the
-Host or the harness added (a `host` message, or the progress, delivery and
-test-integrity notes older records carry without `origin`), which a viewer
-hides. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
+Host or the harness added (a `host` message, the context a Run started with,
+today's date included, or the progress, delivery and test-integrity notes older
+records carry without `origin`), which a viewer hides. A Run's context is the
+first block of a `participant` message whose own input follows it, in the exact
+form the runtime writes. The same text typed by the user is not marked when it
+is the whole input or comes after the Run's context. The saved record does not
+tell the two apart when it is the first of several `parts` of a Run that had no
+context of its own; it is then marked. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
 string), `tool_result` (`tool_use_id`, `content`, `is_error`), `thinking`,
 `image` (`media_type`, base64 `data`) and `reasoning_item` (`model` only; the
 item stays opaque). Messages before `compact_boundary` were summarized into
