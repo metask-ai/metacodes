@@ -890,6 +890,146 @@ print(json.dumps({"child": status}), flush=True)
                 session.close()
                 self.assertFalse(session._handle)
 
+    def test_handoff_calls_on_another_thread_return_before_close_destroys(self) -> None:
+        self.assertEqual(self.handoff_racing_close("session"), ["handoff", "session.destroy", "runtime.destroy"])
+        self.assertEqual(self.handoff_racing_close("runtime"), ["session.destroy", "request_handoff", "runtime.destroy"])
+
+    def handoff_racing_close(self, owner: str) -> list:
+        entered = threading.Event()
+        go = threading.Event()
+        closing = threading.Event()
+        order = []
+        answers = []
+
+        def held(name, real, handle_owner):
+            def call(*args):
+                entered.set()
+                go.wait(30)
+                if handle_owner + ".destroy" in order:
+                    order.append(name + " after destroy")
+                    return _native.STATUS_INVALID_STATE
+                status = real(*args)
+                order.append(name)
+                return status
+            return call
+
+        def destroying(name, real):
+            def destroy(*args):
+                order.append(name)
+                if name.startswith(owner):
+                    closing.set()
+                    if not go.is_set():
+                        go.wait(30)
+                        return _native.STATUS_BUSY
+                return real(*args)
+            return destroy
+
+        class Watched(threading.Condition):
+            def wait(self, timeout=None):
+                closing.set()
+                return super().wait(timeout)
+
+        with MockProvider([]) as provider:
+            runtime = metacodes.Runtime(tools=())
+            session = self.session(runtime, provider)
+            library = runtime._lib
+            api = library.api
+            probe = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+            probe.api.session.contents = mock.Mock(wraps=api.session.contents, destroy=destroying("session.destroy", api.session.contents.destroy))
+            probe.api.runtime.contents = mock.Mock(wraps=api.runtime.contents, destroy=destroying("runtime.destroy", api.runtime.contents.destroy))
+            request = {"cwd": str(self.root), "session_id": "11111111-1111-4111-8111-111111111111", "action": "request"}
+            if owner == "session":
+                target, call = session, lambda: session.handoff({"action": "poll"})
+                probe.api.session_control.contents = mock.Mock(
+                    wraps=api.session_control.contents, handoff=held("handoff", api.session_control.contents.handoff, owner),
+                )
+            else:
+                target, call = runtime, lambda: runtime.request_handoff(request)
+                probe.api.transcript.contents = mock.Mock(
+                    wraps=api.transcript.contents, request_handoff=held("request_handoff", api.transcript.contents.request_handoff, owner),
+                )
+
+            def ask():
+                try:
+                    answers.append(call())
+                except RuntimeError as error:
+                    answers.append(error)
+
+            with mock.patch.object(_native, "optional_slot", getattr):
+                runtime._lib = session._lib = probe
+                if hasattr(target, "_handle_lock"):
+                    target._handle_idle = Watched(target._handle_lock)
+                caller = threading.Thread(target=ask)
+                caller.start()
+                self.assertTrue(entered.wait(30))
+                closer = threading.Thread(target=runtime.close, daemon=True)
+                closer.start()
+                self.assertTrue(closing.wait(30))
+                with self.assertRaisesRegex(RuntimeError, "is closing"):
+                    call()
+                go.set()
+                caller.join(30)
+                closer.join(30)
+                self.assertFalse(closer.is_alive())
+            self.assertEqual(len(answers), 1)
+            self.assertFalse(runtime._handle)
+        return order
+
+    def test_runtime_close_restores_the_runtime_when_a_call_outlasts_the_timeout(self) -> None:
+        entered = threading.Event()
+        go = threading.Event()
+        runtime = metacodes.Runtime(tools=())
+        library = runtime._lib
+        table = library.api.transcript.contents
+        caller = threading.Thread(target=lambda: runtime.list_sessions({"cwd": str(self.root)}))
+
+        def list_sessions(*args):
+            if threading.current_thread() is caller:
+                entered.set()
+                go.wait(30)
+            return table.list_sessions(*args)
+
+        runtime._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+        runtime._lib.api.transcript.contents = mock.Mock(wraps=table, list_sessions=list_sessions)
+        caller.start()
+        self.assertTrue(entered.wait(30))
+        with self.assertRaisesRegex(TimeoutError, "the Runtime stays open"):
+            runtime.close(timeout=0.2)
+        runtime.list_sessions({"cwd": str(self.root)})
+        with runtime._borrow_handle(), self.assertRaisesRegex(RuntimeError, "inside another call"):
+            runtime.close()
+        go.set()
+        caller.join(30)
+        runtime.close()
+        self.assertFalse(runtime._handle)
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_an_interrupt_during_destroy_does_not_destroy_the_session_twice(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
+import os, signal, time
+answer = metacodes.Runtime._close_host_calls
+
+def interrupt_then_answer(*args):
+    def later():
+        time.sleep(1)
+        os.kill(os.getpid(), signal.SIGINT)
+        answer(*args)
+    threading.Thread(target=later).start()
+
+metacodes.Runtime._close_host_calls = interrupt_then_answer
+interrupted = False
+try:
+    session.close()
+except KeyboardInterrupt:
+    interrupted = True
+print(json.dumps({"interrupted": interrupted, "open": bool(session._handle)}), flush=True)
+if session._handle:
+    os._exit(0)
+runtime.close()
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"interrupted": True, "open": False})
+
     def test_submit_and_abort_on_another_thread_return_before_close_destroys(self) -> None:
         for operation in ("submit", "abort"):
             with self.subTest(operation=operation):

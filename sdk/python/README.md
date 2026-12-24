@@ -36,7 +36,7 @@ such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 33.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 38.
 
 `model_capabilities=` states what you know about your models, one entry per
 model name (matched ignoring case): `image_input` (`True` or `False`), and
@@ -181,10 +181,16 @@ not pass it to `on_event`. A handler or the Session's `on_event` listener may
 call back into the Session meanwhile. While `close()` waits for calls made from
 other threads and while AgentCore destroys the Session, which comes after any
 active run has returned, those calls raise RuntimeError instead of waiting. A
-call already made from another thread, such as `submit()` or `abort()`,
-returns before the Session is destroyed. Neither `close()` nor
+call already made from another thread, such as `submit()`, `abort()` or
+`handoff()`, returns before the Session is destroyed. Neither `close()` nor
 `stop_background_work()` can be called from one of the Session's own
 callbacks.
+
+`runtime.close()` closes the Sessions and then does the same for calls made on
+the Runtime from other threads, such as `request_handoff()`,
+`import_session()` or creating a Session: it waits for them, refuses new ones
+with RuntimeError, and destroys the Runtime once they have returned. Its
+`timeout` applies to each Session and once more to that wait.
 
 A Runtime you drop without closing is never collected: it stays alive, with
 its Sessions, until the interpreter exits, so a background sub-agent can still

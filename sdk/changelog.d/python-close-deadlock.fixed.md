@@ -2,14 +2,21 @@
   `on_event` listener or a background sub-agent's Host tool calls back into the
   Session (`list_jobs()`, `update_credential()` and the like) while they run.
   They call AgentCore's `destroy` and `stop_all` without holding the lock the
-  other methods take, and wait for calls already made from other threads,
-  `submit()` and `abort()` included, before the Session is destroyed. While
-  `close()` waits for those calls and while AgentCore destroys the Session,
-  which comes after any active run has returned, the Session's methods raise
-  `RuntimeError`; every method that reaches AgentCore also raises
+  other methods take, and `close()` waits for calls already made from other
+  threads, `submit()`, `abort()` and `handoff()` included, before the Session is
+  destroyed. While `close()` waits for those calls and while AgentCore destroys
+  the Session, which comes after any active run has returned, the Session's
+  methods raise `RuntimeError`; every method that reaches AgentCore also raises
   `RuntimeError` once the Session is closed. `close(timeout=...)` bounds the
   wait for those calls too. Neither `close()` nor `stop_background_work()` can
   be called from one of the Session's own callbacks.
+- Python: `Runtime.close()` waits for calls other threads have made on the
+  Runtime (`request_handoff()`, `import_session()`, `list_sessions()`, creating a
+  Session and the like) before it destroys the Runtime, instead of raising
+  `BUSY` or, when the call had not reached AgentCore yet, letting it use the
+  destroyed Runtime. Its `timeout` bounds that wait as well.
+- Python: Ctrl+C while AgentCore destroys a Session or Runtime no longer leaves
+  the destroyed handle in place for the next `close()` to destroy again.
 - Python: a background sub-agent's Host tool handler runs on a thread of its
   own. On AgentCore's `background_host_calls_closing` notice the package
   answers every pending call of that Session with the tool error
