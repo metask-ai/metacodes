@@ -4528,11 +4528,6 @@ const TitleBesideModelSwitch = struct {
         _ = becomes(&go_on, WAIT_MS);
     }
 
-    fn switchDuringTheRead() void {
-        current.switch_thread = std.Thread.spawn(.{}, switchModel, .{current}) catch return;
-        _ = becomes(&current.switched, STAYS_BLOCKED_MS);
-    }
-
     fn writtenModel(self: *TitleBesideModelSwitch, arena: std.mem.Allocator) ![]const u8 {
         const bytes = try readMetaBytes(self.writer.dir, arena);
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
@@ -4578,11 +4573,16 @@ test "a title written into a meta.json without a model never names one that a sw
             return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
         }
 
+        fn switchDuringTheRead(beside: *TitleBesideModelSwitch) void {
+            beside.switch_thread = std.Thread.spawn(.{}, TitleBesideModelSwitch.switchModel, .{beside}) catch return;
+            _ = TitleBesideModelSwitch.becomes(&beside.switched, TitleBesideModelSwitch.STAYS_BLOCKED_MS);
+        }
+
         fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (!self.paused) {
                 self.paused = true;
-                TitleBesideModelSwitch.switchDuringTheRead();
+                switchDuringTheRead(TitleBesideModelSwitch.current);
             }
             return self.inner.rawAlloc(len, alignment, ret_addr);
         }
