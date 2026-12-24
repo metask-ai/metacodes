@@ -8,6 +8,7 @@ use super::UiState;
 pub const STUCK_AFTER: Duration = Duration::from_secs(3);
 pub const UNSAVED_TURN: &str = "This turn is not saved yet.";
 pub const STOPPING: &str = "Stopping…";
+pub const EXIT_HELD: &str = "Exits after this reply. Run /exit again to stop it now.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitKey {
@@ -88,8 +89,18 @@ pub fn waiting_tool(state: &UiState) -> Option<&str> {
     }
 }
 
+pub fn exit_held(state: &UiState) -> bool {
+    state.is_generating()
+        && state
+            .queued
+            .iter()
+            .any(|q| crate::commands::asks_to_exit(&q.text))
+}
+
 pub fn hint(state: &UiState) -> Option<String> {
-    let stopping = current(state)?;
+    let Some(stopping) = current(state) else {
+        return exit_held(state).then(|| EXIT_HELD.to_string());
+    };
     if let Some(key) = stopping.forcing {
         return Some(format!("{UNSAVED_TURN} {} to force quit", key.again()));
     }

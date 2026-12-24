@@ -146,7 +146,10 @@ fn a_second_exit_while_the_first_waits_for_the_reply_interrupts_it() {
     let mut d = stuck();
     typed(&mut d, "/exit");
     assert_eq!(d.kernel.ignored_aborts, 0);
-    assert_eq!(hint(&d), None);
+    assert_eq!(
+        hint(&d).as_deref(),
+        Some("Exits after this reply. Run /exit again to stop it now.")
+    );
     assert_eq!(d.state.queued.len(), 1);
     typed(&mut d, "exit");
     assert_eq!(d.kernel.ignored_aborts, 1);

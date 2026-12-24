@@ -10,6 +10,7 @@ use metacodes_tui::app::attach::EXIT_WAIT;
 const STUCK: &str = "pace instant\nawait-input\ntool Read {\"file_path\":\"notes.txt\"}\nstuck\n";
 const STOPPING: &str = "Stopping… Read has not responded yet";
 const FORCE_HINT: &str = "This turn is not saved yet.";
+const EXIT_HELD: &str = "Exits after this reply. Run /exit again to stop it now.";
 const AT_RISK: &str = "Warning: this turn may not have been saved in the session.";
 const MARGIN: Duration = Duration::from_millis(1500);
 const STUCK_AFTER: Duration = Duration::from_secs(3);
@@ -91,10 +92,20 @@ fn esc_says_at_once_that_the_tool_has_not_stopped_and_what_is_typed_stays_in_the
     assert!(s.is_running(), "{}", s.dump());
 }
 
+fn quickly(s: &mut Session, what: &str, f: impl Fn(&Session) -> bool) {
+    let asked = Instant::now();
+    s.wait_for(what, f);
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "{what} after {:?}",
+        asked.elapsed()
+    );
+}
+
 fn forced_out(s: &mut Session, press: &dyn Fn(&mut Session), again: &str) {
     press(s);
     let first = Instant::now();
-    s.wait_for("the stopping notice", |s| has(s, STOPPING));
+    quickly(s, "the stopping notice", |s| has(s, STOPPING));
     press(s);
     s.settle(Duration::from_millis(300));
     assert!(s.is_running(), "{}", s.dump());
@@ -102,7 +113,7 @@ fn forced_out(s: &mut Session, press: &dyn Fn(&mut Session), again: &str) {
     until_stuck_is_said(s, first);
     press(s);
     let warning = format!("{FORCE_HINT} {again} to force quit");
-    s.wait_for("the warning", |s| has(s, &warning));
+    quickly(s, "the warning", |s| has(s, &warning));
     assert!(s.is_running(), "{}", s.dump());
     let forced = Instant::now();
     press(s);
@@ -116,12 +127,60 @@ fn forced_out(s: &mut Session, press: &dyn Fn(&mut Session), again: &str) {
 fn a_second_exit_during_a_stuck_tool_cancels_then_warns_then_forces_the_exit() {
     let mut s = stuck_in_a_tool("");
     types(&mut s, "/exit");
-    s.wait_for("the held exit", |s| {
-        has(s, "/exit will run when this reply finishes")
-    });
+    quickly(&mut s, "the held exit", |s| has(s, EXIT_HELD));
+    assert!(
+        has(&s, "/exit will run when this reply finishes"),
+        "{}",
+        s.dump()
+    );
     assert!(!has(&s, STOPPING), "{}", s.dump());
-    let exit = |s: &mut Session| types(s, "/exit");
+    let presses = std::cell::Cell::new(0);
+    let exit = |s: &mut Session| {
+        let n = presses.get();
+        presses.set(n + 1);
+        types(s, if n % 2 == 0 { "exit" } else { "/exit" });
+    };
     forced_out(&mut s, &exit, "Run /exit again");
+}
+
+#[test]
+fn one_exit_during_a_reply_leaves_after_the_reply_is_saved() {
+    let (mut spec, dir) = Spawn::demo(
+        "sharing\nawait-input\nassistant working\nassistant all done\nend\n",
+        100,
+        30,
+    );
+    let log = dir.path().join("console.log");
+    spec.env.push((
+        "METACODES_TUI_DEBUG_CONSOLE".into(),
+        log.display().to_string(),
+    ));
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    types(&mut s, "go");
+    s.wait_for("the run", |s| s.status().contains("generating"));
+    s.send(F12);
+    s.wait_for("the reply", |s| has(s, "working"));
+    types(&mut s, "/exit");
+    quickly(&mut s, "the held exit", |s| has(s, EXIT_HELD));
+    s.settle(Duration::from_millis(500));
+    assert!(s.is_running(), "{}", s.dump());
+    assert!(!has(&s, STOPPING), "{}", s.dump());
+    s.send(F12);
+    s.wait_for("the rest of the reply", |s| has(s, "all done"));
+    assert!(s.is_running(), "{}", s.dump());
+    let ended = Instant::now();
+    s.send(F12);
+    assert_eq!(s.wait_exit(), 0, "{}", s.dump());
+    assert!(ended.elapsed() < MARGIN, "{:?}", ended.elapsed());
+    left_the_screen(&s);
+    assert!(has(&s, "all done"), "{}", s.dump());
+    assert!(!has(&s, AT_RISK), "{}", s.dump());
+    let log = std::fs::read_to_string(log).expect("console log");
+    assert!(
+        !log.contains("left before the session was settled"),
+        "{log}"
+    );
 }
 
 #[cfg(unix)]
