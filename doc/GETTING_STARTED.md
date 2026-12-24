@@ -404,8 +404,11 @@ Windows PowerShell or cmd. In PowerShell, read-only searches such as
 scripts, variables, redirection to a file and every other cmdlet ask. In cmd
 every command asks. Pinned check commands
 (`--host-check`, Teamwork checks) run in the same shell as Bash, because the
-model reruns a failed check there. Hooks and skill `!` lines keep PowerShell
-or cmd either way. metacodes picks the shells once per process.
+model reruns a failed check there. Hooks run in Git Bash, then the BusyBox
+`sh`, then PowerShell, never cmd; a hook can choose with `"shell"` or skip the
+shell with `"args"` ([API.md](API.md#hook-shells-and-exec-form)). Skill `!`
+lines keep PowerShell or cmd either way. metacodes picks the shells once per
+process.
 
 On Linux the same shipped BusyBox (`bin/busybox`) runs Bash, hooks and
 checks when the host has no `/bin/sh`, as in distroless images. macOS always

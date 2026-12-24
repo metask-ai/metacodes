@@ -175,6 +175,106 @@ fn hooks_load_at_start_and_slash_hooks_reloads_changes() {
     });
 }
 
+fn hook_report_and_reply(hooks: &str) -> (Value, String) {
+    let sandbox = kernel_support::sandbox();
+    let claude = sandbox.workspace.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(claude.join("settings.json"), hooks).unwrap();
+    let provider = MockProvider::start(vec![
+        Step::Tool("Bash".into(), serde_json::json!({"command": "echo ran"})),
+        Step::Text("done".into()),
+    ]);
+    let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+    let Ok(Reply::Json(report)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into())) else {
+        panic!("hooks report");
+    };
+    run(&mut kernel, &mut inbox, "run it");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2);
+    (
+        serde_json::from_str(&report).unwrap(),
+        serde_json::to_string(&bodies[1]).unwrap(),
+    )
+}
+
+fn problem_kinds(report: &Value) -> Vec<String> {
+    report["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["kind"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn pre_tool_use_hooks(hooks: Value) -> String {
+    serde_json::json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": hooks}]}}).to_string()
+}
+
+#[test]
+fn an_exec_form_hook_runs_its_program_with_args_and_its_exit_2_blocks() {
+    kernel_support::run_on_big_stack(|| {
+        let (program, block, allow) = if cfg!(windows) {
+            ("cmd", vec!["/c", "exit 2"], vec!["/c", "exit 0"])
+        } else {
+            (
+                "sh",
+                vec!["-c", "cat >/dev/null; echo blocked-by-exec >&2; exit 2"],
+                vec!["-c", "cat >/dev/null; exit 0"],
+            )
+        };
+        let (report, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
+            {"type": "command", "command": program, "args": block}
+        ])));
+        assert_eq!(report["pre_tool_use"], 1, "{report}");
+        assert!(problem_kinds(&report).is_empty(), "{report}");
+        assert!(last.contains("blocked by PreToolUse hook"), "{last}");
+
+        let (_, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
+            {"type": "command", "command": program, "args": allow}
+        ])));
+        assert!(!last.contains("blocked by PreToolUse hook"), "{last}");
+    });
+}
+
+#[test]
+fn a_hook_with_an_invalid_shell_is_reported_and_blocks_the_call() {
+    kernel_support::run_on_big_stack(|| {
+        let (report, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
+            {"type": "command", "command": "exit 0", "shell": "zsh", "onFailure": "block"}
+        ])));
+        let kinds = problem_kinds(&report);
+        assert!(kinds.iter().any(|k| k == "invalid_shell"), "{report}");
+        assert!(
+            kinds.iter().any(|k| k == "unsupported_on_failure"),
+            "{report}"
+        );
+        assert!(last.contains("blocked by PreToolUse hook"), "{last}");
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_powershell_hook_blocks_with_exit_2_and_one_without_a_shell_field_is_reported() {
+    kernel_support::run_on_big_stack(|| {
+        let (report, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
+            {"type": "command", "command": "Write-Error x; exit 2", "shell": "powershell"}
+        ])));
+        assert!(problem_kinds(&report).is_empty(), "{report}");
+        assert!(last.contains("blocked by PreToolUse hook"), "{last}");
+
+        let (report, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
+            {"type": "command", "command": "Write-Error x; exit 2"}
+        ])));
+        assert!(
+            problem_kinds(&report)
+                .iter()
+                .any(|k| k == "powershell_without_shell"),
+            "{report}"
+        );
+        assert!(last.contains("blocked by PreToolUse hook"), "{last}");
+    });
+}
+
 #[test]
 fn a_background_command_ending_reaches_the_model_in_the_same_run() {
     kernel_support::run_on_big_stack(|| {

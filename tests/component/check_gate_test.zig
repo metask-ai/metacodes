@@ -297,7 +297,7 @@ test "L2 check gate: a turn without new work is never checked" {
     {
         const done = try endTurn(a, "done", "just an answer");
         defer a.free(done);
-        const responses = [_][]const u8{done};
+        const responses = [_]hooks.HookCommand{.{ .command = done }};
         var run = try runGate(a, root, .{ .gate = .{ .command = CHECK, .mode = .enforce } }, &responses);
         defer run.deinit(a);
         try run.expectMarkers(&.{0});
@@ -431,7 +431,7 @@ test "L2 Stop hook: a block continues the run with its reason and the next stop 
         .{root},
     );
     defer a.free(hook);
-    const cmds = [_][]const u8{hook};
+    const cmds = [_]hooks.HookCommand{.{ .command = hook }};
     const entries = [_]hooks.HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const hookset = hooks.HookSet{ .pre_tool_use = &.{}, .stop = &entries, .allocator = a };
     const done_1 = try endTurn(a, "done_1", "done");
@@ -467,7 +467,7 @@ test "L2 Stop hook: an always-blocking hook is bounded by the host" {
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try tmpRoot(&tmp, &buf);
-    const cmds = [_][]const u8{"cat >/dev/null; echo 'never satisfied' >&2; exit 2"};
+    const cmds = [_]hooks.HookCommand{.{ .command = "cat >/dev/null; echo 'never satisfied' >&2; exit 2" }};
     const entries = [_]hooks.HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const hookset = hooks.HookSet{ .pre_tool_use = &.{}, .stop = &entries, .allocator = a };
     const done = try endTurn(a, "done", "done");

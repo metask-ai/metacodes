@@ -2601,6 +2601,47 @@ way to disable a mode, so the refusal above cannot trigger for a Session today:
 the Host owns which modes it offers its users and must not pass one it
 forbids. The check is in place for a Session that does carry such settings.
 
+### Hook shells and exec form
+
+A command hook in `.claude/settings.json` takes the same `shell` and `args`
+fields as in Claude Code.
+
+- **Shell form** (no `args`): the `command` string runs in a shell. With no
+  `shell`, or `"shell": "bash"`, that is `/bin/sh` on macOS and Linux (the
+  bundled BusyBox `sh` when there is no `/bin/sh`). On Windows it is Git Bash
+  (the one the Bash tool uses), then the bundled BusyBox `sh`, then PowerShell
+  7 or Windows PowerShell; hooks never run in cmd. `"shell": "powershell"`
+  runs the command in PowerShell 7 or Windows PowerShell (`pwsh` on `PATH` on
+  macOS and Linux); without one the hook cannot be started.
+- **Exec form** (`args` is a list of strings, possibly empty): `command` is
+  looked up as an executable on `PATH` and started with `args` as its
+  arguments, each one exactly as written, with no shell; `shell` is ignored.
+  On Windows `command` must be a real executable such as `node.exe`; a
+  `.cmd` or `.bat` shim cannot be started this way.
+- **Hooks written for PowerShell without `shell`**: on Windows, a shell-form
+  hook with no `shell` whose command shows a clear PowerShell sign (`$env:`,
+  `$LASTEXITCODE`, `[Console]::`, a statement that starts with a
+  `Verb-Noun` cmdlet such as `Get-Content`, or a command that starts with
+  `& `) runs in PowerShell, and `/hooks` suggests adding
+  `"shell": "powershell"`. A `.ps1` path or `-ErrorAction` alone does not
+  count.
+
+In PowerShell, metacodes keeps the hook's own exit code: when the last
+statement fails and `$LASTEXITCODE` is a non-zero integer, the hook exits with
+it, so a hook whose last command is a program that exits with 2 blocks; a
+failing cmdlet alone still exits with 1. If an earlier program exited with 2
+and the last cmdlet then fails, the hook exits with 2 (PowerShell itself would
+report 1). A command that ends with a backtick line continuation is joined to
+the line metacodes appends and may fail to parse, which blocks.
+
+A `shell` value other than `"bash"` or `"powershell"`, or an `args` that is
+not a list of strings, is reported by `/hooks` and in `reload_hooks`
+`problems`; such a hook does not run. `onFailure` is reported as unsupported
+and ignored: a `PreToolUse` hook that cannot run, times out or gives no
+complete verdict already blocks the call (below), which is what Claude Code
+does with `"onFailure": "block"`, and a failing hook of another event changes
+nothing.
+
 ### PreToolUse hooks that give no complete verdict
 
 A `PreToolUse` hook blocks a tool call when it exits with 2 or prints a
@@ -2610,9 +2651,15 @@ is also blocked when the hook gives no complete verdict:
 - it runs past its time limit (5 s, or the hook's `"timeout"` in seconds);
 - the hooks of the call have used up their shared time (15 s, or the sum of
   their limits when that is larger) before it could run;
-- its shell cannot be started;
+- its shell or its exec-form program cannot be started;
+- PowerShell cannot parse it, so none of it runs;
+- its `shell` or `args` value is invalid;
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
-- the run is stopped while it runs.
+- the run is stopped while it runs;
+- it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
+  found, or because it looks like PowerShell and has no `shell`, and it exited
+  with a code other than 0 or 2. Claude Code applies the same rule when it
+  falls back to PowerShell.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
@@ -2621,8 +2668,8 @@ logs a warning and sends a `notification` event naming the hook command and
 the cause, for example ``PreToolUse hook `./check.sh` timed out after 5 s; the
 tool call was blocked. Raise the hook's "timeout" in settings if it needs
 longer.`` The model receives the same `PreToolUseBlocked` tool error as for any
-other hook block. A hook that exits with a code other than 0 or 2 still lets
-the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
+other hook block. Otherwise a hook that exits with a code other than 0 or 2
+still lets the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
 `PostCompact` hooks keep their handling: one that gives no complete verdict
 changes nothing.
 

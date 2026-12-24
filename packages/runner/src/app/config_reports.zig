@@ -29,9 +29,12 @@ fn hooks(app: *const App, arena: std.mem.Allocator) !reports.Hooks {
         for (entries) |entry| {
             const matcher = if (event == .PreToolUse or event == .PostToolUse) entry.matcher else null;
             if (entry.commands.len == 0) try commands.append(arena, .{ .matcher = matcher, .text = null });
-            for (entry.commands, 0..) |command, index| {
-                const timeout = if (index < entry.timeouts_ms.len) entry.timeouts_ms[index] else 0;
-                try commands.append(arena, .{ .matcher = matcher, .text = command, .timeout_ms = if (timeout > 0) timeout else null });
+            for (entry.commands) |command| {
+                const text = switch (command.form) {
+                    .exec => |args| try std.mem.join(arena, " ", try std.mem.concat(arena, []const u8, &.{ &.{command.command}, args })),
+                    .shell, .unrunnable => command.command,
+                };
+                try commands.append(arena, .{ .matcher = matcher, .text = text, .timeout_ms = if (command.timeout_ms > 0) command.timeout_ms else null });
             }
         }
         try groups.append(arena, .{ .name = @tagName(event), .commands = commands.items });
