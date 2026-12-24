@@ -9,15 +9,12 @@
   parent Run's project rules and records them in that Run's journal, in the
   interactive interface, `serve`, AgentCore hosts and `-p`.
 - `-p` refuses a Run before any request when the project has active rules and
-  the session directory cannot be opened, instead of running without the rule
-  checks.
-- The interactive interface, `serve` and AgentCore hosts now show the note
+  the session directory cannot be opened.
+- The interactive interface, `serve` and AgentCore hosts show the note
   naming active project rules that are not enforced (once per session for the
-  same locations), and the path a refused rules lookup could not check;
-  before, only `-p` showed them.
+  same locations), and the path a refused rules lookup could not check.
 - A rules lookup that cannot tell whether a parent of the working directory
-  is the git repository root now refuses the Run with that path, instead of
-  skipping the rules activated for the repository root.
+  is the git repository root refuses the Run with that path.
 - Windows: reading a project's active rules pointer or a rule lifecycle head
   no longer blocks another process (such as a second host sharing the
   session) from replacing it; the reader keeps the version it opened.
