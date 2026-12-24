@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 37u || \
+#if METASK_AGENTCORE_ABI_REVISION != 38u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -67,6 +67,7 @@
     METASK_AGENTCORE_STATUS_CONFIG_CONFLICT != 34u || \
     METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED != 35u || \
     METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED != 36u || \
+    METASK_AGENTCORE_STATUS_SESSION_HANDOFF_IN_PROGRESS != 37u || \
     METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 != 128u || \
     METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 != 8u || \
     METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE != 0u || \
@@ -923,6 +924,23 @@ static int credential_rotation(const metask_agentcore_api_v1 *api,
     return code;
 }
 
+static int accepts_a_transcript_table_without_progress(const metask_agentcore_api_v1 *api) {
+    const size_t older_size = offsetof(metask_agentcore_transcript_api_v1, import_progress);
+    metask_agentcore_transcript_api_v1 older;
+    metask_agentcore_api_v1 root = *api;
+    memset(&older, 0xa5, sizeof(older));
+    memcpy(&older, api->transcript, older_size);
+    older.struct_size = (uint32_t)older_size;
+    root.transcript = &older;
+    if (older_size != 96 || !metask_agentcore_api_v1_is_compatible(&root) ||
+        !metask_agentcore_table_covers(root.transcript->struct_size, offsetof(metask_agentcore_transcript_api_v1, request_handoff)) ||
+        metask_agentcore_table_covers(root.transcript->struct_size, offsetof(metask_agentcore_transcript_api_v1, import_progress))) {
+        return 0;
+    }
+    older.struct_size = (uint32_t)(older_size - sizeof(void *));
+    return !metask_agentcore_api_v1_is_compatible(&root);
+}
+
 int main(int argc, char **argv) {
 #if defined(METASK_AGENTCORE_CONSUMER_DYNAMIC)
     if (argc != 2 || !load_agentcore(argv[1])) {
@@ -958,7 +976,8 @@ int main(int argc, char **argv) {
         raw_api->session_control->export_state == NULL ||
         raw_api->session_control->rollback_for_retry == NULL ||
         raw_api->session_control->export_increment == NULL ||
-        raw_api->session_control->rename_session == NULL) {
+        raw_api->session_control->rename_session == NULL ||
+        raw_api->session_control->handoff == NULL) {
         return 10;
     }
     if (raw_api != api || api->buffer_release != raw_api->buffer_release ||
@@ -966,6 +985,7 @@ int main(int argc, char **argv) {
         api->runtime->destroy != raw_api->runtime->destroy ||
         api->runtime->lock_process_spawn != raw_api->runtime->lock_process_spawn ||
         api->runtime->unlock_process_spawn != raw_api->runtime->unlock_process_spawn ||
+        api->runtime->describe_directories != raw_api->runtime->describe_directories ||
         api->auth != raw_api->auth ||
         api->auth->status != raw_api->auth->status ||
         api->auth->import_token_response != raw_api->auth->import_token_response ||
@@ -984,6 +1004,11 @@ int main(int argc, char **argv) {
         api->transcript->rename_session != raw_api->transcript->rename_session ||
         api->transcript->set_archived != raw_api->transcript->set_archived ||
         api->transcript->migrate_sessions != raw_api->transcript->migrate_sessions ||
+        api->transcript->session_occupancy != raw_api->transcript->session_occupancy ||
+        api->transcript->request_handoff != raw_api->transcript->request_handoff ||
+        !metask_agentcore_table_covers(api->transcript->struct_size, offsetof(metask_agentcore_transcript_api_v1, import_progress)) ||
+        api->transcript->import_progress != raw_api->transcript->import_progress ||
+        !accepts_a_transcript_table_without_progress(api) ||
         api->jobs != raw_api->jobs ||
         api->jobs->cancel != raw_api->jobs->cancel ||
         api->kg != raw_api->kg ||

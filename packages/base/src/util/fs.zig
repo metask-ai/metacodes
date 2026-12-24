@@ -525,6 +525,10 @@ pub fn writeAtomicPrivate(allocator: std.mem.Allocator, path: []const u8, bytes:
     return writeAtomicMode(allocator, path, bytes, 0o600);
 }
 
+fn persistFailure() error{ NoSpace, PersistFailed } {
+    return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.PersistFailed;
+}
+
 pub fn writeAtomicMode(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8, mode: c_uint) !void {
     if (std.fs.path.dirname(path)) |dir| mkdirParents(dir) catch {};
     const temp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
@@ -535,21 +539,23 @@ pub fn writeAtomicMode(allocator: std.mem.Allocator, path: []const u8, bytes: []
     defer allocator.free(path_z);
 
     const fd = openFreshTemp(temp_z, mode);
-    if (fd < 0) return error.PersistFailed;
+    if (fd < 0) return persistFailure();
     var wrote: usize = 0;
     while (wrote < bytes.len) {
         const n = pfs.write(fd, bytes[wrote..]);
         if (n <= 0) {
+            const failure = persistFailure();
             pfs.close(fd);
             _ = pfs.unlinkPath(temp_z) catch {};
-            return error.PersistFailed;
+            return failure;
         }
         wrote += @intCast(n);
     }
     pfs.fsyncChecked(fd) catch {
+        const failure = persistFailure();
         pfs.close(fd);
         _ = pfs.unlinkPath(temp_z) catch {};
-        return error.PersistFailed;
+        return failure;
     };
     pfs.close(fd);
     if (pfs.renameReplace(temp_z.ptr, path_z.ptr) != 0) {

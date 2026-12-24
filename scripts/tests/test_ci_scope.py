@@ -2446,6 +2446,39 @@ class TuiKernelTest(unittest.TestCase):
         support = (ROOT / "apps/cli/tui-rs/tests/kernel_support/mod.rs").read_text(encoding="utf-8")
         self.assertIn('pub const SKIP_LOG_ENV: &str = "METACODES_TUI_SKIP_LOG";', support)
 
+    def session_peer_step(self) -> str:
+        script = TUI_KERNEL_SCRIPT.read_text(encoding="utf-8")
+        start = script.index('echo "::group::Build session_peer')
+        end = script.index('echo "::endgroup::"', start)
+        self.assertLess(script.index("zig build agentcore:rust"), start)
+        self.assertLess(end, script.index("cargo test --locked --no-fail-fast --features kernel"))
+        return script[start:end]
+
+    def run_session_peer_step(self, windows: str, zig: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as temp:
+            setup = (f"set -euo pipefail\nwindows={windows}\ntarget=any\ntemp=.\nnative_path() {{ echo \"native:$1\"; }}\n"
+                     f"zig() {{ mkdir -p tui-kernel-peer/bin; {zig}; }}\n")
+            return subprocess.run(["bash", "-c", setup + self.session_peer_step() + '\necho "peer=$METACODES_SESSION_PEER"\n'],
+                                  cwd=temp, capture_output=True, text=True, timeout=60)
+
+    def test_the_kernel_tests_get_the_session_peer_built_from_this_tree(self) -> None:
+        self.assertIn('zig build session-peer -Dtarget="$target" -Doptimize=ReleaseSafe', self.session_peer_step())
+        share = (ROOT / "apps/cli/tui-rs/tests/kernel_share.rs").read_text(encoding="utf-8")
+        self.assertIn('const PEER_ENV: &str = "METACODES_SESSION_PEER";', share)
+        for windows, name in (("0", "session_peer"), ("1", "session_peer.exe")):
+            with self.subTest(windows=windows):
+                ran = self.run_session_peer_step(windows, f": > tui-kernel-peer/bin/{name}")
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertIn(f"peer=native:./tui-kernel-peer/bin/{name}\n", ran.stdout)
+
+    def test_no_session_peer_fails_the_job_before_the_tests(self) -> None:
+        for windows in ("0", "1"):
+            for zig in ("return 1", ":"):
+                with self.subTest(windows=windows, zig=zig):
+                    ran = self.run_session_peer_step(windows, zig)
+                    self.assertNotEqual(ran.returncode, 0)
+                    self.assertNotIn("peer=", ran.stdout)
+
     def test_windows_runs_the_tests_without_the_unix_launcher_smoke(self) -> None:
         script = TUI_KERNEL_SCRIPT.read_text(encoding="utf-8")
         self.assertIn('*-windows-*) windows=1 ;;', script)

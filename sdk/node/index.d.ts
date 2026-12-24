@@ -152,6 +152,7 @@ export interface SessionOptions {
   initialGoalJson?: string;
   persistTranscript?: boolean;
   autoTitle?: boolean;
+  syncGate?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
@@ -210,6 +211,7 @@ export class Session {
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
   renameSession(customTitle: string): Record<string, unknown>;
+  handoff(request: Record<string, unknown>): Record<string, unknown>;
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
   abortTeamworkInterview(runId: string): void;
   listJobs(): Record<string, unknown>;
@@ -239,6 +241,10 @@ export class Runtime {
   renameSession(request: Record<string, unknown>): Record<string, unknown>;
   setArchived(request: Record<string, unknown>): Record<string, unknown>;
   migrateSessions(request: Record<string, unknown>): Record<string, unknown>;
+  sessionOccupancy(request: Record<string, unknown>): Record<string, unknown>;
+  requestHandoff(request: Record<string, unknown>): Record<string, unknown>;
+  deleteSession(request: Record<string, unknown>): Record<string, unknown>;
+  describeDirectories(): Record<string, unknown>;
   close(): void;
 }
 

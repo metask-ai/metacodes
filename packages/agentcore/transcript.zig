@@ -1,12 +1,15 @@
 const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
+const session_copies = @import("session_copies.zig");
 const provider = @import("provider.zig");
 const host_path = @import("host_path.zig");
 const runtime_settings = @import("runtime_settings.zig");
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const transcript = @import("metacodes-coding").core.transcript;
+const content_id = @import("metacodes-coding").core.content_id;
+const json = @import("core_imports.zig").json;
 const session_query = @import("metacodes-coding").core.session_query;
 const session_migrate = @import("metacodes-coding").core.session_migrate;
 const state_root_mod = @import("metacodes-base").util.state_root;
@@ -73,6 +76,7 @@ const ReadRequest = struct {
     session_id: []const u8,
     offset: usize = 0,
     limit: usize = DEFAULT_PAGE,
+    include_image_data: bool = true,
 };
 
 const ImportRequest = struct {
@@ -80,6 +84,7 @@ const ImportRequest = struct {
     source: []const u8,
     path: []const u8,
     report_id: ?[]const u8 = null,
+    copy_id: ?[]const u8 = null,
 };
 
 const ExportRequest = struct {
@@ -91,9 +96,10 @@ const ExportRequest = struct {
 const DeleteRequest = struct {
     cwd: []const u8,
     session_id: []const u8,
+    expected_content_id: ?[]const u8 = null,
 };
 
-pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
+pub fn importSession(copies: *session_copies.ActiveCopies, request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -107,12 +113,19 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         return provider.invalid(failure, "report_id_unsupported", &.{.{ .key = "source", .value = request.source }});
     if (request.path.len == 0 or !std.fs.path.isAbsolute(request.path))
         return provider.invalid(failure, "invalid_path", &.{.{ .key = "path", .value = request.path }});
+    var active: session_copies.ActiveCopies.Active = .{ .copies = copies, .id = request.copy_id orelse "" };
+    if (request.copy_id) |id| {
+        if (!session_copies.isCopyId(id)) return session_copies.invalidCopyId(failure, id);
+        copies.begin(&active) catch return provider.invalid(failure, "copy_id_in_use", &.{.{ .key = "copy_id", .value = id }});
+    }
+    defer if (request.copy_id != null) copies.end(&active);
     const root = try stateRoot(failure);
     const writer_product = runtime_settings.writerProduct();
-    const imported = (if (foreign) |source|
-        session_import.importFileWithProduct(allocator, root, cwd.canonical, source, request.path, writer_product)
+    var tool_results: ?session_migrate.ToolResultsCopied = null;
+    const imported_id = (if (foreign) |source|
+        importForeign(root, cwd.canonical, source, request.path, writer_product)
     else
-        session_bundle.restoreWithProduct(allocator, root, cwd.canonical, request.path, request.report_id, writer_product)) catch |err| return switch (err) {
+        copySaved(arena, root, cwd.canonical, &request, writer_product, if (request.copy_id != null) active.observer() else null, &tool_results)) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.InvalidReportId => provider.invalid(failure, "invalid_report_id", &.{.{ .key = "report_id", .value = request.report_id orelse "" }}),
         error.FileNotReadable => importRefused(failure, "the session file cannot be read", "file_not_readable", request),
@@ -121,16 +134,75 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         error.EmptySession => importRefused(failure, "the session holds no messages", "empty_session", request),
         error.SessionTooLarge => importRefused(failure, if (foreign != null) "the session is larger than a saved session can be (128 MiB in all, 16 MiB for one text, tool input or result)" else "the session is larger than a saved session can be (128 MiB)", "session_too_large", request),
         error.UnsupportedTranscriptFormat => unsupportedImportRefused(arena, failure, request),
+        error.NoSpace => insufficientSpace(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
     const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const label_info = (findDisplayLabelForSession(arena, sessions, imported.id.bytes[0..]) catch return auth.outOfMemory(failure)) orelse
+    const label_info = (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) orelse
         return unreadable(failure);
     const entry = sessions[label_info.entry_index];
     var out = Writer.init();
     defer out.deinit();
-    writeSessionEntry(&out, entry, label_info.display_label, label_info.title_source) catch return auth.outOfMemory(failure);
+    writeImported(&out, entry, label_info, tool_results) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn importForeign(root: transcript.StateRoot, cwd: []const u8, source: session_import.Source, path: []const u8, writer_product: []const u8) !SessionId {
+    const imported = try session_import.importFileWithProduct(allocator, root, cwd, source, path, writer_product);
+    return imported.id;
+}
+
+fn copySaved(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    cwd: []const u8,
+    request: *const ImportRequest,
+    writer_product: []const u8,
+    observer: ?session_migrate.CopyObserver,
+    tool_results: *?session_migrate.ToolResultsCopied,
+) !SessionId {
+    var earlier: std.ArrayList([]const u8) = .empty;
+    if (state_root_mod.resolve()) |state| try earlier.append(arena, state.path) else |_| {}
+    if (legacyRoot()) |legacy| try earlier.append(arena, legacy.path);
+    const restored = try session_bundle.restoreCopy(allocator, root, cwd, request.path, .{
+        .report_id = request.report_id,
+        .writer_product = writer_product,
+        .earlier_state_dirs = earlier.items,
+        .observer = observer,
+    });
+    tool_results.* = restored.tool_results;
+    return restored.id;
+}
+
+fn writeImported(out: *Writer, entry: transcript.SessionListEntry, label: session_query.DisplayLabelInfo, tool_results: ?session_migrate.ToolResultsCopied) !void {
+    try out.raw("{");
+    try writeSessionFields(out, entry, label.display_label, label.title_source);
+    try out.raw(",\"tool_results\":");
+    const copied = tool_results orelse return out.raw("null}");
+    try out.raw("{\"referenced\":");
+    try out.number(copied.referenced);
+    try out.raw(",\"copied\":");
+    try out.number(copied.copied);
+    try out.raw(",\"missing\":");
+    try out.number(copied.missing);
+    try out.raw(",\"failed\":");
+    try out.number(copied.failed);
+    try out.raw(",\"bytes\":");
+    try out.number(copied.bytes);
+    if (copied.images) |images| {
+        try out.raw(",\"images\":{\"referenced\":");
+        try out.number(images.referenced);
+        inline for (.{ "copied", "missing", "failed" }) |name| {
+            try out.raw(",\"" ++ name ++ "\":");
+            try out.number(@field(images, name));
+        }
+        try out.raw("}");
+    }
+    try out.raw("}}");
+}
+
+fn insufficientSpace(failure: *Failure) Error {
+    return provider.reject(failure, wire.STATUS_CORE_ERROR, "there is not enough disk space to copy the session; no copy was made", "insufficient_space", &.{});
 }
 
 fn importRefused(failure: *Failure, text: []const u8, kind: []const u8, request: ImportRequest) Error {
@@ -177,6 +249,7 @@ fn moveRefused(
     return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, dir, session_id),
+        error.HandoffInProgress => handoffInProgress(failure, session_id),
         error.SessionOpen, error.LockBusy => provider.reject(
             failure,
             wire.STATUS_LOGICAL_SESSION_CONFLICT,
@@ -194,7 +267,7 @@ fn moveRefused(
     };
 }
 
-fn unsupportedDirRefused(arena: std.mem.Allocator, failure: *Failure, dir: []const u8, session_id: []const u8) Error {
+pub fn unsupportedDirRefused(arena: std.mem.Allocator, failure: *Failure, dir: []const u8, session_id: []const u8) Error {
     const info = transcript.readFormatInfo(dir, arena) catch transcript.FormatInfo{ .format_version = transcript.FORMAT_VERSION + 1 };
     const owned_msg = transcript.formatUnsupportedDiagnostic(allocator, info) catch null;
     const msg = owned_msg orelse "saved session uses a newer format version than this build supports; upgrade before continuing";
@@ -426,6 +499,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),
         error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, dir, request.session_id),
+        error.HandoffInProgress => handoffInProgress(failure, request.session_id),
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
@@ -487,6 +561,7 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),
         error.UnsupportedTranscriptFormat => unsupportedDirRefused(arena, failure, dir, request.session_id),
+        error.HandoffInProgress => handoffInProgress(failure, request.session_id),
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
@@ -572,7 +647,7 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
 
     var conversation = Conversation.init(allocator);
     defer conversation.deinit();
-    transcript.loadTranscript(&conversation, dir, allocator) catch |err| return switch (err) {
+    const content = transcript.viewTranscript(&conversation, dir, allocator) catch |err| return switch (err) {
         error.OpenFailed => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the saved session cannot be read", "transcript_unreadable", &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } }),
@@ -580,7 +655,7 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
 
     var out = Writer.init();
     defer out.deinit();
-    writePage(&out, arena, &conversation, request) catch return auth.outOfMemory(failure);
+    writePage(&out, arena, &conversation, content, request) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -589,6 +664,8 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(DeleteRequest, arena, request_json, failure);
+    const expected: ?content_id.ContentId = if (request.expected_content_id) |text| content_id.ContentId.parse(text) orelse
+        return provider.invalid(failure, "invalid_content_id", &.{.{ .key = "content_id", .value = text }}) else null;
     const cwd = try canonicalCwd(arena, request.cwd, failure);
     const root = try stateRoot(failure);
     const id = SessionId.fromSlice(request.session_id) orelse return sessionNotFound(failure, request.session_id);
@@ -609,7 +686,10 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
     }
     defer core_runtime.releaseSessionIdReservation(id);
 
-    const outcome = transcript.deleteSessionEverywhere(arena, root, legacyRoot(), cwd.raw, id) catch |err| return switch (err) {
+    var on_disk: content_id.ContentId = .none;
+    const condition: ?transcript.ExpectedContent = if (expected) |wanted| .{ .id = wanted, .found = &on_disk } else null;
+    const outcome = transcript.deleteSessionIfUnchanged(arena, root, legacyRoot(), cwd.raw, id, condition) catch |err| return switch (err) {
+        error.ContentChanged => contentChanged(failure, request.session_id, on_disk),
         error.NotFound => sessionNotFound(failure, request.session_id),
         error.OutOfMemory => auth.outOfMemory(failure),
         error.SessionOpen => provider.reject(
@@ -619,10 +699,11 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
             "session_open",
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),
+        error.HandoffInProgress => handoffInProgress(failure, request.session_id),
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session cannot be deleted",
+            if (err == error.NoSpace) "the saved session cannot be deleted because the disk is full" else "the saved session cannot be deleted",
             "transcript_delete_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
@@ -698,7 +779,7 @@ fn writeExported(out: *Writer, request: ExportRequest, bundle: *const session_bu
     try out.raw("]}");
 }
 
-fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
+pub fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
     return .{ .path = try auth.resolvedSessionsRoot(failure) };
 }
 
@@ -726,12 +807,12 @@ pub fn findDisplayLabelForSession(
     return null;
 }
 
-const CwdPair = struct {
+pub const CwdPair = struct {
     canonical: []const u8,
     raw: []const u8,
 };
 
-fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error!CwdPair {
+pub fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error!CwdPair {
     const cwd = try host_path.fromJson(arena, failure, "cwd", host_cwd);
     if (cwd.len == 0 or !std.fs.path.isAbsolute(cwd))
         return provider.invalid(failure, "invalid_cwd", &.{.{ .key = "cwd", .value = cwd }});
@@ -754,8 +835,20 @@ fn unreadable(failure: *Failure) Error {
     return auth.refuse(failure, wire.STATUS_CORE_ERROR, "the saved sessions cannot be listed");
 }
 
-fn sessionNotFound(failure: *Failure, session_id: []const u8) Error {
+pub fn sessionNotFound(failure: *Failure, session_id: []const u8) Error {
     return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "no saved session with this id in this directory", "session_not_found", &.{.{ .key = "session_id", .value = session_id }});
+}
+
+fn handoffInProgress(failure: *Failure, session_id: []const u8) Error {
+    return provider.reject(failure, wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "the session is being handed over to another application", "handoff_in_progress", &.{.{ .key = "session_id", .value = session_id }});
+}
+
+fn contentChanged(failure: *Failure, session_id: []const u8, on_disk: content_id.ContentId) Error {
+    var id_buf: [content_id.MAX_TEXT_BYTES]u8 = undefined;
+    return provider.reject(failure, wire.STATUS_LOGICAL_SESSION_CONFLICT, "the session was changed since the version this request names; nothing was deleted", "content_changed", &.{
+        .{ .key = "session_id", .value = session_id },
+        .{ .key = "content_id", .value = on_disk.write(&id_buf) },
+    });
 }
 
 fn writeDeleted(out: *Writer, session_id: []const u8, legacy_retained: ?[]const u8) !void {
@@ -781,9 +874,15 @@ fn writeListed(out: *Writer, project_dir: []const u8, sessions: []const session_
 }
 
 fn writeSessionEntry(out: *Writer, entry: transcript.SessionListEntry, display_label: []const u8, title_source: session_query.TitleSource) !void {
+    try out.raw("{");
+    try writeSessionFields(out, entry, display_label, title_source);
+    try out.raw("}");
+}
+
+fn writeSessionFields(out: *Writer, entry: transcript.SessionListEntry, display_label: []const u8, title_source: session_query.TitleSource) !void {
     const eff = session_query.entryEffectiveTitle(entry);
     const guess = if (entry.title_guess.len > 0) entry.title_guess else entry.title;
-    try out.raw("{\"session_id\":");
+    try out.raw("\"session_id\":");
     try out.string(entry.id);
     try out.raw(",\"display_label\":");
     try out.string(session_query.displayLabelOrUntitled(display_label));
@@ -817,7 +916,6 @@ fn writeSessionEntry(out: *Writer, entry: transcript.SessionListEntry, display_l
     try out.string(entry.creator_product);
     try out.raw(",\"kernel_version\":");
     try out.string(entry.kernel_version);
-    try out.raw("}");
 }
 
 fn writeRenamed(
@@ -894,8 +992,23 @@ fn writeNotFoundError(out: *Writer, query: []const u8, total: usize) !void {
     try out.raw("}");
 }
 
+const MigrateOutcome = enum {
+    completed,
+    lock_contended,
+    target_unwritable,
+    source_unreadable,
+
+    fn of(report: *const session_migrate.MigrateReport) MigrateOutcome {
+        if (report.lock_contended) return .lock_contended;
+        if (report.target_unwritable) return .target_unwritable;
+        return if (report.source_unreadable) .source_unreadable else .completed;
+    }
+};
+
 fn writeMigrateReport(out: *Writer, report: *const session_migrate.MigrateReport) !void {
-    try out.raw("{\"migrated\":[");
+    try out.raw("{\"outcome\":");
+    try out.string(@tagName(MigrateOutcome.of(report)));
+    try out.raw(",\"migrated\":[");
     for (report.migrated, 0..) |item, idx| {
         if (idx > 0) try out.raw(",");
         try out.raw("{\"session_id\":");
@@ -933,12 +1046,15 @@ fn writeMigrateReport(out: *Writer, report: *const session_migrate.MigrateReport
     try out.raw("]}");
 }
 
-fn writePage(out: *Writer, arena: std.mem.Allocator, conversation: *const Conversation, request: ReadRequest) !void {
+fn writePage(out: *Writer, arena: std.mem.Allocator, conversation: *const Conversation, content: transcript.ContentId, request: ReadRequest) !void {
     const messages = conversation.messages.items;
     const start = @min(request.offset, messages.len);
     const end = @min(start + request.limit, messages.len);
     try out.raw("{\"session_id\":");
     try out.string(request.session_id);
+    var id_buf: [content_id.MAX_TEXT_BYTES]u8 = undefined;
+    try out.raw(",\"content_id\":");
+    try out.string(content.write(&id_buf));
     try out.raw(",\"total\":");
     try out.number(messages.len);
     try out.raw(",\"offset\":");
@@ -952,12 +1068,12 @@ fn writePage(out: *Writer, arena: std.mem.Allocator, conversation: *const Conver
     try out.raw(",\"messages\":[");
     for (messages[start..end], start..) |m, index| {
         if (index > start) try out.raw(",");
-        try writeMessage(out, arena, m, index);
+        try writeMessage(out, arena, m, index, request.include_image_data);
     }
     try out.raw("]}");
 }
 
-fn writeMessage(out: *Writer, arena: std.mem.Allocator, m: message.Message, index: usize) !void {
+fn writeMessage(out: *Writer, arena: std.mem.Allocator, m: message.Message, index: usize, include_image_data: bool) !void {
     try out.raw("{\"index\":");
     try out.number(index);
     try out.raw(",\"role\":");
@@ -967,14 +1083,14 @@ fn writeMessage(out: *Writer, arena: std.mem.Allocator, m: message.Message, inde
     try out.raw(",\"blocks\":[");
     for (m.blocks, 0..) |block, block_index| {
         if (block_index > 0) try out.raw(",");
-        try writeBlock(out, arena, m, block, block_index);
+        try writeBlock(out, arena, m, block, block_index, include_image_data);
     }
     try out.raw("]");
     try writeExtraMembers(out, arena, m.extra_json, &.{ "index", "role", "origin", "blocks" });
     try out.raw("}");
 }
 
-fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block: message.Block, block_index: usize) !void {
+fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block: message.Block, block_index: usize, include_image_data: bool) !void {
     switch (block) {
         .text => |text| {
             try out.raw("{\"type\":\"text\",\"text\":");
@@ -994,7 +1110,8 @@ fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block:
             try out.raw("{\"type\":\"tool_result\",\"tool_use_id\":");
             try out.string(result.tool_use_id);
             try out.raw(",\"content\":");
-            try out.string(result.content);
+            const image = if (include_image_data) null else json.extractImageResult(result.content);
+            try out.string(if (image) |omitted| try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(.{ .type = "image", .media_type = omitted.media_type }, .{})}) else result.content);
             try out.raw(",\"is_error\":");
             try out.boolean(result.is_error);
         },
@@ -1005,8 +1122,10 @@ fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block:
         .image => |image| {
             try out.raw("{\"type\":\"image\",\"media_type\":");
             try out.string(image.media_type);
-            try out.raw(",\"data\":");
-            try out.string(image.data);
+            if (include_image_data) {
+                try out.raw(",\"data\":");
+                try out.string(image.data);
+            }
         },
         .reasoning_item => |item| {
             try out.raw("{\"type\":\"reasoning_item\",\"model\":");
@@ -1160,4 +1279,30 @@ test "agentcore transcript resolves legacy symlink hash and transitional legacy 
     defer allocator.free(del_json);
     try std.testing.expect(std.mem.indexOf(u8, del_json, "\"deleted\":true") != null);
     try std.testing.expect((try transcript.resolveExistingSessionDir(a, .{ .path = new_sessions }, link_work, sid_legacy_hash)) == null);
+}
+
+test "import_session refuses a copy id that is malformed or already used, and names a full disk" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var copies: session_copies.ActiveCopies = .{};
+    var active: session_copies.ActiveCopies.Active = .{ .copies = &copies, .id = "taken" };
+    try copies.begin(&active);
+    defer copies.end(&active);
+    const Case = struct { copy_id: []const u8, kind: []const u8 };
+    for ([_]Case{ .{ .copy_id = "taken", .kind = "copy_id_in_use" }, .{ .copy_id = "two words", .kind = "invalid_copy_id" }, .{ .copy_id = "", .kind = "invalid_copy_id" } }) |case| {
+        const request = try std.json.Stringify.valueAlloc(allocator, .{ .cwd = root, .source = "metacodes", .path = "/nowhere/transcript.jsonl", .copy_id = case.copy_id }, .{});
+        defer allocator.free(request);
+        var failure: Failure = .{ .status = 0, .message = "" };
+        try std.testing.expectError(error.Refused, importSession(&copies, request, &failure));
+        defer allocator.free(failure.result.?);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
+        try std.testing.expect(std.mem.indexOf(u8, failure.result.?, case.kind) != null);
+    }
+    var full: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, @as(Error!void, insufficientSpace(&full)));
+    defer allocator.free(full.result.?);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, full.status);
+    try std.testing.expectEqualStrings("{\"error\":\"insufficient_space\"}", full.result.?);
 }

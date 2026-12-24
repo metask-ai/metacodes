@@ -956,7 +956,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     if (terminal) |ui| {
         if (config.serve_port == null or config.serve_sessions != 0) {
-            var buf: [256]u8 = undefined;
+            var buf: [@import("metacodes-internal").core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             if (sessionOpenFailure(app, &buf)) |reason| {
                 ui.abandon(ui.ctx);
                 if (resumed_display_label) |label| {
@@ -1019,7 +1019,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const resumed = if (config.resume_session != null)
         app.resumePersistedConversation() catch |err| {
             ui.abandon(ui.ctx);
-            var buf: [256]u8 = undefined;
+            var buf: [@import("metacodes-internal").core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             const reason = switch (err) {
                 error.SessionAlreadyOpen => app.describeTranscriptConflict(&buf),
                 error.UnsupportedTranscriptFormat => app.transcript_format_unsupported orelse resumeLoadFailure(err),
@@ -1071,6 +1071,7 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
     if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.HandoffInProgress) return "session is being handed over to another application; try again in a moment";
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
     if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";

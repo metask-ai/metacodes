@@ -3,10 +3,14 @@ use serde::Deserialize;
 use super::Effect;
 use super::UiState;
 use super::calls::Ask;
+use super::share_text::goal_only_here;
+use crate::kernel::Call;
 use crate::kernel::GoalAction;
 use crate::kernel::GoalCall;
+use crate::kernel::Kernel;
 use crate::kernel::Reply;
 use crate::kernel::WakeupStop;
+use crate::kernel::share::ContentId;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
 use crate::transcript::Logical;
@@ -225,6 +229,65 @@ pub const WAKEUP_HOLDS_LOOP: &str = "WakeupPending";
 pub const GOAL_STAYS_ACTIVE: &str =
     "The goal is still active; fix the cause, then /goal run to continue.";
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub status: Option<String>,
+    pub paused: bool,
+    pub failed: Option<String>,
+    pub unsaved: Option<String>,
+}
+
+pub fn settle<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    opened: &ContentId,
+    current: &ContentId,
+) -> Settled {
+    let status = match kernel.call(&Call::Goal(GoalCall::Get)) {
+        Ok(Reply::Json(json)) => decode(&json).map(|goal| goal.status),
+        Ok(_) => None,
+        Err(why) => {
+            return Settled {
+                failed: Some(why),
+                ..Settled::default()
+            };
+        }
+    };
+    if status.as_deref() != Some("active") || kernel.goal_anchor().as_ref() == Some(opened) {
+        if status.is_some() && current != opened {
+            kernel.store_goal_anchor(Some(current));
+        }
+        return Settled {
+            status,
+            ..Settled::default()
+        };
+    }
+    let paused = match kernel.call(&Call::Goal(GoalCall::Action(GoalAction::Pause))) {
+        Ok(Reply::Json(json)) => decode(&json).map(|goal| goal.status),
+        Ok(Reply::GoalUnsaved { json, why }) => {
+            return Settled {
+                status: decode(&json).map(|goal| goal.status),
+                paused: true,
+                unsaved: Some(why),
+                ..Settled::default()
+            };
+        }
+        Ok(_) => status,
+        Err(why) => {
+            return Settled {
+                status,
+                failed: Some(why),
+                ..Settled::default()
+            };
+        }
+    };
+    kernel.store_goal_anchor(Some(current));
+    Settled {
+        status: paused,
+        paused: true,
+        ..Settled::default()
+    }
+}
+
 pub fn stop_loop(state: &mut UiState) -> Vec<Effect> {
     state.loop_remaining = None;
     let mut fx = say(state, CellKind::CommandResult, "Loop continuation stopped.");
@@ -273,9 +336,10 @@ fn show(state: &mut UiState, text: &str) -> Vec<Effect> {
 }
 
 pub fn reply(state: &mut UiState, call: &GoalCall, outcome: Result<Reply, String>) -> Vec<Effect> {
-    let json = match outcome {
-        Ok(Reply::Json(json)) => json,
-        Ok(_) => String::new(),
+    let (json, unsaved) = match outcome {
+        Ok(Reply::Json(json)) => (json, None),
+        Ok(Reply::GoalUnsaved { json, why }) => (json, Some(why)),
+        Ok(_) => (String::new(), None),
         Err(err) => return failed(state, &err),
     };
     let goal = decode(&json);
@@ -286,7 +350,11 @@ pub fn reply(state: &mut UiState, call: &GoalCall, outcome: Result<Reply, String
         GoalCall::Edit(_) => format!("Goal updated.\n{}", describe(goal.as_ref())),
         GoalCall::Get | GoalCall::Budget(_) | GoalCall::Action(_) => describe(goal.as_ref()),
     };
-    show(state, &text)
+    let fx = show(state, &text);
+    match unsaved {
+        Some(why) => say(state, CellKind::Warning, &goal_only_here(&why)),
+        None => fx,
+    }
 }
 
 pub fn loop_status(state: &UiState, goal: Option<&Goal>) -> String {
