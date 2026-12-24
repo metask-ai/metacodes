@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod session_files;
+
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::io::BufReader;

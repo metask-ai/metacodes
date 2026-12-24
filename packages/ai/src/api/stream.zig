@@ -1084,9 +1084,14 @@ pub const RetryReporter = struct {
     failedFn: *const fn (state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool,
     beforeAttemptFn: *const fn (state: *anyopaque, attempt: u32, max: u32) bool,
     attempts_before: u32 = 0,
+    failureFn: ?*const fn (state: *anyopaque, failure: []const u8) void = null,
 
     pub fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64) bool {
         return self.failedFn(self.state, attempt, max, delay_ms);
+    }
+
+    pub fn noteFailure(self: RetryReporter, failure: []const u8) void {
+        if (self.failureFn) |note| note(self.state, failure);
     }
 
     pub fn beforeAttempt(self: RetryReporter, attempt: u32, max: u32) bool {
