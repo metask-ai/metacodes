@@ -5,6 +5,7 @@
 //! each direction. Native catalog admission and permission remain upstream.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const child_process = @import("platform").process;
@@ -186,7 +187,7 @@ pub fn stage(
     try verifyEntrypoint(package.entrypoint, package.expected_sha256);
     const body = parseFrame(captured.stdout, MAX_HANDSHAKE_RESPONSE_BYTES) catch
         return error.InvalidFrame;
-    const response = std.json.parseFromSliceLeaky(RawHandshake, allocator, body, .{
+    const response = json_depth.parseFromSliceLeaky(RawHandshake, allocator, body, .{
         .ignore_unknown_fields = false,
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",

@@ -6,6 +6,7 @@
 //! A list that does not say `has_more: true` with a `last_id` is complete.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 
 /// Pages read at most. Each continuation asks for `PAGE_LIMIT` entries, so
 /// this bounds a list at tens of thousands of models while a server that
@@ -58,7 +59,7 @@ pub fn merge(gpa: std.mem.Allocator, pages: []const []const u8) error{OutOfMemor
     w.writeAll("{\"object\":\"list\",\"data\":[") catch return error.OutOfMemory;
     var first = true;
     for (pages) |page| {
-        var parsed = std.json.parseFromSlice(std.json.Value, gpa, page, .{}) catch |err| switch (err) {
+        var parsed = json_depth.parseFromSlice(std.json.Value, gpa, page, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -69,7 +70,7 @@ pub fn merge(gpa: std.mem.Allocator, pages: []const []const u8) error{OutOfMemor
         for (data.array.items) |entry| {
             if (!first) w.writeByte(',') catch return error.OutOfMemory;
             first = false;
-            std.json.Stringify.value(entry, .{}, w) catch return error.OutOfMemory;
+            json_depth.write(entry, .{}, w) catch return error.OutOfMemory;
         }
     }
     w.writeAll("],\"has_more\":false}") catch return error.OutOfMemory;

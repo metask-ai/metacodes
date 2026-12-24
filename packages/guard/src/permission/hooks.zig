@@ -48,6 +48,7 @@
 //! 不会报错,只会永不触发,所以要在作者看得见的地方说出来:`/hooks` 列出,启动横幅与 `/doctor` 计数。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const builtin = @import("builtin");
 const process = @import("platform").process;
 const shell_mod = @import("../core/shell.zig");
@@ -400,7 +401,7 @@ pub fn reportUnreadFile(
     path: []const u8,
     content: []const u8,
 ) error{OutOfMemory}!void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |err| switch (err) {
+    var parsed = json_depth.parseFromSlice(std.json.Value, alloc, content, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -434,7 +435,7 @@ pub fn parseAndMerge(alloc: std.mem.Allocator, layers: []const Layer, diag: ?*Di
     }
     for (layers) |layer| {
         const rep: ?Reporter = if (diag) |d| .{ .diag = d, .source = layer.path } else null;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, layer.content, .{}) catch |err| {
+        var parsed = json_depth.parseFromSlice(std.json.Value, alloc, layer.content, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (rep) |r| try r.add(.invalid_json, "", .{}, "not valid JSON ({s}); none of this file's hooks load", .{@errorName(err)});
             continue;
@@ -1663,6 +1664,23 @@ test "diagnostics: invalid JSON names the file and keeps the other layers" {
     const problem = diag.find(.invalid_json).?;
     try testing.expectEqualStrings("/p/.claude/settings.json", problem.source);
     try testing.expectEqualStrings("", problem.location);
+    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0]);
+    try testing.expect(!set.hasPre());
+}
+
+test "diagnostics: a settings file nested 300 levels deep loads none of its hooks and keeps the other layers" {
+    const alloc = testing.allocator;
+    var diag = Diagnostics.init(alloc);
+    defer diag.deinit();
+    const deep = try json_depth.nested(alloc, "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"pre.sh\"}]}]},\"x\":", 300, "}");
+    defer alloc.free(deep);
+    const layers = [_]Layer{
+        .{ .path = "/p/.claude/settings.json", .content = deep },
+        .{ .path = "/u/.claude/settings.json", .content = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"mem.sh\"}]}]}}" },
+    };
+    var set = try parseAndMerge(alloc, &layers, &diag);
+    defer set.deinit();
+    try testing.expectEqualStrings("/p/.claude/settings.json", diag.find(.invalid_json).?.source);
     try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0]);
     try testing.expect(!set.hasPre());
 }

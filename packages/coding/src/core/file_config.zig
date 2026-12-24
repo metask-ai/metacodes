@@ -12,6 +12,7 @@
 //! 本模块只负责"从文件加载" + "保存到文件"。CLI 和 env 合并由 main.zig 控制。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -185,7 +186,7 @@ fn parseJson(allocator: std.mem.Allocator, data: []const u8) !FileConfig {
     cfg.verbose = parseBoolField(data, "verbose");
     cfg.no_theme = parseBoolField(data, "no_theme");
     // Preview opt-in is a root field, never a similarly named nested one.
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
+    const parsed = json_depth.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return cfg,
     };
@@ -298,7 +299,7 @@ pub fn ignoredNotice(gpa: std.mem.Allocator, state_root: []const u8) error{OutOf
         else => return null,
     };
     defer gpa.free(data);
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, data, .{}) catch |err| switch (err) {
+    const parsed = json_depth.parseFromSlice(std.json.Value, gpa, data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -447,6 +448,30 @@ test "a malformed existing document is never silently overwritten" {
     const untouched = try readWhole(a, path_z);
     defer a.free(untouched);
     try std.testing.expectEqualStrings("{ this is not json", untouched);
+}
+
+test "a config.json nested 300 levels deep reads as defaults and is never overwritten" {
+    const a = std.testing.allocator;
+    var path_buf: [512]u8 = undefined;
+    const path = tt.path(&path_buf, "config-deep-test.json");
+    const path_z: [:0]const u8 = path;
+    defer _ = pfs.unlinkPath(path_z) catch {};
+    const deep = try json_depth.nested(a, "{\"auto_title\":false,\"preview\":true,\"x\":", 300, "}");
+    defer a.free(deep);
+    {
+        const fd = pfs.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer _ = pfs.close(fd);
+        try std.testing.expect(pfs.writeAll(fd, deep));
+    }
+    var cfg = try parseJson(a, deep);
+    defer cfg.deinit(a);
+    try std.testing.expect(cfg.preview == null);
+    try std.testing.expect(cfg.auto_title == null);
+    try std.testing.expectError(error.MalformedExistingConfig, saveToFile(.{ .model = "x" }, a, path));
+    const untouched = try readWhole(a, path_z);
+    defer a.free(untouched);
+    try std.testing.expectEqualStrings(deep, untouched);
 }
 
 test "an unreadable existing document is never treated as empty" {

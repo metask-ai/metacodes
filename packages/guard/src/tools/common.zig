@@ -7,6 +7,7 @@ const artifact_store = @import("../core/tool_result_artifact.zig");
 const spawn = @import("metacodes-base").util.spawn;
 const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 
 /// nowMs：毫秒时间戳，复用 util/time.zig 的单一实现
 fn nowMs() util_time.Millis {
@@ -61,6 +62,7 @@ pub const ArgsError = error{
     DuplicateArgumentKey,
     /// The arguments are not one well-formed JSON object.
     InvalidArgumentsJson,
+    ArgumentsTooDeep,
     OutOfMemory,
 };
 
@@ -119,7 +121,7 @@ pub fn canonicalizeArgsWithAliases(allocator: std.mem.Allocator, args: []const u
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args, .{
+    const value = json_depth.parseFromSliceLeaky(std.json.Value, arena, args, .{
         .duplicate_field_behavior = .@"error",
         .parse_numbers = false,
         // A string value may be as long as the arguments themselves (Write
@@ -128,6 +130,7 @@ pub fn canonicalizeArgsWithAliases(allocator: std.mem.Allocator, args: []const u
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.DuplicateField => error.DuplicateArgumentKey,
+        error.JsonNestingTooDeep => error.ArgumentsTooDeep,
         else => error.InvalidArgumentsJson,
     };
     if (value != .object) return error.InvalidArgumentsJson;
@@ -138,7 +141,10 @@ pub fn canonicalizeArgsWithAliases(allocator: std.mem.Allocator, args: []const u
     };
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    json_depth.write(value, .{}, &out.writer) catch |err| return switch (err) {
+        error.JsonNestingTooDeep => error.ArgumentsTooDeep,
+        error.WriteFailed => error.OutOfMemory,
+    };
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -636,6 +642,19 @@ test "canonicalizeArgs: duplicate keys at any level are refused" {
     try std.testing.expectError(error.DuplicateArgumentKey, canonicalizeArgs(a, "{\"file_path\":\"a\",\"file_path\":\"b\"}"));
     try std.testing.expectError(error.DuplicateArgumentKey, canonicalizeArgs(a, "{\"pattern\":\"x\",\"-i\":true,\"-n\":true,\"-i\":true,\"-n\":true}"));
     try std.testing.expectError(error.DuplicateArgumentKey, canonicalizeArgs(a, "{\"o\":{\"k\":1,\"k\":1}}"));
+}
+
+test "canonicalizeArgs: arguments nested 300 levels deep are refused, not written back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"command\":\"true\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.ArgumentsTooDeep, canonicalizeArgs(a, deep));
+    try std.testing.expect(!try sameArgs(a, deep, "{\"command\":\"true\"}"));
+    const at_limit = try json_depth.nested(a, "{\"command\":\"true\",\"x\":", json_depth.max_depth - 1, "}");
+    defer a.free(at_limit);
+    const canonical = try canonicalizeArgs(a, at_limit);
+    defer a.free(canonical);
+    try std.testing.expectEqualStrings(at_limit, canonical);
 }
 
 test "canonicalizeArgs: anything but one JSON object is refused" {

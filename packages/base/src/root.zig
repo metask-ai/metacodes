@@ -54,6 +54,7 @@ pub const util = struct {
     pub const http = @import("util/http.zig");
     pub const http_surface = @import("util/http_surface.zig");
     pub const json = @import("util/json.zig");
+    pub const json_depth = @import("util/json_depth.zig");
     pub const json_merge = @import("util/json_merge.zig");
     pub const log = @import("util/log.zig");
     pub const model = @import("util/model.zig");

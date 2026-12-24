@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const auth = @import("../core/auth.zig");
 const oauth = @import("../provider/oauth.zig");
 const ids = @import("../provider/ids.zig");
@@ -297,7 +298,7 @@ fn readAuthObject(arena: std.mem.Allocator, path: []const u8) !std.json.ObjectMa
         if (n == 0) break;
         try content.appendSlice(arena, buf[0..@intCast(n)]);
     }
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, content.items, .{});
+    const value = try json_depth.parseFromSliceLeaky(std.json.Value, arena, content.items, .{});
     return switch (value) {
         .object => |object| object,
         else => error.InvalidCredentials,
@@ -352,7 +353,7 @@ fn unlinkAuthFile(path_z: [*:0]const u8) error{UnlinkFailed}!void {
 }
 
 fn writeAuthObject(allocator: std.mem.Allocator, path: []const u8, object: std.json.ObjectMap) !void {
-    const bytes = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = object }, .{ .whitespace = .indent_2 });
+    const bytes = try json_depth.writeAlloc(allocator, std.json.Value{ .object = object }, .{ .whitespace = .indent_2 });
     defer allocator.free(bytes);
     try fs_util.writeAtomicPrivate(allocator, path, bytes);
 }

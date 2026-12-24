@@ -4,6 +4,7 @@
 //! 单层文件不存在 / 解析失败 → 只 log,不阻塞其它层和启动。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const settings = @import("settings.zig");
@@ -116,7 +117,7 @@ fn maybePushFile(
     };
     defer alloc.free(content);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |e| {
+    var parsed = json_depth.parseFromSlice(std.json.Value, alloc, content, .{}) catch |e| {
         return pushBroken(alloc, layers, source, path, e);
     };
     defer parsed.deinit();
@@ -224,6 +225,23 @@ test "load: a settings file that does not parse starts in default and bypass sta
     try testing.expect(!ms.allowsMode(.bypass_permissions));
     try testing.expect(!ms.allowsMode(.auto));
     try testing.expect(ms.isAutoModeDisabled());
+}
+
+test "load: a settings file nested 300 levels deep is a broken layer: default start, bypass off" {
+    const alloc = testing.allocator;
+    var path_buf: [512]u8 = undefined;
+    const path = @import("metacodes-base").tools.test_tmp.path(&path_buf, "cczig_deep_settings.json");
+    const deep = try json_depth.nested(alloc, "{\"permissions\":{\"defaultMode\":\"dontAsk\",\"allow\":[\"Bash\"]},\"x\":", 300, "}");
+    defer alloc.free(deep);
+    try writeSettingsFile(path, deep);
+    defer pfs.unlinkPath(path.ptr) catch {};
+
+    var ms = try load(alloc, .{ .cli = path, .home = "", .project_root = null, .managed = null });
+    defer ms.deinit();
+    try testing.expectEqual(@as(usize, 1), ms.layers.len);
+    try testing.expectEqual(@as(usize, 0), ms.layers[0].allow.len);
+    try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
+    try testing.expect(!ms.allowsMode(.bypass_permissions));
 }
 
 test "load: a settings path that cannot be read starts in default and bypass stays off" {

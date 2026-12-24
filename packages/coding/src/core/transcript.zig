@@ -22,6 +22,7 @@
 //! 用临时文件 + renameReplace 原子替换。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const ppaths = @import("platform").paths;
@@ -3781,12 +3782,12 @@ pub fn mergeRefreshedMeta(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const legacy = std.json.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
+    const legacy = json_depth.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidLegacyMeta,
     };
     if (legacy != .object) return error.InvalidLegacyMeta;
-    const shared = std.json.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
+    const shared = json_depth.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidSharedMeta,
     };
@@ -3818,7 +3819,10 @@ pub fn mergeRefreshedMeta(
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = merged }, .{}, &out.writer) catch return error.OutOfMemory;
+    json_depth.write(std.json.Value{ .object = merged }, .{}, &out.writer) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.InvalidSharedMeta,
+    };
     out.writer.writeAll("\n") catch return error.OutOfMemory;
     if (out.written().len > MAX_META_BYTES) return error.MetaTooLarge;
     return out.toOwnedSlice() catch error.OutOfMemory;
@@ -4493,6 +4497,51 @@ test "write then load roundtrip" {
     try std.testing.expectEqualStrings("hello", conv2.messages.items[0].blocks[0].text);
     try std.testing.expectEqualStrings("hi there", conv2.messages.items[1].blocks[0].text);
     try std.testing.expectEqualStrings("follow up", conv2.messages.items[2].blocks[0].text);
+}
+
+test "a session holding values nested 300 levels deep writes, loads and keeps them byte for byte" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const tmp_home = util_fs.testing.perPidDir(&home_buf, "cc-zig-transcript-deep");
+    util_fs.testing.rmrfBestEffort(tmp_home);
+    defer util_fs.testing.rmrfBestEffort(tmp_home);
+    const deep_input = try json_depth.nested(a, "{\"command\":\"true\",\"x\":", 300, "}");
+    defer a.free(deep_input);
+    var writer = try Writer.init(a, "/dummy", .{ .path = tmp_home }, "m", genSessionId());
+    defer writer.deinit();
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "go");
+        const tu = try a.alloc(msg_mod.Block, 1);
+        tu[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Bash"), .input = try a.dupe(u8, deep_input) } };
+        try conv.append(.{ .role = .assistant, .blocks = tu });
+        const blocks = try a.alloc(msg_mod.Block, 1);
+        blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = try a.dupe(u8, deep_input), .is_error = true } };
+        try conv.append(.{ .role = .user, .blocks = blocks });
+        writer.flush(&conv);
+    }
+    var loaded = Conversation.init(a);
+    defer loaded.deinit();
+    try loadTranscript(&loaded, writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 3), loaded.messages.items.len);
+    try std.testing.expectEqualStrings(deep_input, loaded.messages.items[1].blocks[0].tool_use.input);
+    try std.testing.expectEqualStrings(deep_input, loaded.messages.items[2].blocks[0].tool_result.content);
+
+    const deep_block = try json_depth.nested(a, "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"citation\",\"source\":", 300, "}]}");
+    defer a.free(deep_block);
+    var parsed = try parseMessageLine(deep_block, a);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), parsed.blocks.len);
+    try std.testing.expectEqualStrings(deep_block["{\"role\":\"assistant\",\"blocks\":[".len .. deep_block.len - 2], parsed.blocks[0].unknown);
+}
+
+test "mergeRefreshedMeta: a meta.json nested 300 levels deep is refused, not written back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"title\":\"t\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidSharedMeta, mergeRefreshedMeta(a, "{\"title\":\"old\"}", deep, false));
+    try std.testing.expectError(error.InvalidLegacyMeta, mergeRefreshedMeta(a, deep, "{\"title\":\"new\"}", false));
 }
 
 test "delivery watermark round-trip:消息级与块级 delivered 随 transcript 持久化,缺字段默认 false" {

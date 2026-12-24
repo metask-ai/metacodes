@@ -28,6 +28,7 @@
 //! not fail for memory.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const error_class = @import("error_class.zig");
 const last_error = @import("last_error.zig");
 const http_status = @import("http_status.zig");
@@ -527,12 +528,15 @@ fn redactLine(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?[]
 fn redactJson(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!JsonRedaction {
     const trimmed = std.mem.trim(u8, text, " \t\r");
     if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return .not_json;
-    var value = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
+    var value = json_depth.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .not_json,
     };
     if (!try redactValue(arena, &value)) return .clean;
-    return .{ .redacted = std.json.Stringify.valueAlloc(arena, value, .{}) catch return error.OutOfMemory };
+    return .{ .redacted = json_depth.writeAlloc(arena, value, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.JsonNestingTooDeep => return .not_json,
+    } };
 }
 
 fn redactValue(arena: std.mem.Allocator, value: *std.json.Value) error{OutOfMemory}!bool {
@@ -1417,6 +1421,15 @@ test "redactAlloc masks secrets inside JSON strings and keeps every JSONL record
         parsed.deinit();
     }
     try testing.expect(std.mem.indexOf(u8, redacted.text, "\"input_tokens\":5") != null);
+}
+
+test "redactAlloc masks a record nested 300 levels deep as text instead of rewriting it" {
+    const deep = try json_depth.nested(testing.allocator, "{\"api_key\":\"opaqueCredential789\",\"x\":", 300, "}");
+    defer testing.allocator.free(deep);
+    var redacted = try redactAlloc(testing.allocator, deep);
+    defer redacted.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, redacted.text, "opaqueCredential789") == null);
+    try testing.expectEqualSlices(u32, &.{1}, redacted.hit_lines);
 }
 
 test "a credential cut at a bound leaves nothing behind" {

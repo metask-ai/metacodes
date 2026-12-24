@@ -17,6 +17,7 @@
 //! 不做 must-read-first(notebook 通常不大,Read 单独读 cells)。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const tt = @import("metacodes-base").tools.test_tmp; // 测试 fixture 唯一路径(并发隔离)
 const pfs = @import("platform").fs;
 const filesystem = @import("../sandbox/filesystem.zig");
@@ -72,7 +73,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const content = try readFile(ctx, a, path);
     defer a.free(content);
 
-    var parsed = std.json.parseFromSlice(std.json.Value, a, content, .{}) catch return error.InvalidJson;
+    var parsed = json_depth.parseFromSlice(std.json.Value, a, content, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.NotebookTooDeep,
+        else => error.InvalidJson,
+    };
     defer parsed.deinit();
     const root = parsed.value;
     if (root != .object) return error.InvalidNotebook;
@@ -242,7 +247,10 @@ fn buildNewCell(allocator: std.mem.Allocator, cell_type: []const u8, source: []c
 fn serializeNotebook(allocator: std.mem.Allocator, root: std.json.Value) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
-    try std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &aw.writer);
+    json_depth.write(root, .{ .whitespace = .indent_2 }, &aw.writer) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.NotebookTooDeep,
+    };
     return try aw.toOwnedSlice();
 }
 
@@ -404,6 +412,23 @@ test "NotebookEdit: delete cell" {
     defer a.free(content);
     try testing.expect(std.mem.indexOf(u8, content, "## Title") == null);
     try testing.expect(std.mem.indexOf(u8, content, "x = 1") != null);
+}
+
+test "NotebookEdit: a notebook nested 300 levels deep is refused and left as it was" {
+    const a = testing.allocator;
+    var p_buf: [512]u8 = undefined;
+    const p = tt.path(&p_buf, "nbedit-deep.ipynb");
+    var args_buf: [1024]u8 = undefined;
+    defer pfs.unlinkPath(p.ptr) catch {};
+    const deep = try json_depth.nested(a, "{\"cells\":[{\"cell_type\":\"code\",\"id\":\"c1\",\"metadata\":{},\"source\":\"x = 1\",\"outputs\":", 300, ",\"execution_count\":null}],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}");
+    defer a.free(deep);
+    try writeNb(p, deep);
+
+    const ctx = ToolContext.simple(a);
+    try testing.expectError(error.NotebookTooDeep, execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"notebook_path\":\"{s}\",\"cell_id\":\"c1\",\"new_source\":\"y\"}}", .{p})));
+    const content = try readFile(&ctx, a, p);
+    defer a.free(content);
+    try testing.expectEqualStrings(deep, content);
 }
 
 test "NotebookEdit: cell_id not found errors" {

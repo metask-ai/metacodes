@@ -57,6 +57,7 @@ comptime {
     _ = @import("component/bounded_exit_test.zig");
     _ = @import("component/mcp_permission_test.zig");
     _ = @import("component/builtin_tool_permission_test.zig");
+    _ = @import("component/json_depth_test.zig");
     _ = @import("component/mcp_unavailable_notice_test.zig");
     _ = @import("component/mcp_reconnect_test.zig");
     _ = @import("component/mcp_hotplug_test.zig");
