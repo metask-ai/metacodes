@@ -1636,6 +1636,7 @@ fn stageMetaFile(dir: []const u8, bytes: []const u8) !void {
     if (stops_at == .create) return error.NoSpace;
     const tfd = pfs.open(tpath, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (tfd < 0) return errnoOpenError();
+    if (comptime @import("builtin").is_test) if (testing_hooks.while_writing_meta) |hook| hook();
     errdefer pfs.unlinkPath(tpath) catch {};
 
     var write_err: ?anyerror = null;
@@ -3730,6 +3731,7 @@ const testing_hooks = struct {
     var marker_room: MarkerRoom = .record;
     var before_replace: ?*const fn (fd: pfs.Fd) error{AccessDenied}!void = null;
     var set_size: ?*const fn (fd: pfs.Fd, size: u64) error{ResizeFailed}!void = null;
+    var while_writing_meta: if (@import("builtin").is_test) ?*const fn () void else void = if (@import("builtin").is_test) null else {};
 };
 
 pub const MergeMetaError = error{ OutOfMemory, InvalidLegacyMeta, InvalidSharedMeta, MetaTooLarge };
@@ -4456,6 +4458,87 @@ test "a flush replaces meta.json while a session reader still holds it open, and
     const landed = try readMetaForTest(a, writer.dir);
     defer a.free(landed);
     try std.testing.expect(!std.mem.eql(u8, opened, landed));
+}
+
+const SaveMoment = enum { appending, rewriting, writing_meta };
+
+fn expectSavedWhileAProgramRuns(moment: SaveMoment) !void {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Child = @import("platform").test_support.InheritingChild;
+    const Started = struct {
+        var child: ?Child = null;
+
+        fn start() void {
+            if (child == null) child = Child.start() catch null;
+        }
+
+        fn write(fd: pfs.Fd, bytes: []const u8) error{ NoSpace, WriteFailed }!void {
+            start();
+            if (!pfs.writeAll(fd, bytes)) return error.WriteFailed;
+        }
+
+        fn stop() void {
+            if (child) |*running| running.stop();
+            child = null;
+        }
+    };
+    var step: []const u8 = "the first save";
+    errdefer std.debug.print("a program started while {s}, failed at: {s}\n", .{ @tagName(moment), step });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = root }, "m", genSessionId());
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "turn one");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    step = "the save it is started in";
+    defer Started.stop();
+    switch (moment) {
+        .appending, .rewriting => testing_hooks.write = Started.write,
+        .writing_meta => testing_hooks.while_writing_meta = Started.start,
+    }
+    defer {
+        testing_hooks.write = null;
+        testing_hooks.while_writing_meta = null;
+    }
+    try conv.appendText(.assistant, "turn two");
+    if (moment == .rewriting) writer.rewriteOnNextFlush();
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    testing_hooks.write = null;
+    testing_hooks.while_writing_meta = null;
+    try std.testing.expect(Started.child != null);
+
+    step = "replacing the whole file afterwards";
+    try conv.appendText(.user, "turn three");
+    writer.rewriteOnNextFlush();
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    step = "adding a turn afterwards";
+    try conv.appendText(.assistant, "turn four");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    step = "reading it back";
+    try std.testing.expect(Started.child.?.isRunning());
+    const saved = try readFileForTest(a, writer.dir, "transcript.jsonl");
+    defer a.free(saved);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, saved, "\n"));
+    for ([_][]const u8{ "turn one", "turn two", "turn three", "turn four" }) |turn| try std.testing.expect(std.mem.indexOf(u8, saved, turn) != null);
+    std.debug.print("ran on Windows: a program started while {s} does not keep the conversation from being saved\n", .{@tagName(moment)});
+}
+
+test "a program started while a turn is being added does not keep the conversation from being saved" {
+    try expectSavedWhileAProgramRuns(.appending);
+}
+
+test "a program started while the conversation is being rewritten does not keep it from being saved" {
+    try expectSavedWhileAProgramRuns(.rewriting);
+}
+
+test "a program started while meta.json is being written does not keep the conversation from being saved" {
+    try expectSavedWhileAProgramRuns(.writing_meta);
 }
 
 test "write then load roundtrip" {
