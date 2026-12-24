@@ -36636,11 +36636,8 @@ test "L2 saved-session: ABI resume on migration failure keeps transcript, artifa
         try std.testing.expect(!pathExists(canonical_new_dir));
     }
 
-    const mig_lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ shared_sessions_dir, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
-    const mig_lock_fd = pfs.open(mig_lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
-    try std.testing.expect(mig_lock_fd >= 0);
-    defer pfs.close(mig_lock_fd);
-    try pfs.tryLockExclusive(mig_lock_fd);
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, try std.fs.path.join(arena, &.{ shared_sessions_dir, "projects" }));
+    try abiWriteFile(arena, shared_sessions_dir, "projects", "not a directory");
 
     var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
     host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
