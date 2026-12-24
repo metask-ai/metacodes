@@ -887,10 +887,26 @@ fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const
         pos += @intCast(n);
     }
     if (comptime @import("builtin").os.tag != .windows) {
-        if (mode) |bits| {
-            if (std.c.fchmod(fd, @intCast(bits)) != 0) return error.WriteError;
-        }
+        if (mode) |bits| try keepMode(fd, bits);
     }
+}
+
+pub var fchmod_errno_for_test: ?std.c.E = null;
+
+fn keepMode(fd: pfs.Fd, bits: u32) !void {
+    if (pfs.fileInfo(fd)) |info| {
+        if (info.mode & 0o7777 == bits) return;
+    } else |_| {}
+    const failed: c_int = if (@import("builtin").is_test and fchmod_errno_for_test != null)
+        @intFromEnum(fchmod_errno_for_test.?)
+    else blk: {
+        if (std.c.fchmod(fd, @intCast(bits)) == 0) return;
+        break :blk pfs.lastErrno();
+    };
+    const tag = pfs.errnoTag(failed) orelse return error.WriteError;
+    const unsupported = tag == .PERM or tag == .INVAL or tag == .NOSYS or tag == .OPNOTSUPP or
+        (comptime @hasField(std.c.E, "NOTSUP")) and tag == @field(std.c.E, "NOTSUP");
+    if (!unsupported) return error.WriteError;
 }
 
 fn replaceable(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) bool {
@@ -2069,4 +2085,32 @@ test "execute: a Move to onto a file that was only partly read is refused" {
     try testing.expectError(error.MoveTargetExists, execute(&ctx, args));
     try expectFileHolds(tmp.dir, "a.txt", "alpha\n");
     try expectFileHolds(tmp.dir, "b.txt", "one\ntwo\nthree\n");
+}
+
+test "execute: a Move to onto a volume that cannot set permission bits still moves, and another chmod failure keeps the source" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "run.sh", .data = "echo one\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "keep.sh", .data = "echo keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    for ([_][]const u8{ "run.sh", "keep.sh" }) |name| {
+        const path = try std.fs.path.joinZ(a, &.{ root, name });
+        defer a.free(path);
+        try testing.expectEqual(@as(c_int, 0), pfs.chmod(path.ptr, 0o750));
+    }
+    defer fchmod_errno_for_test = null;
+
+    fchmod_errno_for_test = .PERM;
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: run.sh\n*** Move to: start.sh\n@@\n-echo one\n+echo two\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "start.sh", "echo two\n");
+
+    fchmod_errno_for_test = .IO;
+    try testing.expectError(error.WriteError, applyIn(a, root, "*** Begin Patch\n*** Update File: keep.sh\n*** Move to: moved.sh\n@@\n-echo keep\n+echo moved\n*** End Patch\n"));
+    try expectFileHolds(tmp.dir, "keep.sh", "echo keep\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("keep.sh moved.sh start.sh", names);
 }
