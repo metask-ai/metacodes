@@ -40,8 +40,8 @@ const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 /// startup) names another origin. Borrowed from `token_json` or the
 /// environment; null when neither names a gateway origin.
 pub fn gatewayOf(arena: std.mem.Allocator, token_json: []const u8) ?[]const u8 {
-    if (std.c.getenv("METASK_GATEWAY_URL")) |raw| {
-        const gateway = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    if (metask_oauth.gatewayOverride()) |raw| {
+        const gateway = std.mem.trimEnd(u8, raw, "/");
         return if (metask_oauth.isGatewayOrigin(gateway)) gateway else null;
     }
     const outcome = provider_oauth.parseTokenResponse(arena, token_json) catch return null;
@@ -389,7 +389,7 @@ pub const Worker = struct {
         if (outcome.refresh_token == null) return self.fail(.token_response, error.MissingRefreshToken);
         const gateway = gatewayOf(arena.allocator(), token_json) orelse return self.fail(
             .token_response,
-            if (outcome.gateway_url == null and std.c.getenv("METASK_GATEWAY_URL") == null) error.MetaskGatewayMissing else error.MetaskGatewayNotOrigin,
+            if (outcome.gateway_url == null and metask_oauth.gatewayOverride() == null) error.MetaskGatewayMissing else error.MetaskGatewayNotOrigin,
         );
 
         if (!self.list_models) {

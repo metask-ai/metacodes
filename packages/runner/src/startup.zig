@@ -550,13 +550,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
 
     // --- 预置应答队列(Stage 3):--answers-file 优先,METACODES_ANSWERS env 兜底 ---
-    if (config.answers_file) |p| {
-        answer_queue.loadFromFile(allocator, p) catch |e|
-            log.warn("answers", "load answers-file {s} failed: {s}", .{ p, @errorName(e) });
-    } else if (std.c.getenv("METACODES_ANSWERS")) |c| {
-        answer_queue.loadFromFile(allocator, std.mem.span(c)) catch |e|
-            log.warn("answers", "load METACODES_ANSWERS failed: {s}", .{@errorName(e)});
-    }
+    try loadAnswers(allocator, config.answers_file);
 
     // --- record/replay cassette 录制目录(Stage 7)---
     if (config.record_dir) |dir| recorder.setDir(dir);
@@ -2151,4 +2145,36 @@ test "formatResumeFailure strips terminal escape sequences and control character
     const empty_only = try formatResumeFailure(a, "\x1b]0;pwn\x07", "locked");
     defer a.free(empty_only);
     try std.testing.expectEqualStrings("error: cannot resume session '(untitled session)': locked", empty_only);
+}
+
+fn loadAnswers(allocator: std.mem.Allocator, answers_file: ?[]const u8) error{OutOfMemory}!void {
+    const log = @import("metacodes-internal").util.log;
+    if (answers_file) |p| {
+        answer_queue.loadFromFile(allocator, p) catch |e|
+            log.warn("answers", "load answers-file {s} failed: {s}", .{ p, @errorName(e) });
+    } else if (try platform_paths.envUtf8(allocator, "METACODES_ANSWERS")) |answers_path| {
+        defer allocator.free(answers_path);
+        answer_queue.loadFromFile(allocator, answers_path) catch |e|
+            log.warn("answers", "load METACODES_ANSWERS failed: {s}", .{@errorName(e)});
+    }
+}
+
+test "METACODES_ANSWERS set while the process runs names a file under a non-ASCII directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "应答");
+    try tmp.dir.writeFile(io, .{ .sub_path = "应答/answers.txt", .data = "y\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "应答", "answers.txt" });
+    defer a.free(path);
+    answer_queue.resetForTest();
+    defer answer_queue.resetForTest();
+    defer platform_paths.setEnvUtf8("METACODES_ANSWERS", null) catch {};
+    try platform_paths.setEnvUtf8("METACODES_ANSWERS", path);
+    try loadAnswers(a, null);
+    try std.testing.expect(answer_queue.wasLoaded());
+    try std.testing.expectEqualStrings("y", answer_queue.pop().?);
 }

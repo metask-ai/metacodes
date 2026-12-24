@@ -247,12 +247,27 @@ fn writeStatus(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *
     try writeAuthFile(out, arena, root);
     try out.raw(",\"api_key_env\":");
     try out.boolean(nonEmptyEnv(core_auth.METASK_API_KEY_ENV));
+    try out.raw(",\"site\":");
+    try out.optionalString(try addressOnly(arena, metask_oauth.siteUrl()));
+    try out.raw(",\"gateway_override\":");
+    try out.optionalString(if (metask_oauth.gatewayOverride()) |raw| try addressOnly(arena, std.mem.trimEnd(u8, raw, "/")) else null);
     try out.raw("},\"providers\":[");
     for (host.registry.profiles.items, 0..) |*profile, index| {
         if (index > 0) try out.raw(",");
         try writeProvider(out, arena, root, host, profile);
     }
     try out.raw("]}");
+}
+
+fn addressOnly(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8 {
+    const scheme_end = (std.mem.indexOf(u8, raw, "://") orelse return null) + "://".len;
+    var after = raw[scheme_end..];
+    const before_path = after[0 .. std.mem.indexOfScalar(u8, after, '/') orelse after.len];
+    if (std.mem.lastIndexOfScalar(u8, before_path, '@')) |at| after = after[at + 1 ..];
+    const host_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
+    const rest = after[host_end..];
+    const path = rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len];
+    return try std.mem.concat(arena, u8, &.{ raw[0..scheme_end], after[0..host_end], path });
 }
 
 fn nonEmptyEnv(name: [*:0]const u8) bool {
@@ -1296,4 +1311,16 @@ fn writeImport(out: *Writer, host: *provider_host.Host, provider: []const u8, ou
     try out.raw(",\"replaced\":");
     try out.string(@tagName(outcome));
     try out.raw("}");
+}
+
+test "addressOnly drops user info, query and fragment and keeps scheme, host, port and path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080", (try addressOnly(arena, "http://user:pass@127.0.0.1:8080?token=abc")).?);
+    try std.testing.expectEqualStrings("https://site.example/base", (try addressOnly(arena, "https://u:p@site.example/base?x=1#frag")).?);
+    try std.testing.expectEqualStrings("https://site.example", (try addressOnly(arena, "https://u:p?x@site.example?q")).?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/a@b", (try addressOnly(arena, "http://127.0.0.1:9/a@b?k=v")).?);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com", (try addressOnly(arena, core_auth.METASK_SITE_URL)).?);
+    try std.testing.expect((try addressOnly(arena, "not a url")) == null);
 }

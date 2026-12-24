@@ -11,6 +11,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const sync = @import("sync.zig");
+
 const is_windows = builtin.os.tag == .windows;
 
 /// null 设备路径（丢弃写入的目标，如子进程 stderr 重定向）。
@@ -239,6 +241,136 @@ pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[
     const value = std.mem.span(raw);
     if (value.len == 0) return null;
     return try gpa.dupeZ(u8, value);
+}
+
+pub fn envUtf8(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[:0]u8 {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return null;
+        if (wlen >= wname.len) return null;
+        wname[wlen] = 0;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
+        if (n == 0) return switch (std.os.windows.GetLastError()) {
+            .SUCCESS => try gpa.dupeZ(u8, ""),
+            else => null,
+        };
+        if (n >= wbuf.len) return null;
+        if (wideEnvUtf8Len(wbuf[0..n]) == null) return null;
+        return std.unicode.utf16LeToUtf8AllocZ(gpa, wbuf[0..n]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return null;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return null;
+    return try gpa.dupeZ(u8, std.mem.span(raw));
+}
+
+pub const InternedEnv = union(enum) {
+    unset,
+    value: []const u8,
+    table_full: ?[]const u8,
+};
+
+pub fn EnvInternTable(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+        const Entry = struct { name: []const u8, value: []const u8 };
+
+        mutex: sync.Mutex = .{},
+        arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+        entries: [capacity]Entry = undefined,
+        count: usize = 0,
+        latest: [capacity]Entry = undefined,
+        latest_count: usize = 0,
+
+        pub fn intern(self: *Self, name: []const u8, value: []const u8) InternedEnv {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            for (self.entries[0..self.count]) |kept| {
+                if (std.mem.eql(u8, kept.name, name) and std.mem.eql(u8, kept.value, value)) return self.answerLocked(kept);
+            }
+            if (self.count == capacity) return .{ .table_full = self.latestLocked(name) };
+            const arena = self.arena.allocator();
+            const kept: Entry = .{
+                .name = arena.dupe(u8, name) catch return .{ .table_full = self.latestLocked(name) },
+                .value = arena.dupe(u8, value) catch return .{ .table_full = self.latestLocked(name) },
+            };
+            self.entries[self.count] = kept;
+            self.count += 1;
+            return self.answerLocked(kept);
+        }
+
+        pub fn unstored(self: *Self, name: []const u8) InternedEnv {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            return .{ .table_full = self.latestLocked(name) };
+        }
+
+        fn answerLocked(self: *Self, kept: Entry) InternedEnv {
+            for (self.latest[0..self.latest_count]) |*slot| {
+                if (std.mem.eql(u8, slot.name, kept.name)) {
+                    slot.value = kept.value;
+                    return .{ .value = kept.value };
+                }
+            }
+            self.latest[self.latest_count] = kept;
+            self.latest_count += 1;
+            return .{ .value = kept.value };
+        }
+
+        fn latestLocked(self: *const Self, name: []const u8) ?[]const u8 {
+            for (self.latest[0..self.latest_count]) |slot| {
+                if (std.mem.eql(u8, slot.name, name)) return slot.value;
+            }
+            return null;
+        }
+    };
+}
+
+pub const ENV_INTERN_CAPACITY = 256;
+var env_intern_table: EnvInternTable(ENV_INTERN_CAPACITY) = .{};
+
+pub fn envInterned(name: []const u8) InternedEnv {
+    return envInternedIn(ENV_INTERN_CAPACITY, &env_intern_table, name);
+}
+
+fn envInternedIn(comptime capacity: usize, table: *EnvInternTable(capacity), name: []const u8) InternedEnv {
+    if (is_windows) {
+        var wname: [256:0]u16 = undefined;
+        const wlen = std.unicode.utf8ToUtf16Le(&wname, name) catch return .unset;
+        if (wlen >= wname.len) return .unset;
+        wname[wlen] = 0;
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        SetLastError(0);
+        const n = GetEnvironmentVariableW(&wname, &wbuf, wbuf.len);
+        if (n == 0) return switch (std.os.windows.GetLastError()) {
+            .SUCCESS => table.intern(name, ""),
+            else => .unset,
+        };
+        if (n >= wbuf.len) return .unset;
+        const utf8_len = wideEnvUtf8Len(wbuf[0..n]) orelse return .unset;
+        var small: [4096]u8 = undefined;
+        const on_heap = utf8_len > small.len;
+        const utf8 = if (on_heap)
+            std.heap.page_allocator.alloc(u8, utf8_len) catch return table.unstored(name)
+        else
+            small[0..utf8_len];
+        defer if (on_heap) std.heap.page_allocator.free(utf8);
+        const len = std.unicode.utf16LeToUtf8(utf8, wbuf[0..n]) catch return .unset;
+        return table.intern(name, utf8[0..len]);
+    }
+    var zname: [256:0]u8 = undefined;
+    if (name.len >= zname.len) return .unset;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
+    const raw = std.c.getenv(zname[0..name.len :0].ptr) orelse return .unset;
+    return table.intern(name, std.mem.span(raw));
 }
 
 pub const RawEnvValue = union(enum) {
@@ -890,6 +1022,144 @@ test "envRaw and envIsPresent distinguish unset, empty, value, and too_long" {
         try std.testing.expect(SetEnvironmentVariableW(wname, &bad) != 0);
         try std.testing.expectEqual(RawEnvValue.too_long, envRaw(name, &buf));
         try std.testing.expect(envIsPresent(name));
+    }
+}
+
+test "envUtf8 returns an owned UTF-8 copy, an empty value as empty and an unset one as null" {
+    const a = std.testing.allocator;
+    const name = "METACODES_TEST_ENV_UTF8";
+    defer setEnvUtf8(name, null) catch {};
+    try setEnvUtf8(name, null);
+    try std.testing.expect((try envUtf8(a, name)) == null);
+    try setEnvUtf8(name, "");
+    const empty = (try envUtf8(a, name)).?;
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    const sample = if (is_windows) "C:\\Users\\张三\\任务 一" else "/home/张三/任务 一";
+    try setEnvUtf8(name, sample);
+    const first = (try envUtf8(a, name)).?;
+    defer a.free(first);
+    try std.testing.expectEqualStrings(sample, first);
+    try std.testing.expectEqual(@as(u8, 0), first.ptr[first.len]);
+    try setEnvUtf8(name, "第二个值");
+    const second = (try envUtf8(a, name)).?;
+    defer a.free(second);
+    try std.testing.expectEqualStrings(sample, first);
+    try std.testing.expectEqualStrings("第二个值", second);
+    try std.testing.expect((try envUtf8(a, "N" ** 256)) == null);
+    if (is_windows) {
+        const wname = std.unicode.utf8ToUtf16LeStringLiteral(name);
+        const bad = [_:0]u16{0xD800};
+        try std.testing.expect(SetEnvironmentVariableW(wname, &bad) != 0);
+        try std.testing.expect((try envUtf8(a, name)) == null);
+    }
+}
+
+test "envUtf8 sees a value set through SetEnvironmentVariableW that the CRT copy does not" {
+    if (!is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const name = "METACODES_TEST_ENV_UTF8_WIDE";
+    defer setEnvUtf8(name, null) catch {};
+    try std.testing.expect(SetEnvironmentVariableW(
+        std.unicode.utf8ToUtf16LeStringLiteral(name),
+        std.unicode.utf8ToUtf16LeStringLiteral("C:\\Users\\张三\\caps.json"),
+    ) != 0);
+    try std.testing.expect(std.c.getenv(name) == null);
+    const got = (try envUtf8(a, name)).?;
+    defer a.free(got);
+    try std.testing.expectEqualStrings("C:\\Users\\张三\\caps.json", got);
+}
+
+test "envInterned keeps each value once and its slice stays valid after the variable changes" {
+    const name = "METACODES_TEST_ENV_INTERNED";
+    defer setEnvUtf8(name, null) catch {};
+    var table: EnvInternTable(4) = .{};
+    defer table.arena.deinit();
+    try setEnvUtf8(name, null);
+    try std.testing.expectEqual(InternedEnv.unset, envInternedIn(4, &table, name));
+    try setEnvUtf8(name, "");
+    try std.testing.expectEqualStrings("", envInternedIn(4, &table, name).value);
+    const sample = if (is_windows) "C:\\Users\\张三\\站点" else "http://127.0.0.1:1/张三";
+    try setEnvUtf8(name, sample);
+    const first = envInternedIn(4, &table, name).value;
+    try std.testing.expectEqualStrings(sample, first);
+    try setEnvUtf8(name, "http://127.0.0.1:2");
+    const second = envInternedIn(4, &table, name).value;
+    try std.testing.expectEqualStrings(sample, first);
+    try std.testing.expectEqualStrings("http://127.0.0.1:2", second);
+    try setEnvUtf8(name, sample);
+    try std.testing.expectEqual(first.ptr, envInternedIn(4, &table, name).value.ptr);
+    try std.testing.expectEqual(@as(usize, 3), table.count);
+}
+
+test "envInterned answers table_full with the variable's own last value once the table is full" {
+    var table: EnvInternTable(4) = .{};
+    defer table.arena.deinit();
+    try std.testing.expect(table.unstored("SITE").table_full == null);
+    const site = table.intern("SITE", "http://127.0.0.1:10").value;
+    const gateway = table.intern("GATEWAY", "http://127.0.0.1:20").value;
+    _ = table.intern("OPENROUTER", "http://127.0.0.1:30").value;
+    const site_again = table.intern("SITE", "http://127.0.0.1:11").value;
+    try std.testing.expectEqual(@as(usize, 4), table.count);
+    try std.testing.expectEqualStrings("http://127.0.0.1:11", table.intern("SITE", "http://127.0.0.1:12").table_full.?);
+    try std.testing.expectEqual(site_again.ptr, table.intern("SITE", "http://127.0.0.1:13").table_full.?.ptr);
+    try std.testing.expectEqual(gateway.ptr, table.intern("GATEWAY", "http://127.0.0.1:21").table_full.?.ptr);
+    try std.testing.expectEqualStrings("http://127.0.0.1:30", table.intern("OPENROUTER", "http://127.0.0.1:31").table_full.?);
+    try std.testing.expect(table.intern("OTHER", "http://127.0.0.1:40").table_full == null);
+    try std.testing.expectEqual(site.ptr, table.intern("SITE", "http://127.0.0.1:10").value.ptr);
+    try std.testing.expectEqualStrings("http://127.0.0.1:10", table.intern("SITE", "http://127.0.0.1:14").table_full.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:20", table.unstored("GATEWAY").table_full.?);
+}
+
+test "envInterned keeps three variables apart when they alternate until the table is full" {
+    var table: EnvInternTable(8) = .{};
+    defer table.arena.deinit();
+    const names = [_][]const u8{ "METASK_SITE_URL", "METASK_GATEWAY_URL", "METACODES_OPENROUTER_URL" };
+    var last: [names.len][]const u8 = undefined;
+    var round: usize = 0;
+    while (round < 12) : (round += 1) {
+        for (names, 0..) |name, index| {
+            var buf: [48]u8 = undefined;
+            const value = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{1000 * (index + 1) + round});
+            switch (table.intern(name, value)) {
+                .value => |kept| {
+                    try std.testing.expectEqualStrings(value, kept);
+                    last[index] = kept;
+                },
+                .table_full => |kept| try std.testing.expectEqualStrings(last[index], kept.?),
+                .unset => return error.TestUnexpectedResult,
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 8), table.count);
+    try std.testing.expectEqualStrings("http://127.0.0.1:1002", last[0]);
+    try std.testing.expectEqualStrings("http://127.0.0.1:2002", last[1]);
+    try std.testing.expectEqualStrings("http://127.0.0.1:3001", last[2]);
+}
+
+test "envInterned from several threads hands every thread a stable copy of the same value" {
+    const Worker = struct {
+        fn run(table: *EnvInternTable(64), out: *[]const u8) void {
+            var round: usize = 0;
+            while (round < 200) : (round += 1) {
+                var buf: [32]u8 = undefined;
+                const v = std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}", .{round % 8}) catch unreachable;
+                const got = table.intern("SITE", v).value;
+                if (!std.mem.eql(u8, got, v)) return;
+                if (round % 8 == 0) out.* = got;
+            }
+        }
+    };
+    var table: EnvInternTable(64) = .{};
+    defer table.arena.deinit();
+    var outs: [4][]const u8 = .{ "", "", "", "" };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, &outs) |*t, *o| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &table, o });
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, 8), table.count);
+    for (outs) |o| {
+        try std.testing.expectEqualStrings("http://127.0.0.1:0", o);
+        try std.testing.expectEqual(outs[0].ptr, o.ptr);
     }
 }
 

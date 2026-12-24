@@ -18,6 +18,7 @@ const check_gate = @import("check_gate.zig");
 const learning_turn = @import("learning_turn.zig");
 const isolated_verifier = @import("isolated_verifier.zig");
 const log = @import("metacodes-base").util.log;
+const platform_paths = @import("platform").paths;
 
 pub const CHECK_ENV = "METACODES_HOST_CHECK";
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -30,11 +31,11 @@ pub const Pin = struct {
     sha256: [32]u8 = undefined,
 
     pub fn fromEnv() ?Pin {
-        const raw = std.c.getenv(CHECK_ENV) orelse return null;
-        const cmd = std.mem.span(raw);
-        if (cmd.len == 0 or cmd.len > 512) return null;
         var pin = Pin{};
-        @memcpy(pin.command[0..cmd.len], cmd);
+        const cmd = switch (platform_paths.envRaw(CHECK_ENV, &pin.command)) {
+            .value => |value| value,
+            .unset, .empty, .too_long => return null,
+        };
         pin.command_len = cmd.len;
         std.crypto.hash.sha2.Sha256.hash(cmd, &pin.sha256, .{});
         return pin;
@@ -46,8 +47,12 @@ pub const Pin = struct {
 
     /// 收尾校验:环境里的命令仍与钉住哈希一致。不一致 → 拒跑(fail-closed)。
     pub fn stillIntact(self: *const Pin) bool {
-        const raw = std.c.getenv(CHECK_ENV) orelse return false;
-        const cmd = std.mem.span(raw);
+        var buf: [512]u8 = undefined;
+        const cmd: []const u8 = switch (platform_paths.envRaw(CHECK_ENV, &buf)) {
+            .value => |value| value,
+            .empty => "",
+            .unset, .too_long => return false,
+        };
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(cmd, &digest, .{});
         return std.mem.eql(u8, &digest, &self.sha256);
@@ -61,8 +66,8 @@ pub const Pin = struct {
 pub fn endOfRunArmedFromEnv() bool {
     if (!self_evolution.enabledFromEnv()) return false;
     if (Pin.fromEnv() == null) return false;
-    const hint = learning_turn.taskHintFromEnv();
-    return hint.len > 0 and hint.len <= 200;
+    var hint: [200]u8 = undefined;
+    return platform_paths.envRaw(learning_turn.TASK_HINT_ENV, &hint) == .value;
 }
 
 /// What the end-of-run check established, for the end-of-run learning turn
