@@ -43,6 +43,34 @@ pub const INJECTED_SEQUENCES: [&[u8]; 6] = [
     "\u{9d}".as_bytes(),
     "\u{9b}".as_bytes(),
 ];
+#[cfg(windows)]
+mod paused {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::PROCESS_SUSPEND_RESUME;
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+
+    pub fn set(pid: u32, paused: bool) {
+        unsafe {
+            let process = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+            let status = if paused {
+                NtSuspendProcess(process)
+            } else {
+                NtResumeProcess(process)
+            };
+            CloseHandle(process);
+            assert_eq!(status, 0);
+        }
+    }
+}
+
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SESSION_LIMIT: Duration = Duration::from_secs(20);
 
@@ -61,7 +89,7 @@ impl Default for Answers {
 }
 
 pub struct Session {
-    pub master: Box<dyn MasterPty + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -74,6 +102,7 @@ pub struct Session {
     answers: Answers,
     scan_from: usize,
     pub dir: tempfile::TempDir,
+    pub limit: Duration,
     pub exited: Option<u32>,
 }
 
@@ -110,6 +139,11 @@ impl<'a> Spawn<'a> {
 
 impl Session {
     pub fn start(spec: Spawn<'_>, dir: tempfile::TempDir) -> Self {
+        let cwd = dir.path().to_path_buf();
+        Self::start_in(spec, dir, &cwd)
+    }
+
+    pub fn start_in(spec: Spawn<'_>, dir: tempfile::TempDir, cwd: &Path) -> Self {
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: spec.rows,
@@ -140,7 +174,7 @@ impl Session {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
-        cmd.cwd(dir.path());
+        cmd.cwd(cwd);
         let started = Instant::now();
         let child = pty.slave.spawn_command(cmd).expect("spawn");
         drop(pty.slave);
@@ -161,7 +195,7 @@ impl Session {
             }
         });
         Self {
-            master: pty.master,
+            master: Some(pty.master),
             writer,
             child,
             rx,
@@ -174,14 +208,16 @@ impl Session {
             answers: spec.answers,
             scan_from: 0,
             dir,
+            limit: SESSION_LIMIT,
             exited: None,
         }
     }
 
     pub fn pump(&mut self) {
         assert!(
-            self.started.elapsed() < SESSION_LIMIT,
-            "session ran longer than {SESSION_LIMIT:?}"
+            self.started.elapsed() < self.limit,
+            "session ran longer than {:?}",
+            self.limit
         );
         while let Ok(chunk) = self.rx.try_recv() {
             self.parser.process(&chunk);
@@ -233,6 +269,11 @@ impl Session {
     pub fn send(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("write to pty");
         self.writer.flush().expect("flush pty");
+    }
+
+    pub fn try_send(&mut self, bytes: &[u8]) {
+        let _ = self.writer.write_all(bytes);
+        let _ = self.writer.flush();
     }
 
     pub fn send_slowly(&mut self, keys: &[&[u8]]) {
@@ -379,7 +420,7 @@ impl Session {
         self.parser.screen_mut().set_size(rows, cols);
         self.cols = cols;
         self.rows = rows;
-        self.master
+        self.master()
             .resize(PtySize {
                 rows,
                 cols,
@@ -396,6 +437,60 @@ impl Session {
 
     pub fn count(&self, needle: &[u8]) -> usize {
         count(&self.raw, needle)
+    }
+
+    pub fn master(&self) -> &dyn MasterPty {
+        self.master.as_deref().expect("the window is open")
+    }
+
+    #[cfg(windows)]
+    pub fn close_window(&mut self) {
+        let master = self.master.take().expect("the window is open");
+        thread::spawn(move || drop(master));
+    }
+
+    #[cfg(unix)]
+    pub fn pause(&self) {
+        self.signal(libc::SIGSTOP);
+    }
+
+    #[cfg(unix)]
+    pub fn unpause(&self) {
+        self.signal(libc::SIGCONT);
+    }
+
+    #[cfg(unix)]
+    pub fn signal(&self, signal: libc::c_int) {
+        let pid = self.pid().expect("pid") as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    #[cfg(windows)]
+    pub fn pause(&self) {
+        paused::set(self.pid().expect("pid"), true);
+    }
+
+    #[cfg(windows)]
+    pub fn unpause(&self) {
+        paused::set(self.pid().expect("pid"), false);
+    }
+
+    pub fn kill_hard(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.process_id() {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.exited = Some(1);
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.pump();
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     pub fn wait_exit(&mut self) -> u32 {
@@ -424,7 +519,7 @@ impl Session {
 
     #[cfg(unix)]
     pub fn termios_lflag(&self) -> Option<libc::tcflag_t> {
-        let fd = self.master.as_raw_fd()?;
+        let fd = self.master().as_raw_fd()?;
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(fd, &mut t) } == 0 {
             Some(t.c_lflag)
@@ -687,7 +782,7 @@ impl Driver {
         }
     }
 
-    fn drain(&mut self) {
+    pub fn drain(&mut self) {
         loop {
             let msgs: Vec<_> = std::mem::take(&mut *self.inbox.lock().unwrap());
             if msgs.is_empty() {
@@ -971,6 +1066,14 @@ impl Driver {
                 }
                 Effect::PollEvents => {
                     let _ = self.kernel.poll_events();
+                }
+                Effect::Share(act) => {
+                    if let Some(event) = metacodes_tui::app::attach::perform(&mut self.kernel, act)
+                    {
+                        let now = self.state.clock;
+                        let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);
+                        self.apply(fx);
+                    }
                 }
                 Effect::KernelAdvance => {
                     self.kernel.debug_advance();

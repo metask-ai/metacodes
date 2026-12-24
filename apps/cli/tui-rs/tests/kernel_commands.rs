@@ -226,7 +226,7 @@ fn picker_rows(kernel: &mut RealKernel) -> Vec<String> {
         panic!()
     };
     let picker = sessions::Picker::new(sessions::parse(&json).expect("parse"), sessions::now_ns());
-    metacodes_tui::view::sessions::lines(&picker, 100, 30)
+    metacodes_tui::view::sessions::lines(&picker, &Default::default(), 100, 30)
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
         .collect()

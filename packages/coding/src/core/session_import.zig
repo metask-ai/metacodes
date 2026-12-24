@@ -585,8 +585,7 @@ pub fn importSessionWithProduct(
     var writer = try transcript.Writer.init(gpa, canon_cwd orelse cwd, state_root, label, sid);
     defer writer.deinit();
     writer.setWriterProduct(writer_product);
-    writer.flush(&conversation);
-    if (writer.needs_repair) return error.WriteFailed;
+    if (writer.flushWithOutcome(&conversation) != .written) return error.WriteFailed;
     return .{ .id = sid, .message_count = messages.len };
 }
 

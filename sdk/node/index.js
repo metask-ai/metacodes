@@ -6,10 +6,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 37;
+const ABI_REVISION = 38;
 const AUTO_TITLE_DEFAULT = 0;
 const AUTO_TITLE_ON = 1;
 const AUTO_TITLE_OFF = 2;
+const SYNC_GATE_OFF = 0;
+const SYNC_GATE_ON = 1;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -384,6 +386,22 @@ class Runtime {
   migrateSessions(request) {
     return JSON.parse(this._native.runtimeTranscriptMigrateSessions(this._handle, toJson(request, 'migrateSessions request')));
   }
+
+  sessionOccupancy(request) {
+    return JSON.parse(this._native.runtimeTranscriptSessionOccupancy(this._handle, toJson(request, 'sessionOccupancy request')));
+  }
+
+  requestHandoff(request) {
+    return JSON.parse(this._native.runtimeTranscriptRequestHandoff(this._handle, toJson(request, 'requestHandoff request')));
+  }
+
+  deleteSession(request) {
+    return JSON.parse(this._native.runtimeTranscriptDeleteSession(this._handle, toJson(request, 'deleteSession request')));
+  }
+
+  describeDirectories() {
+    return JSON.parse(this._native.runtimeDescribeDirectories(this._handle, '{}'));
+  }
 }
 
 class Session {
@@ -398,6 +416,7 @@ class Session {
       initialGoalJson = '',
       persistTranscript = false,
       autoTitle = undefined,
+      syncGate = false,
       diagnosticEvents = false,
       extendedEvents = false,
       backgroundHostTools = true,
@@ -425,6 +444,7 @@ class Session {
     const autoTitleCode = (autoTitle === undefined || autoTitle === null)
       ? AUTO_TITLE_DEFAULT
       : (autoTitle ? AUTO_TITLE_ON : AUTO_TITLE_OFF);
+    if (typeof syncGate !== 'boolean') throw new TypeError('syncGate must be a boolean');
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
     }
@@ -483,6 +503,7 @@ class Session {
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
         autoTitleCode,
+        syncGateCode: syncGate ? SYNC_GATE_ON : SYNC_GATE_OFF,
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
@@ -787,6 +808,10 @@ class Session {
   renameSession(customTitle) {
     if (typeof customTitle !== 'string') throw new TypeError('customTitle must be a string');
     return JSON.parse(this._native.sessionRenameSession(this._handle, JSON.stringify({ custom_title: customTitle })));
+  }
+
+  handoff(request) {
+    return JSON.parse(this._native.sessionHandoff(this._handle, toJson(request, 'handoff request')));
   }
 
   setRunPolicy(policy) {

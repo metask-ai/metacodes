@@ -233,5 +233,8 @@ fn a_model_error_with_zero_attempts_and_no_http_status_decodes() {
     };
     assert_eq!(error.attempts, Some(0));
     assert_eq!(error.http_status, None);
-    assert_eq!(oversize::LeftOut::of(error.code.as_deref()), Some(oversize::LeftOut::Message));
+    assert_eq!(
+        oversize::LeftOut::of(error.code.as_deref()),
+        Some(oversize::LeftOut::Message)
+    );
 }

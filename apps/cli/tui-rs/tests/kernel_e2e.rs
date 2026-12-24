@@ -81,6 +81,12 @@ fn kernel_spawn(
     }
 }
 
+fn wait_resumed(s: &mut Session) {
+    s.wait_for("the resumed session takes input", |s| {
+        screen_has(s, "Resumed session (") && screen_has(s, PLACEHOLDER)
+    });
+}
+
 fn quit(s: &mut Session) {
     s.send(CTRL_C);
     s.wait_for("exit hint", |s| {
@@ -234,7 +240,7 @@ fn real_kernel_interrupt_and_resume_through_the_ui() {
         kernel_spawn(&provider, state.path(), Some(&session_id)),
         dir,
     );
-    s.wait_for("first frame", |s| s.status().contains("input"));
+    wait_resumed(&mut s);
     assert!(screen_has(&s, "❯ b"), "{}", s.dump());
     assert!(!screen_has(&s, "system-reminder"), "{}", s.dump());
     assert!(screen_has(&s, "⏺ 第一轮的回答"), "{}", s.dump());
@@ -619,7 +625,7 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
     spec_b.args.push("--sessions-dir".to_string());
     spec_b.args.push(sessions.path().display().to_string());
     let mut s = Session::start(spec_b, dir);
-    s.wait_for("resumed frame", |s| s.status().contains("input"));
+    wait_resumed(&mut s);
     assert!(screen_has(&s, "❯ hi"), "{}", s.dump());
     assert!(screen_has(&s, "⏺ 第一家保存了"), "{}", s.dump());
     s.send_slowly(&[b"g", b"o"]);
@@ -850,7 +856,7 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
     full.env
         .push(("HOME".into(), home_path.display().to_string()));
     let mut s = Session::start(full, work);
-    s.wait_for("resumed frame", |s| s.status().contains("input"));
+    wait_resumed(&mut s);
     assert!(screen_has(&s, "credential run finished"), "{}", s.dump());
     quit(&mut s);
     assert_eq!(s.count(STORED_PASSWORD.as_bytes()), 0, "{}", s.dump());
@@ -1115,7 +1121,7 @@ fn resume_and_answer(
     then: impl FnOnce(&mut Session),
 ) {
     let mut s = Session::start(kernel_spawn(provider, state, Some(id)), dir);
-    s.wait_for("first frame", |s| s.status().contains("input"));
+    wait_resumed(&mut s);
     type_line(&mut s, "continue");
     then(&mut s);
     quit(&mut s);
@@ -1777,7 +1783,8 @@ fn a_resumed_session_without_a_title_asks_once_after_its_next_turn_and_a_titled_
         ),
         dir,
     );
-    s.wait_for("resumed", |s| screen_has(s, "⏺ first reply"));
+    wait_resumed(&mut s);
+    s.wait_for("the first reply", |s| screen_has(s, "⏺ first reply"));
     type_line(&mut s, "and the second step");
     s.wait_for("second reply", |s| screen_has(s, "⏺ second reply"));
     s.wait_for("auto title in the window title", |s| {
@@ -1799,7 +1806,8 @@ fn a_resumed_session_without_a_title_asks_once_after_its_next_turn_and_a_titled_
         metask_resume_spawn(&provider, state.path(), "构建失败排查"),
         dir,
     );
-    s.wait_for("resumed", |s| screen_has(s, "⏺ second reply"));
+    wait_resumed(&mut s);
+    s.wait_for("the second reply", |s| screen_has(s, "⏺ second reply"));
     type_line(&mut s, "one more step");
     s.wait_for("third reply", |s| screen_has(s, "⏺ third reply"));
     s.wait_for("third turn ended", |s| s.status().contains("input"));

@@ -615,6 +615,76 @@ test "WriteTool refuses a target that resolves, at write time, to a path a deny 
     try std.testing.expectEqualStrings("{}", try tmp.dir.readFile(io, "sessions/projects/abcd/0001/meta.json", &keep_buf));
 }
 
+test "WriteTool looks again at write time and leaves every file the engine keeps in a session directory alone through a link" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const permission = @import("metacodes-guard").permission_root;
+    const session = "sessions/projects/abcd/0123456789abcdef01234567";
+    const engine = [_][]const u8{ "transcript.jsonl", "tool-observations.jsonl", "tool-observations.000001.jsonl", "tool-observations.r.moved.jsonl", "tool-observations.lock", "agentcore.checkpoint", "goal.json", "goal.anchor", "spans.jsonl", "tool-results/sha256/kept.blob" };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, session ++ "/tool-results/sha256");
+    try tmp.dir.createDirPath(io, "ws");
+    inline for (engine) |name| try tmp.dir.writeFile(io, .{ .sub_path = session ++ "/" ++ name, .data = "kept" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    const ctx = ToolContext{ .allocator = a, .permission_ctx = &pctx };
+    const dir = try std.fs.path.join(a, &.{ root, session });
+    defer a.free(dir);
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, dir, "ws/alias", .{ .is_directory = true });
+
+    inline for (engine) |name| {
+        errdefer std.debug.print("written: {s}\n", .{name});
+        const path = try std.fs.path.join(a, &.{ root, "ws", "alias", name });
+        defer a.free(path);
+        const args = try writeArgsFor(a, path, "tampered");
+        defer a.free(args);
+        try std.testing.expectError(error.PermissionDenied, execute(&ctx, args));
+        var kept: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("kept", try tmp.dir.readFile(io, session ++ "/" ++ name, &kept));
+    }
+    const near = try std.fs.path.join(a, &.{ root, session, "tool-observations.txt" });
+    defer a.free(near);
+    const near_args = try writeArgsFor(a, near, "mine");
+    defer a.free(near_args);
+    a.free(try execute(&ctx, near_args));
+}
+
+test "WriteTool looks again at write time in the earlier sessions root as in the shared one, through a link" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const permission = @import("metacodes-guard").permission_root;
+    const earlier = "state/projects/abcd/0123456789abcdef01234567";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, earlier);
+    try tmp.dir.createDirPath(io, "ws");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "shared" });
+    defer a.free(sessions);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    pctx.state_root_abs = state;
+    const ctx = ToolContext{ .allocator = a, .permission_ctx = &pctx };
+    const dir = try std.fs.path.join(a, &.{ root, earlier });
+    defer a.free(dir);
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, io, dir, "ws/alias", .{ .is_directory = true });
+    for ([_][]const u8{ "transcript.jsonl", "notes.md" }, [_]bool{ false, true }) |name, allowed| {
+        const path = try std.fs.path.join(a, &.{ root, "ws", "alias", name });
+        defer a.free(path);
+        const args = try writeArgsFor(a, path, "x");
+        defer a.free(args);
+        if (allowed) a.free(try execute(&ctx, args)) else try std.testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    }
+}
+
 test "WriteTool keeps writing through a link that points inside the workspace" {
     const a = std.testing.allocator;
     const io = std.testing.io;

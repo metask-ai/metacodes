@@ -1922,8 +1922,14 @@ pub const HostedSession = struct {
         }
     };
 
+    fn notePhase(self: *HostedSession, phase: session_lock.Phase) void {
+        if (self.writer) |*writer| writer.notePhase(phase);
+    }
+
     fn runSubmission(self: *HostedSession, submission: Submission) void {
         if (!self.applySubmissionConfig(submission)) return;
+        self.notePhase(.{ .busy = .run });
+        defer self.notePhase(.idle);
         self.last_run_id += 1;
         const context = wire.RunContext{ .run_id = self.last_run_id, .trace_id = submission.trace_id };
         self.emitHost(.{ .user_message = .{
@@ -3001,6 +3007,8 @@ pub const HostedSession = struct {
     /// record.
     fn runResumption(self: *HostedSession, suspension: *Suspension) void {
         if (builtin.is_test) if (testing_hooks.before_resumption) |hook| hook(self);
+        self.notePhase(.{ .busy = .run });
+        defer self.notePhase(.idle);
         // An interrupt that came since it was settled wins over an answer.
         self.mutex.lock();
         if (self.run_interrupted) self.cancelSuspensionLocked(suspension, true);

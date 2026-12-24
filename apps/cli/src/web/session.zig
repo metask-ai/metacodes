@@ -1299,6 +1299,7 @@ pub const SessionBinding = struct {
         };
         self.config_sink = .{ .wb = wb, .mode_source = .kernel };
         self.product.subscribe(self.product.ctx, self.config_sink.sink());
+        if (session.takeOpenNotice()) |notice| wb.journalHost(.{ .command_result = .{ .command = "goal", .ok = true, .message = notice } });
     }
 
     pub fn view(self: *SessionBinding) server_mod.SessionView {

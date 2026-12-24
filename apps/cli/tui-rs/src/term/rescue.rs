@@ -3,6 +3,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -20,6 +21,9 @@ pub const FATAL: [libc::c_int; 8] = [
 ];
 
 pub const ENDING: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+pub const ENDING_LIMIT_S: libc::c_uint = 75;
+const LAST_RESORT_S: libc::c_uint = 1;
+const SAME_CLOSING_MS: u64 = 200;
 
 const CAPACITY: usize = 128;
 
@@ -33,7 +37,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicBool = AtomicBool::new(false);
 static ERASE: AtomicU8 = AtomicU8::new(0);
 static LEN: AtomicUsize = AtomicUsize::new(0);
-static ENDED_BY: AtomicI32 = AtomicI32::new(0);
+static ENDED_BY: AtomicU64 = AtomicU64::new(0);
 static WAKE_READ: AtomicI32 = AtomicI32::new(-1);
 static WAKE_WRITE: AtomicI32 = AtomicI32::new(-1);
 static BYTES: Slot<[u8; CAPACITY]> = Slot(UnsafeCell::new([0; CAPACITY]));
@@ -62,9 +66,9 @@ pub fn erase_char() -> Option<u8> {
         .then(|| ERASE.load(Ordering::Acquire))
 }
 
-pub fn arm(mouse: bool, kitty: bool, title: bool) {
+pub fn arm(mouse: bool, kitty: bool, title: bool, focus: bool) {
     ARMED.store(false, Ordering::Release);
-    let bytes = super::undo::rescue_bytes(mouse, kitty, title);
+    let bytes = super::undo::rescue_bytes(mouse, kitty, title, focus);
     let len = bytes.len().min(CAPACITY);
     unsafe {
         let slot = &mut *BYTES.0.get();
@@ -82,11 +86,41 @@ pub fn arm_mode_only() {
     install();
 }
 
-pub fn ended_by() -> Option<libc::c_int> {
-    match ENDED_BY.load(Ordering::Acquire) {
-        0 => None,
-        sig => Some(sig),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FirstSignal {
+    signal: libc::c_int,
+    at_ms: u64,
+}
+
+impl FirstSignal {
+    fn pack(self) -> u64 {
+        self.at_ms << 8 | self.signal as u64
     }
+
+    fn unpack(packed: u64) -> Option<Self> {
+        (packed != 0).then_some(Self {
+            signal: (packed & 0xff) as libc::c_int,
+            at_ms: packed >> 8,
+        })
+    }
+
+    fn is_cut_short_by(self, next: Self) -> bool {
+        let same_closing =
+            self.signal == libc::SIGHUP && next.at_ms.saturating_sub(self.at_ms) < SAME_CLOSING_MS;
+        next.signal != libc::SIGHUP && !same_closing
+    }
+}
+
+fn now_ms() -> u64 {
+    unsafe {
+        let mut now: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        now.tv_sec as u64 * 1_000 + now.tv_nsec as u64 / 1_000_000
+    }
+}
+
+pub fn ended_by() -> Option<libc::c_int> {
+    FirstSignal::unpack(ENDED_BY.load(Ordering::Acquire)).map(|first| first.signal)
 }
 
 pub fn wait_for_ending() {
@@ -159,15 +193,49 @@ extern "C" fn on_fatal(sig: libc::c_int) {
     }
 }
 
+extern "C" fn on_deadline(sig: libc::c_int) {
+    unsafe {
+        libc::alarm(LAST_RESORT_S);
+    }
+    rescue();
+    end_like(sig);
+}
+
+fn limit_ending() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_deadline as extern "C" fn(libc::c_int) as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESETHAND | libc::SA_NODEFER;
+        libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut());
+        libc::alarm(ENDING_LIMIT_S);
+    }
+}
+
+fn unblock_deadline() {
+    unsafe {
+        let mut deadline: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut deadline);
+        libc::sigaddset(&mut deadline, libc::SIGALRM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &deadline, std::ptr::null_mut());
+    }
+}
+
 extern "C" fn on_ending(sig: libc::c_int) {
-    if ENDED_BY
-        .compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+    let received = FirstSignal {
+        signal: sig,
+        at_ms: now_ms(),
+    };
+    if let Err(first) =
+        ENDED_BY.compare_exchange(0, received.pack(), Ordering::AcqRel, Ordering::Acquire)
     {
-        rescue();
-        end_like(sig);
+        if FirstSignal::unpack(first).is_some_and(|first| first.is_cut_short_by(received)) {
+            rescue();
+            end_like(sig);
+        }
         return;
     }
+    limit_ending();
     let fd = WAKE_WRITE.load(Ordering::Acquire);
     if fd >= 0 {
         let byte = 1u8;
@@ -234,6 +302,7 @@ fn install() {
 }
 
 fn install_ending() {
+    unblock_deadline();
     let mut ends = [0 as libc::c_int; 2];
     if unsafe { libc::pipe(ends.as_mut_ptr()) } == 0 {
         for fd in ends {
@@ -260,5 +329,132 @@ fn install_ending() {
             action.sa_flags = libc::SA_RESTART;
             libc::sigaction(sig, &action, std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn end_of(child: impl FnOnce() -> libc::c_int) -> libc::c_int {
+        unsafe {
+            match libc::fork() {
+                -1 => panic!("fork"),
+                0 => libc::_exit(child()),
+                pid => {
+                    let mut status = 0;
+                    while libc::waitpid(pid, &mut status, 0) < 0 {}
+                    status
+                }
+            }
+        }
+    }
+
+    unsafe fn ignore_and_block_the_alarm() {
+        unsafe {
+            let mut alarm: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut alarm);
+            libc::sigaddset(&mut alarm, libc::SIGALRM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &alarm, std::ptr::null_mut());
+            libc::signal(libc::SIGALRM, libc::SIG_IGN);
+        }
+    }
+
+    fn deadline_state() -> (usize, bool) {
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGALRM, std::ptr::null(), &mut action);
+            let mut blocked: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut blocked);
+            (
+                action.sa_sigaction,
+                libc::sigismember(&blocked, libc::SIGALRM) == 1,
+            )
+        }
+    }
+
+    #[test]
+    fn the_first_signal_limits_the_ending_even_if_the_alarm_was_ignored_and_blocked() {
+        let status = end_of(|| unsafe {
+            ignore_and_block_the_alarm();
+            if deadline_state() != (libc::SIG_IGN, true) {
+                return 1;
+            }
+            install_ending();
+            if libc::alarm(0) != 0 {
+                return 2;
+            }
+            on_ending(libc::SIGHUP);
+            let ours = on_deadline as extern "C" fn(libc::c_int) as usize;
+            if deadline_state() != (ours, false) {
+                return 3;
+            }
+            let left = libc::alarm(10);
+            if left != ENDING_LIMIT_S && left != ENDING_LIMIT_S - 1 {
+                return 4;
+            }
+            on_ending(libc::SIGHUP);
+            let left = libc::alarm(0);
+            if left != 10 && left != 9 {
+                return 5;
+            }
+            0
+        });
+        assert!(libc::WIFEXITED(status), "{status}");
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    #[test]
+    fn only_a_termination_soon_after_a_hangup_belongs_to_the_same_closing() {
+        use libc::SIGHUP;
+        use libc::SIGTERM;
+        const AT: u64 = 90_000_000;
+        for (first, next, after_ms, ends) in [
+            (SIGHUP, SIGHUP, 0, false),
+            (SIGHUP, SIGHUP, 60_000, false),
+            (SIGTERM, SIGHUP, 0, false),
+            (SIGTERM, SIGHUP, 60_000, false),
+            (SIGHUP, SIGTERM, 0, false),
+            (SIGHUP, SIGTERM, 199, false),
+            (SIGHUP, SIGTERM, 200, true),
+            (SIGHUP, SIGTERM, 60_000, true),
+            (SIGTERM, SIGTERM, 0, true),
+            (SIGTERM, SIGTERM, 60_000, true),
+        ] {
+            let signal_at = |signal, at_ms| FirstSignal { signal, at_ms };
+            let packed = signal_at(first, AT).pack();
+            assert_eq!(FirstSignal::unpack(packed), Some(signal_at(first, AT)));
+            assert_eq!(
+                signal_at(first, AT).is_cut_short_by(signal_at(next, AT + after_ms)),
+                ends,
+                "{first} then {next} after {after_ms} ms"
+            );
+        }
+        let earlier = FirstSignal {
+            signal: SIGTERM,
+            at_ms: AT - 1,
+        };
+        let hangup = FirstSignal {
+            signal: SIGHUP,
+            at_ms: AT,
+        };
+        assert!(!hangup.is_cut_short_by(earlier));
+        assert_eq!(FirstSignal::unpack(0), None);
+    }
+
+    #[test]
+    fn an_ending_that_takes_too_long_is_ended_by_the_alarm() {
+        let status = end_of(|| unsafe {
+            ignore_and_block_the_alarm();
+            install_ending();
+            on_ending(libc::SIGHUP);
+            libc::alarm(1);
+            for _ in 0..100 {
+                libc::usleep(100_000);
+            }
+            0
+        });
+        assert!(libc::WIFSIGNALED(status), "{status}");
+        assert_eq!(libc::WTERMSIG(status), libc::SIGALRM);
     }
 }

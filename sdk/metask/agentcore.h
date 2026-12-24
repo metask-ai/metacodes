@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 37 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 38 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 37 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 38 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 37u
+#define METASK_AGENTCORE_ABI_REVISION 38u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -72,6 +72,7 @@ extern "C" {
 #define METASK_AGENTCORE_STATUS_CONFIG_CONFLICT 34u
 #define METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED 35u
 #define METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED 36u
+#define METASK_AGENTCORE_STATUS_SESSION_HANDOFF_IN_PROGRESS 37u
 
 #define METASK_AGENTCORE_PROVIDER_ANTHROPIC 1u
 #define METASK_AGENTCORE_PROVIDER_OPENAI 2u
@@ -374,6 +375,8 @@ extern "C" {
 #define METASK_AGENTCORE_AUTO_TITLE_DEFAULT 0u
 #define METASK_AGENTCORE_AUTO_TITLE_ON 1u
 #define METASK_AGENTCORE_AUTO_TITLE_OFF 2u
+#define METASK_AGENTCORE_SYNC_GATE_OFF 0u
+#define METASK_AGENTCORE_SYNC_GATE_ON 1u
 
 #define METASK_AGENTCORE_EVENT_CONTINUE 0u
 #define METASK_AGENTCORE_EVENT_FATAL 1u
@@ -998,7 +1001,7 @@ typedef struct {
      * ON (1) opts in subject to config.json/METACODES_AUTO_TITLE/budget/matrix;
      * OFF (2) disables it. */
     uint32_t auto_title_code;
-    uint32_t reserved1;
+    uint32_t sync_gate_code;
 } metask_agentcore_session_create_config_v1;
 
 /* Revision 26: `priority` ranks this source against the other sources of its
@@ -1218,7 +1221,7 @@ typedef struct {
     const metask_agentcore_session_restore_config_v1 *restore_config;
     metask_agentcore_bytes_view_v1 initial_goal_json;
     uint32_t restore_transcript;
-    uint32_t reserved1;
+    uint32_t sync_gate_code;
 } metask_agentcore_session_initialize_config_v1;
 
 typedef uint32_t (*metask_agentcore_runtime_create_fn_v1)(
@@ -1432,7 +1435,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 37. No earlier revision layout
+/* Function-table order is fixed within Revision 38. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1441,6 +1444,7 @@ typedef struct metask_agentcore_runtime_api_v1 {
     metask_agentcore_runtime_destroy_fn_v1 destroy;
     metask_agentcore_lock_process_spawn_fn_v1 lock_process_spawn;
     metask_agentcore_unlock_process_spawn_fn_v1 unlock_process_spawn;
+    metask_agentcore_json_request_fn_v1 describe_directories;
 } metask_agentcore_runtime_api_v1;
 
 #define METASK_AGENTCORE_REQUEST_GATE_DENY 0u
@@ -1511,6 +1515,7 @@ typedef struct metask_agentcore_session_control_api_v1 {
     metask_agentcore_session_json_request_fn_v1 rollback_for_retry;
     metask_agentcore_session_export_increment_fn_v1 export_increment;
     metask_agentcore_session_json_request_fn_v1 rename_session;
+    metask_agentcore_session_json_request_fn_v1 handoff;
 } metask_agentcore_session_control_api_v1;
 
 typedef struct metask_agentcore_skill_api_v1 {
@@ -1615,7 +1620,14 @@ typedef struct metask_agentcore_transcript_api_v1 {
     metask_agentcore_json_request_fn_v1 rename_session;
     metask_agentcore_json_request_fn_v1 set_archived;
     metask_agentcore_json_request_fn_v1 migrate_sessions;
+    metask_agentcore_json_request_fn_v1 session_occupancy;
+    metask_agentcore_json_request_fn_v1 request_handoff;
+    metask_agentcore_json_request_fn_v1 import_progress;
 } metask_agentcore_transcript_api_v1;
+
+static inline int metask_agentcore_table_covers(uint32_t struct_size, size_t slot_offset) {
+    return (size_t)struct_size >= slot_offset + sizeof(void *);
+}
 
 typedef struct metask_agentcore_jobs_api_v1 {
     uint32_t struct_size;
@@ -1707,6 +1719,7 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->runtime->destroy != (metask_agentcore_runtime_destroy_fn_v1)0 &&
            api->runtime->lock_process_spawn != (metask_agentcore_lock_process_spawn_fn_v1)0 &&
            api->runtime->unlock_process_spawn != (metask_agentcore_unlock_process_spawn_fn_v1)0 &&
+           api->runtime->describe_directories != (metask_agentcore_json_request_fn_v1)0 &&
            api->session != (const metask_agentcore_session_api_v1 *)0 &&
            ((uintptr_t)api->session % sizeof(void *)) == 0 &&
            api->session->struct_size >= 72 &&
@@ -1760,10 +1773,13 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
                (metask_agentcore_session_json_request_fn_v1)0 &&
            api->session_control->poll_events != (metask_agentcore_session_poll_events_fn_v1)0 &&
            api->session_control->append_input != (metask_agentcore_session_append_input_fn_v1)0 &&
-           (api->session_control->struct_size <
-                offsetof(metask_agentcore_session_control_api_v1, rename_session) +
-                    sizeof(api->session_control->rename_session) ||
+           (!metask_agentcore_table_covers(api->session_control->struct_size,
+                offsetof(metask_agentcore_session_control_api_v1, rename_session)) ||
             api->session_control->rename_session !=
+                (metask_agentcore_session_json_request_fn_v1)0) &&
+           (!metask_agentcore_table_covers(api->session_control->struct_size,
+                offsetof(metask_agentcore_session_control_api_v1, handoff)) ||
+            api->session_control->handoff !=
                 (metask_agentcore_session_json_request_fn_v1)0) &&
            api->skill != (const metask_agentcore_skill_api_v1 *)0 &&
            ((uintptr_t)api->skill % sizeof(void *)) == 0 &&
@@ -1853,7 +1869,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->agents->list != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript != (const metask_agentcore_transcript_api_v1 *)0 &&
            ((uintptr_t)api->transcript % sizeof(void *)) == 0 &&
-           api->transcript->struct_size == sizeof(*api->transcript) &&
+           api->transcript->struct_size >= offsetof(metask_agentcore_transcript_api_v1, import_progress) &&
+           api->transcript->struct_size % sizeof(void *) == 0 &&
            api->transcript->reserved0 == 0 &&
            api->transcript->list_sessions != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->read_messages != (metask_agentcore_json_request_fn_v1)0 &&
@@ -1864,6 +1881,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->transcript->rename_session != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->set_archived != (metask_agentcore_json_request_fn_v1)0 &&
            api->transcript->migrate_sessions != (metask_agentcore_json_request_fn_v1)0 &&
+           api->transcript->session_occupancy != (metask_agentcore_json_request_fn_v1)0 &&
+           api->transcript->request_handoff != (metask_agentcore_json_request_fn_v1)0 &&
            api->jobs != (const metask_agentcore_jobs_api_v1 *)0 &&
            ((uintptr_t)api->jobs % sizeof(void *)) == 0 &&
            api->jobs->struct_size == sizeof(*api->jobs) &&
@@ -1927,8 +1946,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 37u,
-                               "AgentCore revision 37");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 38u,
+                               "AgentCore revision 38");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -2005,21 +2024,23 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, run_control_flags, 32);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, reserved, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, abort_shell, 80);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 184);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 192);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_increment, 168);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rename_session, 176);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, handoff, 184);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_state, 152);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, rollback_for_retry, 160);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_initialize_config_v1, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, initial_goal_json, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, restore_transcript, 40);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_initialize_config_v1, sync_gate_code, 44);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, initialize, 144);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_skill_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_api_v1, 112);
@@ -2032,12 +2053,15 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_auth_api_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_provider_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_models_api_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_agents_api_v1, 16);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_transcript_api_v1, 104);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, delete_session, 40);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, export_session, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, rename_session, 56);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, set_archived, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, migrate_sessions, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, session_occupancy, 80);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, request_handoff, 88);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, import_progress, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 48);
@@ -2110,7 +2134,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, run_co
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, saved_session_id, 48);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, new_session_id, 64);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, auto_title_code, 80);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, reserved1, 84);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, sync_gate_code, 84);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, id, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, order, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_prompt_section_v1, text, 32);

@@ -183,6 +183,15 @@ pub const TABLE: &[SlashCmd] = &[
         needs_preview: 0,
     },
     SlashCmd {
+        name: "/release",
+        desc: "Release this session so another app can continue it",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "",
+        needs_preview: 0,
+    },
+    SlashCmd {
         name: "/resume",
         desc: "Resume a previous session",
         hint: "",

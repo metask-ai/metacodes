@@ -137,6 +137,15 @@ pub const State = struct {
         return false;
     }
 
+    pub fn hasRunningWorker(self: *State) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.runs.items) |record| {
+            if (record.worker) |worker| if (!worker.job.finished()) return true;
+        }
+        return false;
+    }
+
     fn discardProposal(self: *State) void {
         const pending = self.proposal orelse return;
         self.mutex.lock();

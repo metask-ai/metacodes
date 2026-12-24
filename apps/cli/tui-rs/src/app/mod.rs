@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod answer_queue;
+pub mod attach;
 pub mod calls;
 pub mod dialog;
 pub mod feedback;
@@ -22,6 +23,7 @@ pub mod reports;
 pub mod run;
 pub mod sessions;
 pub mod settings;
+pub mod share_text;
 pub mod skills;
 pub mod splash_play;
 pub mod startup;
@@ -301,6 +303,8 @@ pub enum Event {
         outcome: terminal::EditOutcome,
     },
     Resize(u16, u16),
+    Focus(bool),
+    Share(attach::Answer),
     Tick,
     Kernel(KernelMsg),
     TaskList(String),
@@ -418,6 +422,7 @@ pub enum Effect {
     CopySelection(terminal::Selection),
     CopyText(String),
     PasteClipboard,
+    Share(attach::Act),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,7 +533,7 @@ pub struct UiState {
     pub auto_title_armed_at: Option<Instant>,
     pub auto_title_polled_at: Option<Instant>,
     pub auto_title_ever_armed: bool,
-    pub pending_resume: Option<(u64, sessions::ConfirmedResume)>,
+    pub pending_resume: Option<(u64, crate::kernel::OpenTarget)>,
     pub session_epoch: u64,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -563,6 +568,7 @@ pub struct UiState {
     pub forget_fill: Option<(Instant, String)>,
     pub key_repeat: bool,
     pub session_pastes: Vec<usize>,
+    pub share: attach::Share,
 }
 
 impl UiState {
@@ -689,6 +695,7 @@ impl UiState {
             forget_fill: None,
             key_repeat: false,
             session_pastes: Vec::new(),
+            share: attach::Share::default(),
         };
         state.push_banner();
         state
@@ -826,6 +833,9 @@ impl UiState {
     }
 
     pub fn exit_hint(&self) -> Option<&'static str> {
+        if self.share.saving {
+            return Some(share_text::SAVING);
+        }
         match self.press {
             Some(p) if self.press_active(p.kind) => match p.kind {
                 PressKind::ExitCtrlC => Some("Press Ctrl-C again to exit"),
@@ -1000,6 +1010,13 @@ impl UiState {
         }
     }
 
+    fn card_signature(&self) -> OverlaySignature {
+        match view::readonly::lines(self, self.width) {
+            Some(lines) => OverlaySignature::Card(lines.iter().map(ToString::to_string).collect()),
+            None => OverlaySignature::None,
+        }
+    }
+
     fn overlay_signature(&self) -> OverlaySignature {
         if let Some(dialog) = &self.dialog {
             return OverlaySignature::Dialog(dialog.clone());
@@ -1053,7 +1070,7 @@ impl UiState {
                 gateway: picker.gateway.clone(),
             };
         }
-        OverlaySignature::None
+        self.card_signature()
     }
 
     fn selection_screen_signature(&self) -> Option<ScreenSignature> {
@@ -1104,6 +1121,7 @@ impl UiState {
 #[derive(PartialEq, Eq)]
 enum OverlaySignature {
     None,
+    Card(Vec<String>),
     Dialog(Dialog),
     Help,
     Login {
@@ -1178,6 +1196,12 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
         && matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_)))
     .then(|| (state.panels(), view::activity_rows(state)));
     let fx = dispatch_inner(state, event, now);
+    let fx = if state.share.on {
+        attach::settle_box(state);
+        attach::without_session(state, fx)
+    } else {
+        fx
+    };
     fit_page_rows(state);
     state.normalize_shell();
     state.settle_menu();
@@ -1348,16 +1372,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 picker.on_paste(&text);
             } else if state.search.is_some() {
                 search_append(state, &text);
+            } else if attach::takes_paste(state) {
+                return attach::pasted(state, paste::with_line_feeds(text));
             } else if state.switcher.view != agents::AgentView::Closed {
             } else {
                 let text = paste::with_line_feeds(text);
-                let stored = match &state.state_root {
-                    Some(root) if paste::is_large(&text) => paste::store(root, &text),
-                    _ => None,
-                };
-                if let Some(id) = stored.as_deref().and_then(paste::placeholder_id) {
-                    state.session_pastes.push(id);
-                }
+                let stored = store_large(state, &text);
                 let mut fx = settle_burst(state, now);
                 match stored {
                     Some(placeholder) => {
@@ -1407,9 +1427,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             Err(err) => offers_refreshed(state, Err(err)),
         },
+        Event::Focus(focused) => attach::focus(state, focused),
+        Event::Share(answer) => attach::answered(state, answer),
         Event::Tick => {
             state.viewer_debounce.note_idle();
-            let mut fx = Vec::new();
+            let mut fx = attach::tick(state);
             if state.dialog.is_some()
                 && let Some(key) = state.gate.release(now)
             {
@@ -1422,6 +1444,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx.extend(submit_next_queued(state));
             }
             let idle = !state.is_generating()
+                && state.share.accepts_work()
                 && !state.awaiting_post_switch_effort()
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
@@ -1700,6 +1723,8 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::ShellDone(result) => {
+            let mut fx = vec![Effect::Redraw];
+            fx.extend(attach::content_changed(state));
             match result {
                 Ok(json) => state.push_result(&shell_output_text(&json)),
                 Err(err) => {
@@ -1709,7 +1734,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 }
             }
             state.transcript.scroll_to_bottom();
-            vec![Effect::Redraw]
+            fx
         }
         Event::TaskList(json) => {
             if let Ok(entries) = parse_task_list(&json) {
@@ -1718,6 +1743,17 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
     }
+}
+
+fn store_large(state: &mut UiState, text: &str) -> Option<String> {
+    let root = state.state_root.as_ref()?;
+    let stored = paste::is_large(text)
+        .then(|| paste::store(root, text))
+        .flatten()?;
+    if let Some(id) = paste::placeholder_id(&stored) {
+        state.session_pastes.push(id);
+    }
+    Some(stored)
 }
 
 fn panel_ticking(state: &UiState) -> bool {
@@ -1805,6 +1841,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
+        KernelMsg::Share(done) => attach::job_done(state, done),
         KernelMsg::TeamworkInterviewed(outcome) => {
             let mut fx = teamwork::interviewed(state, outcome);
             fx.insert(0, Effect::InterviewFinished);
@@ -1841,9 +1878,9 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            state
-                .transcript
-                .push(CellKind::Warning, &lines::inert(&text));
+            let warning = Cell::new(CellKind::Warning, &lines::inert(&text));
+            attach::repeat_after_loading(state, &warning);
+            state.transcript.push_cell(warning);
             vec![Effect::Redraw]
         }
         KernelMsg::Script(action) => match action {
@@ -1976,12 +2013,13 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 return vec![Effect::RedrawNow];
             }
             let idx = match state.tool_cells.get(&result.id) {
-                Some(&idx) if !live => idx,
+                Some(&idx) if !live || state.transcript.awaits_result(idx) => idx,
                 _ => state.push_tool_cell(&result.id, name, &result.input),
             };
             state.transcript.update(idx, |cell| {
                 if let Some(tool) = &mut cell.tool {
                     tool.outcome = Some(outcome);
+                    tool.unanswered = false;
                 }
             });
             return vec![Effect::RedrawNow];
@@ -2290,6 +2328,7 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         state.auto_title_polled_at = None;
     }
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
+    fx.extend(attach::content_changed(state));
     if state.session_title.is_none() {
         fx.push(Effect::Kernel(calls::Ask::SessionTitle {
             epoch: state.session_epoch,
@@ -2364,6 +2403,7 @@ fn compaction_ended(
     outcome: Result<crate::kernel::CompactReport, String>,
 ) -> Vec<Effect> {
     let mut fx = vec![Effect::CompactFinished, Effect::RedrawNow];
+    fx.extend(attach::content_changed(state));
     if state.is_compacting() {
         state.phase = Phase::Input;
     }
@@ -2513,7 +2553,7 @@ pub const AUTO_TITLE_POLL_WINDOW: Duration = Duration::from_secs(7);
 
 pub fn hold_confirmed_resume(
     state: &mut UiState,
-    resume: sessions::ConfirmedResume,
+    resume: crate::kernel::OpenTarget,
 ) -> Vec<Effect> {
     let local = state.next_local;
     state.next_local += 1;
@@ -2557,20 +2597,7 @@ fn runs_alone(state: &UiState, text: &str) -> bool {
 }
 
 fn takes_queued(state: &UiState) -> bool {
-    !state.queued.is_empty()
-        && !state.is_generating()
-        && !state.awaiting_post_switch_effort()
-        && state.dialog.is_none()
-        && state.picker.is_none()
-        && state.help_dialog.is_none()
-        && state.skills_dialog.is_none()
-        && state.resume_picker.is_none()
-        && state.login_dialog.is_none()
-        && state.metask_dialog.is_none()
-        && state.metask_kept.is_none()
-        && state.viewer.is_none()
-        && state.teamwork.is_none()
-        && !feedback::active(state)
+    !state.queued.is_empty() && attach::surface_clear(state)
 }
 
 fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
@@ -2584,15 +2611,7 @@ fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
     {
         state.queued.remove(0);
         if let Some((_, resume)) = state.pending_resume.take() {
-            return vec![
-                Effect::Kernel(calls::Ask::Resume {
-                    id: resume.id,
-                    line: resume.line,
-                    title: resume.title,
-                    untitled: resume.untitled,
-                }),
-                Effect::Redraw,
-            ];
+            return sessions::resume(state, resume);
         }
     }
     let Some(first) = state.queued.first() else {
@@ -2680,12 +2699,6 @@ pub fn resumed_summary(messages: usize) -> String {
 
 pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     let seed_history = state.history.is_empty();
-    let calls: HashMap<&str, (&str, &str)> = messages
-        .iter()
-        .flat_map(|m| m.blocks.iter())
-        .filter(|b| b.kind == "tool_use")
-        .map(|b| (b.id.as_str(), (b.name.as_str(), b.input.as_str())))
-        .collect();
     let start = replay_window_start(messages);
     if start > 0 {
         state.transcript.push(
@@ -2693,6 +2706,59 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             &format!("… {start} earlier messages · /transcript shows the whole conversation"),
         );
     }
+    replay_from(state, messages, start, seed_history);
+    state.live_cards.clear();
+    state.spinner_fed = false;
+    state.transcript.scroll_to_bottom();
+}
+
+pub fn replay_after(state: &mut UiState, messages: &[SavedMessage], shown: usize) {
+    let anchor = state.transcript.anchor();
+    replay_from(state, messages, shown, false);
+    state.live_cards.clear();
+    state.spinner_fed = false;
+    match anchor {
+        Some(anchor) => state.transcript.hold_at(anchor),
+        None => state.transcript.scroll_to_bottom(),
+    }
+}
+
+fn mark_missing_results(state: &mut UiState, messages: &[SavedMessage], start: usize) {
+    let answered: std::collections::HashSet<&str> = messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter(|b| b.kind == "tool_result")
+        .map(|b| b.tool_use_id.as_str())
+        .collect();
+    let missing = messages[start..]
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter(|b| b.kind == "tool_use" && !answered.contains(b.id.as_str()));
+    for b in missing {
+        let idx = match state.tool_cells.get(&b.id) {
+            Some(&idx) => idx,
+            None if tool_card::show_start_card(&b.name) => {
+                let idx = state.push_tool_cell(&b.id, &b.name, &b.input);
+                state.tool_cells.insert(b.id.clone(), idx);
+                idx
+            }
+            None => continue,
+        };
+        state.transcript.update(idx, |cell| {
+            if let Some(tool) = &mut cell.tool {
+                tool.unanswered = tool.outcome.is_none();
+            }
+        });
+    }
+}
+
+fn replay_from(state: &mut UiState, messages: &[SavedMessage], start: usize, seed_history: bool) {
+    let calls: HashMap<&str, (&str, &str)> = messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter(|b| b.kind == "tool_use")
+        .map(|b| (b.id.as_str(), (b.name.as_str(), b.input.as_str())))
+        .collect();
     for m in &messages[start..] {
         let continuation = m.blocks.len() == 1
             && m.blocks[0].kind == "text"
@@ -2799,9 +2865,7 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
             }
         }
     }
-    state.live_cards.clear();
-    state.spinner_fed = false;
-    state.transcript.scroll_to_bottom();
+    mark_missing_results(state, messages, start);
 }
 
 const FORGET_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2861,6 +2925,9 @@ fn submit_parts_recorded(
     record_history: bool,
 ) -> Vec<Effect> {
     let text = parts.join("\n\n");
+    if let Some(fx) = attach::submit(state, &text) {
+        return fx;
+    }
     if forget_blocked(state, &text) {
         state.set_draft(&text);
         return vec![Effect::Redraw];
@@ -3037,6 +3104,9 @@ pub fn refuse_unbound(state: &mut UiState, echo: &str) -> Option<Vec<Effect>> {
 pub fn open_viewer(state: &mut UiState, now: Instant) -> Vec<Effect> {
     if state.viewer_debounce.note_and_suppress(now) {
         return Vec::new();
+    }
+    if state.share.on {
+        return attach::read_transcript(state);
     }
     vec![Effect::Kernel(calls::Ask::Viewer)]
 }
@@ -3227,7 +3297,12 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             }
             vec![Effect::Redraw]
         }
-        model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
+        model_picker::Outcome::Commit(commit) => {
+            if attach::refuses_commit(state) {
+                return vec![Effect::Redraw];
+            }
+            vec![Effect::SelectOffer(commit), Effect::Redraw]
+        }
         model_picker::Outcome::Refresh => {
             picker.gateway_asked_again();
             vec![Effect::RefreshOffers, Effect::Redraw]
@@ -3711,6 +3786,17 @@ fn text_entry(key: &KeyEvent) -> bool {
     }
 }
 
+fn scroll_key(state: &mut UiState, key: &KeyEvent) -> Vec<Effect> {
+    let width = state.width;
+    let body = state.transcript_height();
+    match key.code {
+        KeyCode::PageUp => state.transcript.page_up(width, body),
+        KeyCode::PageDown => state.transcript.page_down(width, body),
+        _ => state.transcript.scroll_to_bottom(),
+    }
+    vec![Effect::Redraw]
+}
+
 fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if state.debug_keys {
@@ -3855,6 +3941,11 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if state.picker.is_some() {
         return picker_key(state, key);
     }
+    if state.share.on
+        && let Some(fx) = attach::key(state, key)
+    {
+        return fx;
+    }
     if ctrl && key.code == KeyCode::Char('o') {
         return open_picker(state, "");
     }
@@ -3864,8 +3955,6 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if let Some(fx) = agent_key(state, key) {
         return fx;
     }
-    let width = state.width;
-    let body = state.transcript_height();
     match key.code {
         KeyCode::Char('g') if ctrl && !state.is_generating() => {
             return vec![Effect::ExternalEdit {
@@ -3895,18 +3984,8 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             return vec![Effect::Redraw];
         }
         KeyCode::PageUp | KeyCode::PageDown if menu_open(state) => return Vec::new(),
-        KeyCode::PageUp => {
-            state.transcript.page_up(width, body);
-            return vec![Effect::Redraw];
-        }
-        KeyCode::PageDown => {
-            state.transcript.page_down(width, body);
-            return vec![Effect::Redraw];
-        }
-        KeyCode::End if ctrl => {
-            state.transcript.scroll_to_bottom();
-            return vec![Effect::Redraw];
-        }
+        KeyCode::PageUp | KeyCode::PageDown => return scroll_key(state, &key),
+        KeyCode::End if ctrl => return scroll_key(state, &key),
         _ => {}
     }
     let plain = !key
@@ -4110,7 +4189,7 @@ impl UiState {
             .collect();
         complete::slash_matches_with(self.composer.text(), &rows)
             .into_iter()
-            .filter(|c| c.enabled(self.preview))
+            .filter(|c| c.enabled(self.preview) && attach::offers_command(self, c.name))
             .collect()
     }
 

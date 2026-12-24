@@ -608,6 +608,12 @@ pub const AgentRuntime = struct {
         return !gop.found_existing;
     }
 
+    pub fn hasSessionId(self: *AgentRuntime, sid: SessionId) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.session_ids.contains(sid.bytes);
+    }
+
     pub fn releaseSessionIdReservation(self: *AgentRuntime, sid: SessionId) void {
         self.unregisterSessionId(sid);
     }
@@ -1412,6 +1418,7 @@ pub const RestoredSessionState = struct {
         InvalidCharacter,
         LockBusy,
         SessionAlreadyOpen,
+        HandoffInProgress,
         SessionLockFailed,
         PathTooLong,
         NoParentDir,
@@ -2875,6 +2882,7 @@ pub const AgentSession = struct {
         // confine, and a sandboxed shell ignores `dangerouslyDisableSandbox`.
         self.permission_ctx.sandbox = self.workspace.sandbox();
         self.permission_ctx.sessions_root_abs = self.sessions_root_abs;
+        self.permission_ctx.state_root_abs = self.workspace.state_root;
         self.lent_permissions.publish(self.permission_ctx.settings, self.workspace.additional_dirs);
         for (AGENT_JOB_TOOLS) |name| {
             if (selected_tools.contains(name)) {
@@ -3089,7 +3097,7 @@ pub const AgentSession = struct {
         };
     }
 
-    fn agentJobsRunning(self: *AgentSession) bool {
+    pub fn hasRunningAgentJobs(self: *AgentSession) bool {
         const registry = if (self.agent_jobs) |*registry| registry else return false;
         return registry.runningCount() != 0;
     }
@@ -3327,7 +3335,7 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return;
         }
-        if (self.agentJobsRunning()) {
+        if (self.hasRunningAgentJobs()) {
             self.mutex.unlock();
             return error.SessionBusy;
         }
@@ -3409,7 +3417,7 @@ pub const AgentSession = struct {
             self.mutex.unlock();
             return error.PermissionsInherited;
         }
-        if (self.in_flight_provider_cancels != 0 or self.agentJobsRunning()) {
+        if (self.in_flight_provider_cancels != 0 or self.hasRunningAgentJobs()) {
             self.mutex.unlock();
             return error.SessionBusy;
         }
@@ -3664,6 +3672,13 @@ pub const AgentSession = struct {
         return if (self.cron) |*registry| registry.count() else 0;
     }
 
+    pub fn scheduledPromptCount(self: *AgentSession) CronAccessError!usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.requireIdleForCron();
+        return self.cronJobCount();
+    }
+
     /// Issue #493: how many cron jobs are due now; 0 without cron tools.
     /// Read it between Runs, as `cronJobCount`.
     pub fn cronDueCount(self: *const AgentSession) usize {
@@ -3886,7 +3901,7 @@ pub const AgentSession = struct {
     pub fn reloadHooks(self: *AgentSession) (error{ OutOfMemory, SessionBusy, InvalidSessionState })!HookSummary {
         try self.beginGoalMutation();
         defer self.endGoalMutation();
-        if (self.agentJobsRunning()) return error.SessionBusy;
+        if (self.hasRunningAgentJobs()) return error.SessionBusy;
         var next = try hook_files.load(self.allocator, self.workspace.root, self.workspace.home);
         return self.installHooks(&next);
     }
@@ -4575,7 +4590,7 @@ pub const AgentSession = struct {
             },
         }
         const effort = self.reasoning_effort;
-        if (self.agentJobsRunning()) {
+        if (self.hasRunningAgentJobs()) {
             self.state = .idle;
             self.mutex.unlock();
             return error.SessionBusy;

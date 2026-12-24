@@ -439,25 +439,26 @@ class NpmPublishTest(unittest.TestCase):
 
         def gh(argv, cwd=None):
             calls.append(list(argv))
-            (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"node")
-            digest = hashlib.sha256(b"node").hexdigest()
-            (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz.sha256").write_text(f"{digest}  metacodes-node-1.0.0-x86_64-windows-gnu.tgz\n")
+            (self.dist / "metacodes-1.0.0-x86_64-windows-gnu.zip").write_bytes(b"unit")
+            digest = hashlib.sha256(b"unit").hexdigest()
+            (self.dist / "metacodes-1.0.0-x86_64-windows-gnu.zip.sha256").write_text(f"{digest}  metacodes-1.0.0-x86_64-windows-gnu.zip\n")
             return subprocess.CompletedProcess(argv, 0, None, None)
 
-        lines = npm.fetch(["agentcore-v1.0.0", "0.9.0"], self.dist, attached=gh)
-        self.assertEqual(lines, ["metacodes-node-1.0.0-x86_64-windows-gnu.tgz sha256 ok"])
-        self.assertEqual([call[3] for call in calls], ["agentcore-v1.0.0", "0.9.0"])
-        self.assertIn("metacodes-node-*-x86_64-windows-gnu.tgz", calls[0])
-        self.assertIn("metacodes-node-*-x86_64-windows-msvc.tgz", calls[0])
-        self.assertIn("metask-agentcore-[0-9]*-x86_64-windows-msvc.zip", calls[0])
-        self.assertIn("metacodes-node-*-aarch64-windows-msvc.tgz", calls[0])
-        self.assertIn("metask-agentcore-[0-9]*-aarch64-windows-msvc.zip", calls[0])
-        self.assertIn("metask-agentcore-[0-9]*-aarch64-macos.tar.gz", calls[0])
-        self.assertIn("metacodes-[0-9]*-x86_64-windows-gnu.zip", calls[1])
-        self.assertNotIn("metacodes-[0-9]*-x86_64-linux-gnu-debug.tar.gz", calls[1])
-        (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"tampered")
+        lines = npm.fetch(["1.0.0", "0.9.0"], self.dist, attached=gh)
+        self.assertEqual(lines, ["metacodes-1.0.0-x86_64-windows-gnu.zip sha256 ok"])
+        self.assertEqual([call[3] for call in calls], ["1.0.0", "0.9.0"])
+        self.assertIn("metacodes-[0-9]*-x86_64-windows-gnu.zip", calls[0])
+        self.assertIn("metacodes-[0-9]*-aarch64-macos.tar.gz", calls[0])
+        self.assertNotIn("metacodes-[0-9]*-x86_64-linux-gnu-debug.tar.gz", calls[0])
+        (self.dist / "metacodes-1.0.0-x86_64-windows-gnu.zip").write_bytes(b"tampered")
         with self.assertRaisesRegex(npm.NpmError, "does not match"):
             npm.verify_checksums(self.dist)
+
+    def test_fetch_refuses_an_agentcore_tag_before_downloading_anything(self):
+        registry = Registry()
+        with self.assertRaisesRegex(npm.NpmError, "npm-packages artifact"):
+            npm.fetch(["1.0.0", "agentcore-v1.0.0"], self.dist, attached=registry)
+        self.assertEqual(registry.calls, [])
 
     def test_dry_run_checks_every_package_without_the_registry(self):
         registry = Registry(npm_version="9.0.0")

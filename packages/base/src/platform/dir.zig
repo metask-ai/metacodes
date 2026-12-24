@@ -40,17 +40,24 @@ const WIN32_FIND_DATAW = extern struct {
 const winsys = struct {
     extern "kernel32" fn FindFirstFileW(lpFileName: [*:0]const u16, lpFindFileData: *WIN32_FIND_DATAW) callconv(.winapi) win.HANDLE;
     extern "kernel32" fn FindNextFileW(hFindFile: win.HANDLE, lpFindFileData: *WIN32_FIND_DATAW) callconv(.winapi) c_int;
+    extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "kernel32" fn FindClose(hFindFile: win.HANDLE) callconv(.winapi) c_int;
 };
 const INVALID_HANDLE_VALUE = win.INVALID_HANDLE_VALUE;
+const ERROR_NO_MORE_FILES: u32 = 18;
 
 pub const Iter = if (is_windows) WindowsIter else PosixIter;
 
 const PosixIter = struct {
     dirp: *anyopaque, // DIR*
+    cut_short: bool = false,
 
     fn next(self: *PosixIter) ?Entry {
-        const ent_ptr = std.c.readdir(@ptrCast(self.dirp)) orelse return null;
+        std.c._errno().* = 0;
+        const ent_ptr = std.c.readdir(@ptrCast(self.dirp)) orelse {
+            self.cut_short = std.c._errno().* != 0;
+            return null;
+        };
         const ent = ent_ptr;
         const name = std.mem.sliceTo(&ent.name, 0);
         return .{ .name = name, .is_dir = ent.type == std.c.DT.DIR };
@@ -65,6 +72,7 @@ const WindowsIter = struct {
     handle: win.HANDLE,
     find_data: WIN32_FIND_DATAW,
     pending_first: bool, // FindFirstFile 已拿到首项,首次 next 直接用它
+    cut_short: bool = false,
     // cFileName 最多 259 UTF-16 code unit;U+0800–U+FFFF(全 CJK/多数非拉丁)每个编 3 UTF-8
     // 字节 → 最坏 259×3=777。**必须 ≥777**:utf16LeToUtf8 不对输出做边界检查(0.16 源码实证),
     // 缓冲不够会写越界 panic/堆损坏。260×3=780 覆盖最坏 + 有余量。
@@ -77,7 +85,10 @@ const WindowsIter = struct {
             if (self.pending_first) {
                 self.pending_first = false;
             } else {
-                if (winsys.FindNextFileW(self.handle, &self.find_data) == 0) return null;
+                if (winsys.FindNextFileW(self.handle, &self.find_data) == 0) {
+                    self.cut_short = winsys.GetLastError() != ERROR_NO_MORE_FILES;
+                    return null;
+                }
             }
             const w = std.mem.sliceTo(&self.find_data.cFileName, 0);
             const n = std.unicode.utf16LeToUtf8(&self.name_buf, w) catch continue;
@@ -125,6 +136,10 @@ pub fn next(it: *Iter) ?Entry {
     return it.next();
 }
 
+pub fn cutShort(it: *const Iter) bool {
+    return it.cut_short;
+}
+
 pub fn close(it: *Iter) void {
     it.close();
 }
@@ -134,6 +149,7 @@ pub fn close(it: *Iter) void {
 comptime {
     _ = &open;
     _ = &next;
+    _ = &cutShort;
     _ = &close;
 }
 
@@ -182,4 +198,5 @@ test "iterate a real directory finds seeded files" {
         if (std.mem.eql(u8, e.name, "beta.md")) seen_beta = true;
     }
     try testing.expect(seen_alpha and seen_beta);
+    try testing.expect(!cutShort(&it));
 }

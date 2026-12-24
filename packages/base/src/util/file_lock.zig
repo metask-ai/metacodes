@@ -97,7 +97,7 @@ pub fn acquire(target_path: []const u8, opts: Options) LockError!Lock {
         last_access_denied = is_access_denied;
         if (!is_windows and is_access_denied)
             return error.AccessDenied;
-        if (pfs.lastErrnoIs(.NOSPC) or (if (comptime @hasField(std.c.E, "DQUOT")) pfs.lastErrnoIs(.DQUOT) else false))
+        if (pfs.lastErrnoIsNoSpace())
             return error.NoSpace;
         if (pfs.lastErrnoIs(.NAMETOOLONG)) return error.PathTooLong;
         // 创建失败:现任记录陈旧就接管它(持锁时刻的来源分平台,见 observe)。
