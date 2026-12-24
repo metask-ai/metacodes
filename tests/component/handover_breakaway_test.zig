@@ -145,3 +145,25 @@ test "Windows service start: a spawner whose job forbids breakaway still starts 
     try std.testing.expect(gone(run.records.spawner));
     try std.testing.expect(gone(run.records.service));
 }
+
+test "an output file goes along each time a program hands over to the next one, and to a second run started with the same file" {
+    if (!is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try arena.dupeZ(u8, dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)]);
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/output.log", .{dir}, 0);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    const argv = [_:null]?[*:0]const u8{ PROBE, "relay", dir, "2", null };
+    for (0..2) |_| process.reapBlocking(try process.spawnToFiles(&argv, fd, fd, null));
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "output.log", arena, .limited(4096));
+    for ([_][]const u8{ "relay 2\n", "relay 1\n", "relay 0\n" }) |line| {
+        errdefer std.debug.print("{s}\n", .{written});
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, line));
+    }
+}
