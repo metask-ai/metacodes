@@ -70,6 +70,9 @@ const HOST_OK = 0;
 const HOST_FAILED = 1;
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
+const UI_CANCELLED = 3;
+const TOOL_NOT_STARTED = 'the Run was aborted before this tool started';
+const TOOL_OUTCOME_UNKNOWN = 'the Run was aborted while this tool was running; its outcome is unknown and its effects may have happened';
 
 const { nativePaths } = require('./location');
 
@@ -196,6 +199,20 @@ function once(handle, fallbackStatus) {
     if (done) return;
     done = true;
     native.completeCall(handle, status ?? fallbackStatus, text ?? '');
+  };
+}
+
+function wasAborted(run) {
+  return run !== null && run.abortRequested;
+}
+
+function answeredByAbort(run, answer, status, text) {
+  if (!run) return answer;
+  const stop = () => answer(status, text);
+  run.waiting.add(stop);
+  return (...result) => {
+    run.waiting.delete(stop);
+    answer(...result);
   };
 }
 
@@ -326,7 +343,10 @@ class Runtime {
   }
 
   _dispatchTool(handle, index, args, context) {
-    const finish = once(handle, HOST_FAILED);
+    const answer = once(handle, HOST_FAILED);
+    const run = context.jobId === null ? this._activeRun(context) : null;
+    if (wasAborted(run)) return answer(HOST_FAILED, TOOL_NOT_STARTED);
+    const finish = answeredByAbort(run, answer, HOST_FAILED, TOOL_OUTCOME_UNKNOWN);
     const hostTool = this.hostTools[index];
     let started;
     try {
@@ -335,7 +355,7 @@ class Runtime {
       started = Promise.reject(error);
     }
     started
-      .then((value) => (typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`)))
+      .then((value) => (typeof value === 'string' || wasAborted(run) ? value : toJson(value, `${hostTool.name} result`)))
       .then(
         (text) => finish(HOST_OK, text),
         (error) => finish(HOST_FAILED, errorText(error)),
@@ -345,11 +365,17 @@ class Runtime {
       .catch(() => finish(HOST_FAILED, 'Error'));
   }
 
+  _activeRun({ sessionId, runId }) {
+    for (const session of this.sessions) {
+      const run = session._active;
+      if (run && run.runId === runId && session._sessionId === sessionId) return run;
+    }
+    return null;
+  }
+
   /** Create a Session; see README.md for the options. */
   session(model, options = {}) {
-    const session = new Session(this, model, options);
-    this.sessions.add(session);
-    return session;
+    return new Session(this, model, options);
   }
 
   close() {
@@ -515,8 +541,9 @@ class Session {
       },
       (kind, a, b) => this._dispatch(kind, a, b),
     );
-    if (backend) {
-      try {
+    try {
+      if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
+      if (backend) {
         this._native.sessionSetRoute(this._handle, JSON.stringify({
           provider_kind_code: PROVIDERS[provider],
           protocol_kind_code: protocol,
@@ -525,12 +552,13 @@ class Session {
           model,
           web_search: backend,
         }));
-      } catch (error) {
-        this._native.sessionDestroy(this._handle);
-        this._handle = null;
-        throw error;
       }
+    } catch (error) {
+      this._native.sessionDestroy(this._handle);
+      this._handle = null;
+      throw error;
     }
+    runtime.sessions.add(this);
   }
 
   _dispatch(kind, a, b) {
@@ -604,8 +632,11 @@ class Session {
   }
 
   _uiRequest(handle, json) {
-    const finish = once(handle, UI_UNAVAILABLE);
-    if (!this._onUiRequest) return finish(UI_UNAVAILABLE, '');
+    const answer = once(handle, UI_UNAVAILABLE);
+    const run = this._active;
+    if (wasAborted(run)) return answer(UI_CANCELLED, '');
+    if (!this._onUiRequest) return answer(UI_UNAVAILABLE, '');
+    const finish = answeredByAbort(run, answer, UI_CANCELLED, '');
     let request;
     try {
       const data = JSON.parse(json);
@@ -616,12 +647,12 @@ class Session {
       return finish(UI_UNAVAILABLE, '');
     }
     Promise.resolve()
-      .then(() => this._onUiRequest(request))
-      .then((answer) => (answer == null ? null : toJson(answer, 'onUiRequest answer')))
+      .then(() => (wasAborted(run) ? null : this._onUiRequest(request)))
+      .then((response) => (response == null || wasAborted(run) ? null : toJson(response, 'onUiRequest answer')))
       .then(
         (text) => (text == null ? finish(UI_UNAVAILABLE, '') : finish(UI_ANSWERED, text)),
         (error) => {
-          if (this._active && !this._active.error) this._active.error = error;
+          if (run && !wasAborted(run) && !run.error) run.error = error;
           finish(UI_UNAVAILABLE, '');
         },
       )
@@ -690,7 +721,7 @@ class Session {
     const result = new Promise((resolve, reject) => {
       const record = {
         runId: this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
-        abortRequested: false, started: false,
+        abortRequested: false, started: false, waiting: new Set(),
       };
       let json;
       let token = 0;
@@ -777,6 +808,8 @@ class Session {
     if (!run || run !== this._active || !this._handle) return;
     run.abortRequested = true;
     if (run.started) this._native.sessionAbort(this._handle, run.runId);
+    for (const stop of run.waiting) stop();
+    run.waiting.clear();
   }
 
   abortShell(operationId) {
