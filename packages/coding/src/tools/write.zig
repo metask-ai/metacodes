@@ -1070,14 +1070,14 @@ test "Write replaces a partly read file once several Reads covered it from first
 test "Write still creates new files, and Edit still changes a partly read file" {
     const a = std.testing.allocator;
     var fx: PartReadFixture = undefined;
-    try fx.init(a, 3000);
+    try fx.init(a, 30);
     defer fx.deinit(a);
     const c = try fx.ctx(a);
 
     a.free(try execute(&c, "{\"file_path\":\"fresh.txt\",\"content\":\"new\\n\"}"));
     try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1,\"limit\":10}");
     a.free(try @import("edit.zig").execute(&c, "{\"file_path\":\"big.txt\",\"old_string\":\"r5\\n\",\"new_string\":\"five\\n\"}"));
-    try std.testing.expectEqual(@as(usize, 3000), try fx.lineCount(a));
+    try std.testing.expectEqual(@as(usize, 30), try fx.lineCount(a));
     const args = try writeArgs(a, "x\n");
     defer a.free(args);
     try std.testing.expectError(error.PartiallyRead, execute(&c, args));
