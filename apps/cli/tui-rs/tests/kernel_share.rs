@@ -44,6 +44,7 @@ use serde_json::json;
 const PEER_ENV: &str = "METACODES_SESSION_PEER";
 const LONG: Duration = Duration::from_secs(90);
 const PEER_REPLY: Duration = Duration::from_secs(20);
+const BUSY: u64 = 3;
 
 fn skipped() -> bool {
     kernel_support::skip_below_abi_revision(38)
@@ -1571,8 +1572,20 @@ fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_applicati
     let limit = Instant::now() + Duration::from_secs(12);
     while peer.seen(&id)["occupancy"]["state"] != "free" {
         assert!(Instant::now() < limit, "still held\n{}", a.dump());
+        a.pump();
+        let mark = b"\x1b]7717;";
+        let last_mark = a.raw.windows(mark.len()).rposition(|w| w == mark);
         let (status, answer) = peer.ask(&id);
-        assert_eq!(status, 0, "{answer}");
+        if status == BUSY {
+            assert_eq!(answer["error"], "holder_busy", "{answer}");
+            assert_eq!(answer["busy_reason"], "run", "{answer}");
+            a.wait_for("the run that keeps it busy", |s| {
+                String::from_utf8_lossy(&s.raw[last_mark.unwrap_or(0)..])
+                    .contains(";generating\x07")
+            });
+        } else {
+            assert_eq!(status, 0, "{answer}");
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
     peer.open(&id);
