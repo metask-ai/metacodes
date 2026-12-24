@@ -248,6 +248,22 @@ test('a model failure reaches the result and a later success clears it', { skip 
   assert.equal(recovered.modelError, null);
 });
 
+test('a message too large for the window is left out with zero attempts', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'small answer']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const leftOut = await session.run('h'.repeat(1024 * 1024));
+  assert.equal(leftOut.stopReason, 'api_error');
+  assert.equal(leftOut.modelError.category, 'context_window');
+  assert.equal(leftOut.modelError.code, 'message_exceeds_context_window');
+  assert.equal(leftOut.modelError.attempts, 0);
+  assert.equal(leftOut.modelError.http_status, null);
+  assert.equal(leftOut.modelError.retry, 'not_retryable');
+  assert.match(leftOut.modelError.message, /K tokens/);
+  const answered = await session.run('small');
+  assert.equal(answered.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
+});
+
 const RESTART_AFTER_STREAM_CUT =
   'Your previous response was cut off mid-stream and none of it was kept. Answer ag' +
   'ain from the start and get to the point: reason briefly, then give the response or make a tool call.';

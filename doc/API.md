@@ -710,7 +710,10 @@ and everything after it are dropped: later prompts, replies, tool calls and
 tool results. They are discarded, not kept as a branch. In the built-in
 Zig interface, `/edit` alone lists the messages that can be edited with their
 numbers. `metacodes-tui` has no `/edit`: there `/retry` reruns the last
-message.
+message, and `/rewind` removes the user's messages after the last answer that
+got no answer and puts their text back in the input box (a large text as a
+paste placeholder). Answered turns stay; with every message answered it says
+so and changes nothing.
 
 - **Persistence.** Dropping messages rewrites the transcript from the live
   conversation at its next flush (the rewrite `/retry` uses), so a resumed
@@ -1352,7 +1355,7 @@ removable by running uninstall again), and 2 means a usage error.
   |---|---|
   | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` with or without a filter (`metacodes-tui` opens its session picker, prefilled with the filter; a session chosen there during a reply loads once the reply ends), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
-  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/rewind`, `/commit`, `/init`, `/review`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
@@ -2831,6 +2834,18 @@ text, Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
 `The model stopped before completing an answer (<code>).`, or
 `The response was cancelled by the provider.` for a cancelled one. The
 interactive interface shows it under `API request failed; the turn stopped.`
+
+A message that by itself does not fit the model's window never reaches the
+provider: `api_error` with `category` `context_window`, `http_status` null,
+`attempts` 0 and `code` `message_exceeds_context_window`. It is not added to
+the conversation or saved. `metacodes-tui` puts the text back in the input box
+under `Not sent: <message>`; `-p` prints the message on stderr and exits 1.
+When a saved session already holds such a message after the last answer, a new
+message is left out the same way with `code`
+`pending_message_exceeds_context_window`, and the interface points to
+`/rewind` and `/clear`. A follow-up typed during a reply that does not fit is
+refused the same way and goes back to the input box. The `message` gives the
+sizes, as "about 402K tokens" and "at most 165K tokens".
 
 What such a response had already streamed is `partial`. It stays on the screen,
 but it does not enter the conversation, so the next turn does not carry it, and

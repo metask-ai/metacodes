@@ -14,6 +14,7 @@ use crate::transcript::CellKind;
 pub enum Ask {
     Viewer,
     Retry,
+    Rewind,
     Compact,
     SessionsQuery(crate::kernel::SessionListQuery),
     RenameSession {
@@ -62,7 +63,7 @@ pub enum Ask {
 impl Ask {
     pub fn call(&self) -> Call {
         match self {
-            Ask::Viewer => Call::Conversation,
+            Ask::Viewer | Ask::Rewind => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
             Ask::SessionsQuery(query) => Call::ListSessionsQuery(query.clone()),
@@ -116,6 +117,9 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if let Ask::SessionTitle { epoch, id } = ask {
         let title = super::sessions::current_title(kernel, id.as_deref());
         return Event::SessionTitle { epoch, title };
+    }
+    if matches!(ask, Ask::Rewind) {
+        return Event::Rewound(super::oversize::rewind(kernel));
     }
     if let Ask::RenameSession {
         session_id,
@@ -495,7 +499,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 &format!("listSessions failed: {err}"),
             ),
         },
-        Ask::RenameSession { .. } => Vec::new(),
+        Ask::RenameSession { .. } | Ask::Rewind => Vec::new(),
         Ask::Resume {
             id,
             line,

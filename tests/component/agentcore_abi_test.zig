@@ -41282,3 +41282,190 @@ test "L2 compact failure: an automatic compaction the checkpoint budget refuses 
     const live = try fixture.conversation();
     try fixture.expectRecord(&old_context, live.message_count, false);
 }
+
+fn openProbedTranscriptSession(fixture: *AuthFixture, url: []const u8, root: []const u8, saved_session_id: []const u8, probe: *ModelErrorProbe, session: *?*wire.SessionHandle) !u32 {
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    var config = sessionCreateConfig(&host_config, "test-model");
+    config.persist_transcript = 1;
+    config.saved_session_id = sdk.bytesView(saved_session_id);
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = probe;
+    callbacks.on_event = ModelErrorProbe.event;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    return fixture.api.session().create()(fixture.runtime, &config, &callbacks, session, &diagnostic);
+}
+
+const SavedFiles = struct {
+    transcript: []const u8,
+    meta: []const u8,
+
+    fn read(fixture: *AuthFixture, dir: []const u8) !SavedFiles {
+        const arena = fixture.arena();
+        return .{
+            .transcript = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), arena, .limited(64 << 20)),
+            .meta = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "meta.json" }), arena, .limited(1 << 20)),
+        };
+    }
+
+    fn expectSame(self: SavedFiles, fixture: *AuthFixture, dir: []const u8) !void {
+        const now = try read(fixture, dir);
+        try std.testing.expectEqualStrings(self.transcript, now.transcript);
+        try std.testing.expectEqualStrings(self.meta, now.meta);
+    }
+};
+
+fn expectConsumedRunAndIdleOperations(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
+    var description = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().describe()(session, &description, &diagnostic));
+    {
+        defer fixture.api.bufferRelease()(&description);
+        const decoded = try sdk.decodeSessionDescription(std.testing.allocator, try sdk.borrowedBytes(.{ .ptr = description.ptr, .len = description.len }));
+        defer decoded.deinit();
+        try std.testing.expectEqual(run_id, decoded.value.last_run_id);
+    }
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    var compacted = std.mem.zeroes(wire.CompactResultV1);
+    var compact_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&compact_diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 1, &compacted, &compact_diagnostic));
+}
+
+fn expectLeftOutEvent(probe: *const ModelErrorProbe, run_id: u64, code: []const u8, phrase: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    try std.testing.expect(!probe.after_terminal);
+    const parsed = try sdk.decodeCoreEvent(std.testing.allocator, probe.json_buf[0..probe.json_len]);
+    defer parsed.deinit();
+    const got = parsed.value.known.model_error;
+    try std.testing.expectEqual(run_id, got.run_id);
+    try std.testing.expectEqual(sdk.protocol.ModelErrorCategory.context_window, got.category);
+    try expectOptionalString(code, got.code);
+    try std.testing.expectEqual(sdk.protocol.ModelErrorRetry.not_retryable, got.retry);
+    try std.testing.expectEqual(@as(?u16, null), got.http_status);
+    try std.testing.expectEqual(@as(u32, 0), got.attempts);
+    try std.testing.expect(std.mem.indexOf(u8, got.message, phrase) != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.message, "K tokens") != null);
+}
+
+test "L2 a message that alone does not fit the window stops with message_exceeds_context_window and is neither in the Conversation nor on disk" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{ teamTextSse("first reply"), teamTextSse("reply to the small message") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    var probe = ModelErrorProbe{};
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openProbedTranscriptSession(&fixture, url, root, "", &probe, &session));
+    const id = try arena.dupe(u8, try describedSessionId(&fixture, session));
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(id).?);
+
+    const first = try runTranscriptTextResult(&fixture, session, 1, "turn one");
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, first.transcript_outcome_code);
+    const saved = try SavedFiles.read(&fixture, dir);
+    const view = try describeRewindView(fixture.api, session);
+
+    const huge = try arena.alloc(u8, 1024 * 1024);
+    @memset(huge, 'h');
+    @memcpy(huge[0..13], "OVERSIZE-MARK");
+    probe.reset();
+    const refused = try runTranscriptTextResult(&fixture, session, 2, huge);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, refused.stop_reason_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_NONE, refused.transcript_outcome_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_ERROR_NONE, refused.transcript_error_code);
+    try expectLeftOutEvent(&probe, 2, "message_exceeds_context_window", "It was not sent and is not part of the conversation.");
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(view.message_count, (try describeRewindView(fixture.api, session)).message_count);
+    try saved.expectSame(&fixture, dir);
+    try expectConsumedRunAndIdleOperations(&fixture, session, 2);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+
+    const next = try runTranscriptTextResult(&fixture, session, 3, "a small message");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_WRITTEN, next.transcript_outcome_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const body = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "a small message") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "OVERSIZE-MARK") == null);
+}
+
+test "L2 a saved session whose unanswered last message alone does not fit stops with pending_message_exceeds_context_window until that message is rewound" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const bodies = [_][]const u8{teamTextSse("answer after the rewind")};
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const root = try transcriptWorkspace(&fixture);
+    const huge = try arena.alloc(u8, 1024 * 1024);
+    @memset(huge, 'h');
+    @memcpy(huge[0..13], "OVERSIZE-MARK");
+    const rollout = try std.fs.path.join(arena, &.{ fixture.settings.root, "rollout.jsonl" });
+    const rollout_text = try std.fmt.allocPrint(arena,
+        \\{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"hello"}}]}}}}
+        \\{{"type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"hi"}}]}}}}
+        \\{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{s}"}}]}}}}
+        \\
+    , .{huge});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = rollout, .data = rollout_text });
+    const request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"codex\",\"path\":{s}}}", .{ try quoted(&fixture, root), try quoted(&fixture, rollout) });
+    const imported = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), request));
+    const id = try arena.dupe(u8, imported.get("session_id").?.string);
+    const dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, root, core.session_id.SessionId.fromSlice(id).?);
+
+    var probe = ModelErrorProbe{};
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openProbedTranscriptSession(&fixture, url, root, id, &probe, &session));
+    const saved = try SavedFiles.read(&fixture, dir);
+    const view = try describeRewindView(fixture.api, session);
+    try std.testing.expectEqual(@as(u64, 3), view.message_count);
+
+    const refused = try runTranscriptTextResult(&fixture, session, 1, "a small follow-up");
+    try std.testing.expectEqual(wire.STOP_API_ERROR, refused.stop_reason_code);
+    try std.testing.expectEqual(wire.TRANSCRIPT_OUTCOME_NONE, refused.transcript_outcome_code);
+    try expectLeftOutEvent(&probe, 1, "pending_message_exceeds_context_window", "(position 3)");
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+    try std.testing.expectEqual(view.message_count, (try describeRewindView(fixture.api, session)).message_count);
+    try saved.expectSame(&fixture, dir);
+
+    try expectRewind(fixture.api, session, 3, wire.STATUS_OK);
+    probe.reset();
+    const next = try runTranscriptTextResult(&fixture, session, 2, "a small follow-up");
+    try std.testing.expectEqual(wire.STOP_END_TURN, next.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 0), probe.count);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const body = (server.requestAt(0) orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "a small follow-up") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "OVERSIZE-MARK") == null);
+}

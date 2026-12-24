@@ -1348,7 +1348,7 @@ slot or revision, and an older Host decodes it through the `unknown` path.
 | `request_id` | From `x-metask-request-id`, `request-id`, `x-request-id`, `x-goog-request-id`, `x-amzn-requestid` or `x-ms-request-id`, in that order, else the error body's `request_id`. Null if none |
 | `retry` | `retryable`, `not_retryable` or `unknown` |
 | `retry_after_ms` | The failing response's `Retry-After`, when it sent one |
-| `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget") |
+| `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget"). 0 means nothing was sent to the model, and only with `http_status` null (an input left out for its size, see "Automatic compaction inside a Run") |
 | `truncated` | A string above was cut at its size limit |
 
 `category` describes the failure, from transport facts and the provider's
@@ -1609,6 +1609,39 @@ Compaction answers to the Run's durable budget:
   Conversation is not replaced. The terminal `run_state.phase` is `failed`. A
   refusal is never reported as `aborted`, which only a cancellation
   (`session_abort`) produces.
+
+An input that compaction can never make fit is left out instead. Before the
+Run appends its input and before any request, AgentCore estimates the input
+(text, image and context parts) with the system prompt and tools, against the
+model's local blocking limit (the window minus the output reservation and a
+small buffer). The Run then returns `STATUS_OK` with `STOP_API_ERROR`,
+`turns` 0, and one `model_error` with `category` `context_window`, `retry`
+`not_retryable`, `http_status` null and `attempts` 0, in two cases:
+
+| `code` | When | What the Host does |
+|---|---|---|
+| `message_exceeds_context_window` | The input by itself reaches the limit | Give the text back to the user: shorten it, or use a model with a larger window |
+| `pending_message_exceeds_context_window` | The input fits, but a user message after the last assistant reply already in the Conversation reaches the limit by itself (a session an earlier release saved) | Rewind: `rewind_to_user_message` at the first user message after the last assistant reply always removes it. Give the new text back too |
+
+In both cases the input does not enter the Conversation and is not saved:
+nothing is appended, no compaction runs, the transcript is not written
+(`transcript.jsonl` and `meta.json` stay byte for byte) and
+`RunResultV1.transcript_outcome_code` is `TRANSCRIPT_OUTCOME_NONE`. A
+`STATUS_OK` result with either code never means the input was kept. The Run
+itself was admitted: its `run_id` is consumed like that of any admitted Run
+(`describe`'s and a checkpoint's `last_run_id` name it), so a Host counts it
+when it checks `last_run_id`, and a compact or checkpoint export right after
+it succeeds as after any other Run. The
+`message` says how large the message is and how much the model takes ("about
+402K tokens", "at most 165K tokens", K = 1000, rounded), and for the second
+code the message's 1-based position (`(position N)`) as `rewind_to_user_message`
+counts it. These are display text; a Host must not parse them, and finds the
+position by the rule above. A large history with an input that fits is not
+affected: it compacts as described above.
+
+There is no preflight for a given text and no single call that replaces a
+user message and runs: an edit-and-rerun Host rewinds first, so when the
+edited input is then left out, the rewound turn does not come back.
 
 Recovery is bounded and stops with an actionable reason:
 
@@ -2078,6 +2111,7 @@ Conversation byte for byte. `out_receipt` is required and written only on
 | `run_id` names the active Run and it takes input | `OK`: the input is queued |
 | zero `run_id` or `input_id`, a malformed struct, a duplicate `input_id`, empty, all-whitespace, or invalid UTF-8 text | `INVALID_ARGUMENT` |
 | text above `MAX_SUBMITTED_INPUT_BYTES_V1`, or a Run that already accepted `MAX_SUBMITTED_INPUTS_V1` inputs or that many text bytes in total | `RESOURCE_LIMIT` |
+| text that by itself, or together with the inputs accepted and not yet adopted, would not fit one request of the Run's model (the room the Run's system prompt and tools leave under the local blocking limit; see "Automatic compaction inside a Run") | `RESOURCE_LIMIT` |
 | the Run's durable budget cannot hold the input | `CHECKPOINT_BUDGET_REQUIRED` |
 | another Run is active, or no Run with this id is active or most recent | `STALE_RUN` |
 | the most recent Run has ended, or is ending (abort requested, a callback failed) — whatever the Session does after it, compact and checkpoint export included | `TOO_LATE` |
