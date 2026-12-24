@@ -35,23 +35,19 @@ const GOAL: &str = "carry the goal along";
 const NEW_GOAL: &str = "a goal set after the move";
 
 #[derive(Debug, Clone, Copy)]
-enum Before {
-    OldName,
-    OldStateDirectory,
-    OldStateDirectoryAndName,
+enum Old {
+    Name,
+    StateDirectory,
+    StateDirectoryAndName,
 }
 
-const EVERYWHERE: [Before; 3] = [
-    Before::OldName,
-    Before::OldStateDirectory,
-    Before::OldStateDirectoryAndName,
-];
+const EVERYWHERE: [Old; 3] = [Old::Name, Old::StateDirectory, Old::StateDirectoryAndName];
 
-fn where_the_kernel_can_open_it() -> &'static [Before] {
+fn where_the_kernel_can_open_it() -> &'static [Old] {
     if cfg!(windows) {
         &EVERYWHERE
     } else {
-        &[Before::OldStateDirectory]
+        &[Old::StateDirectory]
     }
 }
 
@@ -83,7 +79,7 @@ struct Saved {
 }
 
 impl Saved {
-    fn new(place: Before) -> Self {
+    fn new(place: Old) -> Self {
         let mut sandbox = kernel_support::sandbox();
         sandbox.state = home().join(".metacodes");
         for dir in [&sandbox.state, &shared_sessions()] {
@@ -128,9 +124,9 @@ impl Saved {
         let state = saved.sandbox.state.join("projects");
         saved.now = project.join(&saved.id);
         saved.before = match place {
-            Before::OldName => shared.join(old_name),
-            Before::OldStateDirectory => state.join(&hashes.canonical),
-            Before::OldStateDirectoryAndName => state.join(old_name),
+            Old::Name => shared.join(old_name),
+            Old::StateDirectory => state.join(&hashes.canonical),
+            Old::StateDirectoryAndName => state.join(old_name),
         }
         .join(&saved.id);
         assert!(saved.now.join("goal.json").is_file());
@@ -379,7 +375,7 @@ fn a_start_that_resumes_a_session_kept_under_the_old_name_still_has_its_goal() {
         return;
     }
     one_at_a_time(|| {
-        let saved = Saved::new(Before::OldName);
+        let saved = Saved::new(Old::Name);
         saved.put_back();
         let mut cfg = saved.config();
         cfg.resume_session_id = Some(saved.id.clone());
