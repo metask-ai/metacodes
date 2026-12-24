@@ -973,6 +973,7 @@ fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
                 panic!("{}", why_a_copy_stays(&world, &left, &log, &b));
             }
             b.settle(Duration::from_millis(500));
+            assert_eq!(copy(&world), None, "{}", b.dump());
             assert!(!has(&b, "session list"), "{}", b.dump());
             card_key(&mut b, b"f");
             until(
