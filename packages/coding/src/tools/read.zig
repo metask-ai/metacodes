@@ -805,6 +805,32 @@ test "ReadTool offset/limit extracts correct slice" {
     try std.testing.expectEqualStrings("     3\tline3\n     4\tline4\n", r);
 }
 
+test "ReadTool says when a file is not valid UTF-8 and leaves a UTF-8 file unmarked" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf.ini", .data = gbk });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf8.ini", .data = "city = \u{5317}\u{4eac}\n" });
+    const ctx = ToolContext.simple(a);
+
+    const gbk_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\"}}", .{root});
+    defer a.free(gbk_args);
+    const gbk_out = try execute(&ctx, gbk_args);
+    defer a.free(gbk_out);
+    try std.testing.expect(std.mem.indexOf(u8, gbk_out, "value = 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gbk_out, "not valid UTF-8") != null);
+
+    const utf8_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/utf8.ini\"}}", .{root});
+    defer a.free(utf8_args);
+    const utf8_out = try execute(&ctx, utf8_args);
+    defer a.free(utf8_out);
+    try std.testing.expect(std.mem.indexOf(u8, utf8_out, "not valid UTF-8") == null);
+}
+
 test "ReadTool first line has line-number prefix 1" {
     const ctx = testCtx();
     var path_cstr_buf: [512]u8 = undefined;

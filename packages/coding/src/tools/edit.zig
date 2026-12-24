@@ -969,6 +969,81 @@ test "EditTool smart-quote fallback replaces curly with straight" {
     try std.testing.expect(std.mem.indexOf(u8, rbuf[0..@intCast(n)], "world") != null);
 }
 
+fn editCurlyFixture(a: std.mem.Allocator, tmp: *std.testing.TmpDir, rs: *read_state.ReadState, root: []const u8, data: []const u8) !ToolContext {
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "curly.txt", .data = data });
+    const ctx = ToolContext{ .allocator = a, .read_state = rs };
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\"}}", .{root});
+    defer a.free(read_args);
+    a.free(try @import("read.zig").execute(&ctx, read_args));
+    return ctx;
+}
+
+test "EditTool smart-quote fallback refuses several matches and keeps the file's quotes outside the change" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const original = "say(\u{201C}hello\u{201D})\nsay(\u{201C}hello\u{201D})\nother \u{201C}x\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{4f60}\u{597d}\u{201D}\u{7136}\u{540e}\n";
+
+    var ctx = try editCurlyFixture(a, &tmp, &rs, root, original);
+    const twice = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"say(\\\"hello\\\")\",\"new_string\":\"say(\\\"bye\\\")\"}}", .{root});
+    defer a.free(twice);
+    try std.testing.expectError(error.MultipleMatches, execute(&ctx, twice));
+    const unchanged = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(unchanged);
+    try std.testing.expectEqualStrings(original, unchanged);
+
+    const twice_all = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"say(\\\"hello\\\")\",\"new_string\":\"say(\\\"bye\\\")\",\"replace_all\":true}}", .{root});
+    defer a.free(twice_all);
+    a.free(try execute(&ctx, twice_all));
+    const all = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(all);
+    try std.testing.expectEqualStrings("say(\u{201C}bye\u{201D})\nsay(\u{201C}bye\u{201D})\nother \u{201C}x\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{4f60}\u{597d}\u{201D}\u{7136}\u{540e}\n", all);
+
+    ctx = try editCurlyFixture(a, &tmp, &rs, root, original);
+    const one_line = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"other \\\"x\\\" and 'y'\",\"new_string\":\"other \\\"z\\\" and 'y'\"}}", .{root});
+    defer a.free(one_line);
+    a.free(try execute(&ctx, one_line));
+    const kept = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("say(\u{201C}hello\u{201D})\nsay(\u{201C}hello\u{201D})\nother \u{201C}z\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{4f60}\u{597d}\u{201D}\u{7136}\u{540e}\n", kept);
+
+    ctx = try editCurlyFixture(a, &tmp, &rs, root, original);
+    const chinese = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"\u{8bf4}\\\"\u{4f60}\u{597d}\\\"\",\"new_string\":\"\u{8bf4}\\\"\u{518d}\u{89c1}\\\"\"}}", .{root});
+    defer a.free(chinese);
+    a.free(try execute(&ctx, chinese));
+    const cn = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(cn);
+    try std.testing.expectEqualStrings("say(\u{201C}hello\u{201D})\nsay(\u{201C}hello\u{201D})\nother \u{201C}x\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{518d}\u{89c1}\u{201D}\u{7136}\u{540e}\n", cn);
+}
+
+test "EditTool on the ASCII part of a file that is not valid UTF-8 keeps its other bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "curly.txt", .data = gbk });
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\"}}", .{root});
+    defer a.free(read_args);
+    a.free(try @import("read.zig").execute(&ctx, read_args));
+    const edit_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"value = 1\",\"new_string\":\"value = 2\"}}", .{root});
+    defer a.free(edit_args);
+    a.free(try execute(&ctx, edit_args));
+    const after = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(256));
+    defer a.free(after);
+    try std.testing.expectEqualStrings("# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 2\ncity = \xb1\xb1\xbe\xa9\n", after);
+}
+
 test "Edit result reports final_newlines fact" {
     const a = std.testing.allocator;
     const ctx = ToolContext.simple(a);
