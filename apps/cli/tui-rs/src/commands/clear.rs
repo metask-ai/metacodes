@@ -39,6 +39,7 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.auto_title_polled_at = None;
     state.auto_title_ever_armed = false;
     state.loop_remaining = None;
+    crate::app::attach::leave_wakeups(state);
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
     state.usage = crate::kernel::event::Usage::default();

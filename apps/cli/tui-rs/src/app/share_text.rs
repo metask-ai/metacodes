@@ -11,6 +11,8 @@ pub const DELETED_TITLE: &str = "Session deleted";
 pub const DELETED: &str = "This session was deleted in another app.";
 pub const CHECKING_TITLE: &str = "Checking…";
 pub const CHECKING: &str = "Read-only here until the session state is confirmed.";
+pub const WAKEUP_LEFT_BEHIND: &str =
+    "Scheduled wake-up cancelled: you left the session it belonged to.";
 pub const HANDING_TITLE: &str = "Being handed over";
 pub const OPENING: &str = "Opening session…";
 pub const SYNCING_TITLE: &str = "Loading the latest content…";

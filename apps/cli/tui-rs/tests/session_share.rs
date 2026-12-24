@@ -3315,3 +3315,83 @@ fn a_turn_whose_start_was_held_back_goes_back_to_the_box() {
     assert_eq!(d.kernel.inputs, vec!["hello".to_string()]);
     unharmed(&d);
 }
+
+fn wakeup_of_the_new_session() -> Result<metacodes_tui::kernel::Wakeup, String> {
+    Ok(metacodes_tui::kernel::Wakeup::Pending(
+        metacodes_tui::kernel::ScheduledWakeup {
+            id: "new-wakeup".into(),
+            next_fire_unix: 1_900_000_000,
+        },
+    ))
+}
+
+type Leave = fn(&mut Driver);
+
+const LEAVES: [(&str, bool, Leave); 5] = [
+    ("resume", true, choose_other),
+    ("read only", true, |d| {
+        disk(d, OTHER).holder = Some(holder("metawork", HolderPhase::Idle));
+        choose_other(d);
+        assert!(d.state.share.viewer().is_some());
+        disk(d, OTHER).holder = None;
+        wait(d, attach::VIEW_PROBE);
+        press(d, KeyCode::Enter);
+    }),
+    ("clear", true, |d| send(d, "/clear")),
+    ("clear alone", false, |d| send(d, "/clear")),
+    ("resume alone", false, |d| {
+        metacodes_tui::app::sessions::resumed(&mut d.state, "/resume x", &turn(1), false);
+    }),
+];
+
+#[test]
+fn a_wakeup_of_the_session_left_behind_does_not_run_in_the_next_one() {
+    for (how, sharing, leave) in LEAVES {
+        let mut d = shared("");
+        d.state.share.on = sharing;
+        d.kernel.share.on = sharing;
+        d.state.cron_poll = true;
+        d.state.pending_cron.push_back("old work".into());
+        leave(&mut d);
+        shows(&d, share_text::WAKEUP_LEFT_BEHIND);
+        for _ in 0..3 {
+            wait(&mut d, Duration::from_secs(2));
+        }
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{how}");
+        assert!(!d.state.is_generating(), "{how}");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_stop_owed_to_the_session_left_behind_does_not_cancel_a_wakeup_of_the_next_one() {
+    for (how, sharing, leave) in LEAVES {
+        let mut d = shared("");
+        d.state.share.on = sharing;
+        d.kernel.share.on = sharing;
+        d.kernel.wakeup = Ok(metacodes_tui::kernel::Wakeup::Unlisted);
+        d.state.wakeup_stop_owed = true;
+        leave(&mut d);
+        d.kernel.wakeup = wakeup_of_the_new_session();
+        for _ in 0..3 {
+            wait(&mut d, Duration::from_secs(2));
+        }
+        assert_eq!(d.kernel.cancelled_wakeups, Vec::<String>::new(), "{how}");
+        hides(&d, "Scheduled wake-up cancelled");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_stop_still_owed_ends_with_the_handover() {
+    let mut d = shared("");
+    d.kernel.wakeup = Ok(metacodes_tui::kernel::Wakeup::Unlisted);
+    d.kernel.share.engine_wakeups = 1;
+    d.state.wakeup_stop_owed = true;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(count(&d, &Logged::Release(OWN.into())), 1);
+    assert!(!d.state.wakeup_stop_owed);
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    unharmed(&d);
+}
