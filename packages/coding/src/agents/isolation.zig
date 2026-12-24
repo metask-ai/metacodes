@@ -26,8 +26,7 @@ pub const Worktree = struct {
     ) !Worktree {
         if (state_root.len == 0 or repo.len == 0) return error.AgentWorktreeUnavailable;
         const id = @import("metacodes-kernel").session_id.gen();
-        const id_s = id.asSlice();
-        const slug = id_s[0..@min(id_s.len, 12)];
+        const slug = id.asSlice();
         const path = try std.fmt.allocPrint(allocator, "{s}/worktrees/agent-{s}", .{ state_root, slug });
         errdefer allocator.free(path);
         const repo_owned = try allocator.dupe(u8, repo);
@@ -138,8 +137,7 @@ pub const Snapshot = struct {
     ) !Snapshot {
         if (state_root.len == 0 or repo.len == 0) return error.SnapshotUnavailable;
         const id = @import("metacodes-kernel").session_id.gen();
-        const id_s = id.asSlice();
-        const slug = id_s[0..@min(id_s.len, 16)];
+        const slug = id.asSlice();
         const root = try std.fmt.allocPrint(allocator, "{s}/verify/{s}", .{ state_root, slug });
         errdefer allocator.free(root);
         const path = try std.fmt.allocPrint(allocator, "{s}/repo", .{root});
@@ -421,6 +419,29 @@ fn testRepo(tmp: *std.testing.TmpDir, buf: *[std.fs.max_path_bytes]u8) ![]const 
     try testWrite(root, "new.txt", "untracked\n");
     try testWrite(root, "debug.log", "ignored\n");
     return root;
+}
+
+test "Worktree: two made one right after the other have their own directory and branch" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const repo = try testRepo(&tmp, &buf);
+    try testWrite(repo, "a.txt", "one\n");
+    for ([_][]const []const u8{ &.{ "add", "." }, &.{ "commit", "-qm", "one" } }) |args| gpa.free(try testGit(repo, args));
+    var state_tmp = testing.tmpDir(.{});
+    defer state_tmp.cleanup();
+    var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state_root = state_buf[0..try state_tmp.dir.realPath(testing.io, &state_buf)];
+    var first = try Worktree.create(gpa, state_root, repo, null);
+    defer first.deinit();
+    var second = try Worktree.create(gpa, state_root, repo, null);
+    defer second.deinit();
+    try testing.expect(!std.mem.eql(u8, first.path, second.path));
+    try testing.expect(!std.mem.eql(u8, first.branch, second.branch));
+    try testing.expect(!first.finalize(null));
+    try testing.expect(try testExists(second.path, "a.txt"));
+    try testing.expect(!second.finalize(null));
 }
 
 test "Snapshot: candidate content filters never execute on the controller" {
