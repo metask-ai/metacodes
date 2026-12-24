@@ -85,7 +85,10 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         defer reply.deinit();
         try reply.writer.writeAll("{\"error\":\"git_failed\",\"message\":");
         try util_json.writeJsonString(&reply.writer, @errorName(err));
-        if (err == error.GitFailed and filesystem.enabled(ctx)) {
+        if (err == error.SandboxUnavailable and !@import("metacodes-guard").sandbox.exec.hostSupported()) {
+            try reply.writer.writeAll(",\"note\":");
+            try util_json.writeJsonString(&reply.writer, @import("metacodes-guard").sandbox.exec.refusalReason());
+        } else if (err == error.GitFailed and filesystem.enabled(ctx)) {
             var why_arena = std.heap.ArenaAllocator.init(a);
             defer why_arena.deinit();
             if (try controller_git.whyNone(why_arena.allocator(), cwd)) |why| {

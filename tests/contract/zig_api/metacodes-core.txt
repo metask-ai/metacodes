@@ -14044,6 +14044,15 @@ metacodes-core.sandbox_exec.Plan.unavailable
 metacodes-core.sandbox_exec.Plan.sandboxed
 metacodes-core.sandbox_exec.plan: fn plan(sb: *const config_mod.SandboxSettings, cmd: []const u8, disable_for_this_command: bool) Plan
 metacodes-core.sandbox_exec.hostSupported: fn hostSupported() bool
+metacodes-core.sandbox_exec.Presence: enum
+metacodes-core.sandbox_exec.Presence.on
+metacodes-core.sandbox_exec.Presence.unavailable
+metacodes-core.sandbox_exec.presence: fn presence(settings: ?*const config_mod.SandboxSettings) ?Presence
+metacodes-core.sandbox_exec.runsWithoutSandbox: fn runsWithoutSandbox(settings: ?*const config_mod.SandboxSettings) bool
+metacodes-core.sandbox_exec.missingSandboxNotice: fn missingSandboxNotice() []const u8
+metacodes-core.sandbox_exec.refusedRunNotice: fn refusedRunNotice() []const u8
+metacodes-core.sandbox_exec.sessionRefusal: fn sessionRefusal() []const u8
+metacodes-core.sandbox_exec.refusalReason: fn refusalReason() []const u8
 metacodes-core.sandbox_exec.hostBackend: fn hostBackend() ?Backend
 metacodes-core.sandbox_exec.bwrapNetwork: fn bwrapNetwork(sb: *const config_mod.SandboxSettings) bwrap_mod.Network
 metacodes-core.sandbox_exec.escapeHatchHonored: fn escapeHatchHonored(sb: *const config_mod.SandboxSettings, args_json: []const u8) bool

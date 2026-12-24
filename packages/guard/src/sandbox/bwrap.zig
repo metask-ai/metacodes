@@ -64,6 +64,48 @@ pub const Availability = enum {
     probe_failed,
 };
 
+pub const Blocker = enum {
+    apparmor,
+    namespaces_off,
+    none_left,
+    unknown,
+
+    pub fn read() Blocker {
+        if (builtin.os.tag != .linux) return .unknown;
+        return from(
+            firstByte("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+            firstByte("/proc/sys/kernel/unprivileged_userns_clone"),
+            firstByte("/proc/sys/user/max_user_namespaces"),
+        );
+    }
+
+    fn from(apparmor: ?u8, clone: ?u8, max: ?u8) Blocker {
+        if (max == '0') return .none_left;
+        if (clone == '0') return .namespaces_off;
+        if (apparmor) |value| if (value != '0') return .apparmor;
+        return .unknown;
+    }
+
+    fn firstByte(path: [:0]const u8) ?u8 {
+        const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (fd < 0) return null;
+        defer pfs.close(fd);
+        var byte: [1]u8 = undefined;
+        return if (pfs.read(fd, &byte) == 1) byte[0] else null;
+    }
+};
+
+test "the kernel setting that keeps bubblewrap from making a sandbox is told" {
+    const cases = [_]struct { apparmor: ?u8, clone: ?u8, max: ?u8, want: Blocker }{
+        .{ .apparmor = '1', .clone = '1', .max = '6', .want = .apparmor },
+        .{ .apparmor = '0', .clone = '1', .max = '6', .want = .unknown },
+        .{ .apparmor = null, .clone = '0', .max = '6', .want = .namespaces_off },
+        .{ .apparmor = '1', .clone = '1', .max = '0', .want = .none_left },
+        .{ .apparmor = null, .clone = null, .max = null, .want = .unknown },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, Blocker.from(case.apparmor, case.clone, case.max));
+}
+
 /// What the sandboxed command may reach over the network.
 pub const Network = seccomp.Network;
 

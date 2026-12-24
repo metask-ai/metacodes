@@ -49,6 +49,7 @@ const delivery_cadence = @import("delivery_cadence.zig");
 const verification_progress = @import("verification_progress.zig");
 const tool_exec = @import("tool_exec.zig");
 const common = @import("metacodes-guard").tools.common;
+const sandbox_exec = @import("metacodes-guard").sandbox.exec;
 const GitConfinement = @import("../sandbox/git_confinement.zig").GitConfinement;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
@@ -279,11 +280,13 @@ pub const Outcome = struct {
     total: u32 = 0,
     fingerprint: u64 = 0,
     output: []u8 = &.{},
+    sandbox_note: []u8 = &.{},
     parsed: ?verdict.ParseOutcome = null,
     hidden_changed: ?[]u8 = null,
 
     pub fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
         if (self.output.len > 0) allocator.free(self.output);
+        if (self.sandbox_note.len > 0) allocator.free(self.sandbox_note);
         if (self.parsed) |*p| p.deinit();
         if (self.hidden_changed) |paths| allocator.free(paths);
         self.* = undefined;
@@ -363,6 +366,7 @@ pub fn runCheck(
         return .{ .verdict = .unavailable, .unavailable = .not_runnable, .exit_code = captured.exit_code, .output = captured.output };
     var outcome = Outcome{ .verdict = .failed, .exit_code = captured.exit_code, .output = captured.output };
     errdefer outcome.deinit(allocator);
+    if (sandbox_exec.runsWithoutSandbox(confinement.sandbox)) outcome.sandbox_note = try allocator.dupe(u8, sandbox_exec.missingSandboxNotice());
     const parsed = try verdict.parseAuto(allocator, captured.output, captured.exit_code);
     var any_failed = false;
     for (parsed.results) |result| {
@@ -488,6 +492,7 @@ pub fn renderContinuation(
     try w.print("Result: FAILED (exit code {d}).\n", .{outcome.exit_code});
     try writeFailures(w, outcome);
     try writeOutputTail(w, outcome);
+    if (outcome.sandbox_note.len > 0) try w.print("{s}\n", .{outcome.sandbox_note});
     const mode = cognitive_mode.schedule(state.streak);
     try w.print("This failure set has come back {d} time(s) in a row; reading for this attempt: {s}.\n", .{ state.streak, mode.directive() });
     try w.writeAll("Find the cause in your changes, fix it, and run the check yourself before you finish. " ++

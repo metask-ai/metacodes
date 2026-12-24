@@ -53,6 +53,21 @@ it shares the host network while retaining seccomp hardening. Seatbelt's
 current profile does not implement domain filtering. These are not equivalent
 network policies; a domain list is not a working allowlist on both platforms.
 
+## A machine without a sandbox
+
+When the settings turn the sandbox on and the machine has none, Bash commands
+run without it, unless `failIfUnavailable` is on. The file tools and the Git
+commands of worktrees are refused either way. `-p` prints one line on standard
+error at every run: that commands are not sandboxed, or that they will be
+refused; whether bubblewrap is missing or is installed and cannot create a
+sandbox, with the kernel setting that forbids it; and how to change that. The
+refusal of a command says the same, and so does the text a failed check gives
+the model. The result line
+of `--json` and `--stream-json` has `"sandbox":"on"` or
+`"sandbox":"unavailable"`, and no such field when the settings leave the
+sandbox off. An AgentCore Session with a sandboxed shell does not start on such
+a machine, and its diagnostic names the cause.
+
 ## Native filesystem operations
 
 `packages/coding/src/sandbox/filesystem.zig` routes enabled native file access through

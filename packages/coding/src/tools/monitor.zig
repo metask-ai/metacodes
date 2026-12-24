@@ -74,7 +74,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .additional_dirs = ctx.additional_dirs,
             .disable_for_this_command = false, // Monitor 无 dangerouslyDisableSandbox 参数
         }) catch |e| {
-            if (e == error.SandboxUnavailable or e == error.OutOfMemory) return e; // failIfUnavailable → 拒绝
+            if (e == error.OutOfMemory) return e;
             var why_arena = std.heap.ArenaAllocator.init(ctx.allocator);
             defer why_arena.deinit();
             if (sandbox_exec.describeFailure(why_arena.allocator(), ctx.sandbox.?, e)) |why| common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{why});

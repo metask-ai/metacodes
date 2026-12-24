@@ -833,8 +833,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
             .additional_dirs = ctx.additional_dirs,
             .disable_for_this_command = sandbox_exec.escapeHatchHonored(sb, args),
         }) catch |e| {
-            // failIfUnavailable=true 时沙箱不可用 → 拒绝执行(不降级裸跑)
-            if (e == error.SandboxUnavailable or e == error.OutOfMemory) return e;
+            if (e == error.OutOfMemory) return e;
             // 沙箱本该包裹(权限链可能正因此 autoAllowBashIfSandboxed 放行)却没备好 profile:
             // 拒跑,绝不降级为裸命令(与 skills/render.zig 注入 shell 同一规则)。
             var why_arena = std.heap.ArenaAllocator.init(allocator);
@@ -843,6 +842,8 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
                 common.setErrorDetail(ctx.error_detail, allocator, "{s}", .{why});
                 return error.SandboxUnavailable;
             }
+            // failIfUnavailable=true 时沙箱不可用 → 拒绝执行(不降级裸跑)
+            if (e == error.SandboxUnavailable) return e;
             common.setErrorDetail(ctx.error_detail, allocator, "the sandbox profile for this command could not be prepared ({s}); the command did not run.", .{@errorName(e)});
             return error.SandboxUnavailable;
         };

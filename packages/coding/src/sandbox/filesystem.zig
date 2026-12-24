@@ -52,7 +52,10 @@ fn wrapWithin(ctx: *const ToolContext, command: []const u8, scope: WriteScope) !
     };
     return switch (result) {
         .wrapped => |wrapped| wrapped,
-        .unavailable, .passthrough => error.SandboxUnavailable,
+        .unavailable, .passthrough => {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{exec.refusalReason()});
+            return error.SandboxUnavailable;
+        },
     };
 }
 

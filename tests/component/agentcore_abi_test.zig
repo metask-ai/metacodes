@@ -5616,6 +5616,35 @@ test "L2 sandbox admission is eager while unrestricted skips the probe" {
     }
 }
 
+test "L2 public shell admission says why bubblewrap makes no sandbox and what to do" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const paths = @import("platform").paths;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved: ?[:0]const u8 = if (paths.bwrapEnv()) |value| try fixture.arena().dupeZ(u8, value) else null;
+    defer if (saved) |value| paths.setEnv("METACODES_BWRAP", value.ptr) else paths.unsetEnv("METACODES_BWRAP");
+    for ([_][2][:0]const u8{
+        .{ "/nonexistent/bwrap", "bubblewrap is not installed" },
+        .{ "/bin/false", "bubblewrap is installed and cannot create a sandbox" },
+    }) |case| {
+        paths.setEnv("METACODES_BWRAP", case[0].ptr);
+        var host = initializationHost("http://127.0.0.1:9", fixture.settings.root);
+        host.shell_policy_code = wire.SHELL_SANDBOXED;
+        var config = sessionCreateConfig(&host, "test-model");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+        try std.testing.expect(session == null);
+        const said = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+        errdefer std.debug.print("{s}\n", .{said});
+        for ([_][]const u8{ "CanaryFailed", case[1] }) |part| try std.testing.expect(std.mem.indexOf(u8, said, part) != null);
+    }
+}
+
 test "L2 public events reconstruct continuation output and observable run usage" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

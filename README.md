@@ -235,7 +235,7 @@ This is the research frontier of the project and an open invitation.
 - **Permissions.** Five modes; allow, ask and deny rules in the
   `Tool(specifier)` syntax Claude Code users know; protected paths (`.git`,
   `.env` files, `.ssh`, shell rc files and more) always ask.
-- **Sandbox.** An opt-in Bash sandbox: Seatbelt on macOS, bubblewrap on Linux.
+- **Sandbox.** An opt-in Bash sandbox for `metacodes -p` and AgentCore hosts: Seatbelt on macOS, bubblewrap on Linux.
 - **Stall gate.** On by default in interactive sessions, it stops runs whose
   tool rounds keep returning nothing new.
 - **Observable output.** Every file change is an event with a bounded diff, and
@@ -344,7 +344,7 @@ ship for five targets with checksums.
 | TinyKG memory and task DAG | On by default in the CLI; not yet in AgentCore |
 | Lean project rules | Experimental; dormant until a project activates them |
 | Self-evolution, learning turn, check gate | Experimental, off by default |
-| Sandbox | macOS (Seatbelt) and Linux (bubblewrap), opt-in |
+| Sandbox | macOS (Seatbelt) and Linux (bubblewrap), opt-in, for `metacodes -p` and AgentCore hosts |
 
 Milestones are tracked in [ROADMAP.md](ROADMAP.md) and launch readiness in
 [OPEN_SOURCE_READINESS.md](OPEN_SOURCE_READINESS.md).

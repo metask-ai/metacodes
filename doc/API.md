@@ -1644,7 +1644,9 @@ placeholders rather than a claim of free work. Explicit numeric zero usage is
 `metacodes mcp login` command for a server that answered 401), and the run
 writes one `warning: MCP server '<name>' did not connect: <detail>` line per
 server to stderr before it starts; with every server connected, neither
-appears. Flag removals or semantic changes require a changelog entry.
+appears. When the settings turn the sandbox on, the result line carries
+`"sandbox":"on"`, or `"sandbox":"unavailable"` on a machine without one
+([SANDBOX_DESIGN.md](SANDBOX_DESIGN.md)); otherwise it has no such field. Flag removals or semantic changes require a changelog entry.
 
 ### Feedback
 

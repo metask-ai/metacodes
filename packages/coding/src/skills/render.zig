@@ -495,6 +495,8 @@ fn runInjection(allocator: std.mem.Allocator, cmd: []const u8, opts: RenderOptio
             .disable_for_this_command = false, // skill 注入无 readonly 豁免:enabled 恒包
         }) catch |err| {
             log.warn("skill.inject", "sandbox setup failed: {s}", .{@errorName(err)});
+            if (err == error.SandboxUnavailable and !sandbox_exec.hostSupported())
+                return std.fmt.allocPrint(allocator, "[skill shell blocked: sandbox setup failed. {s}]", .{sandbox_exec.refusalReason()});
             return try allocator.dupe(u8, "[skill shell blocked: sandbox setup failed]");
         };
         if (maybe) |sw| {
@@ -695,8 +697,11 @@ test "inject: unavailable sandbox never falls back to the raw command" {
         },
     );
     defer testing.allocator.free(rendered);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const why = @import("metacodes-guard").sandbox.exec.refusalReason();
     try testing.expectEqualStrings(
-        "[skill shell blocked: sandbox setup failed]",
+        try std.fmt.allocPrint(arena_state.allocator(), "[skill shell blocked: sandbox setup failed. {s}]", .{why}),
         rendered,
     );
 }

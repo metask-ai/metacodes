@@ -102,7 +102,7 @@ pub fn plan(sb: *const config_mod.SandboxSettings, cmd: []const u8, disable_for_
     if (builtin.os.tag == .linux and !seccomp.supported()) return .unavailable;
     // 2. 本机无可用后端(非 macOS/Linux、sandbox-exec 不存在、bwrap 缺失或建不了命名空间)
     //    → unavailable / passthrough
-    if (!hostSupported()) return if (sb.fail_if_unavailable) .unavailable else .passthrough;
+    if (!hostSupported()) return if (mayRunBare(sb)) .passthrough else .unavailable;
     // 3. excludedCommands:命令首 token 命中 → passthrough
     if (sb.isExcludedCommand(firstToken(cmd))) return .passthrough;
     return .sandboxed;
@@ -112,6 +112,94 @@ pub fn plan(sb: *const config_mod.SandboxSettings, cmd: []const u8, disable_for_
 /// /usr/bin/sandbox-exec, or Linux with a bubblewrap that passed its probe.
 pub fn hostSupported() bool {
     return hostBackend() != null;
+}
+
+pub const Presence = enum { on, unavailable };
+
+pub fn presence(settings: ?*const config_mod.SandboxSettings) ?Presence {
+    if (!config_mod.isOn(settings)) return null;
+    return if (hostSupported()) .on else .unavailable;
+}
+
+pub fn runsWithoutSandbox(settings: ?*const config_mod.SandboxSettings) bool {
+    return presence(settings) == .unavailable and mayRunBare(settings.?);
+}
+
+fn mayRunBare(sb: *const config_mod.SandboxSettings) bool {
+    return !sb.fail_if_unavailable and (builtin.os.tag != .linux or seccomp.supported());
+}
+
+pub fn missingSandboxNotice() []const u8 {
+    return reasonFor(
+        "WARNING: commands in this run are NOT sandboxed, and the file tools are refused. Your settings turn the sandbox on, but ",
+        " To refuse commands instead, set sandbox.failIfUnavailable to true in ~/.claude/settings.json.",
+    );
+}
+
+pub fn refusedRunNotice() []const u8 {
+    return reasonFor(
+        "WARNING: commands in this run will be REFUSED. Your settings turn the sandbox on, but ",
+        " To run commands without a sandbox, set sandbox.enabled to false in the settings file that turns it on.",
+    );
+}
+
+pub fn sessionRefusal() []const u8 {
+    return reasonFor("a Session with a sandboxed shell cannot start here, because ", "");
+}
+
+pub fn refusalReason() []const u8 {
+    return reasonFor(
+        "This did not run. The settings turn the sandbox on, but ",
+        " Tell the user; only they can change this.",
+    );
+}
+
+fn reasonFor(comptime before: []const u8, comptime after: []const u8) []const u8 {
+    return reasonOn(before, after, builtin.os.tag, bwrap_mod.availability(), .read());
+}
+
+fn reasonOn(comptime before: []const u8, comptime after: []const u8, os: std.Target.Os.Tag, linux: bwrap_mod.Availability, blocker: bwrap_mod.Blocker) []const u8 {
+    const stuck = "bubblewrap is installed and cannot create a sandbox here: ";
+    return switch (os) {
+        .macos => before ++ "/usr/bin/sandbox-exec is missing. It is part of macOS: repair or update the system." ++ after,
+        .linux => switch (linux) {
+            .missing => before ++ "bubblewrap is not installed. Install it with `sudo apt install bubblewrap` (Debian, Ubuntu), `sudo dnf install bubblewrap` (Fedora) or `sudo pacman -S bubblewrap` (Arch)." ++ after,
+            .override_not_absolute => before ++ "METACODES_BWRAP is not an absolute path. Give the whole path of bubblewrap, or unset it." ++ after,
+            .unsupported_architecture => before ++ "there is no sandbox for this processor yet." ++ after,
+            else => switch (blocker) {
+                .apparmor => before ++ stuck ++ "the kernel does not let ordinary users create user namespaces. `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them until the next restart." ++ after,
+                .namespaces_off => before ++ stuck ++ "the kernel does not let ordinary users create user namespaces. `sudo sysctl -w kernel.unprivileged_userns_clone=1` allows them until the next restart." ++ after,
+                .none_left => before ++ stuck ++ "the kernel allows no user namespaces. `sudo sysctl -w user.max_user_namespaces=15000` allows them until the next restart." ++ after,
+                .unknown => before ++ stuck ++ "a container may forbid user namespaces, or this bubblewrap is too old for system call filters. Run `bwrap --ro-bind / / --unshare-pid true` to see its error, then update it or leave the container." ++ after,
+            },
+        },
+        else => before ++ "there is no sandbox for this system. Run metacodes on macOS, on Linux or in WSL2 to have one." ++ after,
+    };
+}
+
+test "a sandbox that is missing and one that cannot start each say what is wrong and how to mend it" {
+    const cases = [_]struct { os: std.Target.Os.Tag, linux: bwrap_mod.Availability = .unsupported_os, blocker: bwrap_mod.Blocker = .unknown, says: []const u8 }{
+        .{ .os = .macos, .says = "sandbox-exec" },
+        .{ .os = .linux, .linux = .missing, .says = "apt install bubblewrap" },
+        .{ .os = .linux, .linux = .override_not_absolute, .says = "METACODES_BWRAP" },
+        .{ .os = .linux, .linux = .probe_failed, .blocker = .apparmor, .says = "kernel.apparmor_restrict_unprivileged_userns=0" },
+        .{ .os = .linux, .linux = .probe_failed, .blocker = .namespaces_off, .says = "kernel.unprivileged_userns_clone=1" },
+        .{ .os = .linux, .linux = .probe_failed, .blocker = .none_left, .says = "user.max_user_namespaces" },
+        .{ .os = .linux, .linux = .probe_failed, .says = "container" },
+        .{ .os = .windows, .says = "WSL2" },
+    };
+    for (cases) |case| {
+        const text = reasonOn("before ", " after", case.os, case.linux, case.blocker);
+        for ([_][]const u8{ "before ", case.says, " after" }) |part| try testing.expect(std.mem.indexOf(u8, text, part) != null);
+        try testing.expect(std.mem.indexOfScalar(u8, text, '\n') == null);
+        try testing.expectEqual(case.linux == .probe_failed, std.mem.indexOf(u8, text, "is installed and cannot") != null);
+    }
+    for ([_][]const u8{ "NOT sandboxed", "failIfUnavailable" }) |part| try testing.expect(std.mem.indexOf(u8, missingSandboxNotice(), part) != null);
+    try testing.expect(std.mem.indexOf(u8, refusedRunNotice(), "REFUSED") != null);
+    try testing.expectEqual(@as(?Presence, null), presence(null));
+    try testing.expectEqual(@as(?Presence, null), presence(&.{ .enabled = false }));
+    try testing.expect(presence(&.{ .enabled = true }) != null);
+    try testing.expect(!runsWithoutSandbox(&.{ .enabled = true, .fail_if_unavailable = true }));
 }
 
 /// The backend this host confines commands with, null when it has none.
@@ -184,6 +272,7 @@ pub fn describeFailure(arena: std.mem.Allocator, sb: *const config_mod.SandboxSe
     _ = sb;
     return switch (err) {
         error.SandboxRulesTooLong => "This did not run. macOS accepts about 60 KB of paths in a sandbox's rules, and denyRead, denyWrite and allowWrite name more. Name a directory instead of the files in it, or ask the user to shorten the lists.",
+        error.SandboxUnavailable => if (hostSupported()) null else refusalReason(),
         else => null,
     };
 }
@@ -197,7 +286,7 @@ pub fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions)
         .sandboxed => {},
     }
 
-    const backend = hostBackend() orelse return if (sb.fail_if_unavailable) .unavailable else .passthrough;
+    const backend = hostBackend() orelse return if (mayRunBare(sb)) .passthrough else .unavailable;
     if (opts.write_scope == .workspace) try noteWritable(sb, opts.cwd, opts.home, opts.additional_dirs);
     if (backend == .bwrap) {
         var located_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1043,6 +1132,9 @@ test "bwrap L2: a bwrap that is missing, relative or cannot sandbox fails closed
         // failIfUnavailable=false runs it bare, and says so: not `.sandboxed`,
         // so autoAllowBashIfSandboxed does not apply.
         try testing.expectEqual(Plan.passthrough, plan(&lax, "touch x", false));
+        try testing.expect(runsWithoutSandbox(&lax) and !runsWithoutSandbox(&strict));
+        for ([_][]const u8{ missingSandboxNotice(), describeFailure(testing.allocator, &strict, error.SandboxUnavailable).? }) |text|
+            try testing.expectEqual(case.want == .probe_failed, std.mem.indexOf(u8, text, "is installed and cannot") != null);
     }
 }
 

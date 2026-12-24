@@ -6611,13 +6611,6 @@ pub const App = struct {
                 // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
                 app.permission_ctx.sandbox = app.sandboxPtr();
                 @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});
-                if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
-                    const consequence = if (sb.fail_if_unavailable)
-                        "failIfUnavailable refuses every Bash command"
-                    else
-                        "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
-                    @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ path, consequence });
-                }
                 return;
             }
             sb.deinit();
