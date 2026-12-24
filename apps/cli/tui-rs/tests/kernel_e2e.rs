@@ -1965,15 +1965,14 @@ fn append_unanswered_oversized_message(state: &std::path::Path) -> String {
         .find(|l| l.contains("\"role\":\"user\"") && l.contains("hello"))
         .expect("the first message's line");
     let mut record: serde_json::Value = serde_json::from_str(line).expect("record");
-    for block in record["blocks"]
-        .as_array_mut()
-        .or_else(|| record["content"].as_array_mut())
-        .expect("blocks")
-    {
-        if block["type"] == "text" {
+    let mut replaced = 0;
+    for block in record["blocks"].as_array_mut().expect("blocks") {
+        if block["type"] == "text" && block["text"] == "hello" {
             block["text"] = serde_json::Value::String(oversized_text());
+            replaced += 1;
         }
     }
+    assert_eq!(replaced, 1, "{line}");
     let mut out = saved.clone();
     if !out.ends_with('\n') {
         out.push('\n');
