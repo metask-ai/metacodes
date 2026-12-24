@@ -1491,6 +1491,19 @@ test "buildImageUserMessage rejects non-image .png and relabels JPEG bytes in .p
     try std.testing.expectEqualStrings("/9j/4AAQ", m.blocks[1].image.data);
 }
 
+test "buildImageUserMessage refuses an image path that names a device" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(std.testing.io, "/dev/null", "shot.png", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "shot.png" });
+    defer a.free(path);
+    try std.testing.expectError(error.NotRegularFile, buildImageUserMessage(a, "t", path));
+}
+
 test "headless ensureRunControlLean skips when no active rules and writes stderr only on failure" {
     const a = std.testing.allocator;
     const ppaths = @import("metacodes-internal").platform.paths;

@@ -417,3 +417,20 @@ test "NotebookEdit: cell_id not found errors" {
     const ctx = ToolContext.simple(a);
     try testing.expectError(error.CellNotFound, execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"notebook_path\":\"{s}\",\"cell_id\":\"nope\",\"new_source\":\"y\"}}", .{p})));
 }
+
+test "NotebookEdit of a FIFO returns an error at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.ipynb" });
+    defer a.free(fifo);
+    try testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
+    try testing.expectError(error.NotRegularFile, execute(&ctx, "{\"notebook_path\":\"pipe.ipynb\",\"cell_id\":\"c1\",\"new_source\":\"y\"}"));
+    try testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}

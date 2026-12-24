@@ -1482,3 +1482,199 @@ test "execute: ApplyPatch denies edits and moves touching session meta.json or s
     defer a.free(updated);
     try testing.expectEqualStrings("AFTER\n", updated);
 }
+
+fn applyIn(a: std.mem.Allocator, root: []const u8, patch: []const u8) ![]u8 {
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    return execute(&ctx, args);
+}
+
+fn expectApplied(a: std.mem.Allocator, root: []const u8, patch: []const u8) !void {
+    const result = try applyIn(a, root, patch);
+    a.free(result);
+}
+
+fn entryNames(a: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| a.free(name);
+        names.deinit(a);
+    }
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |entry| try names.append(a, try a.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return std.mem.join(a, " ", names.items);
+}
+
+test "execute: a Move to that names the source again, by the same or an equivalent spelling, edits the file in place" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "same.txt", .data = "alpha\nbeta\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dot.txt", .data = "alpha\nbeta\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: same.txt\n*** Move to: same.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: dot.txt\n*** Move to: ./dot.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+
+    try expectFileHolds(tmp.dir, "same.txt", "ALPHA\nbeta\n");
+    try expectFileHolds(tmp.dir, "dot.txt", "ALPHA\nbeta\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("dot.txt same.txt", names);
+}
+
+test "execute: a Move to that only changes the letter case of the name renames the file and keeps its contents" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "readme.md", .data = "title\nbody\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** End Patch\n");
+
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("README.md", names);
+    try expectFileHolds(tmp.dir, "README.md", "Title\nbody\n");
+}
+
+test "execute: a Move to whose directory differs from the source's only in letter case keeps the file" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "Dir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Dir/inner.txt", .data = "alpha\nbeta\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: Dir/inner.txt\n*** Move to: dir/inner.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+
+    try expectFileHolds(tmp.dir, "dir/inner.txt", "ALPHA\nbeta\n");
+}
+
+test "execute: a Move to onto a symbolic link that points back at the source is refused and leaves both untouched" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s_real.txt", .data = "alpha\nbeta\n" });
+    tmp.dir.symLink(testing.io, "s_real.txt", "s_link.txt", .{}) catch return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: s_real.txt\n*** Move to: s_link.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    try testing.expectError(error.MoveTargetIsSource, execute(&ctx, args));
+    try testing.expect(std.mem.indexOf(u8, detail.?, "symbolic link") != null);
+
+    try expectFileHolds(tmp.dir, "s_real.txt", "alpha\nbeta\n");
+    var link_buf: [64]u8 = undefined;
+    const link_len = try tmp.dir.readLink(testing.io, "s_link.txt", &link_buf);
+    try testing.expectEqualStrings("s_real.txt", link_buf[0..link_len]);
+}
+
+test "execute: a Move to onto another hard link of the source leaves the destination with the new contents" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "h1.txt", .data = "alpha\nbeta\n" });
+    tmp.dir.hardLink("h1.txt", tmp.dir, "h2.txt", testing.io, .{}) catch return error.SkipZigTest;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, "*** Begin Patch\n*** Update File: h1.txt\n*** Move to: h2.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n");
+
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("h2.txt", names);
+    try expectFileHolds(tmp.dir, "h2.txt", "ALPHA\nbeta\n");
+}
+
+test "execute: ApplyPatch on a FIFO returns an error at once, as the file to update and as the file to move onto" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "plain.txt", .data = "alpha\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: pipe.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: plain.txt\n*** Move to: pipe.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: pipe.txt\n*** End Patch\n",
+    }) |patch| {
+        try testing.expectError(error.NotRegularFile, applyIn(a, root, patch));
+    }
+    try expectFileHolds(tmp.dir, "plain.txt", "alpha\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("pipe.txt plain.txt", names);
+}
+
+test "execute: two Update File sections for one file apply one after the other" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo\nthree\nfour\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const result = try applyIn(a, root, "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Update File: a.txt\n@@\n-four\n+FOUR\n*** End Patch\n");
+    defer a.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "\"modified\":1") != null);
+    try expectFileHolds(tmp.dir, "a.txt", "ONE\ntwo\nthree\nFOUR\n");
+
+    const added = try applyIn(a, root, "*** Begin Patch\n*** Add File: c.txt\n+first\n*** Update File: c.txt\n@@\n-first\n+FIRST\n+second\n*** End Patch\n");
+    defer a.free(added);
+    try expectFileHolds(tmp.dir, "c.txt", "FIRST\nsecond\n");
+}
+
+test "execute: a section that cannot follow an earlier section for the same file rejects the whole patch" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d.txt", .data = "one\ntwo\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e1.txt", .data = "one\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "e2.txt", .data = "keep\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** Update File: a.txt\n@@\n-one\n+uno\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: d.txt\n*** Update File: d.txt\n@@\n-one\n+ONE\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: e1.txt\n*** Move to: new.txt\n@@\n-one\n+ONE\n*** Update File: e2.txt\n*** Move to: new.txt\n@@\n-keep\n+KEEP\n*** End Patch\n",
+    }) |patch| {
+        if (applyIn(a, root, patch)) |result| {
+            a.free(result);
+            std.debug.print("patch was applied:\n{s}\n", .{patch});
+            return error.TestExpectedRejection;
+        } else |_| {}
+    }
+    try expectFileHolds(tmp.dir, "a.txt", "one\ntwo\n");
+    try expectFileHolds(tmp.dir, "d.txt", "one\ntwo\n");
+    try expectFileHolds(tmp.dir, "e1.txt", "one\n");
+    try expectFileHolds(tmp.dir, "e2.txt", "keep\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("a.txt d.txt e1.txt e2.txt", names);
+}

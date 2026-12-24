@@ -1306,3 +1306,135 @@ fn e2eWrite(path: []const u8, content: []const u8) void {
     defer _ = pfs.close(fd);
     _ = pfs.write(fd, content);
 }
+
+fn writeNumberedLines(dir: std.Io.Dir, sub_path: []const u8, count: usize) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    for (1..count + 1) |i| try body.print(std.testing.allocator, "r{d}\n", .{i});
+    try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = body.items });
+}
+
+fn tmpFilePath(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) ![]u8 {
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try dir.realPath(std.testing.io, &root_buf)];
+    return std.fs.path.join(a, &.{ root, name });
+}
+
+fn readArgs(a: std.mem.Allocator, path: []const u8, offset: ?usize, limit: ?usize) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = path, .offset = offset, .limit = limit }, .{ .emit_null_optional_fields = false });
+}
+
+test "Read output without a range stops at 2000 lines and ends with the lines it showed, the total and the offset to read on" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNumberedLines(tmp.dir, "long.txt", 3000);
+    const path = try tmpFilePath(a, tmp.dir, "long.txt");
+    defer a.free(path);
+    const ctx = testCtx();
+
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    const shown = try execute(&ctx, args);
+    defer a.free(shown);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "  2000\tr2000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "r2001") == null);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "  2000\tr2000\n… [Showing lines 1-2000 of 3000. To read the rest, call Read with offset=2001.]"));
+
+    const rest_args = try readArgs(a, path, 2001, null);
+    defer a.free(rest_args);
+    const rest = try execute(&ctx, rest_args);
+    defer a.free(rest);
+    try std.testing.expect(std.mem.startsWith(u8, rest, "  2001\tr2001\n"));
+    try std.testing.expect(std.mem.endsWith(u8, rest, "  3000\tr3000\n"));
+}
+
+test "Read output of a file it shows to the end is unchanged" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNumberedLines(tmp.dir, "exact.txt", 2000);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.txt", .data = "alpha\nbeta\ngamma" });
+    const exact = try tmpFilePath(a, tmp.dir, "exact.txt");
+    defer a.free(exact);
+    const short = try tmpFilePath(a, tmp.dir, "short.txt");
+    defer a.free(short);
+    const ctx = testCtx();
+
+    const exact_args = try readArgs(a, exact, null, null);
+    defer a.free(exact_args);
+    const whole = try execute(&ctx, exact_args);
+    defer a.free(whole);
+    try std.testing.expect(std.mem.endsWith(u8, whole, "  1999\tr1999\n  2000\tr2000\n"));
+
+    const short_args = try readArgs(a, short, null, null);
+    defer a.free(short_args);
+    const small = try execute(&ctx, short_args);
+    defer a.free(small);
+    try std.testing.expectEqualStrings("     1\talpha\n     2\tbeta\n     3\tgamma", small);
+
+    const range_args = try readArgs(a, exact, 10, 2);
+    defer a.free(range_args);
+    const range = try execute(&ctx, range_args);
+    defer a.free(range);
+    try std.testing.expectEqualStrings("    10\tr10\n    11\tr11\n", range);
+}
+
+test "Read refuses a link to a character device and an image-named link to one" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(std.testing.io, "/dev/null", "null.txt", .{});
+    try tmp.dir.symLink(std.testing.io, "/dev/null", "null.png", .{});
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    for ([_][]const u8{ "null.txt", "null.png" }) |name| {
+        const path = try tmpFilePath(a, tmp.dir, name);
+        defer a.free(path);
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+        const args = try readArgs(a, path, null, null);
+        defer a.free(args);
+        try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "character device") != null);
+        try std.testing.expect(rs.get(path) == null);
+    }
+}
+
+test "Read refuses a link to /dev/zero before reading a byte" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(std.testing.io, "/dev/zero", "zero", .{});
+    const path = try tmpFilePath(a, tmp.dir, "zero");
+    defer a.free(path);
+    const ctx = testCtx();
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
+    const ranged = try readArgs(a, path, 1, 10);
+    defer a.free(ranged);
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, ranged));
+}
+
+test "Read of a FIFO with no writer returns an error at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpFilePath(a, tmp.dir, "pipe");
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(path_z.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .error_detail = &detail };
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}

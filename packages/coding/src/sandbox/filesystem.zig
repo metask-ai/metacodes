@@ -1355,3 +1355,20 @@ test "Edit refuses when the file it read is gone but not when it can no longer r
     try expectSameFile(&fixture.ctx, "write.txt", writable);
     try fixture.expectRefused("read.txt", writable, "is no longer at that path");
 }
+
+test "openForWrite on a FIFO returns an error at once instead of waiting for a reader" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .error_detail = &detail };
+    try std.testing.expectError(error.NotRegularFile, openForWrite(&ctx, "Write", fifo, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}

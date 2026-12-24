@@ -884,3 +884,129 @@ test "WriteTool writes when the file system reports no drive path, falls back to
         }
     }
 }
+
+fn numberedLines(a: std.mem.Allocator, count: usize) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(a);
+    for (1..count + 1) |i| try body.print(a, "r{d}\n", .{i});
+    return body.toOwnedSlice(a);
+}
+
+const PartReadFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    rs: read_state.ReadState,
+    detail: ?[]const u8 = null,
+
+    fn init(self: *PartReadFixture, a: std.mem.Allocator, lines: usize) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .rs = read_state.ReadState.init(a) };
+        const body = try numberedLines(a, lines);
+        defer a.free(body);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.txt", .data = body });
+    }
+
+    fn deinit(self: *PartReadFixture, a: std.mem.Allocator) void {
+        if (self.detail) |d| a.free(d);
+        self.rs.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn ctx(self: *PartReadFixture, a: std.mem.Allocator) !ToolContext {
+        const root = tt.normalizeSlashes(self.root_buf[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buf)]);
+        return .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = &self.rs, .error_detail = &self.detail };
+    }
+
+    fn read(self: *PartReadFixture, a: std.mem.Allocator, args: []const u8) !void {
+        const c = try self.ctx(a);
+        a.free(try @import("read.zig").execute(&c, args));
+    }
+
+    fn lineCount(self: *PartReadFixture, a: std.mem.Allocator) !usize {
+        const bytes = try self.tmp.dir.readFileAlloc(std.testing.io, "big.txt", a, .unlimited);
+        defer a.free(bytes);
+        return std.mem.count(u8, bytes, "\n");
+    }
+};
+
+fn writeArgs(a: std.mem.Allocator, content: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = "big.txt", .content = content }, .{});
+}
+
+test "Write refuses to replace a file that was only partly read and names the lines it did not read" {
+    const a = std.testing.allocator;
+    var fx: PartReadFixture = undefined;
+    try fx.init(a, 3000);
+    defer fx.deinit(a);
+
+    try fx.read(a, "{\"file_path\":\"big.txt\"}");
+    const shown = try numberedLines(a, 2000);
+    defer a.free(shown);
+    const args = try writeArgs(a, shown);
+    defer a.free(args);
+    const c = try fx.ctx(a);
+    try std.testing.expectError(error.PartiallyRead, execute(&c, args));
+    try std.testing.expect(std.mem.indexOf(u8, fx.detail.?, "lines 2001-3000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fx.detail.?, "offset=2001") != null);
+    try std.testing.expectEqual(@as(usize, 3000), try fx.lineCount(a));
+}
+
+test "Write replaces a partly read file once several Reads covered it from first line to last" {
+    const a = std.testing.allocator;
+    var fx: PartReadFixture = undefined;
+    try fx.init(a, 3000);
+    defer fx.deinit(a);
+
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":2001}");
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1,\"limit\":1500}");
+    const c = try fx.ctx(a);
+    {
+        const args = try writeArgs(a, "x\n");
+        defer a.free(args);
+        try std.testing.expectError(error.PartiallyRead, execute(&c, args));
+        try std.testing.expect(std.mem.indexOf(u8, fx.detail.?, "lines 1501-2000") != null);
+        a.free(fx.detail.?);
+        fx.detail = null;
+    }
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1400,\"limit\":700}");
+    const args = try writeArgs(a, "x\n");
+    defer a.free(args);
+    a.free(try execute(&c, args));
+    try std.testing.expectEqual(@as(usize, 1), try fx.lineCount(a));
+}
+
+test "Write still creates new files, and Edit still changes a partly read file" {
+    const a = std.testing.allocator;
+    var fx: PartReadFixture = undefined;
+    try fx.init(a, 3000);
+    defer fx.deinit(a);
+    const c = try fx.ctx(a);
+
+    a.free(try execute(&c, "{\"file_path\":\"fresh.txt\",\"content\":\"new\\n\"}"));
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1,\"limit\":10}");
+    a.free(try @import("edit.zig").execute(&c, "{\"file_path\":\"big.txt\",\"old_string\":\"r5\\n\",\"new_string\":\"five\\n\"}"));
+    try std.testing.expectEqual(@as(usize, 3000), try fx.lineCount(a));
+    const args = try writeArgs(a, "x\n");
+    defer a.free(args);
+    try std.testing.expectError(error.PartiallyRead, execute(&c, args));
+}
+
+test "Write to a FIFO returns an error at once, whether or not reads are tracked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    for ([_]?*read_state.ReadState{ &rs, null }) |tracked| {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = tracked, .error_detail = &detail };
+        try std.testing.expectError(error.NotRegularFile, execute(&ctx, "{\"file_path\":\"pipe.txt\",\"content\":\"x\"}"));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+    }
+}
