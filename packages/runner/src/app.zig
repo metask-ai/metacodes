@@ -1332,7 +1332,7 @@ pub const App = struct {
                     .kept => |body| body,
                     .not_needed, .failed => null,
                 };
-                const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, io, session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+                const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, provider_io.io(), session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
                     .body => |body| body,
                     .refused => blk: {
                         @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: the sign-in was refused", .{});
@@ -1419,7 +1419,7 @@ pub const App = struct {
             !namedByStartAlias(app.allocator, config.provider_profile) and
             (app.config.dialect.bound() == .metask or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
         {
-            app.loadMetaskChatKeyCatalog(io, api_key, options.models_cache, options.metask_start_listing);
+            app.loadMetaskChatKeyCatalog(provider_io.io(), api_key, options.models_cache, options.metask_start_listing);
         } else {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (provider={s})", .{@tagName(config.provider_kind)});
         }

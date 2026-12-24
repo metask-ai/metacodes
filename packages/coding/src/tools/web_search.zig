@@ -197,7 +197,7 @@ const AttemptGate = struct {
         return .{ .state = @ptrCast(self), .failedFn = failed, .beforeAttemptFn = beforeAttempt };
     }
 
-    fn failed(_: *anyopaque, _: u32, _: u32, _: u64, _: []const u8) bool {
+    fn failed(_: *anyopaque, _: u32, _: u32, _: u64) bool {
         return true;
     }
 

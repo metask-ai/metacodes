@@ -3464,6 +3464,7 @@ const TurnDriver = struct {
             actor_id: @import("metacodes-kernel").session_id.SessionId,
             observer: ?RetryObserver,
             attempt_started_ns: util_time.Nanos = 0,
+            last_failure: []const u8 = "",
             request_sha256: [64]u8 = [_]u8{'0'} ** 64,
             logical_turn: u32 = 0,
             context_generation: u32 = 0,
@@ -3486,7 +3487,12 @@ const TurnDriver = struct {
                 return self.startAttempt(first_attempt);
             }
 
-            fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64, failure: []const u8) bool {
+            fn noteFailure(state: *anyopaque, failure: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(state));
+                self.last_failure = failure;
+            }
+
+            fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
                     max > self.max_attempts or attempt >= max) return false;
@@ -3494,7 +3500,7 @@ const TurnDriver = struct {
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
                 self.be.emitEvent(self.session, .{ .retry_notice = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms } });
-                self.announce(attempt, max, failure, delay_ms);
+                self.announce(attempt, max, self.last_failure, delay_ms);
                 return true;
             }
 
@@ -3579,6 +3585,7 @@ const TurnDriver = struct {
             .state = @ptrCast(&retry_ui),
             .failedFn = RetryUi.failed,
             .beforeAttemptFn = RetryUi.beforeAttempt,
+            .failureFn = RetryUi.noteFailure,
         };
 
         // 1+2. 构造当前这一轮的 API 请求并发送。若建连/收头阶段或 SSE error

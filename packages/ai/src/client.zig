@@ -166,7 +166,8 @@ fn backOffBeforeRetry(
     failure: []const u8,
 ) error{Aborted}!void {
     if (reporter) |rep| {
-        if (!rep.failed(attempt, max_attempts, delay_ms, failure))
+        rep.noteFailure(failure);
+        if (!rep.failed(attempt, max_attempts, delay_ms))
             return error.Aborted;
     }
     log.warn("client", "stream connect retry {d}/{d} after {s}; sleeping {d}ms", .{ attempt, max_attempts, failure, delay_ms });

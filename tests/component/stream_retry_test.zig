@@ -333,7 +333,7 @@ test "L2 #6: 429 Retry-After header 覆盖本地退避并进入第二次请求" 
     const Report = struct {
         calls: u32 = 0,
         delay_ms: u64 = std.math.maxInt(u64),
-        fn report(raw: *anyopaque, _: u32, _: u32, delay_ms: u64, _: []const u8) bool {
+        fn report(raw: *anyopaque, _: u32, _: u32, delay_ms: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             self.delay_ms = delay_ms;
