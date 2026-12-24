@@ -8,6 +8,7 @@ pub const api_catalog = @import("metacodes-internal").api.catalog;
 pub const api_catalog_fetch = @import("metacodes-internal").api.catalog_fetch;
 pub const api_http_status = @import("metacodes-internal").api.http_status;
 pub const api_http_connection = @import("metacodes-internal").api.http_connection;
+pub const api_silent_address = @import("metacodes-internal").api.silent_address_test_support;
 pub const api_openai = @import("metacodes-internal").api.openai_client;
 pub const api_gemini = @import("metacodes-internal").api.gemini_client;
 pub const api_bedrock = @import("metacodes-internal").api.bedrock_client;

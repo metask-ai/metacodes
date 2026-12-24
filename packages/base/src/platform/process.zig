@@ -3618,6 +3618,34 @@ test "spawnService: the service writes to the log, has no terminal, outlives the
     try std.testing.expectEqual(SpawnStep.exec, (takeLastSpawnFailure() orelse return error.TestExpectedSpawnFailure).step);
 }
 
+test "a file handed to a child as its output is written each time, also when the same one is handed on again" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/output.log", .{dir}, 0);
+    defer a.free(path);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    const as_output: []const ?[*:0]const u8 = if (is_windows) &.{ "cmd.exe", "/c", "echo standard output", null } else &.{ "/bin/sh", "-c", "echo standard output", null };
+    const as_errors: []const ?[*:0]const u8 = if (is_windows) &.{ "cmd.exe", "/c", "echo standard error 1>&2", null } else &.{ "/bin/sh", "-c", "echo standard error 1>&2", null };
+    for (0..2) |_| {
+        const writer = try spawnToFiles(as_output, fd, fd, null);
+        while (reapNonblock(writer) == .running) psync.sleepMs(5);
+        if (is_windows) reapBlocking(writer);
+        var child = try spawnPipesWith(as_errors, .{ .inherit_env = true, .stderr_fd = fd });
+        child.closeStdin();
+        while (child.tryWait() == .running) psync.sleepMs(5);
+        child.closeStdout();
+    }
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "output.log", a, .limited(4096));
+    defer a.free(written);
+    for ([_][]const u8{ "standard output", "standard error" }) |line| try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, line));
+}
+
 test "spawnService Windows allow-list does not retain caller pipe handles" {
     if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
 

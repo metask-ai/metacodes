@@ -1197,8 +1197,9 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
     .then(|| (state.panels(), view::activity_rows(state)));
     let fx = dispatch_inner(state, event, now);
     let fx = if state.share.on {
+        let fx = attach::without_session(state, fx);
         attach::settle_box(state);
-        attach::without_session(state, fx)
+        fx
     } else {
         fx
     };
@@ -1443,12 +1444,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if takes_queued(state) {
                 fx.extend(submit_next_queued(state));
             }
-            let idle = !state.is_generating()
-                && state.share.accepts_work()
-                && !state.awaiting_post_switch_effort()
-                && state.dialog.is_none()
-                && state.info.unbound.is_none()
-                && state.queued.is_empty();
+            let idle = takes_wakeups(state);
             let poll_due = state
                 .cron_checked
                 .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL);
@@ -1457,8 +1453,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     state.cron_checked = Some(now);
                     fx.push(Effect::StopWakeup);
                 }
-            } else if idle && let Some(prompt) = state.pending_cron.pop_front() {
-                fx.extend(fire_cron(state, prompt));
+            } else if idle && !state.pending_cron.is_empty() {
+                if !state.share.on {
+                    fx.extend(fire_next_wakeup(state));
+                }
             } else if state.cron_poll && idle && poll_due {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
@@ -1502,6 +1500,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 && let Some(id) = state.switcher.viewing_id.clone()
             {
                 fx.push(Effect::FetchAgentOutput(id));
+            }
+            if !fx.iter().any(attach::begins_work) {
+                fx.extend(attach::ask_for_handoff(state));
             }
             fx
         }
@@ -1619,21 +1620,13 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::CronDue(result) => {
-            let Ok(prompts) = result else {
-                return Vec::new();
-            };
-            let Some(prompt) = prompts.into_iter().next() else {
-                return Vec::new();
-            };
-            if state.is_generating()
-                || state.awaiting_post_switch_effort()
-                || state.dialog.is_some()
-                || !state.queued.is_empty()
-            {
-                state.pending_cron.push_back(prompt);
-                return Vec::new();
+            let due = result.ok().and_then(|due| due.into_iter().next());
+            state.pending_cron.extend(due);
+            if state.share.on {
+                attach::wakeup_taken(state)
+            } else {
+                fire_next_wakeup(state)
             }
-            fire_cron(state, prompt)
         }
         Event::WakeupStopped(result) => goal::wakeup_stopped(state, result),
         Event::BackgroundKilled(result) => {
@@ -2278,7 +2271,28 @@ pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing 
 
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 
+fn takes_wakeups(state: &UiState) -> bool {
+    !state.is_generating()
+        && state.share.accepts_work()
+        && !state.share.wakeups_rest(state.clock)
+        && !state.awaiting_post_switch_effort()
+        && state.dialog.is_none()
+        && state.info.unbound.is_none()
+        && state.queued.is_empty()
+}
+
+fn fire_next_wakeup(state: &mut UiState) -> Vec<Effect> {
+    if state.wakeup_stop_owed || !takes_wakeups(state) {
+        return Vec::new();
+    }
+    match state.pending_cron.pop_front() {
+        Some(prompt) => fire_cron(state, prompt),
+        None => Vec::new(),
+    }
+}
+
 fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
+    state.share.wakeup_fired();
     state
         .transcript
         .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
@@ -2319,6 +2333,7 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     };
     state.model_error = None;
     state.phase = Phase::Input;
+    state.share.wakeup_ended(state.clock);
     let end_turn = end.stop == Some(StopReason::EndTurn)
         || (end.stop.is_none() && end.outcome == RunOutcome::Completed);
     if end_turn && !state.auto_title_ever_armed {
