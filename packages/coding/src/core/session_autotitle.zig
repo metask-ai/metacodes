@@ -274,7 +274,7 @@ fn knownClaudeGeneration(model: []const u8) ?bedrock_dialect.ClaudeGeneration {
         var i: usize = 0;
         var major: u32 = 0;
         while (i < ver.len and std.ascii.isDigit(ver[i])) : (i += 1) {
-            major = major * 10 + (ver[i] - '0');
+            major = major *| 10 +| (ver[i] - '0');
         }
         if (i == 0 or i > 2) return null;
         if (i < ver.len and !isVersionBoundary(ver[i])) return null;
@@ -285,7 +285,7 @@ fn knownClaudeGeneration(model: []const u8) ?bedrock_dialect.ClaudeGeneration {
             var digits: usize = 0;
             var value: u32 = 0;
             while (j < ver.len and std.ascii.isDigit(ver[j])) : (j += 1) {
-                value = value * 10 + (ver[j] - '0');
+                value = value *| 10 +| (ver[j] - '0');
                 digits += 1;
             }
             if (digits >= 1 and digits <= 2) {
@@ -1492,6 +1492,29 @@ test "S5: Claude whitelist rejects unknown future Claude names and allows only k
             .wire = .bedrock_converse,
             .current_model = m,
         }) != null);
+    }
+}
+
+test "S5: a Claude name with a run of 10 or 20 digits is an unknown generation, not an overflow" {
+    const long_digit_models = [_][]const u8{
+        "claude-opus-4-20261224001",
+        "claude-sonnet-4-12345678901234567890",
+        "claude-opus-4294967296",
+        "claude-haiku-12345678901234567890",
+        "us.anthropic.claude-sonnet-4-99999999999-v1",
+    };
+    for (long_digit_models) |m| {
+        try testing.expect(knownClaudeGeneration(m) == null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "metask",
+            .wire = .anthropic_messages,
+            .current_model = m,
+        }) == null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "bedrock",
+            .wire = .bedrock_converse,
+            .current_model = m,
+        }) == null);
     }
 }
 

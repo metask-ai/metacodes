@@ -110,6 +110,7 @@ const api_keys_mod = @import("metacodes-internal").api.api_keys;
 const models_cache_mod = @import("metacodes-internal").api.models_cache;
 const openrouter_catalog_mod = @import("metacodes-internal").api.openrouter_catalog;
 const openai_mod = @import("metacodes-internal").api.openai_client;
+const provider_factory_mod = @import("metacodes-internal").api.provider_factory;
 const gemini_mod = @import("metacodes-internal").api.gemini_client;
 const bedrock_mod = @import("metacodes-internal").api.bedrock_client;
 const provider_host_mod = @import("metacodes-internal").provider.host;
@@ -744,9 +745,10 @@ pub const App = struct {
     // **注:此分区是注释级"地图"(未来真拆分的指引),非编译器 enforced 边界——
     //   加字段时自觉归对区。真拆 struct 时才需 enforcement。**
     conversation: Conversation,
-    /// The I/O runtime the process runs on; shared with every client and the
-    /// kernel flows a command runs inline (`/login`, issue #33).
+    /// The I/O runtime the process runs on; shared with the kernel flows a
+    /// command runs inline (`/login`, issue #33).
     io: std.Io,
+    provider_io: *std.Io.Threaded,
     api_client: client_mod.Client,
     /// OpenAI 后端(config.provider_kind==.openai 时非 null)。与 api_client 二选一:
     /// provider() 据 config.provider_kind 选哪个的 .provider()。**core/UI 只见 App.provider()
@@ -1008,6 +1010,10 @@ pub const App = struct {
     ) !*App {
         const app = try allocator.create(App);
         errdefer allocator.destroy(app);
+        const provider_io = try allocator.create(std.Io.Threaded);
+        errdefer allocator.destroy(provider_io);
+        provider_io.* = provider_factory_mod.providerIo(allocator, .{});
+        errdefer provider_io.deinit();
         var active_config = config;
         if (!config.permission_mode_explicit) active_config.permission_mode = @import("metacodes-internal").permission.settings.startupMode(null);
         active_config.preview = try @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview);
@@ -1039,7 +1045,7 @@ pub const App = struct {
                 if (!std.mem.eql(u8, initial_key, tokens.access_token)) return error.GatewayChanged;
             }
             if (options.metask_session == null)
-                owned_key = try oauth_exchange_mod.metaskAccessToken(&login.?, io, @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
+                owned_key = try oauth_exchange_mod.metaskAccessToken(&login.?, provider_io.io(), @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
         }
         const api_key = owned_key orelse initial_key;
         // 顺序：先把 conversation/skills/jobs/tasks/abort 等"空壳"放好,
@@ -1071,7 +1077,8 @@ pub const App = struct {
             .conversation = Conversation.init(allocator),
             .file_change_journal = @import("metacodes-internal").core.file_change.Journal.init(std.heap.c_allocator),
             .io = io,
-            .api_client = client_mod.Client.initWithBaseUrl(allocator, io, api_key, config.model, config.base_url),
+            .provider_io = provider_io,
+            .api_client = client_mod.Client.initWithBaseUrl(allocator, provider_io.io(), api_key, config.model, config.base_url),
             .tool_defs = &.{}, // 占位，下面重建
             .tool_defs_arena = std.heap.ArenaAllocator.init(allocator),
             .permission_ctx = permission_mod.createContext(active_config.permission_mode, allocator),
@@ -1108,7 +1115,7 @@ pub const App = struct {
         // 按 config.openai_protocol 显式选择)。base_url 复用 config.base_url(record/replay
         // 指 MockServer);null → 按 protocol 选 OpenAI 官方端点。
         if (config.provider_kind == .openai) {
-            app.openai_client = openai_mod.OpenAIClient.init(allocator, io, api_key, config.model, config.base_url);
+            app.openai_client = openai_mod.OpenAIClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
             app.openai_client.?.protocol = config.openai_protocol;
             app.openai_client.?.web_search = config.web_search;
             app.openai_client.?.max_tokens_override = config.max_tokens;
@@ -1120,13 +1127,13 @@ pub const App = struct {
         app.api_client.token_refresh.setRenewal(app.tokenRenewalHook());
         // Gemini 后端:仅当 provider_kind==.gemini 才建(讲 generateContent 协议 + 有状态缓存)。
         if (config.provider_kind == .gemini) {
-            app.gemini_client = gemini_mod.GeminiClient.init(allocator, io, api_key, config.model, config.base_url);
+            app.gemini_client = gemini_mod.GeminiClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
             app.gemini_client.?.overrides = buildOverridesFromConfig(config);
             app.gemini_client.?.max_tokens_override = config.max_tokens;
         }
         // Bedrock 后端:仅当 provider_kind==.bedrock 才建(Converse + AWS event stream)。
         if (config.provider_kind == .bedrock) {
-            app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, io, api_key, config.model, config.base_url);
+            app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
             app.bedrock_client.?.overrides = buildOverridesFromConfig(config);
             app.bedrock_client.?.reasoning_effort = config.reasoning_effort;
         }
@@ -1325,7 +1332,7 @@ pub const App = struct {
                     .kept => |body| body,
                     .not_needed, .failed => null,
                 };
-                const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, io, session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+                const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, provider_io.io(), session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
                     .body => |body| body,
                     .refused => blk: {
                         @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: the sign-in was refused", .{});
@@ -1412,7 +1419,7 @@ pub const App = struct {
             !namedByStartAlias(app.allocator, config.provider_profile) and
             (app.config.dialect.bound() == .metask or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
         {
-            app.loadMetaskChatKeyCatalog(io, api_key, options.models_cache, options.metask_start_listing);
+            app.loadMetaskChatKeyCatalog(provider_io.io(), api_key, options.models_cache, options.metask_start_listing);
         } else {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (provider={s})", .{@tagName(config.provider_kind)});
         }
@@ -3073,6 +3080,8 @@ pub const App = struct {
         if (app.system_prompt) |s| app.allocator.free(s);
         if (app.rsi_policy) |*policy| policy.deinit();
         if (app.user_context) |u| app.allocator.free(u);
+        app.provider_io.deinit();
+        app.allocator.destroy(app.provider_io);
         app.allocator.destroy(app);
         // Every Run of this App has ended: send what is queued (last App only).
         @import("metacodes-internal").telemetry.telemetry.release();

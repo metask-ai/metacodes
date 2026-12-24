@@ -131,6 +131,43 @@ test "L2 sandboxed tools: ApplyPatch keeps its results when the sandbox is off" 
     try b.expectDetail(&.{"apply_patch: cannot delete 'absent.txt' (not found)"});
 }
 
+test "L2 sandboxed tools: a FIFO is refused at once by every file tool" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    for ([_][]const u8{ "ws/pipe.txt", "ws/pipe.ipynb" }) |rel| {
+        const fifo = try b.arena().dupeZ(u8, try b.path(rel));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    }
+    const text = try b.path("ws/pipe.txt");
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("Read", .{ .file_path = text }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("Write", .{ .file_path = text, .content = "x\n" }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("Edit", .{ .file_path = text, .old_string = "a", .new_string = "b" }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.call("NotebookEdit", .{ .notebook_path = try b.path("ws/pipe.ipynb"), .cell_id = "c1", .new_source = "y" }));
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Update File: pipe.txt\n@@\n-a\n+b"));
+}
+
+test "L2 sandboxed tools: a file that was only partly read is not replaced as a whole" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    var seen = cc.core_read_state.ReadState.init(std.testing.allocator);
+    defer seen.deinit();
+    b.ctx.read_state = &seen;
+    try b.put("ws/long.txt", "one\ntwo\nthree\n");
+    try b.put("ws/from.txt", "from\n");
+    const long = try b.path("ws/long.txt");
+    _ = try b.call("Read", .{ .file_path = long, .offset = 1, .limit = 1 });
+    try std.testing.expectError(error.PartiallyRead, b.call("Write", .{ .file_path = long, .content = "short\n" }));
+    try std.testing.expectError(error.MoveTargetExists, b.patch("*** Update File: from.txt\n*** Move to: long.txt\n@@\n-from\n+to"));
+    try b.expectFile("ws/long.txt", "one\ntwo\nthree\n");
+    try b.expectFile("ws/from.txt", "from\n");
+    _ = try b.call("Read", .{ .file_path = long });
+    _ = try b.patch("*** Update File: from.txt\n*** Move to: long.txt\n@@\n-from\n+to");
+    try b.expectFile("ws/long.txt", "to\n");
+    try std.testing.expect(!try b.exists("ws/from.txt"));
+}
+
 test "L2 sandboxed tools: CodeMap and FindSymbol are refused while the sandbox is on" {
     var b: Bench = undefined;
     try b.init();

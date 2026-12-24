@@ -41,7 +41,7 @@ PROCESS_SCOPE = ("packages/", "apps/", "src/")
 PROCESS_EXEMPT = ("packages/base/src/platform/", "packages/base/src/util/spawn.zig", "packages/guard/src/tools/common.zig")
 
 FILES = re.compile(
-    r"\b(?:pfs|fs)\.(?:open|openZ|openReadShared\w*|openWithoutLinks|unlinkPath|renameReplace\w*|replaceFile|fopen|mkdir|rmdir)\s*\(|"
+    r"\b(?:pfs|fs)\.(?:open|openZ|openForReading|openReadShared\w*|openWithoutLinks|unlinkPath|renameReplace\w*|renameNoReplace|renameFresh|replaceFile|specialFileAt|statMode|fopen|mkdir|rmdir)\s*\(|"
     r"\bpdir\.open\s*\(|\.dir\.open\s*\(|\breadFileAlloc\s*\(|\bstd\.fs\.(?!path\b|max_path_bytes\b|max_name_bytes\b)\w+|"
     r"\bread_state\.(?:statPath|hashFileContent)\s*\(|\bDir\.cwd\s*\(\s*\)"
 )
@@ -207,9 +207,10 @@ DIRECT_FILES = {
     "packages/coding/src/tools/code_map.zig": (1, "refused while the sandbox is on"),
     "packages/coding/src/tools/find_symbol.zig": (2, "refused while the sandbox is on"),
     "packages/coding/src/tools/notebook_edit.zig": (1, "test helper"),
-    "packages/coding/src/tools/project_rule_signal.zig": (2, "the project rule gate's own evidence; not returned to the model, links not followed"),
+    "packages/coding/src/tools/project_rule_signal.zig": (3, "the project rule gate's own evidence; not returned to the model, links not followed"),
     "packages/coding/src/tools/read.zig": (2, "test helpers"),
     "packages/coding/src/tools/worktree.zig": (1, "existence of the directory path= names"),
+    "packages/coding/src/tools/write.zig": (1, "test helper"),
 }
 
 
@@ -238,7 +239,7 @@ class SandboxRoutesDisciplineTest(unittest.TestCase):
         self.assertEqual({tool for tool, route in routes.items() if route in ("confined", "partly")}, set(sources))
         for tool, source in sources.items():
             body = "\n".join(line for _, line in production_lines((ROOT / f"packages/coding/src/tools/{source}.zig").read_text(encoding="utf-8")))
-            self.assertRegex(body, r"\bfilesystem\.(?:open|openForWrite|wrapArgv|wrapGit)\s*\(|\bwrapAsShellString\s*\(", tool)
+            self.assertRegex(body, r"\bfilesystem\.(?:open|openRead|openForWrite|wrapArgv|wrapGit)\s*\(|\bwrapAsShellString\s*\(", tool)
 
     def test_git_on_a_workspace_is_confined_or_listed(self) -> None:
         found = self.unconfined(uses_of=ROOT)

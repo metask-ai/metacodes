@@ -77,11 +77,12 @@ AgentCore bundle on Linux and macOS. Build it with `zig build sandbox:helper`.
 Windows has no sandbox backend, so neither Windows package carries the helper.
 
 The helper opens the target and, for Write, creates missing parent directories
-inside the OS sandbox. For ApplyPatch it also removes a file: the target of
-`Delete File` and the source of `Move to`. A bounded private Unix-socket
-protocol carries one request, either an open (path, access flags, mode and
-parent creation) or a removal (path only). SCM_RIGHTS returns the descriptor
-of an open. The controller uses that descriptor for existing ReadState,
+inside the OS sandbox. For ApplyPatch it also removes a file, the target of
+`Delete File` and the source of `Move to`, and renames one when `Move to` only
+changes the spelling of its name. A bounded private Unix-socket protocol
+carries one request: an open (path, access flags, mode and parent creation), a
+removal (path only) or a rename (both paths, and whether an existing target is
+replaced). SCM_RIGHTS returns the descriptor of an open. The controller uses that descriptor for existing ReadState,
 exact-edit checks and file-change receipts rather than reopening its pathname.
 The protocol is private implementation detail, not an AgentCore ABI extension.
 The macOS executor uses `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` and
@@ -96,7 +97,8 @@ override; the bundle manifest inventories the helper and its digest.
 
 Read (including images), Write, Edit, NotebookEdit and ApplyPatch use the
 filesystem helper when sandboxing is enabled. ApplyPatch reads every source
-through it before it changes anything, and a patch the sandbox stops part-way
+through it, and opens every other file it names to tell whether two names lead
+to one file, before it changes anything, and a patch the sandbox stops part-way
 reports each file as applied, partial, failed or rejected, as a failed write
 does without a sandbox; the error names the files. A file a Skill includes
 with `@path` is opened by the helper too, and is left as written when the

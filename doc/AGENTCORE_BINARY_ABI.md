@@ -215,7 +215,7 @@ optional-capability negotiation, or compatibility shim:
   subject to Session tool selection and ordinary kernel admission. The set
   propagates to children. It is runtime configuration, never a
   model-controlled wire field.
-- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 120 and 72 bytes
+- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 136 and 72 bytes
   (see "Runtime settings");
   `RunInputPartV1` is 72 bytes, and `RunInputV1` replaces two former reserved
   words with the `parts` pointer (offset 72) and `part_count` (offset 80) of
@@ -4427,9 +4427,14 @@ are removed.
 
 `limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
 `participant` or `host`; a `text` block's `host_injected` is true for text the
-Host or the harness added (a `host` message, or the progress, delivery and
-test-integrity notes older records carry without `origin`), which a viewer
-hides. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
+Host or the harness added (a `host` message, the context a Run started with,
+today's date included, or the progress, delivery and test-integrity notes older
+records carry without `origin`), which a viewer hides. A Run's context is the
+first block of a `participant` message whose own input follows it, in the exact
+form the runtime writes. The same text typed by the user is not marked when it
+is the whole input or comes after the Run's context. The saved record does not
+tell the two apart when it is the first of several `parts` of a Run that had no
+context of its own; it is then marked. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
 string), `tool_result` (`tool_use_id`, `content`, `is_error`), `thinking`,
 `image` (`media_type`, base64 `data`) and `reasoning_item` (`model` only; the
 item stays opaque). Messages before `compact_boundary` were summarized into
@@ -5029,8 +5034,18 @@ pending background Host calls: the wait for the job threads cannot finish while 
 callback is still blocked, so a Host whose callback thread waits for that wait to
 end (a JavaScript thread blocked inside `destroy`, for example) must answer those
 calls in `on_event` on this notice. The Node addon does that on the calling
-thread and refuses later calls with `session closing`; a Host with no such calls
-ignores the notice, and the C, Python and Rust SDKs need no change. The notice
+thread and refuses later calls with `session closing`. A Host with no such calls
+ignores the notice, but must not call `destroy` or `stop_all` while holding a
+lock that its callbacks take: the notice reaches `on_event` on that thread, and
+the call waits for the job threads whose background Host tools run there, so a
+callback that takes the lock waits for the call that waits for it. The Python
+package answers as the Node addon does: it runs a background sub-agent's Host
+tool handler on a thread of its own, answers the pending calls `session
+closing` (or `background jobs stopped`) on the notice and refuses later ones
+with the same text until `destroy` or `stop_all` returns, keeps the notice
+from its listeners, and calls `destroy` and `stop_all` without holding a lock
+that its other methods take. The C, Rust and Zig SDKs leave callbacks and
+locking to the Host and change nothing. The notice
 does not depend on any callback flag and does not go through `poll_events`.
 If the Host's `on_event` returns anything other than `EVENT_CONTINUE` for the
 notice, the cleanup still runs to its end. `stop_all` then returns

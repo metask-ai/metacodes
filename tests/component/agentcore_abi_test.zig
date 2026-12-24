@@ -24090,6 +24090,60 @@ test "L2 transcript: list_sessions, resolve_session_id and read_messages read a 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, transcript.listSessions(), "{\"cwd\":\"relative/dir\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_cwd");
 }
 
+test "L2 transcript: read_messages marks the context a Run started with, and not the same text typed by the user" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const cwd = try transcriptWorkspace(&fixture);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const id = core.session_id.gen();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, fixture.runtime, try server.urlOwned(arena), cwd, 1, "", id.asSlice(), &.{}, &session));
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .cwd = cwd, .session_id = id.asSlice() }, .{});
+    const Saved = struct {
+        fn blocks(owner: *AuthFixture, asked: []const u8, index: usize) ![]std.json.Value {
+            const page = try expectProviderOk(owner, try runtimeJson(owner, owner.api.transcript().readMessages(), asked));
+            const saved = page.get("messages").?.array.items[index].object;
+            try std.testing.expectEqualStrings("participant", saved.get("origin").?.string);
+            return saved.get("blocks").?.array.items;
+        }
+
+        fn expectBlock(block: std.json.Value, text: []const u8, host_injected: bool) !void {
+            try std.testing.expectEqualStrings(text, block.object.get("text").?.string);
+            try std.testing.expectEqual(host_injected, block.object.get("host_injected").?.bool);
+        }
+    };
+
+    try runTranscriptText(&fixture, session, 1, "what day is it?");
+    const dated = try Saved.blocks(&fixture, request, 0);
+    try std.testing.expectEqual(@as(usize, 2), dated.len);
+    const context = dated[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, context, "# currentDate\n") != null);
+    try Saved.expectBlock(dated[0], context, true);
+    try Saved.expectBlock(dated[1], "what day is it?", false);
+
+    try runTranscriptText(&fixture, session, 2, context);
+    const repeated = try Saved.blocks(&fixture, request, 2);
+    try std.testing.expectEqual(@as(usize, 2), repeated.len);
+    try std.testing.expect(repeated[0].object.get("host_injected").?.bool);
+    try Saved.expectBlock(repeated[1], context, false);
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(session, 3, sdk.bytesView(context), &options, &result, &diagnostic));
+    const alone = try Saved.blocks(&fixture, request, 4);
+    try std.testing.expectEqual(@as(usize, 1), alone.len);
+    try Saved.expectBlock(alone[0], context, false);
+}
+
 test "L2 transcript: a saved session with four 3,750,000-byte images and a Read image result lists, pages and restores" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
