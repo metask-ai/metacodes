@@ -50,8 +50,8 @@ const WindowsO = struct {
     APPEND: bool = false,
     EXCL: bool = false,
     NOFOLLOW: bool = false,
-    /// `_O_NOINHERIT`: the handle is never inheritable, not even between the
-    /// open and a later `makeCloseOnExec`.
+    /// Accepted for the shared spelling. On Windows no handle opened here is
+    /// inheritable, with or without it (`windowsOflag`).
     CLOEXEC: bool = false,
 
     pub const AccessMode = enum(u2) { RDONLY = 0, WRONLY = 1, RDWR = 2 };
@@ -161,7 +161,7 @@ const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 const ERROR_DIRECTORY: u32 = 267;
 
 fn windowsOflag(flags: WindowsO) c_int {
-    var o: c_int = _O_BINARY;
+    var o: c_int = _O_BINARY | _O_NOINHERIT;
     o |= switch (flags.ACCMODE) {
         .RDONLY => _O_RDONLY,
         .WRONLY => _O_WRONLY,
@@ -171,7 +171,6 @@ fn windowsOflag(flags: WindowsO) c_int {
     if (flags.TRUNC) o |= _O_TRUNC;
     if (flags.APPEND) o |= _O_APPEND;
     if (flags.EXCL) o |= _O_EXCL;
-    if (flags.CLOEXEC) o |= _O_NOINHERIT;
     return o;
 }
 
@@ -374,9 +373,10 @@ pub fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*std.c.FILE {
         const wide = toWide(std.mem.span(path), &wbuf) catch return null;
         const mode_bytes = std.mem.span(mode);
         var wmode: [16:0]u16 = undefined;
-        if (mode_bytes.len >= wmode.len) return null;
+        if (mode_bytes.len + 1 >= wmode.len) return null;
         for (mode_bytes, 0..) |byte, index| wmode[index] = byte;
-        wmode[mode_bytes.len] = 0;
+        wmode[mode_bytes.len] = 'N';
+        wmode[mode_bytes.len + 1] = 0;
         return _wfopen(wide.ptr, @ptrCast(&wmode));
     } else {
         return std.c.fopen(path, mode);
@@ -2393,6 +2393,46 @@ fn posixKind(mode: u32) PathStat.Kind {
         S_IFLNK => .symlink,
         else => .other,
     };
+}
+
+extern "kernel32" fn GetHandleInformation(handle: *anyopaque, flags: *u32) callconv(.winapi) c_int;
+extern "c" fn _fileno(file: *std.c.FILE) c_int;
+
+fn expectNotInheritable(fd: Fd) !void {
+    const raw = _get_osfhandle(fd);
+    try std.testing.expect(raw != -1);
+    var flags: u32 = HANDLE_FLAG_INHERIT;
+    try std.testing.expect(GetHandleInformation(@ptrFromInt(@as(usize, @bitCast(raw))), &flags) != 0);
+    try std.testing.expectEqual(@as(u32, 0), flags & HANDLE_FLAG_INHERIT);
+}
+
+test "a file opened on Windows is not handed to programs started later, whichever way it is opened" {
+    if (!is_windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const path = try std.fs.path.joinZ(a, &.{ root, "opened.txt" });
+    defer a.free(path);
+    for ([_]O{
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+        .{ .ACCMODE = .WRONLY, .APPEND = true },
+        .{ .ACCMODE = .RDWR, .NOFOLLOW = true },
+        .{ .ACCMODE = .RDONLY },
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+    }, 0..) |flags, index| {
+        errdefer std.debug.print("open {d}\n", .{index});
+        const fd = try openZ(path, flags, 0o600);
+        defer close(fd);
+        try expectNotInheritable(fd);
+    }
+    for ([_][*:0]const u8{ "w", "r", "rb", "a+" }) |mode| {
+        errdefer std.debug.print("fopen {s}\n", .{mode});
+        const file = fopen(path.ptr, mode) orelse return error.OpenFailed;
+        defer _ = std.c.fclose(file);
+        try expectNotInheritable(_fileno(file));
+    }
 }
 
 test "statNoFollow sees a rewrite and does not follow a symlink" {
