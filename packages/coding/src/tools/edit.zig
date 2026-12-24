@@ -91,8 +91,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const new_stripped = try stripLineNumberPrefix(new_unesc, allocator);
     defer allocator.free(new_stripped);
 
-    const fd = filesystem.open(ctx, file_path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, file_path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     var read_file = filesystem.describeOpened(ctx, fd) catch |err| {
@@ -369,7 +369,7 @@ fn finalizeCommittedWrite(
     // 写完后刷新 ReadState 的 mtime + content_hash，避免紧接着再次 Edit 报 stale
     if (ctx.read_state) |rs| {
         const st = read_state.statFd(write_fd) catch null;
-        if (st) |s| rs.recordHashed(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
+        if (st) |s| rs.recordEdited(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
     }
 
     // M2:LSP baseline snapshot 移到**盘写之后**——LSP 用 in-memory old_content 分析(不读盘),故语义
@@ -1116,4 +1116,21 @@ test "Edit result reports final_newlines fact" {
     const result = try execute(&ctx, try std.fmt.bufPrint(&b2, "{{\"file_path\":\"{s}\",\"old_string\":\"gen-old\",\"new_string\":\"gen-new\\n\"}}", .{path}));
     defer a.free(result);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"final_newlines\":2") != null);
+}
+
+test "Edit of a FIFO returns an error at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, "{\"file_path\":\"pipe.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
 }
