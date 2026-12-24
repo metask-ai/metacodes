@@ -838,7 +838,8 @@ pub const App = struct {
     hook_diagnostics: ?@import("metacodes-internal").permission.hooks.Diagnostics = null,
     /// 会话根目录:启动时对进程 cwd 拍的字符串快照。读它的有七处(Bash 子进程 chdir、
     /// Read/Write/Edit 的 base_dir、权限 match_ctx.cwd、沙箱 profile、系统提示词、
-    /// project_dir、KG 项目目录),而 agent 的工作本身就会改名/搬走目录。写它的只有两条路:
+    /// project_dir、KG 项目目录),而 agent 的工作本身就会改名/搬走目录。写它的有三条路:
+    /// `enterTeammateWorktree`(进程队友启动后换到自己的 worktree)、
     /// `refreshWorkspaceRoot`(每轮 run 装配前校验一次,改名了就整体跟过去)与
     /// `switchWorkingRoot`(EnterWorktree / ExitWorktree,run 中途也会发生;工具每次调用经
     /// HostServices.workingRoot 读当前值)。旧串一律退役,不释放。
@@ -6320,6 +6321,26 @@ pub const App = struct {
         }
         if (old_root) |old| app.retireWorkspaceString(old);
         app.root_missing_warned = false;
+    }
+
+    pub fn enterTeammateWorktree(app: *App, cwd: ?[]u8, project_dir: ?[]u8) void {
+        const old_cwd = app.cwd_abs;
+        const old_project_dir = app.project_dir;
+        if (cwd) |owned| app.cwd_abs = owned;
+        if (project_dir) |owned| app.project_dir = owned;
+        app.permission_ctx.match_ctx.cwd = app.cwdAbs();
+        app.permission_ctx.match_ctx.project_root = app.project_dir orelse app.cwdAbs();
+        if (cwd) |owned| {
+            if (app.buildSystemPrompt(owned)) |sp| {
+                if (app.system_prompt) |old| app.retireWorkspaceString(old);
+                app.system_prompt = sp;
+            } else |err| {
+                @import("metacodes-internal").util.log.warn("workspace", "system prompt rebuild after entering the teammate worktree failed: {s}", .{@errorName(err)});
+            }
+            if (old_cwd) |old| app.retireWorkspaceString(old);
+            app.root_missing_warned = false;
+        }
+        if (project_dir != null) if (old_project_dir) |old| app.retireWorkspaceString(old);
     }
 
     /// L5:把 App 提供给工具的宿主能力(Skill 激活 / Worktree push-pop 与
