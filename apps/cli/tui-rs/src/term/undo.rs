@@ -5,8 +5,12 @@ pub const MODIFY_OTHER_KEYS_OFF: &str = "\x1b[>4m";
 pub const LEAVE_ALT: &str = "\x1b[?1049l";
 pub const SHOW_CURSOR: &str = "\x1b[?25h";
 
-pub fn rescue_bytes(mouse: bool, kitty: bool, title: bool) -> String {
-    let mut out = sequence(mouse, kitty);
+pub fn rescue_bytes(mouse: bool, kitty: bool, title: bool, focus: bool) -> String {
+    let mut out = String::new();
+    if focus {
+        out.push_str(super::FOCUS_DISABLE);
+    }
+    out.push_str(&sequence(mouse, kitty));
     if title {
         out.push_str(super::title::RESTORE);
     }

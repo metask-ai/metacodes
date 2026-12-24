@@ -35,6 +35,9 @@ use super::protections::ReopenSteps;
 use super::protections::RunJournal;
 use super::protections::RunSource;
 use super::protections::StallGate;
+use sharing::SyncGate;
+
+mod sharing;
 
 const SAVED_PAGE: usize = 1000;
 const MAX_GOAL_FILE_BYTES: u64 = 64 * 1024;
@@ -360,6 +363,7 @@ pub struct RealConfig {
     pub resume_latest: bool,
     pub announce_resume: bool,
     pub open_resume_picker: bool,
+    pub view_when_held: bool,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub cost_budget_usd: Option<f64>,
@@ -416,6 +420,7 @@ impl RealConfig {
             resume_latest: false,
             announce_resume: false,
             open_resume_picker: false,
+            view_when_held: false,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             cost_budget_usd: None,
@@ -601,6 +606,7 @@ pub fn status_name(status: u32) -> String {
         raw::METASK_AGENTCORE_STATUS_CHECKPOINT_BUDGET_REQUIRED => "CheckpointBudgetRequired",
         raw::METASK_AGENTCORE_STATUS_LOGICAL_SESSION_CONFLICT => "LogicalSessionConflict",
         raw::METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED => "UnsupportedTranscriptFormat",
+        super::share::STATUS_HANDOFF_IN_PROGRESS => "SessionHandoffInProgress",
         other => return format!("Status{other}"),
     };
     name.to_string()
@@ -910,6 +916,7 @@ pub struct RealKernel {
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
     announced_resume_label: Option<String>,
+    host: sharing::Host,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -982,6 +989,7 @@ impl RealKernel {
             problems: super::ConfigProblems::default(),
             start_input: None,
             announced_resume_label: None,
+            host: sharing::Host::default(),
         };
         let resolved = if kernel.config.resume_latest {
             Some(kernel.resolve_session("", true, false)?)
@@ -991,6 +999,18 @@ impl RealKernel {
             None
         };
         let mut resume_label = None;
+        if let Some(entry) = resolved
+            .as_ref()
+            .filter(|_| kernel.config.view_when_held && kernel.can_share())
+        {
+            let target = super::OpenTarget {
+                id: entry.session_id.clone(),
+                line: format!("/resume {}", crate::app::sessions::title(entry)),
+                title: crate::app::sessions::session_title(entry),
+                untitled: entry.untitled(),
+            };
+            kernel.defer_opening(target);
+        }
         if let Some(entry) = resolved {
             let label = if !entry.display_label.is_empty() {
                 entry.display_label
@@ -1041,20 +1061,29 @@ impl RealKernel {
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
-        (kernel.session, kernel.journal) = kernel
-            .create_session(resume.as_deref(), fresh.as_deref())
-            .map_err(|err| match &resume_label {
-                Some(label) => KernelError {
-                    status: err.status,
-                    detail: crate::app::sessions::resume_failure(
-                        label,
-                        &err.detail,
-                        &err.to_string(),
-                    ),
-                },
-                None => err,
-            })?;
+        if kernel.deferred().is_some() {
+            kernel.config.resume_session_id = None;
+            *kernel.bridge.session_id.lock().unwrap() = resume;
+            kernel.startup_alerts();
+            kernel.note_failure_route();
+            return Ok(kernel);
+        }
+        let created = kernel.create_session(resume.as_deref(), fresh.as_deref());
+        let created = created.map_err(|err| match &resume {
+            Some(id) => kernel.explain_refusal(id, err),
+            None => err,
+        });
+        (kernel.session, kernel.journal) = created.map_err(|err| match &resume_label {
+            Some(label) => KernelError {
+                status: err.status,
+                detail: crate::app::sessions::resume_failure(label, &err.detail, &err.to_string()),
+            },
+            None => err,
+        })?;
         kernel.reopen = Reopen::for_journal(kernel.journal);
+        if resume.is_some() {
+            kernel.hold_anchor();
+        }
         if let Some(id) = resume.or(fresh) {
             *kernel.bridge.session_id.lock().unwrap() = Some(id);
         }
@@ -1070,11 +1099,10 @@ impl RealKernel {
             return;
         }
         let cwd = self.config.workspace_root.display().to_string();
-        let mut problems = super::ConfigProblems::default();
-        if let Some(Ok(report)) = &self.hooks {
-            let value: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
-            problems.hooks = value["problems"].as_array().map_or(0, Vec::len);
-        }
+        let mut problems = super::ConfigProblems {
+            hooks: self.hook_problems(),
+            ..Default::default()
+        };
         if let Some(call) = self.api.agents().list()
             && let Ok(text) = self.runtime_json(
                 call,
@@ -1102,6 +1130,27 @@ impl RealKernel {
         if let Some(summary) = problems.summary() {
             self.alerts
                 .push(format!("{}{summary}", super::CONFIG_PROBLEMS_PREFIX));
+        }
+    }
+
+    fn hook_problems(&self) -> usize {
+        let Some(Ok(report)) = &self.hooks else {
+            return 0;
+        };
+        let value: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
+        value["problems"].as_array().map_or(0, Vec::len)
+    }
+
+    fn warn_of_hook_problems(&self) {
+        let problems = super::ConfigProblems {
+            hooks: self.hook_problems(),
+            ..Default::default()
+        };
+        if let Some(summary) = problems.summary() {
+            (self.bridge.sink)(KernelMsg::Warning(format!(
+                "{}{summary}",
+                super::CONFIG_PROBLEMS_PREFIX
+            )));
         }
     }
 
@@ -1562,148 +1611,21 @@ impl RealKernel {
         self.running.load(Ordering::SeqCst)
     }
 
+    fn opener(&self) -> Opener {
+        Opener {
+            library: self.library(),
+            config: self.config.clone(),
+            bridge: self.bridge.clone(),
+            unbound: self.is_unbound(),
+        }
+    }
+
     fn create_session(
         &self,
         saved: Option<&str>,
         fresh: Option<&str>,
     ) -> Result<(*mut raw::metask_agentcore_session, RunJournal), KernelError> {
-        let cfg = &self.config;
-        let journal = RunJournal::for_session(self.is_unbound(), saved.is_some());
-        let workspace = cfg.workspace_root.display().to_string();
-        let selected = cfg.selected();
-        let tool_views: Vec<_> = selected.iter().map(|t| view(t)).collect();
-        let mode =
-            sys::permission_mode_code(crate::app::reports::canonical_mode(&cfg.permission_mode))
-                .ok_or(KernelError {
-                    status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
-                    detail: format!("unknown permission mode {}", cfg.permission_mode),
-                })?;
-        let key = match &cfg.route {
-            Some(route) => route.key.expose(),
-            None if cfg.api_key.is_empty() => UNBOUND_KEY,
-            None => cfg.api_key.expose(),
-        };
-        let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
-        host.struct_size = size_of::<raw::metask_agentcore_session_host_config_v1>() as u32;
-        host.provider_kind_code = cfg
-            .route
-            .as_ref()
-            .map_or(cfg.provider.code(), |r| r.provider_kind_code());
-        host.protocol_kind_code = cfg.route.as_ref().map_or(0, |r| r.protocol_kind_code());
-        host.permission_mode_code = mode;
-        host.shell_policy_code = cfg.shell.code();
-        host.api_key = view(key);
-        host.base_url = view(session_base_url(
-            cfg.route.as_ref().map(|r| r.base_url.as_str()),
-            &cfg.base_url,
-        ));
-        host.workspace_root = view(&workspace);
-        let home = cfg.home_text();
-        host.workspace_home = view(&home);
-        host.run_journal_mode_code = match journal {
-            RunJournal::DurableWorkspace => raw::METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE,
-            RunJournal::Ephemeral => raw::METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL,
-        };
-        host.allowed_tools = if tool_views.is_empty() {
-            ptr::null()
-        } else {
-            tool_views.as_ptr()
-        };
-        host.allowed_tool_count = tool_views.len() as u64;
-        let rule_views = RuleViews::new(&cfg.permission_rules);
-        let rule_set = rule_views.set();
-        let has_rules = !cfg.permission_rules.allow.is_empty()
-            || !cfg.permission_rules.ask.is_empty()
-            || !cfg.permission_rules.deny.is_empty();
-        host.permission_rules = if has_rules { &rule_set } else { ptr::null() };
-        let mut create: raw::metask_agentcore_session_create_config_v1 =
-            unsafe { std::mem::zeroed() };
-        create.struct_size = size_of::<raw::metask_agentcore_session_create_config_v1>() as u32;
-        create.host = &host;
-        let model = match &cfg.route {
-            Some(route) => route.model.as_str(),
-            None if cfg.model.is_empty() => UNBOUND_MODEL,
-            None => cfg.model.as_str(),
-        };
-        create.model = view(model);
-        let fresh = fresh.filter(|_| journal.run_control());
-        create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
-        if create.persist_transcript == 1 {
-            sys::request_auto_title(&mut create);
-        }
-        create.saved_session_id = view(saved.unwrap_or(""));
-        create.new_session_id = view(fresh.unwrap_or(""));
-        create.run_control_flags = if journal.run_control() {
-            raw::METASK_AGENTCORE_RUN_CONTROL_ALL
-        } else {
-            0
-        };
-        let mut callbacks: raw::metask_agentcore_session_callbacks_v1 =
-            unsafe { std::mem::zeroed() };
-        callbacks.struct_size = size_of::<raw::metask_agentcore_session_callbacks_v1>() as u32;
-        callbacks.ctx = Arc::as_ptr(&self.bridge) as *mut c_void;
-        callbacks.on_event = Some(on_event);
-        callbacks.on_ui_request = Some(on_ui_request);
-        callbacks.release_response = Some(release_response);
-        callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
-        let initial_goal = match saved {
-            Some(id) if cfg.persist_transcript && journal.run_control() => {
-                self.load_goal_document(id)
-            }
-            _ => None,
-        };
-        let mut session = ptr::null_mut();
-        let mut diagnostic = self.api.owned_buffer();
-        let mut initialized = false;
-        if let Some(goal_json) = initial_goal
-            && let Some(init_fn) = self.api.session_control().initialize()
-        {
-            let mut initial: raw::metask_agentcore_session_initialize_config_v1 =
-                unsafe { std::mem::zeroed() };
-            initial.struct_size =
-                size_of::<raw::metask_agentcore_session_initialize_config_v1>() as u32;
-            initial.create_config = &create;
-            initial.initial_goal_json = view(&goal_json);
-            let mut report = self.api.owned_buffer();
-            let status = unsafe {
-                init_fn(
-                    self.runtime.raw,
-                    &initial,
-                    &callbacks,
-                    &mut session,
-                    report.as_mut_ptr(),
-                    diagnostic.as_mut_ptr(),
-                )
-            };
-            if status == raw::METASK_AGENTCORE_STATUS_OK {
-                initialized = true;
-            } else if status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT {
-                let detail = buffer_text(&diagnostic);
-                crate::term::console_log::record(|| {
-                    format!("ignoring rejected goal.json during resume: {detail}")
-                });
-                diagnostic = self.api.owned_buffer();
-            } else {
-                check(status, &diagnostic)?;
-            }
-        }
-        if !initialized {
-            let create_fn = self.api.session().create().ok_or(KernelError {
-                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-                detail: "session create slot missing".into(),
-            })?;
-            let status = unsafe {
-                create_fn(
-                    self.runtime.raw,
-                    &create,
-                    &callbacks,
-                    &mut session,
-                    diagnostic.as_mut_ptr(),
-                )
-            };
-            check(status, &diagnostic)?;
-        }
-        Ok((session, journal))
+        self.opener().create(saved, fresh, SyncGate::Open)
     }
 
     fn note_abandoned(&self) {
@@ -1719,6 +1641,7 @@ impl RealKernel {
         if self.session.is_null() {
             return Ok(());
         }
+        self.join_session_job();
         let mut diagnostic = self.api.owned_buffer();
         let Some(destroy) = self.api.session().destroy() else {
             return Err(Self::missing("session destroy"));
@@ -1754,10 +1677,11 @@ impl RealKernel {
     fn replace_with_prepared(
         &mut self,
         fresh: *mut raw::metask_agentcore_session,
+        prepare: impl FnOnce(&mut Self) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         let hooks = self.hooks.clone();
         let previous = std::mem::replace(&mut self.session, fresh);
-        let prepared = self.prepare_session();
+        let prepared = prepare(self);
         self.session = previous;
         let replaced = match prepared {
             Ok(()) => self.replace_session(fresh),
@@ -1768,8 +1692,77 @@ impl RealKernel {
         };
         if replaced.is_err() {
             self.hooks = hooks;
+        } else if hooks.is_none() {
+            self.warn_of_hook_problems();
         }
         replaced
+    }
+
+    fn prepare_opened(
+        &mut self,
+        opened_with: Option<crate::route::Route>,
+    ) -> Result<(), KernelError> {
+        self.send_permission_mode(&self.config.permission_mode)?;
+        self.send_permission_rules(&self.config.permission_rules)?;
+        if self.config.route.is_none()
+            && let Some(route) = opened_with
+        {
+            self.clear_route(route)?;
+        }
+        self.prepare_session()
+    }
+
+    fn clear_route(&mut self, mut route: crate::route::Route) -> Result<(), KernelError> {
+        route.base_url = UNBOUND_BASE_URL.to_string();
+        route.key = crate::route::Secret::new(UNBOUND_KEY);
+        route.effort = None;
+        self.config.route = Some(route);
+        let cleared = self.apply_route();
+        self.config.route = None;
+        cleared
+    }
+
+    fn send_permission_mode(&self, mode: &str) -> Result<(), KernelError> {
+        let mode = crate::app::reports::canonical_mode(mode);
+        let code = sys::permission_mode_code(mode).ok_or_else(|| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail: format!("unknown permission mode {mode}"),
+        })?;
+        let call = self
+            .api
+            .session_control()
+            .update_permission_mode()
+            .ok_or_else(|| Self::missing("update_permission_mode"))?;
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, code, error.as_mut_ptr()) };
+        check(status, &error)
+    }
+
+    fn send_permission_rules(&self, rules: &super::PermissionRules) -> Result<(), KernelError> {
+        let call = self
+            .api
+            .session_control()
+            .update_permission_rules()
+            .ok_or_else(|| Self::missing("update_permission_rules"))?;
+        let views = RuleViews::new(rules);
+        let set = views.set();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, &set, error.as_mut_ptr()) };
+        check(status, &error)
+    }
+
+    fn entered(&mut self, journal: RunJournal, id: &str) {
+        self.journal = journal;
+        self.reopen = Reopen::for_journal(journal);
+        self.note_abandoned();
+        self.persisted = true;
+        self.goal_cleared = false;
+        self.config.resume_session_id = Some(id.to_string());
+        if let Ok(mut slot) = self.bridge.session_id.lock() {
+            *slot = Some(id.to_string());
+        }
+        self.rebind_skills();
+        self.hold_anchor();
     }
 
     fn forget_preset(&mut self) {
@@ -1908,8 +1901,10 @@ impl RealKernel {
         self.renew_metask_sign_in();
         self.settle_once();
         self.send_notices();
+        self.join_session_job();
         self.join_worker();
         self.finish_compaction();
+        self.session_changes();
         let mcp_describe = self
             .follow_mcp()
             .then(|| self.api.mcp().describe())
@@ -2307,13 +2302,8 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.cancel_running_agents();
-        if let Some(mut route) = self.config.route.take() {
-            route.base_url = UNBOUND_BASE_URL.to_string();
-            route.key = crate::route::Secret::new(UNBOUND_KEY);
-            route.effort = None;
-            self.config.route = Some(route);
-            let _ = self.apply_route();
-            self.config.route = None;
+        if let Some(route) = self.config.route.take() {
+            let _ = self.clear_route(route);
         }
         self.config.api_key = crate::route::Secret::default();
         self.config.base_url.clear();
@@ -2566,12 +2556,13 @@ impl Kernel for RealKernel {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
+        self.join_session_job();
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
-        self.persist_current_goal();
+        self.save_goal_before_leaving();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
-        self.replace_with_prepared(fresh)
+        self.replace_with_prepared(fresh, Self::prepare_session)
             .map_err(|e| e.to_string())?;
         self.journal = journal;
         self.reopen = Reopen::for_journal(journal);
@@ -2583,6 +2574,7 @@ impl Kernel for RealKernel {
         self.goal_cleared = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
+        self.new_session_opened();
         Ok(())
     }
 
@@ -2608,6 +2600,97 @@ impl Kernel for RealKernel {
 
     fn state_root(&self) -> Option<PathBuf> {
         Some(self.config.state_dir.clone())
+    }
+
+    fn sharing(&self) -> bool {
+        self.shares()
+    }
+
+    fn begin_sharing(&mut self) -> bool {
+        self.begin()
+    }
+
+    fn startup_target(&self) -> Option<super::OpenTarget> {
+        self.deferred()
+    }
+
+    fn open_startup_target(&mut self) -> Result<(), String> {
+        self.open_deferred()
+    }
+
+    fn probe_sessions(&mut self, ids: &[String]) -> Result<Vec<super::share::Probe>, String> {
+        self.probe(ids)
+    }
+
+    fn request_handoff(&mut self, session_id: &str) -> super::share::HandoffAnswer {
+        self.ask_for(session_id)
+    }
+
+    fn cancel_handoff(
+        &mut self,
+        session_id: &str,
+        request: &super::share::RequestId,
+    ) -> Result<(), String> {
+        self.withdraw(session_id, request)
+    }
+
+    fn poll_handoff(
+        &mut self,
+        host_wakeups: u32,
+    ) -> Result<Option<super::share::SeenRequest>, String> {
+        self.poll_requests(host_wakeups)
+    }
+
+    fn decline_handoff(
+        &mut self,
+        request: &super::share::RequestId,
+        reason: super::share::HostReason,
+    ) -> Result<(), String> {
+        self.decline(request, reason)
+    }
+
+    fn abort_yield(&mut self) -> Result<(), String> {
+        self.stay()
+    }
+
+    fn start_job(
+        &mut self,
+        id: super::share::JobId,
+        job: &super::share::Job,
+    ) -> Result<(), String> {
+        self.begin_job(id, job)
+    }
+
+    fn fork_progress(&mut self, job: super::share::JobId) -> Option<super::share::ForkProgress> {
+        self.copy_progress(job)
+    }
+
+    fn adopt_opened(&mut self, job: super::share::JobId) -> Result<(), String> {
+        self.adopt(job)
+    }
+
+    fn discard_opened(&mut self, job: super::share::JobId) {
+        self.discard(job);
+    }
+
+    fn release_session(&mut self, view: &str) -> Result<(), String> {
+        self.release_to(view)
+    }
+
+    fn settle_for_exit(
+        &mut self,
+        limit: std::time::Duration,
+        stop: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> super::share::Exit {
+        self.settle(limit, stop)
+    }
+
+    fn goal_anchor(&mut self) -> Option<super::share::ContentId> {
+        self.stored_anchor()
+    }
+
+    fn store_goal_anchor(&mut self, content_id: Option<&super::share::ContentId>) {
+        self.anchor_goal(content_id);
     }
 
     fn sessions_root(&self) -> Option<PathBuf> {
@@ -2900,22 +2983,9 @@ impl Kernel for RealKernel {
         let jobs: serde_json::Value = serde_json::from_str(&self.json_call(list, "{}")?)
             .map_err(|_| "InvalidResponse".to_string())?;
         let mut killed = 0;
-        for kind in ["shell", "agent"] {
-            for job in jobs[kind].as_array().into_iter().flatten() {
-                if job["status"].as_str() != Some("running") {
-                    continue;
-                }
-                let Some(id) = job["id"]
-                    .as_str()
-                    .map(str::to_string)
-                    .or_else(|| job["id"].as_u64().map(|n| n.to_string()))
-                else {
-                    continue;
-                };
-                let request = serde_json::json!({"kind": kind, "id": id}).to_string();
-                if self.json_call(cancel, &request).is_ok() {
-                    killed += 1;
-                }
+        for request in running_jobs(&jobs) {
+            if self.json_call(cancel, &request.to_string()).is_ok() {
+                killed += 1;
             }
         }
         Ok(killed)
@@ -2935,32 +3005,15 @@ impl Kernel for RealKernel {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
-        let call = self
-            .api
-            .session_control()
-            .update_permission_rules()
-            .ok_or_else(|| "update_permission_rules slot missing".to_string())?;
-        let views = RuleViews::new(rules);
-        let set = views.set();
-        let mut error = self.api.owned_buffer();
-        let status = unsafe { call(self.session, &set, error.as_mut_ptr()) };
-        check(status, &error).map_err(|e| e.to_string())?;
+        self.send_permission_rules(rules)
+            .map_err(|e| e.to_string())?;
         self.config.permission_rules = rules.clone();
         Ok(())
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
         let mode = crate::app::reports::canonical_mode(mode);
-        let code = sys::permission_mode_code(mode)
-            .ok_or_else(|| format!("unknown permission mode {mode}"))?;
-        let call = self
-            .api
-            .session_control()
-            .update_permission_mode()
-            .ok_or_else(|| "update_permission_mode slot missing".to_string())?;
-        let mut error = self.api.owned_buffer();
-        let status = unsafe { call(self.session, code, error.as_mut_ptr()) };
-        check(status, &error).map_err(|e| e.to_string())?;
+        self.send_permission_mode(mode).map_err(|e| e.to_string())?;
         self.config.permission_mode = mode.to_string();
         Ok(())
     }
@@ -2969,6 +3022,7 @@ impl Kernel for RealKernel {
         if self.is_running() {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
+        self.join_session_job();
         let call = self
             .api
             .session()
@@ -3043,6 +3097,7 @@ impl ReopenSteps for RealKernel {
         }
         self.persisted = false;
         self.goal_cleared = false;
+        self.new_session_opened();
         Ok(())
     }
 
@@ -3056,6 +3111,11 @@ impl ReopenSteps for RealKernel {
 
 impl Drop for RealKernel {
     fn drop(&mut self) {
+        if self.abandoned() {
+            self.runtime.leak = true;
+            std::mem::forget(self.bridge.clone());
+            return;
+        }
         self.release_login();
         self.stop_compaction();
         let _ = self.abort_run();
@@ -3079,6 +3139,10 @@ impl Drop for RealKernel {
         }
         self.persist_current_goal();
         let _ = self.destroy_session();
+        if !self.end_jobs() {
+            self.runtime.leak = true;
+            std::mem::forget(self.bridge.clone());
+        }
     }
 }
 
@@ -3377,9 +3441,7 @@ impl RealKernel {
                 session_id,
                 custom_title,
             } => {
-                let is_active =
-                    self.persisted && self.session_id().as_deref() == Some(session_id.as_str());
-                if is_active {
+                if self.owns(session_id) {
                     let call = sys::session_control_rename(self.api.session_control())
                         .ok_or_else(|| Self::unsupported("renaming the open session"))?;
                     let request = serde_json::json!({
@@ -3403,21 +3465,18 @@ impl RealKernel {
                 if self.session_id().as_deref() == Some(id.as_str()) && self.persisted {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
+                self.join_session_job();
                 self.join_interview();
                 self.stop_compaction();
-                self.persist_current_goal();
-                let (fresh, journal) = self.create_session(Some(id), None)?;
-                self.replace_with_prepared(fresh)?;
-                self.journal = journal;
-                self.reopen = Reopen::for_journal(journal);
-                self.note_abandoned();
-                self.persisted = true;
-                self.goal_cleared = false;
-                self.config.resume_session_id = Some(id.clone());
-                if let Ok(mut slot) = self.bridge.session_id.lock() {
-                    *slot = Some(id.clone());
-                }
-                self.rebind_skills();
+                self.save_goal_before_leaving();
+                let created = self.create_session(Some(id), None);
+                let (fresh, journal) = match created {
+                    Ok(created) => created,
+                    Err(err) => return Err(self.explain_refusal(id, err)),
+                };
+                self.replace_with_prepared(fresh, Self::prepare_session)?;
+                self.entered(journal, id);
+                self.offer_session();
                 Ok(Reply::Messages(self.read_session(id)))
             }
             Call::Goal(goal) => self.goal(goal),
@@ -3970,6 +4029,7 @@ impl RealKernel {
                 detail: status_name(raw::METASK_AGENTCORE_STATUS_BUSY),
             });
         }
+        self.join_session_job();
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
@@ -3986,6 +4046,7 @@ impl RealKernel {
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|value| value["conversation"]["message_count"].as_u64())
             .unwrap_or(0);
+        self.session_changes();
         let compact_id = self.next_run;
         self.next_run += 1;
         self.running.store(true, Ordering::SeqCst);
@@ -4076,6 +4137,7 @@ impl RealKernel {
     fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {
         use super::GoalAction;
         use super::GoalCall;
+        self.join_session_job();
         let api = self.api.goal();
         let mut error = self.api.owned_buffer();
         match goal {
@@ -4133,35 +4195,282 @@ impl RealKernel {
         check(status, &error)?;
         let json = buffer_text(&out);
         if !matches!(goal, GoalCall::Get) {
-            self.sync_goal_file(&json);
+            let saved = self.sync_goal_file(&json);
+            if saved.is_ok() {
+                self.session_changes();
+            }
+            match saved {
+                Ok(true) => self.anchor_goal(None),
+                Ok(false) => {}
+                Err(why) if self.shares() => {
+                    return Ok(super::Reply::GoalUnsaved { json, why });
+                }
+                Err(why) => crate::term::console_log::record(|| {
+                    format!("the goal could not be saved: {why}")
+                }),
+            }
         }
         Ok(super::Reply::Json(json))
     }
 
-    fn project_directory(&self) -> Option<PathBuf> {
-        let call = self.api.transcript().list_sessions()?;
-        let request =
-            serde_json::json!({ "cwd": self.config.workspace_root.display().to_string() });
-        let json = self.runtime_json(call, &request.to_string()).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
-        value["project_dir"]
-            .as_str()
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from)
+    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
+        goal_file(&self.library(), id)
     }
 
-    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
-        if !valid_session_id(id) {
-            return None;
+    fn sync_goal_file(&mut self, document_json: &str) -> Result<bool, String> {
+        if self.session.is_null()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return Ok(false);
         }
-        Some(self.project_directory()?.join(id).join("goal.json"))
+        let Some(id) = resolve_session_id(self.api, self.session, &self.bridge) else {
+            return Ok(false);
+        };
+        let Some(project_dir) = self.library().project_directory() else {
+            return Ok(false);
+        };
+        let saved = write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
+        self.goal_saved(saved.is_ok());
+        saved.map_err(|e| e.to_string())
+    }
+
+    fn save_current_goal(&mut self) -> Result<(), String> {
+        if self.session.is_null()
+            || self.holds_anchor()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return Ok(());
+        }
+        let Some(get_fn) = self.api.goal().get() else {
+            return Ok(());
+        };
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        if status != raw::METASK_AGENTCORE_STATUS_OK {
+            return Ok(());
+        }
+        if self.sync_goal_file(&buffer_text(&out))? {
+            self.anchor_goal(None);
+        }
+        Ok(())
+    }
+
+    fn persist_current_goal(&mut self) {
+        if let Err(why) = self.save_current_goal() {
+            crate::term::console_log::record(|| format!("the goal could not be saved: {why}"));
+        }
+    }
+
+    fn save_goal_before_leaving(&mut self) {
+        if let Err(why) = self.save_current_goal() {
+            (self.bridge.sink)(KernelMsg::Warning(crate::app::share_text::goal_unsaved(
+                &why,
+            )));
+        }
+    }
+}
+
+fn running_jobs(jobs: &serde_json::Value) -> Vec<serde_json::Value> {
+    ["shell", "agent"]
+        .into_iter()
+        .flat_map(|kind| {
+            jobs[kind]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|job| job["status"].as_str() == Some("running"))
+                .filter_map(|job| {
+                    job["id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| job["id"].as_u64().map(|n| n.to_string()))
+                })
+                .map(move |id| serde_json::json!({ "kind": kind, "id": id }))
+        })
+        .collect()
+}
+
+fn goal_file(library: &sharing::Library, id: &str) -> Option<PathBuf> {
+    if !valid_session_id(id) {
+        return None;
+    }
+    Some(library.project_directory()?.join(id).join("goal.json"))
+}
+
+struct Opener {
+    library: sharing::Library,
+    config: RealConfig,
+    bridge: Arc<Bridge>,
+    unbound: bool,
+}
+
+impl Opener {
+    fn create(
+        &self,
+        saved: Option<&str>,
+        fresh: Option<&str>,
+        gate: SyncGate,
+    ) -> Result<(*mut raw::metask_agentcore_session, RunJournal), KernelError> {
+        let cfg = &self.config;
+        let api = self.library.api.0;
+        let journal = RunJournal::for_session(self.unbound, saved.is_some());
+        let workspace = cfg.workspace_root.display().to_string();
+        let selected = cfg.selected();
+        let tool_views: Vec<_> = selected.iter().map(|t| view(t)).collect();
+        let mode =
+            sys::permission_mode_code(crate::app::reports::canonical_mode(&cfg.permission_mode))
+                .ok_or(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                    detail: format!("unknown permission mode {}", cfg.permission_mode),
+                })?;
+        let key = match &cfg.route {
+            Some(route) => route.key.expose(),
+            None if cfg.api_key.is_empty() => UNBOUND_KEY,
+            None => cfg.api_key.expose(),
+        };
+        let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
+        host.struct_size = size_of::<raw::metask_agentcore_session_host_config_v1>() as u32;
+        host.provider_kind_code = cfg
+            .route
+            .as_ref()
+            .map_or(cfg.provider.code(), |r| r.provider_kind_code());
+        host.protocol_kind_code = cfg.route.as_ref().map_or(0, |r| r.protocol_kind_code());
+        host.permission_mode_code = mode;
+        host.shell_policy_code = cfg.shell.code();
+        host.api_key = view(key);
+        host.base_url = view(session_base_url(
+            cfg.route.as_ref().map(|r| r.base_url.as_str()),
+            &cfg.base_url,
+        ));
+        host.workspace_root = view(&workspace);
+        let home = cfg.home_text();
+        host.workspace_home = view(&home);
+        host.run_journal_mode_code = match journal {
+            RunJournal::DurableWorkspace => raw::METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE,
+            RunJournal::Ephemeral => raw::METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL,
+        };
+        host.allowed_tools = if tool_views.is_empty() {
+            ptr::null()
+        } else {
+            tool_views.as_ptr()
+        };
+        host.allowed_tool_count = tool_views.len() as u64;
+        let rule_views = RuleViews::new(&cfg.permission_rules);
+        let rule_set = rule_views.set();
+        let has_rules = !cfg.permission_rules.allow.is_empty()
+            || !cfg.permission_rules.ask.is_empty()
+            || !cfg.permission_rules.deny.is_empty();
+        host.permission_rules = if has_rules { &rule_set } else { ptr::null() };
+        let mut create: raw::metask_agentcore_session_create_config_v1 =
+            unsafe { std::mem::zeroed() };
+        create.struct_size = size_of::<raw::metask_agentcore_session_create_config_v1>() as u32;
+        create.host = &host;
+        let model = match &cfg.route {
+            Some(route) => route.model.as_str(),
+            None if cfg.model.is_empty() => UNBOUND_MODEL,
+            None => cfg.model.as_str(),
+        };
+        create.model = view(model);
+        let fresh = fresh.filter(|_| journal.run_control());
+        create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
+        if create.persist_transcript == 1 {
+            sys::request_auto_title(&mut create);
+        }
+        if gate == SyncGate::Shut && !sys::shut_sync_gate(&mut create) {
+            return Err(RealKernel::unsupported("opening a shared session"));
+        }
+        create.saved_session_id = view(saved.unwrap_or(""));
+        create.new_session_id = view(fresh.unwrap_or(""));
+        create.run_control_flags = if journal.run_control() {
+            raw::METASK_AGENTCORE_RUN_CONTROL_ALL
+        } else {
+            0
+        };
+        let mut callbacks: raw::metask_agentcore_session_callbacks_v1 =
+            unsafe { std::mem::zeroed() };
+        callbacks.struct_size = size_of::<raw::metask_agentcore_session_callbacks_v1>() as u32;
+        callbacks.ctx = Arc::as_ptr(&self.bridge) as *mut c_void;
+        callbacks.on_event = Some(on_event);
+        callbacks.on_ui_request = Some(on_ui_request);
+        callbacks.release_response = Some(release_response);
+        callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let initial_goal = match saved {
+            Some(id) if cfg.persist_transcript && journal.run_control() => {
+                self.load_goal_document(id)
+            }
+            _ => None,
+        };
+        let mut session = ptr::null_mut();
+        let mut diagnostic = api.owned_buffer();
+        let mut initialized = false;
+        if let Some(goal_json) = initial_goal
+            && let Some(init_fn) = api.session_control().initialize()
+        {
+            let mut initial: raw::metask_agentcore_session_initialize_config_v1 =
+                unsafe { std::mem::zeroed() };
+            initial.struct_size =
+                size_of::<raw::metask_agentcore_session_initialize_config_v1>() as u32;
+            initial.create_config = &create;
+            initial.initial_goal_json = view(&goal_json);
+            let mut report = api.owned_buffer();
+            let status = unsafe {
+                init_fn(
+                    self.library.runtime.0,
+                    &initial,
+                    &callbacks,
+                    &mut session,
+                    report.as_mut_ptr(),
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            if status == raw::METASK_AGENTCORE_STATUS_OK {
+                initialized = true;
+            } else if status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT {
+                let detail = buffer_text(&diagnostic);
+                crate::term::console_log::record(|| {
+                    format!("ignoring rejected goal.json during resume: {detail}")
+                });
+                diagnostic = api.owned_buffer();
+            } else {
+                check(status, &diagnostic)?;
+            }
+        }
+        if !initialized {
+            let create_fn = api.session().create().ok_or(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "session create slot missing".into(),
+            })?;
+            let status = unsafe {
+                create_fn(
+                    self.library.runtime.0,
+                    &create,
+                    &callbacks,
+                    &mut session,
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            check(status, &diagnostic)?;
+        }
+        Ok((session, journal))
     }
 
     fn load_goal_document(&self, id: &str) -> Option<String> {
         use std::io::Read;
-        let path = self.goal_file_path(id)?;
-        let file = match std::fs::File::open(&path) {
-            Ok(file) => file,
+        let path = goal_file(&self.library, id)?;
+        let read = crate::route::config_store::patiently(|| {
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)?
+                .take(MAX_GOAL_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let bytes = match read {
+            Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
                 crate::term::console_log::record(|| {
@@ -4170,25 +4479,6 @@ impl RealKernel {
                 return None;
             }
         };
-        if let Ok(meta) = file.metadata()
-            && meta.len() > MAX_GOAL_FILE_BYTES
-        {
-            crate::term::console_log::record(|| {
-                format!(
-                    "ignoring oversized goal.json ({} bytes) at {}",
-                    meta.len(),
-                    path.display()
-                )
-            });
-            return None;
-        }
-        let mut bytes = Vec::new();
-        if let Err(err) = file.take(MAX_GOAL_FILE_BYTES + 1).read_to_end(&mut bytes) {
-            crate::term::console_log::record(|| {
-                format!("ignoring unreadable goal.json at {}: {err}", path.display())
-            });
-            return None;
-        }
         if bytes.len() as u64 > MAX_GOAL_FILE_BYTES {
             crate::term::console_log::record(|| {
                 format!("ignoring oversized goal.json at {}", path.display())
@@ -4217,42 +4507,6 @@ impl RealKernel {
             }
         };
         Some(serde_json::json!({ "goal": value }).to_string())
-    }
-
-    fn sync_goal_file(&self, document_json: &str) {
-        if self.session.is_null()
-            || !self.persisted
-            || !self.config.persist_transcript
-            || !self.journal.run_control()
-        {
-            return;
-        }
-        let Some(id) = resolve_session_id(self.api, self.session, &self.bridge) else {
-            return;
-        };
-        let Some(project_dir) = self.project_directory() else {
-            return;
-        };
-        write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
-    }
-
-    fn persist_current_goal(&self) {
-        if self.session.is_null()
-            || !self.persisted
-            || !self.config.persist_transcript
-            || !self.journal.run_control()
-        {
-            return;
-        }
-        let Some(get_fn) = self.api.goal().get() else {
-            return;
-        };
-        let mut out = self.api.owned_buffer();
-        let mut error = self.api.owned_buffer();
-        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
-        if status == raw::METASK_AGENTCORE_STATUS_OK {
-            self.sync_goal_file(&buffer_text(&out));
-        }
     }
 }
 
@@ -4284,28 +4538,35 @@ fn resolve_session_id(
     Some(id.to_string())
 }
 
-fn write_goal_document(project_dir: &Path, id: &str, document_json: &str, allow_unlink: bool) {
+fn write_goal_document(
+    project_dir: &Path,
+    id: &str,
+    document_json: &str,
+    allow_unlink: bool,
+) -> std::io::Result<bool> {
     if !valid_session_id(id) {
-        return;
+        return Ok(false);
     }
     let path = project_dir.join(id).join("goal.json");
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(document_json) else {
-        return;
-    };
+    let doc =
+        serde_json::from_str::<serde_json::Value>(document_json).map_err(std::io::Error::other)?;
     match doc.get("goal") {
         Some(goal) if goal.is_object() => {
             if !path.parent().is_some_and(Path::is_dir) {
-                return;
+                return Ok(false);
             }
-            if let Ok(mut encoded) = serde_json::to_string(goal) {
-                encoded.push('\n');
-                let _ = write_private_file(&path, encoded.as_bytes());
-            }
+            let mut encoded = serde_json::to_string(goal).map_err(std::io::Error::other)?;
+            encoded.push('\n');
+            write_private_file(&path, encoded.as_bytes())?;
+            Ok(true)
         }
         Some(serde_json::Value::Null) if allow_unlink => {
-            let _ = std::fs::remove_file(&path);
+            match crate::route::config_store::patiently(|| std::fs::remove_file(&path)) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+                _ => Ok(false),
+            }
         }
-        _ => {}
+        _ => Ok(false),
     }
 }
 
@@ -4333,7 +4594,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        crate::route::config_store::rename_patiently(&tmp, path)
     })();
     if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);

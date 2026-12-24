@@ -3672,6 +3672,42 @@ test "L2 session_migrate: copy-on-write clones keep the verified bytes, owner-on
     }
 }
 
+test "L2 session_migrate: a moved session keeps its goal and the anchor beside it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/goal");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const goal = "{\"objective\":\"ship it\",\"status\":\"active\"}\n";
+    const anchor = "none\n";
+    try testWriteFile(allocator, src_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"goal\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n");
+    try testWriteFile(allocator, src_dir, "goal.json", goal);
+    try testWriteFile(allocator, src_dir, "goal.anchor", anchor);
+
+    var moved = try migrate(allocator, old_root, new_root, .{});
+    defer moved.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), moved.migrated.len);
+    const dst_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(dst_dir);
+    for ([_][2][]const u8{ .{ "goal.json", goal }, .{ "goal.anchor", anchor } }) |file| {
+        const got = try testReadFile(allocator, dst_dir, file[0]);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(file[1], got);
+    }
+    try std.testing.expect(isSkippedSessionEntry(0, session_lock.FILE_NAME));
+    try std.testing.expect(!isSkippedSessionEntry(0, "goal.anchor"));
+}
+
 test "L2 session_migrate: refresh and heal create and hold the target session.lock and the transcript writer lock while they replace target files" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
