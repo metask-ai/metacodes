@@ -424,8 +424,12 @@ refuses this assignment gets a spawn error before the command runs.
 
 ## Sandbox Bash commands
 
-The `sandbox` section of `.claude/settings.json` (in the project or in `~`)
-confines the commands Bash, Monitor and skill `!` lines run:
+In `metacodes -p`, the `sandbox` section of `.claude/settings.json` (in the
+project or in `~`) confines the commands Bash, Monitor and skill `!` lines run.
+The interactive interface and `metacodes serve` do not use a sandbox: commands
+run without one there, whatever this section says. Both say so once when they
+start with a sandbox turned on in the settings, and `/status` shows it. An
+AgentCore host chooses a sandboxed shell for a Session itself.
 
 ```json
 {

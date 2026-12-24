@@ -57,6 +57,7 @@ pub struct LaunchHandoff {
     pub newline: Option<Newline>,
     pub recovered: Option<String>,
     pub sessions_root: Option<String>,
+    pub sandbox_unused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +579,11 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     config.bypass_disabled = places.bypass_disabled();
     config.auto_disabled = places.auto_disabled();
     config.startup_notices = startup.notices;
+    if handoff.sandbox_unused {
+        config
+            .startup_notices
+            .push(crate::app::startup::SANDBOX_UNUSED.to_string());
+    }
     let interactive_tty = crate::app::lines::draws_tui(
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
         std::env::var("TERM").ok().as_deref(),

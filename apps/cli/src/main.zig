@@ -505,7 +505,7 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
     return 0;
 }
 
-fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, recovered_state: ?[:0]const u8, sessions_root: ?[]const u8) void {
+fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, recovered_state: ?[:0]const u8, sessions_root: ?[]const u8, sandbox_unused: bool) void {
     switch (configured_tui_mode) {
         .staticlib => {
             const environment = platform_paths.environment(allocator) catch platform_term.exitProcess(2);
@@ -529,6 +529,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
                 newline_state.text(),
                 if (recovered_state) |text| text else null,
                 sessions_root,
+                sandbox_unused,
             ) catch platform_term.exitProcess(2);
             platform_term.restoreConsoleCp();
             const code = entry(&opts);
@@ -549,6 +550,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
             const newline_state = offerTerminalSetup(init, allocator, state_root);
             if (recovered_state) |text| platform_paths.setEnv(state_recovery.notice_env, text.ptr);
             platform_paths.setEnvUtf8(tui_handoff.sessions_root_env_name, sessions_root) catch platform_paths.unsetEnv(tui_handoff.sessions_root_env_name);
+            if (sandbox_unused) platform_paths.setEnv(tui_handoff.sandbox_env_name, "1") else platform_paths.unsetEnv(tui_handoff.sandbox_env_name);
             tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
         },
     }

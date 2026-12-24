@@ -1007,6 +1007,14 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
         "  Permissions: {}",
         crate::permission_mode::title(&mode)
     ));
+    if state
+        .info
+        .notices
+        .iter()
+        .any(|notice| notice == super::startup::SANDBOX_UNUSED)
+    {
+        out.plain("  Sandbox:     on in your settings, not used here; only metacodes -p uses it");
+    }
     out.plain(&format!(
         "  Skills:      {}",
         state.skill_count.unwrap_or(0)

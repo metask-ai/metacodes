@@ -1,0 +1,94 @@
+const std = @import("std");
+const config = @import("metacodes-internal").sandbox.config;
+const internal_path = @import("metacodes-internal").util.path;
+const paths = @import("metacodes-internal").platform.paths;
+const pfs = @import("metacodes-internal").platform.fs;
+
+pub const not_used_here = "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it.";
+
+pub const Places = struct {
+    flag: ?[]const u8 = null,
+    project_dir: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+
+    pub fn here(arena: std.mem.Allocator, flag: ?[]const u8) Places {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        return .{
+            .flag = flag,
+            .project_dir = if (pfs.getCwd(&buf)) |cwd| internal_path.findRepoRoot(arena, cwd) catch null else null,
+            .home = paths.homeDir(),
+        };
+    }
+};
+
+pub const Found = struct { settings: config.SandboxSettings, path: []u8 };
+
+pub fn turnedOn(allocator: std.mem.Allocator, places: Places) error{OutOfMemory}!?Found {
+    const named = [_]?[]u8{
+        if (places.flag) |path| try allocator.dupe(u8, path) else null,
+        if (places.project_dir) |dir| try std.fs.path.join(allocator, &.{ dir, ".claude/settings.json" }) else null,
+        if (places.home) |dir| try std.fs.path.join(allocator, &.{ dir, ".claude/settings.json" }) else null,
+    };
+    var kept: ?[]u8 = null;
+    defer for (named) |maybe| if (maybe) |path| {
+        if (kept == null or kept.?.ptr != path.ptr) allocator.free(path);
+    };
+    for (named) |maybe| {
+        const path = maybe orelse continue;
+        const text = read(allocator, path) catch continue;
+        defer allocator.free(text);
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch continue;
+        defer parsed.deinit();
+        var settings = config.parse(allocator, parsed.value) catch continue;
+        if (!settings.enabled) {
+            settings.deinit();
+            continue;
+        }
+        kept = path;
+        return .{ .settings = settings, .path = path };
+    }
+    return null;
+}
+
+pub fn isTurnedOn(allocator: std.mem.Allocator, places: Places) bool {
+    var found = (turnedOn(allocator, places) catch return false) orelse return false;
+    found.settings.deinit();
+    allocator.free(found.path);
+    return true;
+}
+
+fn read(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    const fd = try pfs.openZ(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    defer pfs.close(fd);
+    return @import("metacodes-internal").tools.common.readAllFromFd(fd, allocator);
+}
+
+test "the first settings file that turns the sandbox on counts, in the order -p reads them" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const places: Places = .{
+        .flag = try std.fs.path.join(arena, &.{ root, "flag.json" }),
+        .project_dir = try std.fs.path.join(arena, &.{ root, "project" }),
+        .home = try std.fs.path.join(arena, &.{ root, "home" }),
+    };
+    for ([_][]const u8{ "project/.claude", "home/.claude" }) |dir| try tmp.dir.createDirPath(testing.io, dir);
+    try testing.expect(!isTurnedOn(testing.allocator, places));
+    const on = "{\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}";
+    for ([_][]const u8{ "home/.claude/settings.json", "project/.claude/settings.json", "flag.json" }) |file| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = "{\"sandbox\":{\"enabled\":false}}" });
+        try testing.expectEqual(!std.mem.startsWith(u8, file, "home"), isTurnedOn(testing.allocator, places));
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = on });
+        var found = (try turnedOn(testing.allocator, places)).?;
+        defer testing.allocator.free(found.path);
+        defer found.settings.deinit();
+        try testing.expect(std.mem.endsWith(u8, found.path, file) and found.settings.fail_if_unavailable);
+    }
+}

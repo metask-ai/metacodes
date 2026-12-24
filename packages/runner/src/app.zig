@@ -6581,41 +6581,19 @@ pub const App = struct {
     /// 读 project/.claude/settings.json + ~/.claude/settings.json 的 sandbox 段,
     /// 取第一个 enabled 的(简化:不跨层合并 filesystem 数组,本期足够)。
     fn loadSandboxConfig(app: *App, home: ?[]const u8) !void {
-        const sb_config = @import("metacodes-internal").sandbox.config;
-        const candidates = [_]?[]const u8{
-            app.config.settings_path,
-            if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{r}) catch null) else null,
-            if (home) |h| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{h}) catch null) else null,
-        };
-        // 后两个是 allocPrint 的,用完 free
-        defer {
-            if (candidates[1]) |p| app.allocator.free(p);
-            if (candidates[2]) |p| app.allocator.free(p);
-        }
-
-        for (candidates) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            defer app.allocator.free(content);
-            var parsed = std.json.parseFromSlice(std.json.Value, app.allocator, content, .{}) catch continue;
-            defer parsed.deinit();
-            var sb = sb_config.parse(app.allocator, parsed.value) catch continue;
-            if (sb.enabled) {
-                app.sandbox_settings = sb;
-                // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
-                // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
-                app.permission_ctx.sandbox = app.sandboxPtr();
-                @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});
-                if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
-                    const consequence = if (sb.fail_if_unavailable)
-                        "failIfUnavailable refuses every Bash command"
-                    else
-                        "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
-                    @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ path, consequence });
-                }
-                return;
-            }
-            sb.deinit();
+        const found = (try @import("sandbox_settings.zig").turnedOn(app.allocator, .{ .flag = app.config.settings_path, .project_dir = app.project_dir, .home = home })) orelse return;
+        defer app.allocator.free(found.path);
+        app.sandbox_settings = found.settings;
+        // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
+        // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
+        app.permission_ctx.sandbox = app.sandboxPtr();
+        @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{found.path});
+        if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
+            const consequence = if (found.settings.fail_if_unavailable)
+                "failIfUnavailable refuses every Bash command"
+            else
+                "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
+            @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ found.path, consequence });
         }
     }
 
