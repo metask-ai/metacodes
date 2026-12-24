@@ -6097,6 +6097,9 @@ pub fn setTestEpilogueHook(hook: ?TestEpilogueHook) void {
     test_epilogue_hook = hook;
 }
 
+pub const TestCopyHook = session_copies.TestCopyHook;
+pub const setTestCopyHook = session_copies.setTestCopyHook;
+
 fn invokeTestEpilogueHook(run_id: u64) void {
     if (comptime builtin.is_test) {
         if (test_epilogue_hook) |hook| hook.runFn(hook.ctx, run_id);

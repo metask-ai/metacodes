@@ -1521,7 +1521,9 @@ computer, and only one of them can change it at a time. In `metacodes-tui`:
   once. When the terminal is closed or the process is told to end while a reply
   runs, the reply is stopped and saved first, for up to 60 s. A terminal that
   closes may say so twice; the second time changes nothing. SIGTERM makes a
-  process that is already leaving end at once. Windows ends a
+  process that is already leaving end at once. Only when the first of them was a
+  SIGHUP does a SIGTERM within 200 ms after it count as the same closing and
+  change nothing. Windows ends a
   process soon after its console window is closed, so there it is 3 s. When the
   time runs out, background commands are told to stop and stderr says `Warning:
   this turn may not have been saved in the session.` On macOS and Linux a

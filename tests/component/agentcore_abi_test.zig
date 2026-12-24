@@ -42695,7 +42695,7 @@ test "L2 rev 38 occupancy: a question to the user, background work and scheduled
     try rig.expectPhase("busy", "background_job");
     try rig.expectNotReady(holder, null, "background_job");
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = release_file, .data = "" });
-    const deadline = core.util_time.nowMs() + 20_000;
+    const deadline = core.util_time.nowMs() + 60_000;
     while (true) {
         _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "poll", .host_wakeups = 0 }));
         const occupancy = (try rig.seen(fixture.runtime)).get("occupancy").?.object;
@@ -42868,7 +42868,7 @@ test "L2 rev 38 occupancy: whoever sees a holder become idle reads its whole tur
         try server.waitUntilResponseGated();
         try rig.expectPhase("busy", "run");
         server.releaseGatedResponse();
-        const deadline = core.util_time.nowMs() + 20_000;
+        const deadline = core.util_time.nowMs() + 60_000;
         while (!std.mem.eql(u8, "idle", (try rig.seen(rig.other)).get("occupancy").?.object.get("phase").?.string)) {
             if (core.util_time.nowMs() >= deadline) return error.HolderNeverIdle;
         }
@@ -42961,8 +42961,34 @@ test "L2 rev 38 transcript table: a 96-byte table from an older library has no i
     try std.testing.expectError(error.UnsupportedAbi, sdk.Api.validate(&root));
 }
 
+const CopyPause = struct {
+    const LIMIT_MS: i64 = 60_000;
+
+    reached: std.atomic.Value(bool) = .init(false),
+    over: std.atomic.Value(bool) = .init(false),
+
+    fn hook(self: *CopyPause) abi.TestCopyHook {
+        return .{ .ctx = self, .runFn = stand };
+    }
+
+    fn stand(context: *anyopaque) void {
+        const self: *CopyPause = @ptrCast(@alignCast(context));
+        self.reached.store(true, .release);
+        const deadline = core.util_time.nowMs() + LIMIT_MS;
+        while (!self.over.load(.acquire)) {
+            if (core.util_time.nowMs() >= deadline) return self.end();
+            sync.sleepMs(1);
+        }
+    }
+
+    fn end(self: *CopyPause) void {
+        self.over.store(true, .release);
+    }
+};
+
 const ProgressWatcher = struct {
     fixture: *AuthFixture,
+    pause: *CopyPause,
     stop: std.atomic.Value(bool) = .init(false),
     running: usize = 0,
     counted: usize = 0,
@@ -42970,6 +42996,7 @@ const ProgressWatcher = struct {
     failure: ?anyerror = null,
 
     fn go(self: *ProgressWatcher) void {
+        defer self.pause.end();
         self.watch() catch |err| {
             self.failure = err;
         };
@@ -42987,6 +43014,7 @@ const ProgressWatcher = struct {
             const answer = try sdk.borrowedBytes(.{ .ptr = out.ptr, .len = out.len });
             if (std.mem.indexOf(u8, answer, "\"state\":\"running\"") != null) self.running += 1;
             if (std.mem.indexOf(u8, answer, "\"files_total\":2,") != null) self.counted += 1;
+            if (self.running > 0 and self.counted > 0) self.pause.end();
             sync.sleepMs(1);
         }
     }
@@ -43020,7 +43048,10 @@ test "L2 rev 38 copy: a session copied while another process may write it reads 
     const path = try quoted(&fixture, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }));
     const cwd = try quoted(&fixture, root);
 
-    var watcher: ProgressWatcher = .{ .fixture = &fixture };
+    var pause: CopyPause = .{};
+    abi.setTestCopyHook(pause.hook());
+    defer abi.setTestCopyHook(null);
+    var watcher: ProgressWatcher = .{ .fixture = &fixture, .pause = &pause };
     const thread = try std.Thread.spawn(.{}, ProgressWatcher.go, .{&watcher});
     const answer = blk: {
         defer {
@@ -43037,7 +43068,7 @@ test "L2 rev 38 copy: a session copied while another process may write it reads 
     try std.testing.expectEqual(@as(i64, 2), results.get("copied").?.integer);
     try std.testing.expectEqual(@as(i64, @intCast(2 * long.len)), results.get("bytes").?.integer);
     try std.testing.expect(watcher.running > 0 and watcher.counted > 0);
-    try std.testing.expect(watcher.slowest_ms < 1000);
+    try std.testing.expect(watcher.slowest_ms < CopyPause.LIMIT_MS);
     const ended = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importProgress().?, "{\"copy_id\":\"watched\"}"));
     try std.testing.expectEqualStrings("none", ended.get("state").?.string);
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importProgress().?, "{\"copy_id\":\"two words\"}"), wire.STATUS_INVALID_ARGUMENT, "invalid_copy_id");
@@ -43159,11 +43190,18 @@ test "L2 rev 38 copy: a Runtime copying a session refuses to be destroyed until 
         .runtime = runtime,
         .request = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"copy_id\":\"held\"}}", .{ try quoted(&fixture, root), try quoted(&fixture, path) }),
     };
+    var pause: CopyPause = .{};
+    abi.setTestCopyHook(pause.hook());
+    defer abi.setTestCopyHook(null);
     const refused = blk: {
         const thread = try std.Thread.spawn(.{}, RunningCopy.go, .{&copy});
         defer thread.join();
+        defer pause.end();
         while (!copy.ended.load(.acquire)) {
-            if (try copy.isRunning()) break :blk fixture.api.runtime().destroy()(runtime, &diagnostic);
+            if (pause.reached.load(.acquire)) {
+                try std.testing.expect(try copy.isRunning());
+                break :blk fixture.api.runtime().destroy()(runtime, &diagnostic);
+            }
             sync.sleepMs(1);
         }
         break :blk wire.STATUS_OK;

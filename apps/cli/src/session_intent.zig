@@ -57,6 +57,7 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "providers", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },
     .{ .name = "alias", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },
     .{ .name = "transcript", .class = .local },
+    .{ .name = "release", .class = .local },
     .{ .name = "resume", .class = .local, .takes_args = true }, // 会话轴(U5/U8),显式排除见 U2 §1.5
     .{ .name = "doctor", .class = .local, .repl_only = true },
     .{ .name = "config", .class = .local, .takes_args = true, .hidden = true, .repl_only = true },

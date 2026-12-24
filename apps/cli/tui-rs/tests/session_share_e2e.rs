@@ -206,6 +206,16 @@ mod closed_mid_reply {
     }
 
     #[cfg(unix)]
+    fn ends_at_once(mut s: Session) {
+        let asked = std::time::Instant::now();
+        s.signal(libc::SIGTERM);
+        let (_, died_of) = s.wait_end();
+        assert!(asked.elapsed() < Duration::from_secs(1), "{}", s.dump());
+        let died_of = died_of.unwrap_or_default();
+        assert!(died_of.contains("Terminated"), "{died_of:?}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_second_hangup_changes_nothing_and_a_termination_ends_at_once() {
         for first in [libc::SIGHUP, libc::SIGTERM] {
@@ -215,13 +225,37 @@ mod closed_mid_reply {
             still_waits(&mut s);
             s.signal(libc::SIGHUP);
             still_waits(&mut s);
-            let asked = std::time::Instant::now();
-            s.signal(libc::SIGTERM);
-            let (_, died_of) = s.wait_end();
-            assert!(asked.elapsed() < Duration::from_secs(1), "{}", s.dump());
-            let died_of = died_of.unwrap_or_default();
-            assert!(died_of.contains("Terminated"), "{died_of:?}");
+            ends_at_once(s);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_termination_right_after_a_hangup_belongs_to_the_same_closing() {
+        let (mut s, _) = replying("exit-hangs");
+        s.signal(libc::SIGHUP);
+        s.signal(libc::SIGTERM);
+        still_waits(&mut s);
+        ends_at_once(s);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_termination_some_time_after_a_hangup_ends_at_once() {
+        let (mut s, _) = replying("exit-hangs");
+        s.signal(libc::SIGHUP);
+        s.settle(Duration::from_millis(300));
+        assert!(s.is_running(), "{}", s.dump());
+        ends_at_once(s);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_termination_ends_at_once() {
+        let (mut s, _) = replying("exit-hangs");
+        s.signal(libc::SIGTERM);
+        s.wait_for("what the exit waits for", |s| has(s, "Saving before exit…"));
+        ends_at_once(s);
     }
 
     #[cfg(unix)]

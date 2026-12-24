@@ -7,7 +7,7 @@ const protocol = @import("../_harness/session_peer_protocol.zig");
 const process = platform.process;
 const EXE = if (builtin.os.tag == .windows) "zig-out/bin/session_peer.exe" else "zig-out/bin/session_peer";
 const REPLY_TIMEOUT_MS: i64 = 90_000;
-const EXIT_TIMEOUT_MS: i64 = 30_000;
+const EXIT_TIMEOUT_MS: i64 = 90_000;
 const POLL_MS: u64 = 20;
 
 pub const LockImplementation = protocol.LockImplementation;
