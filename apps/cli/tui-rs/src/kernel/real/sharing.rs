@@ -3,6 +3,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
+use super::super::saved_place::Attempt;
+use super::super::saved_place::LOOK_AGAIN;
+use super::super::saved_place::LeftBehind;
+use super::super::saved_place::Places;
 use super::super::share;
 use super::super::share::Confirmed;
 use super::super::share::ContentId;
@@ -118,6 +122,7 @@ pub(super) struct Host {
     startup: Option<super::super::OpenTarget>,
     abandoned: bool,
     project_dir: Arc<OnceLock<PathBuf>>,
+    left_behind: Arc<LeftBehind>,
 }
 
 #[derive(Clone)]
@@ -127,6 +132,7 @@ pub(super) struct Library {
     cwd: String,
     state_dir: PathBuf,
     project_dir: Arc<OnceLock<PathBuf>>,
+    left_behind: Arc<LeftBehind>,
 }
 
 impl Library {
@@ -174,6 +180,32 @@ impl Library {
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)?;
         Some(self.project_dir.get_or_init(|| dir).clone())
+    }
+
+    fn places(&self) -> Option<Places> {
+        Some(Places::new(self.project_directory()?, &self.state_dir))
+    }
+
+    pub(super) fn dir_while_open(&self, session_id: &str) -> Option<PathBuf> {
+        super::valid_session_id(session_id)
+            .then(|| self.places())
+            .flatten()
+            .map(|places| self.left_behind.dir_while_open(&places, session_id))
+    }
+
+    pub(super) fn read_where_saved<T>(
+        &self,
+        session_id: &str,
+        read: impl Fn(&Path) -> std::io::Result<T>,
+    ) -> Option<(PathBuf, std::io::Result<T>)> {
+        let places = self.places()?;
+        let (dir, read) = places.try_where_saved(
+            session_id,
+            |dir| Attempt::of(read(dir)),
+            || std::thread::sleep(LOOK_AGAIN),
+        )?;
+        self.left_behind.note(&places, session_id, &dir);
+        Some((dir, read))
     }
 
     fn read(
@@ -226,22 +258,24 @@ impl Library {
 
     fn fork(&self, job: JobId, session_id: &str, title: &str) -> Result<Forked, ForkFailure> {
         let failed = ForkFailure::Failed;
-        let project = self
-            .project_directory()
+        let places = self
+            .places()
             .ok_or_else(|| failed("the session directory is unknown".into()))?;
-        let request = serde_json::json!({
-            "cwd": self.cwd,
-            "source": "metacodes",
-            "path": saved_transcript(&project, &self.state_dir, session_id).display().to_string(),
-            "copy_id": copy_id(job),
-        });
-        let answer = self
-            .ask(
-                "import_session",
-                self.api.0.transcript().import_session(),
-                &request.to_string(),
-            )
-            .map_err(failed)?;
+        let copied = places.try_where_saved(
+            session_id,
+            |dir| match self.copy_of(job, dir) {
+                Ok(answer) if answer.status != raw::METASK_AGENTCORE_STATUS_OK => {
+                    Attempt::Missing(Ok(answer))
+                }
+                answer => Attempt::Done(answer),
+            },
+            || std::thread::sleep(LOOK_AGAIN),
+        );
+        let answer = match copied {
+            Some((_, answer)) => answer,
+            None => self.copy_of(job, &places.own(session_id)),
+        }
+        .map_err(failed)?;
         let copy = share::decode_imported(answer.status, &answer.json, &answer.detail)?;
         if !title.is_empty()
             && let Err(why) = self.rename(&copy.session_id, title)
@@ -257,6 +291,20 @@ impl Library {
             missing: copy.missing,
             failed: copy.failed,
         })
+    }
+
+    fn copy_of(&self, job: JobId, session_dir: &Path) -> Result<Answer, String> {
+        let request = serde_json::json!({
+            "cwd": self.cwd,
+            "source": "metacodes",
+            "path": session_dir.join("transcript.jsonl").display().to_string(),
+            "copy_id": copy_id(job),
+        });
+        self.ask(
+            "import_session",
+            self.api.0.transcript().import_session(),
+            &request.to_string(),
+        )
     }
 
     fn delete(&self, copy: &CopiedSession) -> Removal {
@@ -279,23 +327,8 @@ fn copy_id(job: JobId) -> String {
     format!("tui-{}", job.0)
 }
 
-fn saved_transcript(project: &Path, state_dir: &Path, session_id: &str) -> PathBuf {
-    let shared = project.join(session_id).join("transcript.jsonl");
-    if shared.is_file() {
-        return shared;
-    }
-    let legacy = project.file_name().map(|name| {
-        state_dir
-            .join("projects")
-            .join(name)
-            .join(session_id)
-            .join("transcript.jsonl")
-    });
-    legacy.filter(|path| path.is_file()).unwrap_or(shared)
-}
-
-fn anchor_path(project: &Path, session_id: &str) -> PathBuf {
-    project.join(session_id).join("goal.anchor")
+fn anchor_path(session_dir: &Path) -> PathBuf {
+    session_dir.join("goal.anchor")
 }
 
 fn read_anchor(path: &Path) -> Option<ContentId> {
@@ -358,9 +391,9 @@ impl Port {
         ask(api, call, self.session.0, request).result()
     }
 
-    fn session_dir(&self) -> Option<(PathBuf, String)> {
+    fn session_dir(&self) -> Option<PathBuf> {
         let id = resolve_session_id(self.library.api.0, self.session.0, &self.bridge)?;
-        Some((self.library.project_directory()?, id))
+        self.library.dir_while_open(&id)
     }
 }
 
@@ -387,10 +420,10 @@ impl SessionSteps for Port {
         let mut error = api.owned_buffer();
         let status = unsafe { get(self.session.0, out.as_mut_ptr(), error.as_mut_ptr()) };
         check(status, &error).map_err(|e| e.to_string())?;
-        let (project, id) = self
+        let session_dir = self
             .session_dir()
             .ok_or_else(|| "the session directory is unknown".to_string())?;
-        write_goal_document(&project, &id, &buffer_text(&out), self.goal_cleared)
+        write_goal_document(&session_dir, &buffer_text(&out), self.goal_cleared)
             .map_err(|e| e.to_string())
     }
 
@@ -410,8 +443,8 @@ impl SessionSteps for Port {
         if self.anchor_held {
             return;
         }
-        if let Some((project, id)) = self.session_dir() {
-            write_anchor_file(&anchor_path(&project, &id), content_id);
+        if let Some(session_dir) = self.session_dir() {
+            write_anchor_file(&anchor_path(&session_dir), content_id);
         }
     }
 
@@ -512,6 +545,7 @@ impl RealKernel {
             cwd: self.config.workspace_root.display().to_string(),
             state_dir: self.config.state_dir.clone(),
             project_dir: self.host.project_dir.clone(),
+            left_behind: self.host.left_behind.clone(),
         }
     }
 
@@ -954,7 +988,7 @@ impl RealKernel {
 
     pub(super) fn stored_anchor(&self) -> Option<ContentId> {
         let id = self.session_id()?;
-        read_anchor(&anchor_path(&self.library().project_directory()?, &id))
+        read_anchor(&anchor_path(&self.library().dir_while_open(&id)?))
     }
 
     pub(super) fn anchor_goal(&mut self, content_id: Option<&ContentId>) {
@@ -967,8 +1001,8 @@ impl RealKernel {
         }
         let has_goal = self
             .session_id()
-            .and_then(|id| self.goal_file_path(&id))
-            .is_some_and(|path| path.is_file());
+            .and_then(|id| self.library().dir_while_open(&id))
+            .is_some_and(|dir| dir.join(super::GOAL_FILE).is_file());
         if !has_goal {
             return;
         }
