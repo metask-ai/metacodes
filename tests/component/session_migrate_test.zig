@@ -864,6 +864,9 @@ test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAl
         try std.testing.expect(!try pathExists(a, new_dir));
     }
 
+    const projects = try std.fmt.allocPrint(a, "{s}/projects", .{new_root});
+    defer a.free(projects);
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, projects);
     try writeFile(a, new_root, "projects", "not a directory");
 
     const hosted = try host.open(.{
