@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract  # noqa: E402
+import npm_publish  # noqa: E402
 import release_cut  # noqa: E402
 
 # GitHub refuses a longer release body (125,000 characters); measured in UTF-8
@@ -60,7 +61,7 @@ def agentcore_notes(root: Path, version: str) -> str:
         f"AgentCore **{entry.version}** is the C ABI library, binary ABI v{entry.abi_version} revision {entry.abi_revision}: "
         f"the `metask-agentcore-{entry.version}-*` archives (library, `metask/agentcore.h` and the Zig and Rust bindings) for C, C++, Zig and Rust, "
         f"the self-contained `metacodes_base-{entry.version}.tar.gz` Zig source package, "
-        f"`metacodes` {agentcore_contract.python_version(entry.version)} on Python and `metacodes` {agentcore_contract.node_version(entry.version)} on Node.",
+        f"`metacodes` {agentcore_contract.python_version(entry.version)} on Python and `{npm_publish.package_name(npm_publish.AGENTCORE)}` {agentcore_contract.node_version(entry.version)} on npm.",
         "",
     ]
     section = release_cut.release_section(

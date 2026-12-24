@@ -279,6 +279,9 @@ pub const RuntimeApi = struct {
     pub fn unlockProcessSpawn(self: RuntimeApi) types.UnlockProcessSpawnFnV1 {
         return self.raw.unlock_process_spawn.?;
     }
+    pub fn describeDirectories(self: RuntimeApi) types.JsonRequestFnV1 {
+        return self.raw.describe_directories.?;
+    }
 };
 
 pub const SessionApi = struct {
@@ -291,12 +294,10 @@ pub const SessionApi = struct {
         return self.raw.destroy.?;
     }
     pub fn runInputConstrained(self: SessionApi) ?types.SessionRunInputConstrainedFnV1 {
-        if (self.raw.struct_size < 80) return null;
-        return self.raw.run_input_constrained;
+        return optionalSlot(self.raw, "run_input_constrained");
     }
     pub fn abortShell(self: SessionApi) ?types.SessionAbortShellFnV1 {
-        if (self.raw.struct_size < 88) return null;
-        return self.raw.abort_shell;
+        return optionalSlot(self.raw, "abort_shell");
     }
 
     pub fn runInput(self: SessionApi) types.SessionRunInputFnV1 {
@@ -436,6 +437,19 @@ pub const SessionApi = struct {
     }
 };
 
+fn TableOf(comptime Pointer: type) type {
+    return @typeInfo(Pointer).pointer.child;
+}
+
+fn coversSlot(table: anytype, comptime slot: []const u8) bool {
+    const Table = TableOf(@TypeOf(table));
+    return table.struct_size >= @offsetOf(Table, slot) + @sizeOf(@FieldType(Table, slot));
+}
+
+fn optionalSlot(table: anytype, comptime slot: []const u8) @FieldType(TableOf(@TypeOf(table)), slot) {
+    return if (coversSlot(table, slot)) @field(table, slot) else null;
+}
+
 pub const SessionControlApi = struct {
     raw: *const types.SessionControlApiV1,
 
@@ -497,28 +511,27 @@ pub const SessionControlApi = struct {
     }
 
     pub fn initialize(self: SessionControlApi) ?types.SessionInitializeFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "initialize") + @sizeOf(?types.SessionInitializeFnV1)) return null;
-        return self.raw.initialize;
+        return optionalSlot(self.raw, "initialize");
     }
 
     pub fn exportIncrement(self: SessionControlApi) ?types.SessionExportIncrementFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_increment") + @sizeOf(?types.SessionExportIncrementFnV1)) return null;
-        return self.raw.export_increment;
+        return optionalSlot(self.raw, "export_increment");
     }
 
     pub fn exportState(self: SessionControlApi) ?types.SessionExportCheckpointFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "export_state") + @sizeOf(?types.SessionExportCheckpointFnV1)) return null;
-        return self.raw.export_state;
+        return optionalSlot(self.raw, "export_state");
     }
 
     pub fn rollbackForRetry(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "rollback_for_retry") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
-        return self.raw.rollback_for_retry;
+        return optionalSlot(self.raw, "rollback_for_retry");
     }
 
     pub fn renameSession(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
-        if (self.raw.struct_size < @offsetOf(types.SessionControlApiV1, "rename_session") + @sizeOf(?types.SessionJsonRequestFnV1)) return null;
-        return self.raw.rename_session;
+        return optionalSlot(self.raw, "rename_session");
+    }
+
+    pub fn handoff(self: SessionControlApi) ?types.SessionJsonRequestFnV1 {
+        return optionalSlot(self.raw, "handoff");
     }
 };
 
@@ -717,7 +730,7 @@ fn validateRuntimeApi(raw: ?*const types.RuntimeApiV1) bool {
     if (@intFromPtr(api) % @alignOf(types.RuntimeApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.RuntimeApiV1) and api.reserved0 == 0 and
         api.create != null and api.destroy != null and
-        api.lock_process_spawn != null and api.unlock_process_spawn != null;
+        api.lock_process_spawn != null and api.unlock_process_spawn != null and api.describe_directories != null;
 }
 
 fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
@@ -732,7 +745,8 @@ fn validateSessionApi(raw: ?*const types.SessionApiV1) bool {
 fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.SessionControlApiV1) != 0) return false;
-    const has_rename = api.struct_size >= @offsetOf(types.SessionControlApiV1, "rename_session") + @sizeOf(?types.SessionJsonRequestFnV1);
+    const has_rename = coversSlot(api, "rename_session");
+    const has_handoff = coversSlot(api, "handoff");
     return api.struct_size >= @offsetOf(types.SessionControlApiV1, "initialize") and api.struct_size % @alignOf(types.SessionControlApiV1) == 0 and api.reserved0 == 0 and
         api.restore != null and api.describe != null and api.set_model != null and
         api.update_permission_rules != null and api.compact != null and
@@ -740,7 +754,7 @@ fn validateSessionControlApi(raw: ?*const types.SessionControlApiV1) bool {
         api.set_prompt_profile != null and api.update_permission_mode != null and
         api.rewind_to_user_message != null and api.set_run_policy != null and api.reload_hooks != null and
         api.set_reasoning_effort != null and api.set_route != null and api.set_additional_directories != null and api.poll_events != null and api.append_input != null and
-        (!has_rename or api.rename_session != null);
+        (!has_rename or api.rename_session != null) and (!has_handoff or api.handoff != null);
 }
 
 fn validateSkillApi(raw: ?*const types.SkillApiV1) bool {
@@ -831,15 +845,25 @@ pub const TranscriptApi = struct {
     pub fn migrateSessions(self: TranscriptApi) types.JsonRequestFnV1 {
         return self.raw.migrate_sessions.?;
     }
+    pub fn sessionOccupancy(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.session_occupancy.?;
+    }
+    pub fn requestHandoff(self: TranscriptApi) types.JsonRequestFnV1 {
+        return self.raw.request_handoff.?;
+    }
+    pub fn importProgress(self: TranscriptApi) ?types.JsonRequestFnV1 {
+        return optionalSlot(self.raw, "import_progress");
+    }
 };
 
 fn validateTranscriptApi(raw: ?*const types.TranscriptApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.TranscriptApiV1) != 0) return false;
-    return api.struct_size == @sizeOf(types.TranscriptApiV1) and api.reserved0 == 0 and
+    return api.struct_size >= @offsetOf(types.TranscriptApiV1, "import_progress") and api.struct_size % @alignOf(types.TranscriptApiV1) == 0 and api.reserved0 == 0 and
         api.list_sessions != null and api.read_messages != null and api.resolve_session_id != null and
         api.import_session != null and api.delete_session != null and api.export_session != null and
-        api.rename_session != null and api.set_archived != null and api.migrate_sessions != null;
+        api.rename_session != null and api.set_archived != null and api.migrate_sessions != null and
+        api.session_occupancy != null and api.request_handoff != null;
 }
 
 pub const JobsApi = struct {
