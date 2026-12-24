@@ -201,6 +201,7 @@ pub const plugin = struct {
 };
 pub const sandbox = struct {
     pub const filesystem = @import("sandbox/filesystem.zig");
+    pub const replace_test = @import("sandbox/replace_test.zig");
 };
 pub const skills = struct {
     pub const cli_adapter = @import("skills/cli_adapter.zig");

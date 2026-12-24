@@ -261,17 +261,12 @@ fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const
 }
 
 fn writeFile(ctx: *const ToolContext, path: []const u8, content: []const u8) !void {
-    const fd = filesystem.openForWrite(ctx, "NotebookEdit", path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
+    const fd = filesystem.openForReplace(ctx, "NotebookEdit", path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
     defer _ = pfs.close(fd);
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const n = pfs.write(fd, content[pos..][0 .. content.len - pos]);
-        if (n <= 0) return error.WriteError;
-        pos += @intCast(n);
-    }
+    try filesystem.replaceContents(ctx, path, fd, content);
 }
 
 // ============================================================================

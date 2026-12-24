@@ -154,6 +154,150 @@ pub fn openForWrite(
     };
 }
 
+pub fn openForReplace(
+    ctx: *const ToolContext,
+    tool_name: []const u8,
+    path: []const u8,
+    flags: pfs.O,
+    mode: c_uint,
+    mkdir_parents: bool,
+) anyerror!pfs.Fd {
+    var read_write = flags;
+    read_write.ACCMODE = .RDWR;
+    read_write.TRUNC = false;
+    return openForWrite(ctx, tool_name, path, read_write, mode, mkdir_parents) catch |err| {
+        if (err != error.OpenFailed and err != error.SandboxAccessDenied) return err;
+        if (!pfs.lastErrnoIs(.ACCES) and !pfs.lastErrnoIs(.PERM)) return err;
+        var write_only = read_write;
+        write_only.ACCMODE = .WRONLY;
+        return openForWrite(ctx, tool_name, path, write_only, mode, mkdir_parents);
+    };
+}
+
+pub const WritePhase = enum { extend, overwrite, restore };
+
+pub var write_faults_for_test: std.EnumSet(WritePhase) = .initEmpty();
+
+pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, content: []const u8) error{ OutOfMemory, WriteError }!void {
+    const info = pfs.fileInfo(fd) catch return error.WriteError;
+    const old_len = std.math.cast(usize, info.size) orelse return error.WriteError;
+    const kept = @min(old_len, content.len);
+    const original = try readFront(ctx.allocator, fd, kept);
+    defer if (original) |bytes| ctx.allocator.free(bytes);
+
+    if (content.len > old_len) {
+        writeAt(fd, old_len, content[old_len..], .extend) catch {
+            const errno_raw = pfs.lastErrno();
+            if (pfs.setSize(fd, old_len)) |_| {
+                setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed; the file was left as it was.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            } else |_| {
+                setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed, but the file could not be cut back to its old length, so it may end with part of the new content.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            }
+            return error.WriteError;
+        };
+    }
+    writeAt(fd, 0, content[0..kept], .overwrite) catch return restoreOriginal(ctx, path, fd, original, old_len, pfs.lastErrno());
+    if (content.len < old_len) pfs.setSize(fd, content.len) catch return restoreOriginal(ctx, path, fd, original, old_len, pfs.lastErrno());
+}
+
+fn readFront(allocator: std.mem.Allocator, fd: pfs.Fd, len: usize) error{OutOfMemory}!?[]u8 {
+    const bytes = try allocator.alloc(u8, len);
+    if (readExact(fd, bytes)) return bytes;
+    allocator.free(bytes);
+    return null;
+}
+
+fn readExact(fd: pfs.Fd, buf: []u8) bool {
+    if (pfs.lseek(fd, 0, .set) != 0) return false;
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const n = pfs.read(fd, buf[filled..]);
+        if (n < 0 and builtin.os.tag != .windows and pfs.lastErrnoIs(.INTR)) continue;
+        if (n <= 0) return false;
+        filled += @intCast(n);
+    }
+    return true;
+}
+
+fn writeAt(fd: pfs.Fd, offset: usize, bytes: []const u8, phase: WritePhase) error{WriteError}!void {
+    if (pfs.lseek(fd, @intCast(offset), .set) != @as(i64, @intCast(offset))) return error.WriteError;
+    if (builtin.is_test and write_faults_for_test.contains(phase)) {
+        _ = pfs.writeAll(fd, bytes[0 .. bytes.len / 2]);
+        pfs.setErrno(.NOSPC);
+        return error.WriteError;
+    }
+    if (!pfs.writeAll(fd, bytes)) return error.WriteError;
+}
+
+fn restoreOriginal(
+    ctx: *const ToolContext,
+    path: []const u8,
+    fd: pfs.Fd,
+    original: ?[]const u8,
+    old_len: usize,
+    errno_raw: c_int,
+) error{ OutOfMemory, WriteError } {
+    const errno_name = pfs.errnoName(errno_raw);
+    const bytes = original orelse {
+        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be read back, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
+        return error.WriteError;
+    };
+    if (writeAt(fd, 0, bytes, .restore)) |_| {
+        if (pfs.setSize(fd, old_len)) |_| {
+            setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}); its original content was written back, so the file is unchanged.", .{ path, errno_raw, errno_name });
+            return error.WriteError;
+        } else |_| {}
+    } else |_| {}
+    const backup = try saveOriginal(ctx, path, fd, bytes, old_len);
+    defer if (backup) |saved| ctx.allocator.free(saved);
+    if (backup) |saved| {
+        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be written back, so the file may hold part of the new content. The original content was saved to '{s}'.", .{ path, errno_raw, errno_name, saved });
+    } else {
+        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could neither be written back nor saved to the session directory, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
+    }
+    return error.WriteError;
+}
+
+fn saveOriginal(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, front: []const u8, old_len: usize) error{OutOfMemory}!?[:0]u8 {
+    if (ctx.artifact_root.len == 0) return null;
+    const stamp: u64 = @truncate(@as(u128, @intCast(@import("metacodes-base").util.time.nowWallNs())));
+    const backup = try std.fmt.allocPrintSentinel(ctx.allocator, "{s}/write-recovery/{x}-{s}", .{ ctx.artifact_root, stamp, std.fs.path.basename(path) }, 0);
+    if (writeBackup(backup, fd, front, old_len)) return backup;
+    ctx.allocator.free(backup);
+    return null;
+}
+
+fn writeBackup(backup: [:0]const u8, fd: pfs.Fd, front: []const u8, old_len: usize) bool {
+    @import("metacodes-base").util.fs.mkdirParentsOf(backup) catch return false;
+    const out = pfs.openZ(backup, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) catch return false;
+    const complete = copyOriginal(out, fd, front, old_len);
+    _ = pfs.close(out);
+    if (!complete) pfs.unlinkPath(backup.ptr) catch {};
+    return complete;
+}
+
+fn copyOriginal(out: pfs.Fd, fd: pfs.Fd, front: []const u8, old_len: usize) bool {
+    if (!pfs.writeAll(out, front)) return false;
+    if (old_len == front.len) return true;
+    if (pfs.lseek(fd, @intCast(front.len), .set) != @as(i64, @intCast(front.len))) return false;
+    var remaining = old_len - front.len;
+    var chunk: [64 * 1024]u8 = undefined;
+    while (remaining > 0) {
+        const n = pfs.read(fd, chunk[0..@min(chunk.len, remaining)]);
+        if (n <= 0) return false;
+        const got: usize = @intCast(n);
+        if (!pfs.writeAll(out, chunk[0..got])) return false;
+        remaining -= got;
+    }
+    return true;
+}
+
+fn setWriteDetail(ctx: *const ToolContext, comptime fmt: []const u8, args: anytype) void {
+    const slot = ctx.error_detail orelse return;
+    if (slot.*) |previous| ctx.allocator.free(previous);
+    slot.* = std.fmt.allocPrint(ctx.allocator, fmt, args) catch null;
+}
+
 pub const OpenedFile = struct {
     identity: ?pfs.FileIdentity = null,
     physical: ?[]u8 = null,
