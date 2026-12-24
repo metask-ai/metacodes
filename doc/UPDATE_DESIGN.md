@@ -285,8 +285,10 @@ member, `update_source`, and only a development install writes it:
 8. **Delegate** to the staged unit's installer:
    `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle> | --no-sdk]
    [--release-base <base>] [--allow-downgrade] [--verbose]`, with stdin
-   closed and the environment inherited. Its output is captured and shown
-   only when it fails, because the update prints its own two lines;
+   closed and the environment inherited. Its output is captured: its
+   `warning:` lines and the line naming what it recovered from an earlier
+   install's `<prefix>/state` are shown, and the rest only when it fails,
+   because the update prints its own two lines;
    `--verbose` relays it as it runs. `--verbose` is passed only with
    update's `--verbose` and only when the unit's `install --help` names it.
    - **The SDK is removed one update late.** The installed version runs the
@@ -658,8 +660,8 @@ child. Every invocation is recorded. The tests assert:
 - `--verbose` reaches a release unit or checkout script only when its
   `--help` names the option;
 - a release update prints exactly `metacodes <from> → <to>`,
-  `metacodes <to> is updated.` and `run: metacodes`, and the installer's
-  output only when it fails;
+  `metacodes <to> is updated.` and `run: metacodes`, the installer's
+  warnings and recovery line, and the rest of its output only when it fails;
 - `.update/` is empty afterwards;
 - a failed installer is reported, leaves the executable in place (renamed
   back on Windows), and the next run repairs a half-written install;

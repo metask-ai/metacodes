@@ -21,6 +21,7 @@ const Entry = struct {
     what: What,
     fill_depth: u2 = 0,
     kept_when_both: bool = false,
+    left_in_place: bool = false,
     replaces_bundled: bool = false,
     skipped: []const []const u8 = &.{},
 };
@@ -28,12 +29,12 @@ const Entry = struct {
 const kg_runtime = [_][]const u8{ "daemon.json", "kgd.log", "kgd.autostart.lock" };
 
 const entries = [_]Entry{
-    .{ .name = "auth.json", .what = .sign_in },
-    .{ .name = "oauth", .what = .sign_in },
-    .{ .name = "mcp-oauth", .what = .sign_in },
-    .{ .name = "sealed-credentials.json", .what = .sign_in },
+    .{ .name = "auth.json", .what = .sign_in, .left_in_place = true },
+    .{ .name = "oauth", .what = .sign_in, .left_in_place = true },
+    .{ .name = "mcp-oauth", .what = .sign_in, .left_in_place = true },
+    .{ .name = "sealed-credentials.json", .what = .sign_in, .left_in_place = true },
     .{ .name = "config.json", .what = .settings },
-    .{ .name = ".env", .what = .settings },
+    .{ .name = ".env", .what = .settings, .left_in_place = true },
     .{ .name = "context_caps.json", .what = .settings },
     .{ .name = "models.toml", .what = .settings, .replaces_bundled = true },
     .{ .name = "CLAUDE.md", .what = .settings },
@@ -56,6 +57,17 @@ const entries = [_]Entry{
 
 const user_data = [_][]const u8{ "auth.json", "config.json", "oauth", "projects", "history" };
 
+const credentials = [_][]const u8{ "auth.json", "oauth", "mcp-oauth", "sealed-credentials.json", "keys", ".env" };
+
+const recovered_lead = "recovered ";
+const failed_lead = "could not recover ";
+const left_lead = "the earlier sign-in and keys stay in ";
+const left_pending = "left-sign-in";
+
+pub fn isReportLine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, recovered_lead) or std.mem.startsWith(u8, line, failed_lead) or std.mem.startsWith(u8, line, left_lead);
+}
+
 const sessions_depth: u8 = 2;
 
 pub const Failure = struct {
@@ -70,6 +82,7 @@ pub const Report = struct {
     kept: std.EnumSet(What) = .initEmpty(),
     sessions: usize = 0,
     copied: std.ArrayList([]const u8) = .empty,
+    left: std.ArrayList([]const u8) = .empty,
     failure: ?Failure = null,
 
     pub fn recovered(self: *const Report) bool {
@@ -77,20 +90,35 @@ pub const Report = struct {
     }
 
     pub fn worthSaying(self: *const Report) bool {
-        return self.recovered() or self.failure != null;
+        return self.recovered() or self.failure != null or self.left.items.len > 0;
     }
 
     pub fn writeLine(self: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.recovered()) {
-            try w.writeAll("recovered ");
+            try w.writeAll(recovered_lead);
             try self.writeFound(w);
             try w.print(" from {s} (left in place)", .{self.legacy});
             if (self.failure) |failure| try w.print("; {s} could not be copied ({s}), the rest is tried again next time", .{ failure.path, @errorName(failure.err) });
         } else if (self.failure) |failure| {
-            try w.print("could not recover your sign-in, settings and sessions from {s}: {s} ({s}); it is tried again next time", .{ self.legacy, failure.path, @errorName(failure.err) });
+            try w.print(failed_lead ++ "your sign-in, settings and sessions from {s}: {s} ({s}); it is tried again next time", .{ self.legacy, failure.path, @errorName(failure.err) });
+        } else if (self.left.items.len > 0) {
+            return self.writeLeft(w);
         } else return;
         if (self.kept.contains(.knowledge_graph)) try w.print("; the earlier knowledge graph stays in {s}{c}kg", .{ self.legacy, std.fs.path.sep });
         if (self.kept.contains(.ledger)) try w.print("; the earlier ledger stays in {s}{c}ledger", .{ self.legacy, std.fs.path.sep });
+        if (self.left.items.len > 0) {
+            try w.writeAll("; ");
+            try self.writeLeft(w);
+        }
+    }
+
+    fn writeLeft(self: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print(left_lead ++ "{s} (", .{self.legacy});
+        for (self.left.items, 0..) |name, index| {
+            if (index > 0) try w.writeAll(", ");
+            try w.writeAll(name);
+        }
+        try w.print("): sign in again, or copy them into {s} if you need them", .{self.shared});
     }
 
     pub fn writeDetails(self: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -210,21 +238,101 @@ pub const StartupInputs = struct {
 };
 
 pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?Report {
+    const shared = sharedRootOf(arena, inputs) orelse return null;
+    switch (checkedState(arena, io, shared)) {
+        .checked => return leftSincePendingInstall(arena, io, shared),
+        .unchecked => {},
+        .unreadable => |failure| return failedReport(legacyRootOf(arena, inputs.exe_path, shared) orelse return null, shared, failure),
+    }
+    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
+    return recoverAndMark(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models }, .said);
+}
+
+pub fn atInstall(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options) ?Report {
+    switch (checkedState(arena, io, shared)) {
+        .checked => return null,
+        .unchecked => {},
+        .unreadable => |failure| return failedReport(legacy, shared, failure),
+    }
+    return recoverAndMark(arena, io, legacy, shared, options, .say_again_at_start);
+}
+
+fn leftSincePendingInstall(arena: std.mem.Allocator, io: std.Io, shared: []const u8) ?Report {
+    const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch return null;
+    const bytes = Dir.cwd().readFileAlloc(io, marker, arena, .limited(64 << 10)) catch return null;
+    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
+    const legacy = lines.next() orelse return null;
+    const pending = lines.next() orelse return null;
+    if (!std.mem.eql(u8, pending, left_pending)) return null;
+    markChecked(arena, io, shared, legacy);
+    var report: Report = .{ .legacy = legacy, .shared = shared };
+    for (entries) |item| {
+        if (!item.left_in_place) continue;
+        const from = std.fs.path.join(arena, &.{ legacy, item.name }) catch return null;
+        const to = std.fs.path.join(arena, &.{ shared, item.name }) catch return null;
+        if ((probe(io, from) catch continue) == .missing) continue;
+        if ((probe(io, to) catch continue) != .missing) continue;
+        report.left.append(arena, item.name) catch return null;
+    }
+    return if (report.left.items.len > 0) report else null;
+}
+
+pub fn atSignOut(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) void {
+    const shared = sharedRootOf(arena, inputs) orelse return;
+    if (checkedState(arena, io, shared) != .unchecked) return;
+    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return;
+    markChecked(arena, io, shared, legacy);
+}
+
+pub const LeftCredentials = struct {
+    legacy: []const u8,
+    names: []const []const u8,
+};
+
+pub fn leftCredentials(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?LeftCredentials {
+    const shared = sharedRootOf(arena, inputs) orelse return null;
+    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (credentials) |name| {
+        const path = std.fs.path.join(arena, &.{ legacy, name }) catch return null;
+        if ((probe(io, path) catch continue) == .missing) continue;
+        names.append(arena, name) catch return null;
+    }
+    if (names.items.len == 0) return null;
+    return .{ .legacy = legacy, .names = names.items };
+}
+
+const Checked = union(enum) { checked, unchecked, unreadable: Failure };
+
+fn checkedState(arena: std.mem.Allocator, io: std.Io, shared: []const u8) Checked {
+    const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch |err| return .{ .unreadable = .{ .path = shared, .err = err } };
+    const found = probe(io, marker) catch |err| return .{ .unreadable = .{ .path = marker, .err = err } };
+    return if (found == .missing) .unchecked else .checked;
+}
+
+fn sharedRootOf(arena: std.mem.Allocator, inputs: StartupInputs) ?[]const u8 {
     const home = inputs.home orelse return null;
     if (home.len == 0 or inputs.state_root.len == 0) return null;
     const shared = state_root.legacyDefault(arena, home) catch return null;
-    if (!samePath(shared, inputs.state_root)) return null;
-    const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch return null;
-    const checked = probe(io, marker) catch |err| {
-        const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
-        var report: Report = .{ .legacy = legacy, .shared = shared };
-        report.fail(marker, err);
-        return report;
-    };
-    if (checked != .missing) return null;
-    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
-    const report = recover(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models });
-    if (report.failure == null) markChecked(arena, io, shared, legacy);
+    return if (samePath(shared, inputs.state_root)) shared else null;
+}
+
+fn failedReport(legacy: []const u8, shared: []const u8, failure: Failure) Report {
+    var report: Report = .{ .legacy = legacy, .shared = shared };
+    report.fail(failure.path, failure.err);
+    return report;
+}
+
+const LeftNotice = enum { said, say_again_at_start };
+
+fn recoverAndMark(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options, notice: LeftNotice) Report {
+    const report = recover(arena, io, legacy, shared, options);
+    if (report.failure != null) return report;
+    if (notice == .say_again_at_start and report.left.items.len > 0) {
+        writeMarker(arena, io, shared, legacy, left_pending ++ "\n");
+    } else {
+        markChecked(arena, io, shared, legacy);
+    }
     return report;
 }
 
@@ -238,8 +346,12 @@ pub fn legacyRootOf(arena: std.mem.Allocator, exe_path: ?[]const u8, shared: []c
 }
 
 pub fn markChecked(arena: std.mem.Allocator, io: std.Io, shared: []const u8, legacy: []const u8) void {
+    writeMarker(arena, io, shared, legacy, "");
+}
+
+fn writeMarker(arena: std.mem.Allocator, io: std.Io, shared: []const u8, legacy: []const u8, then: []const u8) void {
     const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch return;
-    const data = std.fmt.allocPrint(arena, "{s}\n", .{legacy}) catch return;
+    const data = std.fmt.allocPrint(arena, "{s}\n{s}", .{ legacy, then }) catch return;
     Dir.cwd().writeFile(io, .{ .sub_path = marker, .data = data, .flags = .{ .permissions = file_permissions } }) catch {};
 }
 
@@ -308,6 +420,10 @@ const Copier = struct {
         const to = try std.fs.path.join(self.arena, &.{ to_parent, item.name });
         const depth: ?u8 = if (item.what == .sessions) sessions_depth else null;
         const existing = probe(self.io, to) catch |err| return self.report.fail(rel, err);
+        if (item.left_in_place) {
+            if (existing == .missing) try self.report.left.append(self.arena, rel);
+            return;
+        }
         if (existing == .missing) {
             if (item.parent != null) Dir.cwd().createDirPath(self.io, to_parent) catch |err| return self.report.fail(rel, err);
             return self.publish(item, from, to, rel, kind, depth, item.skipped);
@@ -611,10 +727,10 @@ test "an empty shared root gets everything back, private, and the legacy root is
     try fx.legacyData();
     const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(report.failure == null);
-    const want = try std.fmt.allocPrint(fx.arena(), "recovered sign-in, settings, 3 sessions, history, the knowledge graph and the ledger from {s} (left in place)", .{fx.legacy});
+    const want = try std.fmt.allocPrint(fx.arena(), "recovered settings, 3 sessions, history, the knowledge graph and the ledger from {s} (left in place); the earlier sign-in and keys stay in {s} (auth.json, oauth): sign in again, or copy them into {s} if you need them", .{ fx.legacy, fx.legacy, fx.shared });
     try testing.expectEqualStrings(want, try fx.line(&report));
-    try testing.expectEqualStrings("old-auth", try fx.get(fx.shared, "auth.json"));
-    try testing.expectEqualStrings("old-oauth", try fx.get(fx.shared, "oauth/metask.json"));
+    try fx.absent(fx.shared, "auth.json");
+    try fx.absent(fx.shared, "oauth");
     try testing.expectEqualStrings("s3", try fx.get(fx.shared, "projects/p2/s3/transcript.jsonl"));
     try testing.expectEqualStrings("old-kg", try fx.get(fx.shared, "kg/store.kg.v2/data"));
     try fx.absent(fx.shared, "kg/daemon.json");
@@ -663,7 +779,7 @@ test "a shared root signed in again keeps its own sign-in and history and gets o
     try testing.expectEqualStrings("new-ledger", try fx.get(fx.shared, "ledger/entries.jsonl"));
 }
 
-test "a second run finds nothing missing and says nothing" {
+test "a second run finds nothing missing to copy and names only the sign-in left in place" {
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
@@ -671,8 +787,8 @@ test "a second run finds nothing missing and says nothing" {
     const first = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(first.recovered());
     const second = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
-    try testing.expect(!second.worthSaying());
-    try testing.expectEqualStrings("", try fx.line(&second));
+    try testing.expect(!second.recovered());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "the earlier sign-in and keys stay in {s} (auth.json, oauth): sign in again, or copy them into {s} if you need them", .{ fx.legacy, fx.shared }), try fx.line(&second));
 }
 
 test "a legacy root without sign-in, settings, sessions or history is not recovered from" {
@@ -713,23 +829,23 @@ test "an unreadable entry is reported in the one line, the rest is recovered, an
     try fx.init();
     defer fx.deinit();
     try fx.legacyData();
-    const oauth = try std.fs.path.join(fx.arena(), &.{ fx.legacy, "oauth" });
-    const oauth_z = try fx.arena().dupeZ(u8, oauth);
-    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(oauth_z.ptr, 0));
-    defer _ = platform.fs.chmod(oauth_z.ptr, 0o700);
+    const history = try std.fs.path.join(fx.arena(), &.{ fx.legacy, "history" });
+    const history_z = try fx.arena().dupeZ(u8, history);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(history_z.ptr, 0));
+    defer _ = platform.fs.chmod(history_z.ptr, 0o600);
     const first = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(first.failure != null);
     const text = try fx.line(&first);
-    try testing.expect(std.mem.startsWith(u8, text, "recovered sign-in, settings, 3 sessions"));
-    try testing.expect(std.mem.indexOf(u8, text, "oauth could not be copied (AccessDenied), the rest is tried again next time") != null);
-    try fx.absent(fx.shared, "oauth");
-    try testing.expect(std.mem.indexOf(u8, try fx.get(fx.root, "home/.metacodes/auth.json"), "old-auth") != null);
-    _ = platform.fs.chmod(oauth_z.ptr, 0o700);
+    try testing.expect(std.mem.startsWith(u8, text, "recovered settings, 3 sessions"));
+    try testing.expect(std.mem.indexOf(u8, text, "history could not be copied (AccessDenied), the rest is tried again next time") != null);
+    try fx.absent(fx.shared, "history");
+    try testing.expect(std.mem.indexOf(u8, try fx.get(fx.root, "home/.metacodes/config.json"), "old-config") != null);
+    _ = platform.fs.chmod(history_z.ptr, 0o600);
     const second = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{});
     try testing.expect(second.failure == null);
-    const want = try std.fmt.allocPrint(fx.arena(), "recovered sign-in from {s} (left in place)", .{fx.legacy});
+    const want = try std.fmt.allocPrint(fx.arena(), "recovered history from {s} (left in place); the earlier sign-in and keys stay in {s} (auth.json, oauth): sign in again, or copy them into {s} if you need them", .{ fx.legacy, fx.legacy, fx.shared });
     try testing.expectEqualStrings(want, try fx.line(&second));
-    try testing.expectEqualStrings("old-oauth", try fx.get(fx.shared, "oauth/metask.json"));
+    try testing.expectEqualStrings("old-history", try fx.get(fx.shared, "history"));
 }
 
 fn writeRecord(fx: *Fixture, state: []const u8) ![]const u8 {
@@ -751,9 +867,73 @@ test "the startup check recovers once and then only looks for its marker" {
     const first = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
     try testing.expect(first.recovered());
     try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "{s}\n", .{fx.legacy}), try fx.get(fx.shared, marker_name));
-    try Dir.cwd().deleteFile(testing.io, try std.fs.path.join(fx.arena(), &.{ fx.shared, "auth.json" }));
+    try Dir.cwd().deleteFile(testing.io, try std.fs.path.join(fx.arena(), &.{ fx.shared, "config.json" }));
     try testing.expect(atStartup(fx.arena(), testing.io, inputs) == null);
+    try fx.absent(fx.shared, "config.json");
     try fx.absent(fx.shared, "auth.json");
+}
+
+test "an install that leaves the sign-in in place has the next start name it once" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    try fx.put(fx.legacy, ".env", "FAKE_PROVIDER_API_KEY=FAKE-not-a-real-key\n");
+    const exe = try writeRecord(&fx, fx.shared);
+    const home = std.fs.path.dirname(fx.shared).?;
+    const installed = atInstall(fx.arena(), testing.io, fx.legacy, fx.shared, .{}) orelse return error.TestExpectedRecovery;
+    try testing.expect(installed.recovered());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "{s}\nleft-sign-in\n", .{fx.legacy}), try fx.get(fx.shared, marker_name));
+    try fx.absent(fx.shared, "auth.json");
+    try fx.absent(fx.shared, "oauth");
+    try fx.absent(fx.shared, ".env");
+    const inputs: StartupInputs = .{ .exe_path = exe, .home = home, .state_root = fx.shared };
+    const start = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
+    try testing.expect(!start.recovered());
+    try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "the earlier sign-in and keys stay in {s} (auth.json, oauth, .env): sign in again, or copy them into {s} if you need them", .{ fx.legacy, fx.shared }), try fx.line(&start));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "{s}\n", .{fx.legacy}), try fx.get(fx.shared, marker_name));
+    try testing.expect(atStartup(fx.arena(), testing.io, inputs) == null);
+    try testing.expect(atInstall(fx.arena(), testing.io, fx.legacy, fx.shared, .{}) == null);
+    try fx.absent(fx.shared, "auth.json");
+}
+
+test "a start after signing in again names nothing left, and clears the pending notice" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    const exe = try writeRecord(&fx, fx.shared);
+    const home = std.fs.path.dirname(fx.shared).?;
+    _ = atInstall(fx.arena(), testing.io, fx.legacy, fx.shared, .{}) orelse return error.TestExpectedRecovery;
+    try fx.put(fx.shared, "auth.json", "new-auth");
+    try fx.put(fx.shared, "oauth/metask.json", "new-oauth");
+    try testing.expect(atStartup(fx.arena(), testing.io, .{ .exe_path = exe, .home = home, .state_root = fx.shared }) == null);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "{s}\n", .{fx.legacy}), try fx.get(fx.shared, marker_name));
+    try testing.expectEqualStrings("new-auth", try fx.get(fx.shared, "auth.json"));
+}
+
+test "signing out marks an unchecked shared root and the sign-in and keys left in place are named" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    try fx.legacyData();
+    try fx.put(fx.legacy, "keys/metask.json", "FAKE-not-a-real-key");
+    try fx.put(fx.legacy, ".env", "FAKE_PROVIDER_API_KEY=FAKE-not-a-real-key\n");
+    const home = std.fs.path.dirname(fx.shared).?;
+    const own = try writeRecord(&fx, legacy_dir_name);
+    atSignOut(fx.arena(), testing.io, .{ .exe_path = own, .home = home, .state_root = fx.legacy });
+    try testing.expect(leftCredentials(fx.arena(), testing.io, .{ .exe_path = own, .home = home, .state_root = fx.legacy }) == null);
+    try fx.absent(fx.shared, marker_name);
+    const exe = try writeRecord(&fx, fx.shared);
+    try Dir.cwd().createDirPath(testing.io, fx.shared);
+    const inputs: StartupInputs = .{ .exe_path = exe, .home = home, .state_root = fx.shared };
+    atSignOut(fx.arena(), testing.io, inputs);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(fx.arena(), "{s}\n", .{fx.legacy}), try fx.get(fx.shared, marker_name));
+    const left = leftCredentials(fx.arena(), testing.io, inputs) orelse return error.TestExpectedLeftCredentials;
+    try testing.expectEqualStrings(fx.legacy, left.legacy);
+    try testing.expectEqualStrings("auth.json, oauth, keys, .env", try std.mem.join(fx.arena(), ", ", left.names));
+    try testing.expect(atStartup(fx.arena(), testing.io, inputs) == null);
+    try fx.absent(fx.shared, "config.json");
 }
 
 test "the startup check leaves an install on its own state root, or another root, alone" {
@@ -818,7 +998,8 @@ test "a legacy root whose entries cannot be read is a failure, not an empty root
     _ = platform.fs.chmod(legacy_z.ptr, 0o700);
     const second = atStartup(fx.arena(), testing.io, inputs) orelse return error.TestExpectedRecovery;
     try testing.expect(second.failure == null);
-    try testing.expectEqualStrings("old-auth", try fx.get(fx.shared, "auth.json"));
+    try testing.expectEqualStrings("old-config", try fx.get(fx.shared, "config.json"));
+    try fx.absent(fx.shared, "auth.json");
     _ = try fx.get(fx.shared, marker_name);
 }
 
@@ -850,8 +1031,7 @@ test "an entry of the shared root that cannot be looked at is a failure, never t
 
 fn racerTakesTheName(to: []const u8) void {
     const name = std.fs.path.basename(to);
-    if (std.mem.eql(u8, name, "auth.json")) Dir.cwd().writeFile(testing.io, .{ .sub_path = to, .data = "racer" }) catch {};
-    if (std.mem.eql(u8, name, "oauth")) Dir.cwd().createDir(testing.io, to, .default_dir) catch {};
+    if (std.mem.eql(u8, name, "config.json")) Dir.cwd().writeFile(testing.io, .{ .sub_path = to, .data = "racer" }) catch {};
     if (std.mem.eql(u8, name, "s2")) Dir.cwd().createDir(testing.io, to, .default_dir) catch {};
 }
 
@@ -862,14 +1042,12 @@ test "a file or directory created at the name just before it is published is nev
     try fx.legacyData();
     try fx.put(fx.shared, "projects/p1/s1/transcript.jsonl", "new-s1");
     const report = recover(fx.arena(), testing.io, fx.legacy, fx.shared, .{ .before_place = racerTakesTheName });
-    try testing.expectEqualStrings("racer", try fx.get(fx.shared, "auth.json"));
-    try fx.absent(fx.shared, "oauth/metask.json");
+    try testing.expectEqualStrings("racer", try fx.get(fx.shared, "config.json"));
     try fx.absent(fx.shared, "projects/p1/s2/transcript.jsonl");
     for (report.copied.items) |rel| {
-        try testing.expect(!std.mem.eql(u8, rel, "auth.json"));
-        try testing.expect(!std.mem.eql(u8, rel, "oauth"));
+        try testing.expect(!std.mem.eql(u8, rel, "config.json"));
     }
-    try testing.expectEqualStrings("old-config", try fx.get(fx.shared, "config.json"));
+    try testing.expectEqualStrings("old-history", try fx.get(fx.shared, "history"));
     try testing.expectEqualStrings("s3", try fx.get(fx.shared, "projects/p2/s3/transcript.jsonl"));
 }
 
