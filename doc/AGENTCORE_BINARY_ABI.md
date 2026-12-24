@@ -1381,7 +1381,7 @@ already have been prefetched). Its `model_error` reads:
   `refusal`. An unrecognized stop identifier is accepted as a completed answer,
   except when a tool call's arguments are not valid JSON: that reports
   `malformed_tool_call`. So does a Run whose model wrote an incomplete tool call
-  into its reasoning four replies in a row
+  into its reasoning or answer four replies in a row
   ([API.md](API.md#why-a-model-turn-failed)); those replies stay in the
   conversation.
 - `message`: the provider's explanation when it sent one (OpenAI's refusal text,

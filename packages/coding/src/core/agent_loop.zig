@@ -104,8 +104,8 @@ const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop re
 
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
-const RESEND_LEAKED_TOOL_CALL = "Your last reply wrote a tool call inside your reasoning, where it cannot be run, and it was not executed. Send it again as a real tool call.";
-const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls inside its reasoning instead of sending them, so they could not be run.";
+const RESEND_LEAKED_TOOL_CALL = "Your last reply wrote a tool call as plain text, where it cannot be run, and it was not executed. Send it again as a real tool call.";
+const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls as plain text instead of sending them, so they could not be run.";
 const MAX_LEAKED_CALL_RESENDS: u32 = 3;
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
@@ -1402,13 +1402,26 @@ fn lastCallWithoutRequiredArguments(blocks: []const msg.Block, tool_defs: []cons
 
 fn mayHoldLeakedCall(draft: *const kernel.AssistantDraft, stop_reason: api_stream.StopReason) bool {
     if (stop_reason == .max_tokens or stop_reason.isAbnormalTerminal()) return false;
-    if (draft.tool_uses.items.len != 0 or draft.blocks.items.len != 0) return false;
-    return std.mem.trim(u8, draft.text.items, " \t\r\n").len == 0;
+    return draft.tool_uses.items.len == 0 and draft.blocks.items.len == 0;
+}
+
+const LeakPlace = enum { reasoning, answer };
+
+fn leakPlace(draft: *const kernel.AssistantDraft) LeakPlace {
+    return if (std.mem.trim(u8, draft.text.items, " \t\r\n").len == 0) .reasoning else .answer;
+}
+
+fn inspectLeak(arena: std.mem.Allocator, draft: *const kernel.AssistantDraft, place: LeakPlace, offered: []const json_mod.ToolDefinition) !leaked_tool_call.Finding {
+    return switch (place) {
+        .reasoning => leaked_tool_call.inspectReasoning(arena, draft.thinking.items, offered),
+        .answer => leaked_tool_call.inspectAnswer(arena, draft.text.items, offered),
+    };
 }
 
 fn replaceLeakWithCalls(
     draft: *kernel.AssistantDraft,
-    reasoning_len: usize,
+    place: LeakPlace,
+    kept_len: usize,
     calls: []const leaked_tool_call.Call,
     rid: log.RequestId,
 ) !void {
@@ -1421,9 +1434,14 @@ fn replaceLeakWithCalls(
         const input = try draft.gpa.dupe(u8, call.input);
         draft.tool_uses.appendAssumeCapacity(.{ .id = id, .name = name, .input = input });
     }
-    draft.thinking.shrinkRetainingCapacity(reasoning_len);
-    for (draft.reasoning.items) |signed_copy| draft.gpa.free(signed_copy);
-    draft.reasoning.clearRetainingCapacity();
+    switch (place) {
+        .reasoning => {
+            draft.thinking.shrinkRetainingCapacity(kept_len);
+            for (draft.reasoning.items) |signed_copy| draft.gpa.free(signed_copy);
+            draft.reasoning.clearRetainingCapacity();
+        },
+        .answer => draft.text.shrinkRetainingCapacity(kept_len),
+    }
 }
 
 fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
@@ -4363,12 +4381,13 @@ const TurnDriver = struct {
             if (stream_completed and mayHoldLeakedCall(&draft, turn_stop_reason)) {
                 var leak_arena = std.heap.ArenaAllocator.init(allocator);
                 defer leak_arena.deinit();
-                switch (try leaked_tool_call.inspect(leak_arena.allocator(), draft.thinking.items, gated_tool_defs)) {
+                const place = leakPlace(&draft);
+                switch (try inspectLeak(leak_arena.allocator(), &draft, place, gated_tool_defs)) {
                     .none => {},
                     .unrecoverable => leaked_call_lost = true,
                     .recovered => |leak| {
-                        log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the reasoning", .{leak.calls.len});
-                        try replaceLeakWithCalls(&draft, leak.reasoning_len, leak.calls, rid);
+                        log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the {s}", .{ leak.calls.len, @tagName(place) });
+                        try replaceLeakWithCalls(&draft, place, leak.kept_len, leak.calls, rid);
                         turn_stop_reason = .tool_use;
                         for (draft.tool_uses.items) |call| {
                             if (observeCandidate(opts.response_observer, candidate, .{ .tool_use = .{
@@ -4713,13 +4732,13 @@ const TurnDriver = struct {
             backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
             if (leaked_call_resends == MAX_LEAKED_CALL_RESENDS) {
                 output_channel.close(.partial, assistant_text.items);
-                log.warnId("agent", rid, "tool call leaked into the reasoning again after {d} resend request(s); stopping", .{leaked_call_resends});
+                log.warnId("agent", rid, "tool call leaked as text again after {d} resend request(s); stopping", .{leaked_call_resends});
                 model_error.ensureAbnormalStop(.unknown, "malformed_tool_call", LEAKED_TOOL_CALLS_EXHAUSTED);
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
             leaked_call_resends += 1;
             output_channel.close(.commentary, assistant_text.items);
-            log.warnId("agent", rid, "tool call leaked into the reasoning could not be recovered; asking for it again {d}/{d}", .{ leaked_call_resends, MAX_LEAKED_CALL_RESENDS });
+            log.warnId("agent", rid, "tool call leaked as text could not be recovered; asking for it again {d}/{d}", .{ leaked_call_resends, MAX_LEAKED_CALL_RESENDS });
             try conversation.appendHostText(RESEND_LEAKED_TOOL_CALL);
             return .continue_run;
         }
@@ -12708,7 +12727,8 @@ test "a signed reasoning item goes with the turn when an unrecognized stop meets
 }
 
 const WRITE_TOOL = [_]json_mod.ToolDefinition{.{ .name = "Write", .description = "", .input_schema = .{ .required = &.{ "file_path", "content" } } }};
-const LEAKED_WRITE = "Write it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{s}/out.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">whole</｜DSML｜ parameter>";
+const LEAKED_WRITE = "Write it.</think>\n\n" ++ LEAKED_WRITE_CALL;
+const LEAKED_WRITE_CALL = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{s}/out.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">whole</｜DSML｜ parameter>";
 
 test "a tool call leaked into the reasoning runs as a real call and leaves the reasoning" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -12730,29 +12750,65 @@ test "a tool call leaked into the reasoning runs as a real call and leaves the r
     try std.testing.expectEqualStrings("Write", reply[1].tool_use.name);
 }
 
-test "a leaked tool call is still subject to the permission mode" {
+test "a tool call leaked into the answer runs as a real call and leaves the answer" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var fixture: ScriptedStopRun = undefined;
     try fixture.init();
     defer fixture.deinit();
     fixture.tool_defs = &WRITE_TOOL;
-    fixture.permission_mode = .dont_ask;
-    _ = try fixture.go(.end_turn, &.{.{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) }});
-    try std.testing.expect(!fixture.wrote());
-    try std.testing.expect(fixture.conversation.messages.items[2].blocks[0].tool_result.is_error);
+    const signed = "{\"signature\":\"covers the reasoning\"}";
+    const result = try fixture.go(.end_turn, &.{
+        .{ .thinking = "Need a file." },
+        .{ .reasoning = signed },
+        .{ .text = "Writing it.\n\n" },
+        .{ .text = try fixture.input(arena_state.allocator(), LEAKED_WRITE_CALL) },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+    const reply = fixture.conversation.messages.items[1].blocks;
+    try std.testing.expectEqual(@as(usize, 4), reply.len);
+    try std.testing.expectEqualStrings(signed, reply[0].reasoning_item.json);
+    try std.testing.expectEqualStrings("Need a file.", reply[1].thinking);
+    try std.testing.expectEqualStrings("Writing it.", reply[2].text);
+    try std.testing.expectEqualStrings("Write", reply[3].tool_use.name);
+}
+
+test "a leaked tool call is still subject to the permission mode" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.permission_mode = .dont_ask;
+        const arena = arena_state.allocator();
+        _ = try fixture.go(.end_turn, &.{switch (place) {
+            .reasoning => .{ .thinking = try fixture.input(arena, LEAKED_WRITE) },
+            .answer => .{ .text = try fixture.input(arena, LEAKED_WRITE_CALL) },
+        }});
+        try std.testing.expect(!fixture.wrote());
+        try std.testing.expect(fixture.conversation.messages.items[2].blocks[0].tool_result.is_error);
+    }
 }
 
 test "a leaked tool call that cannot be recovered is asked for again and then stops the run" {
-    var fixture: ScriptedStopRun = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    fixture.max_turns = 10;
-    const result = try fixture.go(.end_turn, &.{.{ .thinking = "import numpy\nPY</｜DSML｜ parameter>" }});
-    try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
-    try std.testing.expectEqual(MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
-    const request = fixture.conversation.messages.items[2].blocks;
-    try std.testing.expectEqualStrings(RESEND_LEAKED_TOOL_CALL, request[request.len - 1].text);
-    try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
-    try std.testing.expectEqualStrings(LEAKED_TOOL_CALLS_EXHAUSTED, fixture.detail.?.view().message);
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 10;
+        const result = try fixture.go(.end_turn, &.{switch (place) {
+            .reasoning => .{ .thinking = fragment },
+            .answer => .{ .text = fragment },
+        }});
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+        const request = fixture.conversation.messages.items[2].blocks;
+        try std.testing.expectEqualStrings(RESEND_LEAKED_TOOL_CALL, request[request.len - 1].text);
+        try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+        try std.testing.expectEqualStrings(LEAKED_TOOL_CALLS_EXHAUSTED, fixture.detail.?.view().message);
+    }
 }
