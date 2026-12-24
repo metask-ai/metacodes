@@ -198,6 +198,7 @@ pub fn isDirectoryKey(path: []const u8) bool {
 pub const DocumentError = error{
     UnsupportedSchemaVersion,
     InvalidDocument,
+    JsonNestingTooDeep,
     DuplicateProviderId,
     DuplicateAliasName,
     InvalidSlug,
@@ -797,8 +798,10 @@ fn parseInto(document: *Document, allocator: std.mem.Allocator, text: []const u8
     defer arena.deinit();
     const scratch = arena.allocator();
 
-    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch
-        return error.InvalidDocument;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch |err| return switch (err) {
+        error.JsonNestingTooDeep => error.JsonNestingTooDeep,
+        else => error.InvalidDocument,
+    };
     if (root != .object) return error.InvalidDocument;
 
     if (root.object.get("schema_version")) |value| {
@@ -1331,11 +1334,11 @@ test "an alias that cannot resolve is rejected at parse time" {
     ));
 }
 
-test "a control-plane document nested 300 levels deep is an invalid document" {
+test "a control-plane document nested 300 levels deep is refused as too deep" {
     const a = std.testing.allocator;
     const deep = try json_depth.nested(a, "{\"schema_version\":1,\"x\":", 300, "}");
     defer a.free(deep);
-    try std.testing.expectError(error.InvalidDocument, parse(a, deep));
+    try std.testing.expectError(error.JsonNestingTooDeep, parse(a, deep));
 }
 
 test "a full runtime selection round-trips including its route policy" {
