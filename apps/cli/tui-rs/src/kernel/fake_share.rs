@@ -40,6 +40,7 @@ use super::share::SeenRequest;
 use super::share::SessionText;
 use super::share::Wrote;
 use super::share::delete_copy_request;
+use super::share_steps::ExitClock;
 use super::share_steps::Leaving;
 use super::share_steps::SessionSteps;
 use super::share_steps::confirm_and_offer;
@@ -51,6 +52,7 @@ pub const MINE: &str = "00000000000000aa";
 pub const THEIRS: &str = "00000000000000bb";
 pub const SESSION_NEEDED: &str = "NoSession";
 pub const GOAL_WITHHELD: &str = "HandoffInProgress";
+const SAVING_STEP: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bound {
@@ -705,26 +707,35 @@ impl super::fake::FakeKernel {
 
     pub(super) fn fake_exit(
         &mut self,
-        limit: Duration,
+        clock: &ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Exit {
         self.share.log.push(Logged::ExitSettled);
-        let leaving = Leaving::default();
+        let leaving = Leaving::timed_by(clock);
         let (done, settled) = std::sync::mpsc::channel();
-        if !self.share.exit_hangs {
+        if !self.share.exit_hangs && !self.is_stuck() {
             let settlement = settle_exit(self, &leaving);
             let done = done.clone();
             let takes = self.share.exit_takes.unwrap_or_default();
             if takes.is_zero() {
                 let _ = done.send(settlement);
             } else {
+                let saving = leaving.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(takes);
+                    let until = std::time::Instant::now() + takes;
+                    loop {
+                        let left = until.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(left.min(SAVING_STEP));
+                        saving.progressed();
+                    }
                     let _ = done.send(settlement);
                 });
             }
         }
-        let exit = wait_for_exit(&settled, &leaving, limit, stop);
+        let exit = wait_for_exit(&settled, &leaving, clock, stop);
         drop(done);
         exit
     }

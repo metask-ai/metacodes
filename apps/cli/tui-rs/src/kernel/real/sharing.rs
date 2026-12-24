@@ -25,6 +25,7 @@ use super::super::share::RequestId;
 use super::super::share::SeenRequest;
 use super::super::share::SessionText;
 use super::super::share::Settlement;
+use super::super::share_steps::ExitClock;
 use super::super::share_steps::Leaving;
 use super::super::share_steps::SessionSteps;
 use super::super::share_steps::confirm_and_offer;
@@ -40,9 +41,11 @@ const STOP_BACKGROUND: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const _: () = assert!(
     crate::term::rescue::ENDING_LIMIT_S as u64
-        > crate::app::attach::UNSAVED_TURN_WAIT.as_secs() + STOP_BACKGROUND.as_secs() + 10
+        >= crate::app::attach::EXIT_CEILING.as_secs() + STOP_BACKGROUND.as_secs() + 5
 );
+const _: () = assert!(STOP_BACKGROUND.as_secs() < crate::app::attach::EXIT_WAIT.as_secs());
 const LEFTOVER_CHECK: Duration = Duration::from_millis(5);
+const WIND_DOWN_CHECK: Duration = Duration::from_millis(20);
 const MAX_ANCHOR_BYTES: u64 = 1024;
 const POLL_ONCE: &str = r#"{"action":"poll","host_wakeups":0}"#;
 
@@ -410,17 +413,55 @@ impl SessionSteps for Port {
     }
 }
 
-fn stop_background_jobs(library: Library, session: Shared<Session>, limit: Duration) {
-    let (done, stopped) = mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("agentcore-stop-jobs".into())
-        .stack_size(JOB_STACK_BYTES)
-        .spawn(move || {
-            let (library, session) = (library, session);
-            let _ = crate::term::catch_in_job(|| cancel_running_jobs(library.api.0, session.0));
-            let _ = done.send(());
-        });
-    let _ = stopped.recv_timeout(limit);
+struct StopBackground {
+    library: Library,
+    session: Shared<Session>,
+    started: Option<(Instant, mpsc::Receiver<()>)>,
+}
+
+impl StopBackground {
+    fn new(library: Library, session: Shared<Session>) -> Self {
+        Self {
+            library,
+            session,
+            started: None,
+        }
+    }
+
+    fn near(&mut self, clock: &ExitClock) {
+        if clock.left() <= STOP_BACKGROUND {
+            self.start();
+        }
+    }
+
+    fn start(&mut self) {
+        if cfg!(windows) || self.started.is_some() {
+            return;
+        }
+        let (done, stopped) = mpsc::channel();
+        let (library, session) = (self.library.clone(), Shared(self.session.0));
+        let _ = std::thread::Builder::new()
+            .name("agentcore-stop-jobs".into())
+            .stack_size(JOB_STACK_BYTES)
+            .spawn(move || {
+                let (library, session) = (library, session);
+                let _ = crate::term::catch_in_job(|| cancel_running_jobs(library.api.0, session.0));
+                let _ = done.send(());
+            });
+        self.started = Some((Instant::now(), stopped));
+    }
+
+    fn finished(&mut self, given_up: bool) -> bool {
+        if given_up {
+            self.start();
+        }
+        match &self.started {
+            None => true,
+            Some((at, stopped)) => stopped
+                .recv_timeout((*at + STOP_BACKGROUND).saturating_duration_since(Instant::now()))
+                .is_ok(),
+        }
+    }
 }
 
 fn cancel_running_jobs(api: sys::Api, session: Session) {
@@ -812,7 +853,7 @@ impl RealKernel {
 
     pub(super) fn settle(
         &mut self,
-        limit: Duration,
+        clock: &ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Exit {
         if self.session.is_null() {
@@ -829,7 +870,7 @@ impl RealKernel {
                 .collect(),
             compaction: self.compaction.take().map(|job| job.handle),
         };
-        let leaving = Leaving::default();
+        let leaving = Leaving::timed_by(clock);
         let watched = leaving.clone();
         let (done, settled) = mpsc::channel();
         let settling = std::thread::Builder::new()
@@ -842,19 +883,48 @@ impl RealKernel {
                     let _ = done.send(settlement);
                 }
             });
-        let exit = wait_for_exit(&settled, &leaving, limit, stop);
+        let mut background = StopBackground::new(library, session);
+        let exit = wait_for_exit(&settled, &leaving, clock, &mut |wait| {
+            background.near(clock);
+            stop(wait)
+        });
         match (&exit, settling) {
             (Exit::Settled(_), Ok(handle)) => {
                 let _ = handle.join();
+                if !background.finished(false) {
+                    self.host.abandoned = true;
+                }
             }
             _ => {
                 self.host.abandoned = true;
-                if !cfg!(windows) {
-                    stop_background_jobs(library, session, STOP_BACKGROUND);
-                }
+                background.finished(true);
             }
         }
         exit
+    }
+
+    pub(super) fn wind_down_run(
+        &mut self,
+        clock: &ExitClock,
+        stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> bool {
+        let Some(worker) = &self.worker else {
+            return true;
+        };
+        let mut background = StopBackground::new(self.library(), Shared(self.session));
+        while !worker.handle.is_finished() {
+            let left = clock.left();
+            if left.is_zero() || stop(left.min(WIND_DOWN_CHECK)) {
+                self.host.abandoned = true;
+                background.finished(true);
+                return false;
+            }
+            background.near(clock);
+        }
+        if !background.finished(false) {
+            self.host.abandoned = true;
+        }
+        true
     }
 
     pub(super) fn stored_anchor(&self) -> Option<ContentId> {

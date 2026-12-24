@@ -44,6 +44,7 @@ use metacodes_tui::kernel::share::SeenReply;
 use metacodes_tui::kernel::share::SeenRequest;
 use metacodes_tui::kernel::share::Wrote;
 use metacodes_tui::kernel::share::open_refusal;
+use metacodes_tui::kernel::share_steps::ExitClock;
 use metacodes_tui::term::title;
 
 const OWN: &str = "aaaa00000000000000000001";
@@ -1508,12 +1509,12 @@ fn leaving_gives_up_at_once_when_told_and_at_the_limit_otherwise_without_an_anch
     assert!(started.elapsed() < attach::EXIT_WAIT / 2);
     assert_eq!(d.kernel.share.anchor, None);
 
-    let exit = d
-        .kernel
-        .settle_for_exit(Duration::from_millis(60), &mut |wait| {
-            std::thread::sleep(wait);
-            false
-        });
+    let exit =
+        d.kernel
+            .settle_for_exit(&ExitClock::fixed(Duration::from_millis(60)), &mut |wait| {
+                std::thread::sleep(wait);
+                false
+            });
     assert_eq!(exit, metacodes_tui::kernel::share::Exit::Unfinished);
     assert_eq!(d.kernel.share.anchor, None);
 }
@@ -3031,14 +3032,19 @@ fn a_session_that_is_not_let_go_says_so_until_a_later_try_works() {
 }
 
 #[test]
-fn how_long_an_exit_waits_depends_on_what_would_be_lost() {
-    let wait = attach::exit_wait;
-    for unsaved_turn in [false, true] {
-        assert_eq!(wait(true, true, unsaved_turn), attach::CLOSED_WINDOW_WAIT);
-    }
+fn every_exit_has_one_limit_that_only_progress_extends_up_to_the_ceiling() {
+    let clock = attach::exit_clock(true, true);
+    assert_eq!(
+        (clock.limit(), clock.ceiling()),
+        (attach::CLOSED_WINDOW_WAIT, attach::CLOSED_WINDOW_WAIT)
+    );
     for (ended, on_windows) in [(false, true), (true, false), (false, false)] {
-        assert_eq!(wait(ended, on_windows, false), attach::EXIT_WAIT);
-        assert_eq!(wait(ended, on_windows, true), attach::UNSAVED_TURN_WAIT);
+        let clock = attach::exit_clock(ended, on_windows);
+        assert_eq!(
+            (clock.limit(), clock.ceiling()),
+            (attach::EXIT_WAIT, attach::EXIT_CEILING)
+        );
+        assert!(clock.left() <= attach::EXIT_WAIT);
     }
 }
 

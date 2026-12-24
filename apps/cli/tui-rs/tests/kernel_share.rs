@@ -38,6 +38,7 @@ use metacodes_tui::kernel::share::Exit;
 use metacodes_tui::kernel::share::Job;
 use metacodes_tui::kernel::share::JobId;
 use metacodes_tui::kernel::share::JobResult;
+use metacodes_tui::kernel::share_steps::ExitClock;
 use serde_json::Value;
 use serde_json::json;
 
@@ -92,6 +93,10 @@ impl World {
     }
 
     fn tui(&self, extra: &[&str]) -> Session {
+        self.tui_with(extra, &[])
+    }
+
+    fn tui_with(&self, extra: &[&str], env: &[(&str, &str)]) -> Session {
         let mut args = self.args();
         args.extend(["--no-kitty", "--permission", "bypass"].map(str::to_string));
         args.extend(extra.iter().map(|a| a.to_string()));
@@ -107,6 +112,7 @@ impl World {
             ]
             .into_iter()
             .chain(kernel_support::bundle_tools_env())
+            .chain(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
             .collect(),
         };
         let home = tempfile::tempdir().expect("home");
@@ -1173,10 +1179,11 @@ fn compact_then_leave(finished_first: bool) {
                 gate.open();
             });
         }
-        let exit = kernel.settle_for_exit(Duration::from_secs(20), &mut |wait| {
-            std::thread::sleep(wait);
-            false
-        });
+        let exit =
+            kernel.settle_for_exit(&ExitClock::fixed(Duration::from_secs(20)), &mut |wait| {
+                std::thread::sleep(wait);
+                false
+            });
         assert!(matches!(exit, Exit::Settled(_)), "{exit:?}");
         let after = content_of(&mut kernel, &mut inbox, 4, SESSION);
         assert_ne!(after, before, "the compaction left the content as it was");
@@ -1484,10 +1491,11 @@ fn an_exit_that_gives_up_on_a_reply_writes_no_anchor_and_stops_the_background_co
                 KernelMsg::Event(metacodes_tui::kernel::CoreEvent::TextChunk(_))
             )
         });
-        let exit = kernel.settle_for_exit(Duration::from_millis(500), &mut |wait| {
-            std::thread::sleep(wait);
-            false
-        });
+        let exit =
+            kernel.settle_for_exit(&ExitClock::fixed(Duration::from_millis(500)), &mut |wait| {
+                std::thread::sleep(wait);
+                false
+            });
         assert_eq!(exit, Exit::Unfinished);
         assert!(
             cfg!(windows) || background.stopped(),
@@ -1549,4 +1557,128 @@ fn a_goal_that_was_not_saved_moves_no_anchor_until_it_is() {
         assert_eq!(goal_of(&session)["objective"], "write the docs");
         assert_ne!(kernel.goal_anchor(), anchor);
     });
+}
+
+mod stuck_tool {
+    use super::*;
+    #[cfg(unix)]
+    use metacodes_tui::app::attach::EXIT_WAIT;
+    use metacodes_tui::kernel::real::STUCK_TOOL_ENV;
+
+    const MARGIN: Duration = Duration::from_millis(2500);
+
+    fn world() -> World {
+        World::new(vec![
+            text("first answer"),
+            Step::Tool("Glob".into(), json!({ "pattern": "*.md" })),
+            text("second answer"),
+        ])
+    }
+
+    fn stuck_holder(world: &World) -> Session {
+        let mut a = world.tui_with(&[], &[(STUCK_TOOL_ENV, "Glob")]);
+        turn(&mut a, "first question", "first answer");
+        say(&mut a, "look around");
+        until(&mut a, "Glob");
+        a.wait_for("the run", |s| s.status().contains("generating"));
+        a.send(b"\x1b");
+        within(
+            &mut a,
+            Duration::from_secs(1),
+            "Stopping… Glob has not responded yet",
+        );
+        a
+    }
+
+    fn watcher(world: &World) -> Session {
+        let mut b = world.tui(&[]);
+        resume_first(&mut b);
+        until(&mut b, "Running in another MetaCodes window");
+        b
+    }
+
+    fn left_the_screen(s: &Session) {
+        assert!(!s.screen().alternate_screen(), "{}", s.dump());
+        #[cfg(unix)]
+        if let Some(lflag) = s.termios_lflag() {
+            assert_ne!(lflag & libc::ICANON, 0, "{}", s.dump());
+            assert_ne!(lflag & libc::ECHO, 0, "{}", s.dump());
+        }
+    }
+
+    #[cfg(unix)]
+    fn nothing_left_of(pid: u32) {
+        let group = -(pid as libc::pid_t);
+        let alive = unsafe { libc::kill(group, 0) } == 0;
+        assert!(!alive, "a process of the window's group is still alive");
+    }
+
+    fn continued_elsewhere(world: &World, b: &mut Session) {
+        within(b, Duration::from_secs(5), "You can continue here.");
+        turn(b, "second question", "second answer");
+        assert!(world.asked().iter().any(|t| t.contains("second question")));
+    }
+
+    #[cfg(unix)]
+    fn ended_while_stuck(signal: libc::c_int, name: &str) {
+        let world = world();
+        let mut a = stuck_holder(&world);
+        let mut b = watcher(&world);
+        let pid = a.pid().expect("pid");
+        let sent = Instant::now();
+        a.signal(signal);
+        let (_, died_of) = a.wait_end();
+        let took = sent.elapsed();
+        assert!(
+            took < EXIT_WAIT + MARGIN,
+            "left after {took:?}\n{}",
+            a.dump()
+        );
+        assert!(died_of.unwrap_or_default().contains(name), "{}", a.dump());
+        left_the_screen(&a);
+        nothing_left_of(pid);
+        continued_elsewhere(&world, &mut b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminated_window_stuck_in_a_tool_ends_in_time_and_lets_the_session_go() {
+        if skipped() {
+            return;
+        }
+        ended_while_stuck(libc::SIGTERM, "Terminated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_window_stuck_in_a_tool_ends_in_time_and_lets_the_session_go() {
+        if skipped() {
+            return;
+        }
+        ended_while_stuck(libc::SIGHUP, "Hangup");
+    }
+
+    #[test]
+    fn a_window_stuck_in_a_tool_is_forced_out_by_exit_and_lets_the_session_go() {
+        if skipped() {
+            return;
+        }
+        let world = world();
+        let mut a = stuck_holder(&world);
+        let mut b = watcher(&world);
+        let exit = |s: &mut Session| say(s, "/exit");
+        exit(&mut a);
+        within(&mut a, Duration::from_secs(6), "ctrl+c to quit");
+        exit(&mut a);
+        until(
+            &mut a,
+            "This turn is not saved yet. Run /exit again to force quit",
+        );
+        let forced = Instant::now();
+        exit(&mut a);
+        assert_eq!(a.wait_exit(), 0, "{}", a.dump());
+        assert!(forced.elapsed() < MARGIN, "{:?}", forced.elapsed());
+        left_the_screen(&a);
+        continued_elsewhere(&world, &mut b);
+    }
 }

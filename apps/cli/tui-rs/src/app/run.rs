@@ -29,6 +29,7 @@ use crate::kernel::CoreEvent;
 use crate::kernel::Kernel;
 use crate::kernel::KernelMsg;
 use crate::kernel::KernelSink;
+use crate::kernel::share_steps::ExitClock;
 use crate::term::TermGuard;
 use crate::term::TermOptions;
 use crate::term::title;
@@ -384,15 +385,19 @@ where
         kernel.abort();
     }
     let ended = crate::term::ended_by().is_some();
-    let limit = super::attach::exit_wait(ended, cfg!(windows), state.is_generating());
-    let mut patience = Patience::default();
+    let clock = super::attach::exit_clock(ended, cfg!(windows));
+    let mut patience = Patience {
+        forced: state.forced_exit,
+        ..Patience::default()
+    };
     let mut saving_shown = false;
-    let unsaved = super::attach::leave(&mut state, &mut kernel, limit, &mut |state, wait| {
-        if state.share.saving && !std::mem::replace(&mut saving_shown, true) {
-            let _ = terminal.draw(|frame| view::render(state, frame));
-        }
-        patience.ran_out(&rx, wait, cfg!(windows))
-    });
+    let unsaved =
+        super::attach::leave_timed(&mut state, &mut kernel, &clock, &mut |state, wait| {
+            if state.share.saving && !std::mem::replace(&mut saving_shown, true) {
+                let _ = terminal.draw(|frame| view::render(state, frame));
+            }
+            patience.ran_out(&rx, &clock, wait, cfg!(windows))
+        });
     if let Some(path) = &history_path {
         let _ = crate::composer::history::save(path, &state.history);
     }
@@ -440,10 +445,20 @@ where
 #[derive(Default)]
 struct Patience {
     closed_at: Option<Instant>,
+    forced: bool,
 }
 
 impl Patience {
-    fn ran_out(&mut self, rx: &mpsc::Receiver<Incoming>, wait: Duration, on_windows: bool) -> bool {
+    fn ran_out(
+        &mut self,
+        rx: &mpsc::Receiver<Incoming>,
+        clock: &ExitClock,
+        wait: Duration,
+        on_windows: bool,
+    ) -> bool {
+        if self.forced {
+            return true;
+        }
         match rx.recv_timeout(wait) {
             Ok(Incoming::Term(crossterm::event::Event::Key(key), _)) => {
                 if key.kind == crossterm::event::KeyEventKind::Press
@@ -458,6 +473,9 @@ impl Patience {
             Ok(Incoming::InputClosed | Incoming::Ending) => {
                 self.closed_at.get_or_insert_with(Instant::now);
             }
+            Ok(Incoming::Kernel(
+                KernelMsg::Event(_) | KernelMsg::RunEnded(_) | KernelMsg::Compacted(_),
+            )) => clock.progressed(),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
         }
@@ -1839,6 +1857,7 @@ fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
 
 #[cfg(test)]
 mod pump_tests {
+    use super::ExitClock;
     use super::Patience;
     use super::mpsc;
     use std::collections::VecDeque;
@@ -1967,15 +1986,16 @@ mod pump_tests {
     fn a_window_that_closes_during_the_exit_does_not_cut_the_saving_short() {
         let (tx, rx) = mpsc::channel();
         let moment = Duration::from_millis(1);
+        let clock = ExitClock::fixed(Duration::from_secs(60));
         let mut patience = Patience::default();
         for closing in [Incoming::InputClosed, Incoming::Ending] {
             tx.send(closing).unwrap();
-            assert!(!patience.ran_out(&rx, moment, false));
-            assert!(!patience.ran_out(&rx, moment, true));
+            assert!(!patience.ran_out(&rx, &clock, moment, false));
+            assert!(!patience.ran_out(&rx, &clock, moment, true));
         }
         patience.closed_at = Instant::now().checked_sub(super::super::attach::CLOSED_WINDOW_WAIT);
-        assert!(!patience.ran_out(&rx, moment, false));
-        assert!(patience.ran_out(&rx, moment, true));
+        assert!(!patience.ran_out(&rx, &clock, moment, false));
+        assert!(patience.ran_out(&rx, &clock, moment, true));
 
         let press = |c| {
             Incoming::Term(
@@ -1988,9 +2008,44 @@ mod pump_tests {
         };
         let mut patience = Patience::default();
         tx.send(press('l')).unwrap();
-        assert!(!patience.ran_out(&rx, moment, false));
+        assert!(!patience.ran_out(&rx, &clock, moment, false));
         tx.send(press('c')).unwrap();
-        assert!(patience.ran_out(&rx, moment, false));
+        assert!(patience.ran_out(&rx, &clock, moment, false));
+    }
+
+    #[test]
+    fn what_the_kernel_says_during_the_exit_is_progress_and_a_forced_exit_waits_for_nothing() {
+        let (tx, rx) = mpsc::channel();
+        let moment = Duration::from_millis(1);
+        let clock = ExitClock::new(Duration::from_millis(200), Duration::from_secs(30));
+        let first = clock.deadline();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut patience = Patience::default();
+        tx.send(Incoming::Kernel(KernelMsg::Warning("noted".into())))
+            .unwrap();
+        assert!(!patience.ran_out(&rx, &clock, moment, false));
+        assert_eq!(clock.deadline(), first);
+        for said in [
+            KernelMsg::Event(CoreEvent::TextChunk("x".into())),
+            KernelMsg::RunEnded(crate::kernel::RunEnd::new(
+                crate::kernel::RunOutcome::Aborted,
+                None,
+            )),
+        ] {
+            let before = clock.deadline();
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(Incoming::Kernel(said)).unwrap();
+            assert!(!patience.ran_out(&rx, &clock, moment, false));
+            assert!(clock.deadline() > before);
+        }
+
+        let mut forced = Patience {
+            forced: true,
+            ..Patience::default()
+        };
+        let asked = Instant::now();
+        assert!(forced.ran_out(&rx, &clock, Duration::from_secs(5), false));
+        assert!(asked.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use super::event::ToolStart;
 use super::event::Usage;
 
 pub const CALLBACK_PANIC: &str = "demo script panicked inside a kernel callback";
+const WIND_DOWN_CHECK: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pace {
@@ -76,6 +77,7 @@ pub enum Step {
     Stderr(String),
     Panic,
     CallbackPanic,
+    Stuck,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +267,7 @@ impl Script {
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
                 "callback-panic" => Step::CallbackPanic,
+                "stuck" => Step::Stuck,
                 other => return Err(err(&format!("unknown step `{other}`"))),
             };
             steps.push(step);
@@ -343,6 +346,7 @@ enum Blocked {
     No,
     Input,
     Answer,
+    Stuck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,6 +438,7 @@ pub struct FakeKernel {
     pub compact_held: bool,
     compacting: bool,
     pub compact_aborts: usize,
+    pub ignored_aborts: usize,
     pub compact_finishes: usize,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
@@ -553,6 +558,7 @@ impl FakeKernel {
             compact_held: false,
             compacting: false,
             compact_aborts: 0,
+            ignored_aborts: 0,
             compact_finishes: 0,
             goal: None,
             refuse_goal: None,
@@ -929,6 +935,10 @@ impl FakeKernel {
                 })
                 .join();
             }
+            Step::Stuck => {
+                self.blocked = Blocked::Stuck;
+                return false;
+            }
         }
         true
     }
@@ -941,6 +951,10 @@ impl FakeKernel {
 }
 
 impl FakeKernel {
+    pub fn is_stuck(&self) -> bool {
+        self.blocked == Blocked::Stuck
+    }
+
     fn start(&mut self, text: &str, source: super::protections::RunSource) -> Result<(), String> {
         if self.compacting {
             return Err("Busy".to_string());
@@ -1062,6 +1076,10 @@ impl Kernel for FakeKernel {
                 outcome: super::CompactOutcome::Aborted,
                 ..Default::default()
             })));
+            return;
+        }
+        if self.blocked == Blocked::Stuck {
+            self.ignored_aborts += 1;
             return;
         }
         if !self.run_active && self.blocked != Blocked::Answer {
@@ -1405,10 +1423,26 @@ impl Kernel for FakeKernel {
 
     fn settle_for_exit(
         &mut self,
-        limit: Duration,
+        clock: &super::share_steps::ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> super::share::Exit {
-        self.fake_exit(limit, stop)
+        self.fake_exit(clock, stop)
+    }
+
+    fn wind_down(
+        &mut self,
+        clock: &super::share_steps::ExitClock,
+        stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> bool {
+        if self.blocked != Blocked::Stuck {
+            return true;
+        }
+        loop {
+            let left = clock.left();
+            if left.is_zero() || stop(left.min(WIND_DOWN_CHECK)) {
+                return false;
+            }
+        }
     }
 
     fn goal_anchor(&mut self) -> Option<super::share::ContentId> {

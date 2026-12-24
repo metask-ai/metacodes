@@ -63,6 +63,10 @@ pub fn now_without_args(args: &str) -> DuringReply {
     }
 }
 
+pub fn asks_to_exit(line: &str) -> bool {
+    trim_line(line) == "exit" || slash(line).is_some_and(|s| s.name == "exit" && s.args.is_empty())
+}
+
 pub fn during_reply(line: &str, is_skill: impl FnOnce(&str) -> bool) -> Option<DuringReply> {
     let trimmed = trim_line(line);
     if trimmed == "exit" {

@@ -654,10 +654,17 @@ pub trait Kernel {
     }
     fn settle_for_exit(
         &mut self,
-        _limit: std::time::Duration,
+        _clock: &share_steps::ExitClock,
         _stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> share::Exit {
         share::Exit::Unfinished
+    }
+    fn wind_down(
+        &mut self,
+        _clock: &share_steps::ExitClock,
+        _stop: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> bool {
+        true
     }
     fn goal_anchor(&mut self) -> Option<share::ContentId> {
         None

@@ -50,6 +50,7 @@ use crate::kernel::share::Removal;
 use crate::kernel::share::RequestId;
 use crate::kernel::share::SeenRequest;
 use crate::kernel::share::SessionText;
+use crate::kernel::share_steps::ExitClock;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
 
@@ -64,8 +65,8 @@ pub const FLASH: Duration = Duration::from_secs(2);
 pub const COPY_PROBE: Duration = Duration::from_millis(500);
 pub const NOTE: Duration = Duration::from_secs(8);
 pub const EXIT_WAIT: Duration = Duration::from_secs(5);
+pub const EXIT_CEILING: Duration = Duration::from_secs(30);
 pub const CLOSED_WINDOW_WAIT: Duration = Duration::from_secs(3);
-pub const UNSAVED_TURN_WAIT: Duration = Duration::from_secs(60);
 pub const SAVING_AFTER: Duration = Duration::from_millis(500);
 const MAX_CONFIRMS: u8 = 3;
 
@@ -3203,13 +3204,11 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, act: Act) -> Option<Event> {
     Some(Event::Share(answer))
 }
 
-pub fn exit_wait(ended: bool, on_windows: bool, unsaved_turn: bool) -> Duration {
+pub fn exit_clock(ended: bool, on_windows: bool) -> ExitClock {
     if ended && on_windows {
-        CLOSED_WINDOW_WAIT
-    } else if unsaved_turn {
-        UNSAVED_TURN_WAIT
+        ExitClock::fixed(CLOSED_WINDOW_WAIT)
     } else {
-        EXIT_WAIT
+        ExitClock::new(EXIT_WAIT, EXIT_CEILING)
     }
 }
 
@@ -3219,29 +3218,37 @@ pub fn leave<K: Kernel + ?Sized>(
     limit: Duration,
     stop: &mut dyn FnMut(&UiState, Duration) -> bool,
 ) -> Option<String> {
-    if !state.share.on {
-        return None;
-    }
-    if let Some(viewer) = state.share.viewer() {
+    leave_timed(state, kernel, &ExitClock::fixed(limit), stop)
+}
+
+pub fn leave_timed<K: Kernel + ?Sized>(
+    state: &mut UiState,
+    kernel: &mut K,
+    clock: &ExitClock,
+    stop: &mut dyn FnMut(&UiState, Duration) -> bool,
+) -> Option<String> {
+    if let Some(viewer) = state.share.viewer().filter(|_| state.share.on) {
         if let Takeover::Requesting { request, .. } = &viewer.takeover {
             let _ = kernel.cancel_handoff(&viewer.target.id, request);
         }
-        return None;
-    }
-    if state.share.syncing().is_some() {
-        return None;
     }
     let asked = Instant::now();
-    let exit = kernel.settle_for_exit(limit, &mut |wait| {
+    if !state.share.on || state.share.viewer().is_some() || state.share.syncing().is_some() {
+        let ended = kernel.wind_down(clock, &mut |wait| {
+            state.share.saving = asked.elapsed() >= SAVING_AFTER;
+            stop(state, wait)
+        });
+        if !ended {
+            given_up(state);
+        }
+        return None;
+    }
+    let exit = kernel.settle_for_exit(clock, &mut |wait| {
         state.share.saving = asked.elapsed() >= SAVING_AFTER;
         stop(state, wait)
     });
     let Exit::Settled(settlement) = exit else {
-        crate::term::console_log::record(|| "left before the session was settled".to_string());
-        state.share.turn_at_risk = state.is_generating();
-        if state.share.turn_at_risk {
-            crate::term::console_log::record(|| text::TURN_AT_RISK.to_string());
-        }
+        given_up(state);
         return None;
     };
     let mut warnings = Vec::new();
@@ -3257,4 +3264,12 @@ pub fn leave<K: Kernel + ?Sized>(
         warnings.push(text::goal_unsaved(&why));
     }
     (!warnings.is_empty()).then(|| warnings.join("\n"))
+}
+
+fn given_up(state: &mut UiState) {
+    crate::term::console_log::record(|| "left before the session was settled".to_string());
+    state.share.turn_at_risk = state.is_generating();
+    if state.share.turn_at_risk {
+        crate::term::console_log::record(|| text::TURN_AT_RISK.to_string());
+    }
 }
