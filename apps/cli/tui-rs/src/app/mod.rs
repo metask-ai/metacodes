@@ -338,6 +338,7 @@ pub enum Event {
     SessionCleared(Result<(), String>),
     BackgroundKilled(Result<usize, String>),
     CronDue(Result<Vec<String>, String>),
+    SkillsBound(Result<String, String>),
     WakeupStopped(Result<crate::kernel::WakeupStop, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
@@ -526,6 +527,7 @@ pub struct UiState {
     pub teamwork: Option<teamwork::Pending>,
     pub teamwork_board: Option<teamwork::Board>,
     pub skill_catalog: Option<skills::BoundCatalog>,
+    pub skills_unbound: Option<String>,
     pub skill_rows: Vec<complete::SlashCmd>,
     pub preview: u64,
     pub slash_rows: Vec<complete::SlashCmd>,
@@ -655,6 +657,7 @@ impl UiState {
             teamwork: None,
             teamwork_board: None,
             skill_catalog: None,
+            skills_unbound: None,
             skill_rows: Vec::new(),
             preview: 0,
             slash_rows: Vec::new(),
@@ -1644,6 +1647,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fire_next_wakeup(state)
             }
         }
+        Event::SkillsBound(outcome) => skills::bound(state, outcome),
         Event::WakeupStopped(result) => goal::wakeup_stopped(state, result),
         Event::BackgroundKilled(result) => {
             let (kind, text) = match result {

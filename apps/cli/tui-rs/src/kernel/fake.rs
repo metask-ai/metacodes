@@ -384,6 +384,7 @@ pub struct FakeKernel {
     pub cancelled: Vec<String>,
     pub background_shells: usize,
     pub due: Vec<String>,
+    pub rebound_skills: Option<Result<String, String>>,
     pub wakeup: Result<super::Wakeup, String>,
     pub refuse_wakeup_cancel: Option<String>,
     pub cancelled_wakeups: Vec<String>,
@@ -505,6 +506,7 @@ impl FakeKernel {
             cancelled: Vec::new(),
             background_shells: 0,
             due: Vec::new(),
+            rebound_skills: None,
             wakeup: Ok(super::Wakeup::Absent),
             refuse_wakeup_cancel: None,
             cancelled_wakeups: Vec::new(),
@@ -1458,6 +1460,10 @@ impl Kernel for FakeKernel {
 
     fn store_goal_anchor(&mut self, content_id: Option<&super::share::ContentId>) {
         self.fake_store_anchor(content_id);
+    }
+
+    fn take_rebound_skills(&mut self) -> Option<Result<String, String>> {
+        self.rebound_skills.take()
     }
 
     fn take_due(&mut self) -> Result<Vec<String>, String> {

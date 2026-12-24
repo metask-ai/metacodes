@@ -1768,3 +1768,129 @@ mod stuck_tool {
         continued_elsewhere(&world, &mut b);
     }
 }
+
+fn add_skill(world: &World, name: &str, description: &str, body: &str) {
+    let dir = world.path("work").join(".claude/skills").join(name);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+    )
+    .expect("skill");
+}
+
+#[track_caller]
+fn skill_works(world: &World, s: &mut Session, skill: &str, answer: &str, sent: &str) {
+    turn(s, &format!("/{skill}"), answer);
+    let body = world
+        .provider
+        .bodies()
+        .last()
+        .expect("a request")
+        .to_string();
+    assert!(body.contains(sent), "{sent:?} not in {body}\n{}", s.dump());
+}
+
+#[test]
+fn skills_work_after_a_start_that_names_the_session_and_after_clear() {
+    if skipped() {
+        return;
+    }
+    for by_title in [false, true] {
+        let world = World::new(vec![
+            text("first answer"),
+            text("hello there"),
+            text("second answer"),
+            text("hello again"),
+        ]);
+        add_skill(
+            &world,
+            "greet",
+            "Greets people warmly",
+            "Say hello politely.",
+        );
+        let mut a = world.tui(&[]);
+        turn(&mut a, "first question", "first answer");
+        quit(&mut a);
+        let id = id_of(&world.only_session());
+        let named = if by_title { "first question" } else { &id };
+        let mut b = world.tui(&["--resume", named]);
+        until(&mut b, "⏺ first answer");
+        b.wait_for("the session is writable", |s| has(s, PLACEHOLDER));
+        skill_works(
+            &world,
+            &mut b,
+            "greet",
+            "hello there",
+            "Say hello politely.",
+        );
+        turn(&mut b, "second question", "second answer");
+        let body = world
+            .provider
+            .bodies()
+            .last()
+            .expect("a request")
+            .to_string();
+        assert!(body.contains("Greets people warmly"), "{body}");
+        say(&mut b, "/clear");
+        b.wait_for("a new session", |s| !has(s, "second answer"));
+        skill_works(
+            &world,
+            &mut b,
+            "greet",
+            "hello again",
+            "Say hello politely.",
+        );
+        quit(&mut b);
+    }
+}
+
+#[test]
+fn skills_work_after_a_session_named_at_the_start_is_taken_over() {
+    if skipped() {
+        return;
+    }
+    for let_go in [false, true] {
+        let world = World::new(vec![
+            text("first answer"),
+            text("hello there"),
+            text("a wave back"),
+        ]);
+        add_skill(
+            &world,
+            "greet",
+            "Greets people warmly",
+            "Say hello politely.",
+        );
+        let mut a = world.tui(&[]);
+        turn(&mut a, "first question", "first answer");
+        let id = id_of(&world.only_session());
+        let mut b = world.tui(&["--resume", &id]);
+        until(&mut b, OTHER_WINDOW);
+        add_skill(&world, "wave", "Waves back", "Wave with both hands.");
+        if let_go {
+            quit(&mut a);
+            until(&mut b, "You can continue here.");
+            b.wait_for("the box", |s| has(s, PLACEHOLDER));
+        } else {
+            until(&mut b, "Press c to continue here");
+            card_key(&mut b, b"c");
+            until(&mut b, "Continued here.");
+        }
+        skill_works(
+            &world,
+            &mut b,
+            "greet",
+            "hello there",
+            "Say hello politely.",
+        );
+        skill_works(
+            &world,
+            &mut b,
+            "wave",
+            "a wave back",
+            "Wave with both hands.",
+        );
+        quit(&mut b);
+    }
+}

@@ -957,6 +957,7 @@ pub struct RealKernel {
     last_constraints: Option<String>,
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
+    rebound_skills: Option<Result<String, String>>,
     interview: Option<JoinHandle<()>>,
     compaction: Option<Compaction>,
     once: Option<OnceRoute>,
@@ -1031,6 +1032,7 @@ impl RealKernel {
             last_constraints: None,
             login: ptr::null_mut(),
             skill_query: None,
+            rebound_skills: None,
             interview: None,
             compaction: None,
             once: None,
@@ -3184,6 +3186,10 @@ impl Kernel for RealKernel {
         self.failed_start.clone()
     }
 
+    fn take_rebound_skills(&mut self) -> Option<Result<String, String>> {
+        self.rebound_skills.take()
+    }
+
     fn poll_events(&mut self) -> Result<(), String> {
         if self.session.is_null() || self.is_running() {
             return Ok(());
@@ -4063,11 +4069,13 @@ impl RealKernel {
 
     fn rebind_skills(&mut self) {
         if let Some(request) = self.skill_query.clone() {
-            let _ = self.bind_skills(&request);
+            let bound = self.bind_skills(&request).map_err(|e| e.to_string());
+            self.rebound_skills = Some(bound);
         }
     }
 
     fn bind_skills(&mut self, request: &str) -> Result<String, KernelError> {
+        self.skill_query = Some(request.to_string());
         let bind = self
             .api
             .skill()
@@ -4077,7 +4085,10 @@ impl RealKernel {
         query["workspace_home"] = serde_json::Value::String(self.config.home_text());
         let query = query.to_string();
         let session = self.session;
-        let bound_json = self.with_skill_catalog(&query, move |kernel, handle, json| {
+        if session.is_null() {
+            return self.skill_catalog(&query);
+        }
+        self.with_skill_catalog(&query, move |kernel, handle, json| {
             let catalog: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
             let ids: Vec<String> = catalog["skills"]
                 .as_array()
@@ -4101,9 +4112,7 @@ impl RealKernel {
             let mut error = kernel.api.owned_buffer();
             let status = unsafe { bind(session, handle, &policy, error.as_mut_ptr()) };
             check(status, &error)
-        })?;
-        self.skill_query = Some(request.to_string());
-        Ok(bound_json)
+        })
     }
 
     fn settle_refresh(&mut self) {
