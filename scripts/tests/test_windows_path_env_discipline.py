@@ -57,14 +57,38 @@ FN_HEADER = re.compile(r"\bfn\s+(?P<name>\w+)\(\s*(?:comptime\s+)?(?P<param>\w+)
 DIRECT_READ = re.compile(r"\b(?:std\.(?:c|posix)\.getenv|std\.process\.getEnvVarOwned)\(")
 
 
+def split_line(line: str) -> tuple[str, str]:
+    if line.lstrip().startswith("\\\\"):
+        return "", ""
+    code: list[str] = []
+    bare: list[str] = []
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == "/" and line.startswith("//", index):
+            break
+        if char in "\"'":
+            end = index + 1
+            while end < len(line) and line[end] != char:
+                end += 2 if line[end] == "\\" else 1
+            code.append(line[index : end + 1])
+            bare.append(char + char)
+            index = end + 1
+            continue
+        code.append(char)
+        bare.append(char)
+        index += 1
+    return "".join(code), "".join(bare)
+
+
 def code_lines(text: str):
     depth = 0
     test_depth: int | None = None
     for number, line in enumerate(text.splitlines(), start=1):
         if test_depth is None and TEST_OPEN.match(line):
             test_depth = depth
-        code = line.split("//", 1)[0]
-        depth += code.count("{") - code.count("}")
+        code, bare = split_line(line)
+        depth += bare.count("{") - bare.count("}")
         if test_depth is not None:
             if depth <= test_depth:
                 test_depth = None
@@ -258,6 +282,34 @@ class WindowsPathEnvDiscipline(unittest.TestCase):
             )
             flagged = sorted(int(p.split(":")[1]) for p in violations(root))
             self.assertEqual(list(range(3, 3 + len(names) + 1)), flagged)
+
+    def test_a_url_or_brace_inside_a_string_does_not_hide_the_code_after_a_test(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for scan_root in SCAN_ROOTS:
+                (root / scan_root).mkdir(parents=True, exist_ok=True)
+            (root / "packages/ai/src").mkdir(parents=True, exist_ok=True)
+            (root / "packages/ai/src/probe.zig").write_text(
+                "test \"a URL and braces in strings\" {\n"
+                "    const cases = .{ .endpoint = \"https://r.example/v1\" }, .{ .x = '}' };\n"
+                "    const text = \"{ not a block\";\n"
+                "    const brace = '{';\n"
+                "    const lines =\n"
+                "        \\\\ a line with } and // inside\n"
+                "    ;\n"
+                "    _ = std.c.getenv(\"METACODES_TASK_HINT\");\n"
+                "}\n"
+                "fn after() void {\n"
+                "    _ = std.c.getenv(\"METACODES_TASK_HINT\"); // a comment with \"quotes\" and {\n"
+                "    _ = std.c.getenv(\"METACODES_BRAND_NEW\");\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual([11], sorted(int(p.split(":")[1]) for p in violations(root)))
+            self.assertEqual(
+                {("packages/ai/src/probe.zig", '"METACODES_TASK_HINT"'): 1, ("packages/ai/src/probe.zig", '"METACODES_BRAND_NEW"'): 1},
+                dict(direct_reads(root)),
+            )
 
     def test_baseline_refuses_a_new_read_and_a_stale_entry_and_ignores_tests_and_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

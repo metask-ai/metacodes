@@ -3103,7 +3103,7 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         };
 
         let (site, gateway) = start_login_servers();
-        let _sites = kernel_support::SiteEnv::loopback(
+        let sites = kernel_support::SiteEnv::loopback(
             &site.origin(),
             &gateway.origin(),
             &kernel_support::closed_loopback_origin(),
@@ -3197,7 +3197,7 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         let _ = s
             .kernel()
             .call(&Call::Json(Slot::LoginCancel, String::new()));
-        drop(_guard);
+        drop(sites);
 
         if require_all_new_spec_levels {
             for expected in [

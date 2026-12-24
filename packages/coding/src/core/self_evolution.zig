@@ -610,7 +610,7 @@ pub fn ingestOutcomes(
     const raw_path = (platform_paths.envUtf8(allocator, OUTCOMES_ENV) catch return 0) orelse return 0;
     defer allocator.free(raw_path);
     const pfs = @import("platform").fs;
-    const fd = pfs.open(raw_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+    const fd = pfs.open(raw_path.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
     if (fd < 0) return 0;
     defer _ = pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return 0;
@@ -825,7 +825,7 @@ pub fn writeReport(
     ) catch return;
     defer allocator.free(text);
     const pfs = @import("platform").fs;
-    const fd = pfs.open(raw_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    const fd = pfs.open(raw_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return;
     defer _ = pfs.close(fd);
     var offset: usize = 0;

@@ -2146,6 +2146,7 @@ test "formatResumeFailure strips terminal escape sequences and control character
 }
 
 fn loadAnswers(allocator: std.mem.Allocator, answers_file: ?[]const u8) error{OutOfMemory}!void {
+    const log = @import("metacodes-internal").util.log;
     if (answers_file) |p| {
         answer_queue.loadFromFile(allocator, p) catch |e|
             log.warn("answers", "load answers-file {s} failed: {s}", .{ p, @errorName(e) });

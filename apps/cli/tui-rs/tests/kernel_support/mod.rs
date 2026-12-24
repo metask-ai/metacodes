@@ -900,6 +900,9 @@ impl Drop for SiteEnv {
 }
 
 pub fn assert_kernel_sites_are_loopback(kernel: &mut impl Kernel) {
+    if skip_below_kernel_version((0, 23, 1), "the Metask site and gateway in auth status") {
+        return;
+    }
     let reply = kernel
         .call(&Call::Json(Slot::AuthStatus, String::new()))
         .expect("auth status");

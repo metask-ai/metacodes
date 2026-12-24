@@ -48,8 +48,8 @@ pub const Error = error{
     TimedOut,
 };
 
-pub const SITE_URL_ENV = "METASK_SITE_URL";
-pub const GATEWAY_URL_ENV = "METASK_GATEWAY_URL";
+const SITE_URL_ENV = "METASK_SITE_URL";
+const GATEWAY_URL_ENV = "METASK_GATEWAY_URL";
 
 pub fn siteUrl() []const u8 {
     if (auth.overrideFromEnv(SITE_URL_ENV)) |raw| return std.mem.trimEnd(u8, raw, "/");
@@ -58,17 +58,6 @@ pub fn siteUrl() []const u8 {
 
 pub fn gatewayOverride() ?[]const u8 {
     return auth.overrideFromEnv(GATEWAY_URL_ENV);
-}
-
-pub fn addressOnly(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8 {
-    const scheme_end = (std.mem.indexOf(u8, raw, "://") orelse return null) + "://".len;
-    var after = raw[scheme_end..];
-    const before_path = after[0 .. std.mem.indexOfScalar(u8, after, '/') orelse after.len];
-    if (std.mem.lastIndexOfScalar(u8, before_path, '@')) |at| after = after[at + 1 ..];
-    const host_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
-    const rest = after[host_end..];
-    const path = rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len];
-    return try std.mem.concat(arena, u8, &.{ raw[0..scheme_end], after[0..host_end], path });
 }
 
 pub fn modelGateway(stored: ?[]const u8) Error!?[]const u8 {
@@ -912,18 +901,6 @@ test "the device poll wait ends early on abort" {
     try std.testing.expectError(error.Aborted, waitPollInterval(5, &signal));
     try std.testing.expect(util_time.nowMs() - started < 1000);
     try waitPollInterval(0, null);
-}
-
-test "addressOnly drops user info, query and fragment and keeps scheme, host, port and path" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("http://127.0.0.1:8080", (try addressOnly(arena, "http://user:pass@127.0.0.1:8080?token=abc")).?);
-    try std.testing.expectEqualStrings("https://site.example/base", (try addressOnly(arena, "https://u:p@site.example/base?x=1#frag")).?);
-    try std.testing.expectEqualStrings("https://site.example", (try addressOnly(arena, "https://u:p?x@site.example?q")).?);
-    try std.testing.expectEqualStrings("http://127.0.0.1:9/a@b", (try addressOnly(arena, "http://127.0.0.1:9/a@b?k=v")).?);
-    try std.testing.expectEqualStrings("https://www.metask-ai.com", (try addressOnly(arena, DEFAULT_SITE_URL)).?);
-    try std.testing.expect((try addressOnly(arena, "not a url")) == null);
 }
 
 test "siteUrl and the gateway override follow values set while the process runs, read as UTF-8" {
