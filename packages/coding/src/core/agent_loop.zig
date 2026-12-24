@@ -2694,7 +2694,7 @@ fn runCounted(
     const continuations = &counters.continuations;
     // 连续续写计数:防止模型一直撞上限导致无限续写,上限 MAX_CONTINUATIONS 次。
     // 一旦某轮不再以 max_tokens 收尾(也没有写出残缺的工具调用),或这轮带了 tool_use(模型已恢复并在行动),
-    // 就归零。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
+    // 就归零;tool_use 是从文字里还原出来的一轮除外。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
     // 第 4 次截断时直接判为 max_tokens_exhausted。
     var continuation_streak: u32 = 0;
     var leaked_call_resends: u32 = 0;
@@ -3659,6 +3659,7 @@ const TurnDriver = struct {
         const run_stream_retries_at_request = stream_turn_retries;
         var turn_stop_reason: api_stream.StopReason = .unknown;
         var leaked_call_lost = false;
+        var leaked_call_recovered = false;
         var rid_for_turn: log.RequestId = undefined;
         // Re-issue counter for this turn. A context recovery or a mid-stream
         // retry produces a *different* Provider response, so it opens a new
@@ -4403,6 +4404,7 @@ const TurnDriver = struct {
                     .none => {},
                     .unrecoverable => leaked_call_lost = true,
                     .recovered => |leak| {
+                        leaked_call_recovered = true;
                         log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the {s}", .{ leak.calls.len, @tagName(place) });
                         try replaceLeakWithCalls(&draft, place, leak.kept_len, leak.calls, rid);
                         turn_stop_reason = .tool_use;
@@ -4733,14 +4735,14 @@ const TurnDriver = struct {
         progress_state.observeTurn(visible_model_text_bytes, has_tool_use, util_time.nowNs());
         // 本轮跟着工具调用 → 这段文字是执行过程中的可见说明,不是最终答案。
         if (has_tool_use) output_channel.close(.commentary, assistant_text.items);
-        // 模型这一轮恢复了(没被截断也没写出残缺的调用,或带着完整的工具调用往下走)→ 连续截断和重发计数一起归零。
+        // 模型这一轮恢复了(没被截断也没写出残缺的调用,或带着完整的工具调用往下走;调用是从文字里还原出来的不算)→ 连续截断和重发计数一起归零。
         if (turn_stop_reason == .max_tokens) {
             if (lastCallWithoutRequiredArguments(last_msg.blocks, gated_tool_defs)) |call_index| try repaired_calls.append(allocator, call_index);
         }
         const cut_calls: []const usize = if (turn_stop_reason == .max_tokens) repaired_calls.items else &.{};
         const cut_calls_exhausted = cut_calls.len != 0 and continuation_streak >= MAX_CONTINUATIONS;
         if (cut_calls.len != 0) continuation_streak = @min(continuation_streak + 1, MAX_CONTINUATIONS);
-        const turn_settled = if (turn_stop_reason == .max_tokens) has_tool_use and cut_calls.len == 0 else !leaked_call_lost;
+        const turn_settled = !leaked_call_recovered and (if (turn_stop_reason == .max_tokens) has_tool_use and cut_calls.len == 0 else !leaked_call_lost);
         if (turn_settled) {
             continuation_streak = 0;
             leaked_call_resends = 0;
@@ -12954,4 +12956,37 @@ test "a reply that is neither incomplete nor truncated starts both counts again"
     const result = try fixture.go(.tool_use, &.{.{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena_state.allocator(), MALFORMED_READ ++ "}}") } }});
     try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
     try std.testing.expectEqual(@as(u32, 9), fixture.sends);
+}
+
+test "a recovered call leaves both counts where they were, so alternating with incomplete or truncated replies still stops the run" {
+    const Ev = ScriptedStopFake.Ev;
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    const incomplete_reasoning = [_]Ev{.{ .thinking = fragment }};
+    const incomplete_answer = [_]Ev{.{ .text = fragment }};
+    const truncated = [_]Ev{.{ .text = "The first half of an answer" }};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        for ([_]StopReason{ .api_error, .max_tokens_exhausted }) |expected| {
+            var fixture: ScriptedStopRun = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            fixture.tool_defs = &WRITE_TOOL;
+            fixture.max_turns = 40;
+            if (place == .reasoning) fixture.model = "claude-opus-5-6";
+            const recovered = [_]Ev{switch (place) {
+                .reasoning => .{ .thinking = try fixture.input(arena, LEAKED_WRITE) },
+                .answer => .{ .text = try fixture.input(arena, LEAKED_WRITE_CALL) },
+            }};
+            fixture.every_other_reply = .{ .script = &recovered, .stop_reason = .end_turn };
+            const result = if (expected == .api_error)
+                try fixture.go(.end_turn, if (place == .reasoning) &incomplete_reasoning else &incomplete_answer)
+            else
+                try fixture.go(.max_tokens, &truncated);
+            try std.testing.expectEqual(expected, result.stop_reason);
+            try std.testing.expectEqual(2 * MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+            try std.testing.expect(fixture.wrote());
+        }
+    }
 }

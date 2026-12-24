@@ -3071,8 +3071,9 @@ When it is incomplete, the model is asked to send it again; the fourth such repl
 ends the turn with `api_error` and `code` `malformed_tool_call`. The count starts
 again only after a reply that is neither incomplete nor cut off at the output
 limit, and a cut-off reply's continuation count starts again on the same
-condition, so the two cannot keep each other going. Text already streamed is not
-withdrawn, so the raw call can stay on the screen.
+condition, so the two cannot keep each other going. A reply whose call was
+recovered from text leaves both counts where they were. Text already streamed is
+not withdrawn, so the raw call can stay on the screen.
 
 The answer is read this way only when the model is DeepSeek: its name contains
 `deepseek` in any letter case, or the endpoint is DeepSeek's. Any other model's
@@ -3080,7 +3081,10 @@ answer stays text whatever it contains. For DeepSeek, an answer is left as it is
 when it shows the syntax in a code block (a fence closes only on a fence of the
 same character that is at least as long), on lines indented by four spaces or a
 tab, in a list item or in a block quote, when it goes on after the call, or when
-it only ends a sentence with a closing `calls` or `invoke` tag.
+it only ends a sentence with a closing `calls` or `invoke` tag. A call counts as
+inside a list item or a block quote when its paragraph (the lines above it up to
+a blank line) has a list item or a quoted line, and an indented call also when
+any earlier line of the answer is a list item.
 
 A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`

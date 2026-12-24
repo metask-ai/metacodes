@@ -6,4 +6,5 @@
   a closing `calls` or `invoke` tag, is left as it is.
 - An incomplete written call and a reply cut off at the output limit no longer
   reset each other's count. Both counts start again only after a reply that is
-  neither.
+  neither, and a reply whose call was recovered from text leaves them where
+  they were.

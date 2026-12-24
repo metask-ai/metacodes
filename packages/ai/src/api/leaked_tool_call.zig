@@ -204,13 +204,8 @@ fn readsAsQuoted(source: []const u8, position: usize) bool {
             same_paragraph = false;
             continue;
         }
-        if (Fence.at(line) != null) return false;
-        const container = containerOpenedBy(line);
-        if (same_paragraph) {
-            if (container != null) return true;
-        } else if (indentation(line) < indent) {
-            return if (container) |opened| opened == .list_item else false;
-        }
+        const container = containerOpenedBy(line) orelse continue;
+        if (same_paragraph or container == .list_item) return true;
     }
     return false;
 }
@@ -555,4 +550,20 @@ test "the tail of a call at the end of the answer is still unrecoverable" {
         "Done.\n</｜DSML｜ calls>",
         "Go.\n\n   <｜DSML｜ calls>",
     }) |answer| try expectFinding(inspectAnswer, .unrecoverable, answer);
+}
+
+test "an indented call after a list item, or a call in a list item's paragraph, is ordinary text" {
+    const fenced_in_item = "- Example:\n  ```sh\n  ls\n  ```\n";
+    for ([_][]const u8{
+        fenced_in_item ++ comptime onEachLine("  ", BASH_LS ++ CLOSE_BASH),
+        fenced_in_item ++ "\n" ++ comptime onEachLine("  ", BASH_LS ++ CLOSE_BASH),
+        "1. First paragraph\nlazy continuation line\n\n" ++ comptime onEachLine("   ", BASH_LS ++ CLOSE_BASH),
+        "- one\n- two\n\nNow the call.\n\n" ++ comptime onEachLine(" ", BASH_LS ++ CLOSE_BASH),
+        "- Example:\n```sh\nls\n```\n" ++ BASH_LS ++ CLOSE_BASH,
+        "> Example:\n```sh\nls\n```\n" ++ BASH_LS ++ CLOSE_BASH,
+        "- one\n\nIt opens like this:\n\n  <｜DSML｜ calls>",
+    }) |answer| try expectFinding(inspectAnswer, .none, answer);
+    const ls = [_]Call{.{ .name = "Bash", .input = "{\"command\":\"ls\"}" }};
+    try expectRecovered(inspectAnswer, "- one\n- two\n\n" ++ BASH_LS ++ CLOSE_BASH, "- one\n- two", &ls);
+    try expectRecovered(inspectAnswer, "> quoted\n\nNow the call.\n\n  " ++ BASH_LS, "> quoted\n\nNow the call.", &ls);
 }
