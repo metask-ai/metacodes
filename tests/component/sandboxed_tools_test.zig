@@ -168,16 +168,20 @@ test "L2 sandboxed tools: a file that was only partly read is not replaced as a 
     try std.testing.expect(!try b.exists("ws/from.txt"));
 }
 
-test "L2 sandboxed tools: a file commands may write but not read is still written" {
-    if (cc.sandbox_exec.hostBackend() != .seatbelt) return error.SkipZigTest;
+test "L2 sandboxed tools: a file whose permission bits allow only writing is still written" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
     var b: Bench = undefined;
     try b.init();
     defer b.deinit();
-    const blind = try b.path("ws/blind.txt");
-    b.settings.deny_read = try b.arena().dupe([]const u8, &.{blind});
+    try b.put("ws/drop.txt", "what was there\n");
+    const drop = try b.path("ws/drop.txt");
+    const drop_z = try b.arena().dupeZ(u8, drop);
     for ([_][]const u8{ "longer than what was there\n", "short\n" }) |text| {
-        _ = try b.call("Write", .{ .file_path = blind, .content = text });
-        try b.expectFile("ws/blind.txt", text);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(drop_z.ptr, 0o200));
+        _ = try b.call("Write", .{ .file_path = drop, .content = text });
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(drop_z.ptr, 0o600));
+        try b.expectFile("ws/drop.txt", text);
     }
 }
 
