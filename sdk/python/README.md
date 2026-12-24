@@ -36,7 +36,7 @@ such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises
 Preview features default to disabled. `metacodes.Runtime(preview=True)` opts
 in and includes the `ExecuteCode` JavaScript orchestration tool; Session tool
 selection and ordinary permission checks still apply. Selecting `ExecuteCode`
-with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 33.
+with preview disabled is rejected. `preview=True` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 38.
 
 `model_capabilities=` states what you know about your models, one entry per
 model name (matched ignoring case): `image_input` (`True` or `False`), and
@@ -170,13 +170,40 @@ changes. Event tags this package does not know reach `on_event` unchanged.
 `session.close()`, and leaving a `with` block, aborts a run that is still going
 and waits for it first. That includes a `stream()` the loop stopped early with
 `break`. A background sub-agent's Host tool call can still be running after its
-Run returned; `close()` waits for that call to return as well, and a Host call
-that never returns keeps it waiting.
+Run returned. Its handler runs on a thread of its own, and when `close()` or
+`stop_background_work()` stops the background jobs, the package answers every
+such call still pending with the tool error `session closing` (or
+`background jobs stopped`) instead of waiting for the handler, and answers new
+ones the same way until AgentCore returns, as the Node package does. The
+handler keeps running, and what it returns is dropped. The package handles
+AgentCore's `background_host_calls_closing` notice this way itself and does
+not pass it to `on_event`. A handler or the Session's `on_event` listener may
+call back into the Session meanwhile. While `close()` waits for calls made from
+other threads and while AgentCore destroys the Session, which comes after any
+active run has returned, those calls raise RuntimeError instead of waiting. A
+call already made from another thread, such as `submit()`, `abort()` or
+`handoff()`, returns before the Session is destroyed. Neither `close()` nor
+`stop_background_work()` can be called from one of the Session's own
+callbacks.
+
+`runtime.close()` closes the Sessions and then does the same for calls made on
+the Runtime from other threads, such as `request_handoff()`,
+`import_session()` or creating a Session: it waits for them, refuses new ones
+with RuntimeError, and destroys the Runtime once they have returned. Its
+`timeout` applies to each Session and once more to that wait. When one of those
+calls opened a new Session, `runtime.close()` raises `AgentCoreError` (`BUSY`)
+and the Runtime stays open; call it again to close that Session too.
+
+A Runtime you drop without closing is never collected: it stays alive, with
+its Sessions, until the interpreter exits, so a background sub-agent can still
+call its Host tools. The Runtimes still open at exit are closed then; a forked
+child process leaves its parent's Runtimes alone.
 
 Abort is cooperative, so a tool or `on_ui_request` that blocks keeps
 `close()` waiting too. An `on_ui_request` waiting for the thread that is
 closing never returns. `close(timeout=seconds)` raises TimeoutError instead,
-and leaves the Session open. The abort has been requested by then, so the run
+also when a call made from another thread has not returned, and leaves the
+Session open. The abort has been requested by then, so the run
 still ends `aborted` once the blocking call returns.
 
 The handle is dropped only once AgentCore has destroyed the Session. If

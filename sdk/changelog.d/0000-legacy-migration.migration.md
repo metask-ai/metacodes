@@ -1,6 +1,9 @@
 - A Host whose callback thread blocks until `destroy` or `stop_all` returns
   answers its pending background Host calls on `background_host_calls_closing`.
-  The C, Python and Rust SDKs need no change.
+  A Host that answers them on its own threads ignores the notice, but must not
+  call `destroy` or `stop_all` while holding a lock that its callbacks take.
+  The Node and Python packages answer pending calls themselves; the C, Rust and
+  Zig SDKs need no change.
 - A Host that loads the library from a metacodes install
   (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
   Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to

@@ -18,6 +18,8 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
+const state_recovery = @import("metacodes-base").app.state_recovery;
 const auth = @import("../core/auth.zig");
 const stored_sign_in = @import("stored_sign_in.zig");
 const provider_oauth = @import("../provider/oauth.zig");
@@ -78,7 +80,21 @@ pub fn removeMetaskSignIns(allocator: std.mem.Allocator, state_root: []const u8)
     }
     forgetSessionList(allocator, state_root);
     removed.device = try provider_oauth.Session.removeStored(allocator, state_root, provider_ids.Slug.lit("metask"));
+    markEarlierStateChecked(allocator, state_root);
     return removed;
+}
+
+fn markEarlierStateChecked(allocator: std.mem.Allocator, state_root: []const u8) void {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    var threaded = @import("platform").signal.threadedIo(allocator, .{});
+    defer threaded.deinit();
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    state_recovery.atSignOut(arena_state.allocator(), threaded.io(), .{
+        .exe_path = platform_paths.selfExeRealPath(&exe_buf),
+        .home = platform_paths.homeDir(),
+        .state_root = state_root,
+    });
 }
 
 fn forgetSessionList(allocator: std.mem.Allocator, state_root: []const u8) void {

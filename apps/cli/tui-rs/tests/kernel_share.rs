@@ -1101,6 +1101,33 @@ fn a_compaction_still_running_at_the_exit_moves_the_anchor_with_the_content() {
     compact_then_leave(false);
 }
 
+fn what_was_left(
+    kernel: &mut RealKernel,
+    inbox: &mut kernel_support::Inbox,
+    exit: &Exit,
+    session: &str,
+) -> String {
+    let reported = |m: &KernelMsg| matches!(m, KernelMsg::Compacted(_));
+    let compaction = match inbox.seen.iter().find(|m| reported(m)) {
+        Some(seen) => seen.clone(),
+        None => inbox.wait_for(reported),
+    };
+    let project = match kernel.call(&Call::ListSessions) {
+        Ok(Reply::Json(json)) => serde_json::from_str::<Value>(&json)
+            .ok()
+            .and_then(|listed| listed["project_dir"].as_str().map(PathBuf::from)),
+        _ => None,
+    };
+    let files = match project {
+        Some(project) => kernel_support::session_files::describe(&project.join(session)),
+        None => "the project directory is unknown".to_string(),
+    };
+    format!(
+        "the compaction reported: {compaction:?}\nthe exit: {exit:?}\nthe goal anchor: {:?}\n{files}",
+        kernel.goal_anchor()
+    )
+}
+
 fn compact_then_leave(finished_first: bool) {
     if skipped() {
         return;
@@ -1176,7 +1203,12 @@ fn compact_then_leave(finished_first: bool) {
         });
         assert!(matches!(exit, Exit::Settled(_)), "{exit:?}");
         let after = content_of(&mut kernel, &mut inbox, 4, SESSION);
-        assert_ne!(after, before, "the compaction left the content as it was");
+        assert_ne!(
+            after,
+            before,
+            "the compaction left the content as it was\n{}",
+            what_was_left(&mut kernel, &mut inbox, &exit, SESSION)
+        );
         assert_eq!(kernel.goal_anchor(), Some(after));
     });
 }
