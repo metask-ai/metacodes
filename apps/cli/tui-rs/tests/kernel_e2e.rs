@@ -1873,3 +1873,24 @@ fn a_resume_that_cannot_open_the_session_names_it_once_and_exits_1() {
     assert!(!has_session_id(&stderr), "{stderr}");
     assert_eq!(provider.bodies().len(), 1);
 }
+
+#[test]
+fn the_full_screen_says_once_that_a_sandbox_in_the_settings_is_not_used() {
+    let notice = metacodes_tui::app::startup::SANDBOX_UNUSED;
+    let provider = MockProvider::start(vec![]);
+    let state = tempfile::tempdir().expect("state");
+    let work = tempfile::tempdir().expect("workspace");
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    spec.cols = 200;
+    spec.env.push((
+        metacodes_tui::app::startup::SANDBOX_UNUSED_ENV.into(),
+        "1".into(),
+    ));
+    let mut s = Session::start(spec, work);
+    let shown = |s: &Session| s.lines().iter().filter(|l| l.contains(notice)).count();
+    s.wait_to_show("the notice", 1, shown);
+    s.wait_for("the prompt", |s| screen_has(s, PLACEHOLDER));
+    assert_eq!(shown(&s), 1, "{}", s.dump());
+    quit(&mut s);
+    assert_eq!(shown(&s), 0, "{}", s.dump());
+}

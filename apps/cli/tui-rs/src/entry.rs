@@ -588,6 +588,9 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
         std::env::var("TERM").ok().as_deref(),
     );
+    if handoff.sandbox_unused && !interactive_tty {
+        write_stderr(&format!("{}\n", crate::app::startup::SANDBOX_UNUSED));
+    }
     match args.resume {
         Some(ResumeArg::Latest) if interactive_tty => {
             config.open_resume_picker = true;
