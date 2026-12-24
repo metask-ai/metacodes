@@ -2622,6 +2622,8 @@ and `disableAutoMode` do not apply to them; the host decides which modes it offe
 A `Bash` or `Monitor` call that reads a password from a credential store
 (`security find-generic-password -w` or `-g`, `secret-tool lookup`,
 `Get-StoredCredential`, and similar) runs without a prompt in full access.
+`security -i` and `security -p`, which take their subcommands from standard
+input, count as such a read whatever feeds them.
 Its output is hidden from every Host, the transcript, the tool-results
 artifacts and the hooks: the tool result is `Output hidden: this command read a
 stored password. Exit code N. To use the password, pass it to the target program

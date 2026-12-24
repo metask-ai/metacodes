@@ -274,9 +274,17 @@ fn summarizeTool(tool: []const Tok, normalized: []const u8, summary: *Summary) v
         return;
     }
     if (std.ascii.eqlIgnoreCase(name, "security")) {
+        var leading_options = true;
         for (args, 0..) |tok, index| {
             if (isSecuritySubcommand(tok.value)) {
                 securityInvocation(args[index..], summary);
+                return;
+            }
+            if (!leading_options) continue;
+            if (tok.value.len == 0 or tok.value[0] != '-') {
+                leading_options = false;
+            } else if (hasShortFlag(tok.value, "ip")) {
+                summary.reads = true;
                 return;
             }
         }
@@ -634,6 +642,32 @@ test "a global security option before the subcommand does not hide the subcomman
     try expectClass(.writes_secret, "security -q export -k login.keychain -o x.p12");
     try expectClass(.attributes, "security -v find-generic-password -s x");
     try expectClass(.reads_secret, "sudo -u root security find-generic-password -s x -w");
+}
+
+test "macOS security in interactive mode reads a secret whatever feeds it its subcommands" {
+    try expectClass(.reads_secret, "cat cmds.txt | security -i");
+    try expectClass(.reads_secret, "security -i < cmds.txt");
+    try expectClass(.reads_secret, "security -qi < cmds.txt");
+    try expectClass(.reads_secret, "security -p 'kc> ' < cmds.txt");
+    try expectClass(.reads_secret, "/usr/bin/security -i < cmds.txt");
+    try expectClass(.reads_secret, "sudo security -i < cmds.txt");
+    try expectClass(.reads_secret, "printf '%s\\n' \"$CMDS\" | security -i");
+    try expectClass(.writes_secret,
+        \\security -i <<'EOF'
+        \\show-keychain-info
+        \\EOF
+    );
+    try expectClass(.writes_secret, "cat cmds.txt | security -i > out.txt");
+}
+
+test "macOS security without interactive mode keeps its subcommand's class, and the words in other text do not count" {
+    try expectClass(.attributes, "security list-keychains");
+    try expectClass(.attributes, "security -v list-keychains");
+    try expectClass(.none, "security find-certificate -a -p -c example");
+    try expectClass(.none, "security find-certificate -c example");
+    try expectClass(.none, "security");
+    try expectClass(.none, "security -h");
+    try expectClass(.none, "echo \"security -i\"");
 }
 
 test "Linux secret-tool: lookup and search read secrets, store clear and lock are attributes" {
