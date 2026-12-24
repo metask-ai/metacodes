@@ -341,9 +341,9 @@ test "P0.2: PreToolUse ModifyInput 改写执行输入 + PostToolUse 注入上下
     try conv.appendText(.user, "run echo");
 
     // PreToolUse 改写 echo_tool 输入 {"x":1}→{"x":2};PostToolUse 注 additionalContext。
-    const pre_cmds = [_][]const u8{"echo '{\"updatedInput\":{\"x\":2}}'"};
+    const pre_cmds = [_]cc.permission_hooks.HookCommand{.{ .command = "echo '{\"updatedInput\":{\"x\":2}}'" }};
     const pre_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "echo_tool", .commands = &pre_cmds }};
-    const post_cmds = [_][]const u8{"echo '{\"additionalContext\":\"post-check ok\"}'"};
+    const post_cmds = [_]cc.permission_hooks.HookCommand{.{ .command = "echo '{\"additionalContext\":\"post-check ok\"}'" }};
     const post_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
     const hookset = cc.permission_hooks.HookSet{ .pre_tool_use = &pre_entries, .post_tool_use = &post_entries, .allocator = a };
 
@@ -422,9 +422,8 @@ test "PreToolUse: a hook that times out blocks the call and tells the user which
     try conv.appendText(.user, "run echo");
 
     const slow_hook = if (@import("builtin").os.tag == .windows) "Start-Sleep -Seconds 30" else "sleep 30";
-    const pre_cmds = [_][]const u8{slow_hook};
-    const limits = [_]u32{300};
-    const pre_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "echo_tool", .commands = &pre_cmds, .timeouts_ms = &limits }};
+    const pre_cmds = [_]cc.permission_hooks.HookCommand{.{ .command = slow_hook, .timeout_ms = 300 }};
+    const pre_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "echo_tool", .commands = &pre_cmds }};
     const hookset = cc.permission_hooks.HookSet{ .pre_tool_use = &pre_entries, .allocator = a };
 
     var perm = cc.permission.createContext(.bypass_permissions, a);

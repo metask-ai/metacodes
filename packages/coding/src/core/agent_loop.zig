@@ -9898,9 +9898,9 @@ test "auto-compact 触发 PreCompact + PostCompact hook(G-rest 接线,端到端)
     const pre_marker = try std.fmt.bufPrintZ(&marker_buf, "{s}/precompact-fired.marker", .{root_buf[0..root_len]});
     const pre_cmd = try std.fmt.allocPrint(a, "touch -- {s}", .{pre_marker});
     defer a.free(pre_cmd);
-    const pre_cmds = [_][]const u8{pre_cmd};
+    const pre_cmds = [_]hooks_mod.HookCommand{.{ .command = pre_cmd }};
     const pre_entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &pre_cmds }};
-    const post_cmds = [_][]const u8{"echo '{\"additionalContext\":\"ACTIVE_SKILL_REINJECTED\"}'"};
+    const post_cmds = [_]hooks_mod.HookCommand{.{ .command = "echo '{\"additionalContext\":\"ACTIVE_SKILL_REINJECTED\"}'" }};
     const post_entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
     const hs = hooks_mod.HookSet{ .pre_tool_use = &.{}, .pre_compact = &pre_entries, .post_compact = &post_entries, .allocator = a };
 
@@ -9929,7 +9929,7 @@ test "fireStopHook:顶层触发 + 传入 last_message;subagent(depth!=0)不触�
     pfs.unlinkPath(marker.ptr) catch {};
     const hook_cmd = try std.fmt.allocPrint(a, "cat > {s}", .{marker});
     defer a.free(hook_cmd);
-    const cmds = [_][]const u8{hook_cmd};
+    const cmds = [_]hooks_mod.HookCommand{.{ .command = hook_cmd }};
     const entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const hs = hooks_mod.HookSet{ .pre_tool_use = &.{}, .stop = &entries, .allocator = a };
 

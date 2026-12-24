@@ -84,3 +84,24 @@ test "a Bash job runs through the pinned BusyBox sh and its applets win over PAT
     try std.testing.expect(std.ascii.indexOfIgnoreCase(sort, "system32") == null);
     if (builtin.os.tag == .linux) try std.testing.expectEqualStrings("sort", sort);
 }
+
+test "a POSIX PreToolUse guard runs in the pinned BusyBox sh when it is the hook shell" {
+    var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const busybox = (try pinnedBusybox(&path_buf)) orelse return error.SkipZigTest;
+    if (!hostRunsPinnedBinary()) return error.SkipZigTest;
+
+    const hooks = cc.permission_hooks;
+    hooks.test_hook_shells = .{ .sh = .{ .kind = .busybox, .path = busybox.ptr }, .powershell = null };
+    defer hooks.test_hook_shells = null;
+    const Case = struct { command: []const u8, want: hooks.HookDecision };
+    const cases = [_]Case{
+        .{ .command = "echo blocked-by-hook >&2; exit 2", .want = .block },
+        .{ .command = "cat >/dev/null; echo checked >&2; exit 0", .want = .proceed },
+    };
+    for (cases) |case| {
+        const commands = [_]hooks.HookCommand{.{ .command = case.command }};
+        const entries = [_]hooks.HookEntry{.{ .matcher = "Bash", .commands = &commands }};
+        const set = hooks.HookSet{ .pre_tool_use = &entries, .allocator = std.testing.allocator };
+        try std.testing.expectEqual(case.want, hooks.runPreToolUse(&set, std.testing.allocator, "Bash", "{\"command\":\"ls\"}"));
+    }
+}
