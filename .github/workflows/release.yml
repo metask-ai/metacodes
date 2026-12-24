@@ -785,7 +785,7 @@ jobs:
           name: npm-packages
           path: ${{ runner.temp }}/npm/*
           if-no-files-found: error
-          retention-days: ${{ needs.release-source.outputs.product == 'all' && 7 || 90 }}
+          retention-days: 7
           compression-level: 0
 
   publish:

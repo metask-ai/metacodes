@@ -547,8 +547,7 @@ finishes what a failed run left. `npm_publish.py stage --product` stages only
 the product the tag releases: the `@metask-labs/agentcore*` packages on an
 `agentcore-vX.Y.Z` tag, the `@metask-labs/metacodes*` packages on a bare tag,
 and all thirteen on a dry run. The packed files are the run's `npm-packages`
-artifact, kept for 90 days on a release tag and 7 days on a dry run of a branch
-or the nightly schedule.
+artifact, kept for 7 days.
 
 Trusted publishing is configured per package and only for a package that
 exists. `python3 scripts/npm_publish.py bootstrap`, run once by a maintainer

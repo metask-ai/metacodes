@@ -1661,12 +1661,11 @@ class WorkflowTest(unittest.TestCase):
             self.assertEqual({path.name for path in dist.iterdir()}, kept | {f"{name}.sha256" for name in kept})
             self.assertNotEqual(subprocess.run(command, env=env, capture_output=True).returncode, 0)
 
-    def test_a_tags_packed_npm_packages_outlive_a_dry_runs(self) -> None:
+    def test_a_manual_publish_names_the_artifact_npm_stage_uploads(self) -> None:
         import yaml
         steps = yaml.safe_load(self.text)["jobs"]["npm-stage"]["steps"]
         upload, = [s for s in steps if s.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual(upload["with"]["name"], npm_publish.NPM_ARTIFACT)
-        self.assertEqual(upload["with"]["retention-days"], "${{ needs.release-source.outputs.product == 'all' && 7 || 90 }}")
 
     def test_a_job_after_a_skippable_job_checks_its_own_needs(self) -> None:
         import yaml
