@@ -206,6 +206,34 @@ fn a_session_picked_at_start_still_shows_the_warning() {
     s.wait_to_show("the whole warning", 1, |s| ending_with(s, &text));
 }
 
+#[test]
+fn a_shared_session_picked_at_start_still_shows_the_warning_once() {
+    for (saved, opened) in [
+        ("saved-session", "Resumed session"),
+        ("held-session", "In use in MetaWork"),
+    ] {
+        let holder = if saved == "held-session" {
+            "metawork "
+        } else {
+            ""
+        };
+        let script = format!(
+            "sharing\nsessions {{\"project_dir\":\"/p\",\"sessions\":[{{\"session_id\":\"{SESSION}\",\"title\":\"fix the build\",\"auto_title\":\"fix the build\",\"model\":\"m1\",\"last_modified_ns\":1,\"message_count\":2}}]}}\n{saved} {SESSION} {holder}question from before\n{SCRIPT}"
+        );
+        let mut s = full_screen(Some(&config(&[DENY])), &script, &["--resume"]);
+        s.wait_for("the picker", |s| {
+            s.lines().iter().any(|l| l.contains("fix the build"))
+        });
+        s.send(b"\r");
+        s.wait_for(opened, |s| s.lines().iter().any(|l| l.contains(opened)));
+        s.wait_for("the question", |s| {
+            s.lines().iter().any(|l| l.contains("question from before"))
+        });
+        let text = warning(&s.dir.path().join("state"), 1);
+        s.wait_to_show("the whole warning", 1, |s| ending_with(s, &text));
+    }
+}
+
 fn piped(config: Option<&str>, input: &str) -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("s.script");

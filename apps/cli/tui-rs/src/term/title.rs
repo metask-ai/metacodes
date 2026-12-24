@@ -48,6 +48,15 @@ pub fn compose_for_sanitized(dir: &str, clean_title: Option<&str>, phase: Phase)
     format!("{lead}{body}{SUFFIX}")
 }
 
+pub fn marked(title: &str, read_only: bool) -> String {
+    if !read_only {
+        return title.to_string();
+    }
+    let lead = crate::app::share_text::TITLE_PREFIX;
+    let budget = MAX_TITLE_CHARS.saturating_sub(lead.chars().count());
+    format!("{lead}{}", truncate_graphemes_to_chars(title, budget))
+}
+
 fn truncate_graphemes_to_chars(text: &str, max_chars: usize) -> &str {
     use unicode_segmentation::UnicodeSegmentation;
     let mut chars = 0usize;

@@ -219,10 +219,11 @@ fn a_skill_call_reads_as_the_line_the_user_typed_in_ctrl_o_and_resume() {
             let fx = metacodes_tui::app::submit(&mut state, "/resume".into());
             apply_all(&mut state, fx, &mut kernel, &mut pending);
             let picker = state.resume_picker.take().expect("the resume picker");
-            let rows: Vec<String> = metacodes_tui::view::sessions::lines(&picker, 100, 30)
-                .iter()
-                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-                .collect();
+            let rows: Vec<String> =
+                metacodes_tui::view::sessions::lines(&picker, &Default::default(), 100, 30)
+                    .iter()
+                    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
             assert!(
                 rows.iter().any(|r| r.contains("/alpha-skill one two")),
                 "{rows:#?}"

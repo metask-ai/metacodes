@@ -592,6 +592,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         Some(ResumeArg::Query(query)) => {
             config.resume_session_id = Some(query);
             config.announce_resume = !interactive_tty;
+            config.view_when_held = interactive_tty;
         }
         None => {}
     }

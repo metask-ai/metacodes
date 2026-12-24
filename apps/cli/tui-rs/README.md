@@ -143,7 +143,10 @@ One step per line; `#` starts a comment line. Text arguments accept `\n`,
 | `permission <tool> <args>` | Permission request (`permission-hard` marks it hard to undo) |
 | `ask <json>` | Question request (`ask_question` array) |
 | `end [completed\|aborted\|failed <msg>]` | Ends the run |
-| `notice <text>` / `stderr <text>` / `event <json>` / `panic` | Test hooks |
+| `sharing` | The kernel supports shared sessions (occupancy, handover, sync) |
+| `held-session <id> <product> <text>` | A saved session that `<product>` holds |
+| `exit-unsaved` | Leaving finds the last turn missing from the shared folder |
+| `notice <text>` / `stderr <text>` / `event <json>` / `panic` / `callback-panic` | Test hooks |
 
 `src/kernel/fake.rs` has the full list.
 
