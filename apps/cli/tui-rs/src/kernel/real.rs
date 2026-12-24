@@ -4213,10 +4213,6 @@ impl RealKernel {
         Ok(super::Reply::Json(json))
     }
 
-    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
-        goal_file(&self.library(), id)
-    }
-
     fn sync_goal_file(&mut self, document_json: &str) -> Result<bool, String> {
         if self.session.is_null()
             || !self.persisted
@@ -4228,10 +4224,10 @@ impl RealKernel {
         let Some(id) = resolve_session_id(self.api, self.session, &self.bridge) else {
             return Ok(false);
         };
-        let Some(project_dir) = self.library().project_directory() else {
+        let Some(session_dir) = self.library().dir_while_open(&id) else {
             return Ok(false);
         };
-        let saved = write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
+        let saved = write_goal_document(&session_dir, document_json, self.goal_cleared);
         self.goal_saved(saved.is_ok());
         saved.map_err(|e| e.to_string())
     }
@@ -4293,13 +4289,6 @@ fn running_jobs(jobs: &serde_json::Value) -> Vec<serde_json::Value> {
                 .map(move |id| serde_json::json!({ "kind": kind, "id": id }))
         })
         .collect()
-}
-
-fn goal_file(library: &sharing::Library, id: &str) -> Option<PathBuf> {
-    if !valid_session_id(id) {
-        return None;
-    }
-    Some(library.project_directory()?.join(id).join("goal.json"))
 }
 
 struct Opener {
@@ -4460,15 +4449,18 @@ impl Opener {
     }
 
     fn load_goal_document(&self, id: &str) -> Option<String> {
-        use std::io::Read;
-        let path = goal_file(&self.library, id)?;
-        let read = crate::route::config_store::patiently(|| {
-            let mut bytes = Vec::new();
-            std::fs::File::open(&path)?
-                .take(MAX_GOAL_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        });
+        if !valid_session_id(id) {
+            return None;
+        }
+        let Some((dir, read)) = self.library.read_where_saved(id, |dir| {
+            read_at_most(&dir.join(GOAL_FILE), MAX_GOAL_FILE_BYTES + 1)
+        }) else {
+            crate::term::console_log::record(|| {
+                format!("the directory of session {id} was not found; its goal was not read")
+            });
+            return None;
+        };
+        let path = dir.join(GOAL_FILE);
         let bytes = match read {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
@@ -4538,21 +4530,30 @@ fn resolve_session_id(
     Some(id.to_string())
 }
 
+const GOAL_FILE: &str = "goal.json";
+
+fn read_at_most(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    crate::route::config_store::patiently(|| {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 fn write_goal_document(
-    project_dir: &Path,
-    id: &str,
+    session_dir: &Path,
     document_json: &str,
     allow_unlink: bool,
 ) -> std::io::Result<bool> {
-    if !valid_session_id(id) {
-        return Ok(false);
-    }
-    let path = project_dir.join(id).join("goal.json");
+    let path = session_dir.join(GOAL_FILE);
     let doc =
         serde_json::from_str::<serde_json::Value>(document_json).map_err(std::io::Error::other)?;
     match doc.get("goal") {
         Some(goal) if goal.is_object() => {
-            if !path.parent().is_some_and(Path::is_dir) {
+            if !session_dir.is_dir() {
                 return Ok(false);
             }
             let mut encoded = serde_json::to_string(goal).map_err(std::io::Error::other)?;

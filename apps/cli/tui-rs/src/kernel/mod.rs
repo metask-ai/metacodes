@@ -5,6 +5,7 @@ pub mod lean_wait;
 pub mod protections;
 #[cfg(feature = "kernel")]
 pub mod real;
+pub mod saved_place;
 pub mod share;
 pub mod share_steps;
 
