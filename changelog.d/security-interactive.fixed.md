@@ -1,1 +1,1 @@
-- The credential guard recognizes macOS `security` in interactive mode (`-i`, or `-p` with a prompt) as a keychain read again: it asks before running, as for other keychain reads, and its output is hidden.
+- The credential guard recognizes macOS `security` in interactive mode (`-i`, or `-p` with a prompt) as a keychain read: it asks before running, as for other keychain reads, and its output is hidden.
