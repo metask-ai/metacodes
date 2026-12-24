@@ -29,6 +29,8 @@ const Fixture = struct {
 
     fn deinit(self: *Fixture) void {
         filesystem.write_faults_for_test = .initEmpty();
+        filesystem.sync_failures_for_test = 0;
+        filesystem.sync_errno_for_test = .NOSPC;
         if (self.detail) |text| testing.allocator.free(text);
         testing.allocator.free(self.session);
         self.tmp.cleanup();
@@ -218,6 +220,79 @@ test "a write whose original cannot be written back saves it in the session dire
     defer nowhere.deinit();
     try testing.expectError(error.WriteError, fixture.run(@import("../tools/write.zig"), .{ .file_path = "nowhere.txt", .content = longer_text }));
     try fixture.expectDetail("could neither be written back nor saved to the session directory");
+}
+
+test "a write whose fsync reports lost data puts the original content back" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    inline for (.{ std.c.E.NOSPC, std.c.E.IO }) |code| {
+        filesystem.sync_errno_for_test = code;
+
+        filesystem.sync_failures_for_test = 0b1;
+        var same = try fixture.create("same-" ++ @tagName(code) ++ ".txt", original_text);
+        defer same.deinit();
+        try testing.expectError(error.WriteError, fixture.run(@import("../tools/write.zig"), .{ .file_path = "same-" ++ @tagName(code) ++ ".txt", .content = comptime lines("", "ORIGINAL", 40) }));
+        try same.expectUnchanged();
+        try fixture.expectDetail("its original content was written back, so the file is unchanged");
+
+        filesystem.sync_failures_for_test = 0b1;
+        var grow = try fixture.create("grow-" ++ @tagName(code) ++ ".txt", original_text);
+        defer grow.deinit();
+        try testing.expectError(error.WriteError, fixture.run(@import("../tools/edit.zig"), .{ .file_path = "grow-" ++ @tagName(code) ++ ".txt", .old_string = "original line 0003\n", .new_string = longer_text }));
+        try grow.expectUnchanged();
+        try fixture.expectDetail("its original content was written back, so the file is unchanged");
+
+        filesystem.sync_failures_for_test = 0b1;
+        var shrink = try fixture.create("shrink-" ++ @tagName(code) ++ ".txt", original_text);
+        defer shrink.deinit();
+        try testing.expectError(error.WriteError, fixture.run(@import("../tools/write.zig"), .{ .file_path = "shrink-" ++ @tagName(code) ++ ".txt", .content = shorter_text }));
+        try shrink.expectUnchanged();
+        try fixture.expectDetail("its original content was written back, so the file is unchanged");
+    }
+
+    filesystem.sync_errno_for_test = .NOSPC;
+    filesystem.sync_failures_for_test = 0b10;
+    var cut = try fixture.create("cut.txt", original_text);
+    defer cut.deinit();
+    try testing.expectError(error.WriteError, fixture.run(@import("../tools/write.zig"), .{ .file_path = "cut.txt", .content = shorter_text }));
+    try expectContent(cut.path, shorter_text);
+    try fixture.expectDetail("cutting the file to its new length could not be confirmed");
+
+    filesystem.sync_failures_for_test = 0b11;
+    var unconfirmed = try fixture.create("unconfirmed.txt", original_text);
+    defer unconfirmed.deinit();
+    try testing.expectError(error.WriteError, fixture.run(@import("../tools/write.zig"), .{ .file_path = "unconfirmed.txt", .content = comptime lines("", "ORIGINAL", 40) }));
+    try fixture.expectDetail("could not be written back");
+    try expectContent(try fixture.backupPath(), original_text);
+}
+
+test "a write whose fsync is not supported by the file system succeeds" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    inline for (.{ "INVAL", "NOTSUP", "OPNOTSUPP" }) |name| {
+        if (comptime @hasField(std.c.E, name)) {
+            filesystem.sync_errno_for_test = @field(std.c.E, name);
+            filesystem.sync_failures_for_test = 0b11;
+            var victim = try fixture.create("unsupported-" ++ name ++ ".txt", original_text);
+            defer victim.deinit();
+            const written = try fixture.run(@import("../tools/write.zig"), .{ .file_path = "unsupported-" ++ name ++ ".txt", .content = shorter_text });
+            testing.allocator.free(written);
+            try victim.expectReplaced(shorter_text);
+        }
+    }
+
+    filesystem.sync_errno_for_test = .NOSPC;
+    filesystem.sync_failures_for_test = 0b1;
+    const created = try fixture.run(@import("../tools/write.zig"), .{ .file_path = "created.txt", .content = shorter_text });
+    testing.allocator.free(created);
+    try testing.expectEqual(@as(u8, 0b1), filesystem.sync_failures_for_test);
+    const created_path = try fixture.path("created.txt");
+    defer testing.allocator.free(created_path);
+    try expectContent(created_path, shorter_text);
 }
 
 test "a write keeps the file identity, mode and hard links in Write, Edit, ApplyPatch and NotebookEdit" {

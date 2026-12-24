@@ -177,6 +177,8 @@ pub fn openForReplace(
 pub const WritePhase = enum { extend, overwrite, restore };
 
 pub var write_faults_for_test: std.EnumSet(WritePhase) = .initEmpty();
+pub var sync_failures_for_test: u8 = 0;
+pub var sync_errno_for_test: std.c.E = .NOSPC;
 
 pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, content: []const u8) error{ OutOfMemory, WriteError }!void {
     const info = pfs.fileInfo(fd) catch return error.WriteError;
@@ -186,7 +188,8 @@ pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, co
     defer if (original) |bytes| ctx.allocator.free(bytes);
 
     if (content.len > old_len) {
-        writeAt(fd, old_len, content[old_len..], .extend) catch {
+        var appended: usize = 0;
+        writeAt(fd, old_len, content[old_len..], .extend, &appended) catch {
             const errno_raw = pfs.lastErrno();
             if (pfs.setSize(fd, old_len)) |_| {
                 setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed; the file was left as it was.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
@@ -196,8 +199,40 @@ pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, co
             return error.WriteError;
         };
     }
-    writeAt(fd, 0, content[0..kept], .overwrite) catch return restoreOriginal(ctx, path, fd, original, old_len, pfs.lastErrno());
-    if (content.len < old_len) pfs.setSize(fd, content.len) catch return restoreOriginal(ctx, path, fd, original, old_len, pfs.lastErrno());
+    var overwritten: usize = 0;
+    writeAt(fd, 0, content[0..kept], .overwrite, &overwritten) catch return restoreOriginal(ctx, path, fd, original, overwritten, old_len, pfs.lastErrno());
+    if (old_len > 0) flush(fd) catch return restoreOriginal(ctx, path, fd, original, kept, old_len, pfs.lastErrno());
+    if (content.len < old_len) {
+        pfs.setSize(fd, content.len) catch return restoreOriginal(ctx, path, fd, original, kept, old_len, pfs.lastErrno());
+        flush(fd) catch {
+            const errno_raw = pfs.lastErrno();
+            setWriteDetail(ctx, "writing '{s}': the new content was stored, but cutting the file to its new length could not be confirmed (errno {d}, {s}), so it may still end with part of its old content.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            return error.WriteError;
+        };
+    }
+}
+
+fn flush(fd: pfs.Fd) error{WriteError}!void {
+    const errno_raw = syncErrno(fd) orelse return;
+    const tag = pfs.errnoTag(errno_raw) orelse return;
+    if (tag != .NOSPC and tag != .IO and tag != dquot) return;
+    pfs.setErrno(tag);
+    return error.WriteError;
+}
+
+const dquot: std.c.E = if (@hasField(std.c.E, "DQUOT")) .DQUOT else .NOSPC;
+
+fn syncErrno(fd: pfs.Fd) ?c_int {
+    if (builtin.is_test and sync_failures_for_test != 0) {
+        const fail = sync_failures_for_test & 1 != 0;
+        sync_failures_for_test >>= 1;
+        if (fail) return @intFromEnum(sync_errno_for_test);
+    }
+    if (comptime builtin.os.tag == .windows) return null;
+    while (std.c.fsync(fd) != 0) {
+        if (!pfs.lastErrnoIs(.INTR)) return pfs.lastErrno();
+    }
+    return null;
 }
 
 fn readFront(allocator: std.mem.Allocator, fd: pfs.Fd, len: usize) error{OutOfMemory}!?[]u8 {
@@ -219,14 +254,19 @@ fn readExact(fd: pfs.Fd, buf: []u8) bool {
     return true;
 }
 
-fn writeAt(fd: pfs.Fd, offset: usize, bytes: []const u8, phase: WritePhase) error{WriteError}!void {
+fn writeAt(fd: pfs.Fd, offset: usize, bytes: []const u8, phase: WritePhase, written: *usize) error{WriteError}!void {
     if (pfs.lseek(fd, @intCast(offset), .set) != @as(i64, @intCast(offset))) return error.WriteError;
-    if (builtin.is_test and write_faults_for_test.contains(phase)) {
-        _ = pfs.writeAll(fd, bytes[0 .. bytes.len / 2]);
+    const limit = if (builtin.is_test and write_faults_for_test.contains(phase)) bytes.len / 2 else bytes.len;
+    while (written.* < limit) {
+        const n = pfs.write(fd, bytes[written.*..limit]);
+        if (n < 0 and builtin.os.tag != .windows and pfs.lastErrnoIs(.INTR)) continue;
+        if (n <= 0) return error.WriteError;
+        written.* += @intCast(n);
+    }
+    if (limit < bytes.len) {
         pfs.setErrno(.NOSPC);
         return error.WriteError;
     }
-    if (!pfs.writeAll(fd, bytes)) return error.WriteError;
 }
 
 fn restoreOriginal(
@@ -234,6 +274,7 @@ fn restoreOriginal(
     path: []const u8,
     fd: pfs.Fd,
     original: ?[]const u8,
+    changed: usize,
     old_len: usize,
     errno_raw: c_int,
 ) error{ OutOfMemory, WriteError } {
@@ -242,10 +283,13 @@ fn restoreOriginal(
         setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be read back, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
         return error.WriteError;
     };
-    if (writeAt(fd, 0, bytes, .restore)) |_| {
+    var restored: usize = 0;
+    if (writeAt(fd, 0, bytes[0..changed], .restore, &restored)) |_| {
         if (pfs.setSize(fd, old_len)) |_| {
-            setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}); its original content was written back, so the file is unchanged.", .{ path, errno_raw, errno_name });
-            return error.WriteError;
+            if (flush(fd)) |_| {
+                setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}); its original content was written back, so the file is unchanged.", .{ path, errno_raw, errno_name });
+                return error.WriteError;
+            } else |_| {}
         } else |_| {}
     } else |_| {}
     const backup = try saveOriginal(ctx, path, fd, bytes, old_len);
