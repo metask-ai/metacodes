@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const core = @import("core_imports.zig");
@@ -11,6 +12,18 @@ const Writer = auth.Writer;
 const CopyProgress = core.session_migrate.CopyProgress;
 
 pub const MAX_COPY_ID_BYTES: usize = 64;
+
+pub const TestCopyHook = struct {
+    ctx: *anyopaque,
+    runFn: *const fn (ctx: *anyopaque) void,
+};
+
+var test_copy_hook: if (builtin.is_test) ?TestCopyHook else void = if (builtin.is_test) null else {};
+
+pub fn setTestCopyHook(hook: ?TestCopyHook) void {
+    if (comptime !builtin.is_test) @compileError("test copy hooks are unavailable in production builds");
+    test_copy_hook = hook;
+}
 
 pub const ActiveCopies = struct {
     mutex: sync.Mutex = .{},
@@ -28,9 +41,12 @@ pub const ActiveCopies = struct {
 
         fn report(context: *anyopaque, progress: CopyProgress) void {
             const self: *Active = @ptrCast(@alignCast(context));
-            self.copies.mutex.lock();
-            defer self.copies.mutex.unlock();
-            self.progress = progress;
+            {
+                self.copies.mutex.lock();
+                defer self.copies.mutex.unlock();
+                self.progress = progress;
+            }
+            if (comptime builtin.is_test) if (test_copy_hook) |hook| hook.runFn(hook.ctx);
         }
     };
 

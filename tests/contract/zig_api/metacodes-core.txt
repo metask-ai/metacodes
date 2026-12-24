@@ -5220,7 +5220,7 @@ metacodes-core.session_migrate.Unmoved: enum
 metacodes-core.session_migrate.Unmoved.some
 metacodes-core.session_migrate.Unmoved.none
 metacodes-core.session_migrate.Unmoved.unknown
-metacodes-core.session_migrate.UNMOVED_BUDGET_MS: const u64 = 100
+metacodes-core.session_migrate.UNMOVED_BUDGET_MS: const u64 = if (builtin.is_test) 60_000 else 100
 metacodes-core.session_migrate.unmovedSessions: fn unmovedSessions(legacy_state_root: []const u8, sessions_root: []const u8, budget_ms: u64) Unmoved
 metacodes-core.session_migrate.migrate: fn migrate( allocator: std.mem.Allocator, source_state_dir: []const u8, target_sessions_root: []const u8, options: MigrateOptions, ) error{OutOfMemory}!MigrateReport
 metacodes-core.session_migrate.migrateSingleSession: fn migrateSingleSession( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, ) SingleMigrateError!SingleMigrateResult

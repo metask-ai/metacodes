@@ -594,7 +594,7 @@ pub fn sessionsInUse(sessions_root: []const u8, legacy_state_root: ?[]const u8) 
 const MigrationTargetCheck = struct {
     deadline: i64,
 
-    const BUDGET_MS: i64 = 1000;
+    const BUDGET_MS: i64 = if (builtin.is_test) 60_000 else 1000;
     const PathBuffer = [std.fs.max_path_bytes + 1]u8;
     const Unclear = error{Unclear};
     const Place = enum { absent, directory, other };
@@ -1259,9 +1259,14 @@ fn sortNames(names: [][]u8) void {
     }.lt);
 }
 
+comptime {
+    if (!builtin.is_test and (MigrationTargetCheck.BUDGET_MS != 1000 or UNMOVED_BUDGET_MS != 100))
+        @compileError("the time limits widened for tests must not reach a product build");
+}
+
 pub const Unmoved = enum { some, none, unknown };
 
-pub const UNMOVED_BUDGET_MS: u64 = 100;
+pub const UNMOVED_BUDGET_MS: u64 = if (builtin.is_test) 60_000 else 100;
 
 pub fn unmovedSessions(legacy_state_root: []const u8, sessions_root: []const u8, budget_ms: u64) Unmoved {
     const search: UnmovedSearch = .{

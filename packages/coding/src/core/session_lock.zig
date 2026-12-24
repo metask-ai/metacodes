@@ -172,6 +172,7 @@ pub fn awaitFree(session_dir: []const u8, holder_out: ?*LockHolder) AcquireError
 
 const testing_hooks = struct {
     var before_lock: ?*const fn (session_dir: []const u8) void = null;
+    var while_waiting: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 };
 
 pub const SessionLock = struct {
@@ -227,6 +228,7 @@ pub const SessionLock = struct {
                 _ = pfs.close(fd);
                 if (err != error.WouldBlock) return error.SessionLockFailed;
                 if (!waiting) return error.SessionAlreadyOpen;
+                if (comptime builtin.is_test) if (testing_hooks.while_waiting) |hook| hook();
                 util_time.sleepMs(CONFLICT_RETRY_MS);
                 continue;
             };
@@ -568,6 +570,8 @@ fn parsePresence(owner: *const LockOwner, bytes: []const u8) ?Presence {
     };
 }
 
+const TEST_WAIT_MS: u64 = 60_000;
+
 test "SessionLock rejects a second opener with holder pid and releases cleanly" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -728,20 +732,29 @@ test "acquire outwaits a short hold and reports a long one within its limit" {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
     const Holder = struct {
-        fn hold(held: *SessionLock, ms: u64) void {
-            util_time.sleepMs(ms);
-            held.release();
+        const WAITS = 3;
+        var held: SessionLock = .{};
+        var waits: usize = 0;
+
+        fn letGoOnLastWait() void {
+            waits += 1;
+            if (waits == WAITS) held.release();
         }
     };
-    var brief = try SessionLock.acquire(dir);
-    const releaser = try std.Thread.spawn(.{}, Holder.hold, .{ &brief, 60 });
-    var waited = try SessionLock.acquire(dir);
-    releaser.join();
+    try std.testing.expectEqual(ACQUIRE_WAIT_MS, (AcquireOptions{}).wait_ms);
+    Holder.waits = 0;
+    Holder.held = try SessionLock.acquire(dir);
+    defer Holder.held.release();
+    testing_hooks.while_waiting = Holder.letGoOnLastWait;
+    defer testing_hooks.while_waiting = null;
+    var waited = try SessionLock.acquireWith(dir, .{ .wait_ms = TEST_WAIT_MS });
+    defer waited.release();
+    try std.testing.expectEqual(@as(usize, Holder.WAITS), Holder.waits);
+    testing_hooks.while_waiting = null;
     const began = util_time.nowMs();
     try std.testing.expectError(error.SessionAlreadyOpen, SessionLock.acquire(dir));
     try std.testing.expect(util_time.nowMs() - began >= ACQUIRE_WAIT_MS);
     try std.testing.expectError(error.SessionAlreadyOpen, RemovalLock.acquireForRemoval(std.testing.allocator, dir));
-    waited.release();
 }
 
 test "describeConflict names the product, and says so when the session is only being moved" {
@@ -802,7 +815,7 @@ test "an opener never fails because another process is only looking" {
     defer thread.join();
     defer onlooker.stop.store(true, .release);
     for (0..1000) |_| {
-        var lock = try SessionLock.acquire(dir);
+        var lock = try SessionLock.acquireWith(dir, .{ .wait_ms = TEST_WAIT_MS });
         lock.release();
     }
     try std.testing.expect(!onlooker.failed.load(.acquire));

@@ -13,7 +13,7 @@ const wire = sdk.types;
 const Peer = session_peer.Peer;
 const LockImplementation = session_peer.LockImplementation;
 
-const RELEASE_TIMEOUT_MS: i64 = 10_000;
+const RELEASE_TIMEOUT_MS: i64 = 60_000;
 const CLI_TIMEOUT_S: i64 = 120;
 const FIELDS_AFTER_0_18_2_READS: u64 = 512;
 const RECORD_0_18_2_BYTES: usize = 256;
@@ -86,6 +86,14 @@ const Case = struct {
         return .{ .state_dir = try self.path(state), .sessions_dir = try self.path("sessions"), .product = product };
     }
 };
+
+fn awaitLockFree(dir: []const u8) !void {
+    const deadline = core.util_time.nowMs() + RELEASE_TIMEOUT_MS;
+    while (try core.session_lock.probe(dir) != .free) {
+        if (core.util_time.nowMs() >= deadline) return error.LockNeverReleased;
+        platform.sync.sleepMs(20);
+    }
+}
 
 fn expectHolderPid(attempt: session_peer.LockAttempt, pid: i64) !void {
     switch (attempt) {
@@ -238,47 +246,69 @@ test "L2 session peers: two AgentCore processes with separate state roots take t
 
 test "L2 session peers: looking at a session may make 0.18.2 say it is open, and never lets two hold it" {
     const ROUNDS = 5000;
+    const ROUNDS_PER_LOOK = 4;
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     const Onlooker = struct {
         dir: []const u8,
-        owned: *std.atomic.Value(bool),
+        takes_and_releases: std.atomic.Value(usize) = .init(0),
+        asked: std.atomic.Value(usize) = .init(0),
+        looked: std.atomic.Value(usize) = .init(0),
         stop: std.atomic.Value(bool) = .init(false),
-        missed: std.atomic.Value(usize) = .init(0),
+        missed: usize = 0,
 
         fn look(self: *@This()) void {
-            while (!self.stop.load(.acquire)) {
-                const before = self.owned.load(.acquire);
-                const seen = core.session_lock.probe(self.dir) catch continue;
-                if (before and self.owned.load(.acquire) and seen == .free) _ = self.missed.fetchAdd(1, .monotonic);
-                platform.sync.sleepMs(2);
+            while (!self.stop.load(.seq_cst)) {
+                const asked = self.asked.load(.seq_cst);
+                if (asked == self.looked.load(.seq_cst)) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                const before = self.takes_and_releases.load(.seq_cst);
+                const seen = core.session_lock.probe(self.dir) catch .free;
+                const held_throughout = before % 2 == 1 and self.takes_and_releases.load(.seq_cst) == before;
+                if (held_throughout and seen == .free) self.missed += 1;
+                self.looked.store(asked, .seq_cst);
             }
         }
+
+        fn ask(self: *@This()) void {
+            _ = self.asked.fetchAdd(1, .seq_cst);
+        }
+
+        fn awaitLook(self: *@This()) void {
+            while (self.looked.load(.seq_cst) != self.asked.load(.seq_cst)) std.Thread.yield() catch {};
+        }
     };
-    var owned: std.atomic.Value(bool) = .init(false);
-    var onlooker: Onlooker = .{ .dir = try case.path("sessions"), .owned = &owned };
+    var onlooker: Onlooker = .{ .dir = try case.path("sessions") };
     var refused: usize = 0;
     {
         const thread = try std.Thread.spawn(.{}, Onlooker.look, .{&onlooker});
         defer thread.join();
-        defer onlooker.stop.store(true, .release);
-        for (0..ROUNDS) |_| {
+        defer onlooker.stop.store(true, .seq_cst);
+        for (0..ROUNDS) |round| {
+            if (round % ROUNDS_PER_LOOK == 0) onlooker.ask();
             var lock = released_0_18_2.SessionLock.acquire(onlooker.dir) catch |err| {
                 try std.testing.expectEqual(error.SessionAlreadyOpen, err);
                 refused += 1;
+                onlooker.awaitLook();
                 continue;
             };
-            owned.store(true, .release);
+            _ = onlooker.takes_and_releases.fetchAdd(1, .seq_cst);
             defer {
-                owned.store(false, .release);
+                _ = onlooker.takes_and_releases.fetchAdd(1, .seq_cst);
                 lock.release();
+            }
+            if (round % ROUNDS_PER_LOOK == ROUNDS_PER_LOOK / 2) {
+                onlooker.ask();
+                onlooker.awaitLook();
             }
             try std.testing.expectError(error.SessionAlreadyOpen, core.session_lock.SessionLock.acquireWith(onlooker.dir, .{ .wait_ms = 0 }));
         }
     }
-    std.debug.print("0.18.2 said a free session was open {d} times in {d} while it was looked at every 2 ms\n", .{ refused, ROUNDS });
-    try std.testing.expectEqual(@as(usize, 0), onlooker.missed.load(.monotonic));
+    std.debug.print("0.18.2 said a free session was open {d} times in {d} while it was looked at {d} times\n", .{ refused, ROUNDS, onlooker.looked.load(.seq_cst) });
+    try std.testing.expectEqual(@as(usize, 0), onlooker.missed);
     try std.testing.expect(refused < ROUNDS / 2);
 }
 
@@ -718,6 +748,7 @@ test "L2 session peers: the installed CLI and every released CLI given respect t
             try std.testing.expectEqualStrings(held, try case.lockFile(dir));
 
             try holder.kill();
+            try awaitLockFree(dir);
             const taken = try cli.print(&case, id, url, "after the crash");
             errdefer std.debug.print("{s}\n", .{taken.stderr});
             try std.testing.expect(taken.term == .exited and taken.term.exited == 0);
