@@ -1,4 +1,4 @@
-- Rebuild against the revision 38 headers or bindings. `reserved1` of
+- Rebuild against the revision 39 headers or bindings. `reserved1` of
   `SessionCreateConfigV1` and `SessionInitializeConfigV1` is now
   `sync_gate_code`; zero keeps the earlier behaviour.
 - When `initialize` returns `CHECKPOINT_SUPERSEDED`, open the conversation with
