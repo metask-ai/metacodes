@@ -34,10 +34,14 @@ impl Places {
             return Some(own);
         }
         let shared = self.project.parent();
+        let same_name = self
+            .project
+            .file_name()
+            .map(|name| self.old_projects.join(name).join(session_id));
         let elsewhere = shared
-            .into_iter()
-            .chain([self.old_projects.as_path()])
-            .find_map(|projects| in_some_project(projects, session_id));
+            .and_then(|projects| in_some_project(projects, session_id))
+            .or_else(|| same_name.filter(|dir| saved_in(dir)))
+            .or_else(|| in_some_project(&self.old_projects, session_id));
         if saved_in(&own) {
             return Some(own);
         }
@@ -176,6 +180,17 @@ mod tests {
         assert_eq!(disk.places.find(ID), Some(shared));
         let own = disk.save("sessions/projects/now", None);
         assert_eq!(disk.places.find(ID), Some(own));
+    }
+
+    #[test]
+    fn in_the_old_directory_the_project_of_the_same_name_comes_first() {
+        let disk = Disk::new();
+        for n in 0..20 {
+            disk.save(&format!("state/projects/other-{n}"), Some("out of date"));
+        }
+        let same_name = disk.save("state/projects/now", Some("ship it"));
+        let (dir, goal) = disk.goal().expect("found");
+        assert_eq!((dir, goal.expect("goal").as_str()), (same_name, "ship it"));
     }
 
     #[test]
