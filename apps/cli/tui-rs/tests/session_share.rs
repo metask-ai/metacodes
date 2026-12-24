@@ -3061,3 +3061,251 @@ fn a_turn_still_unsaved_when_the_exit_gives_up_is_known_to_be_at_risk() {
         assert_eq!(d.state.share.turn_at_risk, replying);
     }
 }
+
+const RUN: &str = "await-input\nassistant done\nend\n";
+
+fn waking(runs: usize, due: &[&str]) -> Driver {
+    let mut d = shared(&RUN.repeat(runs));
+    d.state.cron_poll = true;
+    d.kernel.due = due.iter().map(|prompt| prompt.to_string()).collect();
+    d.kernel.share.hold_jobs = true;
+    d
+}
+
+#[track_caller]
+fn run_ends(d: &mut Driver) {
+    assert!(d.state.is_generating(), "{}", screen(d));
+    for _ in 0..8 {
+        d.advance(1);
+        if !d.state.is_generating() {
+            return;
+        }
+    }
+    panic!("the run goes on\n{}", screen(d));
+}
+
+fn declines(d: &Driver, reason: HostReason) -> usize {
+    count(d, &Logged::Decline(RequestId::new(THEIRS), reason))
+}
+
+fn being_handed_over() -> Driver {
+    let mut d = shared("");
+    d.kernel.share.hold_jobs = true;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_some());
+    d
+}
+
+#[track_caller]
+fn goes_over(d: &mut Driver) {
+    late(d);
+    assert_eq!(count(d, &Logged::Release(OWN.into())), 1);
+    assert!(d.state.share.viewer().is_some());
+    assert!(!d.state.is_generating(), "{}", screen(d));
+    unharmed(d);
+}
+
+const CANCELLED_THERE: &str = "Scheduled wake-up cancelled: this session was continued in";
+
+#[test]
+fn a_wakeup_due_in_the_same_tick_as_a_request_runs_and_then_the_session_goes_over() {
+    let mut d = waking(1, &["check the build"]);
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(declines(&d, HostReason::Queue), 1);
+    assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
+    run_ends(&mut d);
+
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_some());
+    goes_over(&mut d);
+    hides(&d, "Scheduled wake-up cancelled");
+    assert_eq!(d.kernel.inputs.len(), 1);
+}
+
+#[test]
+fn wakeups_that_keep_coming_due_turn_a_request_away_only_once() {
+    let mut d = waking(8, &["one", "two", "three", "four", "five", "six"]);
+    d.kernel.share.engine_wakeups = 5;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(declines(&d, HostReason::Queue), 1);
+    run_ends(&mut d);
+    for _ in 0..50 {
+        wait(&mut d, Duration::from_secs(1));
+    }
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    goes_over(&mut d);
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    assert_eq!(declines(&d, HostReason::Queue), 1);
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+}
+
+#[test]
+fn the_next_wakeup_leaves_time_to_ask_and_then_runs() {
+    let mut d = waking(3, &["one", "two", "three"]);
+    wait(&mut d, attach::HANDOFF_POLL);
+    run_ends(&mut d);
+    wait(&mut d, attach::WAKEUP_REST - Duration::from_secs(1));
+    assert_eq!(d.kernel.inputs.len(), 1);
+    wait(&mut d, Duration::from_secs(1));
+    assert_eq!(d.kernel.inputs, vec!["one".to_string(), "two".to_string()]);
+    run_ends(&mut d);
+
+    wait(&mut d, Duration::from_secs(2));
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    goes_over(&mut d);
+    assert_eq!(declines(&d, HostReason::Queue), 0);
+    assert_eq!(d.kernel.inputs.len(), 2);
+}
+
+#[test]
+fn a_wakeup_that_arrives_during_the_handover_is_cancelled_by_it_or_runs_when_it_fails() {
+    let mut d = being_handed_over();
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    assert!(!d.state.is_generating());
+    goes_over(&mut d);
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    assert!(d.state.pending_cron.is_empty());
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+
+    let mut d = being_handed_over();
+    d.kernel.share.prepared.push_back(Prepared::RetryLater);
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    late(&mut d);
+    assert!(writable(&d));
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
+    assert!(d.state.is_generating());
+    hides(&d, "Scheduled wake-up cancelled");
+    unharmed(&d);
+}
+
+#[test]
+fn a_wakeup_that_arrives_in_a_read_only_session_is_cancelled_with_a_line() {
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    assert!(!d.state.is_generating());
+    assert!(d.state.pending_cron.is_empty());
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    unharmed(&d);
+}
+
+const STARTS: [&str; 8] = [
+    "hello",
+    "/retry",
+    "/commit",
+    "/review",
+    "/init",
+    "/compact",
+    "/goal run 2",
+    "!ls",
+];
+
+#[test]
+fn nothing_typed_during_a_handover_starts_a_turn_or_gets_lost() {
+    for line in STARTS {
+        let mut d = being_handed_over();
+        for c in line.chars() {
+            char(&mut d, c);
+        }
+        press(&mut d, KeyCode::Enter);
+        wait(&mut d, Duration::from_millis(100));
+        assert!(!d.state.is_generating(), "{line}");
+        shows(&d, "Handing over to MetaWork…");
+        goes_over(&mut d);
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{line}");
+        shows(&d, &format!("Draft kept: \"{line}\""));
+    }
+}
+
+#[test]
+fn nothing_typed_in_a_read_only_session_starts_a_turn() {
+    for line in STARTS {
+        let mut d = viewing(holder("metawork", HolderPhase::Idle));
+        d.state.clock += Duration::from_secs(2);
+        d.event(Event::Tick);
+        for c in line.chars().filter(|c| !matches!(c, 'c' | 'f' | 'r')) {
+            char(&mut d, c);
+        }
+        press(&mut d, KeyCode::Enter);
+        wait(&mut d, Duration::from_millis(100));
+        assert!(!d.state.is_generating(), "{line}");
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{line}");
+        assert!(d.state.share.viewer().is_some(), "{line}");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_message_that_waits_in_the_queue_does_not_start_during_a_handover() {
+    let mut d = being_handed_over();
+    d.state.queued.push(metacodes_tui::app::Queued {
+        local: 99,
+        text: "third".into(),
+        sent: false,
+        input_id: None,
+    });
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.queued.len(), 1);
+    goes_over(&mut d);
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+}
+
+#[test]
+fn a_command_from_the_queue_starts_before_a_request_is_looked_at() {
+    let mut d = shared("");
+    d.kernel.share.hold_jobs = true;
+    d.state.queued.push(metacodes_tui::app::Queued {
+        local: 99,
+        text: "/compact".into(),
+        sent: false,
+        input_id: None,
+    });
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.is_compacting());
+    assert!(d.state.share.ready());
+    unharmed(&d);
+}
+
+#[test]
+fn a_turn_whose_start_was_held_back_goes_back_to_the_box() {
+    use metacodes_tui::app::Effect;
+    let commit = {
+        let mut d = shared("");
+        send(&mut d, "/commit");
+        d.kernel.inputs.remove(0)
+    };
+    for (effect, box_text, waiting) in [
+        (Effect::RunInput("hello".into()), "hello", 0),
+        (Effect::RunMacro(commit), "/commit", 0),
+        (Effect::RunMacro("check the build".into()), "", 1),
+    ] {
+        let mut d = being_handed_over();
+        d.state.start_generating();
+        d.apply_effects(vec![effect]);
+        assert!(!d.state.is_generating());
+        assert_eq!(d.state.composer.text(), box_text);
+        assert_eq!(d.state.pending_cron.len(), waiting);
+        assert_eq!(d.kernel.inputs, Vec::<String>::new());
+        goes_over(&mut d);
+    }
+
+    let mut d = shared("");
+    wait(&mut d, attach::HANDOFF_POLL);
+    d.state.start_generating();
+    wait(&mut d, Duration::from_secs(5));
+    assert!(d.state.is_generating());
+    d.apply_effects(vec![Effect::RunInput("hello".into())]);
+    assert!(d.state.is_generating());
+    assert_eq!(d.kernel.inputs, vec!["hello".to_string()]);
+    unharmed(&d);
+}

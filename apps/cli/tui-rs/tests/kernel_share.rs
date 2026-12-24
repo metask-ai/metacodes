@@ -1550,3 +1550,48 @@ fn a_goal_that_was_not_saved_moves_no_anchor_until_it_is() {
         assert_ne!(kernel.goal_anchor(), anchor);
     });
 }
+
+#[test]
+fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_application() {
+    if skipped() {
+        return;
+    }
+    let create = |n: usize| {
+        (
+            "CronCreate".to_string(),
+            json!({ "prompt": format!("WAKE-{n}"), "delaySeconds": 0 }),
+        )
+    };
+    let mut script = vec![Step::Tools((0..6).map(create).collect()), text("scheduled")];
+    script.extend((0..8).map(|n| text(&format!("woke {n}"))));
+    let world = World::new(script);
+    let mut a = world.tui(&[]);
+    let mut peer = world.peer("metawork");
+    peer.look();
+    say(&mut a, "first question");
+    until(&mut a, "⏺ scheduled");
+    let id = id_of(&world.only_session());
+
+    let limit = Instant::now() + Duration::from_secs(12);
+    while peer.seen(&id)["occupancy"]["state"] != "free" {
+        assert!(Instant::now() < limit, "still held\n{}", a.dump());
+        let (status, answer) = peer.ask(&id);
+        assert_eq!(status, 0, "{answer}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    peer.open(&id);
+    peer.becomes_ready_to_hand_over();
+    until(
+        &mut a,
+        "Scheduled wake-up cancelled: this session was continued in MetaWork.",
+    );
+    a.wait_for("nothing is running", |s| s.status().contains("input"));
+    peer.runs("the next question");
+    let fired = world
+        .asked()
+        .iter()
+        .filter(|text| text.contains("WAKE-"))
+        .count();
+    assert!(fired < 6, "{:?}", world.asked());
+    peer.close();
+}
