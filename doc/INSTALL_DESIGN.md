@@ -335,11 +335,20 @@ a failure, never "no data", "already there" or "already checked". `install.zig` 
 `install.ps1` and `metacodes update` alike, and prints one line
 (`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
 place)`), the entries under it with `--verbose`; a failure is named in that
-line and never fails the install. The runner calls it once at startup,
-before `--resume` is resolved, and writes `.metacodes-recovery-checked` in
-the shared root after a run without failures, so later starts stat only that
-file; an install whose record names `state` resolves another root and skips
-it without any filesystem access. The line goes to stderr, or, for an
+line and never fails the install. `metacodes update` without `--verbose`
+shows that line with the installer's warnings. The runner calls it once at
+startup, before `--resume` is resolved. Both write
+`.metacodes-recovery-checked` in the shared root after a run without
+failures, and both stat only that file once it is there, so an entry the
+user removes afterwards (a sign-out, `.env`, `CLAUDE.md`, a session) is not
+copied back; an install whose record names `state` resolves another root and
+skips it without any filesystem access. Signing out of Metask
+(`sign_out.removeMetaskSignIns`, behind `metacodes logout`, `/logout` and the
+AgentCore logout) writes the marker as well when it is missing and the
+running executable's record names the shared root, so a recovery that has
+not finished cannot restore a sign-in after a sign-out. `metacodes logout`
+then names the sign-in and key files `<prefix>/state` still holds and leaves
+them there. The line goes to stderr, or, for an
 interactive start, directly into the embedded terminal interface as a notice
 (in external handoff builds, via `METACODES_RECOVERED_STATE`, which the TUI
 removes from its environment). `<prefix>/state` is never changed.

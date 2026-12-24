@@ -56,6 +56,15 @@ const entries = [_]Entry{
 
 const user_data = [_][]const u8{ "auth.json", "config.json", "oauth", "projects", "history" };
 
+const credentials = [_][]const u8{ "auth.json", "oauth", "mcp-oauth", "sealed-credentials.json", ".env" };
+
+const recovered_lead = "recovered ";
+const failed_lead = "could not recover ";
+
+pub fn isReportLine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, recovered_lead) or std.mem.startsWith(u8, line, failed_lead);
+}
+
 const sessions_depth: u8 = 2;
 
 pub const Failure = struct {
@@ -82,12 +91,12 @@ pub const Report = struct {
 
     pub fn writeLine(self: *const Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.recovered()) {
-            try w.writeAll("recovered ");
+            try w.writeAll(recovered_lead);
             try self.writeFound(w);
             try w.print(" from {s} (left in place)", .{self.legacy});
             if (self.failure) |failure| try w.print("; {s} could not be copied ({s}), the rest is tried again next time", .{ failure.path, @errorName(failure.err) });
         } else if (self.failure) |failure| {
-            try w.print("could not recover your sign-in, settings and sessions from {s}: {s} ({s}); it is tried again next time", .{ self.legacy, failure.path, @errorName(failure.err) });
+            try w.print(failed_lead ++ "your sign-in, settings and sessions from {s}: {s} ({s}); it is tried again next time", .{ self.legacy, failure.path, @errorName(failure.err) });
         } else return;
         if (self.kept.contains(.knowledge_graph)) try w.print("; the earlier knowledge graph stays in {s}{c}kg", .{ self.legacy, std.fs.path.sep });
         if (self.kept.contains(.ledger)) try w.print("; the earlier ledger stays in {s}{c}ledger", .{ self.legacy, std.fs.path.sep });
@@ -210,20 +219,73 @@ pub const StartupInputs = struct {
 };
 
 pub fn atStartup(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?Report {
+    const shared = sharedRootOf(arena, inputs) orelse return null;
+    switch (checkedState(arena, io, shared)) {
+        .checked => return null,
+        .unchecked => {},
+        .unreadable => |failure| return failedReport(legacyRootOf(arena, inputs.exe_path, shared) orelse return null, shared, failure),
+    }
+    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
+    return recoverAndMark(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models });
+}
+
+pub fn atInstall(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options) ?Report {
+    switch (checkedState(arena, io, shared)) {
+        .checked => return null,
+        .unchecked => {},
+        .unreadable => |failure| return failedReport(legacy, shared, failure),
+    }
+    return recoverAndMark(arena, io, legacy, shared, options);
+}
+
+pub fn atSignOut(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) void {
+    const shared = sharedRootOf(arena, inputs) orelse return;
+    if (checkedState(arena, io, shared) != .unchecked) return;
+    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return;
+    markChecked(arena, io, shared, legacy);
+}
+
+pub const LeftCredentials = struct {
+    legacy: []const u8,
+    names: []const []const u8,
+};
+
+pub fn leftCredentials(arena: std.mem.Allocator, io: std.Io, inputs: StartupInputs) ?LeftCredentials {
+    const shared = sharedRootOf(arena, inputs) orelse return null;
+    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (credentials) |name| {
+        const path = std.fs.path.join(arena, &.{ legacy, name }) catch return null;
+        if ((probe(io, path) catch continue) == .missing) continue;
+        names.append(arena, name) catch return null;
+    }
+    if (names.items.len == 0) return null;
+    return .{ .legacy = legacy, .names = names.items };
+}
+
+const Checked = union(enum) { checked, unchecked, unreadable: Failure };
+
+fn checkedState(arena: std.mem.Allocator, io: std.Io, shared: []const u8) Checked {
+    const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch |err| return .{ .unreadable = .{ .path = shared, .err = err } };
+    const found = probe(io, marker) catch |err| return .{ .unreadable = .{ .path = marker, .err = err } };
+    return if (found == .missing) .unchecked else .checked;
+}
+
+fn sharedRootOf(arena: std.mem.Allocator, inputs: StartupInputs) ?[]const u8 {
     const home = inputs.home orelse return null;
     if (home.len == 0 or inputs.state_root.len == 0) return null;
     const shared = state_root.legacyDefault(arena, home) catch return null;
-    if (!samePath(shared, inputs.state_root)) return null;
-    const marker = std.fs.path.join(arena, &.{ shared, marker_name }) catch return null;
-    const checked = probe(io, marker) catch |err| {
-        const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
-        var report: Report = .{ .legacy = legacy, .shared = shared };
-        report.fail(marker, err);
-        return report;
-    };
-    if (checked != .missing) return null;
-    const legacy = legacyRootOf(arena, inputs.exe_path, shared) orelse return null;
-    const report = recover(arena, io, legacy, shared, .{ .bundled_models = inputs.bundled_models });
+    return if (samePath(shared, inputs.state_root)) shared else null;
+}
+
+fn failedReport(legacy: []const u8, shared: []const u8, failure: Failure) Report {
+    var report: Report = .{ .legacy = legacy, .shared = shared };
+    report.fail(failure.path, failure.err);
+    return report;
+}
+
+fn recoverAndMark(arena: std.mem.Allocator, io: std.Io, legacy: []const u8, shared: []const u8, options: Options) Report {
+    const report = recover(arena, io, legacy, shared, options);
     if (report.failure == null) markChecked(arena, io, shared, legacy);
     return report;
 }

@@ -130,11 +130,18 @@ merged, except a `models.toml` that is exactly the bundled default, which the
 recovered one replaces as in the move above; when both sides hold a TinyKG
 store or a ledger, the line names where the earlier one is. `<prefix>/state` is left in place, links are not followed,
 and the copies are owner-only. The first start of such an install does the
-same once, says what came back in one line (in `metacodes-tui`, as a notice),
-and then leaves `~/.metacodes/.metacodes-recovery-checked` so later starts
-only look for that file. A copy that fails, or a folder that cannot be read,
-is named in that line, nothing is marked done, and the next installer run or
-start copies what is still missing.
+same, says what came back in one line (in `metacodes-tui`, as a notice;
+`metacodes update` shows the installer's line too). Whichever runs first
+leaves `~/.metacodes/.metacodes-recovery-checked`, and later installer runs
+and starts only look for that file, so a sign-out, a deleted `.env` or
+`CLAUDE.md`, or a deleted session is not undone. A copy that fails, or a
+folder that cannot be read, is named in that line, nothing is marked done,
+and the next installer run or start copies what is still missing.
+`metacodes logout` and `/logout` write the marker too, so an unfinished
+recovery never brings a sign-in back after a sign-out, and `metacodes logout`
+names the copy of the sign-in and keys left in `<prefix>/state` (`auth.json`,
+`oauth/`, `mcp-oauth/`, `sealed-credentials.json`, `.env`); it is never
+deleted for you.
 
 To resume an old session that was not moved (still in `<prefix>/state`), run
 the following from the session's working directory.

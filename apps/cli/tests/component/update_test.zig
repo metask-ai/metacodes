@@ -39,6 +39,7 @@ const LEAN_PIN_ENV = "METACODES_UPDATE_PROBE_LEAN_SHA256";
 const LEAN_AUTO_ENV = "METACODES_UPDATE_PROBE_LEAN_AUTO";
 const LEAN_ACTIVE_ENV = "METACODES_UPDATE_PROBE_LEAN_ACTIVE_RULES";
 const LEAN_BASE_ENV = "METACODES_LEAN_KERNEL_BASE";
+const PROBE_HOME_ENV = "METACODES_UPDATE_PROBE_HOME";
 const LEAN_KERNEL = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
 const LEGACY_KERNEL_SUFFIX = if (is_windows) ".exe" else "";
 
@@ -220,9 +221,11 @@ const Env = struct {
         platform.paths.unsetEnv(LEAN_AUTO_ENV);
         platform.paths.unsetEnv(LEAN_ACTIVE_ENV);
         platform.paths.unsetEnv(LEAN_BASE_ENV);
+        platform.paths.unsetEnv(PROBE_HOME_ENV);
     }
 
     fn deinit(self: *Env) void {
+        platform.paths.unsetEnv(PROBE_HOME_ENV);
         platform.paths.unsetEnv(LEAN_PIN_ENV);
         platform.paths.unsetEnv(LEAN_AUTO_ENV);
         platform.paths.unsetEnv(LEAN_ACTIVE_ENV);
@@ -2482,6 +2485,205 @@ test "startup: a <prefix>/state that cannot be read leaves the start working, sa
     errdefer std.debug.print("second exit {d}:\n{s}\n", .{ second.code, second.stderr });
     try testing.expect(std.mem.indexOf(u8, second.stderr, try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy})) != null);
     try testing.expectEqualStrings("# edited\n", try readFile(a, roots.shared, "models.toml"));
+    _ = try readFile(a, roots.shared, MARKER);
+}
+
+const FAKE_KEYS = "FAKE_PROVIDER_API_KEY=FAKE-not-a-real-key-0000\n";
+const FAKE_INSTRUCTIONS = "# FAKE instructions, not real\n";
+const DELETED_SINCE = [_][]const u8{ "auth.json", "oauth", ".env", "CLAUDE.md", "projects/0123456789abcdef/s-one" };
+
+fn putKeysAndInstructions(a: std.mem.Allocator, legacy: []const u8) !void {
+    try putFile(a, legacy, ".env", FAKE_KEYS);
+    try putFile(a, legacy, "CLAUDE.md", FAKE_INSTRUCTIONS);
+}
+
+fn deleteSinceRecovery(a: std.mem.Allocator, shared: []const u8) !void {
+    for (DELETED_SINCE) |rel| {
+        const path = try std.fs.path.join(a, &.{ shared, rel });
+        try std.Io.Dir.cwd().access(testing.io, path, .{});
+        try std.Io.Dir.cwd().deleteTree(testing.io, path);
+    }
+}
+
+fn expectDeletedSinceRecovery(a: std.mem.Allocator, roots: Orphaned) !void {
+    for (DELETED_SINCE) |rel| try expectMissing(a, roots.shared, rel);
+    try testing.expectEqualStrings("two\n", try readFile(a, roots.shared, "projects/0123456789abcdef/s-two/transcript.jsonl"));
+    try testing.expectEqualStrings(FAKE_KEYS, try readFile(a, roots.legacy, ".env"));
+    try testing.expectEqualStrings("{\"old\":\"sign-in\"}", try readFile(a, roots.legacy, "auth.json"));
+}
+
+fn expectRecoveredOnce(a: std.mem.Allocator, roots: Orphaned, log: []const u8) !void {
+    const line = try std.fmt.allocPrint(a, "recovered sign-in, settings, 3 sessions, history and the knowledge graph from {s} (left in place)\n", .{roots.legacy});
+    if (std.mem.indexOf(u8, log, line) == null) {
+        std.debug.print("expected:\n{s}in:\n{s}\n", .{ line, log });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqualStrings(FAKE_KEYS, try readFile(a, roots.shared, ".env"));
+    try testing.expectEqualStrings(FAKE_INSTRUCTIONS, try readFile(a, roots.shared, "CLAUDE.md"));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}\n", .{roots.legacy}), try readFile(a, roots.shared, MARKER));
+}
+
+fn expectNothingRecovered(log: []const u8) !void {
+    if (std.mem.indexOf(u8, log, "recovered") == null) return;
+    std.debug.print("nothing should have been recovered:\n{s}\n", .{log});
+    return error.TestUnexpectedResult;
+}
+
+fn runInstallScript(env: *Env, home: []const u8, unit: []const u8) ![]const u8 {
+    const a = env.arena();
+    const scratch = try std.fs.path.join(a, &.{ env.root, "scratch" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, scratch);
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("PATH", "/usr/bin:/bin");
+    try map.put("HOME", home);
+    try map.put("TMPDIR", scratch);
+    try map.put("TTY_SKIP_MODEL", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+    const result = try std.process.run(a, testing.io, .{
+        .argv = &.{ "/bin/sh", "scripts/install.sh", unit, "--prefix", env.prefix, "--no-link", "--no-sdk" },
+        .environ_map = &map,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } },
+    });
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("install.sh failed:\n{s}{s}\n", .{ result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    return std.mem.concat(a, u8, &.{ result.stdout, result.stderr });
+}
+
+test "install: once <prefix>/state was recovered, a rerun brings back none of the sign-in, keys, instructions or sessions deleted since" {
+    for ([_]bool{ true, false }) |shared_state| {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        const a = env.arena();
+        const roots = try orphanedInstall(&env);
+        try putKeysAndInstructions(a, roots.legacy);
+
+        try expectRecoveredOnce(a, roots, try reinstallOver(&env, roots, shared_state, false));
+        try deleteSinceRecovery(a, roots.shared);
+        try expectNothingRecovered(try reinstallOver(&env, roots, shared_state, false));
+        try expectDeletedSinceRecovery(a, roots);
+    }
+}
+
+test "install.sh: the first rerun recovers <prefix>/state, and a later rerun brings back nothing deleted since" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const exe = try stageRealUnit(&env);
+    const unit = std.fs.path.dirname(std.fs.path.dirname(exe).?).?;
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, home);
+    _ = try runInstallScript(&env, home, unit);
+    const roots: Orphaned = .{
+        .home = home,
+        .shared = try std.fs.path.join(a, &.{ home, ".metacodes" }),
+        .legacy = try std.fs.path.join(a, &.{ env.prefix, "state" }),
+    };
+    try putLegacyState(a, roots.legacy);
+    try putKeysAndInstructions(a, roots.legacy);
+    try pointRecordAtHome(&env, "1.0.0", roots.shared);
+    try expectMissing(a, roots.shared, MARKER);
+
+    try expectRecoveredOnce(a, roots, try runInstallScript(&env, home, unit));
+    try deleteSinceRecovery(a, roots.shared);
+    try expectNothingRecovered(try runInstallScript(&env, home, unit));
+    try expectDeletedSinceRecovery(a, roots);
+}
+
+test "update: without --verbose the first update says what it recovered from <prefix>/state, and a later update brings back nothing deleted since" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const roots: Orphaned = .{
+        .home = home,
+        .shared = try std.fs.path.join(a, &.{ home, ".metacodes" }),
+        .legacy = try std.fs.path.join(a, &.{ env.prefix, "state" }),
+    };
+    try putLegacyState(a, roots.legacy);
+    try putKeysAndInstructions(a, roots.legacy);
+    try pointRecordAtHome(&env, "1.0.0", roots.shared);
+    platform.paths.setEnv(PROBE_HOME_ENV, try a.dupeZ(u8, home));
+
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+    _ = try env.run(.{});
+    try expectRecoveredOnce(a, roots, env.log.written());
+
+    try deleteSinceRecovery(a, roots.shared);
+    try env.publish(.{ .version = "1.2.0" }, false);
+    try env.setLatest("1.2.0");
+    _ = try env.run(.{});
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "metacodes 1.2.0 is updated.") != null);
+    try expectNothingRecovered(env.log.written());
+    try expectDeletedSinceRecovery(a, roots);
+}
+
+test "startup: the first start recovers <prefix>/state, and a later start brings back none of the sign-in, keys, instructions or sessions deleted since" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+    try putKeysAndInstructions(a, roots.legacy);
+
+    try expectRecoveredOnce(a, roots, (try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"})).stderr);
+    try deleteSinceRecovery(a, roots.shared);
+    try expectNothingRecovered((try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"})).stderr);
+    try expectDeletedSinceRecovery(a, roots);
+}
+
+test "logout: signing out before <prefix>/state was ever recovered marks it handled, so no later install or start brings the sign-in back, and names the copy left there" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+    try putKeysAndInstructions(a, roots.legacy);
+    try putFile(a, roots.shared, "auth.json", "{\"api_key\":\"FAKE-not-a-real-key-0000\"}");
+    try expectMissing(a, roots.shared, MARKER);
+
+    const loopback_site = [_][2][]const u8{.{ "METASK_SITE_URL", "http://127.0.0.1:9" }};
+    const out = try startInstalled(&env, roots.home, &loopback_site, &.{"logout"});
+    errdefer std.debug.print("logout exit {d}:\n{s}\n", .{ out.code, out.stderr });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expect(std.mem.indexOf(u8, out.stderr, "Logged out of Metask.\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.stderr, try std.fmt.allocPrint(a, "note: an older install left a copy of your sign-in and keys in {s} (auth.json, oauth, .env); delete them there if you no longer need them.\n", .{roots.legacy})) != null);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}\n", .{roots.legacy}), try readFile(a, roots.shared, MARKER));
+    try expectMissing(a, roots.shared, "auth.json");
+
+    try expectNothingRecovered((try startInstalled(&env, roots.home, &.{}, &.{"--check-providers"})).stderr);
+    try expectMissing(a, roots.shared, "auth.json");
+    const exe = try std.fs.path.join(a, &.{ env.root, "unit", "bin", "metacodes" });
+    try expectNothingRecovered(try runReal(&env, roots.home, &.{ exe, "install", "--prefix", env.prefix }));
+    try expectMissing(a, roots.shared, "auth.json");
+    try expectMissing(a, roots.shared, ".env");
+    try testing.expectEqualStrings(FAKE_KEYS, try readFile(a, roots.legacy, ".env"));
+}
+
+test "logout: an install whose <prefix>/state holds no sign-in or keys names no copy" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const roots = try installedOrphan(&env);
+    for ([_][]const u8{ "auth.json", "oauth" }) |rel| try std.Io.Dir.cwd().deleteTree(testing.io, try std.fs.path.join(a, &.{ roots.legacy, rel }));
+    try std.Io.Dir.cwd().createDirPath(testing.io, roots.shared);
+
+    const loopback_site = [_][2][]const u8{.{ "METASK_SITE_URL", "http://127.0.0.1:9" }};
+    const out = try startInstalled(&env, roots.home, &loopback_site, &.{"logout"});
+    errdefer std.debug.print("logout exit {d}:\n{s}\n", .{ out.code, out.stderr });
+    try testing.expectEqual(@as(u8, 0), out.code);
+    try testing.expect(std.mem.indexOf(u8, out.stderr, "older install left") == null);
     _ = try readFile(a, roots.shared, MARKER);
 }
 
