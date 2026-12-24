@@ -4813,7 +4813,7 @@ pub const App = struct {
         if (openai_client) |oc| oc.model = model;
         if (gemini_client) |gc| gc.model = model;
         if (bedrock_client) |bc| bc.model = model;
-        if (transcript_writer) |w| w.model = model;
+        if (transcript_writer) |w| w.setModel(model);
         swarm.model = model;
     }
 
@@ -5340,7 +5340,7 @@ pub const App = struct {
         const restored = app.restoreSessionSelection() catch |err| return .{ .unavailable = err };
         if (!restored) return .kept;
         const model = app.activeModel();
-        if (app.transcript_writer) |*writer| writer.model = model;
+        if (app.transcript_writer) |*writer| writer.setModel(model);
         return .{ .restored = model };
     }
 

@@ -2244,7 +2244,7 @@ pub const HostedSession = struct {
         self.provider_kind = route.binding.provider_kind;
         self.mutex.unlock();
         // The transcript's meta names the model; the writer borrows this copy.
-        if (self.writer) |*writer| writer.model = self.model;
+        if (self.writer) |*writer| writer.setModel(self.model);
         self.gpa.free(previous);
         if (self.held_route) |*old| old.deinit();
         self.held_route = held;
@@ -2277,7 +2277,7 @@ pub const HostedSession = struct {
         self.model = copy;
         self.mutex.unlock();
         // The transcript's meta names the model; the writer borrows this copy.
-        if (self.writer) |*writer| writer.model = self.model;
+        if (self.writer) |*writer| writer.setModel(self.model);
         self.gpa.free(previous);
     }
 

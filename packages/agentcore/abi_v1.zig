@@ -3236,9 +3236,10 @@ const AbiSession = struct {
     fn setTranscriptModel(self: *AbiSession, model: []const u8) void {
         const writer = if (self.transcript_writer) |*writer| writer else return;
         const owned = allocator.dupe(u8, model) catch return;
-        allocator.free(self.transcript_model);
+        const previous = self.transcript_model;
         self.transcript_model = owned;
-        writer.model = owned;
+        writer.setModel(owned);
+        allocator.free(previous);
     }
 
     fn tryBeginCompact(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
