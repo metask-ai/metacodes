@@ -280,7 +280,7 @@ pub fn claudeVersion(model: []const u8) ClaudeVersion {
         const rest = model[at + row[0].len ..];
         var i: usize = 0;
         var major: u32 = 0;
-        while (i < rest.len and std.ascii.isDigit(rest[i])) : (i += 1) major = major * 10 + (rest[i] - '0');
+        while (i < rest.len and std.ascii.isDigit(rest[i])) : (i += 1) major = major *| 10 +| (rest[i] - '0');
         // A generation is one or two digits; `claude-3-7-sonnet-20250219`
         // puts a date after the line name.
         if (i == 0 or i > 2) continue;
@@ -291,7 +291,7 @@ pub fn claudeVersion(model: []const u8) ClaudeVersion {
             var digits: usize = 0;
             var value: u32 = 0;
             while (j < rest.len and std.ascii.isDigit(rest[j])) : (j += 1) {
-                value = value * 10 + (rest[j] - '0');
+                value = value *| 10 +| (rest[j] - '0');
                 digits += 1;
             }
             if (digits >= 1 and digits <= 2) minor = value;

@@ -274,7 +274,7 @@ fn knownClaudeGeneration(model: []const u8) ?bedrock_dialect.ClaudeGeneration {
         var i: usize = 0;
         var major: u32 = 0;
         while (i < ver.len and std.ascii.isDigit(ver[i])) : (i += 1) {
-            major = major * 10 + (ver[i] - '0');
+            major = major *| 10 +| (ver[i] - '0');
         }
         if (i == 0 or i > 2) return null;
         if (i < ver.len and !isVersionBoundary(ver[i])) return null;
@@ -285,7 +285,7 @@ fn knownClaudeGeneration(model: []const u8) ?bedrock_dialect.ClaudeGeneration {
             var digits: usize = 0;
             var value: u32 = 0;
             while (j < ver.len and std.ascii.isDigit(ver[j])) : (j += 1) {
-                value = value * 10 + (ver[j] - '0');
+                value = value *| 10 +| (ver[j] - '0');
                 digits += 1;
             }
             if (digits >= 1 and digits <= 2) {
