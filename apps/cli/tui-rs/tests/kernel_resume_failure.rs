@@ -345,8 +345,9 @@ fn a_session_chosen_at_startup_that_does_not_open_brings_the_list_back_with_the_
     choose(&mut s);
     until(
         &mut s,
-        "Could not open 'saved question': session not found, or it cannot be read; check permissions (",
+        "Could not open 'saved question': session not found, or it cannot be read; check permissions.",
     );
+    assert!(!has(&s, "no saved session"), "{}", s.dump());
     only_a_chosen_new_session_takes_messages(&world, &mut s);
 }
 

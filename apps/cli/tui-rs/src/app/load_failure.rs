@@ -83,6 +83,7 @@ pub fn reason(detail: &str, status_line: &str) -> String {
         detail
     });
     match Problem::of(status_line) {
+        Some(Problem::Missing) => Problem::Missing.says().to_string(),
         Some(problem) => format!("{} ({engine})", problem.says()),
         None => engine,
     }

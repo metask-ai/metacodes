@@ -499,7 +499,7 @@ fn resume_with_text_opens_the_filtered_picker_and_enter_loads_the_highlighted_se
     d.event(key(KeyCode::Enter));
     assert_eq!(
         last(&d).1,
-        "Could not open 'fix the build': session not found, or it cannot be read; check permissions (InvalidArgument: session_not_found). You are still in the session you had open."
+        "Could not open 'fix the build': session not found, or it cannot be read; check permissions. You are still in the session you had open."
     );
 }
 
@@ -536,7 +536,7 @@ fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it()
     expected.push((CellKind::User, "/resume fix the build".into()));
     expected.push((
         CellKind::CommandResult,
-        "Could not open 'fix the build': session not found, or it cannot be read; check permissions (InvalidArgument: session_not_found). You are still in the session you had open.".into(),
+        "Could not open 'fix the build': session not found, or it cannot be read; check permissions. You are still in the session you had open.".into(),
     ));
     assert_eq!(shown(&d), expected);
     assert_eq!(d.state.loop_remaining, Some(3));

@@ -251,7 +251,7 @@ fn a_session_chosen_at_startup_that_does_not_open_brings_the_list_back_with_the_
     press(&mut d, KeyCode::Enter);
     shows(
         &d,
-        "Could not open 'first work': session not found, or it cannot be read; check permissions (InvalidArgument: session_not_found).",
+        "Could not open 'first work': session not found, or it cannot be read; check permissions.",
     );
     only_a_chosen_new_session_takes_messages(&mut d);
 }
@@ -270,7 +270,7 @@ fn a_session_named_at_startup_that_does_not_open_leads_to_the_list_with_the_reas
         if missing {
             shows(
                 &d,
-                "session not found, or it cannot be read; check permissions (session_not_found).",
+                "session not found, or it cannot be read; check permissions.",
             );
         } else {
             shows(&d, TOO_LARGE_SAID);
@@ -498,7 +498,11 @@ fn a_resume_that_fails_during_a_session_says_so_and_the_session_goes_on() {
         press(&mut d, KeyCode::Enter);
         assert!(d.state.resume_picker.is_none(), "{engine}");
         shows(&d, &format!("Could not open 'first work': {told}"));
-        shows(&d, engine);
+        if engine.contains("session_not_found") {
+            hides(&d, engine);
+        } else {
+            shows(&d, engine);
+        }
         shows(&d, "You are still in the session you had open.");
         shows(&d, "second answer");
         send(&mut d, "go on");
@@ -506,6 +510,40 @@ fn a_resume_that_fails_during_a_session_says_so_and_the_session_goes_on() {
         assert_eq!(d.kernel.resume_id.as_deref(), Some(SECOND));
         assert_eq!(d.kernel.share.misuse, Vec::<String>::new());
     }
+}
+
+#[test]
+fn a_session_the_engine_cannot_find_is_told_without_its_words() {
+    let engine = "no saved session with this id in this directory";
+    let status_line = format!("InvalidArgument: {engine}");
+    let told =
+        "Could not open 'first work': session not found, or it cannot be read; check permissions.";
+
+    let mut named = driver(true, ["first work", "second work"]);
+    fails_to_open(&mut named, &status_line);
+    named_at_startup(&mut named);
+
+    let mut chosen = started_with_the_list(true);
+    fails_to_open(&mut chosen, &status_line);
+    press(&mut chosen, KeyCode::Enter);
+
+    let mut during = driver(true, ["first work", "second work"]);
+    during.kernel.resume_id = Some(SECOND.into());
+    send(&mut during, "/resume");
+    fails_to_open(&mut during, &status_line);
+    press(&mut during, KeyCode::Enter);
+    shows(&during, "You are still in the session you had open.");
+
+    for d in [&named, &chosen, &during] {
+        shows(d, told);
+        hides(d, engine);
+        hides(d, "InvalidArgument");
+    }
+
+    assert_eq!(
+        metacodes_tui::app::sessions::resume_failure("first work", engine, &status_line),
+        "error: cannot resume session 'first work': session not found, or it cannot be read; check permissions"
+    );
 }
 
 #[test]

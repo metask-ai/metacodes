@@ -12,4 +12,5 @@
   cannot be opened and exits 1 without reading its input.
 - When the engine reports `session_not_found`, the interactive interface says
   that the session was not found or cannot be read, and to check permissions,
-  instead of saying that it does not exist or was deleted.
+  instead of saying that it does not exist or was deleted. The engine's own
+  words are left out for this reason only.

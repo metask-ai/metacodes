@@ -1461,7 +1461,7 @@ fn a_resume_the_engine_refuses_shows_its_reason() {
     assert_eq!(resumed(&d), vec![FIRST.to_string()]);
     assert!(
         d.state.transcript.cells().iter().any(|c| c.text
-            == "Could not open 'fix the build': session not found, or it cannot be read; check permissions (InvalidArgument: session_not_found). You are still in the session you had open."),
+            == "Could not open 'fix the build': session not found, or it cannot be read; check permissions. You are still in the session you had open."),
         "{}",
         screen(&d)
     );
