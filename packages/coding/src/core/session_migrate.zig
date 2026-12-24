@@ -1165,7 +1165,7 @@ fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, re
 }
 
 fn readSmallFile(allocator: std.mem.Allocator, path_z: [:0]const u8, max_bytes: usize) error{OutOfMemory}!?[]u8 {
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = pfs.openReadSharedNoFollow(path_z.ptr);
     if (fd < 0) return null;
     defer pfs.close(fd);
     var out: std.ArrayList(u8) = .empty;
@@ -2193,7 +2193,7 @@ const SIGNATURE_TAIL_BYTES: u64 = 4096;
 fn legacyTranscriptSignature(allocator: std.mem.Allocator, session_dir: []const u8) error{OutOfMemory}!?TranscriptSignature {
     const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/transcript.jsonl", .{session_dir}, 0);
     defer allocator.free(path_z);
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = pfs.openReadSharedNoFollow(path_z.ptr);
     if (fd < 0) return null;
     defer pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return null;
@@ -2218,10 +2218,10 @@ fn compareTranscripts(allocator: std.mem.Allocator, src_session_dir: []const u8,
 const COMPARE_CHUNK: usize = 16 * 1024;
 
 fn compareFilePrefix(src_z: [:0]const u8, dst_z: [:0]const u8) Relation {
-    const src_fd = pfs.open(src_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const src_fd = pfs.openReadSharedNoFollow(src_z.ptr);
     if (src_fd < 0) return .not_comparable;
     defer pfs.close(src_fd);
-    const dst_fd = pfs.open(dst_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const dst_fd = pfs.openReadSharedNoFollow(dst_z.ptr);
     if (dst_fd < 0) return .not_comparable;
     defer pfs.close(dst_fd);
     const src_info = pfs.fileInfo(src_fd) catch return .not_comparable;
@@ -2735,7 +2735,7 @@ fn copyAndVerifyRegularFile(
     expected_blob_hex: ?[]const u8,
     stats: ?*CopyStats,
 ) CopyError!u64 {
-    const src_fd = pfs.open(src_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const src_fd = pfs.openReadSharedNoFollow(src_z.ptr);
     if (src_fd < 0) {
         CopyStats.markSource(stats, src_z);
         return error.OpenFailed;
@@ -2814,7 +2814,7 @@ fn copyAndVerifyRegularFile(
 }
 
 fn verifyFileMatchesHashAndSize(path_z: [:0]const u8, expected_bytes: u64, expected_hex: []const u8, tracker: ?*ProgressTracker) CopyError!void {
-    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
+    const fd = pfs.openReadSharedNoFollow(path_z.ptr);
     if (fd < 0) return error.VerifyFailed;
     defer pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return error.VerifyFailed;
@@ -3395,6 +3395,49 @@ test "L2 session_migrate: mid-copy write failure (ENOSPC) leaves no partial dest
     const src_tr_after = try testReadFile(allocator, src_dir, "transcript.jsonl");
     defer allocator.free(src_tr_after);
     try std.testing.expectEqualStrings(tr_bytes, src_tr_after);
+}
+
+test "L2 session_migrate: a session file can be replaced or removed while a move reads it" {
+    const allocator = std.testing.allocator;
+    const Writer = struct {
+        const Change = enum { replace, remove };
+        var change: Change = undefined;
+        var from: [:0]const u8 = undefined;
+        var to: [:0]const u8 = undefined;
+        var changed: ?bool = null;
+
+        fn whileCopying(_: pfs.Fd, _: []const u8) CopyError!void {
+            changed = switch (change) {
+                .replace => pfs.renameReplace(from.ptr, to.ptr) == 0,
+                .remove => if (pfs.unlinkPath(to.ptr)) |_| true else |_| false,
+            };
+            return error.WriteFailed;
+        }
+    };
+    testing_hooks.write_override = Writer.whileCopying;
+    defer testing_hooks.write_override = null;
+    for (std.enums.values(Writer.Change)) |change| {
+        errdefer std.debug.print("change: {s}\n", .{@tagName(change)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+        try testWriteFile(allocator, base, "transcript.jsonl", "{\"role\":\"user\"}\n");
+        try testWriteFile(allocator, base, "newer.jsonl", "{\"role\":\"user\"}\n{\"role\":\"assistant\"}\n");
+        const source = try std.fmt.allocPrintSentinel(allocator, "{s}/transcript.jsonl", .{base}, 0);
+        defer allocator.free(source);
+        const newer = try std.fmt.allocPrintSentinel(allocator, "{s}/newer.jsonl", .{base}, 0);
+        defer allocator.free(newer);
+        const copy = try std.fmt.allocPrintSentinel(allocator, "{s}/copy.jsonl", .{base}, 0);
+        defer allocator.free(copy);
+        Writer.change = change;
+        Writer.from = newer;
+        Writer.to = source;
+        Writer.changed = null;
+        try std.testing.expectError(error.WriteFailed, copyAndVerifyRegularFile(source, copy, null, null));
+        try std.testing.expectEqual(@as(?bool, true), Writer.changed);
+    }
+    if (is_windows) std.debug.print("ran on Windows: a session file is replaced and removed while a move reads it\n", .{});
 }
 
 test "L2 session_migrate: a move for resume that fails stays with the old copy, unless a shared copy has appeared" {

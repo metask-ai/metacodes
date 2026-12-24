@@ -1118,6 +1118,7 @@ pub fn reset(state: &mut UiState, untitled: bool) -> Vec<super::Queued> {
     state.auto_title_polled_at = None;
     state.auto_title_ever_armed = !untitled;
     state.loop_remaining = None;
+    super::attach::leave_wakeups(state);
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
     state.usage = crate::kernel::event::Usage::default();
@@ -1142,7 +1143,7 @@ pub fn resumed(
         &super::resumed_summary(messages.len()),
     );
     note_dropped(state, dropped);
-    state.transcript.scroll_to_bottom();
+    super::attach::repeat_kept_notices(state);
     let mut fx = super::feedback::new_session(state);
     if let Some(text) = state.warning_after_resume.take() {
         state.transcript.push(CellKind::ResultWarn, &text);

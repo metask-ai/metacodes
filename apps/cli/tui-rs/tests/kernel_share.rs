@@ -45,6 +45,7 @@ use serde_json::json;
 const PEER_ENV: &str = "METACODES_SESSION_PEER";
 const LONG: Duration = Duration::from_secs(90);
 const PEER_REPLY: Duration = Duration::from_secs(20);
+const BUSY: u64 = 3;
 
 fn skipped() -> bool {
     kernel_support::skip_below_abi_revision(38)
@@ -424,18 +425,14 @@ fn quit(s: &mut Session) {
 }
 
 fn stop_the_reply_and_quit(s: &mut Session) {
+    s.wait_for("the reply runs", |s| s.status().contains("generating"));
+    s.send(if cfg!(windows) { b"\x1b" } else { CTRL_C });
+    s.wait_for("the run ended", |s| s.status().contains("input"));
     if cfg!(windows) {
-        s.send(b"\x1b");
-        s.wait_for("the run ended", |s| s.status().contains("input"));
         return quit(s);
     }
     s.send(CTRL_C);
-    s.settle(Duration::from_millis(100));
     s.send(CTRL_C);
-    s.settle(Duration::from_millis(100));
-    if s.is_running() {
-        s.send(CTRL_C);
-    }
     assert_eq!(s.wait_exit(), 0, "{}", s.dump());
 }
 
@@ -1004,7 +1001,7 @@ fn a_new_session_can_be_handed_over_from_its_first_turn_on() {
         a.wait_for("the run ended", |s| s.status().contains("input"));
         known.push(fresh);
         say(&mut a, "/clear");
-        a.settle(Duration::from_millis(300));
+        a.wait_for("a new session", |s| !has(s, answer) && has(s, PLACEHOLDER));
     }
 }
 
@@ -1615,8 +1612,20 @@ fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_applicati
     let limit = Instant::now() + Duration::from_secs(12);
     while peer.seen(&id)["occupancy"]["state"] != "free" {
         assert!(Instant::now() < limit, "still held\n{}", a.dump());
+        a.pump();
+        let mark = b"\x1b]7717;";
+        let last_mark = a.raw.windows(mark.len()).rposition(|w| w == mark);
         let (status, answer) = peer.ask(&id);
-        assert_eq!(status, 0, "{answer}");
+        if status == BUSY {
+            assert_eq!(answer["error"], "holder_busy", "{answer}");
+            assert_eq!(answer["busy_reason"], "run", "{answer}");
+            a.wait_for("the run that keeps it busy", |s| {
+                String::from_utf8_lossy(&s.raw[last_mark.unwrap_or(0)..])
+                    .contains(";generating\x07")
+            });
+        } else {
+            assert_eq!(status, 0, "{answer}");
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
     peer.open(&id);

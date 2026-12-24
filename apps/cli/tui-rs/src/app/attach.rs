@@ -1137,7 +1137,7 @@ fn repeat_notices_after_opening(state: &mut UiState) {
     repeat_kept_notices(state);
 }
 
-fn repeat_kept_notices(state: &mut UiState) {
+pub fn repeat_kept_notices(state: &mut UiState) {
     for notice in std::mem::take(&mut state.share.kept_notices) {
         state.transcript.push_cell(notice);
     }
@@ -2569,8 +2569,7 @@ fn handed_over(state: &mut UiState, outcome: HandedOver) -> Vec<Effect> {
         state.auto_title_polled_at = None;
     }
     let host_loop = state.loop_remaining.take().is_some();
-    let taken = !std::mem::take(&mut state.pending_cron).is_empty();
-    state.share.wakeups = Wakeups::default();
+    let taken = drop_wakeups(state);
     if app.is_none() {
         state.push_result(&format!("{}\n{}", text::RELEASED, text::SEND_TO_CONTINUE));
     }
@@ -2727,6 +2726,21 @@ pub fn wakeup_taken(state: &mut UiState) -> Vec<Effect> {
         return cancel_wakeups(state);
     }
     ask_for_handoff(state)
+}
+
+fn drop_wakeups(state: &mut UiState) -> bool {
+    state.wakeup_stop_owed = false;
+    state.share.wakeups = Wakeups::default();
+    !std::mem::take(&mut state.pending_cron).is_empty()
+}
+
+pub fn leave_wakeups(state: &mut UiState) {
+    if drop_wakeups(state) {
+        state
+            .share
+            .kept_notices
+            .push(Cell::new(CellKind::Notice, text::WAKEUP_LEFT_BEHIND));
+    }
 }
 
 fn cancel_wakeups(state: &mut UiState) -> Vec<Effect> {

@@ -496,9 +496,11 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 super::sessions::unlisted(state, super::sessions::NO_LIST)
             }
             Ok(_) => Vec::new(),
-            Err(err) if state.start.choosing() => super::sessions::unlisted(state, &err),
             Err(err) => {
                 state.share.list_notice = None;
+                if state.start.choosing() {
+                    return super::sessions::unlisted(state, &err);
+                }
                 result(
                     state,
                     CellKind::CommandResult,
