@@ -8,6 +8,7 @@ use std::process::Command;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -720,6 +721,23 @@ impl Bridge {
     }
 }
 
+pub const STUCK_TOOL_ENV: &str = "METACODES_TUI_TEST_STUCK_TOOL";
+
+fn holds_the_run(event: &CoreEvent) -> bool {
+    static STUCK: OnceLock<Option<String>> = OnceLock::new();
+    let CoreEvent::ToolStart(start) = event else {
+        return false;
+    };
+    STUCK
+        .get_or_init(|| {
+            std::env::var(STUCK_TOOL_ENV)
+                .ok()
+                .filter(|name| !name.is_empty())
+        })
+        .as_deref()
+        == Some(start.name.as_str())
+}
+
 unsafe extern "C" fn on_event(
     ctx: *mut c_void,
     run: *const raw::metask_agentcore_run_context_v1,
@@ -738,7 +756,13 @@ unsafe extern "C" fn on_event(
             if matches!(event, CoreEvent::Notification(_)) {
                 bridge.note_notification(run);
             }
+            let held = holds_the_run(&event);
             (bridge.sink)(KernelMsg::Event(event));
+            if held {
+                loop {
+                    std::thread::park();
+                }
+            }
         }
     });
     match result {
@@ -2757,10 +2781,18 @@ impl Kernel for RealKernel {
 
     fn settle_for_exit(
         &mut self,
-        limit: std::time::Duration,
+        clock: &super::share_steps::ExitClock,
         stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> super::share::Exit {
-        self.settle(limit, stop)
+        self.settle(clock, stop)
+    }
+
+    fn wind_down(
+        &mut self,
+        clock: &super::share_steps::ExitClock,
+        stop: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> bool {
+        self.wind_down_run(clock, stop)
     }
 
     fn goal_anchor(&mut self) -> Option<super::share::ContentId> {

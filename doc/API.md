@@ -1401,6 +1401,19 @@ removable by running uninstall again), and 2 means a usage error.
   keeps waiting plain text and shell lines, which run next. An `Esc` that
   arrives after the reply has ended on its own interrupts nothing, and the
   waiting commands run.
+  Until an interrupted reply has stopped, the footer says `Stopping…`, or
+  `Stopping… <tool> has not responded yet` while a tool call has not
+  returned; text typed meanwhile stays in the input box, also after `Enter`.
+  When it has not stopped 3 s after the interrupt, the footer adds
+  `ctrl+c to quit`: the next `Ctrl+C`, `Ctrl+D` (with an empty box) or
+  `/exit` prints `This turn is not saved yet. Press Ctrl-C again to force
+  quit` (`Press Ctrl-D again`, `Run /exit again`), and the one after that
+  leaves without waiting for the reply, keeping the box's text in the input
+  history. `Ctrl+D` with an empty box during a reply interrupts it like
+  `Ctrl+C`. A `/exit` (or `exit`) typed during a reply still waits for the
+  reply to end, and the footer says `Exits after this reply. Run /exit again
+  to stop it now.`; a second one while it waits interrupts the reply like the
+  first `Ctrl+C`.
 `metacodes --resume [<title>]` (or `--resume=<title>`) resumes a stored
 session of the working directory with its conversation, goal and model route
 restored, appending to the same transcript. In headless `-p`/`-`, `import`, and
@@ -1562,17 +1575,22 @@ computer, and only one of them can change it at a time. In `metacodes-tui`:
   after a crash here, comes back with the goal paused; `/goal resume` continues
   it. A `/goal run` loop ends when the
   session is handed over and is not started again.
-- Leaving waits up to 5 s for the session to be saved; another Ctrl+C leaves at
-  once. When the terminal is closed or the process is told to end while a reply
-  runs, the reply is stopped and saved first, for up to 60 s. A terminal that
-  closes may say so twice; the second time changes nothing. SIGTERM makes a
-  process that is already leaving end at once. Only when the first of them was a
-  SIGHUP does a SIGTERM within 200 ms after it count as the same closing and
-  change nothing. Windows ends a
+- Leaving, by `/exit`, `Ctrl+C`, `Ctrl+D`, a closed terminal (SIGHUP),
+  SIGTERM or SIGINT, first stops a running reply and saves the session. It
+  waits 5 s, and again 5 s from each sign of progress (an event of the
+  stopping reply, a finished save step), but never more than 30 s in all;
+  another Ctrl+C leaves at once. A tool call that does not return is no
+  progress, so a reply stuck in one is given up 5 s after leaving began, and
+  background commands are told to stop in the last 2 s of those 5 s. A
+  terminal that closes may say so twice; the second time changes nothing.
+  SIGTERM or SIGINT makes a process that is already leaving end at once. Only
+  when the first of them was a SIGHUP does a SIGTERM or SIGINT within 200 ms
+  after it count as the same closing and change nothing. Windows ends a
   process soon after its console window is closed, so there it is 3 s. When the
-  time runs out, background commands are told to stop and stderr says `Warning:
-  this turn may not have been saved in the session.` On macOS and Linux a
-  process told to end is gone after 75 s.
+  time runs out stderr says `Warning: this turn may not have been saved in the
+  session.`, the terminal is restored and the process ends, which lets another
+  window or application take the session. On macOS and Linux a process told to
+  end is gone after 40 s at the latest.
 - When the last turn or the goal could not be saved it prints
   `Warning: the last turn could not be saved to the shared session folder.` or
   `Warning: the goal could not be saved: <reason>.` and exits as usual.

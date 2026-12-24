@@ -28,6 +28,7 @@ pub mod share_text;
 pub mod skills;
 pub mod splash_play;
 pub mod startup;
+pub mod stopping;
 pub mod teamwork;
 pub mod terminal;
 pub mod viewer;
@@ -216,6 +217,8 @@ pub struct Generating {
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
     pub activity_reach: usize,
+    pub tools: Vec<(String, String)>,
+    pub stopping: Option<stopping::Stopping>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +464,7 @@ pub struct UiState {
     pub phase: Phase,
     pub dialog: Option<Dialog>,
     pub press: Option<Press>,
+    pub forced_exit: bool,
     pub usage: Usage,
     pub info: SessionInfo,
     pub clock: Instant,
@@ -589,6 +593,7 @@ impl UiState {
             phase: Phase::Input,
             dialog: None,
             press: None,
+            forced_exit: false,
             usage: Usage::default(),
             info,
             clock: Instant::now(),
@@ -908,6 +913,8 @@ impl UiState {
             thinking: None,
             current_tool: None,
             activity_reach: 0,
+            tools: Vec::new(),
+            stopping: None,
         });
     }
 
@@ -920,6 +927,8 @@ impl UiState {
             thinking: None,
             current_tool: None,
             activity_reach: 0,
+            tools: Vec::new(),
+            stopping: None,
         });
     }
 
@@ -1975,6 +1984,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         CoreEvent::ToolStart(start) => {
             state.collapse_thinking();
             state.close_segment();
+            if let Some(g) = state.generating_mut() {
+                g.tools.push((start.id.clone(), start.name.clone()));
+            }
             let name = start.name.as_str();
             if tool_card::uses_dynamic_card(name) {
                 state.live_cards.push(LiveCard {
@@ -1999,6 +2011,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         }
         CoreEvent::ToolResult(result) => {
             state.close_segment();
+            if let Some(g) = state.generating_mut() {
+                g.tools.retain(|(id, _)| *id != result.id);
+            }
             let name = result.name.as_str();
             let outcome = ToolOutcome {
                 content: result.content.clone(),
@@ -3026,6 +3041,15 @@ fn submit_input(
     parts: &[String],
     record_history: bool,
 ) -> Vec<Effect> {
+    if commands::asks_to_exit(&text)
+        && (stopping::exit_held(state) || stopping::current(state).is_some())
+    {
+        return stopping::exit_asked(state, stopping::ExitKey::Command);
+    }
+    if stopping::current(state).is_some() {
+        state.set_draft(&text);
+        return vec![Effect::Redraw];
+    }
     if state.is_generating() {
         let class = during_reply(state, &text);
         if class.is_some() {
@@ -3891,6 +3915,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         if ctrl && key.code == KeyCode::Char('c') {
             let answer = dialog.cancel_response();
             state.dialog = None;
+            stopping::began(state);
             return vec![Effect::Answer(answer), Effect::Abort, Effect::Redraw];
         }
         let bypass = dialog.bypasses_gate(&key);
@@ -4080,13 +4105,16 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if state.is_generating() {
+                state.press = None;
+                if stopping::current(state).is_some() {
+                    return stopping::exit_asked(state, stopping::ExitKey::CtrlC);
+                }
                 state.set_draft("");
                 state.history_pos = None;
                 state.history_browsing = false;
                 state.history_stash_menu_dismissed = None;
                 state.menu_dismissed = None;
-                state.press = None;
-                return vec![Effect::Abort, Effect::RedrawNow];
+                return stopping::exit_asked(state, stopping::ExitKey::CtrlC);
             }
             if state.arm(PressKind::ExitCtrlC) {
                 return vec![Effect::Quit];
@@ -4098,7 +4126,11 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             state.menu_dismissed = None;
             return vec![Effect::Redraw];
         }
-        KeyCode::Char('d') if ctrl && state.draft_is_empty() && !state.is_generating() => {
+        KeyCode::Char('d') if ctrl && state.draft_is_empty() && state.is_generating() => {
+            state.press = None;
+            return stopping::exit_asked(state, stopping::ExitKey::CtrlD);
+        }
+        KeyCode::Char('d') if ctrl && state.draft_is_empty() => {
             if state.arm(PressKind::ExitCtrlD) {
                 return vec![Effect::Quit];
             }
@@ -4107,6 +4139,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         KeyCode::Esc => {
             if state.is_generating() {
                 state.press = None;
+                if stopping::current(state).is_some() {
+                    return vec![Effect::RedrawNow];
+                }
+                stopping::began(state);
                 return vec![Effect::Abort, Effect::RedrawNow];
             }
             if state.draft_is_empty() {

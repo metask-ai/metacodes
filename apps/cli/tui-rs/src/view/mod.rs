@@ -1179,6 +1179,10 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         let shown = truncate_to_width(text, room.saturating_sub(1));
         return Line::styled(format!(" {shown}"), theme::dim());
     }
+    if let Some(text) = crate::app::stopping::hint(state) {
+        let shown = truncate_to_width(&text, room.saturating_sub(1));
+        return Line::styled(format!(" {shown}"), theme::dim());
+    }
     if let Some(text) = readonly::footer(state) {
         let shown = truncate_to_width(&text, room.saturating_sub(1));
         return Line::styled(format!(" {shown}"), theme::dim());

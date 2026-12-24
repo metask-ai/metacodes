@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
@@ -26,21 +27,87 @@ pub trait SessionSteps {
     fn offer(&mut self);
 }
 
+#[derive(Debug)]
+struct Clock {
+    started: Instant,
+    limit: Duration,
+    ceiling: Duration,
+    last: Mutex<Instant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExitClock(Arc<Clock>);
+
+impl ExitClock {
+    pub fn new(limit: Duration, ceiling: Duration) -> Self {
+        let started = Instant::now();
+        Self(Arc::new(Clock {
+            started,
+            limit,
+            ceiling: ceiling.max(limit),
+            last: Mutex::new(started),
+        }))
+    }
+
+    pub fn fixed(limit: Duration) -> Self {
+        Self::new(limit, limit)
+    }
+
+    pub fn limit(&self) -> Duration {
+        self.0.limit
+    }
+
+    pub fn ceiling(&self) -> Duration {
+        self.0.ceiling
+    }
+
+    pub fn progressed(&self) {
+        let now = Instant::now();
+        let mut last = self.0.last.lock().unwrap_or_else(|e| e.into_inner());
+        *last = (*last).max(now);
+    }
+
+    pub fn deadline(&self) -> Instant {
+        let last = *self.0.last.lock().unwrap_or_else(|e| e.into_inner());
+        (last + self.0.limit).min(self.0.started + self.0.ceiling)
+    }
+
+    pub fn left(&self) -> Duration {
+        self.deadline().saturating_duration_since(Instant::now())
+    }
+}
+
 const OPEN: u8 = 0;
 const WRITING: u8 = 1;
 const GIVEN_UP: u8 = 2;
 
 #[derive(Debug, Clone, Default)]
-pub struct Leaving(Arc<AtomicU8>);
+pub struct Leaving {
+    state: Arc<AtomicU8>,
+    clock: Option<ExitClock>,
+}
 
 impl Leaving {
+    pub fn timed_by(clock: &ExitClock) -> Self {
+        Self {
+            state: Arc::default(),
+            clock: Some(clock.clone()),
+        }
+    }
+
     pub fn give_up(&self) {
-        self.0.store(GIVEN_UP, Ordering::SeqCst);
+        self.state.store(GIVEN_UP, Ordering::SeqCst);
+    }
+
+    pub fn progressed(&self) {
+        if let Some(clock) = &self.clock {
+            clock.progressed();
+        }
     }
 
     fn anchor(&self, write: impl FnOnce()) {
         let step = |from, to| {
-            self.0
+            self.state
                 .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
         };
         if step(OPEN, WRITING).is_ok() {
@@ -67,12 +134,15 @@ pub fn give_way<S: SessionSteps + ?Sized>(
 
 pub fn settle_exit<S: SessionSteps + ?Sized>(steps: &mut S, leaving: &Leaving) -> Settlement {
     steps.quiesce();
+    leaving.progressed();
     let saved = steps.save_goal();
+    leaving.progressed();
     let anchored = saved == Ok(true);
     if anchored && let Ok(content_id) = steps.content_id() {
         leaving.anchor(|| steps.write_anchor(&content_id));
     }
     let prepared = steps.prepare(None);
+    leaving.progressed();
     if anchored && let Ok(Prepared::Ready { content_id, .. }) = &prepared {
         leaving.anchor(|| steps.write_anchor(content_id));
     }
@@ -96,17 +166,16 @@ pub fn confirm_and_offer<S: SessionSteps + ?Sized>(
 pub fn wait_for_exit(
     settled: &Receiver<Settlement>,
     leaving: &Leaving,
-    limit: Duration,
+    clock: &ExitClock,
     stop: &mut dyn FnMut(Duration) -> bool,
 ) -> Exit {
-    let until = Instant::now() + limit;
     loop {
         match settled.try_recv() {
             Ok(settlement) => return Exit::Settled(settlement),
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {}
         }
-        let left = until.saturating_duration_since(Instant::now());
+        let left = clock.left();
         if left.is_zero() || stop(left.min(STOP_CHECK)) {
             break;
         }
@@ -257,11 +326,11 @@ mod tests {
 
     #[test]
     fn waiting_ends_with_the_settlement_the_limit_or_a_stop() {
-        let long = Duration::from_secs(60);
+        let long = ExitClock::fixed(Duration::from_secs(60));
         let (tx, rx) = mpsc::channel();
         tx.send(Settlement::default()).unwrap();
         assert_eq!(
-            wait_for_exit(&rx, &Leaving::default(), long, &mut |_| true),
+            wait_for_exit(&rx, &Leaving::default(), &long, &mut |_| true),
             Exit::Settled(Settlement::default())
         );
 
@@ -273,17 +342,17 @@ mod tests {
         let started = Instant::now();
         let leaving = Leaving::default();
         assert_eq!(
-            wait_for_exit(&rx, &leaving, long, &mut |_| true),
+            wait_for_exit(&rx, &leaving, &long, &mut |_| true),
             Exit::Unfinished
         );
         assert!(gave_up(&leaving));
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let leaving = Leaving::default();
-        let limit = Duration::from_millis(60);
+        let limit = ExitClock::fixed(Duration::from_millis(60));
         let mut asked = 0;
         assert_eq!(
-            wait_for_exit(&rx, &leaving, limit, &mut |wait| {
+            wait_for_exit(&rx, &leaving, &limit, &mut |wait| {
                 asked += 1;
                 std::thread::sleep(wait);
                 false
@@ -295,9 +364,76 @@ mod tests {
 
         drop(tx);
         assert_eq!(
-            wait_for_exit(&rx, &Leaving::default(), long, &mut |_| false),
+            wait_for_exit(&rx, &Leaving::default(), &long, &mut |_| false),
             Exit::Unfinished
         );
+    }
+
+    #[test]
+    fn progress_moves_the_exit_deadline_but_never_past_the_ceiling() {
+        let limit = Duration::from_millis(400);
+        let clock = ExitClock::new(limit, Duration::from_millis(900));
+        let first = clock.deadline();
+        assert!(clock.left() <= limit);
+        std::thread::sleep(Duration::from_millis(300));
+        clock.progressed();
+        let moved = clock.deadline();
+        assert!(
+            moved >= first + Duration::from_millis(300),
+            "{moved:?} {first:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        clock.progressed();
+        assert_eq!(clock.deadline(), first - limit + Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(clock.left().is_zero());
+
+        let fixed = ExitClock::fixed(limit);
+        let until = fixed.deadline();
+        std::thread::sleep(Duration::from_millis(50));
+        fixed.progressed();
+        assert_eq!(fixed.deadline(), until);
+        assert_eq!((fixed.limit(), fixed.ceiling()), (limit, limit));
+    }
+
+    #[test]
+    fn every_step_of_a_settling_exit_is_progress() {
+        let clock = ExitClock::new(Duration::from_millis(300), Duration::from_secs(60));
+        let before = clock.deadline();
+        std::thread::sleep(Duration::from_millis(100));
+        settle_exit(&mut Steps::default(), &Leaving::timed_by(&clock));
+        assert!(clock.deadline() >= before + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_progressing_exit_is_waited_for_past_its_limit_and_a_silent_one_is_not() {
+        let (tx, rx) = mpsc::channel();
+        let clock = ExitClock::new(Duration::from_millis(200), Duration::from_secs(30));
+        let leaving = Leaving::timed_by(&clock);
+        let started = Instant::now();
+        let mut asked = 0;
+        let exit = wait_for_exit(&rx, &leaving, &clock, &mut |wait| {
+            asked += 1;
+            std::thread::sleep(wait);
+            if started.elapsed() < Duration::from_millis(600) {
+                leaving.progressed();
+            } else if asked < 1000 {
+                tx.send(Settlement::default()).unwrap();
+                asked = 1000;
+            }
+            false
+        });
+        assert_eq!(exit, Exit::Settled(Settlement::default()));
+        assert!(started.elapsed() >= Duration::from_millis(600));
+
+        let clock = ExitClock::new(Duration::from_millis(200), Duration::from_secs(30));
+        let started = Instant::now();
+        let exit = wait_for_exit(&rx, &Leaving::timed_by(&clock), &clock, &mut |wait| {
+            std::thread::sleep(wait);
+            false
+        });
+        assert_eq!(exit, Exit::Unfinished);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
