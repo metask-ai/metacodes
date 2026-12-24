@@ -1288,6 +1288,56 @@ test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and ze
     try std.testing.expectEqualStrings(v2_corrupt_meta, v2c_meta_after);
 }
 
+test "L2 daemon POST /sessions/create with resume is 503 while another process moves the saved sessions, and 201 once the move is over" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{ .initial = 0 });
+    defer fx.deinit();
+    const arena = fx.arena.allocator();
+    const legacy_root = try std.fmt.allocPrint(arena, "{s}/legacy", .{std.fs.path.dirname(fx.state_root).?});
+    try core.util_fs.mkdirParents(legacy_root);
+    try @import("metacodes-base").util.state_root.setLegacySessionsRoot(legacy_root);
+
+    const id_str = "aedcba9876543210fedcba19";
+    const id = SessionId.fromSlice(id_str).?;
+    const cwd = try core.util_fs.getCwd(arena);
+    const old_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_root }, cwd, id);
+    const new_dir = try core.transcript.sessionDir(arena, .{ .path = fx.state_root }, cwd, id);
+    try core.util_fs.mkdirParents(old_dir);
+    const files = [_]struct { name: []const u8, bytes: []const u8 }{
+        .{ .name = "meta.json", .bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null}\n" },
+        .{ .name = "transcript.jsonl", .bytes = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"before\"}]}\n" },
+    };
+    for (files) |file| try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ old_dir, file.name }), .data = file.bytes });
+
+    const lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ fx.state_root, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
+    const lock = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(lock >= 0);
+    var held = true;
+    defer if (held) pfs.close(lock);
+    try pfs.tryLockExclusive(lock);
+    core.session_migrate.resume_testing.limit_ms = 300;
+    defer core.session_migrate.resume_testing.limit_ms = null;
+
+    const request = "{\"session_id\":\"" ++ id_str ++ "\",\"resume\":true}";
+    const refused = try fx.call("POST", "/sessions/create", request);
+    defer a.free(refused);
+    try expectStatus(refused, "503");
+    try std.testing.expect(std.mem.indexOf(u8, bodyOf(refused), "saved sessions are being moved to the shared directory; try again in a moment") != null);
+    try fx.expectHealth(0);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, new_dir, .{}));
+    for (files) |file| try std.testing.expectEqualStrings(file.bytes, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ old_dir, file.name }), arena, .limited(1 << 20)));
+
+    pfs.close(lock);
+    held = false;
+    const opened = try fx.call("POST", "/sessions/create", request);
+    defer a.free(opened);
+    try expectStatus(opened, "201");
+    try std.testing.expect(std.mem.indexOf(u8, bodyOf(opened), "\"messages\":1") != null);
+    try std.Io.Dir.cwd().access(std.testing.io, new_dir, .{});
+    for (files) |file| try std.testing.expectEqualStrings(file.bytes, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ old_dir, file.name }), arena, .limited(1 << 20)));
+}
+
 // ── access ──────────────────────────────────────────────────────────────────
 
 test "#254 with a token the /sessions routes need it; a refused create builds nothing" {

@@ -1480,6 +1480,67 @@ pub fn migrateSingleSession(
     };
 }
 
+pub const moving_elsewhere = "saved sessions are being moved to the shared directory; try again in a moment";
+
+pub const ResumeWait = struct {
+    limit_ms: i64 = LIMIT_MS,
+    waiting: ?*const fn () void = null,
+
+    pub const LIMIT_MS: i64 = 10_000;
+    pub const HOST_LIMIT_MS: i64 = 2_000;
+    const RETRY_MS: i64 = 100;
+    const TELL_AFTER_MS: i64 = 1_000;
+
+    fn limit(self: ResumeWait) i64 {
+        if (builtin.is_test) if (resume_testing.limit_ms) |ms| return ms;
+        return self.limit_ms;
+    }
+};
+
+pub const resume_testing = if (builtin.is_test) struct {
+    pub var limit_ms: ?i64 = null;
+    pub var before_retry: ?*const fn () void = null;
+} else struct {};
+
+pub const ResumePlace = union(enum) {
+    shared,
+    stays: SingleMigrateError,
+};
+
+pub fn moveForResume(
+    allocator: std.mem.Allocator,
+    source_session_dir: []const u8,
+    target_sessions_root: []const u8,
+    target_cwd_hash: []const u8,
+    sid: SessionId,
+    wait: ResumeWait,
+) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, OutOfMemory }!ResumePlace {
+    const started = util_time.nowMs();
+    var told = false;
+    while (true) {
+        const failure = if (migrateSingleSession(allocator, source_session_dir, target_sessions_root, target_cwd_hash, sid)) |_| return .shared else |err| err;
+        switch (failure) {
+            error.SessionLocked, error.UnsupportedFormat, error.OutOfMemory => |err| return err,
+            error.MigrationLockBusy => {
+                const waited = util_time.nowMs() - started;
+                const left = wait.limit() - waited;
+                if (left <= 0) return error.MigrationLockBusy;
+                if (!told and waited >= ResumeWait.TELL_AFTER_MS) {
+                    told = true;
+                    if (wait.waiting) |tell| tell();
+                }
+                util_time.sleepMs(@intCast(@min(left, ResumeWait.RETRY_MS)));
+                if (builtin.is_test) if (resume_testing.before_retry) |hook| hook();
+            },
+            error.TargetUnwritable, error.UnsafeSource, error.ChecksumMismatch, error.CopyFailed, error.RenameFailed => {
+                const target = try std.fmt.allocPrintSentinel(allocator, "{s}/projects/{s}/{s}", .{ target_sessions_root, target_cwd_hash, sid.asSlice() }, 0);
+                defer allocator.free(target);
+                return if (inspectTarget(target) == .payload) .shared else .{ .stays = failure };
+            },
+        }
+    }
+}
+
 pub const MutationRoots = struct {
     sessions_root: []const u8,
     legacy_root: ?[]const u8 = null,
@@ -3294,6 +3355,38 @@ test "L2 session_migrate: mid-copy write failure (ENOSPC) leaves no partial dest
     const src_tr_after = try testReadFile(allocator, src_dir, "transcript.jsonl");
     defer allocator.free(src_tr_after);
     try std.testing.expectEqualStrings(tr_bytes, src_tr_after);
+}
+
+test "L2 session_migrate: a move for resume that fails stays with the old copy, unless a shared copy has appeared" {
+    const allocator = std.testing.allocator;
+    const Injector = struct {
+        var copy_appears: bool = false;
+        fn rename(_: [*:0]const u8, dst: [*:0]const u8) pfs.RenameDirError!void {
+            if (copy_appears) testWriteFile(allocator, std.mem.span(dst), "meta.json", "{}") catch return error.RenameFailed;
+            return error.AccessDenied;
+        }
+    };
+    testing_hooks.rename_override = Injector.rename;
+    defer testing_hooks.rename_override = null;
+    for ([_]bool{ false, true }) |appears| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+        const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+        defer allocator.free(old_root);
+        const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+        defer allocator.free(new_root);
+        const cwd_hash = transcript.hashCwd("/work/resume-failed-move");
+        const sid = transcript.genSessionId();
+        const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+        defer allocator.free(src_dir);
+        try testWriteFile(allocator, src_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"t\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+        try testWriteFile(allocator, src_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"x\"}]}\n");
+        Injector.copy_appears = appears;
+        const place = try moveForResume(allocator, src_dir, new_root, cwd_hash[0..], sid, .{});
+        try std.testing.expectEqual(if (appears) ResumePlace.shared else ResumePlace{ .stays = error.RenameFailed }, place);
+    }
 }
 
 test "L2 session_migrate: Windows sharing violation retry via migrate() preserves staging and source on exhaustion and succeeds on bounded retry" {

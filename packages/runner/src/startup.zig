@@ -1071,6 +1071,7 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
     if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.MigrationLockBusy) return session_migrate.moving_elsewhere;
     if (err == error.HandoffInProgress) return "session is being handed over to another application; try again in a moment";
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";

@@ -494,7 +494,12 @@ pub const SessionFactory = struct {
         var config = self.config;
         config.session_id = id.asSlice();
         if (restore) config.resume_session = .{ .query = id.asSlice() };
-        return App.init(gpa, io, config, self.api_key);
+        const app = try App.init(gpa, io, config, self.api_key);
+        if (app.transcript_meta_error) |err| if (err == error.MigrationLockBusy) {
+            app.deinit();
+            return error.MigrationLockBusy;
+        };
+        return app;
     }
 };
 
@@ -5168,7 +5173,7 @@ pub const App = struct {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
                 app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted => app.transcript_meta_error = err,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy => app.transcript_meta_error = err,
             else => {},
         }
     }
@@ -5179,6 +5184,10 @@ pub const App = struct {
             if (@as(anyerror, err) == error.NoSpace or pfs.lastErrnoIsNoSpace()) app.transcript_not_opened = .no_space;
             return err;
         };
+    }
+
+    fn tellSessionsMoving() void {
+        std.debug.print("Another process is moving saved sessions to the shared sessions directory; waiting for it...\n", .{});
     }
 
     fn openTranscriptWriter(app: *App) !void {
@@ -5200,7 +5209,17 @@ pub const App = struct {
                         return err;
                     };
                     const canonical_hash = try transcript.sessionCwdHash(app.allocator, files.cwd);
-                    if (@import("metacodes-internal").core.session_migrate.migrateSingleSession(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id)) |_| {} else |err| switch (err) {
+                    const session_migrate = @import("metacodes-internal").core.session_migrate;
+                    if (session_migrate.moveForResume(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id, .{
+                        .waiting = if (app.config.prompt != null) &tellSessionsMoving else null,
+                    })) |place| switch (place) {
+                        .shared => {},
+                        .stays => |why| {
+                            @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(why) });
+                            free_found = false;
+                            fallback_dir = found.path;
+                        },
+                    } else |err| switch (err) {
                         error.SessionLocked => {
                             var conflict_holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
                             switch (@import("metacodes-internal").core.session_lock.probe(found.path) catch .free) {
@@ -5214,12 +5233,11 @@ pub const App = struct {
                             app.recordTranscriptErrorAt(found.path, error.UnsupportedTranscriptFormat);
                             return error.UnsupportedTranscriptFormat;
                         },
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {
-                            @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(err) });
-                            free_found = false;
-                            fallback_dir = found.path;
+                        error.MigrationLockBusy => {
+                            app.recordTranscriptErrorAt(found.path, err);
+                            return err;
                         },
+                        error.OutOfMemory => return error.OutOfMemory,
                     }
                 }
             }

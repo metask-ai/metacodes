@@ -4140,7 +4140,12 @@ it. An id that is not a session id, or names no saved session for that
 `workspace_root`, is `INVALID_ARGUMENT`; one a live Session already holds —
 in this Runtime, another Runtime, or another process, including while idle
 between Runs — is `LOGICAL_SESSION_CONFLICT` with the holding process ID in
-`out_error` when available. Other values of `persist_transcript` are
+`out_error` when available. One that is still in the legacy location while
+another process moves the saved sessions is waited for up to 2 seconds and
+then is `BUSY`, with `saved sessions are being moved to the shared directory;
+try again in a moment` in `out_error`: no Session is created and neither copy
+is written, so the Host repeats the call later. `session_control->initialize`
+and a recording restore answer the same way. Other values of `persist_transcript` are
 `INVALID_ARGUMENT`. `persist_transcript = 0` (the default) saves nothing and
 takes no session lock, as before.
 

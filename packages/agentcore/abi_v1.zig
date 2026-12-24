@@ -8637,7 +8637,7 @@ fn prepareSavedSessionDirForResume(
         else => {},
     };
     const canonical_hash = try core.transcript.sessionCwdHash(a, canonical_root);
-    _ = core.session_migrate.migrateSingleSession(a, found.path, sessions_root.path, canonical_hash[0..], id) catch |err| switch (err) {
+    const place = core.session_migrate.moveForResume(a, found.path, sessions_root.path, canonical_hash[0..], id, .{ .limit_ms = core.session_migrate.ResumeWait.HOST_LIMIT_MS }) catch |err| switch (err) {
         error.SessionLocked => {
             if (lock_holder_out) |out| switch (core.session_lock.probe(found.path) catch .free) {
                 .free => {},
@@ -8646,14 +8646,16 @@ fn prepareSavedSessionDirForResume(
             return error.SessionAlreadyOpen;
         },
         error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(err) });
+        error.MigrationLockBusy, error.OutOfMemory => |e| return e,
+    };
+    switch (place) {
+        .shared => return core.transcript.sessionDir(a, sessions_root, canonical_root, id),
+        .stays => |why| {
+            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(why) });
             free_found = false;
             return found.path;
         },
-    };
-    return core.transcript.sessionDir(a, sessions_root, canonical_root, id);
+    }
 }
 
 fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
@@ -9966,6 +9968,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .auto_title_enabled = auto_title_enabled,
     }) catch |err| {
         if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
+        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
@@ -10208,6 +10211,7 @@ fn sessionRestoreWithState(
     ) catch |err| {
         if (supersession) |refused| return failSuperseded(refused, out_error);
         if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
+        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);

@@ -928,15 +928,14 @@ pub const SessionHost = struct {
                     if ((f.is_legacy_root or f.is_legacy_hash) and self.options.transcripts) {
                         try transcript.checkWritableFormat(f.path, self.gpa);
                         const canonical_hash = try transcript.sessionCwdHash(request_arena.allocator(), session_cwd);
-                        if (session_migrate.migrateSingleSession(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id)) |_| {
-                            dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id);
-                        } else |err| switch (err) {
+                        const place = session_migrate.moveForResume(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id, .{}) catch |err| switch (err) {
                             error.SessionLocked => return error.SessionAlreadyOpen,
                             error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => {
-                                log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), f.path, @errorName(err) });
-                            },
+                            error.MigrationLockBusy, error.OutOfMemory => |e| return e,
+                        };
+                        switch (place) {
+                            .shared => dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id),
+                            .stays => |why| log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), f.path, @errorName(why) }),
                         }
                     }
                 }

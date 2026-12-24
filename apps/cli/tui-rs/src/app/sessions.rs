@@ -914,6 +914,11 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
     } else {
         state.resume_picker = Some(Picker::with_query(list, arg.trim().to_string(), now));
     }
+    if let Some(notice) = state.share.list_notice.take()
+        && let Some(picker) = &mut state.resume_picker
+    {
+        picker.notice = Some(notice);
+    }
     let mut fx = vec![Effect::Redraw];
     fx.extend(super::attach::probe_list(state));
     fx

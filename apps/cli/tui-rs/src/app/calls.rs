@@ -489,11 +489,14 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::SessionsQuery(q) => match outcome {
             Ok(Reply::Json(json)) => super::sessions::listed(state, &q.query, &json),
             Ok(_) => Vec::new(),
-            Err(err) => result(
-                state,
-                CellKind::CommandResult,
-                &format!("listSessions failed: {err}"),
-            ),
+            Err(err) => {
+                state.share.list_notice = None;
+                result(
+                    state,
+                    CellKind::CommandResult,
+                    &format!("listSessions failed: {err}"),
+                )
+            }
         },
         Ask::RenameSession { .. } => Vec::new(),
         Ask::Resume {

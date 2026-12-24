@@ -546,7 +546,7 @@ impl RealKernel {
                     }
                     share::Occupant::Free | share::Occupant::Own => None,
                 }),
-            OpenRefusal::Failed(_) => None,
+            OpenRefusal::Busy(_) | OpenRefusal::Failed(_) => None,
         };
         KernelError {
             status: err.status,
@@ -667,7 +667,13 @@ impl RealKernel {
                                 .insert(id, kept);
                             Ok(())
                         }
-                        Err(err) => Err(share::open_refusal(err.status, err.to_string())),
+                        Err(err) => {
+                            let shown = err.to_string();
+                            Err(match share::open_refusal(err.status, shown) {
+                                OpenRefusal::Busy(_) => OpenRefusal::Busy(err.detail),
+                                refusal => refusal,
+                            })
+                        }
                     })
                 };
                 let handle = self.spawn_job(id, job, work)?;

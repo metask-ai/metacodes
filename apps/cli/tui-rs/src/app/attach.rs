@@ -405,6 +405,7 @@ pub struct Share {
     pub saving: bool,
     pub turn_at_risk: bool,
     kept_notices: Vec<Cell>,
+    pub(super) list_notice: Option<String>,
     unreleased: Option<String>,
     opening: Option<Opening>,
     cancelled: Vec<Cancelled>,
@@ -431,6 +432,7 @@ impl Default for Share {
             saving: false,
             turn_at_risk: false,
             kept_notices: Vec::new(),
+            list_notice: None,
             unreleased: None,
             opening: None,
             cancelled: Vec::new(),
@@ -1190,6 +1192,24 @@ fn not_opened(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<Effect
     );
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]
+}
+
+fn back_to_the_list(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<Effect> {
+    if state
+        .share
+        .viewer()
+        .is_some_and(|v| v.target.id == target.id)
+    {
+        return not_opened(state, target, why);
+    }
+    unqueue(state);
+    state.share.list_notice = Some(sessions::shown(why));
+    vec![
+        Effect::Kernel(super::calls::Ask::SessionsQuery(
+            crate::kernel::SessionListQuery::default(),
+        )),
+        Effect::Redraw,
+    ]
 }
 
 const NOT_FOUND: &str = "session_not_found";
@@ -2030,6 +2050,7 @@ fn refused(state: &mut UiState, target: OpenTarget, how: How, refusal: OpenRefus
             OpenRefusal::InUse | OpenRefusal::HandingOver => {
                 vec![act(Act::LookToView { target, handing })]
             }
+            OpenRefusal::Busy(why) => back_to_the_list(state, &target, &why),
             OpenRefusal::Failed(why) => not_opened(state, &target, &why),
         };
     }
@@ -2038,7 +2059,7 @@ fn refused(state: &mut UiState, target: OpenTarget, how: How, refusal: OpenRefus
         return fx;
     };
     match refusal {
-        OpenRefusal::Failed(why) => viewer.load_failed = Some(why),
+        OpenRefusal::Busy(why) | OpenRefusal::Failed(why) => viewer.load_failed = Some(why),
         OpenRefusal::HandingOver => {
             viewer.load_failed = None;
             viewer.remote = Remote::HandingOver(App::Unknown);
