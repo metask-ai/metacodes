@@ -7,7 +7,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use metacodes_tui::app::startup::RECOVERED_ENV;
+use metacodes_tui::app::startup::SANDBOX_UNUSED_ENV;
 use metacodes_tui::app::startup::SESSIONS_ROOT_ENV;
+use metacodes_tui::app::startup::take_sandbox_unused_from_process;
 use metacodes_tui::app::startup::take_sessions_root_from_process;
 use metacodes_tui::c_entry::MetacodesTuiLaunchOptions;
 use metacodes_tui::c_entry::MetacodesTuiSlice;
@@ -202,8 +204,12 @@ fn c_entry_launch_options_layout_starts_with_struct_size() {
         9 * size_of::<usize>() + 3
     );
     assert_eq!(
-        offset_of!(MetacodesTuiLaunchOptions, _reserved),
+        offset_of!(MetacodesTuiLaunchOptions, sandbox_unused),
         9 * size_of::<usize>() + 4
+    );
+    assert_eq!(
+        offset_of!(MetacodesTuiLaunchOptions, _reserved),
+        9 * size_of::<usize>() + 5
     );
     assert_eq!(
         offset_of!(MetacodesTuiLaunchOptions, sessions_root),
@@ -528,4 +534,24 @@ fn the_handed_sessions_root_is_taken_from_the_environment_once() {
     unsafe { std::env::set_var(SESSIONS_ROOT_ENV, "") };
     assert_eq!(take_sessions_root_from_process(), None);
     assert!(std::env::var_os(SESSIONS_ROOT_ENV).is_none());
+}
+
+#[test]
+fn a_sandbox_the_settings_turn_on_is_handed_over_once_and_in_the_options() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = EnvRestore::capture(&[SANDBOX_UNUSED_ENV]);
+    unsafe { std::env::set_var(SANDBOX_UNUSED_ENV, "1") };
+    assert!(take_sandbox_unused_from_process());
+    assert!(std::env::var_os(SANDBOX_UNUSED_ENV).is_none());
+    assert!(!take_sandbox_unused_from_process());
+
+    let mut opts = MetacodesTuiLaunchOptions::empty();
+    for (flag, told) in [(0, Some(false)), (1, Some(true)), (2, None)] {
+        opts.sandbox_unused = flag;
+        let decoded = unsafe { metacodes_tui::c_entry::decode_launch_options(&opts) };
+        assert_eq!(
+            decoded.ok().map(|(_, handoff)| handoff.sandbox_unused),
+            told
+        );
+    }
 }

@@ -62,6 +62,7 @@ const session_id = @import("metacodes-internal").core.session_id;
 const writer_backend = @import("metacodes-internal").core.writer_backend;
 const StoredDefault = startup_view.StoredDefault;
 const web_surface = @import("web_surface.zig");
+const sandbox_settings = @import("sandbox_settings.zig");
 const teamwork_host = @import("teamwork_host.zig");
 const headless = @import("headless.zig");
 const build_options = @import("build_info");
@@ -323,7 +324,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         },
     };
     if (interactive_tui) if (terminal) |ui| {
-        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null, decided_sessions_root);
+        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null, decided_sessions_root, sandbox_settings.isTurnedOn(allocator, .here(allocator, config.settings_path)));
         if (hands_recovered_over) {
             std.debug.print("{s}\n", .{recovered_state.?});
         }
@@ -967,6 +968,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             }
         }
         if (config.serve_port) |port| {
+            if (app.sandboxPtr() != null) std.debug.print("{s}\n", .{sandbox_settings.not_used_here});
             platform_term.exitProcess(runService(ui, app, &config, api_key, port));
         }
     }

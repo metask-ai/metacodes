@@ -27,6 +27,7 @@ pub const lean_cli = @import("lean_cli.zig");
 pub const next_step = @import("next_step.zig");
 pub const resume_hint = @import("resume_hint.zig");
 pub const runner_cli = @import("runner_cli.zig");
+pub const sandbox_settings = @import("sandbox_settings.zig");
 pub const sealed_cli = @import("sealed_cli.zig");
 pub const arguments = @import("arguments.zig");
 pub const startup = @import("startup.zig");

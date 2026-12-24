@@ -44,7 +44,8 @@ pub struct MetacodesTuiLaunchOptions {
     pub has_newline: u8,
     pub has_recovered_state: u8,
     pub has_sessions_root: u8,
-    pub _reserved: [u8; 4],
+    pub sandbox_unused: u8,
+    pub _reserved: [u8; 3],
     pub sessions_root: MetacodesTuiSlice,
 }
 
@@ -70,7 +71,8 @@ impl MetacodesTuiLaunchOptions {
             has_newline: 0,
             has_recovered_state: 0,
             has_sessions_root: 0,
-            _reserved: [0; 4],
+            sandbox_unused: 0,
+            _reserved: [0; 3],
             sessions_root: MetacodesTuiSlice::EMPTY,
         }
     }
@@ -154,13 +156,14 @@ unsafe fn decode_options(
         return Err(format!("unexpected launch options size {raw_size}"));
     }
     let opts = unsafe { &*options };
-    if opts._reserved != [0; 4] {
+    if opts._reserved != [0; 3] {
         return Err("non-zero reserved bytes in launch options".to_string());
     }
     let has_invoked_command = decode_flag(opts.has_invoked_command, "has_invoked_command")?;
     let has_newline = decode_flag(opts.has_newline, "has_newline")?;
     let has_recovered_state = decode_flag(opts.has_recovered_state, "has_recovered_state")?;
     let has_sessions_root = decode_flag(opts.has_sessions_root, "has_sessions_root")?;
+    let sandbox_unused = decode_flag(opts.sandbox_unused, "sandbox_unused")?;
     let mut args = Vec::with_capacity(if opts.args_len > 0 && !opts.args_ptr.is_null() {
         opts.args_len.min(1024)
     } else {
@@ -214,6 +217,7 @@ unsafe fn decode_options(
             newline,
             recovered,
             sessions_root,
+            sandbox_unused,
         },
     ))
 }

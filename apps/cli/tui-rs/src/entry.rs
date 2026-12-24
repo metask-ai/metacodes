@@ -57,6 +57,7 @@ pub struct LaunchHandoff {
     pub newline: Option<Newline>,
     pub recovered: Option<String>,
     pub sessions_root: Option<String>,
+    pub sandbox_unused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,7 +590,15 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     config.bypass_disabled = places.bypass_disabled();
     config.auto_disabled = places.auto_disabled();
     config.startup_notices = startup.notices;
+    if handoff.sandbox_unused {
+        config
+            .startup_notices
+            .push(crate::app::startup::SANDBOX_UNUSED.to_string());
+    }
     let interactive_tty = has_full_screen();
+    if handoff.sandbox_unused && !interactive_tty {
+        write_stderr(&format!("{}\n", crate::app::startup::SANDBOX_UNUSED));
+    }
     match args.resume {
         Some(ResumeArg::Latest) if interactive_tty => {
             config.open_resume_picker = true;
