@@ -4,7 +4,8 @@
 //! 而不是只有 {"success":true}。
 //!
 //! 算法：经典 LCS（最长公共子序列）按行对比 → 合并连续变更为 hunk（带 3 行上下文）。
-//! 复杂度 O(n*m)；对常见编辑（几百行）足够。超大文件由调用方的 size 上限挡住。
+//! 先按行去掉相同的头尾，只对中间不同的部分建 O(n*m) 的表；中间部分超过
+//! `MAX_DIFF_CELLS` 时退回粗略差异（中间旧行全删、新行全加）。
 //!
 //! 输出：
 //! - structuredPatch JSON：[{"oldStart":N,"oldLines":N,"newStart":N,"newLines":N,
@@ -172,16 +173,11 @@ pub const Patch = struct {
     }
 };
 
+pub const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
+
 /// 计算 old→new 的 diff。调用方负责 `patch.deinit(allocator)`。
 pub fn compute(allocator: std.mem.Allocator, old_text: []const u8, new_text: []const u8) !Patch {
-    const a = try splitLines(allocator, old_text);
-    defer allocator.free(a);
-    const b = try splitLines(allocator, new_text);
-    defer allocator.free(b);
-    const ops = try diffLines(allocator, a, b);
-    errdefer allocator.free(ops);
-    const hunks = try buildHunks(allocator, ops);
-    return .{ .ops = ops, .hunks = hunks };
+    return (try computeTrimmed(allocator, old_text, new_text, MAX_DIFF_CELLS, .coarse)).?;
 }
 
 /// `compute` for inputs whose size the caller does not control. The LCS table
@@ -192,6 +188,18 @@ pub fn compute(allocator: std.mem.Allocator, old_text: []const u8, new_text: []c
 /// and line numbering as `compute`'s; where several minimal diffs exist it may
 /// pick a different one.
 pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_text: []const u8, max_cells: usize) !?Patch {
+    return computeTrimmed(allocator, old_text, new_text, max_cells, .refuse);
+}
+
+const OversizedMiddle = enum { coarse, refuse };
+
+fn computeTrimmed(
+    allocator: std.mem.Allocator,
+    old_text: []const u8,
+    new_text: []const u8,
+    max_cells: usize,
+    oversized: OversizedMiddle,
+) !?Patch {
     const a = try splitLines(allocator, old_text);
     defer allocator.free(a);
     const b = try splitLines(allocator, new_text);
@@ -204,9 +212,10 @@ pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_te
         std.mem.eql(u8, a[a.len - 1 - suffix], b[b.len - 1 - suffix])) suffix += 1;
     const mid_a = a[prefix .. a.len - suffix];
     const mid_b = b[prefix .. b.len - suffix];
-    if ((mid_a.len +| 1) *| (mid_b.len +| 1) > max_cells) return null;
+    const fits = (mid_a.len +| 1) *| (mid_b.len +| 1) <= max_cells;
+    if (!fits and oversized == .refuse) return null;
 
-    const middle = try diffLines(allocator, mid_a, mid_b);
+    const middle = if (fits) try diffLines(allocator, mid_a, mid_b) else try replaceAll(allocator, mid_a, mid_b);
     defer allocator.free(middle);
     const ops = try allocator.alloc(DiffLine, prefix + middle.len + suffix);
     errdefer allocator.free(ops);
@@ -215,6 +224,13 @@ pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_te
     for (a[a.len - suffix ..], ops[prefix + middle.len ..]) |line, *op| op.* = .{ .op = .keep, .text = line };
     const hunks = try buildHunks(allocator, ops);
     return .{ .ops = ops, .hunks = hunks };
+}
+
+fn replaceAll(allocator: std.mem.Allocator, a: [][]const u8, b: [][]const u8) ![]DiffLine {
+    const ops = try allocator.alloc(DiffLine, a.len + b.len);
+    for (a, ops[0..a.len]) |line, *op| op.* = .{ .op = .del, .text = line };
+    for (b, ops[a.len..]) |line, *op| op.* = .{ .op = .add, .text = line };
+    return ops;
 }
 
 /// 序列化为 structuredPatch JSON 数组。
