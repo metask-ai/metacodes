@@ -451,6 +451,32 @@ metacodes-core.agent_loop.EstimationProjection.image_count: usize
 metacodes-core.agent_loop.EstimationProjection.deinit: fn deinit(self: EstimationProjection, allocator: std.mem.Allocator) void
 metacodes-core.agent_loop.projectPayloadsForEstimation: fn projectPayloadsForEstimation(allocator: std.mem.Allocator, messages: []const types.ApiMessage) !?EstimationProjection
 metacodes-core.agent_loop.serializedRequestInputTokenReserve: fn serializedRequestInputTokenReserve( allocator: std.mem.Allocator, provider: provider_mod.Provider, messages: []const types.ApiMessage, system_prompt: ?[]const u8, tool_defs: []const json_mod.ToolDefinition, model_override: ?[]const u8, ) !u64
+metacodes-core.agent_loop.InputOverflow: struct
+metacodes-core.agent_loop.InputOverflow.Kind: enum
+metacodes-core.agent_loop.InputOverflow.Kind.message
+metacodes-core.agent_loop.InputOverflow.Kind.pending_message
+metacodes-core.agent_loop.InputOverflow.Kind.code: fn code(self: Kind) []const u8
+metacodes-core.agent_loop.InputOverflow.kind: Kind
+metacodes-core.agent_loop.InputOverflow.message_tokens: usize
+metacodes-core.agent_loop.InputOverflow.limit_tokens: usize
+metacodes-core.agent_loop.InputOverflow.window_tokens: usize
+metacodes-core.agent_loop.InputOverflow.position: usize = 0
+metacodes-core.agent_loop.InputOverflow.describe: fn describe(self: InputOverflow, buf: []u8) []const u8
+metacodes-core.agent_loop.InputOverflow.approxTokens: fn approxTokens(buf: []u8, tokens: usize) []const u8
+metacodes-core.agent_loop.userTextTokens: fn userTextTokens(text: []const u8) usize
+metacodes-core.agent_loop.userMessageTokens: fn userMessageTokens(message: msg.Message) usize
+metacodes-core.agent_loop.InputRoom: struct
+metacodes-core.agent_loop.InputRoom.fixed_tokens: usize
+metacodes-core.agent_loop.InputRoom.limit_tokens: usize
+metacodes-core.agent_loop.InputRoom.window_tokens: usize
+metacodes-core.agent_loop.InputRoom.tokens: fn tokens(self: InputRoom) usize
+metacodes-core.agent_loop.InputRoom.overflow: fn overflow(self: InputRoom, kind: InputOverflow.Kind, message_tokens: usize) InputOverflow
+metacodes-core.agent_loop.RequestTools: struct
+metacodes-core.agent_loop.RequestTools.defs: []const json_mod.ToolDefinition
+metacodes-core.agent_loop.RequestTools.hide_deferred_tools: bool
+metacodes-core.agent_loop.RequestTools.execution_policy: ?tools_mod.ToolExecutionPolicy
+metacodes-core.agent_loop.inputRoom: fn inputRoom( allocator: std.mem.Allocator, provider: provider_mod.Provider, model_override: ?[]const u8, system_prompt: ?[]const u8, tools: RequestTools, conversation: *const Conversation, ) ?InputRoom
+metacodes-core.agent_loop.inputOverflow: fn inputOverflow(room: InputRoom, conversation: *const Conversation, input_tokens: usize) ?InputOverflow
 metacodes-core.agent_loop.CONTEXT_RECOVERY_COMPACT_RETRIES: const u32 = 1
 metacodes-core.skill_rsi: file
 metacodes-core.skill_rsi.FEATURE_SCHEMA: const = "metacodes-skill-text-v1"
@@ -949,6 +975,7 @@ metacodes-core.agent_session.AgentSession.last_prompt_manifest: ?prompt_sections
 metacodes-core.agent_session.AgentSession.goal_state: goal_mod.State
 metacodes-core.agent_session.AgentSession.goal_meter: goal_mod.Meter = undefined
 metacodes-core.agent_session.AgentSession.last_model_error: ?model_error.Detail = null
+metacodes-core.agent_session.AgentSession.last_run_left_input_out: bool = false
 metacodes-core.agent_session.AgentSession.swarm: ?swarm_context.SwarmContext = null
 metacodes-core.agent_session.AgentSession.swarm_self_name: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
@@ -1122,6 +1149,8 @@ metacodes-core.agent_session.AgentSession.lastAdmittedRunId: fn lastAdmittedRunI
 metacodes-core.agent_session.AgentSession.runInputReconciliation: fn runInputReconciliation(self: *AgentSession, run_id: u64) ?run_input.Reconciliation
 metacodes-core.agent_session.AgentSession.admitRun: fn admitRun( self: *AgentSession, run_id: u64, sink: EventSink, ) LifecycleError!AdmittedRun
 metacodes-core.agent_session.AgentSession.activeProjectRules: fn activeProjectRules(self: *const AgentSession, allocator: std.mem.Allocator) !project_rule_activation.RulesLookupResult
+metacodes-core.agent_session.AgentSession.lastRunLeftInputOut: fn lastRunLeftInputOut(self: *const AgentSession) bool
+metacodes-core.agent_session.AgentSession.describeRefusedInput: fn describeRefusedInput(self: *AgentSession, buf: []u8, text: []const u8) []const u8
 metacodes-core.agent_session.AgentSession.abort: fn abort(self: *AgentSession, run_id: u64, reason: AbortReason) LifecycleError!void
 metacodes-core.agent_session.AgentSession.emitLifecycleEvent: fn emitLifecycleEvent(self: *AgentSession, event: CoreEvent) void
 metacodes-core.agent_session.AgentSession.noteCallbackFailure: fn noteCallbackFailure(self: *AgentSession) void
@@ -1866,6 +1895,7 @@ metacodes-core.run_recovery.RecoveryAction.retry: EffectKey
 metacodes-core.run_recovery.RecoveryAction.probe_then_decide: EffectKey
 metacodes-core.run_recovery.RecoveryAction.synthesize_interrupted: EffectKey
 metacodes-core.run_input: file
+metacodes-core.run_input.recordTokens: fn recordTokens(text: []const u8) usize
 metacodes-core.run_input.Limits: struct
 metacodes-core.run_input.Limits.max_inputs: u32 = 64
 metacodes-core.run_input.Limits.max_total_bytes: u64 = 16 * 1024 * 1024
@@ -1874,7 +1904,7 @@ metacodes-core.run_input.Admission.ctx: *anyopaque
 metacodes-core.run_input.Admission.reserveFn: *const fn (ctx: *anyopaque, text: []const u8) error{BudgetRequired}!u64
 metacodes-core.run_input.Admission.commitFn: *const fn (ctx: *anyopaque, reserved_bytes: u64) void
 metacodes-core.run_input.Admission.releaseFn: *const fn (ctx: *anyopaque, reserved_bytes: u64) void
-metacodes-core.run_input.SubmitError: const = error{ InvalidInput, DuplicateInputId, InputLimitExceeded, BudgetRequired, InputClosed, InputNotAccepted, OutOfMemory, }
+metacodes-core.run_input.SubmitError: const = error{ InvalidInput, DuplicateInputId, InputLimitExceeded, BudgetRequired, InputExceedsContextWindow, InputClosed, InputNotAccepted, OutOfMemory, }
 metacodes-core.run_input.Pending: struct
 metacodes-core.run_input.Pending.input_id: u64
 metacodes-core.run_input.Pending.sequence: u32
@@ -1892,9 +1922,13 @@ metacodes-core.run_input.Queue.entries: std.ArrayList(Entry) = .empty
 metacodes-core.run_input.Queue.adopted: u32 = 0
 metacodes-core.run_input.Queue.total_bytes: u64 = 0
 metacodes-core.run_input.Queue.admission: ?Admission = null
+metacodes-core.run_input.Queue.token_room: ?usize = null
 metacodes-core.run_input.Queue.init: fn init(allocator: std.mem.Allocator, limits: Limits) Queue
 metacodes-core.run_input.Queue.deinit: fn deinit(self: *Queue) void
 metacodes-core.run_input.Queue.open: fn open(self: *Queue, run_id: u64, admission: ?Admission) void
+metacodes-core.run_input.Queue.limitTokens: fn limitTokens(self: *Queue, room: usize) void
+metacodes-core.run_input.Queue.tokenRoom: fn tokenRoom(self: *Queue) ?usize
+metacodes-core.run_input.Queue.waitingTokens: fn waitingTokens(self: *Queue) usize
 metacodes-core.run_input.Queue.refuse: fn refuse(self: *Queue) void
 metacodes-core.run_input.Queue.submit: fn submit(self: *Queue, input_id: u64, text: []const u8) SubmitError!u32
 metacodes-core.run_input.Queue.next: fn next(self: *Queue) ?Pending
@@ -9200,6 +9234,7 @@ metacodes-core.api_model_error.Detail.View.truncated: bool
 metacodes-core.api_model_error.Detail.view: fn view(self: *const Detail) View
 metacodes-core.api_model_error.Detail.unknownFailure: fn unknownFailure(out: *Detail) void
 metacodes-core.api_model_error.Detail.outputLimit: fn outputLimit(out: *Detail) void
+metacodes-core.api_model_error.Detail.inputLeftOut: fn inputLeftOut(out: *Detail, code: []const u8, message: []const u8) void
 metacodes-core.api_model_error.Detail.outputLimitInToolCalls: fn outputLimitInToolCalls(out: *Detail) void
 metacodes-core.api_model_error.SendKind: enum
 metacodes-core.api_model_error.SendKind.first
