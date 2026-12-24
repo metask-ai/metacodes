@@ -946,8 +946,12 @@ fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
             );
             card_key(&mut b, b"\x1b");
             until(&mut b, "In use in MetaWork");
+            let limit = Instant::now() + Duration::from_secs(10);
+            while copy(&world).is_some() && Instant::now() < limit {
+                b.settle(Duration::from_millis(50));
+            }
             b.settle(Duration::from_millis(500));
-            assert_eq!(copy(&world), None);
+            assert_eq!(copy(&world), None, "{}", b.dump());
             assert!(!has(&b, "session list"), "{}", b.dump());
             card_key(&mut b, b"f");
             until(
