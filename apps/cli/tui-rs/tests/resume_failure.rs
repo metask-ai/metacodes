@@ -22,12 +22,14 @@ use metacodes_tui::kernel::event::SavedMessage;
 use metacodes_tui::kernel::fake_share::Bound;
 use metacodes_tui::kernel::fake_share::Disk;
 use metacodes_tui::kernel::share::OpenRefusal;
+use metacodes_tui::kernel::share::mark_denied;
 
 const FIRST: &str = "aaaa00000000000000000001";
 const SECOND: &str = "bbbb00000000000000000002";
 const LIST: &str = "Resume a session";
 const TOO_LARGE: &str = "CoreError: core error: TranscriptTooLarge";
-const TOO_LARGE_SAID: &str = "it is larger than metacodes can load (16 MiB per message, 128 MiB in all) (CoreError: core error: TranscriptTooLarge)";
+const TOO_LARGE_SAID: &str =
+    "it is larger than metacodes can load (CoreError: core error: TranscriptTooLarge)";
 
 const REASONS: [(&str, &str); 7] = [
     (
@@ -38,13 +40,10 @@ const REASONS: [(&str, &str); 7] = [
         "CoreError: core error: InvalidTranscript",
         "its saved file is damaged",
     ),
-    (
-        TOO_LARGE,
-        "it is larger than metacodes can load (16 MiB per message, 128 MiB in all)",
-    ),
+    (TOO_LARGE, "it is larger than metacodes can load"),
     (
         "CoreError: core error: AccessDenied",
-        "its saved files could not be opened; check that you may read and write them",
+        "no permission to read or write its saved files",
     ),
     (
         "InvalidArgument: session_not_found",
@@ -509,6 +508,88 @@ fn a_resume_that_fails_during_a_session_says_so_and_the_session_goes_on() {
         assert_eq!(d.kernel.inputs, vec!["go on".to_string()]);
         assert_eq!(d.kernel.resume_id.as_deref(), Some(SECOND));
         assert_eq!(d.kernel.share.misuse, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_session_that_may_not_be_read_names_the_directory_wherever_it_is_opened() {
+    let dir = "/work/sessions/0001";
+    let refused = "the saved sessions are there, but this process may not read them";
+    for (engine, told) in [
+        (refused, "no permission to read /work/sessions/0001"),
+        (
+            "core error: AccessDenied",
+            "no permission to read or write /work/sessions/0001",
+        ),
+    ] {
+        let detail = mark_denied(engine, dir);
+        let status_line = format!("CoreError: {detail}");
+        let shown = format!("Could not open 'first work': {told} (CoreError: {engine}).");
+
+        let mut named = driver(true, ["first work", "second work"]);
+        fails_to_open(&mut named, &status_line);
+        named_at_startup(&mut named);
+
+        let mut chosen = started_with_the_list(true);
+        fails_to_open(&mut chosen, &status_line);
+        press(&mut chosen, KeyCode::Enter);
+
+        let mut during = driver(true, ["first work", "second work"]);
+        during.kernel.resume_id = Some(SECOND.into());
+        send(&mut during, "/resume");
+        fails_to_open(&mut during, &status_line);
+        press(&mut during, KeyCode::Enter);
+        shows(&during, "You are still in the session you had open.");
+
+        for d in [&named, &chosen, &during] {
+            shows(d, &shown);
+            hides(d, "session_access_denied");
+        }
+        only_a_chosen_new_session_takes_messages(&mut named);
+        only_a_chosen_new_session_takes_messages(&mut chosen);
+
+        assert_eq!(
+            metacodes_tui::app::sessions::resume_failure("first work", &detail, &status_line),
+            format!("error: cannot resume session 'first work': {told} ({engine})")
+        );
+    }
+}
+
+#[test]
+fn a_session_that_may_not_be_looked_for_says_so() {
+    let mut d = started_with_the_list(true);
+    d.kernel.share.denied = true;
+    press(&mut d, KeyCode::Enter);
+    shows(
+        &d,
+        "Could not open 'first work': no permission to read its saved files",
+    );
+    hides(&d, "session_access_denied");
+    only_a_chosen_new_session_takes_messages(&mut d);
+}
+
+#[test]
+fn a_session_list_that_may_not_be_read_names_the_directory() {
+    let why = format!(
+        "CoreError: {}",
+        mark_denied("this process may not read them", "/work/sessions")
+    );
+    let told = "Could not list saved sessions: no permission to read /work/sessions: CoreError: this process may not read them.";
+    for at_startup in [false, true] {
+        let mut d = if at_startup {
+            let mut d = started_with_the_list(true);
+            d.state.resume_picker = None;
+            d
+        } else {
+            driver(true, ["first work", "second work"])
+        };
+        d.event(Event::KernelReply {
+            ask: Ask::SessionsQuery(SessionListQuery::default()),
+            result: Err(why.clone()),
+        });
+        shows(&d, told);
+        hides(&d, "session_access_denied");
+        assert_eq!(d.state.resume_picker.is_some(), at_startup);
     }
 }
 

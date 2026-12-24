@@ -608,7 +608,7 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
                 state,
                 CellKind::ResultWarn,
                 &format!(
-                    "The session files could not be read ({}); nothing more was sent.",
+                    "The session files could not be attached: {}; nothing more was sent.",
                     super::load_failure::in_words(&err)
                 ),
             );
@@ -619,7 +619,7 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
                 state,
                 CellKind::ResultWarn,
                 &format!(
-                    "The session files could not be read ({}); sending the report without them.",
+                    "The session files could not be attached: {}; sending the report without them.",
                     super::load_failure::in_words(&err)
                 ),
             );

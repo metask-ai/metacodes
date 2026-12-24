@@ -1501,12 +1501,18 @@ screen, and starts a new one only when the user chooses to:
   ends the command the same way.
 
 The reason says what is wrong (the saved file is damaged, larger than metacodes
-can load, not readable, or written by a newer version) and keeps the
-engine's own words in parentheses; any other reason is shown as the engine gives
-it. The engine answers `session_not_found` both for a session that does not
-exist and for one it may not read, so wherever `metacodes-tui` shows that answer
-it says `session not found, or it cannot be read; check permissions`, without the
-engine's words. A session that is in use elsewhere is opened read-only instead, as below.
+can load, not readable, or written by a newer version) and keeps the engine's
+own words in parentheses; any other reason is shown as the engine gives it. A
+session the engine refuses with `session_access_denied`, or opens with a
+diagnostic that ends in `AccessDenied`, is told as `no permission to read
+<directory>` (`no permission to read or write <directory>` when it was being
+opened). `session_not_found` also covers sessions that an engine without that
+code may not read, so wherever `metacodes-tui` shows it, it says `session not
+found, or it cannot be read; check permissions`, without the engine's words. A
+session that is in use elsewhere is opened read-only instead, as below. When the
+engine cannot find or read a session while it is followed or asked for, the card
+says `Session unavailable` with the reason; it is checked again by itself, and
+with `r`.
 
 A saved session can be open in several terminals and applications of one
 computer, and only one of them can change it at a time. In `metacodes-tui`:

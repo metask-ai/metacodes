@@ -2571,10 +2571,13 @@ pub fn cancelled_note(text: &str) -> String {
 
 pub fn give_back_queued(state: &mut UiState) {
     let queued = std::mem::take(&mut state.queued);
-    if queued.is_empty() {
-        return;
+    if !queued.is_empty() {
+        state.pending_resume = None;
+        give_back(state, queued);
     }
-    state.pending_resume = None;
+}
+
+pub fn give_back(state: &mut UiState, queued: Vec<Queued>) {
     let (commands, messages): (Vec<Queued>, Vec<Queued>) = queued
         .into_iter()
         .partition(|q| runs_alone(state, &q.text) || q.text.trim_start().starts_with('!'));

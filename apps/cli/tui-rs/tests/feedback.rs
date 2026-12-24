@@ -304,6 +304,30 @@ fn accepting_the_error_prompt_without_a_saved_session_sends_nothing_more() {
 }
 
 #[test]
+fn session_files_that_cannot_be_attached_are_told_once_and_in_words() {
+    let refused = metacodes_tui::kernel::share::mark_denied("CoreError: refused", "/work/s1");
+    for (why, told) in [
+        (
+            "InvalidArgument: no saved session with this id in this directory",
+            "session not found, or it cannot be read; check permissions",
+        ),
+        (
+            refused.as_str(),
+            "no permission to read /work/s1: CoreError: refused",
+        ),
+    ] {
+        let (mut d, _root) = driver();
+        d.kernel.export_reply = Err(why.to_string());
+        api_error(&mut d, r#"{"category":"server_error","message":"500"}"#);
+        send(&mut d, "y");
+        assert_eq!(
+            last(&d).1,
+            format!("The session files could not be attached: {told}; nothing more was sent.")
+        );
+    }
+}
+
+#[test]
 fn input_queued_during_the_failed_run_is_not_taken_as_the_answer() {
     let (mut d, _root) = driver();
     d.state.queued.push(metacodes_tui::app::Queued {

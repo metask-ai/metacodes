@@ -78,10 +78,12 @@ fn ask<T>(api: sys::Api, call: JsonCall<T>, handle: *mut T, request: &str) -> An
     let mut out = api.owned_buffer();
     let mut error = api.owned_buffer();
     let status = unsafe { call(handle, view(request), out.as_mut_ptr(), error.as_mut_ptr()) };
+    let json = buffer_text(&out);
+    let detail = share::refusal_detail(&json, buffer_text(&error));
     Answer {
         status,
-        json: buffer_text(&out),
-        detail: buffer_text(&error),
+        json,
+        detail,
     }
 }
 
@@ -133,6 +135,21 @@ impl Library {
     ) -> Result<Answer, String> {
         let call = call.ok_or_else(|| no_slot(slot))?;
         Ok(ask(self.api.0, call, self.runtime.0, request))
+    }
+
+    fn name_denied_dir(&self, session_id: &str, err: KernelError) -> KernelError {
+        let denied = err.status == raw::METASK_AGENTCORE_STATUS_CORE_ERROR
+            && err.detail.ends_with("AccessDenied");
+        match denied.then(|| self.project_directory()).flatten() {
+            Some(project) => KernelError {
+                status: err.status,
+                detail: share::mark_denied(
+                    &err.detail,
+                    &project.join(session_id).display().to_string(),
+                ),
+            },
+            None => err,
+        }
     }
 
     pub(super) fn project_directory(&self) -> Option<PathBuf> {
@@ -531,6 +548,7 @@ impl RealKernel {
     }
 
     pub(super) fn explain_refusal(&mut self, session_id: &str, err: KernelError) -> KernelError {
+        let err = self.library().name_denied_dir(session_id, err);
         if !sys::SUPPORTS_SHARED_SESSIONS {
             return err;
         }
@@ -667,7 +685,10 @@ impl RealKernel {
                                 .insert(id, kept);
                             Ok(())
                         }
-                        Err(err) => Err(share::open_refusal(err.status, err.to_string())),
+                        Err(err) => {
+                            let err = library.name_denied_dir(&session_id, err);
+                            Err(share::open_refusal(err.status, err.to_string()))
+                        }
                     })
                 };
                 let handle = self.spawn_job(id, job, work)?;

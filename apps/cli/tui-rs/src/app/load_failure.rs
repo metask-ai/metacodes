@@ -1,9 +1,11 @@
 use super::sessions;
+use crate::kernel::share::split_denied;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
     Damaged,
     TooLarge,
+    Denied(String),
     Unreadable,
     Missing,
     Newer,
@@ -19,7 +21,8 @@ const MISSING: [&str; 3] = [
     "TranscriptNotFound",
     "no saved session with this id",
 ];
-const UNREADABLE: [&str; 3] = ["AccessDenied", "OpenFailed", "ReadFailed"];
+const ACCESS_DENIED: &str = "AccessDenied";
+const UNREADABLE: [&str; 2] = ["OpenFailed", "ReadFailed"];
 const DAMAGED: [&str; 13] = [
     "InvalidTranscript",
     "InvalidMeta",
@@ -38,7 +41,15 @@ const DAMAGED: [&str; 13] = [
 
 impl Problem {
     pub fn of(status_line: &str) -> Option<Self> {
-        let names = |list: &[&str]| list.iter().any(|name| status_line.contains(name));
+        let (engine, dir) = split_denied(status_line);
+        let opening = engine.ends_with(ACCESS_DENIED);
+        if dir.is_some() || opening {
+            let what = if opening { "read or write" } else { "read" };
+            let place = dir.map(clean).filter(|dir| !dir.is_empty());
+            let place = place.as_deref().unwrap_or("its saved files");
+            return Some(Self::Denied(format!("no permission to {what} {place}")));
+        }
+        let names = |list: &[&str]| list.iter().any(|name| engine.contains(name));
         if names(&NEWER) {
             Some(Self::Newer)
         } else if names(&TOO_LARGE) {
@@ -54,12 +65,11 @@ impl Problem {
         }
     }
 
-    pub fn says(self) -> &'static str {
+    pub fn says(&self) -> &str {
         match self {
             Self::Damaged => "its saved file is damaged",
-            Self::TooLarge => {
-                "it is larger than metacodes can load (16 MiB per message, 128 MiB in all)"
-            }
+            Self::TooLarge => "it is larger than metacodes can load",
+            Self::Denied(told) => told,
             Self::Unreadable => {
                 "its saved files could not be opened; check that you may read and write them"
             }
@@ -76,8 +86,12 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+fn engine_words(text: &str) -> String {
+    clean(split_denied(text).0)
+}
+
 pub fn reason(detail: &str, status_line: &str) -> String {
-    let engine = clean(if detail.trim().is_empty() {
+    let engine = engine_words(if detail.trim().is_empty() {
         status_line
     } else {
         detail
@@ -90,9 +104,18 @@ pub fn reason(detail: &str, status_line: &str) -> String {
 }
 
 pub fn in_words(why: &str) -> String {
+    let engine = engine_words(why);
     match Problem::of(why) {
         Some(Problem::Missing) => Problem::Missing.says().to_string(),
-        _ => clean(why),
+        Some(problem) => format!("{}: {engine}", problem.says()),
+        None => engine,
+    }
+}
+
+pub fn denied(why: &str) -> Option<String> {
+    match Problem::of(why) {
+        Some(Problem::Denied(told)) => Some(told),
+        _ => None,
     }
 }
 

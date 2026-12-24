@@ -196,6 +196,24 @@ fn engine_reasons_map_to_the_problem_they_name() {
             Some(Problem::Missing),
         ),
         ("UnsupportedTranscriptFormat: upgrade", Some(Problem::Newer)),
+        (
+            "CoreError: core error: AccessDenied",
+            Some(Problem::Denied(
+                "no permission to read or write its saved files".into(),
+            )),
+        ),
+        (
+            "CoreError: refused [session_access_denied: C:\\old [1]\\SyntaxError]",
+            Some(Problem::Denied(
+                "no permission to read C:\\old [1]\\SyntaxError".into(),
+            )),
+        ),
+        (
+            "CoreError: refused [session_access_denied: ]",
+            Some(Problem::Denied(
+                "no permission to read its saved files".into(),
+            )),
+        ),
         ("LogicalSessionConflict: session is already open", None),
         ("OutOfMemory", None),
     ] {

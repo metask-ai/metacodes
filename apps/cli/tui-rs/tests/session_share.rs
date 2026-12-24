@@ -43,6 +43,7 @@ use metacodes_tui::kernel::share::RequestId;
 use metacodes_tui::kernel::share::SeenReply;
 use metacodes_tui::kernel::share::SeenRequest;
 use metacodes_tui::kernel::share::Wrote;
+use metacodes_tui::kernel::share::mark_denied;
 use metacodes_tui::kernel::share::open_refusal;
 use metacodes_tui::term::title;
 
@@ -1099,6 +1100,8 @@ fn a_session_the_engine_cannot_find_is_not_called_deleted() {
     hides(&d, "deleted");
     hides(&d, "c continue here");
     hides(&d, "f fork");
+    shows(&d, "Press r to check again, or esc to start a new session.");
+    shows(&d, "r refresh · esc back · ⌃c exit");
     char(&mut d, 'r');
     shows(&d, "○ In use in MetaWork");
 
@@ -1151,16 +1154,70 @@ fn a_session_that_is_out_of_reach_is_checked_again_and_never_called_deleted() {
 }
 
 #[test]
-fn a_request_for_a_session_that_is_out_of_reach_goes_back_to_checking() {
+fn a_request_for_a_session_that_is_out_of_reach_says_so_and_keeps_checking() {
     let mut d = viewing(holder("metawork", HolderPhase::Idle));
     d.kernel.share.unreachable = true;
     char(&mut d, 'c');
     assert_eq!(count(&d, &Logged::Request(OTHER.into())), 1);
     hides(&d, "Session deleted");
-    shows(&d, "○ Checking…");
+    shows(&d, "○ Session unavailable");
     d.kernel.share.unreachable = false;
     wait(&mut d, attach::VIEW_PROBE);
     shows(&d, "c continue here");
+    unharmed(&d);
+}
+
+#[test]
+fn a_session_that_may_not_be_read_any_more_says_which_directory_and_comes_back() {
+    let refused = format!(
+        "CoreError: {}",
+        mark_denied("this process may not read them", "/work/sessions/0001")
+    );
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.handoff_answer = Some(HandoffAnswer::Failed(refused.clone()));
+    d.kernel.share.probe_error = Some(refused.clone());
+    char(&mut d, 'c');
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "○ Session unavailable");
+    shows(&d, "No permission to read /work/sessions/0001.");
+    shows(&d, "Press r to check again, or esc to start a new session.");
+    hides(&d, "session_access_denied");
+    hides(&d, "CoreError");
+    d.kernel.share.probe_error = None;
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "c continue here");
+
+    d.kernel.share.denied = true;
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "No permission to read its saved files.");
+    d.kernel.share.denied = false;
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "c continue here");
+
+    d.kernel.share.fork_error = Some(ForkFailure::Failed(refused.clone()));
+    char(&mut d, 'f');
+    shows(
+        &d,
+        "Fork failed: no permission to read /work/sessions/0001: CoreError: this process may not read them.",
+    );
+    assert_eq!(
+        share_text::load_failed(&refused),
+        "The session was released. Press r to try again. (no permission to read /work/sessions/0001: CoreError: this process may not read them)"
+    );
+    unharmed(&d);
+}
+
+#[test]
+fn commands_waiting_behind_a_session_in_use_elsewhere_are_not_mixed_into_the_draft() {
+    let mut d = choosing_with_one_more_thing_queued();
+    send(&mut d, "/compact");
+    send(&mut d, "and this");
+    disk(&mut d, OTHER).holder = Some(holder("metawork", HolderPhase::Idle));
+    d.advance(4);
+    shows(&d, "In use in MetaWork");
+    shows(&d, "/compact was cancelled");
+    assert_eq!(d.state.share.draft(), Some("one more thing\n\nand this"));
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
     unharmed(&d);
 }
 
@@ -2898,7 +2955,7 @@ fn a_session_that_cannot_be_opened_gives_the_queued_messages_back() {
         .push_back(OpenRefusal::Failed("CoreError: gone".into()));
     d.advance(4);
     d.advance(4);
-    shows(&d, "load failed:");
+    shows(&d, "Could not open 'their work': CoreError: gone.");
     assert_eq!(d.state.composer.text(), "one more thing");
     assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));

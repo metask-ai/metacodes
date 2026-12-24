@@ -13,4 +13,9 @@
 - When the engine reports `session_not_found`, the interactive interface says
   that the session was not found or cannot be read, and to check permissions,
   instead of saying that it does not exist or was deleted. The engine's own
-  words are left out for this reason only.
+  words are left out for this reason only. When the engine says that a session
+  may not be read, the interface names the directory. The card of such a session
+  says `Session unavailable`, keeps checking, and shows how to check at once.
+- A message that was waiting when the chosen session turns out to be in use
+  elsewhere, or cannot be loaded, goes back to the prompt without the commands
+  queued beside it; those are cancelled, each with a line that says so.

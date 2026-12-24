@@ -496,7 +496,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Err(err) => result(
                 state,
                 CellKind::CommandResult,
-                &format!("listSessions failed: {err}"),
+                &super::sessions::unlisted_line(&err),
             ),
         },
         Ask::RenameSession { .. } => Vec::new(),

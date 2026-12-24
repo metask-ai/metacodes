@@ -740,13 +740,18 @@ pub fn choose_again() -> Vec<Effect> {
     ]
 }
 
+pub fn unlisted_line(why: &str) -> String {
+    let why = load_failure::in_words(why);
+    format!("{UNLISTED}{}.", why.trim_end_matches('.'))
+}
+
 pub fn unlisted(state: &mut UiState, why: &str) -> Vec<Effect> {
     let mut picker = state
         .resume_picker
         .take()
         .unwrap_or_else(|| Picker::new(Vec::new(), now_ns()));
     picker.apply_sessions(Vec::new(), now_ns());
-    picker.unlisted = Some(format!("{UNLISTED}{}.", shown(why)));
+    picker.unlisted = Some(unlisted_line(why));
     state.resume_picker = Some(picker);
     vec![Effect::Redraw]
 }
@@ -1019,7 +1024,7 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
     let list = match parse(json) {
         Ok(list) => list,
         Err(err) if state.start.choosing() => return unlisted(state, &err),
-        Err(err) => return say(state, &format!("listSessions failed: {err}")),
+        Err(err) => return say(state, &unlisted_line(&err)),
     };
     let now = now_ns();
     if let Some(picker) = &mut state.resume_picker {
@@ -1072,7 +1077,7 @@ pub fn renamed(
             } else if Problem::of(&err) == Some(Problem::Missing) {
                 format!("Cannot rename: {}.", Problem::Missing.says())
             } else {
-                format!("Rename failed: {err}")
+                format!("Rename failed: {}", load_failure::in_words(&err))
             };
             if let Some(picker) = &mut state.resume_picker {
                 if let Some(draft) = &mut picker.renaming {

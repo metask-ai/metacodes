@@ -25,7 +25,20 @@ use kernel_support::Step;
 const ESC: &[u8] = b"\x1b";
 const LIST: &str = "Resume a session";
 const STILL_HERE: &str = "You are still in the session you had open.";
-const OVER_THE_LIMIT: u64 = 129 * 1024 * 1024;
+const TRANSCRIPT: &str = include_str!("../../../../packages/coding/src/core/transcript.zig");
+
+fn over_the_limit() -> u64 {
+    let product = TRANSCRIPT
+        .lines()
+        .find_map(|line| line.strip_prefix("const MAX_TRANSCRIPT_BYTES: usize = "))
+        .and_then(|rest| rest.strip_suffix(';'))
+        .expect("the engine's limit");
+    product
+        .split('*')
+        .map(|factor| factor.trim().parse::<u64>().expect("a number"))
+        .product::<u64>()
+        + 1024 * 1024
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Break {
@@ -46,18 +59,23 @@ impl Break {
         all
     }
 
-    fn told(self) -> &'static str {
+    fn told(self) -> &'static [&'static str] {
         match self {
-            Self::Damaged => "its saved file is damaged (",
-            Self::TooLarge => {
-                "it is larger than metacodes can load (16 MiB per message, 128 MiB in all) ("
-            }
-            Self::Newer => "it was saved by a newer version; update metacodes to open it (",
+            Self::Damaged => &["its saved file is damaged ("],
+            Self::TooLarge => &["it is larger than metacodes can load ("],
+            Self::Newer => &["it was saved by a newer version; update metacodes to open it ("],
             #[cfg(unix)]
-            Self::Unreadable => {
-                "its saved files could not be opened; check that you may read and write them ("
-            }
+            Self::Unreadable => &[
+                "its saved files could not be opened; check that you may read and write them (",
+                "no permission to read ",
+            ],
         }
+    }
+
+    fn told_after(self, start: &str, shown: &str) -> bool {
+        self.told()
+            .iter()
+            .any(|told| shown.contains(&format!("{start}{told}")))
     }
 
     fn does(self, session: &Path) {
@@ -75,7 +93,7 @@ impl Break {
                 .write_all(b"{\"role\":\"user\",\"content\"\n")
                 .expect("damage the transcript"),
             Self::TooLarge => opened()
-                .set_len(OVER_THE_LIMIT)
+                .set_len(over_the_limit())
                 .expect("grow the transcript"),
             Self::Newer => {
                 let meta = session.join("meta.json");
@@ -239,6 +257,15 @@ fn until(s: &mut Session, needle: &str) {
     assert!(shown, "{needle:?} not shown\n{}", s.dump());
 }
 
+#[track_caller]
+fn until_told(s: &mut Session, broken: Break) {
+    let start = "Could not open 'saved question': ";
+    let shown = s.try_wait_for(Duration::from_secs(10), |s| {
+        broken.told_after(start, &flat(s))
+    });
+    assert!(shown, "{broken:?} not told\n{}", s.dump());
+}
+
 fn say(s: &mut Session, text: &str) {
     s.send(text.as_bytes());
     s.wait_for("the draft", |s| s.draft_lines().concat().ends_with(text));
@@ -299,10 +326,7 @@ fn a_session_named_at_startup_that_does_not_open_leads_to_the_list_with_the_reas
         let world = World::with_a_saved_session(&["fresh answer"]);
         broken.does(&world.session());
         let mut s = world.tui(&["--resume", "saved question"]);
-        until(
-            &mut s,
-            &format!("Could not open 'saved question': {}", broken.told()),
-        );
+        until_told(&mut s, broken);
         only_a_chosen_new_session_takes_messages(&world, &mut s);
     }
 }
@@ -332,10 +356,7 @@ fn a_session_chosen_at_startup_that_does_not_open_brings_the_list_back_with_the_
         broken.does(&world.session());
         let mut s = world.tui(&["--resume"]);
         choose(&mut s);
-        until(
-            &mut s,
-            &format!("Could not open 'saved question': {}", broken.told()),
-        );
+        until_told(&mut s, broken);
         only_a_chosen_new_session_takes_messages(&world, &mut s);
     }
     let world = World::with_a_saved_session(&["fresh answer"]);
@@ -364,10 +385,7 @@ fn a_resume_that_fails_during_a_session_says_so_and_the_session_goes_on() {
         turn(&mut s, "open question", "open answer");
         say(&mut s, "/resume saved question");
         choose(&mut s);
-        until(
-            &mut s,
-            &format!("Could not open 'saved question': {}", broken.told()),
-        );
+        until_told(&mut s, broken);
         until(&mut s, STILL_HERE);
         assert!(!has(&s, LIST), "{}", s.dump());
         turn(&mut s, "next question", "next answer");
@@ -394,10 +412,7 @@ fn without_a_full_screen_a_session_that_does_not_open_ends_the_command_and_nothi
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(1), "{broken:?} {extra:?} {stderr}");
             assert!(
-                stderr.contains(&format!(
-                    "error: cannot resume session 'saved question': {}",
-                    broken.told()
-                )),
+                broken.told_after("error: cannot resume session 'saved question': ", &stderr),
                 "{broken:?} {extra:?} {stderr}"
             );
             assert_eq!(world.asked(), 1, "{broken:?} {extra:?}");

@@ -13,6 +13,7 @@ use super::Event;
 use super::UiState;
 use super::gate;
 use super::goal;
+use super::load_failure;
 use super::load_failure::Start;
 use super::sessions;
 use super::share_text as text;
@@ -51,6 +52,7 @@ use crate::kernel::share::Removal;
 use crate::kernel::share::RequestId;
 use crate::kernel::share::SeenRequest;
 use crate::kernel::share::SessionText;
+use crate::kernel::share::mark_denied;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
 
@@ -148,12 +150,12 @@ pub enum Remote {
     HandingOver(App),
     Held(Holder),
     Gone,
-    NotFound,
+    Unavailable(String),
 }
 
 impl Remote {
     fn missing(&self) -> bool {
-        matches!(self, Remote::Gone | Remote::NotFound)
+        matches!(self, Remote::Gone | Remote::Unavailable(_))
     }
 }
 
@@ -1031,18 +1033,6 @@ fn give_back(state: &mut UiState, held: Held) {
     }
 }
 
-fn unqueue(state: &mut UiState) {
-    let queued = std::mem::take(&mut state.queued);
-    give_back_queued(state, queued);
-}
-
-fn give_back_queued(state: &mut UiState, queued: Vec<super::Queued>) {
-    let unsent: Vec<String> = queued.into_iter().map(|queued| queued.text).collect();
-    if !unsent.is_empty() {
-        give_back(state, Held::Line(unsent.join("\n")));
-    }
-}
-
 fn wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1329,7 +1319,13 @@ fn probed(state: &mut UiState, seen: Result<Option<Probed>, String>) -> Vec<Effe
             }
             return with(fx, Effect::Redraw);
         }
-        Err(_) => {
+        Err(why) => {
+            if waiting.is_none()
+                && !matches!(viewer.remote, Remote::Unavailable(_))
+                && let Some(told) = load_failure::denied(&why)
+            {
+                viewer.remote = Remote::Unavailable(text::denied(&told));
+            }
             return match waiting {
                 Some((_, true)) => withdraw(state, Some(Fail::NoResponse)),
                 _ => vec![Effect::Redraw],
@@ -1683,11 +1679,14 @@ fn requested(state: &mut UiState, answer: HandoffAnswer) -> Vec<Effect> {
         }
         HandoffAnswer::Pending => viewer.remote = Remote::HandingOver(App::Unknown),
         HandoffAnswer::NotFound => {
-            viewer.remote = Remote::NotFound;
+            viewer.remote = Remote::Unavailable(text::UNAVAILABLE.to_string());
             viewer.probed_at = None;
             return vec![probe(viewer, now), Effect::Redraw];
         }
-        HandoffAnswer::Failed(why) => viewer.takeover = Takeover::Failed(Fail::Other(why)),
+        HandoffAnswer::Failed(why) => match load_failure::denied(&why) {
+            Some(told) => viewer.remote = Remote::Unavailable(text::denied(&told)),
+            None => viewer.takeover = Takeover::Failed(Fail::Other(why)),
+        },
     }
     vec![Effect::Redraw]
 }
@@ -1846,7 +1845,7 @@ fn viewing(
     viewer.running_since = running_since(&viewer.remote, now);
     let (_, shown) = absorb(state, None, Plan::All, content);
     viewer.shown = shown;
-    give_back_queued(state, dropped);
+    super::give_back(state, dropped);
     repeat_notices_after_opening(state);
     state.share.become_viewer(viewer);
     state.share.notice = None;
@@ -1970,12 +1969,12 @@ fn cancel_opening(state: &mut UiState) -> Vec<Effect> {
             }
         }
     }
+    super::give_back_queued(state);
     if state.start != Start::Settled {
         state.start = Start::Choosing(None);
         fx.extend(sessions::choose_again());
         return fx;
     }
-    super::give_back_queued(state);
     if fx.is_empty()
         && let Some(viewer) = state.share.viewer_mut()
     {
@@ -2204,7 +2203,7 @@ fn sync_failed(state: &mut UiState, mut syncing: Syncing, why: String) -> Vec<Ef
     if let How::Send(held) = &syncing.how {
         give_back(state, held.clone());
     }
-    give_back_queued(state, std::mem::take(&mut syncing.dropped));
+    super::give_back(state, std::mem::take(&mut syncing.dropped));
     let mut viewer = syncing.abandoned(why, now);
     let fx = vec![
         act(Act::Drop {
@@ -2643,7 +2642,7 @@ pub fn focus(state: &mut UiState, focused: bool) -> Vec<Effect> {
     let now = state.clock;
     let idle = state.start == Start::Settled && !state.share.opening();
     if let Some(viewer) = state.share.viewer_mut()
-        && !viewer.remote.missing()
+        && viewer.remote != Remote::Gone
         && idle
     {
         fx.push(probe(viewer, now));
@@ -3098,6 +3097,7 @@ fn look<K: Kernel + ?Sized>(kernel: &mut K, session_id: &str) -> Result<Option<P
     match seen.found {
         Found::There(probed) => Ok(Some(*probed)),
         Found::Deleted => Ok(None),
+        Found::Denied => Err(mark_denied("the engine may not look for it", "")),
         Found::Missing => Err(NOT_FOUND.to_string()),
     }
 }

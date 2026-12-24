@@ -830,6 +830,35 @@ fn check(status: u32, diagnostic: &sys::OwnedBuffer) -> Result<(), KernelError> 
     }
 }
 
+fn answered(
+    status: u32,
+    out: &sys::OwnedBuffer,
+    error: &sys::OwnedBuffer,
+) -> Result<String, KernelError> {
+    let json = buffer_text(out);
+    match check(status, error) {
+        Ok(()) => Ok(json),
+        Err(err) => Err(KernelError {
+            status: err.status,
+            detail: super::share::refusal_detail(&json, err.detail),
+        }),
+    }
+}
+
+fn explain_query(err: KernelError) -> KernelError {
+    let told = err.to_string();
+    match crate::app::load_failure::denied(&told) {
+        Some(_) => KernelError {
+            status: err.status,
+            detail: format!(
+                "error: --resume: {}",
+                crate::app::load_failure::in_words(&told)
+            ),
+        },
+        None => err,
+    }
+}
+
 struct RuntimeHandle {
     api: sys::Api,
     raw: *mut raw::metask_agentcore_runtime,
@@ -997,9 +1026,16 @@ impl RealKernel {
             host: sharing::Host::default(),
         };
         let resolved = if kernel.config.resume_latest {
-            Some(kernel.resolve_session("", true, false)?)
+            Some(
+                kernel
+                    .resolve_session("", true, false)
+                    .map_err(explain_query)?,
+            )
         } else if let Some(query) = kernel.config.resume_session_id.take() {
-            match kernel.resolve_session(&query, false, false) {
+            match kernel
+                .resolve_session(&query, false, false)
+                .map_err(explain_query)
+            {
                 Ok(entry) => Some(entry),
                 Err(err) if kernel.config.pick_when_refused => {
                     kernel.failed_start = Some(FailedStart::Unresolved {
@@ -3319,8 +3355,7 @@ impl RealKernel {
                 error.as_mut_ptr(),
             )
         };
-        check(status, &error)?;
-        Ok(buffer_text(&out))
+        answered(status, &out, &error)
     }
 
     fn resolve_session(
@@ -3613,8 +3648,7 @@ impl RealKernel {
                 error.as_mut_ptr(),
             )
         };
-        check(status, &error)?;
-        Ok(buffer_text(&out))
+        answered(status, &out, &error)
     }
 
     fn slot_json(&mut self, slot: super::Slot, request: &str) -> Result<String, KernelError> {

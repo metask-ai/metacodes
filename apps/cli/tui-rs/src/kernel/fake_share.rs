@@ -155,6 +155,7 @@ pub struct FakeShare {
     pub incoming: Option<SeenRequest>,
     pub probe_error: Option<String>,
     pub unreachable: bool,
+    pub denied: bool,
     pub handoff_answer: Option<HandoffAnswer>,
     pub open_refusals: VecDeque<OpenRefusal>,
     pub adopt_error: Option<String>,
@@ -200,6 +201,7 @@ impl Default for FakeShare {
             incoming: None,
             probe_error: None,
             unreachable: false,
+            denied: false,
             handoff_answer: None,
             open_refusals: VecDeque::new(),
             adopt_error: None,
@@ -341,6 +343,7 @@ impl super::fake::FakeKernel {
         Probe {
             session_id: id.to_string(),
             found: match self.share.disk.get(id) {
+                _ if self.share.denied => Found::Denied,
                 _ if self.share.unreachable => Found::Missing,
                 None => Found::Deleted,
                 Some(disk) => Found::There(Box::new(Probed {
