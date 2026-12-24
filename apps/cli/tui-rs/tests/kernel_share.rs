@@ -26,6 +26,7 @@ use common::Spawn;
 use kernel_support::Gate;
 use kernel_support::MockProvider;
 use kernel_support::Step;
+use metacodes_tui::app::share_text::COPY_KEPT;
 use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::GoalCall;
 use metacodes_tui::kernel::Kernel;
@@ -39,6 +40,7 @@ use metacodes_tui::kernel::share::Job;
 use metacodes_tui::kernel::share::JobId;
 use metacodes_tui::kernel::share::JobResult;
 use metacodes_tui::kernel::share_steps::ExitClock;
+use metacodes_tui::term::console_log;
 use serde_json::Value;
 use serde_json::json;
 
@@ -906,6 +908,22 @@ fn stored_results(session: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn why_a_copy_stays(world: &World, copy: &Path, log: &str, s: &Session) -> String {
+    let told = std::fs::read_to_string(log).unwrap_or_default();
+    let refusals: Vec<&str> = told.lines().filter(|l| l.contains("not deleted")).collect();
+    let marker = world
+        .path("sessions")
+        .join(".deleted-sessions")
+        .join(id_of(copy));
+    format!(
+        "the copy is still there; the refusals to delete it: {refusals:?}; its deletion marker is there: {}\n{}its tool outputs: {:?}\n{}",
+        marker.exists(),
+        kernel_support::session_files::describe(copy),
+        stored_results(copy),
+        s.dump()
+    )
+}
+
 #[test]
 fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
     if skipped() {
@@ -930,7 +948,8 @@ fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
                 std::fs::remove_file(file).expect("remove");
             }
         }
-        let mut b = world.tui(&["--resume", "first question"]);
+        let log = world.path("tui.log").display().to_string();
+        let mut b = world.tui_with(&["--resume", "first question"], &[(console_log::ENV, &log)]);
         until(&mut b, "In use in MetaWork");
         card_key(&mut b, b"f");
         let copy = |world: &World| {
@@ -946,12 +965,14 @@ fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
             );
             card_key(&mut b, b"\x1b");
             until(&mut b, "In use in MetaWork");
-            let limit = Instant::now() + Duration::from_secs(10);
-            while copy(&world).is_some() && Instant::now() < limit {
-                b.settle(Duration::from_millis(50));
+            let refused = |s: &Session| has(s, COPY_KEPT);
+            b.try_wait_for(Duration::from_secs(10), |s| {
+                copy(&world).is_none() || refused(s)
+            });
+            if let Some(left) = copy(&world) {
+                panic!("{}", why_a_copy_stays(&world, &left, &log, &b));
             }
             b.settle(Duration::from_millis(500));
-            assert_eq!(copy(&world), None, "{}", b.dump());
             assert!(!has(&b, "session list"), "{}", b.dump());
             card_key(&mut b, b"f");
             until(
