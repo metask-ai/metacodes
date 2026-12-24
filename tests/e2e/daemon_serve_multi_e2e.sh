@@ -146,6 +146,30 @@ def attach_lines(sid, since, secs):  # the attach stream's NDJSON lines within s
     except socket.timeout: pass
     s.close()
     return [ln for ln in buf.split("\n") if ln]
+def run_done_of(sid, marker, deadline):
+    s = conn(); s.sendall((json.dumps({"op":"attach","session":sid,"since":0})+"\n").encode())
+    buf = ""; lines = []; run_id = None; done = None
+    try:
+        while done is None and time.time() < deadline:
+            s.settimeout(max(0.05, deadline - time.time()))
+            try: d = s.recv(65536)
+            except socket.timeout: break
+            if not d: break
+            buf += d.decode()
+            *complete, buf = buf.split("\n")
+            for ln in complete:
+                if not ln: continue
+                lines.append(ln)
+                try: ev = json.loads(ln)
+                except ValueError: continue
+                data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+                if ev.get("type") == "user_message" and marker in (data.get("text") or ""):
+                    run_id = data.get("run_id")
+                elif ev.get("type") == "run_done" and run_id is not None and data.get("run_id") == run_id:
+                    done = data
+    finally:
+        s.close()
+    return done, lines
 
 lst = req({"op":"list"}); assert A in lst and B in lst, "list lacks a session id: "+lst
 unk = req({"op":"message","session":"deadbeefdeadbeefdeadbeef","text":"x"})
@@ -167,24 +191,24 @@ assert MARK not in "\n".join(bl), "UDS routing leak: A's message is in B's journ
 it = req({"op":"interrupt","session":B})
 assert '"ok":false' in it and "not generating" in it, "idle interrupt gate (S1) broken: "+it
 sg = req({"op":"message","session":B,"text":"SLOWGEN interrupt-me"}); assert '"ok":true' in sg
-# Retried until the driver is inside the mock's 2 s hold: a loaded runner may
+sent_at = time.time(); tries = 0
+# Retried until the driver is inside the mock's hold: a loaded runner may
 # start the run later than any fixed sleep allows, and the gate refuses an
 # interrupt until B is generating.
 deadline = time.time() + 15
 while True:
-    it2 = req({"op":"interrupt","session":B})
+    it2 = req({"op":"interrupt","session":B}); tries += 1
     if '"ok":true' in it2 or "not generating" not in it2 or time.time() >= deadline: break
     time.sleep(0.2)
 assert '"ok":true' in it2, "interrupt while generating was refused: "+it2
 
+ok_after = time.time() - sent_at
+
 # The interrupt really ends the run as aborted.
-deadline = time.time() + 6; aborted_done = False; seen = []
-while time.time() < deadline:
-    seen = attach_lines(B, 0, 1)
-    if any('"run_done"' in l and '"aborted"' in l for l in seen):
-        aborted_done = True; break
-    time.sleep(0.3)
-assert aborted_done, "the SLOWGEN interrupt did not end B's run as aborted; B's journal ends with: " + "\n".join(seen)[-2000:]
+deadline = time.time() + 6
+done, seen = run_done_of(B, "SLOWGEN interrupt-me", deadline)
+stop = done.get("stop_reason") if done else "no run_done within 6 s"
+assert stop == "aborted", "the SLOWGEN interrupt did not end B's run as aborted: stop_reason=%s; the interrupt was accepted %.2f s after the message, on try %d; %d journal lines read; B's journal ends with:\n%s" % (stop, ok_after, tries, len(seen), "\n".join(seen)[-2000:])
 
 # Consecutive messages each run.
 rd_before = sum(1 for l in attach_lines(A, 0, 1) if '"run_done"' in l)
