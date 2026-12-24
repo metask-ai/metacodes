@@ -2693,13 +2693,18 @@ fields as in Claude Code.
   arguments, each one exactly as written, with no shell; `shell` is ignored.
   On Windows `command` must be a real executable such as `node.exe`; a
   `.cmd` or `.bat` shim cannot be started this way.
-- **Hooks written for PowerShell without `shell`**: on Windows, a shell-form
-  hook with no `shell` whose command shows a clear PowerShell sign (`$env:`,
-  `$LASTEXITCODE`, `[Console]::`, a statement that starts with a
-  `Verb-Noun` cmdlet such as `Get-Content`, or a command that starts with
-  `& `) runs in PowerShell, and `/hooks` suggests adding
-  `"shell": "powershell"`. A `.ps1` path or `-ErrorAction` alone does not
-  count.
+- **Hooks written for Windows without `shell`** (Windows only; a hook with
+  `shell` or `args` is never affected):
+  - A command that shows a clear PowerShell sign (`$env:`, `$LASTEXITCODE`,
+    `[Console]::`, a statement that starts with a `Verb-Noun` cmdlet such as
+    `Get-Content`, or a leading `& `), or whose program is `powershell`,
+    `pwsh`, `cmd` (with or without `.exe`) or a `.ps1` script, runs in
+    PowerShell, and `/hooks` suggests adding `"shell": "powershell"`.
+  - A command with other Windows syntax (a drive path with backslashes such
+    as `C:\hooks\guard.exe`, a path that starts with `.\`, or a `.ps1`,
+    `.bat` or `.cmd` file) runs in `sh`, and `/hooks` suggests adding
+    `"shell": "powershell"` or `"shell": "bash"`.
+  - Any other command runs in `sh` with Claude Code's rules.
 
 In PowerShell, metacodes keeps the hook's own exit code: when the last
 statement fails and `$LASTEXITCODE` is a non-zero integer, the hook exits with
@@ -2732,9 +2737,11 @@ is also blocked when the hook gives no complete verdict:
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
-  found, or because it looks like PowerShell and has no `shell`, and it exited
-  with a code other than 0 or 2. Claude Code applies the same rule when it
-  falls back to PowerShell.
+  found (Claude Code applies the same rule when it falls back to PowerShell),
+  or, on Windows with no `shell`, it was written for Windows as described
+  above, and it exited with a code other than 0 or 2;
+- on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
+  command was not found or could not run.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so

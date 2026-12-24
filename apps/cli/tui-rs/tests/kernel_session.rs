@@ -12,6 +12,8 @@ use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::real::RealKernel;
 use serde_json::Value;
 
+const HOOK_SHELLS: &str = "the hook shell and args fields";
+
 fn cli_kernel(
     sandbox: &kernel_support::Sandbox,
     provider: &MockProvider,
@@ -118,6 +120,9 @@ fn a_plain_session_keeps_the_conservative_defaults() {
 
 #[test]
 fn hooks_load_at_start_and_slash_hooks_reloads_changes() {
+    if cfg!(windows) && kernel_support::skip_below_kernel_version((0, 23, 1), HOOK_SHELLS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let claude = sandbox.workspace.join(".claude");
@@ -212,6 +217,9 @@ fn pre_tool_use_hooks(hooks: Value) -> String {
 
 #[test]
 fn an_exec_form_hook_runs_its_program_with_args_and_its_exit_2_blocks() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), HOOK_SHELLS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let (program, block, allow) = if cfg!(windows) {
             ("cmd", vec!["/c", "exit 2"], vec!["/c", "exit 0"])
@@ -238,6 +246,9 @@ fn an_exec_form_hook_runs_its_program_with_args_and_its_exit_2_blocks() {
 
 #[test]
 fn a_hook_with_an_invalid_shell_is_reported_and_blocks_the_call() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), HOOK_SHELLS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let (report, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
             {"type": "command", "command": "exit 0", "shell": "zsh", "onFailure": "block"}
@@ -255,6 +266,9 @@ fn a_hook_with_an_invalid_shell_is_reported_and_blocks_the_call() {
 #[cfg(windows)]
 #[test]
 fn a_powershell_hook_blocks_with_exit_2_and_one_without_a_shell_field_is_reported() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), HOOK_SHELLS) {
+        return;
+    }
     kernel_support::run_on_big_stack(|| {
         let (report, last) = hook_report_and_reply(&pre_tool_use_hooks(serde_json::json!([
             {"type": "command", "command": "Write-Error x; exit 2", "shell": "powershell"}

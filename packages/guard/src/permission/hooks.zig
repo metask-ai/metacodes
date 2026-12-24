@@ -273,6 +273,7 @@ pub const ProblemKind = enum {
     invalid_args,
     unsupported_on_failure,
     powershell_without_shell,
+    windows_syntax_without_shell,
 };
 
 pub const Problem = struct {
@@ -667,9 +668,13 @@ fn reportHookForm(rep: Reporter, hook: std.json.ObjectMap, command: []const u8, 
             const shown = if (shell_v == .string) shell_v.string else @tagName(shell_v);
             try rep.add(.invalid_shell, "hooks.{s}[{d}].hooks[{d}].shell", .{ name, entry, index }, "shell \"{s}\" is not \"bash\" or \"powershell\"; {s}", .{ shown, cannot_run });
         }
-    } else if (rep.windows and looksLikePowerShell(command)) {
+    } else if (rep.windows) {
         const verdict = if (event == .PreToolUse) ", where only exit 0 or 2 counts as its verdict" else "";
-        try rep.add(.powershell_without_shell, "hooks.{s}[{d}].hooks[{d}]", .{ name, entry, index }, "looks like PowerShell and has no \"shell\", so it runs in PowerShell{s}; add \"shell\": \"powershell\"", .{verdict});
+        switch (windowsShape(command)) {
+            .powershell, .powershell_program => try rep.add(.powershell_without_shell, "hooks.{s}[{d}].hooks[{d}]", .{ name, entry, index }, "looks written for PowerShell or cmd and has no \"shell\", so it runs in PowerShell{s}; add \"shell\": \"powershell\"", .{verdict}),
+            .windows_syntax => try rep.add(.windows_syntax_without_shell, "hooks.{s}[{d}].hooks[{d}]", .{ name, entry, index }, "uses Windows syntax and has no \"shell\", so it runs in sh{s}; add \"shell\": \"powershell\" or \"shell\": \"bash\"", .{verdict}),
+            .none, .posix => {},
+        }
     }
     if (hook.get("onFailure") != null) {
         const what = if (event == .PreToolUse) "a PreToolUse hook that cannot run, times out or gives no complete verdict blocks the tool call either way" else "a failed hook does not stop anything";
@@ -695,6 +700,40 @@ pub fn looksLikePowerShell(command: []const u8) bool {
         if (at != 0 and std.mem.indexOfScalar(u8, ";|{(\n", command[at - 1]) == null) continue;
         const statement = std.mem.trimStart(u8, command[at..], " \t\r");
         if (startsWithCmdlet(statement)) return true;
+    }
+    return false;
+}
+
+pub const WindowsShape = enum { none, posix, windows_syntax, powershell, powershell_program };
+
+pub fn windowsShape(command: []const u8) WindowsShape {
+    if (looksLikePowerShell(command)) return .powershell;
+    const program = firstWord(command);
+    for ([_][]const u8{ "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe" }) |name| {
+        if (std.ascii.eqlIgnoreCase(program, name)) return .powershell_program;
+    }
+    if (std.ascii.endsWithIgnoreCase(program, ".ps1")) return .powershell_program;
+    return if (hasWindowsSyntax(command)) .windows_syntax else .posix;
+}
+
+fn firstWord(command: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, trimmed, " \t\r\n;|&") orelse trimmed.len;
+    return std.mem.trim(u8, trimmed[0..end], "\"'");
+}
+
+fn hasWindowsSyntax(command: []const u8) bool {
+    for (command, 0..) |c, i| {
+        const word_start = i == 0 or std.mem.indexOfScalar(u8, " \t\r\n\"'=;|&(", command[i - 1]) != null;
+        if (std.ascii.isAlphabetic(c) and i + 2 < command.len and command[i + 1] == ':' and command[i + 2] == '\\' and word_start) return true;
+        if (c == '.' and i + 1 < command.len and command[i + 1] == '\\' and word_start) return true;
+        if (c == '.') {
+            for ([_][]const u8{ "ps1", "bat", "cmd" }) |ext| {
+                const rest = command[i + 1 ..];
+                if (rest.len < ext.len or !std.ascii.eqlIgnoreCase(rest[0..ext.len], ext)) continue;
+                if (rest.len == ext.len or !(std.ascii.isAlphanumeric(rest[ext.len]) or rest[ext.len] == '.' or rest[ext.len] == '_')) return true;
+            }
+        }
     }
     return false;
 }
@@ -763,7 +802,14 @@ pub const LostCause = union(enum) {
     out_of_memory,
 };
 
-pub const StrictReason = enum { no_sh, guessed_powershell };
+pub const StrictReason = enum { no_sh, guessed_powershell, windows_syntax, sh_without_shell };
+
+pub fn strictVerdictLost(reason: StrictReason, exit_code: u8) bool {
+    return switch (reason) {
+        .no_sh, .guessed_powershell, .windows_syntax => exit_code != 0 and exit_code != 2,
+        .sh_without_shell => exit_code == 126 or exit_code == 127,
+    };
+}
 
 pub const LostVerdict = struct {
     command: []const u8,
@@ -789,7 +835,9 @@ pub const LostVerdict = struct {
             .unrunnable => try w.writeAll("has a \"shell\" or \"args\" value it cannot run with (see /hooks); the tool call was blocked."),
             .strict_exit => |strict| switch (strict.reason) {
                 .no_sh => try w.print("ran in PowerShell because neither Git Bash nor the bundled sh was found, so only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked.", .{strict.code}),
-                .guessed_powershell => try w.print("looks like PowerShell and has no \"shell\", so it ran in PowerShell, where only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked. Add \"shell\": \"powershell\" to the hook.", .{strict.code}),
+                .guessed_powershell => try w.print("looks written for PowerShell or cmd and has no \"shell\", so it ran in PowerShell, where only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked. Add \"shell\": \"powershell\" to the hook.", .{strict.code}),
+                .windows_syntax => try w.print("has no \"shell\" and uses Windows syntax, so in sh only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked. Add \"shell\": \"powershell\" or \"shell\": \"bash\" to the hook.", .{strict.code}),
+                .sh_without_shell => try w.print("has no \"shell\" and its command could not be run in sh (exit {d}); the tool call was blocked. Add \"shell\": \"powershell\" or \"shell\": \"bash\" to the hook.", .{strict.code}),
             },
             .output_cut_off => try w.print("wrote more than {d} bytes, so its verdict was cut off; the tool call was blocked.", .{HOOK_OUTPUT_MAX_BYTES}),
             .aborted => try w.writeAll("was stopped before it gave a verdict; the tool call was blocked."),
@@ -843,7 +891,7 @@ fn runPreToolUseFullWithBudget(
                 },
                 .failed => |cause| return lose(out, cmd, cause),
             };
-            if (r.strict) |reason| if (r.decision != .block and r.exit_code != 0) {
+            if (r.strict) |reason| if (r.decision != .block and strictVerdictLost(reason, r.exit_code)) {
                 r.deinit(alloc);
                 return lose(out, cmd, .{ .strict_exit = .{ .code = r.exit_code, .reason = reason } });
             };
@@ -1053,10 +1101,15 @@ fn chooseLaunch(hook: HookCommand, shells: shell_mod.HookShells, windows: bool) 
     if (requested == .powershell) {
         return if (shells.powershell) |ps| .{ .shell = .{ .shell = ps } } else .no_shell;
     }
-    if (requested == null and windows and looksLikePowerShell(hook.command)) {
+    const shape: WindowsShape = if (requested == null and windows) windowsShape(hook.command) else .none;
+    if (shape == .powershell or shape == .powershell_program) {
         if (shells.powershell) |ps| return .{ .shell = .{ .shell = ps, .strict = .guessed_powershell } };
     }
-    if (shells.sh) |sh| return .{ .shell = .{ .shell = sh } };
+    if (shells.sh) |sh| return .{ .shell = .{ .shell = sh, .strict = switch (shape) {
+        .none => null,
+        .posix => .sh_without_shell,
+        .windows_syntax, .powershell, .powershell_program => .windows_syntax,
+    } } };
     if (shells.powershell) |ps| return .{ .shell = .{ .shell = ps, .strict = .no_sh } };
     return .no_shell;
 }
@@ -1091,8 +1144,9 @@ fn resolveExecutable(command: []const u8, out: []u8) ?[]const u8 {
     const path_env = platform.paths.envOwned(std.heap.page_allocator, "PATH") catch null;
     defer if (path_env) |p| std.heap.page_allocator.free(p);
     const found = lookup.lookupWith(.windows, command, path_env orelse "", EXEC_PATHEXT, lookup.realProbe, null, out) orelse return null;
+    const name = std.mem.trimEnd(u8, found, ". ");
     for ([_][]const u8{ ".cmd", ".bat" }) |ext| {
-        if (std.ascii.endsWithIgnoreCase(found, ext)) return null;
+        if (std.ascii.endsWithIgnoreCase(name, ext)) return null;
     }
     return found;
 }
@@ -2295,7 +2349,7 @@ test "hook shell: a hook that looks like PowerShell and has no shell still block
     try expectPre(.{ .command = "@{decision='block'} | ConvertTo-Json -Compress" }, .block);
     try expectPre(.{ .command = "Write-Output checked" }, .proceed);
     const lost = try expectPreLost(.{ .command = "Get-Item " ++ NO_SUCH_PATH }, .strict_exit);
-    try noticeContains(lost, "looks like PowerShell and has no \"shell\", so it ran in PowerShell, where only exit 0 or 2 counts as its verdict; it exited 1 and the tool call was blocked. Add \"shell\": \"powershell\" to the hook.");
+    try noticeContains(lost, "looks written for PowerShell or cmd and has no \"shell\", so it ran in PowerShell, where only exit 0 or 2 counts as its verdict; it exited 1 and the tool call was blocked. Add \"shell\": \"powershell\" to the hook.");
 }
 
 test "hook shell: Windows reports a hook that looks like PowerShell and has no shell; other hosts and an explicit shell do not" {
@@ -2320,7 +2374,7 @@ test "hook shell: Windows reports a hook that looks like PowerShell and has no s
         try testing.expectEqual(@as(usize, 2), diag.items().len);
         for (diag.items()) |problem| try testing.expectEqual(ProblemKind.powershell_without_shell, problem.kind);
         try testing.expectEqualStrings("hooks.PreToolUse[0].hooks[0]", diag.items()[0].location);
-        try testing.expectEqualStrings("looks like PowerShell and has no \"shell\", so it runs in PowerShell, where only exit 0 or 2 counts as its verdict; add \"shell\": \"powershell\"", diag.items()[0].message);
+        try testing.expectEqualStrings("looks written for PowerShell or cmd and has no \"shell\", so it runs in PowerShell, where only exit 0 or 2 counts as its verdict; add \"shell\": \"powershell\"", diag.items()[0].message);
         try testing.expectEqualStrings("hooks.Stop[0].hooks[0]", diag.items()[1].location);
     }
 }
@@ -2384,13 +2438,23 @@ test "chooseLaunch: Windows prefers sh, routes PowerShell-looking hooks without 
     const both: shell_mod.HookShells = .{ .sh = sh, .powershell = ps };
     const Case = struct { hook: HookCommand, shells: shell_mod.HookShells, windows: bool, kind: ?shell_mod.ShellType, strict: ?StrictReason };
     const cases = [_]Case{
-        .{ .hook = .{ .command = "exit 2" }, .shells = both, .windows = true, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "exit 2" }, .shells = both, .windows = true, .kind = .bash, .strict = .sh_without_shell },
+        .{ .hook = .{ .command = "exit 2" }, .shells = both, .windows = false, .kind = .bash, .strict = null },
         .{ .hook = .{ .command = "Write-Host x" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
         .{ .hook = .{ .command = "Write-Host x" }, .shells = both, .windows = false, .kind = .bash, .strict = null },
         .{ .hook = .{ .command = "Write-Host x", .form = .{ .shell = .bash } }, .shells = both, .windows = true, .kind = .bash, .strict = null },
         .{ .hook = .{ .command = "Write-Host x", .form = .{ .shell = .powershell } }, .shells = both, .windows = true, .kind = .powershell, .strict = null },
         .{ .hook = .{ .command = "exit 2", .form = .{ .shell = .powershell } }, .shells = both, .windows = false, .kind = .powershell, .strict = null },
-        .{ .hook = .{ .command = "Write-Host x" }, .shells = .{ .sh = sh, .powershell = null }, .windows = true, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "Write-Host x" }, .shells = .{ .sh = sh, .powershell = null }, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = "write-output x" }, .shells = both, .windows = true, .kind = .bash, .strict = .sh_without_shell },
+        .{ .hook = .{ .command = "C:\\hooks\\guard.exe" }, .shells = both, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = "node C:\\hooks\\guard.js" }, .shells = both, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = ".\\guard.ps1" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "powershell -File C:\\x.ps1" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "cmd /c guard.bat" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "cmd /c guard.bat" }, .shells = .{ .sh = sh, .powershell = null }, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = "C:\\hooks\\guard.exe", .form = .{ .shell = .bash } }, .shells = both, .windows = true, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "C:\\hooks\\guard.exe" }, .shells = both, .windows = false, .kind = .bash, .strict = null },
         .{ .hook = .{ .command = "exit 2" }, .shells = .{ .sh = null, .powershell = ps }, .windows = true, .kind = .powershell, .strict = .no_sh },
         .{ .hook = .{ .command = "exit 2", .form = .{ .shell = .bash } }, .shells = .{ .sh = null, .powershell = ps }, .windows = true, .kind = .powershell, .strict = .no_sh },
         .{ .hook = .{ .command = "exit 2" }, .shells = .{ .sh = null, .powershell = null }, .windows = true, .kind = null, .strict = null },
@@ -2436,4 +2500,73 @@ test "looksLikePowerShell: only the strong signs count" {
         "a && b &",
     };
     for (no) |command| try testing.expect(!looksLikePowerShell(command));
+}
+
+test "windowsShape: Windows syntax, Windows programs and plain POSIX commands" {
+    const Case = struct { []const u8, WindowsShape };
+    const cases = [_]Case{
+        .{ "write-output x", .posix },
+        .{ "echo blocked-by-hook >&2; exit 2", .posix },
+        .{ "node guard.js", .posix },
+        .{ "./guard.sh --strict", .posix },
+        .{ "grep -q build.cmdline x", .posix },
+        .{ "C:\\hooks\\guard.exe", .windows_syntax },
+        .{ "node C:\\hooks\\guard.js", .windows_syntax },
+        .{ "node .\\guard.js", .windows_syntax },
+        .{ "python3 hooks/check.bat.py", .posix },
+        .{ "node run.cmd --fast", .windows_syntax },
+        .{ "bash ./guard.BAT", .windows_syntax },
+        .{ ".\\guard.ps1", .powershell_program },
+        .{ "guard.PS1 -Strict", .powershell_program },
+        .{ "powershell -File C:\\x.ps1", .powershell_program },
+        .{ "PWSH.EXE -NoProfile -File x.ps1", .powershell_program },
+        .{ "cmd /c guard.bat", .powershell_program },
+        .{ "\"cmd.exe\" /c exit 2", .powershell_program },
+        .{ "Write-Host x", .powershell },
+        .{ "& node guard.js", .powershell },
+    };
+    for (cases) |case| {
+        if (windowsShape(case[0]) != case[1]) {
+            std.debug.print("{s}: {s}\n", .{ case[0], @tagName(windowsShape(case[0])) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "strictVerdictLost: PowerShell and Windows syntax keep only 0 and 2; a plain sh hook loses its verdict only when it did not run" {
+    for ([_]StrictReason{ .no_sh, .guessed_powershell, .windows_syntax }) |reason| {
+        try testing.expect(!strictVerdictLost(reason, 0));
+        try testing.expect(!strictVerdictLost(reason, 2));
+        for ([_]u8{ 1, 3, 126, 127, 255 }) |code| try testing.expect(strictVerdictLost(reason, code));
+    }
+    for ([_]u8{ 0, 1, 2, 3, 125, 128, 255 }) |code| try testing.expect(!strictVerdictLost(.sh_without_shell, code));
+    try testing.expect(strictVerdictLost(.sh_without_shell, 126));
+    try testing.expect(strictVerdictLost(.sh_without_shell, 127));
+}
+
+test "hook shell: a bash hook with no shell that exits 1 still lets the call through" {
+    try expectPre(.{ .command = "cat >/dev/null; echo failed >&2; exit 1" }, .proceed);
+}
+
+test "hook shell: Windows hooks with no shell that are written for Windows block when they cannot answer and run as before when they can" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const shells = shell_mod.detectHookShells();
+    const sh = shells.sh orelse return error.SkipZigTest;
+    if (sh.kind != .bash or shells.powershell == null) return error.SkipZigTest;
+    const blocked = [_][]const u8{
+        "write-output x",
+        "C:\\metacodes-no-such-dir\\guard.exe",
+        ".\\metacodes-no-such-guard.ps1",
+        "node C:\\metacodes-no-such-dir\\guard.js",
+        "powershell -NoProfile -File C:\\metacodes-no-such-dir\\x.ps1",
+        "cmd /c metacodes-no-such-guard.bat",
+    };
+    for (blocked) |command| {
+        const lost = try expectPreLost(.{ .command = command }, .strict_exit);
+        try noticeContains(lost, "Add \"shell\": \"powershell\"");
+    }
+    try expectPre(.{ .command = "powershell -NoProfile -Command exit 2" }, .block);
+    try expectPre(.{ .command = "powershell -NoProfile -Command exit 0" }, .proceed);
+    try expectPre(.{ .command = "cmd /c exit 0" }, .proceed);
+    try expectPre(.{ .command = "cmd /c exit 2" }, .block);
 }

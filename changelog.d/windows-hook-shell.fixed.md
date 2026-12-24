@@ -5,13 +5,19 @@
   parse in PowerShell and let the tool call through; it now blocks the call.
   A hook can choose its shell with `"shell": "bash"` or
   `"shell": "powershell"`, as in Claude Code.
-- Hooks already written for PowerShell keep working: a hook with no `shell`
-  whose command clearly looks like PowerShell (`$env:`, `$LASTEXITCODE`,
-  `[Console]::`, a `Verb-Noun` cmdlet at the start of a statement, or a
-  leading `& `) still runs in PowerShell, and `/hooks` reports it with the
-  suggestion to add `"shell": "powershell"`. For such a hook, and for any hook that runs
-  in PowerShell because neither Git Bash nor the bundled `sh` was found, a
-  `PreToolUse` exit code other than 0 or 2 blocks the call.
+- Hooks written for Windows and without `shell` are handled so that a guard
+  never stops checking silently. One that clearly looks like PowerShell
+  (`$env:`, `$LASTEXITCODE`, `[Console]::`, a `Verb-Noun` cmdlet at the start
+  of a statement, a leading `& `) or starts `powershell`, `pwsh`, `cmd` or a
+  `.ps1` script still runs in PowerShell. One with other Windows syntax (a
+  backslash path such as `C:\hooks\guard.exe` or `.\guard.exe`, or a
+  `.bat` or `.cmd` file) runs in `sh`. For both, and for any hook that runs in
+  PowerShell because neither Git Bash nor the bundled `sh` was found, a
+  `PreToolUse` exit code other than 0 or 2 blocks the call, and `/hooks`
+  suggests adding `"shell": "powershell"` or `"shell": "bash"`. Any other
+  `PreToolUse` hook without `shell` that runs in `sh` and exits with 126 or
+  127 (its command was not found) blocks the call; other exit codes keep
+  Claude Code's rules.
 - A hook written as `command` plus `args` (exec form, for example `node` with
   `["guard.js"]`) used to run only `command`, on every platform, so the guard
   never checked anything. metacodes now starts the program directly with
