@@ -79,11 +79,11 @@ pub fn reason(err: ParseError) []const u8 {
 /// object — is the text itself, as it was before messages carried
 /// configuration.
 pub fn parseHttpBody(arena: std.mem.Allocator, body: []const u8) ParseError!Request {
-    const value = json_depth.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.JsonNestingTooDeep => return error.NestedTooDeep,
         else => return .{ .text = try trimmedText(body) },
     };
+    if (json_depth.valueExceeds(value, json_depth.max_depth)) return error.NestedTooDeep;
     if (value != .object) return .{ .text = try trimmedText(body) };
     return parseObject(value.object);
 }
@@ -223,6 +223,13 @@ test "parseHttpBody: a JSON body nested 300 levels deep is refused, not queued a
     defer arena.deinit();
     const deep = try json_depth.nested(arena.allocator(), "{\"text\":\"hi\",\"x\":", 300, "}");
     try testing.expectError(error.NestedTooDeep, parseForTest(&arena, deep));
+}
+
+test "parseHttpBody: plain text holding 150 levels of brackets is still queued as text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const text = try json_depth.nested(arena.allocator(), "look at this: ", 150, " please");
+    try testing.expectEqualStrings(text, (try parseForTest(&arena, text)).text);
 }
 
 test "parseHttpBody: omitted or null configuration keeps what is in force" {

@@ -11,6 +11,7 @@ def option(name):
 
 list_depth = option("--list-depth")
 call_depth = option("--call-depth")
+elicit_depth = option("--elicit-depth")
 
 
 def nested(depth):
@@ -32,6 +33,7 @@ def tools():
     return [
         {"name": "echo", "description": "echo back input", "inputSchema": schema},
         {"name": "deep", "description": "answers with a nested result", "inputSchema": {"type": "object"}},
+        {"name": "elicit", "description": "asks the client a nested question", "inputSchema": {"type": "object"}},
     ]
 
 
@@ -50,7 +52,20 @@ def answer(request):
         write({"jsonrpc": "2.0", "id": ident, "result": {"tools": tools()}})
     elif method == "tools/call":
         params = request.get("params", {})
-        if params.get("name") == "deep":
+        if params.get("name") == "elicit":
+            write({"jsonrpc": "2.0", "id": "srv-1", "method": "elicitation/create", "params": {
+                "message": "pick", "requestedSchema": {"type": "object", "default": nested(elicit_depth)},
+            }})
+            answered = ""
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    return
+                if json.loads(line).get("id") == "srv-1":
+                    answered = line.strip()
+                    break
+            write({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": answered}]}})
+        elif params.get("name") == "deep":
             write({"jsonrpc": "2.0", "id": ident, "result": {
                 "content": [{"type": "text", "text": "deep"}],
                 "structuredContent": {"value": nested(call_depth)},

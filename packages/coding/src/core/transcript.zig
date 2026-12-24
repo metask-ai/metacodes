@@ -4536,6 +4536,14 @@ test "a session holding values nested 300 levels deep writes, loads and keeps th
     try std.testing.expectEqualStrings(deep_block["{\"role\":\"assistant\",\"blocks\":[".len .. deep_block.len - 2], parsed.blocks[0].unknown);
 }
 
+test "mergeRefreshedMeta: a meta.json nested 300 levels deep is refused, not written back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"title\":\"t\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidSharedMeta, mergeRefreshedMeta(a, "{\"title\":\"old\"}", deep, false));
+    try std.testing.expectError(error.InvalidLegacyMeta, mergeRefreshedMeta(a, deep, "{\"title\":\"new\"}", false));
+}
+
 test "delivery watermark round-trip:消息级与块级 delivered 随 transcript 持久化,缺字段默认 false" {
     const a = std.testing.allocator;
     var home_buf: [512]u8 = undefined;

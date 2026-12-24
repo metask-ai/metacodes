@@ -2831,6 +2831,10 @@ three fields with the same checks (replies `{"ok":true}` or
   answered `400 {"error":"invalid permission_mode (...)"}`, a `model` that is
   not a non-empty string `400 {"error":"invalid model: ..."}`, and nothing is
   queued. `200 {"ok":true}` means queued.
+- A JSON body that nests arrays and objects more than 100 levels deep is
+  answered `400 {"error":"body nests arrays and objects too deeply"}` and
+  nothing is queued. A body that is not JSON stays text however many brackets
+  it holds.
 - Other fields are ignored, except `idempotency_key`: these hosts do not
   de-duplicate yet, so a message carrying one (not `null`) is refused with
   `400 {"error":"idempotency_key not supported: this host does not de-duplicate messages"}`
@@ -3503,6 +3507,24 @@ artifacts (or explicit base64 envelopes) and are never written as JSON text.
 the next request, `output_size_bytes` is the current source size, and the legacy
 `output_total_bytes` field has the cursor value for compatibility. A cursor is
 not a JSON or base64 length.
+
+### JSON nesting limit
+
+JSON that comes from outside the process is refused when it nests arrays and
+objects more than 100 levels deep, before it is parsed into a value. The limit
+stays below the 127 levels serde_json accepts by default, so every value the
+kernel admits can be read by the bundled terminal interface.
+
+- Tool-call arguments deeper than that, including the arguments a PreToolUse
+  hook rewrites them to, are not run. The model gets a tool error named
+  `ArgumentsTooDeep` (code `invalid_args`, recoverable), and the turn goes on.
+- AgentCore Host requests (`request_json`) deeper than that are refused with
+  `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that deep is read as
+  unreadable, like a malformed one.
+- `POST /message` answers `400`
+  ([Web and daemon messages](#web-and-daemon-messages-post-message-and-get-state)).
+- Settings files and `config.json` that deep are treated like files that do not
+  parse.
 
 ## Prompt-cache contract
 

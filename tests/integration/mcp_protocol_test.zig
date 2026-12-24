@@ -291,3 +291,30 @@ test "MCP stdio: a tool list and a tool result 200 levels deep fit the product l
     defer a.free(out);
     try std.testing.expect(std.mem.indexOf(u8, out, "[" ** 200 ++ "]" ** 200) != null);
 }
+
+test "MCP stdio: an elicitation request nested 300 levels deep is answered with invalid params, not handed on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
+    const Asked = struct {
+        count: usize = 0,
+        fn handle(ctx: *anyopaque, _: []const u8, alloc: std.mem.Allocator) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            return alloc.dupe(u8, "{}") catch null;
+        }
+    };
+    var asked: Asked = .{};
+    const argv = [_]?[*:0]const u8{ "tests/_harness/mock_mcp_deep_server.py", "--elicit-depth", "300", null };
+    var client = try cc.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = &argv },
+        .startup_timeout_ms = 10_000,
+        .elicit = .{ .ctx = &asked, .handleFn = Asked.handle },
+    });
+    defer client.close();
+    const out = try client.callTool("elicit", "{}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "-32602") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "too deeply") != null);
+    try std.testing.expectEqual(@as(usize, 0), asked.count);
+}

@@ -17,6 +17,7 @@
 //! an OpenRouter model resolves against.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const platform = @import("platform");
 const catalog_fetch = @import("catalog_fetch.zig");
 const models_cache = @import("models_cache.zig");
@@ -57,7 +58,7 @@ fn cacheKey(url: []const u8) models_cache.Key {
 pub fn trim(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), body, .{}) catch return error.InvalidListing;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), body, .{}) catch return error.InvalidListing;
     if (root != .object) return error.InvalidListing;
     const data = root.object.get("data") orelse return error.InvalidListing;
     if (data != .array) return error.InvalidListing;
@@ -100,7 +101,7 @@ fn writeField(w: *std.Io.Writer, first: *bool, name: []const u8, value: std.json
     first.* = false;
     try std.json.Stringify.value(name, .{}, w);
     try w.writeByte(':');
-    try std.json.Stringify.value(value, .{}, w);
+    try json_depth.write(value, .{}, w);
 }
 
 /// `"<outer>":{"<inner>":<value>}`: one field of a nested object.
@@ -111,7 +112,7 @@ fn writeNested(w: *std.Io.Writer, first: *bool, outer: []const u8, inner: []cons
     try w.writeAll(":{");
     try std.json.Stringify.value(inner, .{}, w);
     try w.writeByte(':');
-    try std.json.Stringify.value(value, .{}, w);
+    try json_depth.write(value, .{}, w);
     try w.writeByte('}');
 }
 
