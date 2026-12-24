@@ -183,6 +183,34 @@ fn is_transient_lock_error(kind: ErrorKind, raw_os_error: Option<i32>, on_window
     on_windows && (kind == ErrorKind::PermissionDenied || matches!(raw_os_error, Some(5 | 32 | 33)))
 }
 
+const ATTEMPTS: usize = 10;
+
+pub fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    patiently(|| fs::rename(from, to))
+}
+
+pub fn patiently<T>(attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    patiently_on(cfg!(windows), attempt, std::thread::sleep)
+}
+
+fn patiently_on<T>(
+    on_windows: bool,
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> std::io::Result<T> {
+    let mut pause = Duration::from_millis(5);
+    for _ in 1..ATTEMPTS {
+        match attempt() {
+            Err(e) if is_transient_lock_error(e.kind(), e.raw_os_error(), on_windows) => {
+                sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(40));
+            }
+            settled => return settled,
+        }
+    }
+    attempt()
+}
+
 fn acquire(target: &Path) -> Result<Lock, String> {
     let mut lock = target.as_os_str().to_owned();
     lock.push(".lock");
@@ -300,6 +328,30 @@ pub fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_somebody_holds_for_a_moment_on_windows_is_tried_again_a_little_later() {
+        let busy = || Err(std::io::Error::from_raw_os_error(32));
+        let run = |on_windows: bool, failures: usize| {
+            let (mut tried, mut waited) = (0, Duration::ZERO);
+            let done = patiently_on(
+                on_windows,
+                || {
+                    tried += 1;
+                    if tried > failures { Ok(tried) } else { busy() }
+                },
+                |pause| waited += pause,
+            );
+            (done.is_ok_and(|got| got == tried), tried, waited)
+        };
+        assert_eq!(run(true, 0), (true, 1, Duration::ZERO));
+        let (done, tried, _) = run(true, 3);
+        assert_eq!((done, tried), (true, 4));
+        let (done, tried, waited) = run(true, usize::MAX);
+        assert_eq!((done, tried), (false, ATTEMPTS));
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+        assert_eq!(run(false, 1), (false, 1, Duration::ZERO));
+    }
 
     #[test]
     fn windows_retries_transient_permission_denied_when_acquiring_lock() {

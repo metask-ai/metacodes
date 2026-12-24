@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ratatui::style::Style;
 use ratatui::text::Line;
 use unicode_width::UnicodeWidthStr;
@@ -15,6 +17,8 @@ use crate::app::sessions::format_size;
 use crate::app::sessions::list_rows;
 use crate::app::sessions::shown;
 use crate::app::sessions::title;
+use crate::app::share_text;
+use crate::kernel::share::Probed;
 
 pub const TITLE: &str = "Resume a session";
 pub const HINT: &str =
@@ -23,7 +27,12 @@ pub const EMPTY_HINT: &str = "tab source · ctrl+s sort · esc close";
 pub const RENAME_HINT: &str = "enter save · esc cancel · empty resets title";
 const MODEL_MAX: usize = 24;
 
-pub fn lines(picker: &Picker, cols: u16, rows: u16) -> Vec<Line<'static>> {
+pub fn lines(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    cols: u16,
+    rows: u16,
+) -> Vec<Line<'static>> {
     let mut d = picker.clone();
     let visible = list_rows(rows as usize);
     d.scroll_into_view(visible);
@@ -113,7 +122,7 @@ pub fn lines(picker: &Picker, cols: u16, rows: u16) -> Vec<Line<'static>> {
             RowMeta {
                 index: i,
                 age: d.age(e),
-                source: e.effective_source(),
+                source: e.shown_source(),
                 count,
                 model: clipped(&shown(&e.model), MODEL_MAX).0,
             }
@@ -131,6 +140,14 @@ pub fn lines(picker: &Picker, cols: u16, rows: u16) -> Vec<Line<'static>> {
             if entry.is_read_only_future() {
                 label.push_str(&format!(" [v{} read-only]", entry.format_version));
             }
+            let mark = marks
+                .get(&entry.session_id)
+                .and_then(Option::as_ref)
+                .and_then(share_text::row_mark)
+                .map(|(busy, text)| {
+                    let style = if busy { theme::accent() } else { theme::dim() };
+                    (style, text)
+                });
             let mut detail = format!(
                 "{} · {} · {}",
                 padded(&m.age, age_w),
@@ -144,6 +161,7 @@ pub fn lines(picker: &Picker, cols: u16, rows: u16) -> Vec<Line<'static>> {
                 number: None,
                 selected: m.index == d.sel,
                 label,
+                mark,
                 detail,
             }
         })

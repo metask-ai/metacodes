@@ -130,6 +130,7 @@ where
         probe_background: wants_background_probe(variant, cap, no_probe),
         mouse: mouse_wanted,
         title: titles_enabled,
+        focus: term_env.reports_focus(),
     }) {
         Ok(guard) => guard,
         Err(_) => {
@@ -226,12 +227,20 @@ where
         state.verb_clock = true;
     }
     state.cron_poll = true;
+    state.share.on = kernel.begin_sharing();
 
     let startup_text = guard.take_startup_text();
     if !startup_text.is_empty() {
         let fx = dispatch(&mut state, Event::Paste(startup_text), Instant::now());
         let mut ignored = Pending::default();
         apply_all(&mut state, fx, &mut kernel, &mut ignored);
+    }
+    let mut pending = Pending::default();
+    if state.share.on
+        && let Some(target) = kernel.startup_target()
+    {
+        let fx = super::attach::start_up(&mut state, target);
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
     }
     crate::term::install_continue_handler();
     let ending = tx.clone();
@@ -257,7 +266,6 @@ where
     titles.update(&mut terminal, &state)?;
     draw(&mut terminal, &state, false, &mut marks, &kernel)?;
     let mut last_frame = Instant::now();
-    let mut pending = Pending::default();
     let mut saved_history_gen = state.history_gen;
 
     crate::term::defer_panic_message(true);
@@ -278,8 +286,13 @@ where
             } else if state.auto_title_pending {
                 timeout = timeout.min(super::AUTO_TITLE_POLL_INTERVAL);
             }
-            if let Some(delay) = state.gate.release_delay() {
-                timeout = timeout.min(delay);
+            if state.share.working() {
+                timeout = timeout.min(SPINNER_TICK);
+            }
+            for gate in [&state.gate, &state.share.gate] {
+                if let Some(delay) = gate.release_delay() {
+                    timeout = timeout.min(delay);
+                }
             }
             if let Some(p) = state.press {
                 let expiry = (p.at + super::DOUBLE_PRESS).saturating_duration_since(now);
@@ -300,6 +313,7 @@ where
                 kernel: &mut kernel,
                 pending: &mut pending,
                 last_frame,
+                focus_reported: guard.focus_reported(),
                 keys: marks.enabled.then_some(&mut marks.keys),
             };
             match pump_round(&mut pump, &mut queued, due) {
@@ -369,6 +383,16 @@ where
     if state.is_generating() {
         kernel.abort();
     }
+    let ended = crate::term::ended_by().is_some();
+    let limit = super::attach::exit_wait(ended, cfg!(windows), state.is_generating());
+    let mut patience = Patience::default();
+    let mut saving_shown = false;
+    let unsaved = super::attach::leave(&mut state, &mut kernel, limit, &mut |state, wait| {
+        if state.share.saving && !std::mem::replace(&mut saving_shown, true) {
+            let _ = terminal.draw(|frame| view::render(state, frame));
+        }
+        patience.ran_out(&rx, wait, cfg!(windows))
+    });
     if let Some(path) = &history_path {
         let _ = crate::composer::history::save(path, &state.history);
     }
@@ -376,7 +400,11 @@ where
     let hung_up = crate::term::ended_by() == Some(HANGUP);
     let restored = titles.write(&mut terminal, title::RESTORE);
     drop(terminal);
-    guard.leave()?;
+    let left = guard.leave();
+    if state.share.turn_at_risk {
+        crate::entry::write_stderr(&format!("{}\n", super::share_text::TURN_AT_RISK));
+    }
+    left?;
     if hung_up {
         return Ok(());
     }
@@ -384,6 +412,9 @@ where
     print_transcript(&state, width)?;
     if let Some(note) = super::teamwork::exit_note(&state) {
         print!("{note}");
+    }
+    if let Some(warning) = unsaved {
+        println!("{warning}");
     }
     if io::stdout().is_terminal()
         && let Some(target) = kernel.resume_hint_target()
@@ -404,6 +435,37 @@ where
         return Err(io::Error::other(CALLBACK_PANICKED));
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Patience {
+    closed_at: Option<Instant>,
+}
+
+impl Patience {
+    fn ran_out(&mut self, rx: &mpsc::Receiver<Incoming>, wait: Duration, on_windows: bool) -> bool {
+        match rx.recv_timeout(wait) {
+            Ok(Incoming::Term(crossterm::event::Event::Key(key), _)) => {
+                if key.kind == crossterm::event::KeyEventKind::Press
+                    && key.code == crossterm::event::KeyCode::Char('c')
+                    && key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+                {
+                    return true;
+                }
+            }
+            Ok(Incoming::InputClosed | Incoming::Ending) => {
+                self.closed_at.get_or_insert_with(Instant::now);
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
+        }
+        on_windows
+            && self
+                .closed_at
+                .is_some_and(|at| at.elapsed() >= super::attach::CLOSED_WINDOW_WAIT)
+    }
 }
 
 fn persist_history(path: Option<&std::path::Path>, state: &UiState, saved_gen: &mut u64) {
@@ -531,7 +593,8 @@ pub fn prepare_state<K: Kernel>(
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
-    let resumed = !saved.is_empty() || kernel.resume_id().is_some();
+    let opens_later = kernel.startup_target().is_some();
+    let resumed = !opens_later && (!saved.is_empty() || kernel.resume_id().is_some());
     if resumed {
         super::replay(&mut state, &saved);
         state.transcript.push(
@@ -555,6 +618,7 @@ pub fn prepare_state<K: Kernel>(
     }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
         && !resumed
+        && !opens_later
     {
         super::startup::push_suggestion(&mut state, &out);
     }
@@ -576,6 +640,7 @@ fn run_line_mode<K: Kernel>(
         80
     };
     crate::term::own_lines();
+    kernel.open_startup_target().map_err(io::Error::other)?;
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
     if let Some(text) = state
         .state_root
@@ -992,12 +1057,14 @@ impl Titles {
         self.last = None;
     }
 
-    fn due(&mut self, session_title: Option<&str>, phase: title::Phase) -> Option<String> {
-        let seq = title::osc_sequence(&title::compose_for_sanitized(
-            &self.dir,
-            session_title,
-            phase,
-        ))?;
+    fn due(
+        &mut self,
+        session_title: Option<&str>,
+        phase: title::Phase,
+        read_only: bool,
+    ) -> Option<String> {
+        let title = title::compose_for_sanitized(&self.dir, session_title, phase);
+        let seq = title::osc_sequence(&title::marked(&title, read_only))?;
         if self.last.as_deref() == Some(seq.as_str()) {
             return None;
         }
@@ -1006,7 +1073,11 @@ impl Titles {
     }
 
     fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
-        match self.due(state.session_title.as_deref(), title_phase(state)) {
+        match self.due(
+            state.session_title.as_deref(),
+            title_phase(state),
+            state.share.read_only(),
+        ) {
             Some(seq) => self.write(terminal, &seq),
             None => Ok(()),
         }
@@ -1029,40 +1100,54 @@ mod titles_tests {
     #[test]
     fn the_title_is_written_again_after_a_resume() {
         let mut t = titles();
-        assert!(t.due(None, Phase::ActionRequired).is_some());
-        assert!(t.due(None, Phase::ActionRequired).is_none());
+        assert!(t.due(None, Phase::ActionRequired, false).is_some());
+        assert!(t.due(None, Phase::ActionRequired, false).is_none());
         t.forget();
-        assert!(t.due(None, Phase::ActionRequired).is_some());
+        assert!(t.due(None, Phase::ActionRequired, false).is_some());
     }
 
     #[test]
     fn the_title_is_written_again_when_the_session_title_changes() {
         let mut t = titles();
         assert_eq!(
-            t.due(None, Phase::Idle).as_deref(),
+            t.due(None, Phase::Idle, false).as_deref(),
             Some("\x1b]0;metacodes metacodes\x07")
         );
-        assert!(t.due(None, Phase::Idle).is_none());
+        assert!(t.due(None, Phase::Idle, false).is_none());
         assert_eq!(
-            t.due(Some("first prompt"), Phase::Idle).as_deref(),
+            t.due(Some("first prompt"), Phase::Idle, false).as_deref(),
             Some("\x1b]0;first prompt · metacodes\x07")
         );
-        assert!(t.due(Some("first prompt"), Phase::Idle).is_none());
+        assert!(t.due(Some("first prompt"), Phase::Idle, false).is_none());
         assert_eq!(
-            t.due(Some("renamed"), Phase::Idle).as_deref(),
+            t.due(Some("renamed"), Phase::Idle, false).as_deref(),
             Some("\x1b]0;renamed · metacodes\x07")
         );
         assert_eq!(
-            t.due(Some("renamed"), Phase::Working).as_deref(),
+            t.due(Some("renamed"), Phase::Working, false).as_deref(),
             Some("\x1b]0;✳ renamed · metacodes\x07")
         );
         assert_eq!(
-            t.due(Some("renamed"), Phase::ActionRequired).as_deref(),
+            t.due(Some("renamed"), Phase::ActionRequired, false)
+                .as_deref(),
             Some("\x1b]0;● renamed · metacodes\x07")
         );
         assert_eq!(
-            t.due(None, Phase::Idle).as_deref(),
+            t.due(None, Phase::Idle, false).as_deref(),
             Some("\x1b]0;metacodes metacodes\x07")
+        );
+    }
+
+    #[test]
+    fn the_title_is_marked_while_the_session_is_read_only() {
+        let mut t = titles();
+        assert_eq!(
+            t.due(Some("work"), Phase::Idle, true).as_deref(),
+            Some("\x1b]0;[read-only] work · metacodes\x07")
+        );
+        assert_eq!(
+            t.due(Some("work"), Phase::Idle, false).as_deref(),
+            Some("\x1b]0;work · metacodes\x07")
         );
     }
 
@@ -1293,6 +1378,7 @@ fn apply<K: Kernel>(
         Effect::KernelAdvance => {
             kernel.debug_advance();
         }
+        Effect::Share(act) => return super::attach::perform(kernel, act),
         Effect::RefreshTasks => return kernel.list_tasks().map(Event::TaskList),
         Effect::WriteStderr(text) => write_stderr_from_thread(text),
         Effect::Panic => panic!("demo script requested a panic"),
@@ -1383,6 +1469,7 @@ fn follow_size<K: Kernel>(state: &mut UiState, kernel: &mut K, pending: &mut Pen
 
 pub fn translate(
     ev: crossterm::event::Event,
+    focus_reported: bool,
     window: impl FnOnce() -> io::Result<(u16, u16)>,
 ) -> Option<Event> {
     use crossterm::event::Event as Ce;
@@ -1400,6 +1487,8 @@ pub fn translate(
             Some(Event::Resize(w, h))
         }
         Ce::Mouse(m) => Some(Event::Mouse(m)),
+        Ce::FocusGained if focus_reported => Some(Event::Focus(true)),
+        Ce::FocusLost if focus_reported => Some(Event::Focus(false)),
         Ce::FocusGained | Ce::FocusLost => None,
     }
 }
@@ -1548,6 +1637,7 @@ struct LoopPump<'a, K: Kernel> {
     kernel: &'a mut K,
     pending: &'a mut Pending,
     last_frame: Instant,
+    focus_reported: bool,
     keys: Option<&'a mut Vec<String>>,
 }
 
@@ -1570,7 +1660,8 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
         let steps = self.kernel.debug_steps();
         let (event, at) = match incoming {
             Incoming::Term(ev, read_at) => {
-                (translate(ev, crossterm::terminal::size), Some(read_at))
+                let event = translate(ev, self.focus_reported, crossterm::terminal::size);
+                (event, Some(read_at))
             }
             Incoming::Kernel(msg) if !super::calls::for_current_session(&*self.kernel, &msg) => {
                 (None, None)
@@ -1748,6 +1839,8 @@ fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
 
 #[cfg(test)]
 mod pump_tests {
+    use super::Patience;
+    use super::mpsc;
     use std::collections::VecDeque;
     use std::time::Duration;
     use std::time::Instant;
@@ -1868,6 +1961,36 @@ mod pump_tests {
                 self.quit = true;
             }
         }
+    }
+
+    #[test]
+    fn a_window_that_closes_during_the_exit_does_not_cut_the_saving_short() {
+        let (tx, rx) = mpsc::channel();
+        let moment = Duration::from_millis(1);
+        let mut patience = Patience::default();
+        for closing in [Incoming::InputClosed, Incoming::Ending] {
+            tx.send(closing).unwrap();
+            assert!(!patience.ran_out(&rx, moment, false));
+            assert!(!patience.ran_out(&rx, moment, true));
+        }
+        patience.closed_at = Instant::now().checked_sub(super::super::attach::CLOSED_WINDOW_WAIT);
+        assert!(!patience.ran_out(&rx, moment, false));
+        assert!(patience.ran_out(&rx, moment, true));
+
+        let press = |c| {
+            Incoming::Term(
+                crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Char(c),
+                    crossterm::event::KeyModifiers::CONTROL,
+                )),
+                Instant::now(),
+            )
+        };
+        let mut patience = Patience::default();
+        tx.send(press('l')).unwrap();
+        assert!(!patience.ran_out(&rx, moment, false));
+        tx.send(press('c')).unwrap();
+        assert!(patience.ran_out(&rx, moment, false));
     }
 
     #[test]
@@ -2149,6 +2272,7 @@ mod ticker_tests {
                 kernel: &mut kernel,
                 pending: &mut pending,
                 last_frame: Instant::now(),
+                focus_reported: false,
                 keys: None,
             };
             let due = Arc::new(AtomicUsize::new(1));
@@ -2168,6 +2292,7 @@ mod ticker_tests {
                 kernel: &mut kernel,
                 pending: &mut pending,
                 last_frame: Instant::now(),
+                focus_reported: false,
                 keys: None,
             };
             let due = Arc::new(AtomicUsize::new(1));
@@ -2178,5 +2303,33 @@ mod ticker_tests {
         }
         assert!(!pending.dirty);
         assert_eq!(kernel.debug_steps(), 1);
+    }
+
+    #[test]
+    fn a_focus_event_counts_only_when_the_terminal_was_asked_for_it() {
+        use crossterm::event::Event as Terminal;
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let mut kernel = FakeKernel::new(Script::parse("").unwrap(), Pace::Manual, sink);
+        for asked in [false, true] {
+            let mut state = super::UiState::new(kernel.session_info(), 80, 24);
+            let mut pending = super::Pending::default();
+            let mut pump = super::LoopPump {
+                rx: &rx,
+                state: &mut state,
+                kernel: &mut kernel,
+                pending: &mut pending,
+                last_frame: Instant::now(),
+                focus_reported: asked,
+                keys: None,
+            };
+            super::Pump::handle(
+                &mut pump,
+                Incoming::Term(Terminal::FocusLost, Instant::now()),
+            );
+            assert_eq!(state.share.focused, !asked);
+        }
     }
 }
