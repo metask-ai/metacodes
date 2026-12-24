@@ -139,6 +139,18 @@ impl Saved {
         let _ = std::fs::remove_file(self.before.join("session.lock"));
     }
 
+    fn new_places(&self) -> Vec<PathBuf> {
+        let old_name = self.before.parent().unwrap().file_name().unwrap();
+        let same_name = shared_sessions()
+            .join("projects")
+            .join(old_name)
+            .join(&self.id);
+        let mut places = vec![self.now.clone(), same_name];
+        places.dedup();
+        places.retain(|place| *place != self.before);
+        places
+    }
+
     fn config(&self) -> RealConfig {
         let mut cfg = kernel_support::config(&self.sandbox, &self.provider);
         cfg.sessions_dir = Some(shared_sessions());
@@ -348,7 +360,11 @@ fn a_session_that_cannot_be_moved_keeps_its_goal_where_it_stays() {
         for &place in where_the_kernel_can_open_it() {
             let saved = Saved::new(place);
             saved.put_back();
-            std::fs::write(&saved.now, "in the way").expect("block the new place");
+            let blocked = saved.new_places();
+            for place in &blocked {
+                std::fs::create_dir_all(place.parent().unwrap()).expect("mkdir");
+                std::fs::write(place, "in the way").expect("block the new place");
+            }
             for expected in [GOAL, NEW_GOAL] {
                 let mut cfg = saved.config();
                 cfg.resume_session_id = Some(saved.id.clone());
@@ -362,7 +378,7 @@ fn a_session_that_cannot_be_moved_keeps_its_goal_where_it_stays() {
                     .call(&Call::Goal(GoalCall::Set(NEW_GOAL.into())))
                     .expect("change the goal");
                 assert_eq!(objective(&saved.before).as_deref(), Some(NEW_GOAL));
-                assert!(saved.now.is_file());
+                assert!(blocked.iter().all(|place| place.is_file()), "{place:?}");
             }
         }
     });
