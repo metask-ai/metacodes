@@ -977,6 +977,13 @@ test "bypassPermissions keeps settings deny and ask, protected paths and the cre
     try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
 }
 
+test "a Bash command with a line continuation is not auto-allowed as read-only" {
+    const ctx = Context{ .mode = .default, .path_check_allocator = std.testing.allocator };
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"rg -n x src\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"rg -n x \\\\\\n src\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"echo \\\"$\\\\\\n(id)\\\"\"}"));
+}
+
 test "default mode: read allow, write/exec ask" {
     const ctx = Context{ .mode = .default };
     try std.testing.expect(check(&ctx, "Read", "") == .allow);
