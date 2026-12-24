@@ -2351,16 +2351,20 @@ pub fn surface_clear(state: &UiState) -> bool {
         && state.share.accepts_work()
         && !state.awaiting_post_switch_effort()
         && state.dialog.is_none()
-        && state.picker.is_none()
+        && !choosing(state)
         && state.help_dialog.is_none()
-        && state.skills_dialog.is_none()
-        && state.resume_picker.is_none()
-        && state.login_dialog.is_none()
-        && state.metask_dialog.is_none()
-        && state.metask_kept.is_none()
         && state.viewer.is_none()
-        && state.teamwork.is_none()
-        && !super::feedback::active(state)
+}
+
+pub fn choosing(state: &UiState) -> bool {
+    state.picker.is_some()
+        || state.skills_dialog.is_some()
+        || state.resume_picker.is_some()
+        || state.login_dialog.is_some()
+        || state.metask_dialog.is_some()
+        || state.metask_kept.is_some()
+        || state.teamwork.is_some()
+        || super::feedback::active(state)
 }
 
 fn wakeup_waits(state: &UiState) -> bool {

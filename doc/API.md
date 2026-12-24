@@ -1113,6 +1113,12 @@ or ends), and a drag also copies to the Windows clipboard and, in a local
 session, a right-click pastes the Windows clipboard's text into the prompt
 as one paste; Windows Terminal selects for itself with Shift held
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#on-windows)).
+A scheduled prompt that comes due (`CronCreate`, `ScheduleWakeup`) starts a
+turn once nothing is running or queued. While a list or form waits for the
+user (`/model`, `/skills`, `/resume`, `/login`, `/metask`, a feedback report,
+a Teamwork interview) it waits too, and runs once when that is closed;
+choosing another session there cancels it and says so. The transcript view
+and `/help` do not hold it back.
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`

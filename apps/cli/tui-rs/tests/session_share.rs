@@ -3777,3 +3777,105 @@ fn a_stop_still_owed_ends_with_the_handover() {
     shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
     unharmed(&d);
 }
+
+fn list_open(sharing: bool) -> Driver {
+    let mut d = waking(2, &["one"]);
+    d.kernel.share.hold_jobs = false;
+    d.state.share.on = sharing;
+    d.kernel.share.on = sharing;
+    send(&mut d, "/resume");
+    assert!(d.state.resume_picker.is_some());
+    for _ in 0..3 {
+        wait(&mut d, Duration::from_secs(2));
+    }
+    d
+}
+
+#[test]
+fn a_wakeup_due_behind_the_session_list_runs_once_when_the_list_is_closed() {
+    for sharing in [true, false] {
+        let mut d = list_open(sharing);
+        assert_eq!(d.kernel.inputs, Vec::<String>::new());
+        assert!(!d.state.is_generating());
+        press(&mut d, KeyCode::Esc);
+        assert!(d.state.resume_picker.is_none());
+        wait(&mut d, Duration::from_secs(1));
+        assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+        run_ends(&mut d);
+        for _ in 0..3 {
+            wait(&mut d, attach::WAKEUP_REST);
+        }
+        assert_eq!(d.kernel.inputs.len(), 1);
+        hides(&d, "Scheduled wake-up cancelled");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_wakeup_due_behind_the_session_list_does_not_run_in_the_session_chosen_there() {
+    let mut d = list_open(true);
+    press(&mut d, KeyCode::Enter);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    shows(&d, share_text::WAKEUP_LEFT_BEHIND);
+    for _ in 0..3 {
+        wait(&mut d, attach::WAKEUP_REST);
+    }
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    unharmed(&d);
+}
+
+#[test]
+fn a_request_is_answered_while_a_wakeup_waits_behind_the_session_list() {
+    let mut d = list_open(true);
+    for asked in 1..=2 {
+        their_request(&mut d);
+        wait(&mut d, attach::HANDOFF_POLL);
+        assert_eq!(declines(&d, HostReason::Queue), asked);
+        assert!(d.state.share.ready());
+    }
+    assert_eq!(count(&d, &Logged::Release(OWN.into())), 0);
+    press(&mut d, KeyCode::Esc);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+    run_ends(&mut d);
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    goes_over(&mut d);
+}
+
+#[test]
+fn a_wakeup_waits_only_behind_a_box_that_takes_an_answer() {
+    use metacodes_tui::app::help::HelpDialog;
+    use metacodes_tui::app::model_picker::Picker;
+    use metacodes_tui::app::skills::SkillsDialog;
+    use metacodes_tui::app::viewer::Viewer;
+    type Open = fn(&mut Driver);
+    let boxes: [(&str, bool, Open); 5] = [
+        ("transcript", true, |d| {
+            d.state.viewer = Some(Viewer::build(&[], 90));
+        }),
+        ("help", true, |d| {
+            d.state.help_dialog = Some(HelpDialog::new(0));
+        }),
+        ("models", false, |d| {
+            d.state.picker = Some(Picker::open_with_remembered(
+                None,
+                &std::collections::BTreeMap::new(),
+            ));
+        }),
+        ("skills", false, |d| {
+            d.state.skills_dialog = Some(SkillsDialog::new(None, Vec::new()));
+        }),
+        ("feedback", false, |d| send(d, "/feedback it is slow")),
+    ];
+    for (name, runs, open) in boxes {
+        let mut d = waking(1, &["one"]);
+        d.kernel.share.hold_jobs = false;
+        open(&mut d);
+        assert!(!attach::surface_clear(&d.state), "{name}");
+        wait(&mut d, Duration::from_secs(2));
+        wait(&mut d, Duration::from_secs(2));
+        assert_eq!(d.kernel.inputs.len(), usize::from(runs), "{name}");
+        unharmed(&d);
+    }
+}

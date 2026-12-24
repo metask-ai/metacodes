@@ -1476,7 +1476,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 if !state.share.on {
                     fx.extend(fire_next_wakeup(state));
                 }
-            } else if state.cron_poll && idle && poll_due {
+            } else if state.cron_poll
+                && poll_due
+                && state.pending_cron.is_empty()
+                && may_take_wakeups(state)
+            {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
@@ -2298,6 +2302,10 @@ pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing 
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 
 fn takes_wakeups(state: &UiState) -> bool {
+    may_take_wakeups(state) && !attach::choosing(state)
+}
+
+fn may_take_wakeups(state: &UiState) -> bool {
     !state.is_generating()
         && state.start == load_failure::Start::Settled
         && state.share.accepts_work()
