@@ -174,6 +174,95 @@ pub fn resolveSessionsFrom(inputs: SessionInputs, buf: []u8) Error!ResolvedSessi
     return .{ .path = try copyInto(state.path, buf), .source = .state_root };
 }
 
+pub const SessionsOrigin = enum {
+    flag,
+    env,
+    metask_home,
+    default_shared,
+    state_flag,
+    state_env,
+    state_install,
+    state_home,
+
+    pub fn of(sessions: SessionRootSource, state: Source) SessionsOrigin {
+        return switch (sessions) {
+            .flag => .flag,
+            .env => .env,
+            .metask_home => .metask_home,
+            .default_shared => .default_shared,
+            .state_root => switch (state) {
+                .flag => .state_flag,
+                .env => .state_env,
+                .install => .state_install,
+                .home => .state_home,
+            },
+        };
+    }
+};
+
+pub const SessionsDirectory = struct {
+    path: []const u8,
+    origin: SessionsOrigin,
+
+    pub fn resolveFrom(inputs: SessionInputs, buf: []u8) Error!SessionsDirectory {
+        const sessions = try resolveSessionsFrom(inputs, buf);
+        if (sessions.source != .state_root) return .{ .path = sessions.path, .origin = .of(sessions.source, .home) };
+        var state_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const state = try state_root_namespace.resolveFrom(inputs.state_inputs, &state_buf);
+        return .{ .path = sessions.path, .origin = .of(.state_root, state.source) };
+    }
+};
+
+const state_root_namespace = @This();
+
+pub const Directories = struct {
+    shared: Error!SessionsDirectory,
+    metacodes: Error!SessionsDirectory,
+    legacy_state: ?[]const u8,
+
+    pub const Buffers = struct {
+        shared: [std.fs.max_path_bytes]u8 = undefined,
+        metacodes: [std.fs.max_path_bytes]u8 = undefined,
+        state: [std.fs.max_path_bytes]u8 = undefined,
+    };
+
+    pub fn resolveFrom(inputs: SessionInputs, buffers: *Buffers) Directories {
+        const metacodes = SessionsDirectory.resolveFrom(inputs, &buffers.metacodes);
+        return .{
+            .shared = SessionsDirectory.resolveFrom(.{
+                .metask_home = inputs.metask_home,
+                .state_inputs = .{ .home = inputs.state_inputs.home },
+            }, &buffers.shared),
+            .metacodes = metacodes,
+            .legacy_state = legacy: {
+                const sessions = metacodes catch break :legacy null;
+                const source: SessionRootSource = switch (sessions.origin) {
+                    .default_shared => .default_shared,
+                    .metask_home => .metask_home,
+                    else => break :legacy null,
+                };
+                const state = state_root_namespace.resolveFrom(inputs.state_inputs, &buffers.state) catch break :legacy null;
+                break :legacy legacyStateRootFor(state, .{ .path = sessions.path, .source = source });
+            },
+        };
+    }
+};
+
+pub fn describeDirectories(buffers: *Directories.Buffers) Directories {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return .resolveFrom(.{
+        .env = sessionsEnvValue(),
+        .metask_home = metaskEnvValue(),
+        .state_inputs = .{
+            .env = envValue(),
+            .exe_path = platform.paths.selfExeRealPath(&exe_buf),
+            .home = platform.paths.homeDir(),
+        },
+    }, buffers);
+}
+
 pub fn legacyStateRootFor(state: Resolved, sessions: ResolvedSessionRoot) ?[]const u8 {
     switch (sessions.source) {
         .default_shared => {},
@@ -992,4 +1081,54 @@ test "Windows: unset default sessions root resolves to %USERPROFILE%\\.metask\\s
     }, &buf);
     try std.testing.expectEqualStrings("C:\\isolated", explicit_state.path);
     try std.testing.expectEqual(SessionRootSource.state_root, explicit_state.source);
+}
+
+test "the shared root ignores what only metacodes reads, and each root says where it comes from" {
+    if (is_windows) return error.SkipZigTest;
+    const Case = struct {
+        inputs: SessionInputs,
+        shared: []const u8,
+        shared_origin: SessionsOrigin,
+        metacodes: []const u8,
+        metacodes_origin: SessionsOrigin,
+        legacy: ?[]const u8,
+    };
+    for ([_]Case{
+        .{ .inputs = .{ .state_inputs = .{ .home = "/h" } }, .shared = "/h/.metask/sessions", .shared_origin = .default_shared, .metacodes = "/h/.metask/sessions", .metacodes_origin = .default_shared, .legacy = "/h/.metacodes" },
+        .{ .inputs = .{ .metask_home = "/m", .state_inputs = .{ .home = "/h" } }, .shared = "/m/sessions", .shared_origin = .metask_home, .metacodes = "/m/sessions", .metacodes_origin = .metask_home, .legacy = "/h/.metacodes" },
+        .{ .inputs = .{ .metask_home = "/m", .state_inputs = .{ .env = "/state", .home = "/h" } }, .shared = "/m/sessions", .shared_origin = .metask_home, .metacodes = "/m/sessions", .metacodes_origin = .metask_home, .legacy = null },
+        .{ .inputs = .{ .env = "/own", .state_inputs = .{ .home = "/h" } }, .shared = "/h/.metask/sessions", .shared_origin = .default_shared, .metacodes = "/own", .metacodes_origin = .env, .legacy = null },
+        .{ .inputs = .{ .state_inputs = .{ .env = "/state", .home = "/h" } }, .shared = "/h/.metask/sessions", .shared_origin = .default_shared, .metacodes = "/state", .metacodes_origin = .state_env, .legacy = null },
+    }) |case| {
+        var buffers: Directories.Buffers = .{};
+        const found = Directories.resolveFrom(case.inputs, &buffers);
+        const shared = try found.shared;
+        const metacodes = try found.metacodes;
+        try std.testing.expectEqualStrings(case.shared, shared.path);
+        try std.testing.expectEqual(case.shared_origin, shared.origin);
+        try std.testing.expectEqualStrings(case.metacodes, metacodes.path);
+        try std.testing.expectEqual(case.metacodes_origin, metacodes.origin);
+        if (case.legacy) |legacy| try std.testing.expectEqualStrings(legacy, found.legacy_state.?) else try std.testing.expect(found.legacy_state == null);
+    }
+}
+
+test "an install record names the root only without a home, and one root that cannot be resolved leaves the other alone" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prefix = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "etc/metacodes");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = manifest_relative_path, .data = "{\"schema_version\":\"" ++ manifest_schema ++ "\",\"state_root\":\"state\"}" });
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = try std.fmt.bufPrint(&exe_buf, "{s}/bin/metacodes", .{prefix});
+    var buffers: Directories.Buffers = .{};
+    const installed = Directories.resolveFrom(.{ .state_inputs = .{ .exe_path = exe } }, &buffers);
+    try std.testing.expectError(error.NoStateRoot, installed.shared);
+    try std.testing.expectEqual(SessionsOrigin.state_install, (try installed.metacodes).origin);
+
+    var other: Directories.Buffers = .{};
+    const relative = Directories.resolveFrom(.{ .env = "relative", .state_inputs = .{ .home = "/h" } }, &other);
+    try std.testing.expectError(error.StateRootNotAbsolute, relative.metacodes);
+    try std.testing.expectEqualStrings("/h/.metask/sessions", (try relative.shared).path);
 }

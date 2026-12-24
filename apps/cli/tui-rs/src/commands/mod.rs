@@ -16,6 +16,7 @@ pub mod memory;
 mod mode;
 pub mod model;
 mod permissions;
+mod release;
 mod resume;
 mod retry;
 mod skills_cmd;
@@ -100,6 +101,7 @@ pub const REGISTRY: &[Command] = &[
     mode::COMMAND,
     model::COMMAND,
     permissions::COMMAND,
+    release::COMMAND,
     resume::COMMAND,
     retry::COMMAND,
     macros::REVIEW,

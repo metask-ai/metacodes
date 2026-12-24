@@ -191,10 +191,10 @@ pub fn arm_mode_only() {
     install();
 }
 
-pub fn arm(mouse: bool, kitty: bool, title: bool) {
+pub fn arm(mouse: bool, kitty: bool, title: bool, focus: bool) {
     own_keys(Keys::Screen, "arm");
     ARMED.store(false, Ordering::Release);
-    let bytes = super::undo::rescue_bytes(mouse, kitty, title);
+    let bytes = super::undo::rescue_bytes(mouse, kitty, title, focus);
     let len = bytes.len().min(CAPACITY);
     unsafe {
         let slot = &mut *BYTES.0.get();
@@ -381,6 +381,11 @@ mod tests {
     use super::*;
 
     const SHELL_INPUT: CONSOLE_MODE = 0x01f7;
+
+    #[test]
+    fn the_exit_wait_ends_before_the_system_ends_a_closed_console() {
+        assert!(crate::app::attach::CLOSED_WINDOW_WAIT < CLOSE_GRACE);
+    }
 
     #[test]
     fn a_console_that_took_ctrl_c_as_a_signal_goes_back_to_raw_and_gets_the_key_back() {

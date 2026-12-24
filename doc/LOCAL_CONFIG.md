@@ -179,7 +179,7 @@ Keep it, even though it doubles the space the sessions take: 0.18.2 and
 earlier read saved sessions only from there, so it is what you resume from if
 you go back to an older release. Removing it by hand is not recommended.
 
-`metacodes doctor` shows the state root and the file. `metacodes install` and
+`metacodes doctor` shows the state root, the sessions directory and the file. `metacodes install` and
 `metacodes update` write a template, `.env.example`, beside it, with one line
 for every built-in provider; they rewrite the template on every install and
 upgrade and never create or change `.env`.

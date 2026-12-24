@@ -196,6 +196,7 @@ fn describe(err: anyerror) []const u8 {
         error.SessionTooLarge, error.SessionFileTooLarge => "the attached session is larger than metacodes can load (128 MiB)",
         error.FileNotReadable => "the attached session could not be read after extraction",
         error.WriteFailed => "the restored session could not be saved under the state root",
+        error.NoSpace => "there is not enough disk space to restore the session; nothing was restored",
         error.UnsafeBundleEntry => "the bundle has an entry other than report.json and files/<name>; nothing was extracted",
         error.FileNotFound => "the report or one of its files was not found",
         else => @errorName(err),

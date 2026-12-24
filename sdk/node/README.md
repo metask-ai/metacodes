@@ -185,8 +185,8 @@ addon under `prebuilds/<platform>-<arch>/` and the matching native SDK under
 `bundle/`. Its [npm entry point](https://github.com/metask-ai/metacodes/blob/main/sdk/npm/agentcore/README.md) exposes the same
 Node API and a `resolve()` helper for native builds.
 
-In the standalone Node archive, `prebuilds/<platform>-<arch>/` holds the addon,
-AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
+In a package built with `scripts/build.js`, `prebuilds/<platform>-<arch>/` holds
+the addon, AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
 another is on `PATH`, unless `RG_BIN` names a different one. The library is otherwise looked up through the
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,
 and the SDK of a metacodes install under `~/.local/opt/metacodes` or

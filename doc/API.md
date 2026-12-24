@@ -95,7 +95,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 37 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 38 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -153,15 +153,23 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 37 extends `TranscriptApiV1` (80 bytes) with
-`rename_session`, `set_archived`, and `migrate_sessions`, extends
-`SessionControlApiV1` (184 bytes) with `rename_session` for active sessions,
-extends `SessionCreateConfigV1` (88 bytes) with `auto_title_code`
+AgentCore ABI revision 38 lets applications on one computer share saved
+sessions: `transcript->session_occupancy` tells who has a session,
+`transcript->request_handoff` and `session_control->handoff` pass it on while
+its holder is idle, `sync_gate_code` keeps a Session from changing a
+conversation its Host has not shown yet, and `runtime->describe_directories`
+names the shared sessions root before a Runtime exists
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#sharing-saved-sessions-between-applications)).
+
+Revision 37 had extended `TranscriptApiV1` with
+`rename_session`, `set_archived`, and `migrate_sessions`,
+`SessionControlApiV1` with `rename_session` for active sessions, and
+`SessionCreateConfigV1` (88 bytes) with `auto_title_code`
 (`DEFAULT = 0` off when the Host does not opt in, `ON = 1` opt in subject to
 `config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost
-provider matrix, `OFF = 2` off) and `reserved1`, adds the
-`session_title_updated` observation event delivered via `poll_events` or Run
-(never from a background thread while idle), and supports background auto-title
+provider matrix, `OFF = 2` off). It added the
+`session_title_updated` observation event, delivered via `poll_events` or Run
+(never from a background thread while idle), and background auto-title
 for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_sessions` and
 `resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
 `custom_title`, `title_source`, `creator_product`, `created_at_ms`,
@@ -171,7 +179,7 @@ UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
 shift by 1 hour in `display_label`).
 
-AgentCore ABI revision 37 carries `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 38 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -188,7 +196,7 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 38 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
 `_TASK_VERIFICATION`; `_ALL` sets every
@@ -484,7 +492,7 @@ that (a `/model` queued during the reply, or a Host's `set_route` right after
 the Run) does not change them, so one provider's key is never sent to another
 provider's endpoint.
 
-Host opt-in and configuration precedence: in AgentCore ABI revision 37,
+Host opt-in and configuration precedence: since AgentCore's revision 37,
 `SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
 background auto-title off until a Host explicitly opts in with `ON` (1)
 (`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
@@ -1353,7 +1361,7 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` with or without a filter (`metacodes-tui` opens its session picker, prefilled with the filter; a session chosen there during a reply loads once the reply ends), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/release` (refused with the reason), `/resume` with or without a filter (`metacodes-tui` opens its session picker, prefilled with the filter; a session chosen there during a reply loads once the reply ends), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
   | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
@@ -1465,9 +1473,75 @@ highlighted session; a filter with a single match still waits for `Enter`.
 `Ctrl+R` renames the highlighted session in place: the new name is checked as
 it is typed (at most 256 bytes, no control characters), renaming the open
 session while a reply or compact runs says `Cannot rename active session while
-a run or compact is in progress.`, and a session open in another process or
-written in a newer transcript format gets its own one-line hint. A session in a
-newer format is marked `[v<N> read-only]` and `Enter` only says to upgrade.
+a run or compact is in progress.`, a session another application has open says
+`In use in <app>. Continue here first.`, and one written in a newer transcript
+format gets its own one-line hint. A session in a newer format is marked
+`[v<N> read-only]` and `Enter` only says to upgrade.
+
+A saved session can be open in several terminals and applications of one
+computer, and only one of them can change it at a time. In `metacodes-tui`:
+
+- The picker marks a session another one has open, `● running in <app>` or
+  `○ open in <app>` (`another MetaCodes window` for a second terminal,
+  `○ open elsewhere` when the holder does not say who it is), and
+  `○ handing over` while it changes hands. The marks are refreshed every 5 s.
+- Choosing such a session, or naming it with `--resume` in a terminal, opens it
+  read-only: the history follows what the other side saves, about 2 s behind
+  (10 s while the terminal reports that it has lost the focus), and a card with
+  the reason takes the place of the prompt. The tab title starts with
+  `[read-only] `. A reply appears once it has ended, not while it is written.
+- `c` continues the session here while the other side is idle; that side then
+  becomes read-only, keeps its draft and can take the session back the same
+  way. It cannot be taken while the other side runs, compacts, waits for an
+  answer, has background tasks or queued messages. A loop there is stopped only
+  after a second confirmation. When the other side does not answer within 10 s
+  the request is withdrawn; nothing is ever taken by force.
+- `f` opens a copy as a new session and shows how many files are copied. When
+  saved images or tool outputs are missing or could not be copied, the card says
+  how many before the copy is opened: `Enter` opens it anyway, `r` copies again (when a
+  file could not be read) and replaces the first copy only once the new one
+  exists, and `Esc` deletes it, unless it has been opened or changed since; then
+  the card says that it is still in the session list. `r` checks again, `Esc` leaves for a new
+  session, and `/` takes the commands that change nothing: `/resume`, `/clear`,
+  `/exit`, `/help`, `/status`, `/transcript`, `/model` (to look) and
+  `/terminal-setup`.
+- `Esc` also leaves a session that is still being opened or copied: the current
+  session stays, a message that was waiting for it goes back to the prompt, and
+  a session named with `--resume` gives way to a new one.
+- When the other side closes the session or ends, the prompt comes back with
+  the draft. The session is taken again only when a message is sent. What the
+  other side wrote is shown first: a message sent at the very moment new content
+  arrived goes back to the prompt instead of being sent.
+- `/release` lets go of the open session without leaving, for an application
+  that cannot ask for it (versions up to 0.18.2). It is refused while a reply
+  runs, background tasks remain or messages are queued, and when the goal could
+  not be saved.
+- A session with an active goal that may have been continued elsewhere, also
+  after a crash here, comes back with the goal paused; `/goal resume` continues
+  it. A `/goal run` loop ends when the
+  session is handed over and is not started again.
+- Leaving waits up to 5 s for the session to be saved; another Ctrl+C leaves at
+  once. When the terminal is closed or the process is told to end while a reply
+  runs, the reply is stopped and saved first, for up to 60 s. A terminal that
+  closes may say so twice; the second time changes nothing. SIGTERM makes a
+  process that is already leaving end at once. Only when the first of them was a
+  SIGHUP does a SIGTERM within 200 ms after it count as the same closing and
+  change nothing. Windows ends a
+  process soon after its console window is closed, so there it is 3 s. When the
+  time runs out, background commands are told to stop and stderr says `Warning:
+  this turn may not have been saved in the session.` On macOS and Linux a
+  process told to end is gone after 75 s.
+- When the last turn or the goal could not be saved it prints
+  `Warning: the last turn could not be saved to the shared session folder.` or
+  `Warning: the goal could not be saved: <reason>.` and exits as usual.
+
+Without a full-screen terminal and with `-p`, a session that is in use is not
+opened and not asked for: the command ends with a non-zero exit code and names
+who has it. `metacodes --resume` says `session is in use in <app> (pid <n>);
+close it there, or run interactively to continue here`; `-p --resume` says
+`session is in use in <product> (pid <n>); session is already open in another
+process` and how to go on, with the product as the holder gives it.
+
 The terminal tab title follows the open session as `<title> · metacodes`
 (`✳ ` while a reply runs, `● ` while it waits for you): it shows the generated
 title a few seconds after the first normal reply of a new session (and of a
@@ -1516,9 +1590,10 @@ migration completes, `<sessions root>/.migration-state` records it and later
 starts only check whether `<state root>/projects` changed. Rename and archive
 never mutate legacy source originals: a legacy-only session is moved into
 `<sessions root>` first and the moved copy changes. Deleting a session removes the shared
-copy and the legacy original, and when the legacy original cannot be removed a
-marker under `<sessions root>/.deleted-sessions/` keeps it out of listing,
-resume and migration. Product configuration, credentials, MCP settings,
+copy and the legacy original, and leaves a marker with the session's id and the
+time under `<sessions root>/.deleted-sessions/`, which keeps an original that
+stays, here or in the state root of another application sharing the sessions
+root, out of listing, resume and migration. Product configuration, credentials, MCP settings,
 `models.toml`, TinyKG, and memdir stay under `<state root>`.
 
 Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
@@ -2387,7 +2462,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 37 does not carry them.
+AgentCore revision 38 does not carry them.
 
 ### Permission modes at startup
 
@@ -3348,7 +3423,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 37,
+table tails with fallback to the original profile. Both require ABI revision 38,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.

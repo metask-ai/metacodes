@@ -379,6 +379,8 @@ pub struct SavedPage {
     #[serde(default)]
     pub next_offset: Option<usize>,
     #[serde(default)]
+    pub content_id: Option<super::share::ContentId>,
+    #[serde(default)]
     pub messages: Vec<SavedMessage>,
 }
 
