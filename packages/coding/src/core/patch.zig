@@ -173,20 +173,15 @@ pub const Patch = struct {
     }
 };
 
-pub const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
+const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
 
 /// 计算 old→new 的 diff。调用方负责 `patch.deinit(allocator)`。
 pub fn compute(allocator: std.mem.Allocator, old_text: []const u8, new_text: []const u8) !Patch {
     return (try computeTrimmed(allocator, old_text, new_text, MAX_DIFF_CELLS, .coarse)).?;
 }
 
-/// `compute` for inputs whose size the caller does not control. The LCS table
-/// is O(n·m) cells, so a one-line change in a 3 000-line file costs 9 M cells
-/// (72 MiB) there. Here the common leading and trailing lines are matched
-/// directly and only the differing middle builds a table; null means that
-/// middle alone would still exceed `max_cells`. The result has the same shape
-/// and line numbering as `compute`'s; where several minimal diffs exist it may
-/// pick a different one.
+/// `compute` with the caller's own table bound: null where the differing
+/// middle alone would exceed `max_cells`, instead of `compute`'s coarse diff.
 pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_text: []const u8, max_cells: usize) !?Patch {
     return computeTrimmed(allocator, old_text, new_text, max_cells, .refuse);
 }
@@ -350,7 +345,19 @@ test "computeBounded diffs a one-line change in a large file inside a small tabl
     );
 }
 
-test "computeBounded agrees with compute on small inputs and refuses an oversized middle" {
+fn wholeTableGitDiff(a: std.mem.Allocator, old_text: []const u8, new_text: []const u8) ![]u8 {
+    const old_lines = try splitLines(a, old_text);
+    defer a.free(old_lines);
+    const new_lines = try splitLines(a, new_text);
+    defer a.free(new_lines);
+    const ops = try diffLines(a, old_lines, new_lines);
+    defer a.free(ops);
+    const hunks = try buildHunks(a, ops);
+    defer a.free(hunks);
+    return toGitDiff(a, "f", hunks);
+}
+
+test "compute and computeBounded agree with the whole-file table on small inputs; computeBounded refuses an oversized middle" {
     const a = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "a\nb\nc\n", "a\nB\nc\n" },
@@ -358,18 +365,25 @@ test "computeBounded agrees with compute on small inputs and refuses an oversize
         .{ "", "x\ny\n" },
         .{ "x\ny\n", "" },
         .{ "same\n", "same\n" },
+        .{ "a\nb\nc\nd\ne\n", "a\nc\nd\nX\ne\n" },
     };
     for (cases) |case| {
+        const want = try wholeTableGitDiff(a, case[0], case[1]);
+        defer a.free(want);
         var full = try compute(a, case[0], case[1]);
         defer full.deinit(a);
+        const got_full = try toGitDiff(a, "f", full.hunks);
+        defer a.free(got_full);
+        try std.testing.expectEqualStrings(want, got_full);
         var bounded = (try computeBounded(a, case[0], case[1], 1 << 20)) orelse return error.TestUnexpectedResult;
         defer bounded.deinit(a);
-        const want = try toGitDiff(a, "f", full.hunks);
-        defer a.free(want);
         const got = try toGitDiff(a, "f", bounded.hunks);
         defer a.free(got);
         try std.testing.expectEqualStrings(want, got);
     }
+    const reference = try wholeTableGitDiff(a, "a\nb\nc\nd\ne\n", "a\nc\nd\nX\ne\n");
+    defer a.free(reference);
+    try std.testing.expectEqualStrings("--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n a\n-b\n c\n d\n+X\n e\n", reference);
     // Every line differs: trimming cannot help, so the bound decides.
     try std.testing.expect((try computeBounded(a, "a\nb\nc\n", "x\ny\nz\n", 15)) == null);
     var fits = (try computeBounded(a, "a\nb\nc\n", "x\ny\nz\n", 16)) orelse return error.TestUnexpectedResult;

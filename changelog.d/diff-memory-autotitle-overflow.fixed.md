@@ -5,4 +5,5 @@
   unchanged.
 - A model name with ten or more digits in a row, such as
   `claude-opus-4-20261224001`, no longer crashes session auto-titling or a
-  Bedrock request; it is treated as an unknown Claude version.
+  Bedrock request. Auto-titling treats the name as an unknown Claude version;
+  a Bedrock request reads such a digit run as no version number.
