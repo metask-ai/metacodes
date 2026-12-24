@@ -16,6 +16,7 @@ const AgentDef = @import("def.zig").AgentDef;
 const SkillSet = @import("../skills/skill.zig").SkillSet;
 const render_mod = @import("../skills/render.zig");
 const log = @import("metacodes-base").util.log;
+const GitConfinement = @import("../sandbox/git_confinement.zig").GitConfinement;
 
 pub const ContextOptions = struct {
     env: @import("../core/child_environment.zig").ChildEnvironment = .{},
@@ -174,14 +175,12 @@ fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 /// 跑 `git status --porcelain` 拿当前快照,带 5s 超时。失败/非 git repo 静默。
 fn injectGitStatus(allocator: std.mem.Allocator, out: *std.Io.Writer.Allocating, opts: ContextOptions) !void {
     if (opts.project_dir.len == 0) return;
-    // 走 /usr/bin/env 让 git 跟随 PATH(Windows 后端在 buildWindowsCmdline 剥掉 env 前缀,
-    // 由 CreateProcessW 原生 PATH 搜索接管——平台差异收敛在 platform/process,这里保持统一形态)。
-    const cwd_z = try allocator.dupeZ(u8, opts.project_dir);
-    defer allocator.free(cwd_z);
-    const argv_full = [_]?[*:0]const u8{ "/usr/bin/env", "git", "-C", cwd_z.ptr, "status", "--porcelain", null };
-
-    const status_out = @import("metacodes-base").util.spawn.captureStdout(argv_full[0..], allocator, opts.abort, 5_000, 0) catch return;
-    defer allocator.free(status_out);
+    const confinement: GitConfinement = .{ .sandbox = opts.env.sandbox, .home_dir = opts.env.home_dir };
+    const status = confinement.walk(allocator, opts.project_dir, &.{ "status", "--porcelain" }, .whole_repository, .{ .timeout_ms = 5_000, .max_bytes = std.math.maxInt(usize) }, opts.abort) catch return;
+    defer allocator.free(status.stderr);
+    defer allocator.free(status.stdout);
+    if (status.exit_code != 0) return;
+    const status_out = status.stdout;
 
     try out.writer.writeAll("\n\n# Git status (parent session snapshot)\n\n");
     if (status_out.len == 0) {

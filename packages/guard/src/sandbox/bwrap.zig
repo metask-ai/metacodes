@@ -185,6 +185,7 @@ pub const Request = struct {
     /// `$TMPDIR` of the caller; null = unset.
     tmpdir: ?[]const u8 = null,
     temp_writes: @import("config.zig").SandboxSettings.TempWrites = .system,
+    write_scope: @import("config.zig").WriteScope = .workspace,
 };
 
 /// Linux temp roots every sandboxed command may write, as Seatbelt allows
@@ -219,23 +220,28 @@ pub fn buildArgv(
     try push(alloc, &argv, &.{ bwrap_path, "--seccomp", "9", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc" });
 
     // Write roots, physical and deduplicated.
-    try addWritable(alloc, &writable, req, req.cwd);
-    for (req.additional_dirs) |d| try addWritable(alloc, &writable, req, d);
-    if (req.main_git_dir) |g| try addWritable(alloc, &writable, req, g);
-    switch (req.temp_writes) {
-        .system => {
-            if (req.tmpdir) |t| try addWritable(alloc, &writable, req, t);
-            for (temp_roots) |t| try addWritable(alloc, &writable, req, t);
+    switch (req.write_scope) {
+        .workspace => {
+            try addWritable(alloc, &writable, req, req.cwd);
+            for (req.additional_dirs) |d| try addWritable(alloc, &writable, req, d);
+            if (req.main_git_dir) |g| try addWritable(alloc, &writable, req, g);
+            switch (req.temp_writes) {
+                .system => {
+                    if (req.tmpdir) |t| try addWritable(alloc, &writable, req, t);
+                    for (temp_roots) |t| try addWritable(alloc, &writable, req, t);
+                },
+                .isolated => |dir| if (dir) |path| try addWritable(alloc, &writable, req, path),
+            }
+            for (req.allow_write) |p| try addWritable(alloc, &writable, req, p);
         },
-        .isolated => |dir| if (dir) |path| try addWritable(alloc, &writable, req, path),
+        .only => |dirs| for (dirs) |dir| try addWritable(alloc, &writable, req, dir),
     }
-    for (req.allow_write) |p| try addWritable(alloc, &writable, req, p);
     for (writable.items) |p| try push(alloc, &argv, &.{ "--bind", p, p });
 
     // denyWrite over the write roots. A path that does not exist yet cannot
     // be bound; if it lies in a write root, its nearest existing ancestor is
     // made read-only instead (Seatbelt refuses the create; so must we).
-    for (req.deny_write) |raw| {
+    if (req.write_scope == .workspace) for (req.deny_write) |raw| {
         const expanded = try expand(alloc, raw, req);
         defer alloc.free(expanded);
         if (try physical(alloc, expanded)) |p| {
@@ -248,7 +254,7 @@ pub fn buildArgv(
         if (!withinAny(writable.items, ancestor)) continue; // already read-only
         log.warn("sandbox", "denyWrite {s} does not exist; {s} is read-only for this command instead", .{ raw, ancestor });
         try push(alloc, &argv, &.{ "--ro-bind", ancestor, ancestor });
-    }
+    };
 
     // denyRead last, so nothing bound above shows through. A path that does
     // not exist has nothing to read.

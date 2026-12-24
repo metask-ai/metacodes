@@ -1836,7 +1836,7 @@ fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.I
             var text: std.Io.Writer.Allocating = .init(arena);
             try writeDoctorOutput(&text.writer, captured);
             if (verdict == .wrong_root) try writeWrongRoot(&text.writer, verdict.wrong_root, outcome.state_root);
-            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = report, .data = text.written() }) catch {
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = report, .data = text.written(), .flags = .{ .exclusive = true } }) catch {
                 try log.writeAll(text.written());
                 return error.SelfCheckFailed;
             };

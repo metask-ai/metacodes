@@ -33,6 +33,8 @@ const pfs = @import("platform").fs;
 const common = @import("metacodes-guard").tools.common;
 const log = @import("metacodes-base").util.log;
 const shell_mod = @import("metacodes-guard").core.shell;
+const filesystem = @import("../sandbox/filesystem.zig");
+const ToolContext = @import("../tools/context.zig").ToolContext;
 
 pub const RenderOptions = struct {
     arguments: []const []const u8 = &.{},
@@ -296,8 +298,7 @@ fn readFileRef(allocator: std.mem.Allocator, raw: []const u8, opts: RenderOption
     }
 
     // 3) 读文件(libc,裁剪版 std),带 size cap。
-    const fd = pfs.open(real.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return null;
+    const fd = openFileRef(allocator, real, opts) orelse return null;
     defer _ = pfs.close(fd);
 
     var buf = std.ArrayList(u8).empty;
@@ -315,6 +316,18 @@ fn readFileRef(allocator: std.mem.Allocator, raw: []const u8, opts: RenderOption
         try buf.appendSlice(allocator, chunk[0..un]);
     }
     return try buf.toOwnedSlice(allocator);
+}
+
+fn openFileRef(allocator: std.mem.Allocator, real: []const u8, opts: RenderOptions) ?pfs.Fd {
+    var ctx = ToolContext.simple(allocator);
+    ctx.sandbox = opts.sandbox;
+    ctx.cwd_abs = opts.cwd_abs;
+    ctx.home_dir = opts.home_dir;
+    ctx.additional_dirs = opts.additional_dirs;
+    return filesystem.open(&ctx, real, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
+        log.warn("skill.fileref", "@{s} not included: {s}", .{ real, @errorName(err) });
+        return null;
+    };
 }
 
 /// real 是否在 boundary 目录之内。boundary 先 realpath 归一化(macOS /tmp→/private/tmp

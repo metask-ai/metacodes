@@ -1695,6 +1695,17 @@ helper is an implementation dependency; its private fd-passing protocol adds
 no ABI table, struct field or negotiated capability. Windows currently cannot
 admit a sandboxed shell Session. See [sandbox execution](SANDBOX_DESIGN.md).
 
+A tool call the sandbox refuses does not fail the Run. The model gets a tool
+result `{"error":{"code","category","detail","recoverable"}}`, and the Host
+reads the same text in the tool's events. `detail` is written for the user and
+the model; show it as it is and do not match on its words.
+
+| When | `code` | `recoverable` | What the Host does |
+| :- | :- | :- | :- |
+| `CodeMap` or `FindSymbol` is called: language servers run outside the sandbox | `capability_unsupported` | `false` | Nothing. Do not select them for a sandboxed Session |
+| `ApplyPatch` cannot read, write or remove one of its files | `other` | `true` | Nothing. `detail` names the file; when the patch had started, it also lists the files already changed |
+| The executor or `metacodes-fs-helper` cannot be started for a call | `other` | `true` | Check that the helper is where the bundle puts it. No call falls back to running outside the sandbox |
+
 ### Provider protocol selection
 
 `SessionHostConfigV1` defines one provider connection as
@@ -5584,7 +5595,8 @@ patch), `NotebookEdit` (replaces, inserts or deletes a Jupyter cell) and
 `Monitor` (starts a command in the background; it is a `shell` entry of the
 `jobs` table, and with `PREVIEW_MONITOR_EVENTS` its output lines reach the
 model as they arrive). Their relative paths resolve against the workspace
-root and they write under the Session's sandbox, as `Write` and `Edit` do.
+root and they write under the Session's sandbox, as `Write` and `Edit` do;
+`ApplyPatch` reads and removes files under it as well.
 `ApplyPatch` asks for each file it writes as a `Write` would: the Session's
 rules and the Host's `on_ui_request` see `Write` with the file's path, even
 when the Session does not offer `Write` itself.
@@ -5593,7 +5605,9 @@ when the Session does not offer `Write` itself.
 Session that selects either starts its own language-server service in the
 workspace root, as the CLI starts one for its process, and stops it when the
 Session is destroyed. For a file type with no language server installed the
-tools say that no server is registered for it.
+tools say that no server is registered for it. Language servers run outside
+the sandbox, so in a Session with a sandboxed shell both tools return the
+error code `capability_unsupported`.
 A Runtime that names none of these five tools is unchanged, its requests
 carry the same bytes.
 
@@ -5602,7 +5616,9 @@ Session's working root, permission cwd and subsequent environment prompts,
 without changing the process cwd or another Session. Relative file operations
 and Bash use the current working root, including calls later in the same batch.
 The stack persists across Runs; `keep` and `remove` both restore the previous
-root, and `remove` reports whether Git removed the worktree. The CLI keeps its
+root, and `remove` reports whether Git removed the worktree. In a Session with
+a sandboxed shell, Git creates and removes the worktree inside the sandbox and
+runs none of the repository's hooks or filters. The CLI keeps its
 process-cwd behavior.
 
 The registry coverage test in `abi_cli_parity_test.zig` enumerates every

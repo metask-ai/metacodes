@@ -1,5 +1,5 @@
 //! Native filesystem executor. The agent stays outside the OS sandbox; each
-//! open (and Write's mkdir -p) runs in a tiny confined process. SCM_RIGHTS
+//! open (and Write's mkdir -p) and each ApplyPatch removal runs in a tiny confined process. SCM_RIGHTS
 //! transfers that exact open file description back for existing fd-based
 //! read_state, exact recovery, mutation observations, and rendering.
 const std = @import("std");
@@ -9,6 +9,7 @@ const pfs = platform.fs;
 const log = @import("metacodes-base").util.log;
 const exec = @import("metacodes-guard").sandbox.exec;
 const protocol = @import("metacodes-guard").sandbox.filesystem_helper;
+const WriteScope = @import("metacodes-guard").sandbox.config.WriteScope;
 const rule_spec = @import("metacodes-guard").permission.rule_spec;
 const decision = @import("metacodes-guard").permission.decision;
 const settings_mod = @import("metacodes-guard").permission.settings;
@@ -28,17 +29,28 @@ pub fn enabled(ctx: *const ToolContext) bool {
 /// Filesystem tools have no excluded-command or unsandboxed escape hatch.
 /// An explicitly enabled sandbox must produce a wrapper on every platform.
 pub fn wrap(ctx: *const ToolContext, command: []const u8) !exec.WrappedCommand {
+    return wrapWithin(ctx, command, .workspace);
+}
+
+fn wrapWithin(ctx: *const ToolContext, command: []const u8, scope: WriteScope) !exec.WrappedCommand {
     var strict = (ctx.sandbox orelse return error.SandboxUnavailable).*;
     strict.fail_if_unavailable = true;
     strict.excluded_commands = &.{};
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
-    return switch (try exec.wrapCommand(ctx.allocator, command, .{
+    const result = exec.wrapCommand(ctx.allocator, command, .{
         .cwd = cwd,
         .home = ctx.home_dir,
         .sandbox = &strict,
         .additional_dirs = ctx.additional_dirs,
-    })) {
+        .write_scope = scope,
+    }) catch |err| {
+        var why_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer why_arena.deinit();
+        if (exec.describeFailure(why_arena.allocator(), &strict, err)) |why| common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{why});
+        return err;
+    };
+    return switch (result) {
         .wrapped => |wrapped| wrapped,
         .unavailable, .passthrough => error.SandboxUnavailable,
     };
@@ -48,6 +60,10 @@ pub fn wrap(ctx: *const ToolContext, command: []const u8) !exec.WrappedCommand {
 /// interface. Every argument is quoted independently, including executable
 /// paths; request paths and flags travel over IPC, never in shell source.
 pub fn wrapArgv(ctx: *const ToolContext, argv: []const ?[*:0]const u8) !?SearchCommand {
+    return wrapArgvWithin(ctx, argv, .workspace);
+}
+
+pub fn wrapArgvWithin(ctx: *const ToolContext, argv: []const ?[*:0]const u8, scope: WriteScope) !?SearchCommand {
     if (!enabled(ctx)) return null;
     var command: std.ArrayList(u8) = .empty;
     defer command.deinit(ctx.allocator);
@@ -69,7 +85,7 @@ pub fn wrapArgv(ctx: *const ToolContext, argv: []const ?[*:0]const u8) !?SearchC
         try command.append(ctx.allocator, ' ');
         try command.appendSlice(ctx.allocator, quoted);
     }
-    var wrapped = try wrap(ctx, command.items);
+    var wrapped = try wrapWithin(ctx, command.items, scope);
     errdefer wrapped.deinit();
     const result = try ctx.allocator.alloc(?[*:0]const u8, wrapped.argv.len + 1);
     @memset(result, null);
@@ -79,6 +95,37 @@ pub fn wrapArgv(ctx: *const ToolContext, argv: []const ?[*:0]const u8) !?SearchC
     }
     for (wrapped.argv, 0..) |arg, i| result[i] = (try ctx.allocator.dupeZ(u8, arg)).ptr;
     return .{ .wrapped = wrapped, .argv = result, .allocator = ctx.allocator };
+}
+
+pub fn repositoryPrograms(ctx: *const ToolContext) error{OutOfMemory}!@import("metacodes-base").util.controller_git.RepositoryPrograms {
+    if (!enabled(ctx)) return .configured;
+    try exec.noteWritable(ctx.sandbox.?, ctx.cwd_abs, ctx.home_dir, ctx.additional_dirs);
+    return .disabled;
+}
+
+pub fn wrapGit(ctx: *const ToolContext, repo: []const u8, writable: []const []const u8, argv: []const ?[*:0]const u8) !?SearchCommand {
+    if (!enabled(ctx)) return null;
+    const allocator = ctx.allocator;
+    const git_dir = exec.repositoryGitDir(allocator, repo);
+    defer if (git_dir) |dir| allocator.free(dir);
+    const own: []const []const u8 = if (git_dir) |*dir| dir[0..1] else &.{};
+    const dirs = try std.mem.concat(allocator, []const u8, &.{ ctx.additional_dirs, writable, own });
+    defer allocator.free(dirs);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var settings = ctx.sandbox.?.*;
+    const hidden = try arena.alloc([]const u8, settings.deny_read.len);
+    for (hidden, settings.deny_read) |*slot, path| {
+        const from_home = std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/");
+        slot.* = if (from_home or std.fs.path.isAbsolute(path) or ctx.cwd_abs.len == 0) path else try std.fs.path.resolve(arena, &.{ ctx.cwd_abs, path });
+    }
+    settings.deny_read = hidden;
+    var scoped = ctx.*;
+    scoped.sandbox = &settings;
+    scoped.cwd_abs = repo;
+    scoped.additional_dirs = dirs;
+    return wrapArgv(&scoped, argv);
 }
 
 pub const SearchCommand = struct {
@@ -300,6 +347,10 @@ pub fn deleteBound(ctx: *const ToolContext, path: []const u8) anyerror!void {
     defer if (now) |physical| allocator.free(physical);
     try expectBound(ctx, path, absolute, false, now);
     const physical = now orelse return refuse(ctx, "deleting '{s}' refused: the file system reports no path for its directory.", path);
+    if (enabled(ctx)) {
+        _ = try request(ctx, physical, .unlink);
+        return;
+    }
     const z = try allocator.dupeZ(u8, physical);
     defer allocator.free(z);
     try pfs.unlinkPath(z.ptr);
@@ -381,6 +432,11 @@ pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uin
         if (mkdir_parents) try @import("metacodes-base").util.fs.mkdirParentsOf(absolute);
         return pfs.openZ(absolute, flags, mode);
     }
+    const fd = try request(ctx, path, .{ .open = .{ .flags = flags, .mode = mode, .mkdir_parents = mkdir_parents } });
+    return fd orelse error.SandboxHelperProtocol;
+}
+
+fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd {
     if (comptime !protocol.supported) return error.SandboxUnavailable;
     const allocator = ctx.allocator;
     const helper = try helperPath(allocator);
@@ -479,13 +535,13 @@ pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uin
         var status: c_int = 0;
         while (std.c.waitpid(pid, &status, 0) < 0 and pfs.lastErrnoIs(.INTR)) {}
     }
-    try protocol.sendRequest(pair[0], .{ .path = absolute, .flags = flags, .mode = mode, .mkdir_parents = mkdir_parents });
+    try protocol.sendRequest(pair[0], .{ .path = absolute, .operation = operation });
     // Darwin has no MSG_CMSG_CLOEXEC. Serialize receive+fcntl against every
     // production fork so an authorized descriptor cannot leak to another tool.
     try protocol.wait(pair[0], std.c.POLL.IN);
     platform.process.forkSerialLock();
     defer platform.process.forkSerialUnlock();
-    return protocol.receiveResponse(pair[0]);
+    return protocol.receiveResponse(pair[0], operation);
 }
 
 // Darwin has no closefrom. POSIX_SPAWN_CLOEXEC_DEFAULT closes unmentioned

@@ -428,6 +428,7 @@ const PlannedWrite = struct {
     /// phase 2 落盘时算出的本文件 gitDiff(arena owned)。同时喂稳定文件修改契约与结果 JSON,
     /// 避免同一份 LCS 算两遍。delete 无 diff。
     diff: ?[]const u8 = null,
+    written: bool = false,
 };
 
 fn setDetail(ctx: *const ToolContext, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
@@ -468,7 +469,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .add_file => |af| {
                 const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                 // Add File 撞已存在文件 → 报错(不静默 TRUNC 覆盖,那会把 diff 画成"新建"却毁掉旧文件)。
-                if (statResolved(ctx, arena, abs) != null) {
+                if (targetExists(ctx, abs) catch |err| return refuseTarget(ctx, "add", af.path, err)) {
                     setDetail(ctx, allocator, "apply_patch: cannot add '{s}' (already exists)", .{af.path});
                     return error.AddFileExists;
                 }
@@ -476,18 +477,12 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .delete_file => |df| {
                 const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const old = readFileArena(ctx, arena, abs) catch {
-                    setDetail(ctx, allocator, "apply_patch: cannot delete '{s}' (not found)", .{df.path});
-                    return error.FileNotFound;
-                };
+                const old = readFileArena(ctx, arena, abs) catch |err| return refuseTarget(ctx, "delete", df.path, err);
                 try plans.append(arena, .{ .path = abs, .old_content = old, .new_content = "", .kind = .delete });
             },
             .update_file => |uf| {
                 const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const original = readFileArena(ctx, arena, abs) catch {
-                    setDetail(ctx, allocator, "apply_patch: cannot update '{s}' (not found)", .{uf.path});
-                    return error.FileNotFound;
-                };
+                const original = readFileArena(ctx, arena, abs) catch |err| return refuseTarget(ctx, "update", uf.path, err);
                 var detail: ?[]const u8 = null;
                 const new_content = deriveNewContents(arena, original, uf.chunks.items, uf.path, &detail) catch |err| {
                     if (detail) |d| setDetail(ctx, allocator, "{s}", .{d});
@@ -574,6 +569,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         } else |err| {
             publishPlanChange(ctx, arena, pl, if (pl.kind == .delete) .failed else .partial);
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
+            describeStop(ctx, arena, plans.items, plan_index, err);
             return err;
         }
     }
@@ -700,11 +696,12 @@ fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
         .delete => try deleteFile(ctx, pl.path),
         .add, .update, .move => {
             try writeFileMkParents(ctx, pl.new_content, pl.path);
+            pl.written = true;
             // Move = 写新 + 删旧。删旧失败**不吞**——否则源和目标同时存在(内容重复)却报成功。
             if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, from);
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
             if (ctx.read_state) |rs| {
-                if (statResolved(ctx, ctx.allocator, pl.path)) |st| {
+                if (filesystem.statPath(ctx, pl.path) catch null) |st| {
                     rs.recordHashed(pl.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, pl.new_content)) catch {};
                 }
             }
@@ -775,15 +772,49 @@ fn buildResult(allocator: std.mem.Allocator, arena: std.mem.Allocator, plans: []
 }
 
 // ── 文件 IO helpers ──────────────────────────────────────────────────────────
-fn statResolved(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ?read_state.StatInfo {
-    const absolute = filesystem.absolutePath(ctx, allocator, path) catch return null;
-    defer allocator.free(absolute);
-    return read_state.statPath(absolute) catch null;
+fn targetExists(ctx: *const ToolContext, abs: []const u8) !bool {
+    _ = filesystem.statPath(ctx, abs) catch |err| return if (!filesystem.enabled(ctx) or err == error.FileNotFound) false else err;
+    return true;
 }
 
-fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ![]u8 {
-    const absolute = filesystem.absolutePath(ctx, arena, path) catch return error.FileNotFound;
-    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+fn refuseTarget(ctx: *const ToolContext, comptime verb: []const u8, path: []const u8, err: anyerror) anyerror {
+    if (filesystem.enabled(ctx) and err != error.FileNotFound) {
+        setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' in the sandbox ({s}): the sandbox does not let this session read it, or it is not a regular file. No file was changed.", .{ path, @errorName(err) });
+        return err;
+    }
+    setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' (not found)", .{path});
+    return error.FileNotFound;
+}
+
+fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []const PlannedWrite, stopped: usize, err: anyerror) void {
+    const slot = ctx.error_detail orelse return;
+    if (slot.* != null or !filesystem.enabled(ctx)) return;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    writeStop(&out.writer, plans, stopped, err) catch return;
+    setDetail(ctx, ctx.allocator, "{s}", .{out.written()});
+}
+
+fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, stopped: usize, err: anyerror) std.Io.Writer.Error!void {
+    const pl = plans[stopped];
+    if (pl.written and pl.move_from != null) {
+        try w.print("apply_patch stopped ({s}): '{s}' was written, but '{s}' could not be removed in the sandbox and is still there.", .{ @errorName(err), pl.path, pl.move_from.? });
+    } else {
+        try w.print("apply_patch stopped ({s}): '{s}' could not be {s} in the sandbox.", .{ @errorName(err), pl.path, if (pl.kind == .delete) "deleted" else "fully written" });
+    }
+    try writePaths(w, " Already applied:", plans[0..stopped]);
+    try writePaths(w, " Not attempted:", plans[stopped + 1 ..]);
+}
+
+fn writePaths(w: *std.Io.Writer, comptime label: []const u8, plans: []const PlannedWrite) std.Io.Writer.Error!void {
+    if (plans.len == 0) return;
+    try w.writeAll(label);
+    for (plans, 0..) |pl, i| try w.print("{s} '{s}'", .{ if (i == 0) "" else ",", pl.path });
+    try w.writeByte('.');
+}
+
+fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, abs: []const u8) ![]u8 {
+    const fd = filesystem.open(ctx, abs, .{ .ACCMODE = .RDONLY }, 0, false) catch |err|
+        return if (filesystem.enabled(ctx)) err else error.FileNotFound;
     defer _ = pfs.close(fd);
     if (read_state.statFd(fd) catch null) |s| {
         if (s.size > MAX_PATCH_FILE_SIZE) return error.FileTooLarge;
@@ -799,7 +830,7 @@ fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const
             setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
             return error.WriteError;
         },
-        else => return error.WriteError,
+        else => return if (filesystem.enabled(ctx)) err else error.WriteError,
     };
     defer _ = pfs.close(fd);
     // 循环写:write(2) 允许短写(EINTR / ENOSPC 写到一半返回部分字节数,非负)。不循环会静默截断
@@ -821,7 +852,7 @@ fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const
 fn deleteFile(ctx: *const ToolContext, abs: []const u8) !void {
     filesystem.deleteBound(ctx, abs) catch |err| switch (err) {
         error.PermissionDenied => return err,
-        else => return error.WriteError,
+        else => return if (filesystem.enabled(ctx)) err else error.WriteError,
     };
 }
 

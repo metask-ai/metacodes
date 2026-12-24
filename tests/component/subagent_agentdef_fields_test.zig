@@ -1194,7 +1194,7 @@ test "L3 AgentDef.isolation=worktree: 相对 Write 只落隔离树，有变化�
     try std.testing.expect(std.mem.indexOf(u8, out, "\"worktree_cleanup_complete\":true") != null);
     const worktree_path = try extractJsonString(a, out, "worktree_path");
     defer a.free(worktree_path);
-    defer cc.swarm_teammate_process.removeWorktree(a, worktree_path, repo, null);
+    defer cc.swarm_teammate_process.removeWorktree(a, worktree_path, repo, .configured, null);
 
     const parent_file = try std.fmt.allocPrint(a, "{s}/agent-output.txt", .{repo});
     defer a.free(parent_file);
@@ -1264,7 +1264,7 @@ test "L2 AgentDef isolation cleanup failure reports worktree_kept true" {
     defer a.free(worktree_z);
     try std.testing.expect(cc.platform_fs.exists(worktree_z.ptr));
     try std.testing.expect(runGit(a, repo, &.{ "worktree", "unlock", worktree_path }));
-    try cc.swarm_teammate_process.removeWorktreeStrict(a, worktree_path, repo, null);
+    try cc.swarm_teammate_process.removeWorktreeStrict(a, worktree_path, repo, .configured, null);
 }
 
 fn extractJsonString(a: std.mem.Allocator, json: []const u8, key: []const u8) ![]u8 {

@@ -375,6 +375,7 @@ metacodes-core.agent_loop.Options.session_id: []const u8 = ""
 metacodes-core.agent_loop.Options.project_dir: []const u8 = ""
 metacodes-core.agent_loop.Options.disable_shell_execution: bool = false
 metacodes-core.agent_loop.Options.sandbox: ?*const @import("config.zig").SandboxSettings = null
+metacodes-core.agent_loop.Options.hidden_watch: ?*const git_confinement.Watch = null
 metacodes-core.agent_loop.Options.cwd_abs: []const u8 = ""
 metacodes-core.agent_loop.Options.resolve_relative_paths: bool = false
 metacodes-core.agent_loop.Options.path_aliases: []const tools_common.PathAlias = &.{}
@@ -6063,6 +6064,7 @@ metacodes-core.swarm_context.ProcessTeammate.session: SessionId
 metacodes-core.swarm_context.ProcessTeammate.lease: SessionId = SessionId.single
 metacodes-core.swarm_context.ProcessTeammate.name: []u8
 metacodes-core.swarm_context.ProcessTeammate.worktree_path: []u8
+metacodes-core.swarm_context.ProcessTeammate.worktree_made: ?@import("git_confinement.zig").DirIdentity = null
 metacodes-core.swarm_context.ProcessTeammate.repo: []u8
 metacodes-core.swarm_context.Scheduler: enum
 metacodes-core.swarm_context.Scheduler.in_process
@@ -6095,6 +6097,7 @@ metacodes-core.swarm_context.SwarmContext.pending_spawns: std.ArrayList(SpawnReq
 metacodes-core.swarm_context.SwarmContext.team_sanitized: []u8 = &.{}
 metacodes-core.swarm_context.SwarmContext.teammates: ?teammate_mod.TeammateRegistry = null
 metacodes-core.swarm_context.SwarmContext.process_teammates: std.ArrayList(ProcessTeammate) = .empty
+metacodes-core.swarm_context.SwarmContext.repository_programs: @import("controller_git.zig").RepositoryPrograms = .configured
 metacodes-core.swarm_context.SwarmContext.api_key: []const u8 = ""
 metacodes-core.swarm_context.SwarmContext.base_url: ?[]const u8 = null
 metacodes-core.swarm_context.SwarmContext.model: []const u8 = ""
@@ -6616,6 +6619,7 @@ metacodes-core.teamwork_reviewer.CheckRunner.additional_dirs: []const []const u8
 metacodes-core.teamwork_reviewer.CheckRunner.private_temp: ?[]const u8 = null
 metacodes-core.teamwork_reviewer.CheckRunner.timeout_ms: u64 = 180_000
 metacodes-core.teamwork_reviewer.CheckRunner.max_output_bytes: usize = 256 * 1024
+metacodes-core.teamwork_reviewer.CheckRunner.gitConfinement: fn gitConfinement(self: *const CheckRunner) GitConfinement
 metacodes-core.teamwork_reviewer.CheckRunner.run: fn run( self: *const CheckRunner, gpa: std.mem.Allocator, check: config.CheckCommand, workspace: []const u8, abort: ?*const AbortSignal, ) error{ OutOfMemory, Aborted }!CheckRun
 metacodes-core.teamwork_reviewer.TreeId: struct
 metacodes-core.teamwork_reviewer.TreeId.bytes: [64]u8
@@ -6623,9 +6627,24 @@ metacodes-core.teamwork_reviewer.TreeId.len: u8
 metacodes-core.teamwork_reviewer.TreeId.parse: fn parse(text: []const u8) error{InvalidTreeId}!TreeId
 metacodes-core.teamwork_reviewer.TreeId.slice: fn slice(self: *const TreeId) []const u8
 metacodes-core.teamwork_reviewer.TreeId.eql: fn eql(a: TreeId, b: TreeId) bool
-metacodes-core.teamwork_reviewer.TreeError: const = error{ NotARepository, GitFailed, Unsupported, PathTooLong, Aborted, OutOfMemory, }
-metacodes-core.teamwork_reviewer.workspaceTree: fn workspaceTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, abort: ?*const AbortSignal) TreeError!TreeId
-metacodes-core.teamwork_reviewer.workspaceTreeWithIndex: fn workspaceTreeWithIndex(gpa: std.mem.Allocator, workspace: []const u8, scratch: [:0]const u8, abort: ?*const AbortSignal) TreeError!TreeId
+metacodes-core.teamwork_reviewer.TreeError: const = error{ NotARepository, GitFailed, UnsupportedRepositoryLayout, Unsupported, PathTooLong, Aborted, OutOfMemory, }
+metacodes-core.teamwork_reviewer.GitConfinement: struct
+metacodes-core.teamwork_reviewer.GitConfinement.sandbox: ?*const SandboxSettings = null
+metacodes-core.teamwork_reviewer.GitConfinement.home_dir: []const u8 = ""
+metacodes-core.teamwork_reviewer.GitConfinement.watch: ?*const Watch = null
+metacodes-core.teamwork_reviewer.GitConfinement.host_lookup: ?controller_git.Lookup = null
+metacodes-core.teamwork_reviewer.GitConfinement.isOn: fn isOn(self: GitConfinement) bool
+metacodes-core.teamwork_reviewer.GitConfinement.programs: fn programs(self: GitConfinement) controller_git.RepositoryPrograms
+metacodes-core.teamwork_reviewer.GitConfinement.wrap: fn wrap(self: GitConfinement, allocator: std.mem.Allocator, repo: []const u8, writable: []const []const u8, argv: []const ?[*:0]const u8) !?filesystem.SearchCommand
+metacodes-core.teamwork_reviewer.GitConfinement.run: fn run(self: GitConfinement, gpa: std.mem.Allocator, call: Call) Error!Output
+metacodes-core.teamwork_reviewer.GitConfinement.text: fn text(self: GitConfinement, gpa: std.mem.Allocator, call: Call) Error![]u8
+metacodes-core.teamwork_reviewer.GitConfinement.hiddenIn: fn hiddenIn(self: GitConfinement, arena: std.mem.Allocator, repo: []const u8, abort: ?*const AbortSignal) Error!Hidden
+metacodes-core.teamwork_reviewer.GitConfinement.unseen: fn unseen(self: GitConfinement, arena: std.mem.Allocator, repo: []const u8, abort: ?*const AbortSignal) Error![]const Unseen
+metacodes-core.teamwork_reviewer.GitConfinement.changedHidden: fn changedHidden(self: GitConfinement, gpa: std.mem.Allocator, repo: []const u8, abort: ?*const AbortSignal) error{ OutOfMemory, Aborted }!?[]u8
+metacodes-core.teamwork_reviewer.GitConfinement.walk: fn walk(self: GitConfinement, gpa: std.mem.Allocator, repo: []const u8, args: []const []const u8, scope: enum { whole_repository, as_given }, limits: struct { timeout_ms: u64, max_bytes: usize, lookup: controller_git.Lookup = .system_first }, abort: ?*const AbortSignal) Error!Output
+metacodes-core.teamwork_reviewer.seat_git: const GitConfinement = .{ .host_lookup = .sandboxed }
+metacodes-core.teamwork_reviewer.workspaceTree: fn workspaceTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId
+metacodes-core.teamwork_reviewer.workspaceTreeWithIndex: fn workspaceTreeWithIndex(gpa: std.mem.Allocator, workspace: []const u8, scratch: [:0]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId
 metacodes-core.teamwork_reviewer.Observed: union(enum)
 metacodes-core.teamwork_reviewer.Observed.calls: []const ObservedCall
 metacodes-core.teamwork_reviewer.Observed.unobservable
@@ -6664,7 +6683,7 @@ metacodes-core.teamwork_reviewer.judge: fn judge(gpa: std.mem.Allocator, review:
 metacodes-core.teamwork_reviewer.JudgeSeatError: const = error{ OutOfMemory, Aborted } || run_dir.Error
 metacodes-core.teamwork_reviewer.judgeSeat: fn judgeSeat(gpa: std.mem.Allocator, run: *const run_dir.RunDir, seat: types.SeatId, ledger: *issues.Ledger, ctx: Context) JudgeSeatError!ReviewOutcome
 metacodes-core.teamwork_reviewer.judgeSeatReview: fn judgeSeatReview(gpa: std.mem.Allocator, run: *const run_dir.RunDir, seat: types.SeatId, ledger: *issues.Ledger, ctx: Context) JudgeSeatError!ReviewOutcome
-metacodes-core.teamwork_reviewer.confirmApproval: fn confirmApproval(gpa: std.mem.Allocator, approval: Approval, workspace: []const u8, scratch_dir: []const u8, abort: ?*const AbortSignal) TreeError!ApprovalStatus
+metacodes-core.teamwork_reviewer.confirmApproval: fn confirmApproval(gpa: std.mem.Allocator, approval: Approval, workspace: []const u8, scratch_dir: []const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!ApprovalStatus
 metacodes-core.teamwork_reviewer.PacketInput: struct
 metacodes-core.teamwork_reviewer.PacketInput.check: ?config.CheckCommand
 metacodes-core.teamwork_reviewer.PacketInput.ledger: *const issues.Ledger
@@ -6734,12 +6753,12 @@ metacodes-core.teamwork_audit.StubAuditor.auditor: fn auditor(self: *StubAuditor
 metacodes-core.teamwork_merge_back: file
 metacodes-core.teamwork_merge_back.TreeId = metacodes-core.teamwork_reviewer.TreeId
 metacodes-core.teamwork_merge_back.ObjectId = metacodes-core.teamwork_reviewer.TreeId
-metacodes-core.teamwork_merge_back.Error: const = error{ NotARepository, GitFailed, Unsupported, PathTooLong, Aborted, OutOfMemory, }
+metacodes-core.teamwork_merge_back.Error: const = error{ NotARepository, GitFailed, UnsupportedRepositoryLayout, Unsupported, PathTooLong, Aborted, OutOfMemory, }
 metacodes-core.teamwork_merge_back.toplevel: fn toplevel(gpa: std.mem.Allocator, workspace: []const u8, abort: Abort) Error![]u8
 metacodes-core.teamwork_merge_back.Snapshot: struct
 metacodes-core.teamwork_merge_back.Snapshot.commit: ObjectId
 metacodes-core.teamwork_merge_back.Snapshot.tree: TreeId
-metacodes-core.teamwork_merge_back.snapshot: fn snapshot(gpa: std.mem.Allocator, repo: []const u8, scratch_dir: []const u8, abort: Abort) Error!Snapshot
+metacodes-core.teamwork_merge_back.snapshot: fn snapshot(gpa: std.mem.Allocator, repo: []const u8, scratch_dir: []const u8, confinement: reviewer.GitConfinement, abort: Abort) Error!Snapshot
 metacodes-core.teamwork_merge_back.addWorktree: fn addWorktree(gpa: std.mem.Allocator, repo: []const u8, path: []const u8, commit: ObjectId, abort: Abort) Error!void
 metacodes-core.teamwork_merge_back.ensureInitialWorktree: fn ensureInitialWorktree(gpa: std.mem.Allocator, repo: []const u8, path: []const u8, commit: ObjectId) Error!void
 metacodes-core.teamwork_merge_back.removeWorktree: fn removeWorktree(gpa: std.mem.Allocator, repo: []const u8, path: []const u8) bool
@@ -6753,6 +6772,7 @@ metacodes-core.teamwork_merge_back.Input.repo: []const u8
 metacodes-core.teamwork_merge_back.Input.base: Snapshot
 metacodes-core.teamwork_merge_back.Input.approved: TreeId
 metacodes-core.teamwork_merge_back.Input.scratch_dir: []const u8
+metacodes-core.teamwork_merge_back.Input.confinement: reviewer.GitConfinement = .{}
 metacodes-core.teamwork_merge_back.Input.patch_path: [:0]const u8
 metacodes-core.teamwork_merge_back.Input.conflicts_path: [:0]const u8
 metacodes-core.teamwork_merge_back.Result: union(enum)
@@ -6784,7 +6804,7 @@ metacodes-core.teamwork_runtime.Deps.seats: SeatSource
 metacodes-core.teamwork_runtime.Deps.auditor: audit.CompletionAuditor
 metacodes-core.teamwork_runtime.Deps.check_runner: reviewer.CheckRunner = .{}
 metacodes-core.teamwork_runtime.Deps.cli_approval: ?CliApproval = null
-metacodes-core.teamwork_runtime.Deps.recheck_audited_tree: *const fn (std.mem.Allocator, []const u8, []const u8, ?*const types.AbortSignal) reviewer.TreeError!TreeId = reviewer.workspaceTree
+metacodes-core.teamwork_runtime.Deps.recheck_audited_tree: *const fn (std.mem.Allocator, []const u8, []const u8, reviewer.GitConfinement, ?*const types.AbortSignal) reviewer.TreeError!TreeId = reviewer.workspaceTree
 metacodes-core.teamwork_runtime.Deps.observer: ?progress.Observer = null
 metacodes-core.teamwork_runtime.Deps.pitfalls: ?PitfallSink = null
 metacodes-core.teamwork_runtime.Deps.manager_outside_ledger: bool = false
@@ -11042,6 +11062,7 @@ metacodes-core.tools.tool_observation.TestIntegrityOutcome.restored
 metacodes-core.tools.tool_observation.TestIntegrityOutcome.kept_cited
 metacodes-core.tools.tool_observation.TestIntegrityOutcome.kept_silent
 metacodes-core.tools.tool_observation.TestIntegrityOutcome.observed
+metacodes-core.tools.tool_observation.TestIntegrityOutcome.unchecked
 metacodes-core.tools.tool_observation.Origin = metacodes-core.tools.ToolObservationOrigin
 metacodes-core.tools.tool_observation.Outcome: enum
 metacodes-core.tools.tool_observation.Outcome.succeeded
@@ -13970,6 +13991,9 @@ metacodes-core.mcp_registry_bridge.McpToolBinding.mcp_tool_name: []const u8
 metacodes-core.mcp_registry_bridge.McpToolBinding.param_headers: []const param_headers.ParamHeader = &.{}
 metacodes-core.mcp_result_commit_test: file
 metacodes-core.sandbox_config: file
+metacodes-core.sandbox_config.WriteScope: union(enum)
+metacodes-core.sandbox_config.WriteScope.workspace
+metacodes-core.sandbox_config.WriteScope.only: []const []const u8
 metacodes-core.sandbox_config.SandboxSettings: struct
 metacodes-core.sandbox_config.SandboxSettings.enabled: bool = false
 metacodes-core.sandbox_config.SandboxSettings.fail_if_unavailable: bool = false
@@ -13987,8 +14011,10 @@ metacodes-core.sandbox_config.SandboxSettings.allocator: ?std.mem.Allocator = nu
 metacodes-core.sandbox_config.SandboxSettings.TempWrites: union(enum)
 metacodes-core.sandbox_config.SandboxSettings.TempWrites.system
 metacodes-core.sandbox_config.SandboxSettings.TempWrites.isolated: ?[]const u8
+metacodes-core.sandbox_config.SandboxSettings.settleDenyRead: fn settleDenyRead(self: *SandboxSettings, root: []const u8, home: []const u8, earlier: []const []const u8) error{OutOfMemory}!void
 metacodes-core.sandbox_config.SandboxSettings.deinit: fn deinit(self: *SandboxSettings) void
 metacodes-core.sandbox_config.SandboxSettings.isExcludedCommand: fn isExcludedCommand(self: *const SandboxSettings, cmd_head: []const u8) bool
+metacodes-core.sandbox_config.isOn: fn isOn(settings: ?*const SandboxSettings) bool
 metacodes-core.sandbox_config.parse: fn parse(alloc: std.mem.Allocator, root: std.json.Value) !SandboxSettings
 metacodes-core.sandbox_exec: file
 metacodes-core.sandbox_exec.Backend: enum
@@ -13996,7 +14022,6 @@ metacodes-core.sandbox_exec.Backend.seatbelt
 metacodes-core.sandbox_exec.Backend.bwrap
 metacodes-core.sandbox_exec.WrappedCommand: struct
 metacodes-core.sandbox_exec.WrappedCommand.argv: []const []const u8
-metacodes-core.sandbox_exec.WrappedCommand.profile_path: ?[]const u8
 metacodes-core.sandbox_exec.WrappedCommand.backend: Backend
 metacodes-core.sandbox_exec.WrappedCommand.allocator: std.mem.Allocator
 metacodes-core.sandbox_exec.WrappedCommand.deinit: fn deinit(self: *WrappedCommand) void
@@ -14007,6 +14032,7 @@ metacodes-core.sandbox_exec.WrapOptions.home: []const u8 = ""
 metacodes-core.sandbox_exec.WrapOptions.sandbox: *const config_mod.SandboxSettings
 metacodes-core.sandbox_exec.WrapOptions.main_git_dir: ?[]const u8 = null
 metacodes-core.sandbox_exec.WrapOptions.additional_dirs: []const []const u8 = &.{}
+metacodes-core.sandbox_exec.WrapOptions.write_scope: config_mod.WriteScope = .workspace
 metacodes-core.sandbox_exec.WrapOptions.disable_for_this_command: bool = false
 metacodes-core.sandbox_exec.WrapResult: union(enum)
 metacodes-core.sandbox_exec.WrapResult.passthrough
@@ -14021,15 +14047,16 @@ metacodes-core.sandbox_exec.hostSupported: fn hostSupported() bool
 metacodes-core.sandbox_exec.hostBackend: fn hostBackend() ?Backend
 metacodes-core.sandbox_exec.bwrapNetwork: fn bwrapNetwork(sb: *const config_mod.SandboxSettings) bwrap_mod.Network
 metacodes-core.sandbox_exec.escapeHatchHonored: fn escapeHatchHonored(sb: *const config_mod.SandboxSettings, args_json: []const u8) bool
+metacodes-core.sandbox_exec.noteWritable: fn noteWritable(sb: *const config_mod.SandboxSettings, cwd: []const u8, home: []const u8, additional_dirs: []const []const u8) error{OutOfMemory}!void
+metacodes-core.sandbox_exec.describeFailure: fn describeFailure(arena: std.mem.Allocator, sb: *const config_mod.SandboxSettings, err: anyerror) ?[]const u8
 metacodes-core.sandbox_exec.wrapCommand: fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions) !WrapResult
 metacodes-core.sandbox_exec.wrapAsShellString: fn wrapAsShellString(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions) !?ShellWrap
 metacodes-core.sandbox_exec.ShellWrap: struct
 metacodes-core.sandbox_exec.ShellWrap.command: []const u8
-metacodes-core.sandbox_exec.ShellWrap.profile_path: ?[]const u8
 metacodes-core.sandbox_exec.ShellWrap.allocator: std.mem.Allocator
-metacodes-core.sandbox_exec.ShellWrap.detached: bool = false
 metacodes-core.sandbox_exec.ShellWrap.deinit: fn deinit(self: *ShellWrap) void
 metacodes-core.sandbox_exec.linkedWorktreeGitDir: fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
+metacodes-core.sandbox_exec.repositoryGitDir: fn repositoryGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
 metacodes-core.sandbox_exec.checkoutGitDir: fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
 metacodes-core.protocol: struct
 metacodes-core.protocol.ui_backend: file

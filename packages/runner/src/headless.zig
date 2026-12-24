@@ -261,6 +261,12 @@ pub fn run(
     // host-run 裁决:开工即钉住检查命令(内容哈希),收尾比对后由 host 执行。
     const host_check_mod = @import("metacodes-internal").core.host_check;
     const host_check_pin: ?host_check_mod.Pin = if (self_evo_enabled) host_check_mod.Pin.fromEnv() else null;
+    const git_confinement_mod = @import("metacodes-internal").sandbox.git_confinement;
+    var hidden_watch: git_confinement_mod.Watch = .{ .gpa = allocator };
+    defer hidden_watch.deinit();
+    if (host_check_pin != null) if (app.sandboxPtr()) |sandbox| if (sandbox.enabled) {
+        hidden_watch = try .takeIn(allocator, app.cwdAbs(), sandbox.deny_read);
+    };
     var self_evo_ingested: usize = 0;
     var provisional_gate: ?*self_evolution_mod.ProvisionalGate = null;
     defer if (provisional_gate) |pg| pg.deinit();
@@ -469,6 +475,9 @@ pub fn run(
                         .session = app.session_id,
                         .state_root = app.stateRoot(),
                         .model_tiers = app.activeModelTiers(),
+                        .sandbox = app.sandboxPtr(),
+                        .home_dir = if (@import("metacodes-internal").sandbox.config.isOn(app.sandboxPtr())) app.homeDir() else "",
+                        .hidden_watch = &hidden_watch,
                     },
                 } else null
             else
@@ -482,6 +491,7 @@ pub fn run(
                 @intCast(@import("metacodes-internal").util.time.nowWallNs()),
                 if (learning_mode != null) &learning_evidence else null,
                 if (end_verifier) |*v| v else null,
+                .{ .sandbox = app.sandboxPtr(), .home_dir = app.homeDir(), .watch = &hidden_watch },
             );
             if (learning_mode) |mode| {
                 _ = learning_end_of_run_mod.run(allocator, .{

@@ -18,6 +18,7 @@ const check_gate = @import("check_gate.zig");
 const learning_turn = @import("learning_turn.zig");
 const isolated_verifier = @import("isolated_verifier.zig");
 const log = @import("metacodes-base").util.log;
+const GitConfinement = @import("../sandbox/git_confinement.zig").GitConfinement;
 
 pub const CHECK_ENV = "METACODES_HOST_CHECK";
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -88,6 +89,12 @@ pub const Summary = struct {
     ingested: usize,
 };
 
+fn workspaceGit(allocator: std.mem.Allocator, args: []const []const u8, confinement: GitConfinement) ?[]u8 {
+    const out = confinement.walk(allocator, ".", args, .whole_repository, .{ .timeout_ms = TIMEOUT_MS, .max_bytes = MAX_OUTPUT_BYTES, .lookup = .session_path }, null) catch return null;
+    allocator.free(out.stderr);
+    return out.stdout;
+}
+
 fn runShell(allocator: std.mem.Allocator, command: []const u8) ?struct { output: []u8, exit_code: i64 } {
     const common = @import("metacodes-guard").tools.common;
     const cmd_z = allocator.dupeZ(u8, command) catch return null;
@@ -137,7 +144,7 @@ pub fn runAndIngestWithEvidence(
     attempt_seed_ns: u64,
     evidence: ?*Evidence,
 ) ?Summary {
-    return runAndIngestVerified(allocator, kg, pin, task_hint, final_note, attempt_seed_ns, evidence, null);
+    return runAndIngestVerified(allocator, kg, pin, task_hint, final_note, attempt_seed_ns, evidence, null, .{});
 }
 
 /// The end-of-run isolated verifier (doc/ISOLATED_VERIFIER_DESIGN.md §3.4):
@@ -187,6 +194,7 @@ pub fn runAndIngestVerified(
     attempt_seed_ns: u64,
     evidence: ?*Evidence,
     verifier: ?*const EndOfRunVerifier,
+    confinement: GitConfinement,
 ) ?Summary {
     if (task_hint.len == 0 or task_hint.len > 200) return null;
     if (evidence) |e| e.grounding = .unavailable;
@@ -201,16 +209,26 @@ pub fn runAndIngestVerified(
 
     // 污染检测 + 工件(best-effort;git 不在或非仓库 → 空)。
     var tainted = false;
-    if (runShell(allocator, "git status --porcelain")) |st| {
-        defer allocator.free(st.output);
-        tainted = verdict.taintedByWorkspaceEdits(&parsed, st.output);
+    if (workspaceGit(allocator, &.{ "status", "--porcelain" }, confinement)) |status| {
+        defer allocator.free(status);
+        tainted = verdict.taintedByWorkspaceEdits(&parsed, status);
     }
+    if (confinement.changedHidden(allocator, ".", null)) |changed| {
+        if (changed) |paths| {
+            defer allocator.free(paths);
+            tainted = true;
+            if (@import("check_gate.zig").hiddenChangeText(allocator, paths)) |text| {
+                defer allocator.free(text);
+                log.warn("verdict", "{s}", .{text});
+            } else |_| {}
+        }
+    } else |_| tainted = true;
     if (evidence) |e| captureEvidence(allocator, e, pin.commandSlice(), run.output, run.exit_code, &parsed, tainted);
     var artifact: []u8 = &.{};
     defer if (artifact.len > 0) allocator.free(artifact);
-    if (runShell(allocator, "git diff HEAD")) |df| {
-        defer allocator.free(df.output);
-        artifact = verdict.extractNewFileArtifact(allocator, df.output) catch &.{};
+    if (workspaceGit(allocator, &.{ "diff", "HEAD" }, confinement)) |diff| {
+        defer allocator.free(diff);
+        artifact = verdict.extractNewFileArtifact(allocator, diff) catch &.{};
     }
 
     var attempt_buffer: [32]u8 = undefined;

@@ -1,0 +1,156 @@
+const std = @import("std");
+const cc = @import("test_core");
+const pfs = @import("platform").fs;
+const ppaths = @import("platform").paths;
+const Bench = @import("../helpers/sandbox_bench.zig").Bench;
+
+const io = std.testing.io;
+
+test "L2 sandboxed tools: ApplyPatch removes files only where the sandbox may write" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.put("outside/keep.txt", "keep\n");
+    const keep = try b.path("outside/keep.txt");
+
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch(try std.fmt.allocPrint(b.arena(), "*** Delete File: {s}", .{keep})));
+    try b.expectFile("outside/keep.txt", "keep\n");
+    try b.expectStatuses(&.{.failed});
+    try b.expectDetail(&.{ keep, "could not be deleted" });
+
+    try b.tmp.dir.symLink(io, "../outside", "ws/door", .{ .is_directory = true });
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Delete File: door/keep.txt"));
+    try b.expectFile("outside/keep.txt", "keep\n");
+
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch(try std.fmt.allocPrint(b.arena(), "*** Update File: {s}\n*** Move to: moved.txt\n@@\n-keep\n+kept", .{keep})));
+    try b.expectFile("outside/keep.txt", "keep\n");
+    try b.expectFile("ws/moved.txt", "kept\n");
+    try b.expectStatuses(&.{.partial});
+    try b.expectDetail(&.{ keep, try b.path("ws/moved.txt"), "still there" });
+}
+
+test "L2 sandboxed tools: ApplyPatch removes files, links and read-only files in the workspace" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.put("outside/target.txt", "target\n");
+    try b.put("ws/plain.txt", "plain\n");
+    try b.put("ws/locked.txt", "locked\n");
+    try b.put("ws/from.txt", "from\n");
+    try b.tmp.dir.symLink(io, "../outside/target.txt", "ws/link.txt", .{});
+    const locked = try b.arena().dupeZ(u8, try b.path("ws/locked.txt"));
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(locked.ptr, 0o444));
+
+    _ = try b.patch("*** Delete File: plain.txt\n*** Delete File: locked.txt\n*** Delete File: link.txt\n*** Update File: from.txt\n*** Move to: deep/to.txt\n@@\n-from\n+to");
+    for ([_][]const u8{ "ws/plain.txt", "ws/locked.txt", "ws/link.txt", "ws/from.txt" }) |rel| try std.testing.expect(!try b.exists(rel));
+    try b.expectFile("outside/target.txt", "target\n");
+    try b.expectFile("ws/deep/to.txt", "to\n");
+    try b.expectStatuses(&.{ .applied, .applied, .applied, .applied });
+}
+
+test "L2 sandboxed tools: ApplyPatch refuses a directory and a missing file before it changes anything" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.tmp.dir.createDirPath(io, "ws/dir");
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Add File: new.txt\n+x\n*** Delete File: dir"));
+    try std.testing.expect(try b.exists("ws/dir"));
+    try std.testing.expect(!try b.exists("ws/new.txt"));
+    try b.expectStatuses(&.{.rejected});
+    try std.testing.expectError(error.FileNotFound, b.patch("*** Add File: new.txt\n+x\n*** Delete File: absent.txt"));
+    try b.expectDetail(&.{ "absent.txt", "not found" });
+    try std.testing.expect(!try b.exists("ws/new.txt"));
+}
+
+test "L2 sandboxed tools: ApplyPatch reads its sources through the sandbox" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.put("hidden/note.txt", "private words\n");
+    const note = try b.path("hidden/note.txt");
+    const bodies = [_][]const u8{
+        try std.fmt.allocPrint(b.arena(), "*** Update File: {s}\n*** Move to: copy.txt\n@@\n+more", .{note}),
+        try std.fmt.allocPrint(b.arena(), "*** Update File: {s}\n@@\n+more", .{note}),
+        try std.fmt.allocPrint(b.arena(), "*** Delete File: {s}", .{note}),
+    };
+    for (bodies) |body| {
+        if (b.patch(body)) |_| return error.ExpectedRefusal else |err| switch (err) {
+            error.SandboxAccessDenied, error.FileNotFound => {},
+            else => return err,
+        }
+        try b.expectDetail(&.{note});
+        try b.expectFile("hidden/note.txt", "private words\n");
+        try std.testing.expect(!try b.exists("ws/copy.txt"));
+        try b.expectStatuses(&.{});
+    }
+}
+
+test "L2 sandboxed tools: an ApplyPatch stopped by the sandbox names what was and was not applied" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.put("outside/keep.txt", "keep\n");
+    const keep = try b.path("outside/keep.txt");
+    const deny_fresh = try b.path("outside/fresh.txt");
+    try std.testing.expectError(error.SandboxAccessDenied, b.patch(try std.fmt.allocPrint(b.arena(), "*** Add File: one.txt\n+1\n*** Delete File: {s}\n*** Add File: two.txt\n+2", .{keep})));
+    try b.expectFile("ws/one.txt", "1\n");
+    try b.expectFile("outside/keep.txt", "keep\n");
+    try std.testing.expect(!try b.exists("ws/two.txt"));
+    try b.expectStatuses(&.{ .applied, .failed, .rejected });
+    try b.expectDetail(&.{ "Already applied:", "ws/one.txt", keep, "Not attempted:", "ws/two.txt" });
+
+    if (b.patch(try std.fmt.allocPrint(b.arena(), "*** Add File: three.txt\n+3\n*** Add File: {s}\n+x", .{deny_fresh}))) |_| return error.ExpectedRefusal else |_| {}
+    try std.testing.expect(!try b.exists("outside/fresh.txt"));
+    try b.expectStatuses(&.{ .applied, .partial });
+    try b.expectDetail(&.{ deny_fresh, "Already applied:", "ws/three.txt" });
+}
+
+test "L2 sandboxed tools: ApplyPatch changes nothing when the sandbox helper cannot run" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.put("ws/keep.txt", "keep\n");
+    const helper = try b.arena().dupeZ(u8, std.mem.span(std.c.getenv("METACODES_SANDBOX_HELPER") orelse return error.SkipZigTest));
+    defer ppaths.setEnv("METACODES_SANDBOX_HELPER", helper.ptr);
+    ppaths.setEnv("METACODES_SANDBOX_HELPER", (try b.arena().dupeZ(u8, try b.path("absent-helper"))).ptr);
+    if (b.patch("*** Delete File: keep.txt")) |_| return error.ExpectedRefusal else |_| {}
+    try b.expectFile("ws/keep.txt", "keep\n");
+}
+
+test "L2 sandboxed tools: ApplyPatch keeps its results when the sandbox is off" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    b.settings.enabled = false;
+    try b.put("outside/gone.txt", "gone\n");
+    try b.put("hidden/note.txt", "note\n");
+    _ = try b.patch(try std.fmt.allocPrint(b.arena(), "*** Delete File: {s}\n*** Update File: {s}\n@@\n-note\n+noted", .{ try b.path("outside/gone.txt"), try b.path("hidden/note.txt") }));
+    try std.testing.expect(!try b.exists("outside/gone.txt"));
+    try b.expectFile("hidden/note.txt", "noted\n");
+    try std.testing.expectError(error.FileNotFound, b.patch("*** Delete File: absent.txt"));
+    try b.expectDetail(&.{"apply_patch: cannot delete 'absent.txt' (not found)"});
+}
+
+test "L2 sandboxed tools: CodeMap and FindSymbol are refused while the sandbox is on" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try b.put("hidden/k.zig", "pub fn hiddenName() void {}\n");
+    try b.put("ws/k.zig", "pub fn visibleName() void {}\n");
+    const service = try cc.lsp.service.Service.create(std.testing.allocator, try b.path("ws"), null);
+    defer service.shutdown();
+    b.ctx.lsp = service;
+    for ([_][]const u8{ "hidden", "ws" }) |dir| {
+        const file = try std.fs.path.join(b.arena(), &.{ try b.path(dir), "k.zig" });
+        for ([_][]const u8{ "hiddenName", "visibleName", "absentName" }) |name| {
+            try std.testing.expectError(error.SandboxSymbolsUnavailable, b.call("FindSymbol", .{ .name = name, .path = try b.path(dir) }));
+            try b.expectDetail(&.{ "FindSymbol", "sandbox" });
+        }
+        try std.testing.expectError(error.SandboxSymbolsUnavailable, b.call("CodeMap", .{ .path = file }));
+        try b.expectDetail(&.{ "CodeMap", "sandbox" });
+    }
+    b.settings.enabled = false;
+    try b.put("ws/k.unregistered", "text\n");
+    _ = try b.call("CodeMap", .{ .path = try b.path("ws/k.unregistered") });
+    _ = try b.call("FindSymbol", .{ .name = "absentName", .path = try b.path("ws") });
+}

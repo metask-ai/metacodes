@@ -3549,6 +3549,11 @@ pub const AgentSession = struct {
             self.cancelMutation();
             return err;
         };
+        if (self.workspace.sandbox()) |settings| @import("metacodes-guard").sandbox.exec.noteWritable(settings, self.workspace.root, self.workspace.home, replacement) catch |err| {
+            workspace_mod.freeDirs(self.allocator, replacement);
+            self.cancelMutation();
+            return err;
+        };
         self.mutex.lock();
         std.debug.assert(self.state == .mutating);
         const previous = self.workspace.additional_dirs;

@@ -367,11 +367,11 @@ const Member = struct {
 };
 
 fn git(a: std.mem.Allocator, repo_root: []const u8, args: []const []const u8, reason: *abi_session.Refusal) error{ OutOfMemory, WorktreeAddFailed }!void {
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    for ([_][]const u8{ "/usr/bin/env", "git", "-C", repo_root }) |word| try argv.append(a, (try a.dupeZ(u8, word)).ptr);
-    for (args) |word| try argv.append(a, (try a.dupeZ(u8, word)).ptr);
-    try argv.append(a, null);
-    const out = process.capture(argv.items, a, .{ .timeout_ms = 30_000, .max_bytes = 64 * 1024, .inherit_env = true }) catch |err| {
+    const argv = @import("metacodes-base").util.controller_git.argvWith(a, .session_path, repo_root, args, .configured, .stay_out, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Aborted, error.GitFailed => return error.WorktreeAddFailed,
+    };
+    const out = process.capture(argv, a, .{ .timeout_ms = 30_000, .max_bytes = 64 * 1024, .inherit_env = true }) catch |err| {
         reason.set(@errorName(err));
         return error.WorktreeAddFailed;
     };

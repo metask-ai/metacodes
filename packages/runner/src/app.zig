@@ -6601,6 +6601,11 @@ pub const App = struct {
             defer parsed.deinit();
             var sb = sb_config.parse(app.allocator, parsed.value) catch continue;
             if (sb.enabled) {
+                errdefer sb.deinit();
+                var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const root = if (app.cwdAbs().len > 0) app.cwdAbs() else pfs.getCwd(&cwd_buf) orelse "/";
+                try sb.settleDenyRead(root, home orelse "", if (app.sandbox_settings) |before| before.deny_read else &.{});
+                try @import("metacodes-internal").sandbox.exec.noteWritable(&sb, root, home orelse "", app.additionalDirs());
                 app.sandbox_settings = sb;
                 // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
                 // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。

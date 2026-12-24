@@ -1,7 +1,8 @@
-//! One bounded open request on a private inherited Unix socket (stdin).
-//! Only the already-confined helper opens paths or creates directories. The
-//! returned SCM_RIGHTS descriptor is the capability checked by the OS; the
-//! parent never reopens its pathname. No file bytes cross this protocol.
+//! One bounded open or unlink request on a private inherited Unix socket (stdin).
+//! Only the already-confined helper opens or removes paths or creates
+//! directories. The SCM_RIGHTS descriptor an open returns is the capability
+//! checked by the OS; the parent never reopens its pathname. No file bytes
+//! cross this protocol.
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
@@ -13,12 +14,14 @@ pub const header_size = 20;
 pub const response_size = 8;
 pub const timeout_ms = 15_000;
 
-pub const Request = struct {
-    path: []const u8,
-    flags: pfs.O,
-    mode: c_uint,
-    mkdir_parents: bool = false,
+pub const Operation = union(enum) {
+    open: struct { flags: pfs.O, mode: c_uint, mkdir_parents: bool = false },
+    unlink,
 };
+
+pub const Request = struct { path: []const u8, operation: Operation };
+
+const unlink_bit: u32 = 1 << 7;
 
 // libc's ancillary ABI differs on Darwin (4-byte alignment/length) and Linux
 // (size_t). Keep it explicit rather than importing platform C headers at build.
@@ -78,14 +81,19 @@ pub fn sendRequest(socket: c_int, req: Request) !void {
     var header: [header_size]u8 = @splat(0);
     std.mem.writeInt(u32, header[0..4], magic, .little);
     std.mem.writeInt(u32, header[4..8], @intCast(req.path.len), .little);
-    const flags: u32 = @as(u32, @intFromEnum(req.flags.ACCMODE)) |
-        (@as(u32, @intFromBool(req.flags.CREAT)) << 2) |
-        (@as(u32, @intFromBool(req.flags.EXCL)) << 3) |
-        (@as(u32, @intFromBool(req.flags.TRUNC)) << 4) |
-        (@as(u32, @intFromBool(req.flags.NOFOLLOW)) << 5) |
-        (@as(u32, @intFromBool(req.mkdir_parents)) << 6);
-    std.mem.writeInt(u32, header[8..12], flags, .little);
-    std.mem.writeInt(u32, header[12..16], req.mode, .little);
+    switch (req.operation) {
+        .open => |open| {
+            const flags: u32 = @as(u32, @intFromEnum(open.flags.ACCMODE)) |
+                (@as(u32, @intFromBool(open.flags.CREAT)) << 2) |
+                (@as(u32, @intFromBool(open.flags.EXCL)) << 3) |
+                (@as(u32, @intFromBool(open.flags.TRUNC)) << 4) |
+                (@as(u32, @intFromBool(open.flags.NOFOLLOW)) << 5) |
+                (@as(u32, @intFromBool(open.mkdir_parents)) << 6);
+            std.mem.writeInt(u32, header[8..12], flags, .little);
+            std.mem.writeInt(u32, header[12..16], open.mode, .little);
+        },
+        .unlink => std.mem.writeInt(u32, header[8..12], unlink_bit, .little),
+    }
     try transfer(socket, &header, true);
     // write does not mutate the bytes.
     try transfer(socket, @constCast(req.path), true);
@@ -109,7 +117,7 @@ fn sendResponse(socket: c_int, fd: ?c_int, errno: c_int) !void {
     if (n < bytes.len) try transfer(socket, bytes[@intCast(n)..], true);
 }
 
-pub fn receiveResponse(socket: c_int) !pfs.Fd {
+pub fn receiveResponse(socket: c_int, operation: std.meta.Tag(Operation)) !?pfs.Fd {
     var bytes: [response_size]u8 = undefined;
     var control: [control_size]u8 align(@alignOf(Control)) = @splat(0);
     var iov = Iovec{ .base = &bytes, .len = bytes.len };
@@ -150,9 +158,9 @@ pub fn receiveResponse(socket: c_int) !pfs.Fd {
         if (pfs.errnoTag(@intCast(errno))) |tag| pfs.setErrno(tag);
         return if (errno == @intFromEnum(std.c.E.NOENT)) error.FileNotFound else error.SandboxAccessDenied;
     }
-    const fd = received orelse return error.SandboxHelperProtocol;
-    try pfs.makeCloseOnExec(fd);
-    return fd;
+    if ((received != null) != (operation == .open)) return error.SandboxHelperProtocol;
+    if (received) |fd| try pfs.makeCloseOnExec(fd);
+    return received;
 }
 
 pub fn serve() !void {
@@ -164,13 +172,18 @@ pub fn serve() !void {
     const len = std.mem.readInt(u32, header[4..8], .little);
     const bits = std.mem.readInt(u32, header[8..12], .little);
     const mode = std.mem.readInt(u32, header[12..16], .little);
-    if (len == 0 or len >= std.fs.max_path_bytes or bits & ~@as(u32, 127) != 0 or bits & 3 > 2 or mode & ~@as(u32, 0o777) != 0)
+    if (len == 0 or len >= std.fs.max_path_bytes or bits & ~@as(u32, 127 | unlink_bit) != 0 or bits & 3 > 2 or mode & ~@as(u32, 0o777) != 0 or
+        (bits & unlink_bit != 0 and (bits != unlink_bit or mode != 0)))
         return error.SandboxHelperProtocol;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     try transfer(0, path_buf[0..len], false);
     path_buf[len] = 0;
     const path = path_buf[0..len :0];
     if (path[0] != '/' or std.mem.indexOfScalar(u8, path, 0) != null) return error.SandboxHelperProtocol;
+    if (bits & unlink_bit != 0) {
+        pfs.unlinkPath(path.ptr) catch return sendResponse(0, null, pfs.lastErrno());
+        return sendResponse(0, null, 0);
+    }
     const flags: pfs.O = .{
         .ACCMODE = @enumFromInt(bits & 3),
         .CREAT = bits & 4 != 0,
