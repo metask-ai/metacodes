@@ -5164,7 +5164,11 @@ pub const AgentSession = struct {
         defer rendered_prompt.deinit(self.allocator);
         const system_prompt: ?[]const u8 = rendered_prompt.text;
 
-        if (agent_loop.inputRoom(self.allocator, provider_override orelse self.provider.provider(), null, system_prompt, tool_definitions)) |room| {
+        if (agent_loop.inputRoom(self.allocator, provider_override orelse self.provider.provider(), null, system_prompt, .{
+            .defs = tool_definitions,
+            .hide_deferred_tools = (if (constraints.policy) |run_policy| run_policy.* else self.run_policy.policy).defer_mcp_tools,
+            .execution_policy = effective_execution_policy,
+        }, &self.conversation)) |room| {
             if (self.inputOverflow(input, room)) |overflow| {
                 self.leaveInputOut(overflow);
                 const completion = self.finishRunLifecycle();

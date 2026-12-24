@@ -1633,8 +1633,9 @@ itself was admitted: its `run_id` is consumed like that of any admitted Run
 (`describe`'s and a checkpoint's `last_run_id` name it), so a Host counts it
 when it checks `last_run_id`, and a compact or checkpoint export right after
 it succeeds as after any other Run. The
-`message` says how large the message is and how much the model takes ("about
-402K tokens", "at most 165K tokens", K = 1000, rounded), and for the second
+`message` says how large the message is and how much room the model leaves
+for a message once the system prompt and tools are counted ("about 402K
+tokens", "at most 150K tokens for a message", K = 1000, rounded), and for the second
 code the message's 1-based position (`(position N)`) as `rewind_to_user_message`
 counts it. These are display text; a Host must not parse them, and finds the
 position by the rule above. A large history with an input that fits is not

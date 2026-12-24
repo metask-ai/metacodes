@@ -1061,7 +1061,12 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
 }
 
 fn refuseOversizedInput(app: *app_mod.App, allocator: std.mem.Allocator, input_tokens: usize) bool {
-    const room = agent_loop.inputRoom(allocator, app.provider(), null, app.system_prompt, app.tool_defs) orelse return false;
+    const tool_policy = HeadlessToolPolicy{ .disallowed_rules = app.config.disallowed_tools orelse "" };
+    const room = agent_loop.inputRoom(allocator, app.provider(), null, app.system_prompt, .{
+        .defs = app.tool_defs,
+        .hide_deferred_tools = true,
+        .execution_policy = tool_policy.executionPolicy(),
+    }, &app.conversation) orelse return false;
     const overflow = agent_loop.inputOverflow(room, &app.conversation, input_tokens) orelse return false;
     var text: [512]u8 = undefined;
     std.debug.print("error: {s}\n", .{overflow.describe(&text)});

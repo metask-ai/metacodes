@@ -2920,7 +2920,8 @@ message is left out the same way with `code`
 `pending_message_exceeds_context_window`, and the interface points to
 `/rewind` and `/clear`. A follow-up typed during a reply that does not fit is
 refused the same way and goes back to the input box. The `message` gives the
-sizes, as "about 402K tokens" and "at most 165K tokens".
+sizes, as "about 402K tokens" and "at most 150K tokens for a message" (the
+room the system prompt and tools leave).
 
 What such a response had already streamed is `partial`. It stays on the screen,
 but it does not enter the conversation, so the next turn does not carry it, and

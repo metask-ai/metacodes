@@ -52,7 +52,7 @@ fn left_out(d: &mut Driver, code: &str, message: &str) {
     ))));
 }
 
-const TOO_LARGE: &str = "The message is about 402K tokens; this model takes at most 165K tokens in one request (context window 200K). It was not sent and is not part of the conversation.";
+const TOO_LARGE: &str = "The message is about 402K tokens; this model takes at most 150K tokens for a message in one request (context window 200K). It was not sent and is not part of the conversation.";
 
 #[test]
 fn a_message_left_out_for_its_size_goes_back_to_the_input_box_without_retry_advice() {
@@ -90,7 +90,7 @@ fn a_message_left_out_for_its_size_goes_back_to_the_input_box_without_retry_advi
 fn a_session_stuck_on_an_earlier_message_points_to_rewind_and_clear_and_keeps_the_new_text() {
     let mut d = driver();
     d.state.run_draft = Some("next one".into());
-    let message = "An earlier message (position 3) that got no answer is about 402K tokens; this model takes at most 165K tokens in one request (context window 200K). Nothing can be sent until that message is removed; the new message was not sent and is not part of the conversation.";
+    let message = "An earlier message (position 3) that got no answer is about 402K tokens; this model takes at most 150K tokens for a message in one request (context window 200K). Nothing can be sent until that message is removed; the new message was not sent and is not part of the conversation.";
     left_out(&mut d, oversize::PENDING_TOO_LARGE, message);
     assert_eq!(d.state.composer.text(), "next one");
     let shown = cells(&d);
