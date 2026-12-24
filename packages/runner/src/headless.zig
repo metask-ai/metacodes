@@ -599,6 +599,27 @@ fn pendingRequestFn(
 }
 var pending_requester_dummy: u8 = 0;
 
+var retry_line_ctx: u8 = 0;
+
+const stderr_retry_observer: agent_loop.RetryObserver = .{ .ctx = @ptrCast(&retry_line_ctx), .notifyFn = &printRetryLine };
+
+fn printRetryLine(_: *anyopaque, retry: agent_loop.RetryObserver.Retry) void {
+    var buf: [256]u8 = undefined;
+    std.debug.print("{s}\n", .{retryLine(&buf, retry)});
+}
+
+fn retryLine(buf: []u8, retry: agent_loop.RetryObserver.Retry) []const u8 {
+    return std.fmt.bufPrint(buf, "model request attempt {d}/{d} failed after {d}.{d}s: {s}; retrying in {d}.{d}s", .{
+        retry.failed_attempt,
+        retry.max_attempts,
+        retry.waited_ms / 1000,
+        retry.waited_ms % 1000 / 100,
+        retry.failure,
+        retry.delay_ms / 1000,
+        retry.delay_ms % 1000 / 100,
+    }) catch buf[0..0];
+}
+
 /// The headless Run's Options (pub for the App-level wiring tests).
 pub fn buildOptions(
     app: *app_mod.App,
@@ -626,6 +647,7 @@ pub fn buildOptions(
             null,
         .abort = &app.abort,
         .request_gate = request_gate,
+        .retry_observer = stderr_retry_observer,
         .execution_policy = execution_policy,
         .tool_observer = tool_observer,
         .execution_boundary = execution_boundary,
