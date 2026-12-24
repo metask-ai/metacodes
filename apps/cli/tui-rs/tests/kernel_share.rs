@@ -1110,6 +1110,33 @@ fn a_compaction_still_running_at_the_exit_moves_the_anchor_with_the_content() {
     compact_then_leave(false);
 }
 
+fn what_was_left(
+    kernel: &mut RealKernel,
+    inbox: &mut kernel_support::Inbox,
+    exit: &Exit,
+    session: &str,
+) -> String {
+    let reported = |m: &KernelMsg| matches!(m, KernelMsg::Compacted(_));
+    let compaction = match inbox.seen.iter().find(|m| reported(m)) {
+        Some(seen) => seen.clone(),
+        None => inbox.wait_for(reported),
+    };
+    let project = match kernel.call(&Call::ListSessions) {
+        Ok(Reply::Json(json)) => serde_json::from_str::<Value>(&json)
+            .ok()
+            .and_then(|listed| listed["project_dir"].as_str().map(PathBuf::from)),
+        _ => None,
+    };
+    let files = match project {
+        Some(project) => kernel_support::session_files::describe(&project.join(session)),
+        None => "the project directory is unknown".to_string(),
+    };
+    format!(
+        "the compaction reported: {compaction:?}\nthe exit: {exit:?}\nthe goal anchor: {:?}\n{files}",
+        kernel.goal_anchor()
+    )
+}
+
 fn compact_then_leave(finished_first: bool) {
     if skipped() {
         return;
@@ -1186,7 +1213,12 @@ fn compact_then_leave(finished_first: bool) {
             });
         assert!(matches!(exit, Exit::Settled(_)), "{exit:?}");
         let after = content_of(&mut kernel, &mut inbox, 4, SESSION);
-        assert_ne!(after, before, "the compaction left the content as it was");
+        assert_ne!(
+            after,
+            before,
+            "the compaction left the content as it was\n{}",
+            what_was_left(&mut kernel, &mut inbox, &exit, SESSION)
+        );
         assert_eq!(kernel.goal_anchor(), Some(after));
     });
 }
@@ -1557,6 +1589,51 @@ fn a_goal_that_was_not_saved_moves_no_anchor_until_it_is() {
         assert_eq!(goal_of(&session)["objective"], "write the docs");
         assert_ne!(kernel.goal_anchor(), anchor);
     });
+}
+
+#[test]
+fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_application() {
+    if skipped() {
+        return;
+    }
+    let create = |n: usize| {
+        (
+            "CronCreate".to_string(),
+            json!({ "prompt": format!("WAKE-{n}"), "delaySeconds": 0 }),
+        )
+    };
+    let mut script = vec![Step::Tools((0..6).map(create).collect()), text("scheduled")];
+    script.extend((0..8).map(|n| text(&format!("woke {n}"))));
+    let world = World::new(script);
+    let mut a = world.tui(&[]);
+    let mut peer = world.peer("metawork");
+    peer.look();
+    say(&mut a, "first question");
+    until(&mut a, "⏺ scheduled");
+    let id = id_of(&world.only_session());
+
+    let limit = Instant::now() + Duration::from_secs(12);
+    while peer.seen(&id)["occupancy"]["state"] != "free" {
+        assert!(Instant::now() < limit, "still held\n{}", a.dump());
+        let (status, answer) = peer.ask(&id);
+        assert_eq!(status, 0, "{answer}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    peer.open(&id);
+    peer.becomes_ready_to_hand_over();
+    until(
+        &mut a,
+        "Scheduled wake-up cancelled: this session was continued in MetaWork.",
+    );
+    a.wait_for("nothing is running", |s| s.status().contains("input"));
+    peer.runs("the next question");
+    let fired = world
+        .asked()
+        .iter()
+        .filter(|text| text.contains("WAKE-"))
+        .count();
+    assert!(fired < 6, "{:?}", world.asked());
+    peer.close();
 }
 
 mod stuck_tool {

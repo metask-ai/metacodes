@@ -1258,8 +1258,13 @@ pub fn apply_all<K: Kernel>(
     while !queue.is_empty() {
         let mut next = Vec::new();
         for effect in queue {
-            if let Some(event) = apply(state, effect, kernel, pending) {
-                next.extend(dispatch(state, event, Instant::now()));
+            match super::attach::admit(state, effect) {
+                Ok(effect) => {
+                    if let Some(event) = apply(state, effect, kernel, pending) {
+                        next.extend(dispatch(state, event, Instant::now()));
+                    }
+                }
+                Err(fx) => next.extend(fx),
             }
         }
         queue = next;
