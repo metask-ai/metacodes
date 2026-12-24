@@ -780,3 +780,49 @@ fn a_late_preview_from_a_cancelled_report_is_not_attached_to_a_new_one() {
         assert!(d.kernel.feedback_calls.is_empty(), "{cancel}");
     }
 }
+
+#[test]
+fn a_question_nobody_answers_after_an_error_does_not_hold_back_the_wakeups() {
+    for answered_during_the_run in [false, true] {
+        let mut d = Driver::new(
+            "await-input\nassistant done\nend\n",
+            100,
+            30,
+            Path::new("/work/project"),
+        );
+        let root = tempfile::tempdir().unwrap();
+        d.kernel.state_root = Some(root.path().to_path_buf());
+        d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+        d.state.feedback.prompt = true;
+        d.state.cron_poll = true;
+        api_error(&mut d, r#"{"category":"network","message":"no route"}"#);
+        assert_eq!(last(&d).1, feedback::ASK_ERROR_SESSION);
+
+        d.kernel.due = vec!["check the build".into()];
+        d.state.clock += std::time::Duration::from_secs(2);
+        d.event(Event::Tick);
+        assert_eq!(d.kernel.inputs, ["check the build"]);
+        assert!(d.state.is_generating());
+        assert!(feedback::active(&d.state));
+        if answered_during_the_run {
+            send(&mut d, "y");
+        }
+        for _ in 0..4 {
+            d.advance(1);
+        }
+        assert!(!d.state.is_generating());
+        if !answered_during_the_run {
+            assert!(d.kernel.exports.is_empty());
+            send(&mut d, "y");
+        }
+        assert_eq!(d.kernel.exports.len(), 1);
+        assert!(last(&d).1.ends_with(feedback::ASK_UPLOAD));
+        assert_eq!(d.kernel.inputs, ["check the build"]);
+
+        d.kernel.due = vec!["check again".into()];
+        d.state.clock += std::time::Duration::from_secs(120);
+        d.event(Event::Tick);
+        d.event(Event::Tick);
+        assert_eq!(d.kernel.inputs, ["check the build"]);
+    }
+}

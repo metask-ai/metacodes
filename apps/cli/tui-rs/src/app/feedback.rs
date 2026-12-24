@@ -449,6 +449,14 @@ fn reask(state: &mut UiState, question: &str) -> Vec<Effect> {
     Vec::new()
 }
 
+pub fn asks_by_itself(state: &UiState) -> bool {
+    state
+        .feedback
+        .flow
+        .as_ref()
+        .is_some_and(|f| f.kind == Kind::Error && f.step == Step::Attach)
+}
+
 pub fn awaiting_yes_or_no(state: &UiState) -> bool {
     state
         .feedback
