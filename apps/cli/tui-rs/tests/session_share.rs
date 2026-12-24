@@ -1816,7 +1816,7 @@ fn a_session_chosen_while_sessions_move_leads_back_to_the_list_and_opens_later()
     choose_other(&mut d);
     shows(&d, "Resume a session");
     shows(&d, MOVING);
-    hides(&d, "load failed");
+    hides(&d, "Could not open");
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
 
     press(&mut d, KeyCode::Enter);
