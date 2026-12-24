@@ -928,14 +928,19 @@ pub const SessionHost = struct {
                     if ((f.is_legacy_root or f.is_legacy_hash) and self.options.transcripts) {
                         try transcript.checkWritableFormat(f.path, self.gpa);
                         const canonical_hash = try transcript.sessionCwdHash(request_arena.allocator(), session_cwd);
-                        if (session_migrate.migrateSingleSession(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id)) |_| {
-                            dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id);
-                        } else |err| switch (err) {
+                        const place = session_migrate.moveForResume(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id, .{}) catch |err| switch (err) {
                             error.SessionLocked => return error.SessionAlreadyOpen,
                             error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => {
-                                log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), f.path, @errorName(err) });
+                            error.MigrationLockBusy, error.OutOfMemory => |e| return e,
+                        };
+                        switch (place) {
+                            .shared => dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id),
+                            .stays => |why| {
+                                log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), f.path, @errorName(why) });
+                                restore.left_in_place = .{
+                                    .sessions_root = sessions_root.path,
+                                    .shared_dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id),
+                                };
                             },
                         }
                     }
@@ -1099,6 +1104,7 @@ const HostRestore = struct {
     record: ?ui_request_store.Suspended = null,
     session_lock: ?session_lock.SessionLock = null,
     resolved_dir: []const u8 = "",
+    left_in_place: ?session_migrate.LeftInPlace = null,
 
     fn read(ctx: *anyopaque, conversation: *Conversation) agent_session.RestoredSessionState.ReadError!void {
         const self: *HostRestore = @ptrCast(@alignCast(ctx));
@@ -1110,6 +1116,7 @@ const HostRestore = struct {
         if (hosted.host.options.transcripts) {
             try transcript.checkWritableFormat(dir, hosted.gpa);
             self.session_lock = try session_lock.SessionLock.acquire(dir);
+            if (self.left_in_place) |left| try left.confirm();
             try transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?);
         } else {
             try transcript.loadTranscript(conversation, dir, hosted.gpa);
@@ -2244,7 +2251,7 @@ pub const HostedSession = struct {
         self.provider_kind = route.binding.provider_kind;
         self.mutex.unlock();
         // The transcript's meta names the model; the writer borrows this copy.
-        if (self.writer) |*writer| writer.model = self.model;
+        if (self.writer) |*writer| writer.setModel(self.model);
         self.gpa.free(previous);
         if (self.held_route) |*old| old.deinit();
         self.held_route = held;
@@ -2277,7 +2284,7 @@ pub const HostedSession = struct {
         self.model = copy;
         self.mutex.unlock();
         // The transcript's meta names the model; the writer borrows this copy.
-        if (self.writer) |*writer| writer.model = self.model;
+        if (self.writer) |*writer| writer.setModel(self.model);
         self.gpa.free(previous);
     }
 

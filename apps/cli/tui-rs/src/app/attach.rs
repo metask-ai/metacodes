@@ -13,6 +13,8 @@ use super::Event;
 use super::UiState;
 use super::gate;
 use super::goal;
+use super::load_failure;
+use super::load_failure::Start;
 use super::sessions;
 use super::share_text as text;
 use super::share_text::App;
@@ -50,6 +52,8 @@ use crate::kernel::share::Removal;
 use crate::kernel::share::RequestId;
 use crate::kernel::share::SeenRequest;
 use crate::kernel::share::SessionText;
+use crate::kernel::share::mark_denied;
+use crate::kernel::share_steps::ExitClock;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
 
@@ -66,8 +70,8 @@ pub const FLASH: Duration = Duration::from_secs(2);
 pub const COPY_PROBE: Duration = Duration::from_millis(500);
 pub const NOTE: Duration = Duration::from_secs(8);
 pub const EXIT_WAIT: Duration = Duration::from_secs(5);
+pub const EXIT_CEILING: Duration = Duration::from_secs(30);
 pub const CLOSED_WINDOW_WAIT: Duration = Duration::from_secs(3);
-pub const UNSAVED_TURN_WAIT: Duration = Duration::from_secs(60);
 pub const SAVING_AFTER: Duration = Duration::from_millis(500);
 const MAX_CONFIRMS: u8 = 3;
 
@@ -149,6 +153,13 @@ pub enum Remote {
     HandingOver(App),
     Held(Holder),
     Gone,
+    Unavailable(String),
+}
+
+impl Remote {
+    fn missing(&self) -> bool {
+        matches!(self, Remote::Gone | Remote::Unavailable(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +416,7 @@ pub struct Share {
     pub saving: bool,
     pub turn_at_risk: bool,
     kept_notices: Vec<Cell>,
+    pub(super) list_notice: Option<String>,
     unreleased: Option<String>,
     opening: Option<Opening>,
     cancelled: Vec<Cancelled>,
@@ -431,6 +443,7 @@ impl Default for Share {
             saving: false,
             turn_at_risk: false,
             kept_notices: Vec::new(),
+            list_notice: None,
             unreleased: None,
             opening: None,
             cancelled: Vec::new(),
@@ -657,7 +670,8 @@ impl Viewer {
     }
 
     pub fn can_fork(&self) -> bool {
-        !matches!(self.remote, Remote::HandingOver(_) | Remote::Gone)
+        !self.remote.missing()
+            && !matches!(self.remote, Remote::HandingOver(_))
             && !matches!(
                 self.takeover,
                 Takeover::Requesting { .. } | Takeover::Confirming
@@ -1009,16 +1023,8 @@ pub fn settle_box(state: &mut UiState) {
         }
         state.search = None;
         state.help_open = false;
-    } else if let Some(kept) = state.share.draft.take() {
-        settle_typing(state);
-        let restored = kept.before(boxed_draft(state));
-        clear_box(state);
-        state.set_draft(&restored.text);
-        let cursor = restored
-            .cursor
-            .saturating_sub(usize::from(state.shell_mode));
-        state.composer.set_cursor(cursor);
-        state.menu_dismissed = Some(state.composer.text().to_string());
+    } else {
+        restore_draft(state);
     }
     if card && !state.share.card_up {
         state.share.gate = gate::Gate::new(state.answer_timing);
@@ -1026,6 +1032,37 @@ pub fn settle_box(state: &mut UiState) {
         state.share.card_fresh = true;
     }
     state.share.card_up = card;
+}
+
+fn restore_draft(state: &mut UiState) {
+    let Some(kept) = state.share.draft.take() else {
+        return;
+    };
+    settle_typing(state);
+    let restored = kept.before(boxed_draft(state));
+    clear_box(state);
+    state.set_draft(&restored.text);
+    let cursor = restored
+        .cursor
+        .saturating_sub(usize::from(state.shell_mode));
+    state.composer.set_cursor(cursor);
+    state.menu_dismissed = Some(state.composer.text().to_string());
+}
+
+fn keep_before_draft(state: &mut UiState, text: String) {
+    let kept = state.share.draft.take().unwrap_or_default();
+    let returned = Draft {
+        cursor: text.len(),
+        text,
+    };
+    state.share.draft = Some(returned.before(kept));
+}
+
+pub fn put_before_draft(state: &mut UiState, text: String) {
+    keep_before_draft(state, text);
+    if !state.share.shows_card() {
+        restore_draft(state);
+    }
 }
 
 fn clear_box(state: &mut UiState) {
@@ -1040,24 +1077,7 @@ fn clear_box(state: &mut UiState) {
 
 fn give_back(state: &mut UiState, held: Held) {
     if let Held::Line(line) = held {
-        let kept = state.share.draft.take().unwrap_or_default();
-        let returned = Draft {
-            cursor: line.len(),
-            text: line,
-        };
-        state.share.draft = Some(returned.before(kept));
-    }
-}
-
-fn unqueue(state: &mut UiState) {
-    let queued = std::mem::take(&mut state.queued);
-    give_back_queued(state, queued);
-}
-
-fn give_back_queued(state: &mut UiState, queued: Vec<super::Queued>) {
-    let unsent: Vec<String> = queued.into_iter().map(|queued| queued.text).collect();
-    if !unsent.is_empty() {
-        give_back(state, Held::Line(unsent.join("\n")));
+        keep_before_draft(state, line);
     }
 }
 
@@ -1081,6 +1101,7 @@ pub fn open(state: &mut UiState, target: OpenTarget) -> Vec<Effect> {
 pub fn start_up(state: &mut UiState, target: OpenTarget) -> Vec<Effect> {
     let viewer = Viewer::of(target.clone(), Came::Opened, state.clock);
     state.share.become_viewer(viewer);
+    state.start = Start::Opening;
     state.share.kept_notices = state
         .transcript
         .cells()
@@ -1116,7 +1137,7 @@ fn repeat_notices_after_opening(state: &mut UiState) {
     repeat_kept_notices(state);
 }
 
-fn repeat_kept_notices(state: &mut UiState) {
+pub fn repeat_kept_notices(state: &mut UiState) {
     for notice in std::mem::take(&mut state.share.kept_notices) {
         state.transcript.push_cell(notice);
     }
@@ -1177,19 +1198,29 @@ fn not_opened(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<Effect
         .filter(|v| v.target.id == target.id)
     {
         viewer.load_failed = Some(why.to_string());
-        return vec![Effect::Redraw];
+        if state.start == Start::Settled {
+            return vec![Effect::Redraw];
+        }
     }
-    unqueue(state);
-    say(
-        state,
-        CellKind::CommandResult,
-        &format!(
-            "load failed: {} (session state unchanged)",
-            sessions::shown(why)
-        ),
-    );
-    state.transcript.scroll_to_bottom();
-    vec![Effect::Redraw]
+    sessions::not_opened(state, &target.id, &target.line, why)
+}
+
+fn back_to_the_list(state: &mut UiState, target: &OpenTarget, why: &str) -> Vec<Effect> {
+    let viewed = state
+        .share
+        .viewer()
+        .is_some_and(|v| v.target.id == target.id);
+    if viewed || state.start != Start::Settled {
+        return not_opened(state, target, why);
+    }
+    super::give_back_queued(state);
+    state.share.list_notice = Some(sessions::shown(why));
+    vec![
+        Effect::Kernel(super::calls::Ask::SessionsQuery(
+            crate::kernel::SessionListQuery::default(),
+        )),
+        Effect::Redraw,
+    ]
 }
 
 const NOT_FOUND: &str = "session_not_found";
@@ -1354,7 +1385,17 @@ fn probed(state: &mut UiState, seen: Result<Option<Probed>, String>) -> Vec<Effe
             }
             return with(fx, Effect::Redraw);
         }
-        Err(_) => {
+        Err(why) => {
+            if waiting.is_none() {
+                if !matches!(viewer.remote, Remote::Unavailable(_))
+                    && let Some(told) = load_failure::denied(&why)
+                {
+                    viewer.remote = Remote::Unavailable(text::denied(&told));
+                }
+                if matches!(viewer.remote, Remote::Unavailable(_)) {
+                    viewer.takeover = Takeover::None;
+                }
+            }
             return match waiting {
                 Some((_, true)) => withdraw(state, Some(Fail::NoResponse)),
                 _ => vec![Effect::Redraw],
@@ -1492,7 +1533,7 @@ fn catch_up(state: &mut UiState) -> Vec<Effect> {
     if viewer.reading.is_some()
         || viewer.disk_hint.is_none()
         || viewer.load_failed.is_some()
-        || viewer.remote == Remote::Gone
+        || viewer.remote.missing()
         || (current && !viewer.read_failed)
     {
         return Vec::new();
@@ -1708,6 +1749,8 @@ fn requested(state: &mut UiState, answer: HandoffAnswer) -> Vec<Effect> {
         }
         HandoffAnswer::Pending => viewer.remote = Remote::HandingOver(App::Unknown),
         HandoffAnswer::NotFound => {
+            viewer.remote = Remote::Unavailable(text::UNAVAILABLE.to_string());
+            viewer.takeover = Takeover::Failed(Fail::Other(NOT_FOUND.to_string()));
             viewer.probed_at = None;
             return vec![probe(viewer, now), Effect::Redraw];
         }
@@ -1783,7 +1826,11 @@ fn read_finished(
                 vec![Effect::RedrawNow]
             }
             Err(why) => {
-                say(state, CellKind::ResultDanger, &sessions::shown(&why));
+                say(
+                    state,
+                    CellKind::ResultDanger,
+                    &super::load_failure::in_words(&why),
+                );
                 state.transcript.scroll_to_bottom();
                 vec![Effect::Redraw]
             }
@@ -1808,8 +1855,14 @@ fn read_finished(
             return match result {
                 Ok(mut content) => {
                     show_skill_calls(&mut content.messages);
+                    let waiting = std::mem::take(&mut state.pending_cron);
+                    let stop_owed = state.wakeup_stop_owed;
+                    let wakeups = state.share.wakeups;
                     let mut fx =
                         sessions::resumed(state, &target.line, &content.messages, target.untitled);
+                    state.pending_cron = waiting;
+                    state.wakeup_stop_owed = stop_owed;
+                    state.share.wakeups = wakeups;
                     fx.extend(title_after(state, &target));
                     fx
                 }
@@ -1866,7 +1919,7 @@ fn viewing(
     viewer.running_since = running_since(&viewer.remote, now);
     let (_, shown) = absorb(state, None, Plan::All, content);
     viewer.shown = shown;
-    give_back_queued(state, dropped);
+    super::give_back(state, dropped);
     repeat_notices_after_opening(state);
     state.share.become_viewer(viewer);
     state.share.notice = None;
@@ -1990,13 +2043,16 @@ fn cancel_opening(state: &mut UiState) -> Vec<Effect> {
             }
         }
     }
-    unqueue(state);
-    if let Some(viewer) = state.share.viewer_mut() {
-        if viewer.shown.is_none() && viewer.load_failed.is_none() {
-            fx.push(Effect::NewSession);
-        } else if fx.is_empty() {
-            fx.push(probe(viewer, now));
-        }
+    super::give_back_queued(state);
+    if state.start != Start::Settled {
+        state.start = Start::Choosing(None);
+        fx.extend(sessions::choose_again());
+        return fx;
+    }
+    if fx.is_empty()
+        && let Some(viewer) = state.share.viewer_mut()
+    {
+        fx.push(probe(viewer, now));
     }
     fx.push(Effect::Redraw);
     fx
@@ -2030,6 +2086,7 @@ fn refused(state: &mut UiState, target: OpenTarget, how: How, refusal: OpenRefus
             OpenRefusal::InUse | OpenRefusal::HandingOver => {
                 vec![act(Act::LookToView { target, handing })]
             }
+            OpenRefusal::Busy(why) => back_to_the_list(state, &target, &why),
             OpenRefusal::Failed(why) => not_opened(state, &target, &why),
         };
     }
@@ -2038,7 +2095,7 @@ fn refused(state: &mut UiState, target: OpenTarget, how: How, refusal: OpenRefus
         return fx;
     };
     match refusal {
-        OpenRefusal::Failed(why) => viewer.load_failed = Some(why),
+        OpenRefusal::Busy(why) | OpenRefusal::Failed(why) => viewer.load_failed = Some(why),
         OpenRefusal::HandingOver => {
             viewer.load_failed = None;
             viewer.remote = Remote::HandingOver(App::Unknown);
@@ -2221,7 +2278,7 @@ fn sync_failed(state: &mut UiState, mut syncing: Syncing, why: String) -> Vec<Ef
     if let How::Send(held) = &syncing.how {
         give_back(state, held.clone());
     }
-    give_back_queued(state, std::mem::take(&mut syncing.dropped));
+    super::give_back(state, std::mem::take(&mut syncing.dropped));
     let mut viewer = syncing.abandoned(why, now);
     let fx = vec![
         act(Act::Drop {
@@ -2300,16 +2357,24 @@ pub fn surface_clear(state: &UiState) -> bool {
         && state.share.accepts_work()
         && !state.awaiting_post_switch_effort()
         && state.dialog.is_none()
-        && state.picker.is_none()
+        && !choosing(state)
         && state.help_dialog.is_none()
-        && state.skills_dialog.is_none()
-        && state.resume_picker.is_none()
-        && state.login_dialog.is_none()
-        && state.metask_dialog.is_none()
-        && state.metask_kept.is_none()
         && state.viewer.is_none()
-        && state.teamwork.is_none()
-        && !super::feedback::active(state)
+}
+
+fn choosing(state: &UiState) -> bool {
+    box_opened(state) || super::feedback::asks_by_itself(state)
+}
+
+pub fn box_opened(state: &UiState) -> bool {
+    state.picker.is_some()
+        || state.skills_dialog.is_some()
+        || state.resume_picker.is_some()
+        || state.login_dialog.is_some()
+        || state.metask_dialog.is_some()
+        || state.metask_kept.is_some()
+        || state.teamwork.is_some()
+        || (super::feedback::active(state) && !super::feedback::asks_by_itself(state))
 }
 
 fn wakeup_waits(state: &UiState) -> bool {
@@ -2518,8 +2583,7 @@ fn handed_over(state: &mut UiState, outcome: HandedOver) -> Vec<Effect> {
         state.auto_title_polled_at = None;
     }
     let host_loop = state.loop_remaining.take().is_some();
-    let taken = !std::mem::take(&mut state.pending_cron).is_empty();
-    state.share.wakeups = Wakeups::default();
+    let taken = drop_wakeups(state);
     if app.is_none() {
         state.push_result(&format!("{}\n{}", text::RELEASED, text::SEND_TO_CONTINUE));
     }
@@ -2559,7 +2623,7 @@ fn list_ids(state: &UiState) -> Vec<String> {
     let Some(picker) = &state.resume_picker else {
         return Vec::new();
     };
-    let visible = sessions::list_rows(state.height as usize);
+    let visible = sessions::visible_rows(state);
     picker
         .sessions
         .iter()
@@ -2619,6 +2683,7 @@ pub fn tick(state: &mut UiState) -> Vec<Effect> {
     }
     let focused = state.share.focused;
     let opening = state.share.opening();
+    let settled = state.start == Start::Settled;
     match &mut state.share.attachment {
         Attachment::Viewer(viewer) => {
             if viewer.flash_until.is_some_and(|until| now >= until) {
@@ -2640,7 +2705,7 @@ pub fn tick(state: &mut UiState) -> Vec<Effect> {
                     view: viewer.target.id.clone(),
                 }));
             }
-            if due && !opening && viewer.remote != Remote::Gone {
+            if due && settled && !opening && viewer.remote != Remote::Gone {
                 fx.push(probe(viewer, now));
             }
         }
@@ -2677,6 +2742,21 @@ pub fn wakeup_taken(state: &mut UiState) -> Vec<Effect> {
     ask_for_handoff(state)
 }
 
+fn drop_wakeups(state: &mut UiState) -> bool {
+    state.wakeup_stop_owed = false;
+    state.share.wakeups = Wakeups::default();
+    !std::mem::take(&mut state.pending_cron).is_empty()
+}
+
+pub fn leave_wakeups(state: &mut UiState) {
+    if drop_wakeups(state) {
+        state
+            .share
+            .kept_notices
+            .push(Cell::new(CellKind::Notice, text::WAKEUP_LEFT_BEHIND));
+    }
+}
+
 fn cancel_wakeups(state: &mut UiState) -> Vec<Effect> {
     if std::mem::take(&mut state.pending_cron).is_empty() {
         return Vec::new();
@@ -2699,10 +2779,10 @@ pub fn focus(state: &mut UiState, focused: bool) -> Vec<Effect> {
     state.share.list.checked_at = None;
     let mut fx: Vec<Effect> = probe_list(state).into_iter().collect();
     let now = state.clock;
-    let opening = state.share.opening();
+    let idle = state.start == Start::Settled && !state.share.opening();
     if let Some(viewer) = state.share.viewer_mut()
         && viewer.remote != Remote::Gone
-        && !opening
+        && idle
     {
         fx.push(probe(viewer, now));
     }
@@ -3085,6 +3165,7 @@ pub fn needs_session(effect: &Effect) -> bool {
         Effect::AfterFrame(inner) => needs_session(inner),
         Effect::Kernel(ask) => match ask {
             Ask::Retry
+            | Ask::Rewind
             | Ask::Compact
             | Ask::Resume { .. }
             | Ask::Goal(_)
@@ -3189,6 +3270,7 @@ fn never_started(state: &mut UiState, effect: Effect) -> Vec<Effect> {
         _ => return Vec::new(),
     }
     state.phase = super::Phase::Input;
+    state.run_draft = None;
     if state.share.viewer().is_some() {
         cancel_wakeups(state);
     }
@@ -3204,6 +3286,7 @@ fn look<K: Kernel + ?Sized>(kernel: &mut K, session_id: &str) -> Result<Option<P
     match seen.found {
         Found::There(probed) => Ok(Some(*probed)),
         Found::Deleted => Ok(None),
+        Found::Denied => Err(mark_denied("the engine may not look for it", "")),
         Found::Missing => Err(NOT_FOUND.to_string()),
     }
 }
@@ -3338,13 +3421,11 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, act: Act) -> Option<Event> {
     Some(Event::Share(answer))
 }
 
-pub fn exit_wait(ended: bool, on_windows: bool, unsaved_turn: bool) -> Duration {
+pub fn exit_clock(ended: bool, on_windows: bool) -> ExitClock {
     if ended && on_windows {
-        CLOSED_WINDOW_WAIT
-    } else if unsaved_turn {
-        UNSAVED_TURN_WAIT
+        ExitClock::fixed(CLOSED_WINDOW_WAIT)
     } else {
-        EXIT_WAIT
+        ExitClock::new(EXIT_WAIT, EXIT_CEILING)
     }
 }
 
@@ -3354,29 +3435,37 @@ pub fn leave<K: Kernel + ?Sized>(
     limit: Duration,
     stop: &mut dyn FnMut(&UiState, Duration) -> bool,
 ) -> Option<String> {
-    if !state.share.on {
-        return None;
+    leave_timed(state, kernel, &ExitClock::fixed(limit), stop)
+}
+
+pub fn leave_timed<K: Kernel + ?Sized>(
+    state: &mut UiState,
+    kernel: &mut K,
+    clock: &ExitClock,
+    stop: &mut dyn FnMut(&UiState, Duration) -> bool,
+) -> Option<String> {
+    if let Some(viewer) = state.share.viewer().filter(|_| state.share.on)
+        && let Takeover::Requesting { request, .. } = &viewer.takeover
+    {
+        let _ = kernel.cancel_handoff(&viewer.target.id, request);
     }
-    if let Some(viewer) = state.share.viewer() {
-        if let Takeover::Requesting { request, .. } = &viewer.takeover {
-            let _ = kernel.cancel_handoff(&viewer.target.id, request);
+    let asked = Instant::now();
+    if !state.share.on || state.share.viewer().is_some() || state.share.syncing().is_some() {
+        let ended = kernel.wind_down(clock, &mut |wait| {
+            state.share.saving = asked.elapsed() >= SAVING_AFTER;
+            stop(state, wait)
+        });
+        if !ended {
+            given_up(state);
         }
         return None;
     }
-    if state.share.syncing().is_some() {
-        return None;
-    }
-    let asked = Instant::now();
-    let exit = kernel.settle_for_exit(limit, &mut |wait| {
+    let exit = kernel.settle_for_exit(clock, &mut |wait| {
         state.share.saving = asked.elapsed() >= SAVING_AFTER;
         stop(state, wait)
     });
     let Exit::Settled(settlement) = exit else {
-        crate::term::console_log::record(|| "left before the session was settled".to_string());
-        state.share.turn_at_risk = state.is_generating();
-        if state.share.turn_at_risk {
-            crate::term::console_log::record(|| text::TURN_AT_RISK.to_string());
-        }
+        given_up(state);
         return None;
     };
     let mut warnings = Vec::new();
@@ -3392,4 +3481,12 @@ pub fn leave<K: Kernel + ?Sized>(
         warnings.push(text::goal_unsaved(&why));
     }
     (!warnings.is_empty()).then(|| warnings.join("\n"))
+}
+
+fn given_up(state: &mut UiState) {
+    crate::term::console_log::record(|| "left before the session was settled".to_string());
+    state.share.turn_at_risk = state.is_generating();
+    if state.share.turn_at_risk {
+        crate::term::console_log::record(|| text::TURN_AT_RISK.to_string());
+    }
 }

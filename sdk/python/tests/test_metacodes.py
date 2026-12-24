@@ -502,6 +502,23 @@ print(json.dumps(requests))
         self.assertEqual(recovered.stop_reason, "end_turn")
         self.assertIsNone(recovered.model_error)
 
+    def test_a_message_too_large_for_the_window_is_left_out_with_zero_attempts(self) -> None:
+        with MockProvider([("text", "small answer")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                left_out = session.run("h" * (1024 * 1024))
+                answered = session.run("small")
+        self.assertEqual(left_out.stop_reason, "api_error")
+        detail = left_out.model_error
+        self.assertEqual(detail.category, "context_window")
+        self.assertEqual(detail.code, "message_exceeds_context_window")
+        self.assertEqual(detail.attempts, 0)
+        self.assertIsNone(detail.http_status)
+        self.assertEqual(detail.retry, "not_retryable")
+        self.assertIn("K tokens", detail.message)
+        self.assertEqual(answered.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 1)
+
     def test_a_stream_cut_after_thinking_is_sent_again_under_the_budget(self) -> None:
         # Issue #452: thinking, then the body ends with no stop reason.
         events = []
@@ -2284,7 +2301,7 @@ runtime.close()
                 f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
                 "import metacodes",
                 "from mock_provider import MockProvider",
-                "assert metacodes.ABI_REVISION == 38",
+                "assert metacodes.ABI_REVISION == 39",
                 "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
                 "migrate_src = os.environ['TEST_MIGRATE_SRC']",
                 "workspace = os.environ['TEST_WORKSPACE']",

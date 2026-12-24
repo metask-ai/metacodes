@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
+const platform_paths = @import("metacodes-internal").platform.paths;
 const app_mod = @import("app.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const delivery_cadence_mod = @import("metacodes-internal").core.delivery_cadence;
@@ -37,6 +38,7 @@ const tool_context_mod = @import("metacodes-internal").tools.context;
 const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
 const writer_backend = @import("metacodes-internal").core.writer_backend;
 const stream_json_mod = @import("stream_json_backend.zig");
+const sandbox_exec = @import("metacodes-internal").sandbox.exec;
 const util_json = @import("metacodes-internal").util.json;
 
 /// A headless invocation must not wait forever on a child that never exits.
@@ -194,7 +196,8 @@ pub fn run(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
         return 1;
     }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
@@ -202,6 +205,8 @@ pub fn run(
         std.debug.print("error: empty prompt\n", .{});
         return 1;
     }
+    const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
+    defer if (task_hint_env) |hint| allocator.free(hint);
 
     // A headless caller owns stdin and cannot answer an interactive permission
     // prompt.  This must be set on the session PermissionContext itself (rather
@@ -226,8 +231,13 @@ pub fn run(
         const conv_allocator = app.conversation.allocator;
         const user_msg = try buildImageUserMessage(conv_allocator, trimmed, image_paths);
         errdefer user_msg.deinit(conv_allocator);
+        if (refuseOversizedInput(app, allocator, agent_loop.userMessageTokens(user_msg))) {
+            user_msg.deinit(conv_allocator);
+            return 1;
+        }
         try app.conversation.append(user_msg);
     } else {
+        if (refuseOversizedInput(app, allocator, agent_loop.userTextTokens(trimmed))) return 1;
         try app.conversation.appendText(.user, trimmed);
     }
 
@@ -267,6 +277,12 @@ pub fn run(
     // host-run 裁决:开工即钉住检查命令(内容哈希),收尾比对后由 host 执行。
     const host_check_mod = @import("metacodes-internal").core.host_check;
     const host_check_pin: ?host_check_mod.Pin = if (self_evo_enabled) host_check_mod.Pin.fromEnv() else null;
+    const git_confinement_mod = @import("metacodes-internal").sandbox.git_confinement;
+    var hidden_watch: git_confinement_mod.Watch = .{ .gpa = allocator };
+    defer hidden_watch.deinit();
+    if (host_check_pin != null) if (app.sandboxPtr()) |sandbox| if (sandbox.enabled) {
+        hidden_watch = try .takeIn(allocator, app.cwdAbs(), sandbox.deny_read);
+    };
     var self_evo_ingested: usize = 0;
     var provisional_gate: ?*self_evolution_mod.ProvisionalGate = null;
     defer if (provisional_gate) |pg| pg.deinit();
@@ -284,11 +300,11 @@ pub fn run(
             // 就把 host 提供的已完成 trial 结局写进 KG,召回面立即可见。
             const ingested = self_evolution_mod.ingestOutcomes(allocator, known_graph);
             self_evo_ingested = ingested;
-            if (std.c.getenv("METACODES_TASK_HINT")) |hint_c| {
+            if (task_hint_env) |hint| {
                 obligation_runtime = obligation_gate_mod.load(
                     allocator,
                     known_graph,
-                    std.mem.span(hint_c),
+                    hint,
                 );
             }
             if (run_control) |control| {
@@ -379,6 +395,7 @@ pub fn run(
         else
             null,
     );
+    if (run_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     run_options.obligations = obligation_runtime;
     run_options.model_error_out = model_error_out;
     // Lesson headers name the run by its journal id (stable for the Run).
@@ -395,6 +412,7 @@ pub fn run(
     defer integrity_report.deinit();
     if (run_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
+    printMissingSandboxNotice(app.sandboxPtr());
     const result = agent_loop.run(
         &app.conversation,
         app.provider(),
@@ -420,7 +438,7 @@ pub fn run(
     // 失败静默。
     if (obligation_runtime) |runtime| {
         if (app.kg) |*known_graph| {
-            const hint: []const u8 = if (std.c.getenv("METACODES_TASK_HINT")) |h| std.mem.span(h) else "";
+            const hint: []const u8 = task_hint_env orelse "";
             const rid: []const u8 = if (run_control) |control| blk: {
                 const b = control.journal.runBinding() catch break :blk "unbound";
                 break :blk b.run_id.asSlice();
@@ -437,7 +455,7 @@ pub fn run(
         // host-run 裁决先于 endOfRun:裁决行入库后,author 的 task_context
         // 与下一轮注入立即可见(模型不可干预,失败静默降级)。
         if (host_check_pin) |*pin| {
-            const hint: []const u8 = if (std.c.getenv("METACODES_TASK_HINT")) |h| std.mem.span(h) else "";
+            const hint: []const u8 = task_hint_env orelse "";
             // 裁决用的 outcome note 要的是**这次 Run 的结果**。conversation 尾条可能是工具调用
             // 前的过程说明,也可能是被主机拒绝的"过早最终答案"——拿它当结论会污染自演化的
             // 输入。core 已经定性好了,优先用;没定性出结果才退回旧取法。
@@ -475,6 +493,9 @@ pub fn run(
                         .session = app.session_id,
                         .state_root = app.stateRoot(),
                         .model_tiers = app.activeModelTiers(),
+                        .sandbox = app.sandboxPtr(),
+                        .home_dir = if (@import("metacodes-internal").sandbox.config.isOn(app.sandboxPtr())) app.homeDir() else "",
+                        .hidden_watch = &hidden_watch,
                     },
                 } else null
             else
@@ -488,6 +509,7 @@ pub fn run(
                 @intCast(@import("metacodes-internal").util.time.nowWallNs()),
                 if (learning_mode != null) &learning_evidence else null,
                 if (end_verifier) |*v| v else null,
+                .{ .sandbox = app.sandboxPtr(), .home_dir = app.homeDir(), .watch = &hidden_watch },
             );
             if (learning_mode) |mode| {
                 _ = learning_end_of_run_mod.run(allocator, .{
@@ -568,7 +590,7 @@ pub fn run(
     const abort_reason = app.abort.reason();
 
     if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, result, &app.usage, app.activeModel());
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
     } else {
         // 纯文本：直接打模型最终回复 + 结尾换行
         writeStdout(final_text);
@@ -678,7 +700,7 @@ pub fn buildOptions(
         .learning_turn = learning_turn_mod.inRunOptions(
             learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
             check_gate != null,
-            learning_turn_mod.taskHintFromEnv(),
+            "",
         ),
         .test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe),
         .delivery_cadence_thresholds = .{
@@ -764,7 +786,8 @@ pub fn resumeSuspended(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
         return 1;
     }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);
@@ -855,10 +878,14 @@ pub fn resumeSuspended(
         run_control.formalGate(),
     );
     resume_options.output_ledger = &output_ledger;
+    const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
+    defer if (task_hint_env) |hint| allocator.free(hint);
+    if (resume_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
     if (resume_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
+    printMissingSandboxNotice(app.sandboxPtr());
     const result = agent_loop.resumeRun(
         &app.conversation,
         app.provider(),
@@ -897,7 +924,7 @@ pub fn resumeSuspended(
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
     const abort_reason = app.abort.reason();
     if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, result, &app.usage, app.activeModel());
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
     } else {
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
@@ -1083,6 +1110,19 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
     return control;
 }
 
+fn refuseOversizedInput(app: *app_mod.App, allocator: std.mem.Allocator, input_tokens: usize) bool {
+    const tool_policy = HeadlessToolPolicy{ .disallowed_rules = app.config.disallowed_tools orelse "" };
+    const room = agent_loop.inputRoom(allocator, app.provider(), null, app.system_prompt, .{
+        .defs = app.tool_defs,
+        .hide_deferred_tools = true,
+        .execution_policy = tool_policy.executionPolicy(),
+    }, &app.conversation) orelse return false;
+    const overflow = agent_loop.inputOverflow(room, &app.conversation, input_tokens) orelse return false;
+    var text: [512]u8 = undefined;
+    std.debug.print("error: {s}\n", .{overflow.describe(&text)});
+    return true;
+}
+
 fn enterNonInteractivePermissionBoundary(ctx: *permission_mod.PermissionContext) bool {
     const previous = ctx.no_interactive_prompt;
     ctx.no_interactive_prompt = true;
@@ -1188,13 +1228,21 @@ fn emitJson(
     changes: ?*@import("metacodes-internal").core.file_change.Journal,
     integrity: ?*const test_integrity_mod.Report,
     mcp_unavailable: []const McpUnavailable,
+    sandbox: ?sandbox_exec.Presence,
     result: agent_loop.RunResult,
     usage: *const app_mod.UsageTotals,
     model: []const u8,
 ) !void {
-    const line = try buildResultLine(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, result, usage, model);
+    const plain = try buildResultLine(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, result, usage, model);
+    defer allocator.free(plain);
+    const line = try withSandbox(allocator, plain, sandbox);
     defer allocator.free(line);
     writeStdout(line);
+}
+
+pub fn withSandbox(allocator: std.mem.Allocator, line: []const u8, sandbox: ?sandbox_exec.Presence) error{OutOfMemory}![]u8 {
+    const present = sandbox orelse return allocator.dupe(u8, line);
+    return std.fmt.allocPrint(allocator, "{s},\"sandbox\":\"{s}\"}}\n", .{ line[0 .. line.len - "}\n".len], @tagName(present) });
 }
 
 /// 构造 result NDJSON 行(owned,含尾部 \n)。提 pub 供 L2 断言格式,不直接写 stdout。
@@ -1291,6 +1339,11 @@ pub fn mcpUnavailableNotice(allocator: std.mem.Allocator, servers: []const McpUn
     errdefer out.deinit();
     for (servers) |server| try out.writer.print("warning: MCP server '{s}' did not connect: {s}\n", .{ server.name, server.detail });
     return try out.toOwnedSlice();
+}
+
+fn printMissingSandboxNotice(settings: ?*const @import("metacodes-internal").sandbox.config.SandboxSettings) void {
+    if (sandbox_exec.presence(settings) != .unavailable) return;
+    std.debug.print("{s}\n", .{if (sandbox_exec.runsWithoutSandbox(settings)) sandbox_exec.missingSandboxNotice() else sandbox_exec.refusedRunNotice()});
 }
 
 fn printMcpUnavailableNotice(allocator: std.mem.Allocator, servers: []const McpUnavailable) void {

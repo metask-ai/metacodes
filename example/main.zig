@@ -156,8 +156,7 @@ pub fn main(init: std.process.Init) !void {
     // attaches the image beside the prompt as one ordered text+image user
     // record. Capability gating stays in core: a non-vision model fails with
     // ImageInputUnsupported before any network I/O.
-    const result = if (std.c.getenv("METACODES_IMAGE")) |image_env| blk: {
-        const image_path = std.mem.span(image_env);
+    const result = if (init.environ_map.get("METACODES_IMAGE")) |image_path| blk: {
         const media_type = mc.tool_read.imageMediaType(image_path) orelse {
             std.debug.print("[example] METACODES_IMAGE: unsupported image type: {s}\n", .{image_path});
             return;

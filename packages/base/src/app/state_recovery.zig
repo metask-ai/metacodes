@@ -13,6 +13,10 @@ pub const recovered_name = ".metacodes-recovered";
 pub const legacy_dir_name = "state";
 pub const notice_env = "METACODES_RECOVERED_STATE";
 
+pub fn handOverNotice(text: [:0]const u8) void {
+    platform.paths.setEnvUtf8(notice_env, text) catch platform.paths.setEnv(notice_env, text.ptr);
+}
+
 pub const What = enum { sign_in, settings, sessions, history, knowledge_graph, ledger, memory, other };
 
 const Entry = struct {
@@ -1364,4 +1368,22 @@ test "a models.toml that cannot be read on either side is a failure and nothing 
         _ = platform.fs.chmod(unreadable.ptr, 0o600);
         try testing.expectEqualStrings("bundled-models", try fx.get(fx.shared, "models.toml"));
     }
+}
+
+test "a recovery notice naming a non-ASCII path reaches the interface's UTF-8 read unchanged" {
+    const a = std.testing.allocator;
+    defer platform.paths.setEnvUtf8(notice_env, null) catch {};
+    const text = if (is_windows)
+        "recovered your sign-in from C:\\Users\\张三\\metacodes\\state (left in place)"
+    else
+        "recovered your sign-in from /home/张三/metacodes/state (left in place)";
+    handOverNotice(text);
+    const got = (try platform.paths.envOwned(a, notice_env)).?;
+    defer a.free(got);
+    try std.testing.expectEqualStrings(text, got);
+    const long = "x" ** (platform.paths.ENV_VALUE_MAX + 1);
+    handOverNotice(long);
+    const kept = (try platform.paths.envOwned(a, notice_env)).?;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(long, kept);
 }

@@ -1,0 +1,1 @@
+- Commands with line continuations are checked like any other command and ask unless a rule or the mode allows them.

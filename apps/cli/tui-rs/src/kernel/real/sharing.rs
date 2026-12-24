@@ -3,6 +3,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
+use super::super::saved_place::Attempt;
+use super::super::saved_place::LOOK_AGAIN;
+use super::super::saved_place::LeftBehind;
+use super::super::saved_place::Places;
 use super::super::share;
 use super::super::share::Confirmed;
 use super::super::share::ContentId;
@@ -25,6 +29,7 @@ use super::super::share::RequestId;
 use super::super::share::SeenRequest;
 use super::super::share::SessionText;
 use super::super::share::Settlement;
+use super::super::share_steps::ExitClock;
 use super::super::share_steps::Leaving;
 use super::super::share_steps::SessionSteps;
 use super::super::share_steps::confirm_and_offer;
@@ -40,9 +45,11 @@ const STOP_BACKGROUND: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const _: () = assert!(
     crate::term::rescue::ENDING_LIMIT_S as u64
-        > crate::app::attach::UNSAVED_TURN_WAIT.as_secs() + STOP_BACKGROUND.as_secs() + 10
+        >= crate::app::attach::EXIT_CEILING.as_secs() + STOP_BACKGROUND.as_secs() + 5
 );
+const _: () = assert!(STOP_BACKGROUND.as_secs() < crate::app::attach::EXIT_WAIT.as_secs());
 const LEFTOVER_CHECK: Duration = Duration::from_millis(5);
+const WIND_DOWN_CHECK: Duration = Duration::from_millis(20);
 const MAX_ANCHOR_BYTES: u64 = 1024;
 const POLL_ONCE: &str = r#"{"action":"poll","host_wakeups":0}"#;
 
@@ -78,10 +85,12 @@ fn ask<T>(api: sys::Api, call: JsonCall<T>, handle: *mut T, request: &str) -> An
     let mut out = api.owned_buffer();
     let mut error = api.owned_buffer();
     let status = unsafe { call(handle, view(request), out.as_mut_ptr(), error.as_mut_ptr()) };
+    let json = buffer_text(&out);
+    let detail = share::refusal_detail(&json, buffer_text(&error));
     Answer {
         status,
-        json: buffer_text(&out),
-        detail: buffer_text(&error),
+        json,
+        detail,
     }
 }
 
@@ -113,6 +122,7 @@ pub(super) struct Host {
     startup: Option<super::super::OpenTarget>,
     abandoned: bool,
     project_dir: Arc<OnceLock<PathBuf>>,
+    left_behind: Arc<LeftBehind>,
 }
 
 #[derive(Clone)]
@@ -122,6 +132,7 @@ pub(super) struct Library {
     cwd: String,
     state_dir: PathBuf,
     project_dir: Arc<OnceLock<PathBuf>>,
+    left_behind: Arc<LeftBehind>,
 }
 
 impl Library {
@@ -133,6 +144,21 @@ impl Library {
     ) -> Result<Answer, String> {
         let call = call.ok_or_else(|| no_slot(slot))?;
         Ok(ask(self.api.0, call, self.runtime.0, request))
+    }
+
+    fn name_denied_dir(&self, session_id: &str, err: KernelError) -> KernelError {
+        let denied = err.status == raw::METASK_AGENTCORE_STATUS_CORE_ERROR
+            && err.detail.ends_with("AccessDenied");
+        match denied.then(|| self.project_directory()).flatten() {
+            Some(project) => KernelError {
+                status: err.status,
+                detail: share::mark_denied(
+                    &err.detail,
+                    &project.join(session_id).display().to_string(),
+                ),
+            },
+            None => err,
+        }
     }
 
     pub(super) fn project_directory(&self) -> Option<PathBuf> {
@@ -154,6 +180,32 @@ impl Library {
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)?;
         Some(self.project_dir.get_or_init(|| dir).clone())
+    }
+
+    fn places(&self) -> Option<Places> {
+        Some(Places::new(self.project_directory()?, &self.state_dir))
+    }
+
+    pub(super) fn dir_while_open(&self, session_id: &str) -> Option<PathBuf> {
+        super::valid_session_id(session_id)
+            .then(|| self.places())
+            .flatten()
+            .map(|places| self.left_behind.dir_while_open(&places, session_id))
+    }
+
+    pub(super) fn read_where_saved<T>(
+        &self,
+        session_id: &str,
+        read: impl Fn(&Path) -> std::io::Result<T>,
+    ) -> Option<(PathBuf, std::io::Result<T>)> {
+        let places = self.places()?;
+        let (dir, read) = places.try_where_saved(
+            session_id,
+            |dir| Attempt::of(read(dir)),
+            || std::thread::sleep(LOOK_AGAIN),
+        )?;
+        self.left_behind.note(&places, session_id, &dir);
+        Some((dir, read))
     }
 
     fn read(
@@ -206,22 +258,24 @@ impl Library {
 
     fn fork(&self, job: JobId, session_id: &str, title: &str) -> Result<Forked, ForkFailure> {
         let failed = ForkFailure::Failed;
-        let project = self
-            .project_directory()
+        let places = self
+            .places()
             .ok_or_else(|| failed("the session directory is unknown".into()))?;
-        let request = serde_json::json!({
-            "cwd": self.cwd,
-            "source": "metacodes",
-            "path": saved_transcript(&project, &self.state_dir, session_id).display().to_string(),
-            "copy_id": copy_id(job),
-        });
-        let answer = self
-            .ask(
-                "import_session",
-                self.api.0.transcript().import_session(),
-                &request.to_string(),
-            )
-            .map_err(failed)?;
+        let copied = places.try_where_saved(
+            session_id,
+            |dir| match self.copy_of(job, dir) {
+                Ok(answer) if answer.status != raw::METASK_AGENTCORE_STATUS_OK => {
+                    Attempt::Missing(Ok(answer))
+                }
+                answer => Attempt::Done(answer),
+            },
+            || std::thread::sleep(LOOK_AGAIN),
+        );
+        let answer = match copied {
+            Some((_, answer)) => answer,
+            None => self.copy_of(job, &places.own(session_id)),
+        }
+        .map_err(failed)?;
         let copy = share::decode_imported(answer.status, &answer.json, &answer.detail)?;
         if !title.is_empty()
             && let Err(why) = self.rename(&copy.session_id, title)
@@ -237,6 +291,20 @@ impl Library {
             missing: copy.missing,
             failed: copy.failed,
         })
+    }
+
+    fn copy_of(&self, job: JobId, session_dir: &Path) -> Result<Answer, String> {
+        let request = serde_json::json!({
+            "cwd": self.cwd,
+            "source": "metacodes",
+            "path": session_dir.join("transcript.jsonl").display().to_string(),
+            "copy_id": copy_id(job),
+        });
+        self.ask(
+            "import_session",
+            self.api.0.transcript().import_session(),
+            &request.to_string(),
+        )
     }
 
     fn delete(&self, copy: &CopiedSession) -> Removal {
@@ -259,23 +327,8 @@ fn copy_id(job: JobId) -> String {
     format!("tui-{}", job.0)
 }
 
-fn saved_transcript(project: &Path, state_dir: &Path, session_id: &str) -> PathBuf {
-    let shared = project.join(session_id).join("transcript.jsonl");
-    if shared.is_file() {
-        return shared;
-    }
-    let legacy = project.file_name().map(|name| {
-        state_dir
-            .join("projects")
-            .join(name)
-            .join(session_id)
-            .join("transcript.jsonl")
-    });
-    legacy.filter(|path| path.is_file()).unwrap_or(shared)
-}
-
-fn anchor_path(project: &Path, session_id: &str) -> PathBuf {
-    project.join(session_id).join("goal.anchor")
+fn anchor_path(session_dir: &Path) -> PathBuf {
+    session_dir.join("goal.anchor")
 }
 
 fn read_anchor(path: &Path) -> Option<ContentId> {
@@ -338,9 +391,9 @@ impl Port {
         ask(api, call, self.session.0, request).result()
     }
 
-    fn session_dir(&self) -> Option<(PathBuf, String)> {
+    fn session_dir(&self) -> Option<PathBuf> {
         let id = resolve_session_id(self.library.api.0, self.session.0, &self.bridge)?;
-        Some((self.library.project_directory()?, id))
+        self.library.dir_while_open(&id)
     }
 }
 
@@ -367,10 +420,10 @@ impl SessionSteps for Port {
         let mut error = api.owned_buffer();
         let status = unsafe { get(self.session.0, out.as_mut_ptr(), error.as_mut_ptr()) };
         check(status, &error).map_err(|e| e.to_string())?;
-        let (project, id) = self
+        let session_dir = self
             .session_dir()
             .ok_or_else(|| "the session directory is unknown".to_string())?;
-        write_goal_document(&project, &id, &buffer_text(&out), self.goal_cleared)
+        write_goal_document(&session_dir, &buffer_text(&out), self.goal_cleared)
             .map_err(|e| e.to_string())
     }
 
@@ -390,8 +443,8 @@ impl SessionSteps for Port {
         if self.anchor_held {
             return;
         }
-        if let Some((project, id)) = self.session_dir() {
-            write_anchor_file(&anchor_path(&project, &id), content_id);
+        if let Some(session_dir) = self.session_dir() {
+            write_anchor_file(&anchor_path(&session_dir), content_id);
         }
     }
 
@@ -410,17 +463,55 @@ impl SessionSteps for Port {
     }
 }
 
-fn stop_background_jobs(library: Library, session: Shared<Session>, limit: Duration) {
-    let (done, stopped) = mpsc::channel();
-    let _ = std::thread::Builder::new()
-        .name("agentcore-stop-jobs".into())
-        .stack_size(JOB_STACK_BYTES)
-        .spawn(move || {
-            let (library, session) = (library, session);
-            let _ = crate::term::catch_in_job(|| cancel_running_jobs(library.api.0, session.0));
-            let _ = done.send(());
-        });
-    let _ = stopped.recv_timeout(limit);
+struct StopBackground {
+    library: Library,
+    session: Shared<Session>,
+    started: Option<(Instant, mpsc::Receiver<()>)>,
+}
+
+impl StopBackground {
+    fn new(library: Library, session: Shared<Session>) -> Self {
+        Self {
+            library,
+            session,
+            started: None,
+        }
+    }
+
+    fn near(&mut self, clock: &ExitClock) {
+        if clock.left() <= STOP_BACKGROUND {
+            self.start();
+        }
+    }
+
+    fn start(&mut self) {
+        if cfg!(windows) || self.started.is_some() {
+            return;
+        }
+        let (done, stopped) = mpsc::channel();
+        let (library, session) = (self.library.clone(), Shared(self.session.0));
+        let _ = std::thread::Builder::new()
+            .name("agentcore-stop-jobs".into())
+            .stack_size(JOB_STACK_BYTES)
+            .spawn(move || {
+                let (library, session) = (library, session);
+                let _ = crate::term::catch_in_job(|| cancel_running_jobs(library.api.0, session.0));
+                let _ = done.send(());
+            });
+        self.started = Some((Instant::now(), stopped));
+    }
+
+    fn finished(&mut self, given_up: bool) -> bool {
+        if given_up {
+            self.start();
+        }
+        match &self.started {
+            None => true,
+            Some((at, stopped)) => stopped
+                .recv_timeout((*at + STOP_BACKGROUND).saturating_duration_since(Instant::now()))
+                .is_ok(),
+        }
+    }
 }
 
 fn cancel_running_jobs(api: sys::Api, session: Session) {
@@ -454,6 +545,7 @@ impl RealKernel {
             cwd: self.config.workspace_root.display().to_string(),
             state_dir: self.config.state_dir.clone(),
             project_dir: self.host.project_dir.clone(),
+            left_behind: self.host.left_behind.clone(),
         }
     }
 
@@ -521,7 +613,7 @@ impl RealKernel {
         let Some(target) = self.host.startup.take() else {
             return Ok(());
         };
-        let label = target.line.strip_prefix("/resume ").unwrap_or_default();
+        let label = crate::app::sessions::line_label(&target.line);
         self.persisted = false;
         self.dispatch_call(&super::super::Call::Resume(target.id.clone()))
             .map(|_| ())
@@ -531,6 +623,7 @@ impl RealKernel {
     }
 
     pub(super) fn explain_refusal(&mut self, session_id: &str, err: KernelError) -> KernelError {
+        let err = self.library().name_denied_dir(session_id, err);
         if !sys::SUPPORTS_SHARED_SESSIONS {
             return err;
         }
@@ -546,7 +639,7 @@ impl RealKernel {
                     }
                     share::Occupant::Free | share::Occupant::Own => None,
                 }),
-            OpenRefusal::Failed(_) => None,
+            OpenRefusal::Busy(_) | OpenRefusal::Failed(_) => None,
         };
         KernelError {
             status: err.status,
@@ -667,7 +760,14 @@ impl RealKernel {
                                 .insert(id, kept);
                             Ok(())
                         }
-                        Err(err) => Err(share::open_refusal(err.status, err.to_string())),
+                        Err(err) => {
+                            let err = library.name_denied_dir(&session_id, err);
+                            let shown = err.to_string();
+                            Err(match share::open_refusal(err.status, shown) {
+                                OpenRefusal::Busy(_) => OpenRefusal::Busy(err.detail),
+                                refusal => refusal,
+                            })
+                        }
                     })
                 };
                 let handle = self.spawn_job(id, job, work)?;
@@ -812,7 +912,7 @@ impl RealKernel {
 
     pub(super) fn settle(
         &mut self,
-        limit: Duration,
+        clock: &ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Exit {
         if self.session.is_null() {
@@ -829,7 +929,7 @@ impl RealKernel {
                 .collect(),
             compaction: self.compaction.take().map(|job| job.handle),
         };
-        let leaving = Leaving::default();
+        let leaving = Leaving::timed_by(clock);
         let watched = leaving.clone();
         let (done, settled) = mpsc::channel();
         let settling = std::thread::Builder::new()
@@ -842,24 +942,53 @@ impl RealKernel {
                     let _ = done.send(settlement);
                 }
             });
-        let exit = wait_for_exit(&settled, &leaving, limit, stop);
+        let mut background = StopBackground::new(library, session);
+        let exit = wait_for_exit(&settled, &leaving, clock, &mut |wait| {
+            background.near(clock);
+            stop(wait)
+        });
         match (&exit, settling) {
             (Exit::Settled(_), Ok(handle)) => {
                 let _ = handle.join();
+                if !background.finished(false) {
+                    self.host.abandoned = true;
+                }
             }
             _ => {
                 self.host.abandoned = true;
-                if !cfg!(windows) {
-                    stop_background_jobs(library, session, STOP_BACKGROUND);
-                }
+                background.finished(true);
             }
         }
         exit
     }
 
+    pub(super) fn wind_down_run(
+        &mut self,
+        clock: &ExitClock,
+        stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> bool {
+        let Some(worker) = &self.worker else {
+            return true;
+        };
+        let mut background = StopBackground::new(self.library(), Shared(self.session));
+        while !worker.handle.is_finished() {
+            let left = clock.left();
+            if left.is_zero() || stop(left.min(WIND_DOWN_CHECK)) {
+                self.host.abandoned = true;
+                background.finished(true);
+                return false;
+            }
+            background.near(clock);
+        }
+        if !background.finished(false) {
+            self.host.abandoned = true;
+        }
+        true
+    }
+
     pub(super) fn stored_anchor(&self) -> Option<ContentId> {
         let id = self.session_id()?;
-        read_anchor(&anchor_path(&self.library().project_directory()?, &id))
+        read_anchor(&anchor_path(&self.library().dir_while_open(&id)?))
     }
 
     pub(super) fn anchor_goal(&mut self, content_id: Option<&ContentId>) {
@@ -872,8 +1001,8 @@ impl RealKernel {
         }
         let has_goal = self
             .session_id()
-            .and_then(|id| self.goal_file_path(&id))
-            .is_some_and(|path| path.is_file());
+            .and_then(|id| self.library().dir_while_open(&id))
+            .is_some_and(|dir| dir.join(super::GOAL_FILE).is_file());
         if !has_goal {
             return;
         }

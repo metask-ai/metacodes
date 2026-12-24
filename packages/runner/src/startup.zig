@@ -62,6 +62,7 @@ const session_id = @import("metacodes-internal").core.session_id;
 const writer_backend = @import("metacodes-internal").core.writer_backend;
 const StoredDefault = startup_view.StoredDefault;
 const web_surface = @import("web_surface.zig");
+const sandbox_settings = @import("sandbox_settings.zig");
 const teamwork_host = @import("teamwork_host.zig");
 const headless = @import("headless.zig");
 const build_options = @import("build_info");
@@ -323,7 +324,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         },
     };
     if (interactive_tui) if (terminal) |ui| {
-        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null, decided_sessions_root);
+        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null, decided_sessions_root, sandbox_settings.isTurnedOn(allocator, .here(allocator, config.settings_path)));
         if (hands_recovered_over) {
             std.debug.print("{s}\n", .{recovered_state.?});
         }
@@ -549,13 +550,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
 
     // --- 预置应答队列(Stage 3):--answers-file 优先,METACODES_ANSWERS env 兜底 ---
-    if (config.answers_file) |p| {
-        answer_queue.loadFromFile(allocator, p) catch |e|
-            log.warn("answers", "load answers-file {s} failed: {s}", .{ p, @errorName(e) });
-    } else if (std.c.getenv("METACODES_ANSWERS")) |c| {
-        answer_queue.loadFromFile(allocator, std.mem.span(c)) catch |e|
-            log.warn("answers", "load METACODES_ANSWERS failed: {s}", .{@errorName(e)});
-    }
+    try loadAnswers(allocator, config.answers_file);
 
     // --- record/replay cassette 录制目录(Stage 7)---
     if (config.record_dir) |dir| recorder.setDir(dir);
@@ -967,6 +962,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             }
         }
         if (config.serve_port) |port| {
+            if (app.sandboxPtr() != null) std.debug.print("{s}\n", .{sandbox_settings.not_used_here});
             platform_term.exitProcess(runService(ui, app, &config, api_key, port));
         }
     }
@@ -1071,6 +1067,7 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
     if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.MigrationLockBusy) return session_migrate.moving_elsewhere;
     if (err == error.HandoffInProgress) return "session is being handed over to another application; try again in a moment";
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
@@ -2149,4 +2146,36 @@ test "formatResumeFailure strips terminal escape sequences and control character
     const empty_only = try formatResumeFailure(a, "\x1b]0;pwn\x07", "locked");
     defer a.free(empty_only);
     try std.testing.expectEqualStrings("error: cannot resume session '(untitled session)': locked", empty_only);
+}
+
+fn loadAnswers(allocator: std.mem.Allocator, answers_file: ?[]const u8) error{OutOfMemory}!void {
+    const log = @import("metacodes-internal").util.log;
+    if (answers_file) |p| {
+        answer_queue.loadFromFile(allocator, p) catch |e|
+            log.warn("answers", "load answers-file {s} failed: {s}", .{ p, @errorName(e) });
+    } else if (try platform_paths.envUtf8(allocator, "METACODES_ANSWERS")) |answers_path| {
+        defer allocator.free(answers_path);
+        answer_queue.loadFromFile(allocator, answers_path) catch |e|
+            log.warn("answers", "load METACODES_ANSWERS failed: {s}", .{@errorName(e)});
+    }
+}
+
+test "METACODES_ANSWERS set while the process runs names a file under a non-ASCII directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "应答");
+    try tmp.dir.writeFile(io, .{ .sub_path = "应答/answers.txt", .data = "y\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "应答", "answers.txt" });
+    defer a.free(path);
+    answer_queue.resetForTest();
+    defer answer_queue.resetForTest();
+    defer platform_paths.setEnvUtf8("METACODES_ANSWERS", null) catch {};
+    try platform_paths.setEnvUtf8("METACODES_ANSWERS", path);
+    try loadAnswers(a, null);
+    try std.testing.expect(answer_queue.wasLoaded());
+    try std.testing.expectEqualStrings("y", answer_queue.pop().?);
 }

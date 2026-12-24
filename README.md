@@ -146,7 +146,7 @@ See [PLUGIN_ARCHITECTURE](doc/PLUGIN_ARCHITECTURE.md),
 | Surface | Use it from |
 |---|---|
 | `metacodes-core` Zig module | Zig hosts on the same toolchain; `zig build example` runs [example/main.zig](example/main.zig) |
-| AgentCore C ABI v1 revision 38 | C, C++, Zig and Rust bindings ship in [sdk/](sdk/README.md); JNA, .NET P/Invoke and any other FFI load the shared library |
+| AgentCore C ABI v1 revision 39 | C, C++, Zig and Rust bindings ship in [sdk/](sdk/README.md); JNA, .NET P/Invoke and any other FFI load the shared library |
 | Python and Node packages | `import metacodes` / `require('metacodes')`: Runtime, Session, streaming events, tools written in Python or JavaScript ([sdk/python](sdk/python/README.md), [sdk/node](sdk/node/README.md); experimental) |
 | Headless `-p --json` / `--stream-json` | Any language that can spawn a process and read NDJSON |
 | `serve` daemon (HTTP and UDS, multi-session) | Services, desktop apps, remote UIs |
@@ -235,7 +235,7 @@ This is the research frontier of the project and an open invitation.
 - **Permissions.** Five modes; allow, ask and deny rules in the
   `Tool(specifier)` syntax Claude Code users know; protected paths (`.git`,
   `.env` files, `.ssh`, shell rc files and more) always ask.
-- **Sandbox.** An opt-in Bash sandbox: Seatbelt on macOS, bubblewrap on Linux.
+- **Sandbox.** An opt-in Bash sandbox for `metacodes -p` and AgentCore hosts: Seatbelt on macOS, bubblewrap on Linux.
 - **Stall gate.** On by default in interactive sessions, it stops runs whose
   tool rounds keep returning nothing new.
 - **Observable output.** Every file change is an event with a bounded diff, and
@@ -344,7 +344,7 @@ ship for five targets with checksums.
 | TinyKG memory and task DAG | On by default in the CLI; not yet in AgentCore |
 | Lean project rules | Experimental; dormant until a project activates them |
 | Self-evolution, learning turn, check gate | Experimental, off by default |
-| Sandbox | macOS (Seatbelt) and Linux (bubblewrap), opt-in |
+| Sandbox | macOS (Seatbelt) and Linux (bubblewrap), opt-in, for `metacodes -p` and AgentCore hosts |
 
 Milestones are tracked in [ROADMAP.md](ROADMAP.md) and launch readiness in
 [OPEN_SOURCE_READINESS.md](OPEN_SOURCE_READINESS.md).

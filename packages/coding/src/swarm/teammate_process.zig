@@ -41,6 +41,11 @@ const swarm_ctx = @import("context.zig");
 const util_time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const pfs = @import("platform").fs;
+const git_confinement = @import("../sandbox/git_confinement.zig");
+const controller_git = @import("metacodes-base").util.controller_git;
+const RepositoryPrograms = controller_git.RepositoryPrograms;
+const filesystem = @import("../sandbox/filesystem.zig");
+const ToolContext = @import("../tools/context.zig").ToolContext;
 const process_mod = @import("platform").process;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
 const ReasoningEffort = @import("metacodes-ai").types.ReasoningEffort;
@@ -398,6 +403,8 @@ pub const TaskEffort = union(enum) {
 pub const TaskRoute = struct {
     model: ?[]const u8 = null,
     effort: TaskEffort = .lead,
+    sandboxed: ?*const ToolContext = null,
+    shared_directory_reason: ?*?[]u8 = null,
 };
 
 pub const handed_key_fd: c_int = 3;
@@ -501,35 +508,67 @@ pub fn selfExePath(buf: []u8) ?[]const u8 {
 /// git worktree add <path> -b <branch> <base>,在 repo 里执行(Linus SW6 MED-2:用 `git -C <repo>`
 /// 显式指定 repo,不依赖多线程 lead 的进程全局 cwd)。repo 为空则退回进程 cwd(测试自 chdir)。
 /// best-effort:失败返回 error(调用方降级为无 worktree,共享 cwd)。
-pub fn createWorktree(a: std.mem.Allocator, wt_path: []const u8, branch: []const u8, base: []const u8, repo: []const u8, abort: anytype) !void {
-    const common = @import("metacodes-guard").tools.common;
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    defer freeGitArgv(a, &argv);
-    try appendZ(a, &argv, "/usr/bin/env");
-    try appendZ(a, &argv, "git");
-    if (repo.len > 0) {
-        try appendZ(a, &argv, "-C");
-        try appendZ(a, &argv, repo);
-    }
-    for ([_][]const u8{ "worktree", "add", "-b", branch, wt_path, base }) |w| try appendZ(a, &argv, w);
-    try argv.append(a, null);
-    const out = try common.spawnCaptureWithStderrTimed(argv.items, a, abort, 30_000, null, common.MAX_SPAWN_CAPTURE_BYTES, null);
-    defer a.free(out.stdout);
-    defer a.free(out.stderr);
-    if (out.exit_code != 0) return error.WorktreeAddFailed;
+pub fn createWorktree(a: std.mem.Allocator, wt_path: []const u8, branch: []const u8, base: []const u8, repo: []const u8, programs: RepositoryPrograms, sandboxed: ?*const ToolContext, abort: anytype) !void {
+    return createWorktreeExplained(a, wt_path, branch, base, repo, programs, sandboxed, null, abort);
 }
 
-fn appendZ(a: std.mem.Allocator, argv: *std.ArrayList(?[*:0]const u8), s: []const u8) !void {
-    try argv.append(a, (try a.dupeZ(u8, s)).ptr);
+pub fn createWorktreeExplained(a: std.mem.Allocator, wt_path: []const u8, branch: []const u8, base: []const u8, repo: []const u8, programs: RepositoryPrograms, sandboxed: ?*const ToolContext, refusal: ?*?[]u8, abort: anytype) !void {
+    const made = sandboxed != null and filesystem.enabled(sandboxed.?);
+    if (made) try @import("metacodes-base").util.fs.mkdirParents(wt_path);
+    errdefer if (made) {
+        if (a.dupeZ(u8, wt_path)) |empty| {
+            defer a.free(empty);
+            _ = pfs.rmdir(empty.ptr);
+        } else |_| {}
+    };
+    const inside: ?Confinement = if (made) .{ .ctx = sandboxed.?, .worktree = wt_path } else null;
+    if (inside == null) return expectGit(a, repo, repo, &.{ "worktree", "add", "-b", branch, wt_path, base }, programs, null, refusal, abort);
+    try expectGit(a, repo, repo, &.{ "worktree", "add", "--no-checkout", "-b", branch, wt_path, base }, programs, inside, refusal, abort);
+    expectGit(a, wt_path, repo, &.{ "read-tree", "-u", "--reset", "HEAD" }, programs, inside, refusal, abort) catch |err| {
+        removeWorktree(a, wt_path, repo, programs, null);
+        expectGit(a, repo, repo, &.{ "branch", "-D", branch }, programs, null, null, null) catch {};
+        return err;
+    };
 }
-fn freeGitArgv(a: std.mem.Allocator, argv: *std.ArrayList(?[*:0]const u8)) void {
-    for (argv.items) |it| if (it) |s| a.free(std.mem.span(s));
-    argv.deinit(a);
+
+fn expectGit(a: std.mem.Allocator, dir: []const u8, repo: []const u8, args: []const []const u8, programs: RepositoryPrograms, confinement: ?Confinement, refusal: ?*?[]u8, abort: anytype) !void {
+    const out = runGit(a, dir, args, programs, confinement, abort) catch |err| {
+        if (err == error.GitFailed and programs == .disabled) if (refusal) |slot| if (slot.* == null) {
+            var why_arena = std.heap.ArenaAllocator.init(a);
+            defer why_arena.deinit();
+            if (try controller_git.whyNone(why_arena.allocator(), dir)) |why| slot.* = try a.dupe(u8, why);
+        };
+        return err;
+    };
+    defer a.free(out.stdout);
+    defer a.free(out.stderr);
+    if (out.exit_code == 0) return;
+    if (refusal) |slot| if (slot.* == null) {
+        const said = std.mem.trim(u8, out.stderr, " \t\r\n");
+        const note = if (confinement != null) git_confinement.refusalNote(a, repo, out.stderr) else null;
+        slot.* = if (note) |text| try std.fmt.allocPrint(a, "{s}\n{s}", .{ said, text }) else try a.dupe(u8, said);
+    };
+    return error.WorktreeAddFailed;
+}
+
+const Confinement = struct { ctx: *const ToolContext, worktree: []const u8 };
+
+fn runGit(a: std.mem.Allocator, repo: []const u8, args: []const []const u8, programs: RepositoryPrograms, confinement: ?Confinement, abort: anytype) !@import("metacodes-guard").tools.common.SpawnOut {
+    const common = @import("metacodes-guard").tools.common;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const argv = try controller_git.argv(arena_state.allocator(), if (repo.len > 0) repo else null, args, programs, abort);
+    const inside = confinement orelse return common.spawnCaptureWithStderrTimed(argv, a, abort, 30_000, null, common.MAX_SPAWN_CAPTURE_BYTES, null);
+    var command = try filesystem.wrapGit(inside.ctx, repo, &.{inside.worktree}, argv) orelse return error.SandboxUnavailable;
+    defer command.deinit();
+    var out = try common.spawnCaptureWithStderrTimed(command.argv, a, abort, 30_000, null, common.MAX_SPAWN_CAPTURE_BYTES, null);
+    out.exit_code = command.wrapped.childExitCode(out.exit_code);
+    return out;
 }
 
 /// git worktree remove --force <path>(teammate 关闭后 lead 清理)。repo 同款 -C。best-effort。
-pub fn removeWorktree(a: std.mem.Allocator, wt_path: []const u8, repo: []const u8, abort: anytype) void {
-    removeWorktreeStrict(a, wt_path, repo, abort) catch |err| {
+pub fn removeWorktree(a: std.mem.Allocator, wt_path: []const u8, repo: []const u8, programs: RepositoryPrograms, abort: anytype) void {
+    removeWorktreeStrict(a, wt_path, repo, programs, abort) catch |err| {
         log.warn("swarm", "removeWorktree({s}) failed: {s}", .{ wt_path, @errorName(err) });
     };
 }
@@ -538,19 +577,8 @@ pub fn removeWorktree(a: std.mem.Allocator, wt_path: []const u8, repo: []const u
 /// means both git accepted the removal and the worktree path is confirmed
 /// absent. Swarm teardown intentionally keeps the best-effort wrapper above;
 /// AgentDef isolation uses this result to avoid reporting a false cleanup.
-pub fn removeWorktreeStrict(a: std.mem.Allocator, wt_path: []const u8, repo: []const u8, abort: anytype) !void {
-    const common = @import("metacodes-guard").tools.common;
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    defer freeGitArgv(a, &argv);
-    try appendZ(a, &argv, "/usr/bin/env");
-    try appendZ(a, &argv, "git");
-    if (repo.len > 0) {
-        try appendZ(a, &argv, "-C");
-        try appendZ(a, &argv, repo);
-    }
-    for ([_][]const u8{ "worktree", "remove", "--force", wt_path }) |w| try appendZ(a, &argv, w);
-    try argv.append(a, null);
-    const out = try common.spawnCaptureWithStderrTimed(argv.items, a, abort, 30_000, null, common.MAX_SPAWN_CAPTURE_BYTES, null);
+pub fn removeWorktreeStrict(a: std.mem.Allocator, wt_path: []const u8, repo: []const u8, programs: RepositoryPrograms, abort: anytype) !void {
+    const out = try runGit(a, repo, &.{ "worktree", "remove", "--force", wt_path }, programs, null, abort);
     defer a.free(out.stdout);
     defer a.free(out.stderr);
     if (out.exit_code != 0) return error.WorktreeRemoveFailed;
@@ -610,12 +638,16 @@ pub fn spawnTeammateProcess(
     if (worktree_path.len > 0 and worktree_base.len > 0) {
         var br_buf: [96]u8 = undefined;
         const branch = std.fmt.bufPrint(&br_buf, "teammate-{s}", .{name_s}) catch name_s;
-        createWorktree(a, worktree_path, branch, worktree_base, repo, abort) catch {
+        createWorktreeExplained(a, worktree_path, branch, worktree_base, repo, sw.repository_programs, task_route.sandboxed, task_route.shared_directory_reason, abort) catch |err| {
+            if (task_route.shared_directory_reason) |slot| if (slot.* == null) {
+                slot.* = try a.dupe(u8, @errorName(err));
+            };
             log.warn("swarm", "createWorktree({s}) failed; teammate {s} shares cwd", .{ worktree_path, name_s });
             effective_wt = ""; // 降级
         };
     }
-    errdefer if (effective_wt.len > 0 and worktree_base.len > 0) removeWorktree(a, effective_wt, repo, abort);
+    const made: ?git_confinement.DirIdentity = if (effective_wt.len > 0) try git_confinement.DirIdentity.of(a, effective_wt) else null;
+    errdefer if (effective_wt.len > 0 and worktree_base.len > 0) removeWorktree(a, effective_wt, repo, sw.repository_programs, abort);
 
     // ② 登记 config 成员(backend_type=process + worktree_path)。
     var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -698,7 +730,7 @@ pub fn spawnTeammateProcess(
     errdefer a.free(wt_owned);
     const repo_owned = try a.dupe(u8, repo);
     errdefer a.free(repo_owned);
-    try sw.process_teammates.append(a, .{ .pid = pid, .session = parent_id, .lease = lease_id, .name = name_owned, .worktree_path = wt_owned, .repo = repo_owned });
+    try sw.process_teammates.append(a, .{ .pid = pid, .session = parent_id, .lease = lease_id, .name = name_owned, .worktree_path = wt_owned, .worktree_made = made, .repo = repo_owned });
     log.info("swarm", "spawned out-of-process teammate {s} pid={d} worktree={s}", .{ agent_id, pid, effective_wt });
     return pid;
 }

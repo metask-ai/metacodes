@@ -7,6 +7,7 @@ pub const UNSUPPORTED: &str = "Unsupported";
 pub const NO_CONTENT: &str = "none";
 pub const STATUS_SESSION_IN_USE: u32 = 23;
 pub const STATUS_HANDOFF_IN_PROGRESS: u32 = 37;
+pub const STATUS_BUSY: u32 = 3;
 pub const MAX_PROBED: usize = 200;
 pub const SHARING_REVISION: u32 = 38;
 pub const CONTENT_CHANGED: &str = "content_changed";
@@ -167,6 +168,7 @@ pub struct Probed {
 pub enum Found {
     There(Box<Probed>),
     Deleted,
+    Denied,
     Missing,
 }
 
@@ -174,7 +176,7 @@ impl Found {
     pub fn there(self) -> Option<Probed> {
         match self {
             Self::There(probed) => Some(*probed),
-            Self::Deleted | Self::Missing => None,
+            Self::Deleted | Self::Denied | Self::Missing => None,
         }
     }
 }
@@ -215,13 +217,48 @@ impl HostReason {
 pub enum OpenRefusal {
     InUse,
     HandingOver,
+    Busy(String),
     Failed(String),
+}
+
+pub const ACCESS_DENIED: &str = "session_access_denied";
+
+pub fn mark_denied(detail: &str, dir: &str) -> String {
+    format!("{detail} [{ACCESS_DENIED}: {dir}]")
+}
+
+pub fn split_denied(text: &str) -> (&str, Option<&str>) {
+    let marker = format!(" [{ACCESS_DENIED}: ");
+    let parts = text
+        .split_once(&marker)
+        .and_then(|(detail, dir)| Some((detail, dir.strip_suffix(']')?)));
+    match parts {
+        Some((detail, dir)) => (detail, Some(dir)),
+        None => (text, None),
+    }
+}
+
+pub fn refusal_detail(json: &str, detail: String) -> String {
+    #[derive(Default, Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        path: String,
+    }
+    let raw: Raw = serde_json::from_str(json).unwrap_or_default();
+    if raw.error == ACCESS_DENIED {
+        mark_denied(&detail, &raw.path)
+    } else {
+        detail
+    }
 }
 
 pub fn open_refusal(status: u32, detail: String) -> OpenRefusal {
     match status {
         STATUS_SESSION_IN_USE => OpenRefusal::InUse,
         STATUS_HANDOFF_IN_PROGRESS => OpenRefusal::HandingOver,
+        STATUS_BUSY => OpenRefusal::Busy(detail),
         known if known < STATUS_HANDOFF_IN_PROGRESS => OpenRefusal::Failed(detail),
         _ => OpenRefusal::InUse,
     }
@@ -609,6 +646,8 @@ struct RawProbe {
     #[serde(default)]
     deleted: bool,
     #[serde(default)]
+    access_denied: bool,
+    #[serde(default)]
     occupancy: Option<RawOccupancy>,
     #[serde(default)]
     handoff_request: Option<SeenRequest>,
@@ -641,6 +680,8 @@ pub fn decode_probes(json: &str) -> Result<Vec<Probe>, String> {
                     session_id: p.session_id,
                     found: if p.deleted {
                         Found::Deleted
+                    } else if p.access_denied {
+                        Found::Denied
                     } else {
                         Found::Missing
                     },
@@ -1000,11 +1041,40 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_read_keeps_the_directory_the_engine_names() {
+        let detail = "the saved sessions are there, but this process may not read them";
+        let dir = r"C:\Users\me\[old] sessions\0001";
+        let json = serde_json::json!({ "error": ACCESS_DENIED, "path": dir }).to_string();
+        let marked = refusal_detail(&json, detail.to_string());
+        assert_eq!(split_denied(&marked), (detail, Some(dir)));
+        assert_eq!(
+            split_denied(&refusal_detail(
+                r#"{"error":"session_access_denied"}"#,
+                detail.to_string()
+            )),
+            (detail, Some(""))
+        );
+        for other in [
+            r#"{"error":"session_not_found","path":"/x"}"#,
+            "",
+            "not json",
+        ] {
+            assert_eq!(refusal_detail(other, detail.to_string()), detail);
+        }
+        assert_eq!(split_denied(detail), (detail, None));
+        assert_eq!(
+            decode_handoff_answer(8, &json, &marked),
+            HandoffAnswer::Failed(marked.clone())
+        );
+    }
+
+    #[test]
     fn a_missing_session_is_only_deleted_when_the_engine_says_so() {
         for (tail, found) in [
             ("", Found::Missing),
             (r#","deleted":false"#, Found::Missing),
             (r#","deleted":true"#, Found::Deleted),
+            (r#","deleted":false,"access_denied":true"#, Found::Denied),
         ] {
             let json = format!(r#"{{"sessions":[{{"session_id":"{ID}","exists":false{tail}}}]}}"#);
             assert_eq!(
@@ -1025,6 +1095,10 @@ mod tests {
         assert_eq!(
             open_refusal(1, "bad".into()),
             OpenRefusal::Failed("bad".into())
+        );
+        assert_eq!(
+            open_refusal(3, "later".into()),
+            OpenRefusal::Busy("later".into())
         );
     }
 

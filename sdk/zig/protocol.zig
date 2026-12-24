@@ -1090,7 +1090,7 @@ pub fn decodeCoreEvent(allocator: std.mem.Allocator, encoded: []const u8) Decode
                 return error.InvalidPayload,
             .thinking_discarded => |value| if (value.turn == 0 or value.bytes == 0)
                 return error.InvalidPayload,
-            .model_error => |value| if (value.run_id == 0 or value.message.len == 0 or value.attempts == 0)
+            .model_error => |value| if (value.run_id == 0 or value.message.len == 0 or (value.attempts == 0 and value.http_status != null))
                 return error.InvalidPayload,
             .notification => |value| if (value.message.len == 0) return error.InvalidPayload,
             .request_overrides_unsent => |value| if (value.fields.len == 0 or value.protocol.len == 0 or value.message.len == 0)
@@ -2495,10 +2495,19 @@ test "CoreEvent decoder normalizes malformed and invalid inputs" {
         try std.testing.expectEqual(@as(?u16, 402), detail.http_status);
         try std.testing.expectEqual(@as(u32, 2), detail.attempts);
     }
-    // A model_error always says which Run, something to show, and how many tries.
+    // A model_error always says which Run, something to show, and how many
+    // tries; zero tries only for a request that never left (no HTTP status).
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"model_error\":{\"run_id\":0,\"category\":\"unknown\",\"message\":\"m\",\"retry\":\"unknown\",\"attempts\":1}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"model_error\":{\"run_id\":1,\"category\":\"unknown\",\"message\":\"\",\"retry\":\"unknown\",\"attempts\":1}}"));
-    try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"model_error\":{\"run_id\":1,\"category\":\"unknown\",\"message\":\"m\",\"retry\":\"unknown\",\"attempts\":0}}"));
+    try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"model_error\":{\"run_id\":1,\"category\":\"unknown\",\"message\":\"m\",\"http_status\":500,\"retry\":\"unknown\",\"attempts\":0}}"));
+    {
+        const decoded = try decodeCoreEvent(a, "{\"model_error\":{\"run_id\":1,\"category\":\"context_window\",\"code\":\"message_exceeds_context_window\",\"message\":\"m\",\"http_status\":null,\"retry\":\"not_retryable\",\"attempts\":0}}");
+        defer decoded.deinit();
+        const detail = decoded.value.known.model_error;
+        try std.testing.expectEqual(@as(u32, 0), detail.attempts);
+        try std.testing.expectEqual(@as(?u16, null), detail.http_status);
+        try std.testing.expectEqualStrings("message_exceeds_context_window", detail.code.?);
+    }
     // input_adopted names an accepted input: id, sequence and turn are never zero.
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"input_adopted\":{\"input_id\":0,\"sequence\":1,\"turn\":1}}"));
     try std.testing.expectError(error.InvalidPayload, decodeCoreEvent(a, "{\"input_adopted\":{\"input_id\":1,\"sequence\":0,\"turn\":1}}"));

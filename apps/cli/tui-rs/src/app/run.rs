@@ -29,6 +29,7 @@ use crate::kernel::CoreEvent;
 use crate::kernel::Kernel;
 use crate::kernel::KernelMsg;
 use crate::kernel::KernelSink;
+use crate::kernel::share_steps::ExitClock;
 use crate::term::TermGuard;
 use crate::term::TermOptions;
 use crate::term::title;
@@ -384,15 +385,19 @@ where
         kernel.abort();
     }
     let ended = crate::term::ended_by().is_some();
-    let limit = super::attach::exit_wait(ended, cfg!(windows), state.is_generating());
-    let mut patience = Patience::default();
+    let clock = super::attach::exit_clock(ended, cfg!(windows));
+    let mut patience = Patience {
+        forced: state.forced_exit,
+        ..Patience::default()
+    };
     let mut saving_shown = false;
-    let unsaved = super::attach::leave(&mut state, &mut kernel, limit, &mut |state, wait| {
-        if state.share.saving && !std::mem::replace(&mut saving_shown, true) {
-            let _ = terminal.draw(|frame| view::render(state, frame));
-        }
-        patience.ran_out(&rx, wait, cfg!(windows))
-    });
+    let unsaved =
+        super::attach::leave_timed(&mut state, &mut kernel, &clock, &mut |state, wait| {
+            if state.share.saving && !std::mem::replace(&mut saving_shown, true) {
+                let _ = terminal.draw(|frame| view::render(state, frame));
+            }
+            patience.ran_out(&rx, &clock, wait, cfg!(windows))
+        });
     if let Some(path) = &history_path {
         let _ = crate::composer::history::save(path, &state.history);
     }
@@ -440,10 +445,20 @@ where
 #[derive(Default)]
 struct Patience {
     closed_at: Option<Instant>,
+    forced: bool,
 }
 
 impl Patience {
-    fn ran_out(&mut self, rx: &mpsc::Receiver<Incoming>, wait: Duration, on_windows: bool) -> bool {
+    fn ran_out(
+        &mut self,
+        rx: &mpsc::Receiver<Incoming>,
+        clock: &ExitClock,
+        wait: Duration,
+        on_windows: bool,
+    ) -> bool {
+        if self.forced {
+            return true;
+        }
         match rx.recv_timeout(wait) {
             Ok(Incoming::Term(crossterm::event::Event::Key(key), _)) => {
                 if key.kind == crossterm::event::KeyEventKind::Press
@@ -458,6 +473,9 @@ impl Patience {
             Ok(Incoming::InputClosed | Incoming::Ending) => {
                 self.closed_at.get_or_insert_with(Instant::now);
             }
+            Ok(Incoming::Kernel(
+                KernelMsg::Event(_) | KernelMsg::RunEnded(_) | KernelMsg::Compacted(_),
+            )) => clock.progressed(),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
         }
@@ -560,18 +578,19 @@ pub fn prepare_state<K: Kernel>(
         &state.info.cwd,
         home.as_deref(),
         state.state_root.as_deref(),
-    ) && let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
-        crate::kernel::Slot::SkillBind,
-        request,
-    )) {
-        super::skills::adopt_bound(&mut state, &json);
-        let names = super::skills::bound_names(&state);
-        if let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
-            crate::kernel::Slot::SkillOverrides,
-            super::skills::states_request(&state.info.cwd, &[], &names),
-        )) {
-            super::skills::adopt_states(&mut state, &json);
-        }
+    ) {
+        let bound = kernel
+            .call(&crate::kernel::Call::Json(
+                crate::kernel::Slot::SkillBind,
+                request,
+            ))
+            .and_then(|reply| match reply {
+                crate::kernel::Reply::Json(json) => Ok(json),
+                _ => Err("InvalidResponse".to_string()),
+            });
+        let fx = super::skills::bound(&mut state, bound);
+        let mut ignored = Pending::default();
+        apply_all(&mut state, fx, kernel, &mut ignored);
     }
     state.transcript_on = kernel.state_root().is_some();
     state.verbose = options.verbose;
@@ -613,6 +632,8 @@ pub fn prepare_state<K: Kernel>(
         if let Some(title) = entry.as_ref().and_then(super::sessions::session_title) {
             state.session_title = Some(title);
         }
+    } else if let Some(failed) = kernel.failed_start() {
+        super::sessions::choose_after_failed_start(&mut state, kernel, &failed);
     } else if kernel.wants_resume_picker() {
         super::sessions::open_initial_picker(&mut state, kernel);
     }
@@ -624,6 +645,8 @@ pub fn prepare_state<K: Kernel>(
     }
     state
 }
+
+pub const NO_PICKER_HERE: &str = "error: --resume: this terminal cannot show the session list. Run --resume \"<title>\" to name the session.";
 
 fn run_line_mode<K: Kernel>(
     mut kernel: K,
@@ -641,6 +664,12 @@ fn run_line_mode<K: Kernel>(
     };
     crate::term::own_lines();
     kernel.open_startup_target().map_err(io::Error::other)?;
+    if let Some(failed) = kernel.failed_start() {
+        return Err(io::Error::other(failed.refusal()));
+    }
+    if kernel.wants_resume_picker() {
+        return Err(io::Error::other(NO_PICKER_HERE));
+    }
     let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
     if let Some(text) = state
         .state_root
@@ -1245,6 +1274,9 @@ pub fn apply_all<K: Kernel>(
                     if let Some(event) = apply(state, effect, kernel, pending) {
                         next.extend(dispatch(state, event, Instant::now()));
                     }
+                    if let Some(bound) = kernel.take_rebound_skills() {
+                        next.extend(dispatch(state, Event::SkillsBound(bound), Instant::now()));
+                    }
                 }
                 Err(fx) => next.extend(fx),
             }
@@ -1299,8 +1331,10 @@ fn apply<K: Kernel>(
             return run_failed(kernel.run_macro(&text));
         }
         Effect::SubmitInput { local, text } => {
-            let input_id = kernel.submit_input(&text).ok();
-            return Some(Event::InputSubmitted { local, input_id });
+            return Some(super::oversize::submitted(
+                local,
+                kernel.submit_input(&text),
+            ));
         }
         Effect::SetPermissionMode(mode) => {
             let result = kernel.set_permission_mode(&mode);
@@ -1844,6 +1878,7 @@ fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
 
 #[cfg(test)]
 mod pump_tests {
+    use super::ExitClock;
     use super::Patience;
     use super::mpsc;
     use std::collections::VecDeque;
@@ -1972,15 +2007,16 @@ mod pump_tests {
     fn a_window_that_closes_during_the_exit_does_not_cut_the_saving_short() {
         let (tx, rx) = mpsc::channel();
         let moment = Duration::from_millis(1);
+        let clock = ExitClock::fixed(Duration::from_secs(60));
         let mut patience = Patience::default();
         for closing in [Incoming::InputClosed, Incoming::Ending] {
             tx.send(closing).unwrap();
-            assert!(!patience.ran_out(&rx, moment, false));
-            assert!(!patience.ran_out(&rx, moment, true));
+            assert!(!patience.ran_out(&rx, &clock, moment, false));
+            assert!(!patience.ran_out(&rx, &clock, moment, true));
         }
         patience.closed_at = Instant::now().checked_sub(super::super::attach::CLOSED_WINDOW_WAIT);
-        assert!(!patience.ran_out(&rx, moment, false));
-        assert!(patience.ran_out(&rx, moment, true));
+        assert!(!patience.ran_out(&rx, &clock, moment, false));
+        assert!(patience.ran_out(&rx, &clock, moment, true));
 
         let press = |c| {
             Incoming::Term(
@@ -1993,9 +2029,44 @@ mod pump_tests {
         };
         let mut patience = Patience::default();
         tx.send(press('l')).unwrap();
-        assert!(!patience.ran_out(&rx, moment, false));
+        assert!(!patience.ran_out(&rx, &clock, moment, false));
         tx.send(press('c')).unwrap();
-        assert!(patience.ran_out(&rx, moment, false));
+        assert!(patience.ran_out(&rx, &clock, moment, false));
+    }
+
+    #[test]
+    fn what_the_kernel_says_during_the_exit_is_progress_and_a_forced_exit_waits_for_nothing() {
+        let (tx, rx) = mpsc::channel();
+        let moment = Duration::from_millis(1);
+        let clock = ExitClock::new(Duration::from_millis(200), Duration::from_secs(30));
+        let first = clock.deadline();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut patience = Patience::default();
+        tx.send(Incoming::Kernel(KernelMsg::Warning("noted".into())))
+            .unwrap();
+        assert!(!patience.ran_out(&rx, &clock, moment, false));
+        assert_eq!(clock.deadline(), first);
+        for said in [
+            KernelMsg::Event(CoreEvent::TextChunk("x".into())),
+            KernelMsg::RunEnded(crate::kernel::RunEnd::new(
+                crate::kernel::RunOutcome::Aborted,
+                None,
+            )),
+        ] {
+            let before = clock.deadline();
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(Incoming::Kernel(said)).unwrap();
+            assert!(!patience.ran_out(&rx, &clock, moment, false));
+            assert!(clock.deadline() > before);
+        }
+
+        let mut forced = Patience {
+            forced: true,
+            ..Patience::default()
+        };
+        let asked = Instant::now();
+        assert!(forced.ran_out(&rx, &clock, Duration::from_secs(5), false));
+        assert!(asked.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

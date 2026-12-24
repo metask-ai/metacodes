@@ -268,6 +268,10 @@ const MONITOR_EVENTS_PROP_SPECS: []const json.PropSpec = &.{
     .{ .name = "persistent", .type = "boolean", .description = "If true, run with no timeout for the session lifetime" },
 };
 
+comptime {
+    @import("tools/sandbox_routes.zig").requireComplete(registry);
+}
+
 pub const registry: []const ToolEntry = &.{
     .{
         .name = "Read",

@@ -171,7 +171,9 @@ The snapshot takes the lifecycle shape of `Worktree` (create under
 2. **A separate repository, not a linked worktree.** `git init` the
    directory, point `objects/info/alternates` at the actor's object
    directory, set `refs/heads/base` and `refs/heads/candidate`, and check out
-   `candidate`. Objects resolve read-only through alternates. Every ref, the
+   `candidate`. Objects resolve read-only through alternates; while the
+   sandbox is on the snapshot holds its own copy of both trees instead
+   ([SANDBOX_DESIGN.md](SANDBOX_DESIGN.md#git-the-host-runs)). Every ref, the
    stash and any objects the verifier writes stay in the snapshot repository,
    so no git command the verifier runs can reach the actor's refs. No ref is
    added to the actor's repository. The snapshot commits stay unreferenced
@@ -800,7 +802,7 @@ is all §9 needs: it uses steps 1–3 directly and does not depend on steps 4–
 
 | Step | Where | Evidence |
 |---|---|---|
-| 1. Snapshot | `isolation.Snapshot` in [`agents/isolation.zig`](../packages/coding/src/agents/isolation.zig): a temporary index seeded from the run-start `HEAD`, `git add -A`, `write-tree` → **T**, `base`/`candidate` written by `commit-tree` with a fixed identity and date, a separate repository whose objects resolve through `objects/info/alternates`, `workspaceUnchanged` (T′ = T), an always-delete `finalize` | Unit test: untracked in, ignored out, two host commits and no actor history, the actor's status, refs, stash and `HEAD` byte-identical, a `git stash` in the snapshot never reaches the actor, T′ ≠ T after a write, the directory removed |
+| 1. Snapshot | `isolation.Snapshot` in [`agents/isolation.zig`](../packages/coding/src/agents/isolation.zig): a temporary index seeded from the run-start `HEAD`, `git add -A`, `write-tree` → **T**, `base`/`candidate` written by `commit-tree` with a fixed identity and date, a separate repository whose objects resolve through `objects/info/alternates` (its own copy while the sandbox is on), `workspaceUnchanged` (T′ = T), an always-delete `finalize` | Unit test: untracked in, ignored out, two host commits and no actor history, the actor's status, refs, stash and `HEAD` byte-identical, a `git stash` in the snapshot never reaches the actor, T′ ≠ T after a write, the directory removed |
 | 2. Verifier core | [`core/isolated_verifier.zig`](../packages/coding/src/core/isolated_verifier.zig): `CHARTER` and `charterSha256Hex`, `renderPacket`, `parseToken`, `parseEvidence`, `crossCheck`, `judge`, `compose`, the §5.2 constants, `Gate` | Unit tests per row of the §3.2 table, the §3.1 token rules, the demote-only composition |
 | 3. Last message and tool inputs | `subagent.ChildTranscript` / `SpawnOptions.transcript_out` | Unit test: an earlier `VERDICT: PASS` is not the last message |
 | 4. Check-gate wiring | `agent_loop.zig` (`Options.isolated_verifier`, `verifierSpawn`, `verifierConclude`, `verifierAfterLeads`), `check_gate.State.noteVerifierFail` and `Source` | Component tests in [`tests/component/isolated_verifier_test.zig`](../tests/component/isolated_verifier_test.zig): FAIL → continuation → fixed → PASS; FAIL in observe mode changes nothing; PASS leaves the verdict; an ambiguous token is `unavailable`; the leads round refuses a write and feeds a fresh verifier; a project agent named `verifier` cannot shadow the charter |

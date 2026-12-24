@@ -23,7 +23,7 @@
 //! **PreToolUse**(工具执行前,匹配 matcher 的 hook 被 spawn):
 //!   - stdin 喂 `{"hook_event_name":"PreToolUse","tool_name","tool_input"}`(一行 JSON)
 //!   - 决策:exit 2 → block;stdout `{"decision":"block"|"deny"}` 或 `{"permissionDecision":"deny"}` → block
-//!     (按字段值精确判,不扫全文子串);其它/exit≠0,2 → proceed(非阻塞,进后续权限链);没拿到完整裁决(超时、总预算耗尽、shell 起不来、输出超 4KB 被截断、被中止)→ block(Claude Code 超时放行,这里不放行)
+//!     (按字段值精确判,不扫全文子串);其它/exit≠0,2 → proceed(非阻塞,进后续权限链;落到 PowerShell 兜底或按 PowerShell 猜测运行时除外,那时 → block);没拿到完整裁决(超时、总预算耗尽、shell 起不来、PowerShell 解析失败、`shell`/`args` 无效、输出超 4KB 被截断、被中止)→ block(Claude Code 超时放行,这里不放行)
 //!   - 改写:stdout `{"updatedInput":{...}}` → 用它替换工具输入(链式,多 hook 后者覆盖前者)
 //!
 //! **PostToolUse**(工具执行后,仅真跑过的工具):
@@ -49,7 +49,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const process = @import("platform").process;
+const platform = @import("platform");
+const process = platform.process;
 const shell_mod = @import("../core/shell.zig");
 const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
@@ -97,7 +98,7 @@ const Budget = union(enum) {
         var total: i64 = 0;
         for (entries) |entry| {
             if (tool_name) |name| if (!matcherMatches(entry.matcher, name)) continue;
-            for (0..entry.commands.len) |i| total += entry.timeoutMs(i);
+            for (entry.commands) |hook| total += hook.timeoutMs();
         }
         return .{ .deadline_ms = util_time.nowMs() + @max(HOOK_TOTAL_BUDGET_MS, total) };
     }
@@ -121,19 +122,29 @@ pub const HookDecision = enum {
     block,
 };
 
+pub const HookShell = enum { bash, powershell };
+
+pub const HookForm = union(enum) {
+    shell: ?HookShell,
+    exec: []const []const u8,
+    unrunnable,
+};
+
+pub const HookCommand = struct {
+    command: []const u8,
+    timeout_ms: u32 = 0,
+    form: HookForm = .{ .shell = null },
+
+    pub fn timeoutMs(self: HookCommand) i64 {
+        return if (self.timeout_ms > 0) self.timeout_ms else HOOK_TIMEOUT_MS;
+    }
+};
+
 pub const HookEntry = struct {
     /// matcher 字符串:"Bash" / "Write|Edit" / "*" / ""(后两者 = 所有)
     matcher: []const u8,
     /// 该 matcher 下的 command 列表
-    commands: []const []const u8,
-    /// 与 `commands` 平行:每条命令的显式超时(ms),0 = 默认 HOOK_TIMEOUT_MS。可短于 commands
-    /// (缺的按默认),手写字面量可省略。
-    timeouts_ms: []const u32 = &.{},
-
-    pub fn timeoutMs(self: HookEntry, index: usize) i64 {
-        if (index < self.timeouts_ms.len and self.timeouts_ms[index] > 0) return self.timeouts_ms[index];
-        return HOOK_TIMEOUT_MS;
-    }
+    commands: []const HookCommand,
 };
 
 pub const HookSet = struct {
@@ -258,6 +269,11 @@ pub const ProblemKind = enum {
     /// A settings file metacodes reads, but not for hooks
     /// (`.claude/settings.local.json`, `--settings`), declares `hooks`.
     unread_settings_file,
+    invalid_shell,
+    invalid_args,
+    unsupported_on_failure,
+    powershell_without_shell,
+    windows_syntax_without_shell,
 };
 
 pub const Problem = struct {
@@ -304,6 +320,7 @@ pub const Diagnostics = struct {
 const Reporter = struct {
     diag: *Diagnostics,
     source: []const u8,
+    windows: bool = builtin.os.tag == .windows,
 
     fn add(
         self: Reporter,
@@ -487,9 +504,46 @@ pub fn parseAndMerge(alloc: std.mem.Allocator, layers: []const Layer, diag: ?*Di
 
 fn freeOneEntry(alloc: std.mem.Allocator, e: HookEntry) void {
     alloc.free(e.matcher);
-    for (e.commands) |c| alloc.free(c);
+    for (e.commands) |hook| freeHookCommand(alloc, hook);
     alloc.free(e.commands);
-    alloc.free(e.timeouts_ms);
+}
+
+fn freeHookCommand(alloc: std.mem.Allocator, hook: HookCommand) void {
+    alloc.free(hook.command);
+    freeForm(alloc, hook.form);
+}
+
+fn freeForm(alloc: std.mem.Allocator, form: HookForm) void {
+    switch (form) {
+        .exec => |args| {
+            for (args) |arg| alloc.free(arg);
+            alloc.free(args);
+        },
+        .shell, .unrunnable => {},
+    }
+}
+
+fn parseForm(alloc: std.mem.Allocator, hook: std.json.ObjectMap) error{OutOfMemory}!HookForm {
+    if (hook.get("args")) |args_v| {
+        if (args_v != .array) return .unrunnable;
+        for (args_v.array.items) |item| if (item != .string) return .unrunnable;
+        const args = try alloc.alloc([]const u8, args_v.array.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (args[0..filled]) |arg| alloc.free(arg);
+            alloc.free(args);
+        }
+        for (args_v.array.items, args) |item, *arg| {
+            arg.* = try alloc.dupe(u8, item.string);
+            filled += 1;
+        }
+        return .{ .exec = args };
+    }
+    const shell_v = hook.get("shell") orelse return .{ .shell = null };
+    if (shell_v == .string) {
+        if (std.meta.stringToEnum(HookShell, shell_v.string)) |shell| return .{ .shell = shell };
+    }
+    return .unrunnable;
 }
 
 /// 解析一个 hook 事件数组([{matcher, hooks:[{command}]}])为 HookEntry 切片。null/非数组 → 空。
@@ -521,13 +575,11 @@ fn parseEventArray(alloc: std.mem.Allocator, arr_v: ?std.json.Value, event: Even
             try alloc.dupe(u8, "*");
         errdefer alloc.free(matcher);
 
-        var cmds: std.ArrayList([]const u8) = .empty;
+        var cmds: std.ArrayList(HookCommand) = .empty;
         errdefer {
-            for (cmds.items) |c| alloc.free(c);
+            for (cmds.items) |hook| freeHookCommand(alloc, hook);
             cmds.deinit(alloc);
         }
-        var timeouts: std.ArrayList(u32) = .empty;
-        defer timeouts.deinit(alloc);
         const hooks_v = item.object.get("hooks");
         if (hooks_v != null and hooks_v.? == .array) {
             for (hooks_v.?.array.items, 0..) |h, hi| {
@@ -538,10 +590,15 @@ fn parseEventArray(alloc: std.mem.Allocator, arr_v: ?std.json.Value, event: Even
                 if (rep) |r| try reportHookShape(r, h.object, name, ei, hi);
                 const cmd_v = h.object.get("command") orelse continue;
                 if (cmd_v != .string) continue;
-                try timeouts.append(alloc, parseTimeoutMs(h.object.get("timeout")));
-                const cmd = try alloc.dupe(u8, cmd_v.string);
-                cmds.append(alloc, cmd) catch |err| {
-                    alloc.free(cmd);
+                if (rep) |r| try reportHookForm(r, h.object, cmd_v.string, event, ei, hi);
+                const form = try parseForm(alloc, h.object);
+                const cmd = alloc.dupe(u8, cmd_v.string) catch |err| {
+                    freeForm(alloc, form);
+                    return err;
+                };
+                const hook: HookCommand = .{ .command = cmd, .timeout_ms = parseTimeoutMs(h.object.get("timeout")), .form = form };
+                cmds.append(alloc, hook) catch |err| {
+                    freeHookCommand(alloc, hook);
                     return err;
                 };
             }
@@ -549,11 +606,9 @@ fn parseEventArray(alloc: std.mem.Allocator, arr_v: ?std.json.Value, event: Even
             const what = if (hooks_v == null) "missing" else "not an array";
             try r.add(.entry_hooks_not_array, "hooks.{s}[{d}].hooks", .{ name, ei }, "`hooks` is {s}; the entry runs nothing", .{what});
         }
-        const owned_timeouts = try timeouts.toOwnedSlice(alloc);
-        errdefer alloc.free(owned_timeouts);
         const owned_cmds = try cmds.toOwnedSlice(alloc);
-        entries.append(alloc, .{ .matcher = matcher, .commands = owned_cmds, .timeouts_ms = owned_timeouts }) catch |err| {
-            for (owned_cmds) |c| alloc.free(c);
+        entries.append(alloc, .{ .matcher = matcher, .commands = owned_cmds }) catch |err| {
+            for (owned_cmds) |hook| freeHookCommand(alloc, hook);
             alloc.free(owned_cmds);
             return err;
         };
@@ -597,6 +652,117 @@ fn reportHookShape(rep: Reporter, hook: std.json.ObjectMap, event: []const u8, e
     } else if (seconds > @as(f64, @floatFromInt(MAX_HOOK_TIMEOUT_S))) {
         try rep.add(.invalid_timeout, "hooks.{s}[{d}].hooks[{d}].timeout", .{ event, entry, index }, "timeout {d} s exceeds the {d} s cap; {d} s applies", .{ seconds, MAX_HOOK_TIMEOUT_S, MAX_HOOK_TIMEOUT_S });
     }
+}
+
+fn reportHookForm(rep: Reporter, hook: std.json.ObjectMap, command: []const u8, event: Event, entry: usize, index: usize) error{OutOfMemory}!void {
+    const name = @tagName(event);
+    const cannot_run = if (event == .PreToolUse) "it cannot run, so every tool call it matches is blocked" else "it cannot run and is skipped";
+    if (hook.get("args")) |args_v| {
+        const strings = args_v == .array and for (args_v.array.items) |item| {
+            if (item != .string) break false;
+        } else true;
+        if (!strings) try rep.add(.invalid_args, "hooks.{s}[{d}].hooks[{d}].args", .{ name, entry, index }, "args is not a list of strings; {s}", .{cannot_run});
+    } else if (hook.get("shell")) |shell_v| {
+        const valid = shell_v == .string and std.meta.stringToEnum(HookShell, shell_v.string) != null;
+        if (!valid) {
+            const shown = if (shell_v == .string) shell_v.string else @tagName(shell_v);
+            try rep.add(.invalid_shell, "hooks.{s}[{d}].hooks[{d}].shell", .{ name, entry, index }, "shell \"{s}\" is not \"bash\" or \"powershell\"; {s}", .{ shown, cannot_run });
+        }
+    } else if (rep.windows) {
+        const verdict = if (event == .PreToolUse) ", where only exit 0 or 2 counts as its verdict" else "";
+        switch (windowsShape(command)) {
+            .powershell, .powershell_program => try rep.add(.powershell_without_shell, "hooks.{s}[{d}].hooks[{d}]", .{ name, entry, index }, "looks written for PowerShell or cmd and has no \"shell\", so it runs in PowerShell{s}; add \"shell\": \"powershell\"", .{verdict}),
+            .windows_syntax => try rep.add(.windows_syntax_without_shell, "hooks.{s}[{d}].hooks[{d}]", .{ name, entry, index }, "uses Windows syntax and has no \"shell\", so it runs in sh{s}; add \"shell\": \"powershell\" or \"shell\": \"bash\"", .{verdict}),
+            .none, .posix => {},
+        }
+    }
+    if (hook.get("onFailure") != null) {
+        const what = if (event == .PreToolUse) "a PreToolUse hook that cannot run, times out or gives no complete verdict blocks the tool call either way" else "a failed hook does not stop anything";
+        try rep.add(.unsupported_on_failure, "hooks.{s}[{d}].hooks[{d}].onFailure", .{ name, entry, index }, "onFailure is not supported and is ignored; {s}", .{what});
+    }
+}
+
+const POWERSHELL_VERBS = [_][]const u8{
+    "Add",  "Clear",  "ConvertFrom", "ConvertTo", "Copy",    "Export", "ForEach", "Format",
+    "Get",  "Import", "Invoke",      "Join",      "Measure", "Move",   "New",     "Out",
+    "Read", "Remove", "Resolve",     "Select",    "Set",     "Sort",   "Split",   "Start",
+    "Stop", "Test",   "Wait",        "Where",     "Write",
+};
+
+pub fn looksLikePowerShell(command: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, command, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "& ")) return true;
+    for ([_][]const u8{ "$env:", "$lastexitcode", "[console]::" }) |marker| {
+        if (std.ascii.indexOfIgnoreCase(command, marker) != null) return true;
+    }
+    var at: usize = 0;
+    while (at < command.len) : (at += 1) {
+        if (at != 0 and std.mem.indexOfScalar(u8, ";|{(\n", command[at - 1]) == null) continue;
+        const statement = std.mem.trimStart(u8, command[at..], " \t\r");
+        if (startsWithCmdlet(statement)) return true;
+    }
+    return false;
+}
+
+pub const WindowsShape = enum { none, posix, windows_syntax, powershell, powershell_program };
+
+pub fn windowsShape(command: []const u8) WindowsShape {
+    if (looksLikePowerShell(command)) return .powershell;
+    const program = firstWord(command);
+    for ([_][]const u8{ "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe" }) |name| {
+        if (std.ascii.eqlIgnoreCase(program, name)) return .powershell_program;
+    }
+    if (std.ascii.endsWithIgnoreCase(program, ".ps1")) return .powershell_program;
+    return if (hasWindowsSyntax(command)) .windows_syntax else .posix;
+}
+
+fn firstWord(command: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, command, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, trimmed, " \t\r\n;|&") orelse trimmed.len;
+    return std.mem.trim(u8, trimmed[0..end], "\"'");
+}
+
+const WINDOWS_PATH_EXTENSIONS = [_][]const u8{ ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".pl", ".sh", ".exe", ".com", ".ps1", ".bat", ".cmd" };
+
+fn isWindowsRelativePath(word: []const u8) bool {
+    var separated = false;
+    for (word, 0..) |c, i| {
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_-.\\/:%$", c) != null)) return false;
+        if (c == '\\' and i + 1 < word.len and (std.ascii.isAlphanumeric(word[i + 1]) or word[i + 1] == '_')) separated = true;
+    }
+    if (!separated) return false;
+    if (std.mem.startsWith(u8, word, "..\\")) return true;
+    for (WINDOWS_PATH_EXTENSIONS) |ext| {
+        if (std.ascii.endsWithIgnoreCase(word, ext)) return true;
+    }
+    return false;
+}
+
+fn hasWindowsSyntax(command: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, command, " \t\r\n");
+    while (words.next()) |word| {
+        if (isWindowsRelativePath(std.mem.trim(u8, word, "\"'"))) return true;
+    }
+    for (command, 0..) |c, i| {
+        const word_start = i == 0 or std.mem.indexOfScalar(u8, " \t\r\n\"'=;|&(", command[i - 1]) != null;
+        if (std.ascii.isAlphabetic(c) and i + 2 < command.len and command[i + 1] == ':' and command[i + 2] == '\\' and word_start) return true;
+        if (c == '.' and i + 1 < command.len and command[i + 1] == '\\' and word_start) return true;
+        if (c == '.') {
+            for ([_][]const u8{ "ps1", "bat", "cmd" }) |ext| {
+                const rest = command[i + 1 ..];
+                if (rest.len < ext.len or !std.ascii.eqlIgnoreCase(rest[0..ext.len], ext)) continue;
+                if (rest.len == ext.len or !(std.ascii.isAlphanumeric(rest[ext.len]) or rest[ext.len] == '.' or rest[ext.len] == '_')) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn startsWithCmdlet(text: []const u8) bool {
+    for (POWERSHELL_VERBS) |verb| {
+        if (text.len > verb.len + 1 and std.mem.startsWith(u8, text, verb) and text[verb.len] == '-' and std.ascii.isUpper(text[verb.len + 1])) return true;
+    }
+    return false;
 }
 
 /// `"timeout"`(秒,Claude Code 语义):正数 → ms,封顶 MAX_HOOK_TIMEOUT_S;缺省/非法 → 0(默认)。
@@ -647,11 +813,23 @@ pub const LostCause = union(enum) {
     timed_out: struct { limit_ms: i64 },
     budget_exhausted,
     not_started,
+    not_parsed,
+    unrunnable,
+    strict_exit: struct { code: u8, reason: StrictReason },
     output_cut_off,
     aborted,
     unreadable,
     out_of_memory,
 };
+
+pub const StrictReason = enum { no_sh, guessed_powershell, windows_syntax, sh_without_shell };
+
+pub fn strictVerdictLost(reason: StrictReason, exit_code: u8) bool {
+    return switch (reason) {
+        .no_sh, .guessed_powershell, .windows_syntax => exit_code != 0 and exit_code != 2,
+        .sh_without_shell => exit_code == 126 or exit_code == 127,
+    };
+}
 
 pub const LostVerdict = struct {
     command: []const u8,
@@ -673,6 +851,14 @@ pub const LostVerdict = struct {
             },
             .budget_exhausted => try w.writeAll("did not run: the PreToolUse hooks of this tool call used up their shared time; the tool call was blocked."),
             .not_started => try w.writeAll("could not be started; the tool call was blocked."),
+            .not_parsed => try w.writeAll("could not be parsed by PowerShell, so it did not run; the tool call was blocked."),
+            .unrunnable => try w.writeAll("has a \"shell\" or \"args\" value it cannot run with (see /hooks); the tool call was blocked."),
+            .strict_exit => |strict| switch (strict.reason) {
+                .no_sh => try w.print("ran in PowerShell because neither Git Bash nor the bundled sh was found, so only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked.", .{strict.code}),
+                .guessed_powershell => try w.print("looks written for PowerShell or cmd and has no \"shell\", so it ran in PowerShell, where only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked. Add \"shell\": \"powershell\" to the hook.", .{strict.code}),
+                .windows_syntax => try w.print("has no \"shell\" and uses Windows syntax, so in sh only exit 0 or 2 counts as its verdict; it exited {d} and the tool call was blocked. Add \"shell\": \"powershell\" or \"shell\": \"bash\" to the hook.", .{strict.code}),
+                .sh_without_shell => try w.print("has no \"shell\" and its command could not be run in sh (exit {d}); the tool call was blocked. Add \"shell\": \"powershell\" or \"shell\": \"bash\" to the hook.", .{strict.code}),
+            },
             .output_cut_off => try w.print("wrote more than {d} bytes, so its verdict was cut off; the tool call was blocked.", .{HOOK_OUTPUT_MAX_BYTES}),
             .aborted => try w.writeAll("was stopped before it gave a verdict; the tool call was blocked."),
             .unreadable => try w.writeAll("output could not be read; the tool call was blocked."),
@@ -713,9 +899,10 @@ fn runPreToolUseFullWithBudget(
 
     for (set.pre_tool_use) |entry| {
         if (!matcherMatches(entry.matcher, tool_name)) continue;
-        for (entry.commands, 0..) |cmd, ci| {
-            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse return lose(out, cmd, .budget_exhausted);
-            var r = switch (runOneHookFull(alloc, cmd, stdin_json, limit, abort, false)) {
+        for (entry.commands) |hook| {
+            const cmd = hook.command;
+            const limit = budget.hookLimit(hook.timeoutMs()) orelse return lose(out, cmd, .budget_exhausted);
+            var r = switch (runOneHookFull(alloc, hook, stdin_json, limit, abort, false)) {
                 .answered => |answer| answer,
                 .cut_short => |cut| blk: {
                     if (cut.partial.decision == .block) break :blk cut.partial;
@@ -723,6 +910,10 @@ fn runPreToolUseFullWithBudget(
                     return lose(out, cmd, cut.cause);
                 },
                 .failed => |cause| return lose(out, cmd, cause),
+            };
+            if (r.strict) |reason| if (r.decision != .block and strictVerdictLost(reason, r.exit_code)) {
+                r.deinit(alloc);
+                return lose(out, cmd, .{ .strict_exit = .{ .code = r.exit_code, .reason = reason } });
             };
             // 链式改写:新 updatedInput 覆盖旧的(释放旧)。
             if (r.updated_input) |ui| {
@@ -744,7 +935,7 @@ fn runPreToolUseFullWithBudget(
 fn firstPreCommand(set: *const HookSet, tool_name: []const u8) ?[]const u8 {
     for (set.pre_tool_use) |entry| {
         if (!matcherMatches(entry.matcher, tool_name)) continue;
-        if (entry.commands.len > 0) return entry.commands[0];
+        if (entry.commands.len > 0) return entry.commands[0].command;
     }
     return null;
 }
@@ -806,12 +997,12 @@ pub fn runPostToolUse(
     defer acc.deinit(alloc);
     outer: for (set.post_tool_use) |entry| {
         if (!matcherMatches(entry.matcher, tool_name)) continue;
-        for (entry.commands, 0..) |cmd, ci| {
-            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse {
+        for (entry.commands) |hook| {
+            const limit = budget.hookLimit(hook.timeoutMs()) orelse {
                 log.warn("hook", "PostToolUse total budget exhausted, skipping remaining hooks (tool={s})", .{tool_name});
                 break :outer;
             };
-            const r = runOneHookFull(alloc, cmd, stdin_json, limit, abort, false).output() orelse continue;
+            const r = runOneHookFull(alloc, hook, stdin_json, limit, abort, false).output() orelse continue;
             defer if (r.updated_input) |ui| alloc.free(ui); // PostToolUse 不消费 updatedInput
             if (r.additional_context) |ac| {
                 defer alloc.free(ac);
@@ -843,12 +1034,12 @@ pub fn runLifecycleHooks(
     var acc: std.ArrayList(u8) = .empty;
     defer acc.deinit(alloc);
     outer: for (entries) |entry| {
-        for (entry.commands, 0..) |cmd, ci| {
-            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse {
+        for (entry.commands) |hook| {
+            const limit = budget.hookLimit(hook.timeoutMs()) orelse {
                 log.warn("hook", "{s} total budget exhausted, skipping remaining hooks", .{event_name});
                 break :outer;
             };
-            const r = runOneHookFull(alloc, cmd, stdin_json, limit, null, false).output() orelse continue;
+            const r = runOneHookFull(alloc, hook, stdin_json, limit, null, false).output() orelse continue;
             defer if (r.updated_input) |ui| alloc.free(ui); // 生命周期 hook 不消费 updatedInput
             if (r.additional_context) |ac| {
                 defer alloc.free(ac);
@@ -871,6 +1062,8 @@ const OneHookResult = struct {
     additional_context: ?[]u8 = null,
     /// 仅 `capture_reason` 时填:block 的理由(stdout `reason` 字段,缺省取 exit 2 的 stderr)。owned。
     reason: ?[]u8 = null,
+    exit_code: u8 = 0,
+    strict: ?StrictReason = null,
 
     fn deinit(self: OneHookResult, alloc: std.mem.Allocator) void {
         if (self.updated_input) |ui| alloc.free(ui);
@@ -896,14 +1089,49 @@ const HookRun = union(enum) {
 const HOOK_OUTPUT_MAX_BYTES: usize = 4096;
 const STARTED_MARK = "\x1e";
 
-var test_shell: if (builtin.is_test) ?shell_mod.Shell else void = if (builtin.is_test) null else {};
+const POWERSHELL_EXIT_TAIL =
+    "\n$__mc_ok = $?\n" ++
+    "if ($__mc_ok) { exit 0 }\n" ++
+    "if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n" ++
+    "exit 1\n";
+
+pub var test_hook_shells: if (builtin.is_test) ?shell_mod.HookShells else void = if (builtin.is_test) null else {};
 var test_before_start: if (builtin.is_test) []const u8 else void = if (builtin.is_test) "" else {};
 
-fn hookShell() shell_mod.Shell {
+fn hookShells() shell_mod.HookShells {
     if (comptime builtin.is_test) {
-        if (test_shell) |forced| return forced;
+        if (test_hook_shells) |forced| return forced;
     }
-    return shell_mod.detectDefault();
+    return shell_mod.detectHookShells();
+}
+
+const Launch = union(enum) {
+    shell: struct { shell: shell_mod.Shell, strict: ?StrictReason = null },
+    exec: []const []const u8,
+    no_shell,
+    unrunnable,
+};
+
+fn chooseLaunch(hook: HookCommand, shells: shell_mod.HookShells, windows: bool) Launch {
+    const requested = switch (hook.form) {
+        .exec => |args| return .{ .exec = args },
+        .unrunnable => return .unrunnable,
+        .shell => |requested| requested,
+    };
+    if (requested == .powershell) {
+        return if (shells.powershell) |ps| .{ .shell = .{ .shell = ps } } else .no_shell;
+    }
+    const shape: WindowsShape = if (requested == null and windows) windowsShape(hook.command) else .none;
+    if (shape == .powershell or shape == .powershell_program) {
+        if (shells.powershell) |ps| return .{ .shell = .{ .shell = ps, .strict = .guessed_powershell } };
+    }
+    if (shells.sh) |sh| return .{ .shell = .{ .shell = sh, .strict = switch (shape) {
+        .none => null,
+        .posix => .sh_without_shell,
+        .windows_syntax, .powershell, .powershell_program => .windows_syntax,
+    } } };
+    if (shells.powershell) |ps| return .{ .shell = .{ .shell = ps, .strict = .no_sh } };
+    return .no_shell;
 }
 
 fn startedMarkCommand(kind: shell_mod.ShellType) ?[]const u8 {
@@ -914,10 +1142,76 @@ fn startedMarkCommand(kind: shell_mod.ShellType) ?[]const u8 {
     };
 }
 
-fn afterStartedMark(stdout: []const u8) []const u8 {
+fn withoutBom(stdout: []const u8) []const u8 {
     const bom = "\xEF\xBB\xBF";
-    const rest = if (std.mem.startsWith(u8, stdout, bom)) stdout[bom.len..] else stdout;
+    return if (std.mem.startsWith(u8, stdout, bom)) stdout[bom.len..] else stdout;
+}
+
+fn startedMarkSeen(stdout: []const u8) bool {
+    return std.mem.startsWith(u8, withoutBom(stdout), STARTED_MARK);
+}
+
+fn afterStartedMark(stdout: []const u8) []const u8 {
+    const rest = withoutBom(stdout);
     return if (std.mem.startsWith(u8, rest, STARTED_MARK)) rest[STARTED_MARK.len..] else rest;
+}
+
+const EXEC_PATHEXT = ".COM;.EXE";
+
+fn resolveExecutable(command: []const u8, out: []u8) ?[]const u8 {
+    const lookup = platform.exe_lookup;
+    if (builtin.os.tag != .windows) return lookup.lookup(command, out);
+    const path_env = platform.paths.envOwned(std.heap.page_allocator, "PATH") catch null;
+    defer if (path_env) |p| std.heap.page_allocator.free(p);
+    const found = lookup.lookupWith(.windows, command, path_env orelse "", EXEC_PATHEXT, lookup.realProbe, null, out) orelse return null;
+    const name = std.mem.trimEnd(u8, found, ". ");
+    for ([_][]const u8{ ".cmd", ".bat" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(name, ext)) return null;
+    }
+    return found;
+}
+
+const Argv = struct {
+    arena: std.heap.ArenaAllocator,
+    argv: []const ?[*:0]const u8,
+    marked: bool,
+    powershell: bool,
+
+    fn deinit(self: *Argv) void {
+        self.arena.deinit();
+    }
+};
+
+const ArgvError = error{ OutOfMemory, NotFound };
+
+fn buildArgv(alloc: std.mem.Allocator, hook: HookCommand, launch: Launch) ArgvError!Argv {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    errdefer arena_state.deinit();
+    const arena = arena_state.allocator();
+    switch (launch) {
+        .no_shell, .unrunnable => unreachable,
+        .exec => |args| {
+            var path_buf: [platform.exe_lookup.max_exe_path_bytes]u8 = undefined;
+            const program = resolveExecutable(hook.command, &path_buf) orelse return error.NotFound;
+            const argv = try arena.alloc(?[*:0]const u8, args.len + 2);
+            argv[0] = (try arena.dupeZ(u8, program)).ptr;
+            for (args, argv[1 .. args.len + 1]) |arg, *slot| slot.* = (try arena.dupeZ(u8, arg)).ptr;
+            argv[args.len + 1] = null;
+            return .{ .arena = arena_state, .argv = argv, .marked = false, .powershell = false };
+        },
+        .shell => |chosen| {
+            const mark = startedMarkCommand(chosen.shell.kind);
+            const powershell = chosen.shell.kind == .powershell;
+            const before_start: []const u8 = if (comptime builtin.is_test) test_before_start else "";
+            const tail: []const u8 = if (powershell) POWERSHELL_EXIT_TAIL else "";
+            const marked = try std.mem.concat(arena, u8, &.{ before_start, mark orelse "", hook.command, tail });
+            const cmd_z = try shell_mod.wrapCommand(arena, chosen.shell, marked);
+            var exec_args: shell_mod.ExecArgs = undefined;
+            shell_mod.deriveExecArgs(chosen.shell, cmd_z.ptr, &exec_args);
+            const argv = try arena.dupe(?[*:0]const u8, exec_args[0..]);
+            return .{ .arena = arena_state, .argv = argv, .marked = mark != null, .powershell = powershell };
+        },
+    }
 }
 
 /// Stop hook 的合成结果:任一 hook block → blocked;各 block 的理由按序换行拼接(owned)。
@@ -946,18 +1240,18 @@ pub fn runStopHooks(
     var reasons: std.ArrayList(u8) = .empty;
     defer reasons.deinit(alloc);
     outer: for (entries) |entry| {
-        for (entry.commands, 0..) |cmd, ci| {
-            const limit = budget.hookLimit(entry.timeoutMs(ci)) orelse {
+        for (entry.commands) |hook| {
+            const limit = budget.hookLimit(hook.timeoutMs()) orelse {
                 log.warn("hook", "Stop total budget exhausted, skipping remaining hooks", .{});
                 break :outer;
             };
-            const r = runOneHookFull(alloc, cmd, stdin_json, limit, abort, true).output() orelse continue;
+            const r = runOneHookFull(alloc, hook, stdin_json, limit, abort, true).output() orelse continue;
             defer if (r.updated_input) |ui| alloc.free(ui);
             defer if (r.additional_context) |ac| alloc.free(ac);
             defer if (r.reason) |reason| alloc.free(reason);
             if (r.decision != .block) continue;
             out.blocked = true;
-            log.info("hook", "Stop hook blocked the stop: {s}", .{cmd});
+            log.info("hook", "Stop hook blocked the stop: {s}", .{hook.command});
             if (r.reason) |reason| {
                 if (reasons.items.len > 0) reasons.append(alloc, '\n') catch {};
                 const room = MAX_REASON_BYTES -| reasons.items.len;
@@ -977,25 +1271,37 @@ fn utf8Prefix(text: []const u8, cap: usize) []const u8 {
     return text[0..end];
 }
 
-/// 跑单个 hook:`/bin/sh -c <cmd>`,把 stdin_json 写进它 stdin,读 exit code + stdout。
+/// 跑单个 hook:把 stdin_json 写进它 stdin,读 exit code + stdout。
 /// exit 2 → block;exit 0 → 看 stdout decision;其它 → proceed(非阻塞错误)。
 /// stdout JSON 可含 updatedInput(改写工具输入)/ additionalContext(注入模型的补充上下文)。
-fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const u8, limit: HookLimit, abort: ?*const AbortSignal, capture_reason: bool) HookRun {
-    // 可移植 shell(core/shell 的系统 shell:POSIX sh -c / Windows PowerShell/cmd)。
-    // 硬编码 /bin/sh 在 Windows 无此文件 → 所有 hook 静默 fail-open(实测 openai P0.2 红)。
-    const sys_shell = hookShell();
-    const mark = startedMarkCommand(sys_shell.kind);
-    const before_start: []const u8 = if (comptime builtin.is_test) test_before_start else "";
-    const marked = std.mem.concat(alloc, u8, &.{ before_start, mark orelse "", cmd }) catch return .{ .failed = .out_of_memory };
-    defer alloc.free(marked);
-    const cmd_z = shell_mod.wrapCommand(alloc, sys_shell, marked) catch return .{ .failed = .out_of_memory };
-    defer alloc.free(cmd_z);
-    var argv: shell_mod.ExecArgs = undefined;
-    shell_mod.deriveExecArgs(sys_shell, cmd_z.ptr, &argv);
+fn runOneHookFull(alloc: std.mem.Allocator, hook: HookCommand, stdin_json: []const u8, limit: HookLimit, abort: ?*const AbortSignal, capture_reason: bool) HookRun {
+    const cmd = hook.command;
+    const launch = chooseLaunch(hook, hookShells(), builtin.os.tag == .windows);
+    const strict: ?StrictReason = switch (launch) {
+        .unrunnable => {
+            log.warn("hook", "hook has an invalid shell or args value and did not run: {s}", .{cmd});
+            return .{ .failed = .unrunnable };
+        },
+        .no_shell => {
+            log.warn("hook", "no shell found for hook: {s}", .{cmd});
+            return .{ .failed = .not_started };
+        },
+        .exec => null,
+        .shell => |chosen| chosen.strict,
+    };
+    var built = buildArgv(alloc, hook, launch) catch |err| switch (err) {
+        error.OutOfMemory => return .{ .failed = .out_of_memory },
+        error.NotFound => {
+            log.warn("hook", "hook program not found as an executable on PATH: {s}", .{cmd});
+            return .{ .failed = .not_started };
+        },
+    };
+    defer built.deinit();
+    const marked = built.marked;
     // 走可移植 platform/process.capture(POSIX fork / Windows CreateProcessW+git-bash):喂 stdin
     // JSON、捕 stdout(≤4KB)、继承 env(hook 需 $HOME/$PATH)。**timeout_partial 安全语义**:慢但已
     // 产 block 决策的 hook 超时也保留其部分输出判决,避免 fail-open 漏判(Linus/PM 红线)。
-    const r = process.capture(argv[0..], alloc, .{
+    const r = process.capture(built.argv, alloc, .{
         .stdin_data = stdin_json,
         // Stop 的 exit-2 理由走 stderr(Claude Code 语义);其它事件不需要,保持丢弃。
         .want_stderr = capture_reason,
@@ -1003,7 +1309,7 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
         .timeout_ms = @intCast(runMs(limit)),
         .timeout_clock = switch (limit) {
             .until_exit => .from_spawn,
-            .after_start => |bound| if (mark != null) .{ .from_first_stdout = .{ .start_within_ms = @intCast(bound.start_within_ms) } } else .from_spawn,
+            .after_start => |bound| if (marked) .{ .from_first_stdout = .{ .start_within_ms = @intCast(bound.start_within_ms) } } else .from_spawn,
         },
         .max_bytes = HOOK_OUTPUT_MAX_BYTES,
         .timeout_partial = true,
@@ -1024,11 +1330,15 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
     defer alloc.free(r.stdout);
     defer alloc.free(r.stderr);
     if (r.timed_out) log.warn("hook", "hook 超时被杀(保留部分输出判决): {s}", .{cmd});
-    const stdout = if (mark != null) afterStartedMark(r.stdout) else r.stdout;
+    if (built.powershell and !r.timed_out and !startedMarkSeen(r.stdout)) {
+        log.warn("hook", "PowerShell could not parse the hook: {s}", .{cmd});
+        return .{ .failed = .not_parsed };
+    }
+    const stdout = if (marked) afterStartedMark(r.stdout) else r.stdout;
     // 超时/被 kill(exit_code 负)→ 非 exit-2,走 stdout 决策;正常退出取实 exit code(exit 2 = block)。
     const exit_code: u8 = if (r.timed_out) 1 else if (r.exit_code >= 0 and r.exit_code <= 255) @intCast(r.exit_code) else 1;
 
-    var result = OneHookResult{};
+    var result = OneHookResult{ .exit_code = exit_code, .strict = strict };
 
     // 决策:exit 2 → block;或 stdout 的 decision **字段值**=block/deny(或 permissionDecision=deny)。
     // **按字段值精确判**(不是子串扫全文)——否则 {"decision":"approve","reason":"do not block"} 会因
@@ -1063,7 +1373,7 @@ fn runOneHookFull(alloc: std.mem.Allocator, cmd: []const u8, stdin_json: []const
             if (trimmed.len > 0) result.reason = alloc.dupe(u8, trimmed) catch null;
         }
     }
-    if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = timeoutCause(limit, mark != null, r.timeout_stage) } };
+    if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = timeoutCause(limit, marked, r.timeout_stage) } };
     if (!r.capture_complete) return .{ .cut_short = .{ .partial = result, .cause = .output_cut_off } };
     return .{ .answered = result };
 }
@@ -1153,7 +1463,7 @@ test "parse: PreToolUse hooks" {
     try testing.expectEqual(@as(usize, 2), set.pre_tool_use.len);
     try testing.expectEqualStrings("Bash", set.pre_tool_use[0].matcher);
     try testing.expectEqual(@as(usize, 1), set.pre_tool_use[0].commands.len);
-    try testing.expectEqualStrings("echo hi", set.pre_tool_use[0].commands[0]);
+    try testing.expectEqualStrings("echo hi", set.pre_tool_use[0].commands[0].command);
     try testing.expectEqual(@as(usize, 2), set.pre_tool_use[1].commands.len);
 }
 
@@ -1169,7 +1479,7 @@ test "parse: no hooks → empty set" {
 test "runPreToolUse: exit 2 blocks" {
     const alloc = testing.allocator;
     // 一个 matcher=Bash 的 hook,命令 exit 2 → block
-    const cmds = [_][]const u8{"exit 2"};
+    const cmds = [_]HookCommand{.{ .command = "exit 2" }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{\"command\":\"ls\"}") == .block);
@@ -1179,7 +1489,7 @@ test "runPreToolUse: exit 2 blocks" {
 
 test "runPreToolUse: exit 0 proceeds" {
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"exit 0"};
+    const cmds = [_]HookCommand{.{ .command = "exit 0" }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .proceed);
@@ -1192,11 +1502,11 @@ test "runPreToolUse: stdout decision=block blocks even on exit 0" {
     defer if (windows) {
         process.test_refuse_job_assignment = false;
     };
-    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "@{decision='block'} | ConvertTo-Json -Compress",
         .cmd => return error.SkipZigTest,
         else => "echo '{\"decision\":\"block\"}'; exit 0",
-    }};
+    } }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
@@ -1206,13 +1516,20 @@ test "runPreToolUse: hook receives tool info on stdin" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
     // hook 读 stdin,若含 "rm -rf" 就 block(exit 2),否则 proceed
-    const cmds = [_][]const u8{"grep -q 'rm -rf' && exit 2 || exit 0"};
+    const cmds = [_]HookCommand{.{ .command = "grep -q 'rm -rf' && exit 2 || exit 0" }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     // 含 rm -rf → block
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{\"command\":\"rm -rf /\"}") == .block);
     // 不含 → proceed
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{\"command\":\"ls\"}") == .proceed);
+}
+
+fn defaultHookShellKind() shell_mod.ShellType {
+    return switch (chooseLaunch(.{ .command = "" }, hookShells(), builtin.os.tag == .windows)) {
+        .shell => |chosen| chosen.shell.kind,
+        .exec, .no_shell, .unrunnable => .cmd,
+    };
 }
 
 fn preVerdictAtExit(set: *const HookSet, alloc: std.mem.Allocator, tool_name: []const u8, args: []const u8) HookDecision {
@@ -1234,13 +1551,12 @@ fn preAtExit(set: *const HookSet, alloc: std.mem.Allocator, abort: ?*const Abort
 
 test "runPreToolUse: a hook that times out before it answers blocks and names the limit" {
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "Start-Sleep -Seconds 30; exit 0",
         .cmd => return error.SkipZigTest,
         else => "sleep 30; exit 0",
-    }};
-    const limits = [_]u32{300};
-    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds, .timeouts_ms = &limits }};
+    }, .timeout_ms = 300 }};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFull(&set, alloc, "Bash", "{}", null);
     defer if (r.modified_input) |mi| alloc.free(mi);
@@ -1248,19 +1564,19 @@ test "runPreToolUse: a hook that times out before it answers blocks and names th
     try expectLost(r, .timed_out);
     var buf: [512]u8 = undefined;
     const notice = try std.fmt.bufPrint(&buf, "{f}", .{r.outcome.lost});
-    try testing.expect(std.mem.indexOf(u8, notice, cmds[0]) != null);
+    try testing.expect(std.mem.indexOf(u8, notice, cmds[0].command) != null);
     try testing.expect(std.mem.indexOf(u8, notice, "timed out after 300 ms; the tool call was blocked") != null);
 }
 
 test "runPreToolUseFull: shared time that runs out while the shell starts is reported as the budget, not the hook's limit" {
     const alloc = testing.allocator;
-    test_before_start = switch (shell_mod.detectDefault().kind) {
+    test_before_start = switch (defaultHookShellKind()) {
         .powershell => "Start-Sleep -Seconds 30; ",
         .cmd => return error.SkipZigTest,
         else => "sleep 30\n",
     };
     defer test_before_start = "";
-    const cmds = [_][]const u8{"exit 0"};
+    const cmds = [_]HookCommand{.{ .command = "exit 0" }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFullWithBudget(&set, alloc, "Bash", "{}", null, .{ .deadline_ms = util_time.nowMs() + 500 });
@@ -1279,15 +1595,14 @@ test "LostVerdict: the notice names the hook in whole seconds and keeps control 
 
 test "runPreToolUse: the time limit starts when the hook command starts, not when its shell is launched" {
     const alloc = testing.allocator;
-    test_before_start = switch (shell_mod.detectDefault().kind) {
+    test_before_start = switch (defaultHookShellKind()) {
         .powershell => "Start-Sleep -Milliseconds 2500; ",
         .cmd => return error.SkipZigTest,
         else => "sleep 2.5\n",
     };
     defer test_before_start = "";
-    const cmds = [_][]const u8{"exit 0"};
-    const limits = [_]u32{2000};
-    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds, .timeouts_ms = &limits }};
+    const cmds = [_]HookCommand{.{ .command = "exit 0", .timeout_ms = 2000 }};
+    const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFull(&set, alloc, "Bash", "{}", null);
     defer if (r.modified_input) |mi| alloc.free(mi);
@@ -1296,9 +1611,9 @@ test "runPreToolUse: the time limit starts when the hook command starts, not whe
 
 test "runPreToolUse: a hook whose shell cannot be started blocks" {
     const alloc = testing.allocator;
-    test_shell = .{ .kind = .sh, .path = if (builtin.os.tag == .windows) "C:\\metacodes-missing-shell\\sh.exe" else "/metacodes-missing-shell/sh" };
-    defer test_shell = null;
-    const cmds = [_][]const u8{"exit 0"};
+    test_hook_shells = .{ .sh = .{ .kind = .sh, .path = if (builtin.os.tag == .windows) "C:\\metacodes-missing-shell\\sh.exe" else "/metacodes-missing-shell/sh" }, .powershell = null };
+    defer test_hook_shells = null;
+    const cmds = [_]HookCommand{.{ .command = "exit 0" }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(runPreToolUse(&set, alloc, "Bash", "{}") == .block);
@@ -1307,11 +1622,11 @@ test "runPreToolUse: a hook whose shell cannot be started blocks" {
 
 test "runPreToolUseFull: a hook stopped by an abort blocks" {
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "Start-Sleep -Seconds 30; exit 0",
         .cmd => return error.SkipZigTest,
         else => "sleep 30; exit 0",
-    }};
+    } }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     var signal = AbortSignal.init();
@@ -1324,11 +1639,11 @@ test "runPreToolUseFull: a hook stopped by an abort blocks" {
 
 test "runPreToolUse: a verdict past the captured output limit blocks" {
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "Write-Output ('x' * 5000); Write-Output '{\"decision\":\"block\"}'",
         .cmd => return error.SkipZigTest,
         else => "head -c 5000 /dev/zero | tr '\\000' x; echo '{\"decision\":\"block\"}'",
-    }};
+    } }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
@@ -1337,17 +1652,17 @@ test "runPreToolUse: a verdict past the captured output limit blocks" {
 
 test "runPreToolUse: a verdict written in pieces with pauses before the exit still blocks" {
     const alloc = testing.allocator;
-    const split_json = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    const split_json = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "[Console]::Out.Write('{\"deci'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 300; [Console]::Out.Write('sion\":\"block\"}'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 300; exit 0",
         .cmd => return error.SkipZigTest,
         else => "printf '{\"deci'; sleep 0.3; printf 'sion\":\"block\"}'; sleep 0.3; exit 0",
-    }};
-    const late_exit = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    } }};
+    const late_exit = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "Write-Output 'checking'; Start-Sleep -Milliseconds 300; exit 2",
         .cmd => return error.SkipZigTest,
         else => "echo checking; sleep 0.3; exit 2",
-    }};
-    for ([_][]const []const u8{ &split_json, &late_exit }) |cmds| {
+    } }};
+    for ([_][]const HookCommand{ &split_json, &late_exit }) |cmds| {
         const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = cmds }};
         const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
         try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
@@ -1383,7 +1698,7 @@ test "extractObjectField: 嵌套对象 + 字符串内含括号/转义引号" {
 test "runPreToolUseFull: updatedInput 改写工具输入" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"echo '{\"updatedInput\":{\"command\":\"ls -la\"}}'"};
+    const cmds = [_]HookCommand{.{ .command = "echo '{\"updatedInput\":{\"command\":\"ls -la\"}}'" }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFull(&set, alloc, "Bash", "{\"command\":\"ls\"}", null);
@@ -1412,13 +1727,13 @@ test "runPreToolUseFull: 总预算耗尽 → 跳过剩余 hook(不 spawn),按 bl
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
     const marker = try std.fs.path.join(alloc, &.{ root, "spawned" });
     defer alloc.free(marker);
-    const cmd = switch (shell_mod.detectDefault().kind) {
+    const cmd = switch (defaultHookShellKind()) {
         .powershell => try std.fmt.allocPrint(alloc, "New-Item -ItemType File -Path '{s}' | Out-Null; exit 0", .{marker}),
         .cmd => return error.SkipZigTest,
         else => try std.fmt.allocPrint(alloc, "touch '{s}'; exit 0", .{marker}),
     };
     defer alloc.free(cmd);
-    const cmds = [_][]const u8{cmd};
+    const cmds = [_]HookCommand{.{ .command = cmd }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     const r = runPreToolUseFullWithBudget(&set, alloc, "Bash", "{}", null, .{ .deadline_ms = 0 });
@@ -1435,7 +1750,7 @@ test "runPreToolUseFull: 总预算耗尽 → 跳过剩余 hook(不 spawn),按 bl
 test "runPostToolUse: 收集 additionalContext" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"echo '{\"additionalContext\":\"lint passed\"}'"};
+    const cmds = [_]HookCommand{.{ .command = "echo '{\"additionalContext\":\"lint passed\"}'" }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &entries, .allocator = alloc };
     const ctx = runPostToolUse(&set, alloc, "Write", "{\"file\":\"a\"}", "{\"ok\":true}", null);
@@ -1446,7 +1761,7 @@ test "runPostToolUse: 收集 additionalContext" {
 
 test "decision=approve 含 block 字样不误判 block(字段值精确,非子串扫全文)" {
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"echo '{\"decision\":\"approve\",\"reason\":\"do not block this\"}'"};
+    const cmds = [_]HookCommand{.{ .command = "echo '{\"decision\":\"approve\",\"reason\":\"do not block this\"}'" }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .proceed);
@@ -1456,11 +1771,11 @@ test "大 stdout 不死锁(截断+killpg,poll 有界)" {
     const alloc = testing.allocator;
     // hook 吐 100KB(超 4KB buf + 64KB pipe 缓冲):旧版读满退出后 waitpid 与"子进程阻塞 write"死锁;
     // 新版截断→killpg→waitpid 有界。能返回(不 hang)即证无死锁;截断的输出不算完整裁决,按 block。
-    const cmds = [_][]const u8{switch (shell_mod.detectDefault().kind) {
+    const cmds = [_]HookCommand{.{ .command = switch (defaultHookShellKind()) {
         .powershell => "Write-Output ('X' * 100000); exit 0",
         .cmd => return error.SkipZigTest,
         else => "yes X | head -c 100000; exit 0",
-    }};
+    } }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
@@ -1469,7 +1784,7 @@ test "大 stdout 不死锁(截断+killpg,poll 有界)" {
 test "runPostToolUse: 无 post hook / 不匹配 → null" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属测试脚手架(spawn 命令/shell hook/系统文件/Seatbelt)
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"echo '{\"additionalContext\":\"x\"}'"};
+    const cmds = [_]HookCommand{.{ .command = "echo '{\"additionalContext\":\"x\"}'" }};
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &entries, .allocator = alloc };
     // matcher=Bash 不匹配 Write → null
@@ -1497,9 +1812,9 @@ test "parse: 生命周期 hook Stop/PreCompact/PostCompact" {
     try testing.expect(set.hasPreCompact());
     try testing.expect(set.hasPostCompact());
     try testing.expect(!set.isEmpty());
-    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0]);
-    try testing.expectEqualStrings("snap.sh", set.pre_compact[0].commands[0]);
-    try testing.expectEqualStrings("reinject.sh", set.post_compact[0].commands[0]);
+    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0].command);
+    try testing.expectEqualStrings("snap.sh", set.pre_compact[0].commands[0].command);
+    try testing.expectEqualStrings("reinject.sh", set.post_compact[0].commands[0].command);
 }
 
 test "runLifecycleHooks: 收集 additionalContext + hook 真收到 stdin(含事件名/trigger)" {
@@ -1508,7 +1823,7 @@ test "runLifecycleHooks: 收集 additionalContext + hook 真收到 stdin(含事�
     // hook 读 stdin(单次 grep,双 grep 会因 stdin 被第一个吃光而误判):同行含 PostCompact...test_cause
     // → 回 GOT,否则 MISS。证明 stdin 真传入 + 返回收集。
     const cmd = "grep -qE 'PostCompact.*test_cause' && echo '{\"additionalContext\":\"GOT\"}' || echo '{\"additionalContext\":\"MISS\"}'";
-    const cmds = [_][]const u8{cmd};
+    const cmds = [_]HookCommand{.{ .command = cmd }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const ac = runLifecycleHooks(&entries, alloc, "PostCompact", "{\"hook_event_name\":\"PostCompact\",\"trigger\":\"test_cause\"}");
     try testing.expect(ac != null);
@@ -1545,10 +1860,10 @@ test "parseAndMerge: 跨层合并 5 类事件不丢生命周期 hook(loadHooks �
     try testing.expect(set.hasStop());
     try testing.expect(set.hasPreCompact());
     try testing.expect(set.hasPostCompact());
-    try testing.expectEqualStrings("pre.sh", set.pre_tool_use[0].commands[0]);
-    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0]);
-    try testing.expectEqualStrings("snap.sh", set.pre_compact[0].commands[0]);
-    try testing.expectEqualStrings("reinject.sh", set.post_compact[0].commands[0]);
+    try testing.expectEqualStrings("pre.sh", set.pre_tool_use[0].commands[0].command);
+    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0].command);
+    try testing.expectEqualStrings("snap.sh", set.pre_compact[0].commands[0].command);
+    try testing.expectEqualStrings("reinject.sh", set.post_compact[0].commands[0].command);
 }
 
 test "parse: per-command timeout (seconds, capped) widens the event budget" {
@@ -1566,15 +1881,15 @@ test "parse: per-command timeout (seconds, capped) widens the event budget" {
     defer set.deinit();
     const entry = set.stop[0];
     try testing.expectEqual(@as(usize, 4), entry.commands.len);
-    try testing.expectEqual(@as(i64, 120_000), entry.timeoutMs(0));
-    try testing.expectEqual(HOOK_TIMEOUT_MS, entry.timeoutMs(1));
-    try testing.expectEqual(@as(i64, MAX_HOOK_TIMEOUT_S) * 1000, entry.timeoutMs(2));
-    try testing.expectEqual(HOOK_TIMEOUT_MS, entry.timeoutMs(3));
+    try testing.expectEqual(@as(i64, 120_000), entry.commands[0].timeoutMs());
+    try testing.expectEqual(HOOK_TIMEOUT_MS, entry.commands[1].timeoutMs());
+    try testing.expectEqual(@as(i64, MAX_HOOK_TIMEOUT_S) * 1000, entry.commands[2].timeoutMs());
+    try testing.expectEqual(HOOK_TIMEOUT_MS, entry.commands[3].timeoutMs());
     // Σ = 120s + 5s + 600s + 5s > the 15s default event budget.
     const budget = Budget.startFor(set.stop, null);
     try testing.expect(budget.deadline_ms - util_time.nowMs() > 700_000);
     // A literal entry without timeouts keeps the 15s default budget.
-    const cmds = [_][]const u8{"true"};
+    const cmds = [_]HookCommand{.{ .command = "true" }};
     const plain = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     try testing.expect(Budget.startFor(&plain, null).deadline_ms - util_time.nowMs() <= HOOK_TOTAL_BUDGET_MS);
 }
@@ -1582,7 +1897,7 @@ test "parse: per-command timeout (seconds, capped) widens the event budget" {
 test "runStopHooks: JSON decision block carries its reason" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell hook
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{"cat >/dev/null; printf '{\"decision\":\"block\",\"reason\":\"2 tests failing\\\\nfix them\"}'"};
+    const cmds = [_]HookCommand{.{ .command = "cat >/dev/null; printf '{\"decision\":\"block\",\"reason\":\"2 tests failing\\\\nfix them\"}'" }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     var r = runStopHooks(&entries, alloc, "{\"hook_event_name\":\"Stop\"}", null);
     defer r.deinit(alloc);
@@ -1593,14 +1908,14 @@ test "runStopHooks: JSON decision block carries its reason" {
 test "runStopHooks: exit 2 uses stderr as the reason; exit 0 does not block" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell hook
     const alloc = testing.allocator;
-    const blocking = [_][]const u8{"cat >/dev/null; echo 'lint failed' >&2; exit 2"};
+    const blocking = [_]HookCommand{.{ .command = "cat >/dev/null; echo 'lint failed' >&2; exit 2" }};
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &blocking }};
     var r = runStopHooks(&entries, alloc, "{}", null);
     defer r.deinit(alloc);
     try testing.expect(r.blocked);
     try testing.expectEqualStrings("lint failed", r.reason.?);
 
-    const quiet = [_][]const u8{"cat >/dev/null; echo 'side effect only'; exit 0"};
+    const quiet = [_]HookCommand{.{ .command = "cat >/dev/null; echo 'side effect only'; exit 0" }};
     const quiet_entries = [_]HookEntry{.{ .matcher = "*", .commands = &quiet }};
     var q = runStopHooks(&quiet_entries, alloc, "{}", null);
     defer q.deinit(alloc);
@@ -1611,9 +1926,9 @@ test "runStopHooks: exit 2 uses stderr as the reason; exit 0 does not block" {
 test "runStopHooks: every hook runs; a block without a reason has none" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell hook
     const alloc = testing.allocator;
-    const cmds = [_][]const u8{
-        "cat >/dev/null; exit 2",
-        "cat >/dev/null; printf '{\"decision\":\"approve\",\"reason\":\"do not block\"}'",
+    const cmds = [_]HookCommand{
+        .{ .command = "cat >/dev/null; exit 2" },
+        .{ .command = "cat >/dev/null; printf '{\"decision\":\"approve\",\"reason\":\"do not block\"}'" },
     };
     const entries = [_]HookEntry{.{ .matcher = "*", .commands = &cmds }};
     var r = runStopHooks(&entries, alloc, "{}", null);
@@ -1644,9 +1959,9 @@ test "diagnostics: a well-formed file reports nothing" {
     defer set.deinit();
     // A lifecycle entry's matcher is never consulted, so a non-string one is harmless.
     try testing.expectEqual(@as(usize, 0), diag.items().len);
-    try testing.expectEqualStrings("pre.sh", set.pre_tool_use[0].commands[0]);
-    try testing.expectEqualStrings("post.sh", set.post_tool_use[0].commands[0]);
-    try testing.expectEqualStrings("stop.sh", set.stop[0].commands[0]);
+    try testing.expectEqualStrings("pre.sh", set.pre_tool_use[0].commands[0].command);
+    try testing.expectEqualStrings("post.sh", set.post_tool_use[0].commands[0].command);
+    try testing.expectEqualStrings("stop.sh", set.stop[0].commands[0].command);
 }
 
 test "diagnostics: invalid JSON names the file and keeps the other layers" {
@@ -1663,7 +1978,7 @@ test "diagnostics: invalid JSON names the file and keeps the other layers" {
     const problem = diag.find(.invalid_json).?;
     try testing.expectEqualStrings("/p/.claude/settings.json", problem.source);
     try testing.expectEqualStrings("", problem.location);
-    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0]);
+    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0].command);
     try testing.expect(!set.hasPre());
 }
 
@@ -1702,7 +2017,7 @@ test "diagnostics: undispatched, misspelt and unknown events never fire and are 
     try testing.expect(std.mem.indexOf(u8, items[2].message, "did you mean") == null);
     // The dispatched event next to them loads as before; the others load nothing.
     try testing.expectEqual(@as(usize, 1), set.pre_tool_use.len);
-    try testing.expectEqualStrings("pre.sh", set.pre_tool_use[0].commands[0]);
+    try testing.expectEqualStrings("pre.sh", set.pre_tool_use[0].commands[0].command);
     try testing.expect(!set.hasPost());
 }
 
@@ -1768,16 +2083,16 @@ test "diagnostics: entry and hook shapes are reported with their JSON path" {
     try testing.expect(!set.hasStop());
     try testing.expectEqual(@as(usize, 4), set.pre_tool_use.len);
     try testing.expectEqualStrings("*", set.pre_tool_use[0].matcher);
-    try testing.expectEqualStrings("wide.sh", set.pre_tool_use[0].commands[0]);
+    try testing.expectEqualStrings("wide.sh", set.pre_tool_use[0].commands[0].command);
     try testing.expectEqual(@as(usize, 0), set.pre_tool_use[1].commands.len);
     try testing.expectEqual(@as(usize, 0), set.pre_tool_use[2].commands.len);
     const read = set.pre_tool_use[3];
     try testing.expectEqualStrings("Read", read.matcher);
     const commands = [_][]const u8{ "curl.sh", "slow.sh", "huge.sh", "neg.sh", "good.sh" };
     try testing.expectEqual(commands.len, read.commands.len);
-    for (commands, read.commands) |want, got| try testing.expectEqualStrings(want, got);
-    try testing.expectEqual(HOOK_TIMEOUT_MS, read.timeoutMs(1));
-    try testing.expectEqual(@as(i64, MAX_HOOK_TIMEOUT_S) * 1000, read.timeoutMs(2));
+    for (commands, read.commands) |want, got| try testing.expectEqualStrings(want, got.command);
+    try testing.expectEqual(HOOK_TIMEOUT_MS, read.commands[1].timeoutMs());
+    try testing.expectEqual(@as(i64, MAX_HOOK_TIMEOUT_S) * 1000, read.commands[2].timeoutMs());
 }
 
 test "diagnostics: parse without a report and parseAndMerge without one agree" {
@@ -1791,7 +2106,7 @@ test "diagnostics: parse without a report and parseAndMerge without one agree" {
     var merged = try parseAndMerge(alloc, &layers, null);
     defer merged.deinit();
     try testing.expectEqual(plain.pre_tool_use.len, merged.pre_tool_use.len);
-    try testing.expectEqualStrings(plain.pre_tool_use[0].commands[0], merged.pre_tool_use[0].commands[0]);
+    try testing.expectEqualStrings(plain.pre_tool_use[0].commands[0].command, merged.pre_tool_use[0].commands[0].command);
     try testing.expectEqual(@as(usize, 1), merged.pre_tool_use[0].commands.len);
 }
 
@@ -1820,4 +2135,490 @@ test "diagnostics: OOM while reporting leaks nothing" {
             set.deinit();
         }
     }.run, .{src});
+}
+
+fn preFromSettings(alloc: std.mem.Allocator, settings: []const u8) !PreHookResult {
+    var diag = Diagnostics.init(alloc);
+    defer diag.deinit();
+    var set = try parseOneReported(alloc, settings, &diag);
+    defer set.deinit();
+    return preAtExit(&set, alloc, null);
+}
+
+fn expectPreFromSettings(settings: []const u8, want: HookDecision) !void {
+    const r = try preFromSettings(testing.allocator, settings);
+    defer if (r.modified_input) |mi| testing.allocator.free(mi);
+    try testing.expectEqual(want, r.decision());
+}
+
+test "exec form: the program gets its args, so a guard that exits 2 blocks and one that exits 0 or 1 proceeds" {
+    const exec_hook = if (builtin.os.tag == .windows)
+        \\{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"cmd","args":["/c","exit {s}"]}]}]}}
+    else
+        \\{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"sh","args":["-c","cat >/dev/null; exit {s}"]}]}]}}
+    ;
+    const cases = [_]struct { []const u8, HookDecision }{ .{ "2", .block }, .{ "0", .proceed }, .{ "1", .proceed } };
+    for (cases) |case| {
+        const settings = try std.mem.replaceOwned(u8, testing.allocator, exec_hook, "{s}", case[0]);
+        defer testing.allocator.free(settings);
+        try expectPreFromSettings(settings, case[1]);
+    }
+}
+
+test "exec form: each args element reaches the program as one argument, spaces included" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"sh","args":["-c","cat >/dev/null; test \"$1\" = 'a b' && exit 2; exit 0","sh","a b"]}]}]}}
+    , .block);
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"sh","args":["-c","cat >/dev/null; test \"$1\" = 'a b' && exit 2; exit 0","sh","a  b"]}]}]}}
+    , .proceed);
+}
+
+test "exec form: a program that is not on PATH blocks as not started" {
+    const r = try preFromSettings(testing.allocator,
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"metacodes-no-such-program","args":[]}]}]}}
+    );
+    try expectLost(r, .not_started);
+}
+
+test "a hook with an invalid shell or args value blocks PreToolUse and runs for no other event" {
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","shell":"zsh"}]}]}}
+    , .block);
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","args":"--fix"}]}]}}
+    , .block);
+    try expectPreFromSettings(
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","args":[1]}]}]}}
+    , .block);
+
+    const alloc = testing.allocator;
+    var diag = Diagnostics.init(alloc);
+    defer diag.deinit();
+    var set = try parseOneReported(alloc,
+        \\{"hooks":{"Stop":[{"hooks":[{"command":"exit 2","shell":"zsh"},{"command":"exit 2","args":{}}]}]}}
+    , &diag);
+    defer set.deinit();
+    var stop = runStopHooks(set.stop, alloc, "{}", null);
+    defer stop.deinit(alloc);
+    try testing.expect(!stop.blocked);
+}
+
+fn runOne(alloc: std.mem.Allocator, hook: HookCommand) HookRun {
+    return runOneHookFull(alloc, hook, "{}", .until_exit, null, false);
+}
+
+fn expectAnsweredExit(hook: HookCommand, want_exit: u8, want: HookDecision) !void {
+    switch (runOne(testing.allocator, hook)) {
+        .answered => |result| {
+            defer result.deinit(testing.allocator);
+            try testing.expectEqual(want_exit, result.exit_code);
+            try testing.expectEqual(want, result.decision);
+        },
+        .cut_short => |cut| {
+            cut.partial.deinit(testing.allocator);
+            return error.TestUnexpectedResult;
+        },
+        .failed => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectPreLost(hook: HookCommand, cause: std.meta.Tag(LostCause)) !LostVerdict {
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &.{hook} }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = testing.allocator };
+    const r = preAtExit(&set, testing.allocator, null);
+    try expectLost(r, cause);
+    return r.outcome.lost;
+}
+
+fn expectPre(hook: HookCommand, want: HookDecision) !void {
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &.{hook} }};
+    const set = HookSet{ .pre_tool_use = &entries, .allocator = testing.allocator };
+    try testing.expectEqual(want, preVerdictAtExit(&set, testing.allocator, "Bash", "{}"));
+}
+
+fn noticeContains(lost: LostVerdict, needle: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    const notice = try std.fmt.bufPrint(&buf, "{f}", .{lost});
+    if (std.mem.indexOf(u8, notice, needle) == null) {
+        std.debug.print("notice: {s}\n", .{notice});
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn installedPowerShells(buf: *[2]shell_mod.Shell) []const shell_mod.Shell {
+    var n: usize = 0;
+    for ([_][*:0]const u8{ shell_mod.PWSH7, shell_mod.WINPS }) |path| {
+        if (!platform.fs.exists(path)) continue;
+        buf[n] = .{ .kind = .powershell, .path = path };
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+fn windowsPowerShells(buf: *[2]shell_mod.Shell) ![]const shell_mod.Shell {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const found = installedPowerShells(buf);
+    if (found.len == 0) return error.SkipZigTest;
+    return found;
+}
+
+const NO_SUCH_PATH = "C:\\metacodes-no-such-path";
+
+test "hook shell: a POSIX guard without a shell field blocks in the shell hooks run in by default" {
+    try expectPre(.{ .command = "echo blocked-by-hook >&2; exit 2" }, .block);
+    try expectPre(.{ .command = "echo checked >&2; exit 0" }, .proceed);
+}
+
+test "hook shell: shell powershell keeps exit 2, a failing cmdlet exits 1, and a native exit code survives" {
+    var buf: [2]shell_mod.Shell = undefined;
+    for (try windowsPowerShells(&buf)) |ps| {
+        test_hook_shells = .{ .sh = shell_mod.detectHookShells().sh, .powershell = ps };
+        defer test_hook_shells = null;
+        try expectPre(.{ .command = "Write-Error x; exit 2", .form = .{ .shell = .powershell } }, .block);
+        try expectAnsweredExit(.{ .command = "Get-Item " ++ NO_SUCH_PATH, .form = .{ .shell = .powershell } }, 1, .proceed);
+        try expectPre(.{ .command = "Get-Item " ++ NO_SUCH_PATH, .form = .{ .shell = .powershell } }, .proceed);
+        try expectAnsweredExit(.{ .command = "& $env:ComSpec /c exit 2", .form = .{ .shell = .powershell } }, 2, .block);
+        try expectAnsweredExit(.{ .command = "& $env:ComSpec /c exit 2; Write-Output ok", .form = .{ .shell = .powershell } }, 0, .proceed);
+        try expectAnsweredExit(.{ .command = "& $env:ComSpec /c exit 2; Get-Item " ++ NO_SUCH_PATH, .form = .{ .shell = .powershell } }, 2, .block);
+        try expectAnsweredExit(.{ .command = "Write-Output hi # done", .form = .{ .shell = .powershell } }, 0, .proceed);
+    }
+}
+
+test "hook shell: PowerShell that cannot parse the hook blocks PreToolUse as not parsed" {
+    var buf: [2]shell_mod.Shell = undefined;
+    for (try windowsPowerShells(&buf)) |ps| {
+        test_hook_shells = .{ .sh = shell_mod.detectHookShells().sh, .powershell = ps };
+        defer test_hook_shells = null;
+        for ([_][]const u8{ "echo x >&2; exit 2", "if (" }) |command| {
+            const lost = try expectPreLost(.{ .command = command, .form = .{ .shell = .powershell } }, .not_parsed);
+            try noticeContains(lost, "could not be parsed by PowerShell, so it did not run; the tool call was blocked.");
+        }
+    }
+}
+
+test "hook shell: a missing shell, a missing PowerShell and an invalid shell value all block" {
+    test_hook_shells = .{ .sh = .{ .kind = .sh, .path = if (builtin.os.tag == .windows) "C:\\metacodes-missing-shell\\sh.exe" else "/metacodes-missing-shell/sh" }, .powershell = null };
+    defer test_hook_shells = null;
+    _ = try expectPreLost(.{ .command = "exit 0" }, .not_started);
+    _ = try expectPreLost(.{ .command = "exit 0", .form = .{ .shell = .powershell } }, .not_started);
+    test_hook_shells = .{ .sh = shell_mod.detectHookShells().sh, .powershell = .{ .kind = .powershell, .path = if (builtin.os.tag == .windows) "C:\\metacodes-missing-shell\\pwsh.exe" else "/metacodes-missing-shell/pwsh" } };
+    _ = try expectPreLost(.{ .command = "exit 0", .form = .{ .shell = .powershell } }, .not_started);
+    const lost = try expectPreLost(.{ .command = "exit 0", .form = .unrunnable }, .unrunnable);
+    try noticeContains(lost, "(see /hooks); the tool call was blocked.");
+
+    var diag = Diagnostics.init(testing.allocator);
+    defer diag.deinit();
+    var set = try parseOneReported(testing.allocator,
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"exit 0","shell":"zsh"}]}],"Stop":[{"hooks":[{"command":"exit 0","shell":7}]}]}}
+    , &diag);
+    defer set.deinit();
+    try testing.expectEqual(@as(usize, 2), diag.items().len);
+    try testing.expectEqualStrings("hooks.PreToolUse[0].hooks[0].shell", diag.items()[0].location);
+    try testing.expect(std.mem.indexOf(u8, diag.items()[0].message, "shell \"zsh\" is not \"bash\" or \"powershell\"; it cannot run, so every tool call it matches is blocked") != null);
+    try testing.expect(std.mem.endsWith(u8, diag.items()[1].message, "it cannot run and is skipped"));
+    try testing.expect(set.pre_tool_use[0].commands[0].form == .unrunnable);
+}
+
+test "hook shell: without Git Bash or the bundled sh a hook falls back to PowerShell, where only exit 0 or 2 is a verdict" {
+    var buf: [2]shell_mod.Shell = undefined;
+    for (try windowsPowerShells(&buf)) |ps| {
+        test_hook_shells = .{ .sh = null, .powershell = ps };
+        defer test_hook_shells = null;
+        const lost = try expectPreLost(.{ .command = "exit 3" }, .strict_exit);
+        try noticeContains(lost, "ran in PowerShell because neither Git Bash nor the bundled sh was found, so only exit 0 or 2 counts as its verdict; it exited 3");
+        const guessed = try expectPreLost(.{ .command = "Get-Item " ++ NO_SUCH_PATH }, .strict_exit);
+        try noticeContains(guessed, "looks written for PowerShell or cmd and has no \"shell\", so it ran in PowerShell");
+        try expectPre(.{ .command = "exit 0" }, .proceed);
+        try expectPre(.{ .command = "exit 2" }, .block);
+        try expectPre(.{ .command = "exit 0", .form = .{ .shell = .bash } }, .proceed);
+        _ = try expectPreLost(.{ .command = "exit 3", .form = .{ .shell = .bash } }, .strict_exit);
+        try expectPre(.{ .command = "exit 3", .form = .{ .shell = .powershell } }, .proceed);
+    }
+}
+
+test "hook shell: a PowerShell hook that outlives its timeout blocks" {
+    var buf: [2]shell_mod.Shell = undefined;
+    for (try windowsPowerShells(&buf)) |ps| {
+        test_hook_shells = .{ .sh = shell_mod.detectHookShells().sh, .powershell = ps };
+        defer test_hook_shells = null;
+        const entries = [_]HookEntry{.{ .matcher = "*", .commands = &.{.{ .command = "Start-Sleep 30", .timeout_ms = 1000, .form = .{ .shell = .powershell } }} }};
+        const set = HookSet{ .pre_tool_use = &entries, .allocator = testing.allocator };
+        const r = runPreToolUseFull(&set, testing.allocator, "Bash", "{}", null);
+        try expectLost(r, .timed_out);
+    }
+}
+
+test "hook shell: a PowerShell hook that cannot be parsed changes nothing for PostToolUse or Stop" {
+    const alloc = testing.allocator;
+    const hook: HookCommand = .{ .command = "echo x >&2; exit 2", .form = .{ .shell = .powershell } };
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &.{hook} }};
+    var stop = runStopHooks(&entries, alloc, "{}", null);
+    defer stop.deinit(alloc);
+    try testing.expect(!stop.blocked);
+    const set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &entries, .allocator = alloc };
+    try testing.expect(runPostToolUse(&set, alloc, "Bash", "{}", "\"ok\"", null) == null);
+}
+
+test "hook shell: a hook that looks like PowerShell and has no shell still blocks and proceeds where Git Bash is installed" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const sh = shell_mod.detectHookShells().sh orelse return error.SkipZigTest;
+    if (sh.kind != .bash) return error.SkipZigTest;
+    if (shell_mod.detectHookShells().powershell == null) return error.SkipZigTest;
+    try expectPre(.{ .command = "if ($env:METACODES_NO_SUCH_VARIABLE -eq $null) { Write-Error blocked; exit 2 }" }, .block);
+    try expectPre(.{ .command = "$env:METACODES_HOOK_CHECKED = 'yes'; exit 0" }, .proceed);
+    try expectPre(.{ .command = "@{decision='block'} | ConvertTo-Json -Compress" }, .block);
+    try expectPre(.{ .command = "Write-Output checked" }, .proceed);
+    const lost = try expectPreLost(.{ .command = "Get-Item " ++ NO_SUCH_PATH }, .strict_exit);
+    try noticeContains(lost, "looks written for PowerShell or cmd and has no \"shell\", so it ran in PowerShell, where only exit 0 or 2 counts as its verdict; it exited 1 and the tool call was blocked. Add \"shell\": \"powershell\" to the hook.");
+}
+
+test "hook shell: Windows reports a hook that looks like PowerShell and has no shell; other hosts and an explicit shell do not" {
+    const alloc = testing.allocator;
+    const src =
+        \\{"hooks":{
+        \\  "PreToolUse":[{"hooks":[{"command":"Write-Host x"},{"command":"Write-Host x","shell":"powershell"},{"command":"echo x"},{"command":"Write-Host x","args":[]}]}],
+        \\  "Stop":[{"hooks":[{"command":"$env:X = 1"}]}]
+        \\}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
+    defer parsed.deinit();
+    for ([_]bool{ true, false }) |windows| {
+        var diag = Diagnostics.init(alloc);
+        defer diag.deinit();
+        var set = try parseReported(alloc, parsed.value, .{ .diag = &diag, .source = "/p/.claude/settings.json", .windows = windows });
+        defer set.deinit();
+        if (!windows) {
+            try testing.expectEqual(@as(usize, 0), diag.items().len);
+            continue;
+        }
+        try testing.expectEqual(@as(usize, 2), diag.items().len);
+        for (diag.items()) |problem| try testing.expectEqual(ProblemKind.powershell_without_shell, problem.kind);
+        try testing.expectEqualStrings("hooks.PreToolUse[0].hooks[0]", diag.items()[0].location);
+        try testing.expectEqualStrings("looks written for PowerShell or cmd and has no \"shell\", so it runs in PowerShell, where only exit 0 or 2 counts as its verdict; add \"shell\": \"powershell\"", diag.items()[0].message);
+        try testing.expectEqualStrings("hooks.Stop[0].hooks[0]", diag.items()[1].location);
+    }
+}
+
+test "hook shell: onFailure is reported as unsupported, with what metacodes does instead" {
+    var diag = Diagnostics.init(testing.allocator);
+    defer diag.deinit();
+    var set = try parseOneReported(testing.allocator,
+        \\{"hooks":{"PreToolUse":[{"hooks":[{"command":"./guard.sh","onFailure":"block"}]}],"PostToolUse":[{"hooks":[{"command":"./lint.sh","onFailure":"continue"}]}]}}
+    , &diag);
+    defer set.deinit();
+    try testing.expectEqual(@as(usize, 2), diag.items().len);
+    try testing.expectEqual(ProblemKind.unsupported_on_failure, diag.items()[0].kind);
+    try testing.expectEqualStrings("hooks.PreToolUse[0].hooks[0].onFailure", diag.items()[0].location);
+    try testing.expectEqualStrings("onFailure is not supported and is ignored; a PreToolUse hook that cannot run, times out or gives no complete verdict blocks the tool call either way", diag.items()[0].message);
+    try testing.expect(std.mem.endsWith(u8, diag.items()[1].message, "a failed hook does not stop anything"));
+    try testing.expectEqual(@as(usize, 1), set.pre_tool_use[0].commands.len);
+}
+
+test "hook shell: args that are not a list of strings are reported; valid args make an exec form that ignores shell" {
+    var diag = Diagnostics.init(testing.allocator);
+    defer diag.deinit();
+    var set = try parseOneReported(testing.allocator,
+        \\{"hooks":{"PreToolUse":[{"hooks":[
+        \\  {"command":"node","args":"guard.js"},
+        \\  {"command":"node","args":["guard.js",1]},
+        \\  {"command":"node","args":["guard.js","a b"],"shell":"zsh"},
+        \\  {"command":"node","args":[]}
+        \\]}]}}
+    , &diag);
+    defer set.deinit();
+    try testing.expectEqual(@as(usize, 2), diag.items().len);
+    try testing.expectEqual(ProblemKind.invalid_args, diag.items()[0].kind);
+    try testing.expectEqualStrings("hooks.PreToolUse[0].hooks[1].args", diag.items()[1].location);
+    const hooks = set.pre_tool_use[0].commands;
+    try testing.expect(hooks[0].form == .unrunnable);
+    try testing.expect(hooks[1].form == .unrunnable);
+    try testing.expectEqual(@as(usize, 2), hooks[2].form.exec.len);
+    try testing.expectEqualStrings("a b", hooks[2].form.exec[1]);
+    try testing.expectEqual(@as(usize, 0), hooks[3].form.exec.len);
+}
+
+test "exec form: a .cmd or .bat shim is not an executable on Windows and blocks as not started" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "guard.cmd", .data = "@exit /b 0\r\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "guard.bat", .data = "@exit /b 0\r\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    for ([_][]const u8{ "guard.cmd", "guard.bat" }) |name| {
+        const path = try std.fs.path.join(testing.allocator, &.{ root, name });
+        defer testing.allocator.free(path);
+        _ = try expectPreLost(.{ .command = path, .form = .{ .exec = &.{} } }, .not_started);
+    }
+}
+
+test "chooseLaunch: Windows prefers sh, routes PowerShell-looking hooks without a shell to PowerShell, and falls back strictly" {
+    const sh: shell_mod.Shell = .{ .kind = .bash, .path = "C:\\Git\\bin\\bash.exe" };
+    const ps: shell_mod.Shell = .{ .kind = .powershell, .path = "C:\\pwsh.exe" };
+    const both: shell_mod.HookShells = .{ .sh = sh, .powershell = ps };
+    const Case = struct { hook: HookCommand, shells: shell_mod.HookShells, windows: bool, kind: ?shell_mod.ShellType, strict: ?StrictReason };
+    const cases = [_]Case{
+        .{ .hook = .{ .command = "exit 2" }, .shells = both, .windows = true, .kind = .bash, .strict = .sh_without_shell },
+        .{ .hook = .{ .command = "exit 2" }, .shells = both, .windows = false, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "Write-Host x" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "Write-Host x" }, .shells = both, .windows = false, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "Write-Host x", .form = .{ .shell = .bash } }, .shells = both, .windows = true, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "Write-Host x", .form = .{ .shell = .powershell } }, .shells = both, .windows = true, .kind = .powershell, .strict = null },
+        .{ .hook = .{ .command = "exit 2", .form = .{ .shell = .powershell } }, .shells = both, .windows = false, .kind = .powershell, .strict = null },
+        .{ .hook = .{ .command = "Write-Host x" }, .shells = .{ .sh = sh, .powershell = null }, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = "write-output x" }, .shells = both, .windows = true, .kind = .bash, .strict = .sh_without_shell },
+        .{ .hook = .{ .command = "C:\\hooks\\guard.exe" }, .shells = both, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = "node C:\\hooks\\guard.js" }, .shells = both, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = ".\\guard.ps1" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "powershell -File C:\\x.ps1" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "cmd /c guard.bat" }, .shells = both, .windows = true, .kind = .powershell, .strict = .guessed_powershell },
+        .{ .hook = .{ .command = "cmd /c guard.bat" }, .shells = .{ .sh = sh, .powershell = null }, .windows = true, .kind = .bash, .strict = .windows_syntax },
+        .{ .hook = .{ .command = "C:\\hooks\\guard.exe", .form = .{ .shell = .bash } }, .shells = both, .windows = true, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "C:\\hooks\\guard.exe" }, .shells = both, .windows = false, .kind = .bash, .strict = null },
+        .{ .hook = .{ .command = "exit 2" }, .shells = .{ .sh = null, .powershell = ps }, .windows = true, .kind = .powershell, .strict = .no_sh },
+        .{ .hook = .{ .command = "exit 2", .form = .{ .shell = .bash } }, .shells = .{ .sh = null, .powershell = ps }, .windows = true, .kind = .powershell, .strict = .no_sh },
+        .{ .hook = .{ .command = "exit 2" }, .shells = .{ .sh = null, .powershell = null }, .windows = true, .kind = null, .strict = null },
+        .{ .hook = .{ .command = "exit 2", .form = .{ .shell = .powershell } }, .shells = .{ .sh = sh, .powershell = null }, .windows = true, .kind = null, .strict = null },
+    };
+    for (cases) |case| {
+        switch (chooseLaunch(case.hook, case.shells, case.windows)) {
+            .shell => |chosen| {
+                try testing.expectEqual(case.kind.?, chosen.shell.kind);
+                try testing.expectEqual(case.strict, chosen.strict);
+            },
+            .no_shell => try testing.expect(case.kind == null),
+            .exec, .unrunnable => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expect(chooseLaunch(.{ .command = "node", .form = .{ .exec = &.{"guard.js"} } }, both, true) == .exec);
+    try testing.expect(chooseLaunch(.{ .command = "Write-Host x", .form = .unrunnable }, both, true) == .unrunnable);
+}
+
+test "looksLikePowerShell: only the strong signs count" {
+    const yes = [_][]const u8{
+        "$env:USERPROFILE\\guard.exe",
+        "if ($LASTEXITCODE -ne 0) { exit 2 }",
+        "[Console]::Error.WriteLine('no'); exit 2",
+        "Get-Content x | ConvertFrom-Json",
+        "$x = 1; Write-Host $x",
+        "& node guard.js",
+        "  & 'C:\\Program Files\\nodejs\\node.exe' guard.js",
+        "$input | Select-String rm",
+        "if ($true) {\n  Write-Error stop\n}",
+    };
+    for (yes) |command| try testing.expect(looksLikePowerShell(command));
+    const no = [_][]const u8{
+        "echo blocked-by-hook >&2; exit 2",
+        "./guard.ps1",
+        "powershell -NoProfile -File guard.ps1",
+        "node guard.js -ErrorAction Stop",
+        "git status && npm test",
+        "echo $HOME",
+        "get-content x",
+        "Get-content x",
+        "echo Get-Help",
+        "a && b &",
+    };
+    for (no) |command| try testing.expect(!looksLikePowerShell(command));
+}
+
+test "windowsShape: Windows syntax, Windows programs and plain POSIX commands" {
+    const Case = struct { []const u8, WindowsShape };
+    const cases = [_]Case{
+        .{ "write-output x", .posix },
+        .{ "echo blocked-by-hook >&2; exit 2", .posix },
+        .{ "node guard.js", .posix },
+        .{ "./guard.sh --strict", .posix },
+        .{ "grep -q build.cmdline x", .posix },
+        .{ "C:\\hooks\\guard.exe", .windows_syntax },
+        .{ "node C:\\hooks\\guard.js", .windows_syntax },
+        .{ "node .\\guard.js", .windows_syntax },
+        .{ "python3 hooks/check.bat.py", .posix },
+        .{ "node run.cmd --fast", .windows_syntax },
+        .{ "bash ./guard.BAT", .windows_syntax },
+        .{ ".\\guard.ps1", .powershell_program },
+        .{ "guard.PS1 -Strict", .powershell_program },
+        .{ "powershell -File C:\\x.ps1", .powershell_program },
+        .{ "PWSH.EXE -NoProfile -File x.ps1", .powershell_program },
+        .{ "cmd /c guard.bat", .powershell_program },
+        .{ "\"cmd.exe\" /c exit 2", .powershell_program },
+        .{ "node .claude\\hooks\\guard.js", .windows_syntax },
+        .{ "node ..\\hooks\\guard.js", .windows_syntax },
+        .{ "python \"hooks\\guard.py\"", .windows_syntax },
+        .{ "hooks\\guard.exe", .windows_syntax },
+        .{ "node ..\\hooks", .windows_syntax },
+        .{ "grep '\\.env' .gitignore", .posix },
+        .{ "grep 'foo\\.js' src", .posix },
+        .{ "sed 's/\\n//' x", .posix },
+        .{ "jq -r '.a\\\"b' x.json", .posix },
+        .{ "printf 'a\\tb'", .posix },
+        .{ "echo hooks\\guard", .posix },
+        .{ "Write-Host x", .powershell },
+        .{ "& node guard.js", .powershell },
+    };
+    for (cases) |case| {
+        if (windowsShape(case[0]) != case[1]) {
+            std.debug.print("{s}: {s}\n", .{ case[0], @tagName(windowsShape(case[0])) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "strictVerdictLost: PowerShell and Windows syntax keep only 0 and 2; a plain sh hook loses its verdict only when it did not run" {
+    for ([_]StrictReason{ .no_sh, .guessed_powershell, .windows_syntax }) |reason| {
+        try testing.expect(!strictVerdictLost(reason, 0));
+        try testing.expect(!strictVerdictLost(reason, 2));
+        for ([_]u8{ 1, 3, 126, 127, 255 }) |code| try testing.expect(strictVerdictLost(reason, code));
+    }
+    for ([_]u8{ 0, 1, 2, 3, 125, 128, 255 }) |code| try testing.expect(!strictVerdictLost(.sh_without_shell, code));
+    try testing.expect(strictVerdictLost(.sh_without_shell, 126));
+    try testing.expect(strictVerdictLost(.sh_without_shell, 127));
+}
+
+test "hook shell: a bash hook with no shell that exits 1 still lets the call through" {
+    try expectPre(.{ .command = "cat >/dev/null; echo failed >&2; exit 1" }, .proceed);
+}
+
+test "hook shell: Windows hooks with no shell that are written for Windows block when they cannot answer and run as before when they can" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const shells = shell_mod.detectHookShells();
+    const sh = shells.sh orelse return error.SkipZigTest;
+    if (sh.kind != .bash or shells.powershell == null) return error.SkipZigTest;
+    const blocked = [_][]const u8{
+        "write-output x",
+        "C:\\metacodes-no-such-dir\\guard.exe",
+        ".\\metacodes-no-such-guard.ps1",
+        "node C:\\metacodes-no-such-dir\\guard.js",
+        "powershell -NoProfile -File C:\\metacodes-no-such-dir\\x.ps1",
+        "cmd /c metacodes-no-such-guard.bat",
+    };
+    for (blocked) |command| {
+        const lost = try expectPreLost(.{ .command = command }, .strict_exit);
+        try noticeContains(lost, "Add \"shell\": \"powershell\"");
+    }
+    try expectPre(.{ .command = "powershell -NoProfile -Command exit 2" }, .block);
+    try expectPre(.{ .command = "powershell -NoProfile -Command exit 0" }, .proceed);
+    try expectPre(.{ .command = "cmd /c exit 0" }, .proceed);
+    try expectPre(.{ .command = "cmd /c exit 2" }, .block);
+}
+
+test "chooseLaunch: on Windows a relative backslash path to a script keeps only 0 and 2, while escaped POSIX text stays a plain sh hook" {
+    const sh: shell_mod.Shell = .{ .kind = .bash, .path = "C:\\Git\\bin\\bash.exe" };
+    const ps: shell_mod.Shell = .{ .kind = .powershell, .path = "C:\\pwsh.exe" };
+    const both: shell_mod.HookShells = .{ .sh = sh, .powershell = ps };
+    const plain = [_][]const u8{ "grep '\\.env' .gitignore", "grep 'foo\\.js' src", "sed 's/\\n//' x", "jq -r '.a\\\"b' x.json", "printf 'a\\tb'" };
+    for (plain) |command| {
+        const chosen = chooseLaunch(.{ .command = command }, both, true).shell;
+        try testing.expectEqual(StrictReason.sh_without_shell, chosen.strict.?);
+        try testing.expect(!strictVerdictLost(chosen.strict.?, 1));
+    }
+    const windows = [_][]const u8{ "node .claude\\hooks\\guard.js", "node ..\\hooks\\guard.js", "python \"hooks\\guard.py\"", "hooks\\guard.exe" };
+    for (windows) |command| {
+        const chosen = chooseLaunch(.{ .command = command }, both, true).shell;
+        try testing.expectEqual(StrictReason.windows_syntax, chosen.strict.?);
+        try testing.expect(strictVerdictLost(chosen.strict.?, 1));
+        try testing.expect(strictVerdictLost(chosen.strict.?, 127));
+    }
 }

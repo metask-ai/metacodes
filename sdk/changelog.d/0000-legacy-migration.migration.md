@@ -12,8 +12,8 @@
   `metacodes update --no-sdk`.
 - ABI revision 37. The fixed size of `metask_agentcore_run_context_v1` stays 56
   bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`
-  `bytes_view`. Rebuild against the revision-38 header, bindings and SDK; a
-  library of revision 37 or earlier is refused at discovery.
+  `bytes_view`. Rebuild against the revision-39 header, bindings and SDK; a
+  library of revision 38 or earlier is refused at discovery.
 - A background sub-agent's tool list changes when the Session lacks
   `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
   provider requests of a background sub-agent carry different bytes than before.

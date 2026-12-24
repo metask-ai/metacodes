@@ -62,7 +62,7 @@ pub const WorkspacePolicy = struct {
         const additional_dirs = try resolveAdditionalDirs(allocator, root, config.additional_dirs);
         errdefer freeDirs(allocator, additional_dirs);
 
-        return .{
+        const policy: WorkspacePolicy = .{
             .allocator = allocator,
             .root = root,
             .home = home,
@@ -76,6 +76,8 @@ pub const WorkspacePolicy = struct {
             },
             .additional_dirs = additional_dirs,
         };
+        if (policy.sandbox()) |settings| try @import("../sandbox/exec.zig").noteWritable(settings, root, home, additional_dirs);
+        return policy;
     }
 
     pub fn deinit(self: *WorkspacePolicy) void {
