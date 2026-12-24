@@ -148,10 +148,49 @@ pub fn openForWrite(
             return error.MkdirFailed;
         }
     }
-    return pfs.openWithoutLinks(physical, flags, mode) catch |err| switch (err) {
+    const fd = pfs.openWithoutLinks(physical, pfs.nonBlocking(flags), mode) catch |err| switch (err) {
         error.PathChanged => return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path),
-        error.OpenFailed => return error.OpenFailed,
+        error.OpenFailed => {
+            const failed = pfs.lastErrno();
+            defer if (pfs.errnoTag(failed)) |tag| pfs.setErrno(tag);
+            const physical_z = try allocator.dupeZ(u8, physical);
+            defer allocator.free(physical_z);
+            if (pfs.specialFileAt(physical_z.ptr)) |kind| return refuseSpecial(ctx, path, kind);
+            return error.OpenFailed;
+        },
     };
+    return switch (pfs.settleOpened(fd)) {
+        .file => |file| file,
+        .special => |kind| refuseSpecial(ctx, path, kind),
+    };
+}
+
+pub fn openRead(ctx: *const ToolContext, path: []const u8) anyerror!pfs.Fd {
+    if (enabled(ctx)) return open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false);
+    const absolute = try absolutePath(ctx, ctx.allocator, path);
+    defer ctx.allocator.free(absolute);
+    return switch (try pfs.openForReading(absolute)) {
+        .file => |fd| fd,
+        .special => |kind| refuseSpecial(ctx, path, kind),
+    };
+}
+
+pub fn expectRegularOrMissing(ctx: *const ToolContext, path: []const u8) anyerror!void {
+    if (enabled(ctx)) return;
+    const absolute = try absolutePath(ctx, ctx.allocator, path);
+    defer ctx.allocator.free(absolute);
+    const absolute_z = try ctx.allocator.dupeZ(u8, absolute);
+    defer ctx.allocator.free(absolute_z);
+    if (pfs.specialFileAt(absolute_z.ptr)) |kind| return refuseSpecial(ctx, path, kind);
+}
+
+pub fn refuseSpecial(ctx: *const ToolContext, path: []const u8, kind: pfs.SpecialFile) error{NotRegularFile} {
+    if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(
+        ctx.allocator,
+        "'{s}' is a {s}, not a regular file. File tools only read and write regular files; opening this one could wait forever or never reach an end.",
+        .{ path, kind.label() },
+    ) catch null;
+    return error.NotRegularFile;
 }
 
 pub fn openForReplace(
@@ -491,6 +530,123 @@ pub fn deleteBound(ctx: *const ToolContext, path: []const u8) anyerror!void {
     const z = try allocator.dupeZ(u8, physical);
     defer allocator.free(z);
     try pfs.unlinkPath(z.ptr);
+}
+
+pub const MoveRelation = enum { distinct, same_entry, rename, link_to_source, other_name };
+
+pub fn moveRelation(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!MoveRelation {
+    const allocator = ctx.allocator;
+    const abs_from = try absolutePath(ctx, allocator, from);
+    defer allocator.free(abs_from);
+    const abs_to = try absolutePath(ctx, allocator, to);
+    defer allocator.free(abs_to);
+    if (std.mem.eql(u8, abs_from, abs_to)) return .same_entry;
+    const from_fd = switch (pfs.openForReading(abs_from) catch return .distinct) {
+        .file => |fd| fd,
+        .special => |kind| return refuseSpecial(ctx, from, kind),
+    };
+    defer pfs.close(from_fd);
+    const to_fd = switch (pfs.openForReading(abs_to) catch return .distinct) {
+        .file => |fd| fd,
+        .special => |kind| return refuseSpecial(ctx, to, kind),
+    };
+    defer pfs.close(to_fd);
+    if (!try sameOpenedFile(allocator, from_fd, to_fd)) return .distinct;
+
+    const to_z = try allocator.dupeZ(u8, abs_to);
+    defer allocator.free(to_z);
+    if (pfs.isSymlink(to_z.ptr)) return .link_to_source;
+    const from_z = try allocator.dupeZ(u8, abs_from);
+    defer allocator.free(from_z);
+    if (pfs.isSymlink(from_z.ptr)) return .other_name;
+
+    const links = if (pfs.fileInfo(from_fd)) |info| info.link_count else |_| 1;
+    const from_entry = try resolvePhysical(allocator, abs_from, false);
+    defer if (from_entry) |entry| allocator.free(entry);
+    const to_entry = try resolvePhysical(allocator, abs_to, false);
+    defer if (to_entry) |entry| allocator.free(entry);
+    const a = from_entry orelse return if (links <= 1) .rename else .other_name;
+    const b = to_entry orelse return if (links <= 1) .rename else .other_name;
+    if (std.mem.eql(u8, a, b)) return .same_entry;
+    if (links <= 1) return if (std.mem.eql(u8, std.fs.path.basename(a), std.fs.path.basename(b))) .same_entry else .rename;
+    if (std.ascii.eqlIgnoreCase(a, b)) return .rename;
+    return .other_name;
+}
+
+pub fn sameTarget(ctx: *const ToolContext, a: []const u8, b: []const u8) anyerror!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (try moveRelation(ctx, a, b) != .distinct) return true;
+    const allocator = ctx.allocator;
+    const abs_a = try absolutePath(ctx, allocator, a);
+    defer allocator.free(abs_a);
+    const abs_b = try absolutePath(ctx, allocator, b);
+    defer allocator.free(abs_b);
+    const entry_a = try resolvePhysical(allocator, abs_a, false);
+    defer if (entry_a) |entry| allocator.free(entry);
+    const entry_b = try resolvePhysical(allocator, abs_b, false);
+    defer if (entry_b) |entry| allocator.free(entry);
+    if (!std.ascii.eqlIgnoreCase(entry_a orelse abs_a, entry_b orelse abs_b)) return false;
+    const a_z = try allocator.dupeZ(u8, abs_a);
+    defer allocator.free(a_z);
+    const b_z = try allocator.dupeZ(u8, abs_b);
+    defer allocator.free(b_z);
+    return !(pfs.exists(a_z.ptr) and pfs.exists(b_z.ptr));
+}
+
+fn sameOpenedFile(allocator: std.mem.Allocator, a: pfs.Fd, b: pfs.Fd) error{OutOfMemory}!bool {
+    if (fileIdentity(a)) |left| if (fileIdentity(b)) |right| {
+        return left.volume == right.volume and std.mem.eql(u8, &left.id, &right.id);
+    };
+    const left = try fdPhysical(allocator, a) orelse return false;
+    defer allocator.free(left);
+    const right = try fdPhysical(allocator, b) orelse return false;
+    defer allocator.free(right);
+    return std.mem.eql(u8, left, right);
+}
+
+pub var direct_rename_fails_for_test = false;
+pub var second_rename_fails_for_test = false;
+
+pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    const allocator = ctx.allocator;
+    const abs_from = try absolutePath(ctx, allocator, from);
+    defer allocator.free(abs_from);
+    const abs_to = try absolutePath(ctx, allocator, to);
+    defer allocator.free(abs_to);
+    const from_entry = try resolvePhysical(allocator, abs_from, false);
+    defer if (from_entry) |entry| allocator.free(entry);
+    try expectBound(ctx, from, abs_from, false, from_entry);
+    const to_target = try resolvePhysical(allocator, abs_to, true);
+    defer if (to_target) |target| allocator.free(target);
+    try expectBound(ctx, to, abs_to, true, to_target);
+    const to_entry = try resolvePhysical(allocator, abs_to, false);
+    defer if (to_entry) |entry| allocator.free(entry);
+    const old_z = try allocator.dupeZ(u8, from_entry orelse return refuse(ctx, "renaming '{s}' refused: the file system reports no path for its directory.", from));
+    defer allocator.free(old_z);
+    const new_z = try allocator.dupeZ(u8, to_entry orelse return refuse(ctx, "renaming to '{s}' refused: the file system reports no path for its directory.", to));
+    defer allocator.free(new_z);
+
+    if (!(builtin.is_test and direct_rename_fails_for_test) and pfs.renameReplace(old_z.ptr, new_z.ptr) == 0) return;
+
+    var random: [8]u8 = undefined;
+    if (!platform.rng.randomBytes(&random)) return error.WriteError;
+    const parent = std.fs.path.dirname(old_z) orelse return error.WriteError;
+    const step_z = try std.fmt.allocPrintSentinel(allocator, "{s}{c}.{s}.metacodes-rename-{x}", .{ parent, std.fs.path.sep, std.fs.path.basename(old_z), random[0..] }, 0);
+    defer allocator.free(step_z);
+    if (!renameFresh(old_z, step_z)) return error.WriteError;
+    if (!(builtin.is_test and second_rename_fails_for_test) and renameFresh(step_z, new_z)) return;
+    if (!renameFresh(step_z, old_z)) {
+        if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(allocator, "renaming '{s}' to '{s}' failed half way; the file is now at '{s}'.", .{ from, to, step_z }) catch null;
+    }
+    return error.WriteError;
+}
+
+fn renameFresh(from: [:0]const u8, to: [:0]const u8) bool {
+    pfs.renameNoReplace(from.ptr, to.ptr) catch |err| switch (err) {
+        error.Unsupported => return pfs.renameReplace(from.ptr, to.ptr) == 0,
+        else => return false,
+    };
+    return true;
 }
 
 pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
@@ -1543,4 +1699,21 @@ test "Edit refuses when the file it read is gone but not when it can no longer r
     } else |_| {}
     try expectSameFile(&fixture.ctx, "write.txt", writable);
     try fixture.expectRefused("read.txt", writable, "is no longer at that path");
+}
+
+test "openForWrite on a FIFO returns an error at once instead of waiting for a reader" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .error_detail = &detail };
+    try std.testing.expectError(error.NotRegularFile, openForWrite(&ctx, "Write", fifo, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
 }

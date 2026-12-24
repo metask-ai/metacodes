@@ -9,7 +9,8 @@
 //!   - `install …` runs the real installer (apps/cli/src/app/install.zig) from the unit
 //!     around this executable, without the `doctor --strict` self check, unless
 //!     `METACODES_UPDATE_PROBE_EXIT` asks for a failure exit first, which it
-//!     reports on stderr, and its warnings on stderr when it succeeds;
+//!     reports on stderr, and all it printed on stderr when it succeeds, as
+//!     the real one does; `METACODES_UPDATE_PROBE_HOME` is its home directory;
 //!   - `kgd` stands for this install's TinyKG service: it starts the prefix's
 //!     `vendor/tinykg/tinykgd wait-stdin` on a pipe and waits, and
 //!     `wait-stdin` exits when its stdin closes, as tinykgd does when its
@@ -134,6 +135,7 @@ pub fn main(init: std.process.Init) !u8 {
             return 2;
         }
     }
+    options.home = init.environ_map.get("METACODES_UPDATE_PROBE_HOME");
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe = platform.paths.selfExeRealPath(&exe_buf) orelse return error.NoSelfPath;
     const unit = root.state_root.prefixOf(exe) orelse return error.NotInAUnit;
@@ -142,8 +144,7 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("{s}update_unit_probe: install failed: {s}\n", .{ log.written(), @errorName(err) });
         return 1;
     };
-    var lines = std.mem.splitScalar(u8, log.written(), '\n');
-    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "warning: ")) std.debug.print("{s}\n", .{line});
+    std.debug.print("{s}", .{log.written()});
     return 0;
 }
 

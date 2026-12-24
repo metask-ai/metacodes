@@ -3,7 +3,7 @@ const platform = @import("platform");
 const process = platform.process;
 const pfs = platform.fs;
 
-const Mode = enum { handover, spawner, sleeper };
+const Mode = enum { handover, spawner, sleeper, relay };
 const Ending = enum { exit, linger };
 
 const SLEEP_MS: u64 = 120_000;
@@ -37,6 +37,13 @@ pub fn main(init: std.process.Init) !void {
             try awaitRecord(arena, dir, "child");
             try record(arena, dir, "spawner");
             if (ending == .linger) platform.sync.sleepMs(SLEEP_MS);
+        },
+        .relay => {
+            const left = try std.fmt.parseInt(usize, last, 10);
+            if (!pfs.writeAll(1, try std.fmt.allocPrint(arena, "relay {d}\n", .{left}))) return error.OutputLost;
+            if (left == 0) return;
+            const argv = [_:null]?[*:0]const u8{ self, "relay", dir, try std.fmt.allocPrintSentinel(arena, "{d}", .{left - 1}, 0), null };
+            return process.execReplacing(&argv);
         },
         .sleeper => {
             try record(arena, dir, last);
