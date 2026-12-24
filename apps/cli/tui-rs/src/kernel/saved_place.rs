@@ -255,6 +255,11 @@ mod tests {
         assert_eq!(left.dir_while_open(&disk.places, ID), own);
         left.note(&disk.places, ID, &before);
         assert_eq!(left.dir_while_open(&disk.places, ID), before);
+        std::fs::create_dir_all(own.parent().unwrap()).expect("mkdir");
+        std::fs::write(&own, "in the way").expect("a file in the way");
+        assert_eq!(disk.places.find(ID), Some(before.clone()));
+        assert_eq!(left.dir_while_open(&disk.places, ID), before);
+        std::fs::remove_file(&own).expect("remove");
         disk.save("sessions/projects/now", None);
         assert_eq!(left.dir_while_open(&disk.places, ID), own);
         left.note(&disk.places, ID, &own);

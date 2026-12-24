@@ -41,6 +41,12 @@ enum Old {
     StateDirectoryAndName,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    TheNewName,
+    EveryNewPlace,
+}
+
 const EVERYWHERE: [Old; 3] = [Old::Name, Old::StateDirectory, Old::StateDirectoryAndName];
 
 fn where_the_kernel_can_open_it() -> &'static [Old] {
@@ -139,15 +145,24 @@ impl Saved {
         let _ = std::fs::remove_file(self.before.join("session.lock"));
     }
 
-    fn new_places(&self) -> Vec<PathBuf> {
-        let old_name = self.before.parent().unwrap().file_name().unwrap();
-        let same_name = shared_sessions()
+    fn under_the_same_name(&self) -> PathBuf {
+        shared_sessions()
             .join("projects")
-            .join(old_name)
-            .join(&self.id);
-        let mut places = vec![self.now.clone(), same_name];
+            .join(self.before.parent().unwrap().file_name().unwrap())
+            .join(&self.id)
+    }
+
+    fn block(&self, blocked: Blocked) -> Vec<PathBuf> {
+        let mut places = vec![self.now.clone()];
+        if blocked == Blocked::EveryNewPlace {
+            places.push(self.under_the_same_name());
+        }
         places.dedup();
         places.retain(|place| *place != self.before);
+        for place in &places {
+            std::fs::create_dir_all(place.parent().unwrap()).expect("mkdir");
+            std::fs::write(place, "in the way").expect("block a new place");
+        }
         places
     }
 
@@ -155,6 +170,26 @@ impl Saved {
         let mut cfg = kernel_support::config(&self.sandbox, &self.provider);
         cfg.sessions_dir = Some(shared_sessions());
         cfg
+    }
+
+    fn copies(&self, question: &str) -> Vec<SavedCopy> {
+        [shared_sessions(), self.sandbox.state.clone()]
+            .iter()
+            .flat_map(|root| {
+                std::fs::read_dir(root.join("projects"))
+                    .into_iter()
+                    .flatten()
+            })
+            .flatten()
+            .map(|project| project.path().join(&self.id))
+            .filter(|dir| dir.is_dir())
+            .map(|dir| SavedCopy {
+                goal: objective(&dir),
+                has_question: std::fs::read_to_string(dir.join("transcript.jsonl"))
+                    .is_ok_and(|text| text.contains(question)),
+                dir,
+            })
+            .collect()
     }
 
     fn old_goal_files(&self) -> Vec<(PathBuf, Vec<u8>)> {
@@ -180,6 +215,13 @@ impl Saved {
         assert_eq!(self.old_goal_files(), old);
         assert!(anchor.is_none() || self.now.join("goal.anchor").is_file());
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct SavedCopy {
+    dir: PathBuf,
+    goal: Option<String>,
+    has_question: bool,
 }
 
 fn started(cfg: RealConfig) -> (RealKernel, Inbox) {
@@ -357,30 +399,84 @@ fn a_session_that_cannot_be_moved_keeps_its_goal_where_it_stays() {
         return;
     }
     one_at_a_time(|| {
-        for &place in where_the_kernel_can_open_it() {
+        for (place, blocked) in where_the_kernel_can_open_it().iter().flat_map(|place| {
+            [Blocked::TheNewName, Blocked::EveryNewPlace].map(|blocked| (*place, blocked))
+        }) {
             let saved = Saved::new(place);
             saved.put_back();
-            let blocked = saved.new_places();
-            for place in &blocked {
-                std::fs::create_dir_all(place.parent().unwrap()).expect("mkdir");
-                std::fs::write(place, "in the way").expect("block the new place");
-            }
-            for expected in [GOAL, NEW_GOAL] {
+            let in_the_way = saved.block(blocked);
+            let stays = match (place, blocked) {
+                (Old::StateDirectoryAndName, Blocked::TheNewName) => saved.under_the_same_name(),
+                _ => saved.before.clone(),
+            };
+            for (question, expected, new) in [
+                ("asked while it stays", GOAL, NEW_GOAL),
+                ("asked after a restart", NEW_GOAL, "a third goal"),
+            ] {
                 let mut cfg = saved.config();
                 cfg.resume_session_id = Some(saved.id.clone());
-                let (mut kernel, _inbox) = started(cfg);
+                let (mut kernel, mut inbox) = started(cfg);
                 assert_eq!(
                     current_goal(&mut kernel).as_deref(),
                     Some(expected),
-                    "{place:?}"
+                    "{place:?} {blocked:?}\n{:#?}",
+                    saved.copies(question)
                 );
-                kernel
-                    .call(&Call::Goal(GoalCall::Set(NEW_GOAL.into())))
-                    .expect("change the goal");
-                assert_eq!(objective(&saved.before).as_deref(), Some(NEW_GOAL));
-                assert!(blocked.iter().all(|place| place.is_file()), "{place:?}");
+                let earlier = saved.copies(question);
+                let changed = kernel.call(&Call::Goal(GoalCall::Set(new.into())));
+                assert!(
+                    matches!(changed, Ok(Reply::Json(_))),
+                    "{place:?} {blocked:?}: {changed:?}"
+                );
+                kernel.run_input(question).expect("run");
+                inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+                let copies = saved.copies(question);
+                let in_use: Vec<&SavedCopy> = copies.iter().filter(|c| c.has_question).collect();
+                let [in_use] = in_use[..] else {
+                    panic!("{place:?} {blocked:?}: not one directory in use\n{copies:#?}")
+                };
+                assert_eq!(
+                    in_use.goal.as_deref(),
+                    Some(new),
+                    "{place:?} {blocked:?}\n{copies:#?}"
+                );
+                for copy in copies.iter().filter(|c| !c.has_question) {
+                    assert!(
+                        earlier.contains(copy),
+                        "{place:?} {blocked:?}\n{copies:#?}\n{earlier:#?}"
+                    );
+                }
+                assert_eq!(in_use.dir, stays, "{place:?} {blocked:?}");
+                assert!(in_the_way.iter().all(|path| path.is_file()), "{place:?}");
             }
         }
+    });
+}
+
+#[test]
+fn a_start_moves_a_session_out_of_the_old_state_directory_under_the_name_it_had() {
+    if kernel_support::skip_below_abi_revision(38) {
+        return;
+    }
+    one_at_a_time(|| {
+        let saved = Saved::new(Old::StateDirectoryAndName);
+        saved.put_back();
+        saved.block(Blocked::TheNewName);
+        let (_kernel, _inbox) = started(saved.config());
+        let copies = saved.copies("first question");
+        let dirs: Vec<&PathBuf> = copies.iter().map(|copy| &copy.dir).collect();
+        assert_eq!(
+            dirs,
+            [&saved.under_the_same_name(), &saved.before],
+            "{copies:#?}"
+        );
+        assert!(
+            copies
+                .iter()
+                .all(|c| c.goal.as_deref() == Some(GOAL) && c.has_question),
+            "{copies:#?}"
+        );
+        assert!(saved.now.is_file());
     });
 }
 
