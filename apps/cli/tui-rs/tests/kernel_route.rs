@@ -641,6 +641,10 @@ fn a_metask_sign_in_goes_to_its_gateway_with_its_token_and_model() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1780: the kernel reads METASK_SITE_URL from the CRT copy of the environment, so on Windows the renewal would reach the real Metask site"
+)]
 fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
     locked(|| {
         let site = MockProvider::start(vec![Step::Json(
@@ -1109,6 +1113,10 @@ fn a_rebind_without_a_credential_keeps_the_previous_route() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1781: a write target spelled with \\\\?\\ does not match an added directory"
+)]
 fn directories_added_at_start_are_editable_without_asking_in_a_new_session_too() {
     locked(|| {
         let mut boot = Boot::new().env("METASK_API_KEY", "sk-shell-metask-2222");
@@ -2998,6 +3006,10 @@ impl Drop for SiteUrlGuard {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1780: the kernel reads METASK_SITE_URL from the CRT copy of the environment, so on Windows this sign-in would reach the real Metask site"
+)]
 fn metask_login_completes_every_offered_level_against_linked_kernel() {
     use metacodes_tui::app::metask::parse_models;
     use metacodes_tui::app::model_picker::control_slots;

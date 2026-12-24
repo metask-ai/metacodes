@@ -118,7 +118,7 @@ def macho_export_trie(names: tuple[str, ...]) -> bytes:
         root_size = len(root)
 
 
-def pe_image(export_names: tuple[bytes, ...] = ()) -> bytes:
+def pe_image(export_names: tuple[bytes, ...] = (), stack_reserve: int = 16 * 1024 * 1024) -> bytes:
     pe_off = 0x40
     opt_size = 240
     sec_off = pe_off + 24 + opt_size
@@ -132,6 +132,7 @@ def pe_image(export_names: tuple[bytes, ...] = ()) -> bytes:
         struct.pack_into("<H", buf, pe_off + 6, 0)
         struct.pack_into("<H", buf, pe_off + 20, opt_size)
         struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+        struct.pack_into("<QQ", buf, pe_off + 24 + 72, stack_reserve, 4096)
         return bytes(buf)
     names_rva = exp_rva + 40
     name_data = bytearray()
@@ -153,6 +154,7 @@ def pe_image(export_names: tuple[bytes, ...] = ()) -> bytes:
     struct.pack_into("<H", buf, pe_off + 6, 1)
     struct.pack_into("<H", buf, pe_off + 20, opt_size)
     struct.pack_into("<H", buf, pe_off + 24, 0x20B)
+    struct.pack_into("<QQ", buf, pe_off + 24 + 72, stack_reserve, 4096)
     struct.pack_into("<II", buf, pe_off + 24 + 112, exp_rva, len(sec_data))
     struct.pack_into("<IIII", buf, sec_off + 8, len(sec_data), exp_rva, len(sec_data), raw_ptr)
     buf[raw_ptr:raw_ptr + len(sec_data)] = sec_data
@@ -524,6 +526,23 @@ class VerifyInstallPrefixTest(unittest.TestCase):
         root = self._make(files + ["bin/busybox.exe", "share/licenses/busybox-LICENSE"])
         (root / "bin/metacodes.exe").write_bytes(pe_image())
         self.assertEqual(check(root, release=True), [])
+
+    def test_a_windows_release_executable_must_reserve_a_16_mib_main_thread_stack(self):
+        from scripts.verify_install_prefix import check_windows_main_stack, pe_stack_reserve
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            self.assertEqual(check_windows_main_stack(root), [])
+            (root / "bin/metacodes.exe").write_bytes(pe_image())
+            self.assertEqual(pe_stack_reserve(pe_image()), 16 * 1024 * 1024)
+            self.assertEqual(check_windows_main_stack(root), [])
+            (root / "bin/metacodes.exe").write_bytes(pe_image(stack_reserve=32 * 1024 * 1024))
+            self.assertEqual(check_windows_main_stack(root), [])
+            (root / "bin/metacodes.exe").write_bytes(pe_image(stack_reserve=1024 * 1024))
+            self.assertEqual(check_windows_main_stack(root), [
+                "bin/metacodes.exe reserves 1048576 bytes for its main-thread stack, below 16777216"])
+            (root / "bin/metacodes.exe").write_bytes(b"MZshort")
+            self.assertEqual(check_windows_main_stack(root), ["unreadable PE header for the stack check: bin/metacodes.exe"])
 
     def _kernel_report(self, root, **kernel):
         base = [
