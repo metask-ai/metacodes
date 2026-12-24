@@ -71,11 +71,17 @@ fn one_turn_streams_text_and_ends_completed() {
         inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
         assert_eq!(provider.bodies().len(), 2);
 
-        let status =
-            spawn_locked(std::process::Command::new("true").stdout(std::process::Stdio::null()))
-                .expect("spawn")
-                .wait()
-                .expect("wait");
+        let mut succeed = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "exit", "0"]);
+            command
+        } else {
+            std::process::Command::new("true")
+        };
+        let status = spawn_locked(succeed.stdout(std::process::Stdio::null()))
+            .expect("spawn")
+            .wait()
+            .expect("wait");
         assert!(status.success());
     });
 }

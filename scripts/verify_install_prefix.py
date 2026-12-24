@@ -19,7 +19,9 @@ a rejected sidecar are both named, as is a report without the kernel checks;
 the TinyKG daemon check is held to the same pinned-must-ship rule. A release
 prefix (`--release`, manifest v2) ships the daemon and both kernels, so there
 every one of them must resolve adjacent and match; a development prefix ships
-neither and pins neither. Python 3.9, stdlib only.
+neither and pins neither. A release prefix's `bin/metacodes.exe` must reserve
+at least `WINDOWS_MAIN_STACK_BYTES` for its main thread in its PE header.
+Python 3.9, stdlib only.
 """
 from __future__ import annotations
 
@@ -447,6 +449,35 @@ def check_hidden_symbols(prefix: Path) -> list[str]:
 
 TUI_MODES = ("embedded", "off")
 LEGACY_TUI_BINARIES = ("bin/metacodes-tui", "bin/metacodes-tui.exe")
+WINDOWS_MAIN_STACK_BYTES = 16 * 1024 * 1024
+
+
+def pe_stack_reserve(image: bytes) -> int | None:
+    if len(image) < 0x40 or image[:2] != b"MZ":
+        return None
+    pe_off = struct.unpack_from("<I", image, 0x3C)[0]
+    optional = pe_off + 24
+    if image[pe_off:pe_off + 4] != b"PE\x00\x00" or len(image) < optional + 80:
+        return None
+    magic = struct.unpack_from("<H", image, optional)[0]
+    if magic == 0x20B:
+        return struct.unpack_from("<Q", image, optional + 72)[0]
+    if magic == 0x10B:
+        return struct.unpack_from("<I", image, optional + 72)[0]
+    return None
+
+
+def check_windows_main_stack(prefix: Path) -> list[str]:
+    path = prefix / "bin/metacodes.exe"
+    if not path.is_file():
+        return []
+    with open(path, "rb") as image:
+        reserve = pe_stack_reserve(image.read(4096))
+    if reserve is None:
+        return ["unreadable PE header for the stack check: bin/metacodes.exe"]
+    if reserve < WINDOWS_MAIN_STACK_BYTES:
+        return [f"bin/metacodes.exe reserves {reserve} bytes for its main-thread stack, below {WINDOWS_MAIN_STACK_BYTES}"]
+    return []
 
 
 def check(prefix: Path, ripgrep: bool = True, release: bool = False, tui: str | None = None) -> list[str]:
@@ -538,6 +569,7 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False, tui: str | 
         findings.extend(check_build_strip(prefix, manifest_doc))
     if release:
         findings.extend(check_hidden_symbols(prefix))
+        findings.extend(check_windows_main_stack(prefix))
     return findings
 
 
