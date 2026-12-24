@@ -400,6 +400,23 @@ pub const JobWaitOptions = struct {
     poll_slice_ms: u64 = 200,
 };
 
+pub const RetryObserver = struct {
+    ctx: *anyopaque,
+    notifyFn: *const fn (ctx: *anyopaque, retry: Retry) void,
+
+    pub const Retry = struct {
+        failed_attempt: u32,
+        max_attempts: u32,
+        failure: []const u8,
+        waited_ms: u64,
+        delay_ms: u64,
+    };
+
+    pub fn notify(self: RetryObserver, retry: Retry) void {
+        self.notifyFn(self.ctx, retry);
+    }
+};
+
 pub const Options = struct {
     root_process_obligations: bool = false,
     preview: @import("metacodes-ai").preview.Features = .none,
@@ -435,6 +452,7 @@ pub const Options = struct {
     /// own Conversation; what reaches this one is a tool result, already
     /// governed by the tool-result side of whatever policy installed this.
     response_observer: ?response_candidate.Observer = null,
+    retry_observer: ?RetryObserver = null,
     /// Optional durable-state compaction control (issue #430).
     ///
     /// Installed by an embedding layer that owns durable state (AgentCore's
@@ -3444,6 +3462,8 @@ const TurnDriver = struct {
             session: @import("metacodes-kernel").session_id.SessionId,
             boundary: ?execution_effect.Boundary,
             actor_id: @import("metacodes-kernel").session_id.SessionId,
+            observer: ?RetryObserver,
+            attempt_started_ns: util_time.Nanos = 0,
             request_sha256: [64]u8 = [_]u8{'0'} ** 64,
             logical_turn: u32 = 0,
             context_generation: u32 = 0,
@@ -3466,7 +3486,7 @@ const TurnDriver = struct {
                 return self.startAttempt(first_attempt);
             }
 
-            fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
+            fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64, failure: []const u8) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
                     max > self.max_attempts or attempt >= max) return false;
@@ -3474,7 +3494,19 @@ const TurnDriver = struct {
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
                 self.be.emitEvent(self.session, .{ .retry_notice = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms } });
+                self.announce(attempt, max, failure, delay_ms);
                 return true;
+            }
+
+            fn announce(self: *const @This(), failed_attempt: u32, max_attempts: u32, failure: []const u8, delay_ms: u64) void {
+                const observer = self.observer orelse return;
+                observer.notify(.{
+                    .failed_attempt = failed_attempt,
+                    .max_attempts = max_attempts,
+                    .failure = failure,
+                    .waited_ms = elapsedSinceNs(self.attempt_started_ns),
+                    .delay_ms = delay_ms,
+                });
             }
 
             fn beforeAttempt(state: *anyopaque, attempt: u32, max: u32) bool {
@@ -3487,6 +3519,7 @@ const TurnDriver = struct {
 
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
                 if (physical_attempt == 0 or physical_attempt > self.max_attempts) return false;
+                self.attempt_started_ns = util_time.nowNs();
                 model_error.noteAttempt();
                 const boundary = self.boundary orelse {
                     self.active_attempt = physical_attempt;
@@ -3540,6 +3573,7 @@ const TurnDriver = struct {
             .session = sess,
             .boundary = opts.execution_boundary,
             .actor_id = opts.agent_ident orelse sess,
+            .observer = opts.retry_observer,
         };
         var reporter = provider_mod.RetryReporter{
             .state = @ptrCast(&retry_ui),
@@ -4500,6 +4534,7 @@ const TurnDriver = struct {
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
                         announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, attempts_used, overload_attempts, @intCast(delay_ms));
+                        retry_ui.announce(attempts_used, overload_attempts, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
@@ -4517,13 +4552,19 @@ const TurnDriver = struct {
                         stream_cut_nudged = true;
                         try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                     }
+                    // Every attempt this request may make: the first, its
+                    // own re-issue (when this failure qualifies for it or
+                    // it was spent), and what is left of the Run's.
+                    const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
+                    const max_streams: u32 = 1 + @as(u32, own) +
+                        @as(u32, run_retry_cap -| run_stream_retries_at_request);
+                    retry_ui.announce(
+                        failed_streams,
+                        @max(max_streams, failed_streams + 1),
+                        streamFailureName(stream_failure),
+                        if (showed_output) opts.stream_retry_backoff_ms else 0,
+                    );
                     if (showed_output) {
-                        // Every attempt this request may make: the first, its
-                        // own re-issue (when this failure qualifies for it or
-                        // it was spent), and what is left of the Run's.
-                        const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
-                        const max_streams: u32 = 1 + @as(u32, own) +
-                            @as(u32, run_retry_cap -| run_stream_retries_at_request);
                         announceRetractedAttempt(
                             backend,
                             sess,
@@ -6046,6 +6087,10 @@ test "enumeration coverage gate ignores query wording before a successful recall
 
     try std.testing.expectEqual(KgEnumerationPending.none, kgEnumerationPending(&ledger, &tool_defs, true));
     try std.testing.expectEqual(KgEnumerationPending.none, kgEnumerationPending(&ledger, &.{}, true));
+}
+
+fn streamFailureName(failure: ?anyerror) []const u8 {
+    return if (failure) |err| @errorName(err) else "StreamError";
 }
 
 fn elapsedSinceNs(started_ns: util_time.Nanos) u64 {

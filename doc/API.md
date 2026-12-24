@@ -1134,6 +1134,9 @@ ignored, because evaluation harnesses pass treatment configuration through
 this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
+Before each retry of a model request, print mode writes one line to stderr,
+`model request attempt <n>/<max> failed after <s>s: <reason>; retrying in <s>s`;
+stdout and `--json` are unchanged.
 `metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
 takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).

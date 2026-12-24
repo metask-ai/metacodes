@@ -1081,12 +1081,12 @@ fn emptyRetryAttempt(_: *anyopaque) u32 {
 /// before the next physical request.
 pub const RetryReporter = struct {
     state: *anyopaque,
-    failedFn: *const fn (state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool,
+    failedFn: *const fn (state: *anyopaque, attempt: u32, max: u32, delay_ms: u64, failure: []const u8) bool,
     beforeAttemptFn: *const fn (state: *anyopaque, attempt: u32, max: u32) bool,
     attempts_before: u32 = 0,
 
-    pub fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64) bool {
-        return self.failedFn(self.state, attempt, max, delay_ms);
+    pub fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64, failure: []const u8) bool {
+        return self.failedFn(self.state, attempt, max, delay_ms, failure);
     }
 
     pub fn beforeAttempt(self: RetryReporter, attempt: u32, max: u32) bool {

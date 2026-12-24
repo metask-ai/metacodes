@@ -189,7 +189,7 @@ const Reports = struct {
     fn reporter(self: *Reports) cc.client_mod.RetryReporter {
         return .{ .state = @ptrCast(self), .failedFn = failedFn, .beforeAttemptFn = beforeFn };
     }
-    fn failedFn(raw: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
+    fn failedFn(raw: *anyopaque, attempt: u32, max: u32, delay_ms: u64, _: []const u8) bool {
         const self: *Reports = @ptrCast(@alignCast(raw));
         if (self.failed_len < self.failed.len) {
             self.failed[self.failed_len] = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms };
