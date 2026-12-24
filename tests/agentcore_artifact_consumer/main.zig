@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 37 or
+    if (wire.ABI_REVISION != 38 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -81,6 +81,7 @@ comptime {
         @intFromEnum(wire.Status.config_conflict) != 34 or
         @intFromEnum(wire.Status.checkpoint_superseded) != 35 or
         @intFromEnum(wire.Status.transcript_format_unsupported) != 36 or
+        @intFromEnum(wire.Status.session_handoff_in_progress) != 37 or
         wire.MAX_WRITER_PRODUCT_BYTES_V1 != 128 or
         wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT != 8)
         @compileError("source-free Revision 23-32 codes must match the public contract");
@@ -1412,7 +1413,7 @@ pub fn main(init: std.process.Init) !void {
     runtime = null;
     try webSearchBackend(a, init.io, api, workspace);
 
-    std.debug.print("AgentCore source-free consumer: Revision 37 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, WebSearch backend, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 38 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, WebSearch backend, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
