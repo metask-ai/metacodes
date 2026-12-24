@@ -2326,8 +2326,10 @@ test "hook shell: without Git Bash or the bundled sh a hook falls back to PowerS
     for (try windowsPowerShells(&buf)) |ps| {
         test_hook_shells = .{ .sh = null, .powershell = ps };
         defer test_hook_shells = null;
-        const lost = try expectPreLost(.{ .command = "Get-Item " ++ NO_SUCH_PATH }, .strict_exit);
-        try noticeContains(lost, "ran in PowerShell because neither Git Bash nor the bundled sh was found, so only exit 0 or 2 counts as its verdict; it exited 1");
+        const lost = try expectPreLost(.{ .command = "exit 3" }, .strict_exit);
+        try noticeContains(lost, "ran in PowerShell because neither Git Bash nor the bundled sh was found, so only exit 0 or 2 counts as its verdict; it exited 3");
+        const guessed = try expectPreLost(.{ .command = "Get-Item " ++ NO_SUCH_PATH }, .strict_exit);
+        try noticeContains(guessed, "looks written for PowerShell or cmd and has no \"shell\", so it ran in PowerShell");
         try expectPre(.{ .command = "exit 0" }, .proceed);
         try expectPre(.{ .command = "exit 2" }, .block);
         try expectPre(.{ .command = "exit 0", .form = .{ .shell = .bash } }, .proceed);
