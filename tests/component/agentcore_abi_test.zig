@@ -22845,6 +22845,36 @@ fn statusProvider(fixture: *AuthFixture, id: []const u8) !std.json.ObjectMap {
     return error.ProviderMissing;
 }
 
+test "L2 auth: status reports the Metask site, gateway override and OpenRouter origin a Host sets while the library runs, as addresses without user info or query" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const names = [_][]const u8{ "METASK_SITE_URL", "METASK_GATEWAY_URL", "METACODES_OPENROUTER_URL" };
+    var saved: [names.len]?[:0]u8 = undefined;
+    for (names, &saved) |name, *slot| slot.* = try ppaths.envUtf8(std.testing.allocator, name);
+    defer for (names, saved) |name, value| {
+        ppaths.setEnvUtf8(name, value) catch {};
+        if (value) |owned| std.testing.allocator.free(owned);
+    };
+    for (names) |name| try ppaths.setEnvUtf8(name, null);
+
+    const before = (try fixture.object(try fixture.status())).get("metask").?.object;
+    try std.testing.expectEqualStrings("https://www.metask-ai.com", before.get("site").?.string);
+    try std.testing.expect(before.get("gateway_override").? == .null);
+
+    try ppaths.setEnvUtf8("METASK_SITE_URL", "http://user:secret@127.0.0.1:41011/?token=abc#frag");
+    try ppaths.setEnvUtf8("METASK_GATEWAY_URL", "http://gw:pw@127.0.0.1:41012?key=1");
+    try ppaths.setEnvUtf8("METACODES_OPENROUTER_URL", "http://127.0.0.1:41013");
+    const text = try fixture.status();
+    const metask = (try fixture.object(text)).get("metask").?.object;
+    try std.testing.expectEqualStrings("http://127.0.0.1:41011", metask.get("site").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41012", metask.get("gateway_override").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41013", (try statusProvider(&fixture, "openrouter")).get("key_grant").?.object.get("origin").?.string);
+    for ([_][]const u8{ "secret", "gw:pw", "token=abc", "key=1", "frag" }) |hidden| {
+        try std.testing.expect(std.mem.indexOf(u8, text, hidden) == null);
+    }
+}
+
 test "L2 auth: status names each provider's ways in, a sign-in it cannot start fails with the reason, a key stores unchecked on request, and a key grant on another device waits for its code" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

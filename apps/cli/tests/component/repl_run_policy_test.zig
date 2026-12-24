@@ -342,6 +342,26 @@ test "L2 REPL run policy: omitted thresholds use kernel defaults and disabled ga
     }
 }
 
+test "L2 REPL run policy: the learning turn carries a METACODES_TASK_HINT set while the process runs, as UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var config = cli_args.parse(&.{"metacodes"}, alloc);
+    config.host_check_command = "exit 0";
+    config.check_gate = true;
+    config.learning_turn = true;
+    defer paths.setEnvUtf8("METACODES_TASK_HINT", null) catch {};
+    try paths.setEnvUtf8("METACODES_TASK_HINT", "任务-一");
+    const prompt = try policy.constraintsJson(alloc, .prompt, app_mod.turnPolicy(&config), .{ .max_turns = 7, .cost_budget_usd = null }, true, null);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, prompt, .{});
+    const learning = parsed.object.get("policy").?.object.get("learning_turn").?.object;
+    try std.testing.expectEqualStrings("任务-一", learning.get("task_hint").?.string);
+    try paths.setEnvUtf8("METACODES_TASK_HINT", null);
+    const unset = try policy.constraintsJson(alloc, .prompt, app_mod.turnPolicy(&config), .{ .max_turns = 7, .cost_budget_usd = null }, true, null);
+    const unset_parsed = try std.json.parseFromSliceLeaky(std.json.Value, alloc, unset, .{});
+    try std.testing.expectEqualStrings("", unset_parsed.object.get("policy").?.object.get("learning_turn").?.object.get("task_hint").?.string);
+}
+
 test "L2 REPL run policy: replacing constraints clears every primary gate for Skill and macro" {
     var fx: Fixture = undefined;
     try fx.init(&.{answer});

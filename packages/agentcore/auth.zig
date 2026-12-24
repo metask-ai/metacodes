@@ -247,6 +247,10 @@ fn writeStatus(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *
     try writeAuthFile(out, arena, root);
     try out.raw(",\"api_key_env\":");
     try out.boolean(nonEmptyEnv(core_auth.METASK_API_KEY_ENV));
+    try out.raw(",\"site\":");
+    try out.optionalString(try metask_oauth.addressOnly(arena, metask_oauth.siteUrl()));
+    try out.raw(",\"gateway_override\":");
+    try out.optionalString(if (metask_oauth.gatewayOverride()) |raw| try metask_oauth.addressOnly(arena, std.mem.trimEnd(u8, raw, "/")) else null);
     try out.raw("},\"providers\":[");
     for (host.registry.profiles.items, 0..) |*profile, index| {
         if (index > 0) try out.raw(",");

@@ -22,6 +22,7 @@ const log = @import("metacodes-base").util.log;
 const retrieval_protocol = @import("retrieval_protocol.zig");
 const jev_advisor = @import("metacodes-jev").advisor;
 const observation = @import("metacodes-guard").tools.observation;
+const platform_paths = @import("platform").paths;
 
 pub const MIN_QUERY_LEN = 16; // 琐碎接话轮门(下界)
 pub const MAX_QUERY_LEN = 400; // BM25 query 上界(避免粘贴长文变噪声 query)
@@ -609,8 +610,8 @@ pub fn artifactSupersededSymbols(
 }
 
 pub fn sameTaskOutcomeNote(allocator: std.mem.Allocator, kg: *client_mod.KgClient) ?[]u8 {
-    const hint_c = std.c.getenv(TASK_HINT_ENV) orelse return null;
-    const hint = std.mem.span(hint_c);
+    const hint = (platform_paths.envUtf8(allocator, TASK_HINT_ENV) catch return null) orelse return null;
+    defer allocator.free(hint);
     const body = sameTaskOutcomeRow(allocator, kg, hint) orelse return null;
     defer allocator.free(body);
     // 尝试历史(升序 node_id,cap 8):失败名 streak 的数据面。
@@ -841,8 +842,9 @@ pub fn collectHistory(
 /// hypotheses. Needs `METACODES_TASK_HINT`; project-wide lessons ride the
 /// ordinary BM25 recall instead. Best effort: any failure is no note. Owned.
 pub fn sameTaskLessonsNote(allocator: std.mem.Allocator, kg: *client_mod.KgClient) ?[]u8 {
-    const hint_c = std.c.getenv(TASK_HINT_ENV) orelse return null;
-    const task = lesson_mod.taskToken(std.mem.span(hint_c));
+    const hint = (platform_paths.envUtf8(allocator, TASK_HINT_ENV) catch return null) orelse return null;
+    defer allocator.free(hint);
+    const task = lesson_mod.taskToken(hint);
     if (std.mem.eql(u8, task, lesson_mod.NO_TASK)) return null;
     const stored = lesson_mod.collectForTask(allocator, kg, task, lesson_mod.MAX_SHOWN) catch return null;
     defer lesson_mod.freeStored(allocator, stored);

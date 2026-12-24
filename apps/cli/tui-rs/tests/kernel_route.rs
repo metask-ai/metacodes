@@ -641,10 +641,6 @@ fn a_metask_sign_in_goes_to_its_gateway_with_its_token_and_model() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "#1780: the kernel reads METASK_SITE_URL from the CRT copy of the environment, so on Windows the renewal would reach the real Metask site"
-)]
 fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
     locked(|| {
         let site = MockProvider::start(vec![Step::Json(
@@ -656,9 +652,13 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
             })
             .to_string(),
         )]);
-        unsafe { std::env::set_var("METASK_SITE_URL", site.origin()) };
         let boot = Boot::new();
         let gateway = boot.provider.origin();
+        let sites = kernel_support::SiteEnv::loopback(
+            &site.origin(),
+            &gateway,
+            &kernel_support::closed_loopback_origin(),
+        );
         let stored = |expires_at: i64| {
             json!({
                 "schema_version": 1,
@@ -677,6 +677,7 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
                 &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
             )
             .start();
+        kernel_support::assert_kernel_sites_are_loopback(s.kernel());
         assert_eq!(
             s.kernel().route_summary().expect("route").provider,
             "metask"
@@ -686,7 +687,7 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
             &stored(now - 60),
         );
         let (head, _) = s.first_request();
-        unsafe { std::env::remove_var("METASK_SITE_URL") };
+        drop(sites);
         assert!(carries(&head, "tok-renewed-1212"), "{head:?}");
         assert!(
             site.seen()
@@ -2986,30 +2987,7 @@ fn compiled_claude_fallback_cold_start_preserves_flag_and_auth_effort() {
     });
 }
 
-struct SiteUrlGuard(Option<String>);
-
-impl SiteUrlGuard {
-    fn set(url: &str) -> Self {
-        let prev = std::env::var("METASK_SITE_URL").ok();
-        unsafe { std::env::set_var("METASK_SITE_URL", url) };
-        Self(prev)
-    }
-}
-
-impl Drop for SiteUrlGuard {
-    fn drop(&mut self) {
-        match &self.0 {
-            Some(prev) => unsafe { std::env::set_var("METASK_SITE_URL", prev) },
-            None => unsafe { std::env::remove_var("METASK_SITE_URL") },
-        }
-    }
-}
-
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "#1780: the kernel reads METASK_SITE_URL from the CRT copy of the environment, so on Windows this sign-in would reach the real Metask site"
-)]
 fn metask_login_completes_every_offered_level_against_linked_kernel() {
     use metacodes_tui::app::metask::parse_models;
     use metacodes_tui::app::model_picker::control_slots;
@@ -3077,6 +3055,7 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         let userinfo = json!({"name": "Ada"}).to_string();
 
         let run_poll = |s: &mut Started| -> Value {
+            kernel_support::assert_kernel_sites_are_loopback(s.kernel());
             s.kernel()
                 .call(&Call::Json(
                     Slot::LoginBegin,
@@ -3123,8 +3102,12 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             (site, gateway)
         };
 
-        let (site, _gateway) = start_login_servers();
-        let _guard = SiteUrlGuard::set(&site.origin());
+        let (site, gateway) = start_login_servers();
+        let _sites = kernel_support::SiteEnv::loopback(
+            &site.origin(),
+            &gateway.origin(),
+            &kernel_support::closed_loopback_origin(),
+        );
         let mut s = Boot::new().start();
         let polled = run_poll(&mut s);
         let parsed = parse_models(&polled);
@@ -3245,8 +3228,12 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             );
         }
         for (model_id, effort) in choices_to_verify {
-            let (site, _gateway) = start_login_servers();
-            let _guard = SiteUrlGuard::set(&site.origin());
+            let (site, gateway) = start_login_servers();
+            let _sites = kernel_support::SiteEnv::loopback(
+                &site.origin(),
+                &gateway.origin(),
+                &kernel_support::closed_loopback_origin(),
+            );
             let mut s = Boot::new().start();
             let _ = run_poll(&mut s);
             let req = json!({

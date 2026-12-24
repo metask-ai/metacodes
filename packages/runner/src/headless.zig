@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
+const platform_paths = @import("metacodes-internal").platform.paths;
 const app_mod = @import("app.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const delivery_cadence_mod = @import("metacodes-internal").core.delivery_cadence;
@@ -196,6 +197,8 @@ pub fn run(
         std.debug.print("error: empty prompt\n", .{});
         return 1;
     }
+    const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
+    defer if (task_hint_env) |hint| allocator.free(hint);
 
     // A headless caller owns stdin and cannot answer an interactive permission
     // prompt.  This must be set on the session PermissionContext itself (rather
@@ -278,11 +281,11 @@ pub fn run(
             // 就把 host 提供的已完成 trial 结局写进 KG,召回面立即可见。
             const ingested = self_evolution_mod.ingestOutcomes(allocator, known_graph);
             self_evo_ingested = ingested;
-            if (std.c.getenv("METACODES_TASK_HINT")) |hint_c| {
+            if (task_hint_env) |hint| {
                 obligation_runtime = obligation_gate_mod.load(
                     allocator,
                     known_graph,
-                    std.mem.span(hint_c),
+                    hint,
                 );
             }
             if (run_control) |control| {
@@ -373,6 +376,7 @@ pub fn run(
         else
             null,
     );
+    if (run_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     run_options.obligations = obligation_runtime;
     run_options.model_error_out = model_error_out;
     // Lesson headers name the run by its journal id (stable for the Run).
@@ -414,7 +418,7 @@ pub fn run(
     // 失败静默。
     if (obligation_runtime) |runtime| {
         if (app.kg) |*known_graph| {
-            const hint: []const u8 = if (std.c.getenv("METACODES_TASK_HINT")) |h| std.mem.span(h) else "";
+            const hint: []const u8 = task_hint_env orelse "";
             const rid: []const u8 = if (run_control) |control| blk: {
                 const b = control.journal.runBinding() catch break :blk "unbound";
                 break :blk b.run_id.asSlice();
@@ -431,7 +435,7 @@ pub fn run(
         // host-run 裁决先于 endOfRun:裁决行入库后,author 的 task_context
         // 与下一轮注入立即可见(模型不可干预,失败静默降级)。
         if (host_check_pin) |*pin| {
-            const hint: []const u8 = if (std.c.getenv("METACODES_TASK_HINT")) |h| std.mem.span(h) else "";
+            const hint: []const u8 = task_hint_env orelse "";
             // 裁决用的 outcome note 要的是**这次 Run 的结果**。conversation 尾条可能是工具调用
             // 前的过程说明,也可能是被主机拒绝的"过早最终答案"——拿它当结论会污染自演化的
             // 输入。core 已经定性好了,优先用;没定性出结果才退回旧取法。
@@ -650,7 +654,7 @@ pub fn buildOptions(
         .learning_turn = learning_turn_mod.inRunOptions(
             learning_turn_mod.modeFromFlags(app.config.learning_turn, app.config.learning_turn_observe),
             check_gate != null,
-            learning_turn_mod.taskHintFromEnv(),
+            "",
         ),
         .test_integrity = test_integrity_mod.optionsFromFlags(app.config.test_integrity, app.config.test_integrity_observe),
         .delivery_cadence_thresholds = .{
@@ -827,6 +831,9 @@ pub fn resumeSuspended(
         run_control.formalGate(),
     );
     resume_options.output_ledger = &output_ledger;
+    const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
+    defer if (task_hint_env) |hint| allocator.free(hint);
+    if (resume_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
     if (resume_options.test_integrity) |*integrity| integrity.report = &integrity_report;

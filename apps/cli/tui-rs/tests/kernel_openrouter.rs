@@ -75,10 +75,6 @@ fn openrouter_models(kernel: &mut RealKernel) -> Vec<String> {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "#1780: the kernel reads METACODES_OPENROUTER_URL from the CRT copy of the environment"
-)]
 fn a_fetched_listing_is_kept_where_the_kernel_reads_it_and_model_lists_it() {
     if std::process::Command::new(listing::CURL)
         .arg("--version")
@@ -94,9 +90,8 @@ fn a_fetched_listing_is_kept_where_the_kernel_reads_it_and_model_lists_it() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let (origin, seen) = serve(LISTING);
-        unsafe {
-            std::env::set_var(listing::ORIGIN_ENV, &origin);
-        }
+        let closed = kernel_support::closed_loopback_origin();
+        let _sites = kernel_support::SiteEnv::loopback(&closed, &closed, &origin);
         let provider = MockProvider::start(vec![Step::Text("unused".into())]);
         let input = StartInput {
             state_root: sandbox.state.clone(),
@@ -109,6 +104,7 @@ fn a_fetched_listing_is_kept_where_the_kernel_reads_it_and_model_lists_it() {
         cfg.base_url = provider.origin();
         let (sink, mut inbox) = kernel_support::channel_sink();
         let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        kernel_support::assert_kernel_sites_are_loopback(&mut kernel);
 
         assert!(
             openrouter_models(&mut kernel)
@@ -157,8 +153,5 @@ fn a_fetched_listing_is_kept_where_the_kernel_reads_it_and_model_lists_it() {
             "a fresh copy is not fetched again at start"
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
-        unsafe {
-            std::env::remove_var(listing::ORIGIN_ENV);
-        }
     });
 }

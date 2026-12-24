@@ -547,7 +547,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
             const tui = tui_handoff.target(allocator);
             offerUpdate(init, allocator, state_root);
             const newline_state = offerTerminalSetup(init, allocator, state_root);
-            if (recovered_state) |text| platform_paths.setEnv(state_recovery.notice_env, text.ptr);
+            if (recovered_state) |text| state_recovery.handOverNotice(text);
             platform_paths.setEnvUtf8(tui_handoff.sessions_root_env_name, sessions_root) catch platform_paths.unsetEnv(tui_handoff.sessions_root_env_name);
             tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
         },
