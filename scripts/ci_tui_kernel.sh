@@ -26,6 +26,18 @@ test -n "$bundle"
 "$python" -c 'import json,sys; m=json.load(open(sys.argv[1])); print("AgentCore", m["version"], "ABI revision", m["contract"]["binary_abi_revision"], "for", m["target"]["id"])' "$(native_path "$bundle/manifest.json")"
 echo "::endgroup::"
 
+echo "::group::Build session_peer, the second application kernel_share runs beside the TUI"
+zig build session-peer -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$(native_path "$temp/tui-kernel-peer")"
+peer="$temp/tui-kernel-peer/bin/session_peer"
+if [ "$windows" = 1 ]; then peer="$peer.exe"; fi
+if [ ! -f "$peer" ]; then
+  echo "::error::zig build session-peer left no $peer"
+  exit 1
+fi
+export METACODES_SESSION_PEER
+METACODES_SESSION_PEER=$(native_path "$peer")
+echo "::endgroup::"
+
 echo "::group::Put the bundle's ripgrep on PATH"
 export PATH="$bundle/bin:$PATH"
 rg --version

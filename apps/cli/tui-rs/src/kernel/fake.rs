@@ -87,6 +87,11 @@ pub struct Script {
     pub refuse_new_session: Option<String>,
     pub sessions: Option<String>,
     pub saved_sessions: Vec<(String, String)>,
+    pub held_sessions: Vec<(String, String, String)>,
+    pub sharing: bool,
+    pub exit_unsaved: bool,
+    pub exit_hangs: bool,
+    pub exit_takes: Option<Duration>,
 }
 
 impl Script {
@@ -97,6 +102,11 @@ impl Script {
         let mut refuse_new_session = None;
         let mut sessions = None;
         let mut saved_sessions = Vec::new();
+        let mut held_sessions = Vec::new();
+        let mut sharing = false;
+        let mut exit_unsaved = false;
+        let mut exit_hangs = false;
+        let mut exit_takes = None;
         for (no, raw) in source.lines().enumerate() {
             let line = raw.trim_end_matches('\r');
             if line.trim().is_empty() || line.starts_with('#') {
@@ -129,6 +139,35 @@ impl Script {
                         .split_once(' ')
                         .ok_or_else(|| err("saved-session needs an id and a text"))?;
                     saved_sessions.push((id.to_string(), unescape(text)));
+                    continue;
+                }
+                "sharing" => {
+                    sharing = true;
+                    continue;
+                }
+                "exit-unsaved" => {
+                    exit_unsaved = true;
+                    continue;
+                }
+                "exit-hangs" => {
+                    exit_hangs = true;
+                    continue;
+                }
+                "exit-takes" => {
+                    let ms = rest
+                        .parse()
+                        .map_err(|_| err("exit-takes needs milliseconds"))?;
+                    exit_takes = Some(Duration::from_millis(ms));
+                    continue;
+                }
+                "held-session" => {
+                    let mut parts = rest.splitn(3, ' ');
+                    let (Some(id), Some(product), Some(text)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return Err(err("held-session needs an id, a product and a text"));
+                    };
+                    held_sessions.push((id.to_string(), product.to_string(), unescape(text)));
                     continue;
                 }
                 "user" => Step::User(unescape(rest)),
@@ -238,6 +277,11 @@ impl Script {
             refuse_new_session,
             sessions,
             saved_sessions,
+            held_sessions,
+            sharing,
+            exit_unsaved,
+            exit_hangs,
+            exit_takes,
         })
     }
 
@@ -250,6 +294,11 @@ impl Script {
             refuse_new_session: None,
             sessions: None,
             saved_sessions: Vec::new(),
+            held_sessions: Vec::new(),
+            sharing: false,
+            exit_unsaved: false,
+            exit_hangs: false,
+            exit_takes: None,
         });
         script.cycle = true;
         script
@@ -396,12 +445,14 @@ pub struct FakeKernel {
     pub export_reply: Result<Option<String>, String>,
     pub feedback_calls: Vec<(Vec<String>, bool)>,
     pub feedback_replies: std::collections::VecDeque<Result<String, String>>,
+    pub share: super::fake_share::FakeShare,
 }
 
 impl FakeKernel {
     pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
         let refuse_new_session = script.refuse_new_session.clone();
         let sessions_json = script.sessions.clone();
+        let share = super::fake_share::FakeShare::scripted(&script);
         let saved_sessions = script
             .saved_sessions
             .iter()
@@ -512,6 +563,7 @@ impl FakeKernel {
             export_reply: Err("Unsupported".to_string()),
             feedback_calls: Vec::new(),
             feedback_replies: std::collections::VecDeque::new(),
+            share,
         };
         if kernel.pace == Pace::Instant {
             kernel.run_until_blocked();
@@ -523,7 +575,7 @@ impl FakeKernel {
         self.pace
     }
 
-    fn send(&self, msg: KernelMsg) {
+    pub(super) fn send(&self, msg: KernelMsg) {
         (self.sink)(msg);
     }
 
@@ -896,6 +948,11 @@ impl FakeKernel {
         if let Some(why) = &self.refuse_run {
             return Err(why.clone());
         }
+        self.writable("run")?;
+        self.offered_before_run();
+        if self.share.on && self.resume_id.is_none() {
+            self.resume_id = Some("eeee00000000000000000001".to_string());
+        }
         self.inputs.push(text.to_string());
         self.sources.push(source);
         self.history.push(super::event::SavedMessage {
@@ -1047,8 +1104,12 @@ impl Kernel for FakeKernel {
         if let Some(why) = &self.refuse_new_session {
             return Err(why.clone());
         }
+        self.save_to_disk();
         self.history.clear();
         self.goal = None;
+        if self.share.on {
+            self.fake_new_session();
+        }
         Ok(())
     }
 
@@ -1081,6 +1142,7 @@ impl Kernel for FakeKernel {
         match call {
             Call::Conversation => Ok(Reply::Messages(self.history.clone())),
             Call::Compact => {
+                self.writable("compact")?;
                 let outcome = self
                     .compact_outcome()
                     .ok_or_else(|| "Unsupported".to_string())?;
@@ -1092,6 +1154,7 @@ impl Kernel for FakeKernel {
                 Ok(Reply::Done)
             }
             Call::Retry => {
+                self.writable("retry")?;
                 let Some(last) = self
                     .history
                     .iter()
@@ -1186,7 +1249,22 @@ impl Kernel for FakeKernel {
                 }
                 None => Err("InvalidArgument: session_not_found".into()),
             },
-            Call::Goal(goal) => self.goal_call(goal),
+            Call::Goal(goal) => {
+                if self.goal_withheld() {
+                    return Err(super::fake_share::GOAL_WITHHELD.into());
+                }
+                if *goal != super::GoalCall::Get {
+                    self.writable("goal")?;
+                }
+                let reply = self.goal_call(goal)?;
+                if *goal != super::GoalCall::Get
+                    && let Err(why) = self.save_goal_change()
+                {
+                    let json = self.goal_json();
+                    return Ok(super::Reply::GoalUnsaved { json, why });
+                }
+                Ok(reply)
+            }
             Call::Json(slot, _) if self.json_queue.get(slot).is_some_and(|q| !q.is_empty()) => {
                 let reply = self
                     .json_queue
@@ -1254,7 +1332,95 @@ impl Kernel for FakeKernel {
         self.unbound_marks.push(why.to_string());
     }
 
+    fn sharing(&self) -> bool {
+        self.share.on
+    }
+
+    fn startup_target(&self) -> Option<super::OpenTarget> {
+        self.share.startup_target.clone()
+    }
+
+    fn probe_sessions(&mut self, ids: &[String]) -> Result<Vec<super::share::Probe>, String> {
+        self.fake_probe(ids)
+    }
+
+    fn request_handoff(&mut self, session_id: &str) -> super::share::HandoffAnswer {
+        self.fake_request(session_id)
+    }
+
+    fn cancel_handoff(
+        &mut self,
+        session_id: &str,
+        request: &super::share::RequestId,
+    ) -> Result<(), String> {
+        self.fake_cancel(session_id, request);
+        Ok(())
+    }
+
+    fn poll_handoff(
+        &mut self,
+        host_wakeups: u32,
+    ) -> Result<Option<super::share::SeenRequest>, String> {
+        Ok(self.fake_poll(host_wakeups))
+    }
+
+    fn decline_handoff(
+        &mut self,
+        request: &super::share::RequestId,
+        reason: super::share::HostReason,
+    ) -> Result<(), String> {
+        self.fake_decline(request, reason);
+        Ok(())
+    }
+
+    fn abort_yield(&mut self) -> Result<(), String> {
+        self.fake_abort_yield();
+        Ok(())
+    }
+
+    fn start_job(
+        &mut self,
+        id: super::share::JobId,
+        job: &super::share::Job,
+    ) -> Result<(), String> {
+        self.fake_start(id, job);
+        Ok(())
+    }
+
+    fn fork_progress(&mut self, _job: super::share::JobId) -> Option<super::share::ForkProgress> {
+        self.share.fork_progress
+    }
+
+    fn adopt_opened(&mut self, job: super::share::JobId) -> Result<(), String> {
+        self.fake_adopt(job)
+    }
+
+    fn discard_opened(&mut self, job: super::share::JobId) {
+        self.fake_discard(job);
+    }
+
+    fn release_session(&mut self, view: &str) -> Result<(), String> {
+        self.fake_release(view)
+    }
+
+    fn settle_for_exit(
+        &mut self,
+        limit: Duration,
+        stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> super::share::Exit {
+        self.fake_exit(limit, stop)
+    }
+
+    fn goal_anchor(&mut self) -> Option<super::share::ContentId> {
+        self.share.anchor.clone()
+    }
+
+    fn store_goal_anchor(&mut self, content_id: Option<&super::share::ContentId>) {
+        self.fake_store_anchor(content_id);
+    }
+
     fn take_due(&mut self) -> Result<Vec<String>, String> {
+        self.writable("take_due")?;
         if self.due.is_empty() {
             return Ok(Vec::new());
         }
@@ -1363,6 +1529,7 @@ impl Kernel for FakeKernel {
         if let Some(why) = &self.refuse_selection {
             return Err(why.clone());
         }
+        self.writable("select_offer")?;
         self.selections.push(commit.clone());
         self.offer_in_use = Some(commit.offer_id.clone());
         if let Some(route) = self.route.as_mut() {
@@ -1468,11 +1635,13 @@ impl Kernel for FakeKernel {
         if let Some(why) = &self.refuse_mode {
             return Err(why.clone());
         }
+        self.writable("mode")?;
         self.modes.push(mode.to_string());
         Ok(())
     }
 
     fn run_shell(&mut self, command: &str) -> Result<String, String> {
+        self.writable("shell")?;
         self.shell.push(command.to_string());
         if command == "false" {
             return Err("ShellFailed".to_string());

@@ -9,6 +9,7 @@ pub const XSEL: &[&str] = &["xsel", "--clipboard", "--input"];
 
 const VSCODE_TERM_PROGRAM: &str = "vscode";
 const KITTY_DENY_TERM_PROGRAMS: [&str; 3] = ["Apple_Terminal", VSCODE_TERM_PROGRAM, "Hyper"];
+const FOCUS_TERM_PROGRAMS: [&str; 4] = ["iTerm.app", "WezTerm", "ghostty", VSCODE_TERM_PROGRAM];
 const KITTY_TERM_PROGRAMS: [&str; 4] = ["iTerm.app", "WezTerm", "ghostty", "WarpTerminal"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -146,6 +147,21 @@ impl TerminalEnv {
 
     pub fn mouse_allowed(&self) -> bool {
         !self.no_mouse && !self.inside_gnu_screen()
+    }
+
+    pub fn reports_focus(&self) -> bool {
+        if self.windows {
+            return false;
+        }
+        match self.inner_multiplexer() {
+            Multiplexer::Tmux => true,
+            Multiplexer::GnuScreen | Multiplexer::Zellij | Multiplexer::RemoteTmux => false,
+            Multiplexer::None => {
+                self.resolved_term_program()
+                    .is_some_and(|program| FOCUS_TERM_PROGRAMS.contains(&program))
+                    || self.term.as_deref() == Some("xterm-kitty")
+            }
+        }
     }
 
     pub fn copies_natively(&self) -> bool {
