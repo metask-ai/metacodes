@@ -531,6 +531,36 @@ test "a Bash command that writes a stored secret to a file asks in every mode, o
     try std.testing.expectEqual(Decision.deny, check(&deny_ctx, "Bash", keychain));
 }
 
+test "security in interactive mode asks over an allow rule like a credential read, and a write of its output asks in full access too" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\"]}}");
+    defer ms.deinit();
+
+    const reads = [_][]const u8{
+        "{\"command\":\"cat cmds.txt | security -i\"}",
+        "{\"command\":\"security -qi < cmds.txt\"}",
+        "{\"command\":\"/usr/bin/security -p 'kc> ' < cmds.txt\"}",
+    };
+    const writes = [_][]const u8{
+        "{\"command\":\"cat cmds.txt | security -i > out.txt\"}",
+        "{\"command\":\"security -i <<'EOF'\\nshow-keychain-info\\nEOF\"}",
+    };
+    const plain = "{\"command\":\"security list-keychains\"}";
+    for ([_]@import("mode.zig").Mode{ .default, .accept_edits, .auto }) |mode| {
+        const allowed = Context{ .mode = mode, .settings = &ms, .path_check_allocator = alloc };
+        for (reads) |args| try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", args));
+        for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&allowed, "Bash", args));
+        try std.testing.expectEqual(Decision.allow, check(&allowed, "Bash", plain));
+    }
+    const dont_ask = Context{ .mode = .dont_ask, .settings = &ms, .path_check_allocator = alloc };
+    for (reads) |args| try std.testing.expectEqual(Decision.deny, check(&dont_ask, "Bash", args));
+    const full = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
+    for (reads) |args| try std.testing.expectEqual(Decision.allow, check(&full, "Bash", args));
+    for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&full, "Bash", args));
+    const bare = Context{ .mode = .bypass_permissions, .path_check_allocator = alloc };
+    for (writes) |args| try std.testing.expectEqual(Decision.ask, check(&bare, "Bash", args));
+}
+
 test "a dynamic source, eval or inline script that names no credential store is judged like any other Bash call" {
     const alloc = std.testing.allocator;
     var ms = try testSettings(alloc, "{\"permissions\":{\"allow\":[\"Bash\",\"Monitor\"]}}");
