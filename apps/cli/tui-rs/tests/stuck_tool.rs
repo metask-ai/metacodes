@@ -113,8 +113,13 @@ fn forced_out(s: &mut Session, press: &dyn Fn(&mut Session), again: &str) {
 }
 
 #[test]
-fn exit_typed_during_a_stuck_tool_cancels_then_warns_then_forces_the_exit() {
+fn a_second_exit_during_a_stuck_tool_cancels_then_warns_then_forces_the_exit() {
     let mut s = stuck_in_a_tool("");
+    types(&mut s, "/exit");
+    s.wait_for("the held exit", |s| {
+        has(s, "/exit will run when this reply finishes")
+    });
+    assert!(!has(&s, STOPPING), "{}", s.dump());
     let exit = |s: &mut Session| types(s, "/exit");
     forced_out(&mut s, &exit, "Run /exit again");
 }

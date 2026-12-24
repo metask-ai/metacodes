@@ -83,7 +83,7 @@ fn the_way_out_is_offered_only_once_the_reply_has_not_stopped_for_a_while() {
     );
 }
 
-fn forced_out(press: &dyn Fn(&mut Driver), again: &str) {
+fn forced_out(press: &dyn Fn(&mut Driver), again: &str, typed_meanwhile: Option<&str>) {
     let mut d = stuck();
     press(&mut d);
     assert_eq!(d.kernel.ignored_aborts, 1);
@@ -98,34 +98,29 @@ fn forced_out(press: &dyn Fn(&mut Driver), again: &str) {
         hint(&d),
         Some(format!("This turn is not saved yet. {again} to force quit"))
     );
-    d.event(Event::Paste("half a thought".into()));
+    if let Some(text) = typed_meanwhile {
+        d.event(Event::Paste(text.into()));
+    }
     press(&mut d);
     assert!(d.quit);
     assert!(d.state.forced_exit);
-    assert_eq!(
-        d.state.history.last().map(String::as_str),
-        Some("half a thought")
-    );
+    if let Some(text) = typed_meanwhile {
+        assert_eq!(d.state.history.last().map(String::as_str), Some(text));
+    }
 }
 
 #[test]
 fn ctrl_c_cancels_then_warns_then_forces_the_exit() {
-    forced_out(&|d| d.event(ctrl('c')), "Press Ctrl-C again");
+    forced_out(
+        &|d| d.event(ctrl('c')),
+        "Press Ctrl-C again",
+        Some("half a thought"),
+    );
 }
 
 #[test]
 fn ctrl_d_cancels_then_warns_then_forces_the_exit() {
-    forced_out(
-        &|d| {
-            let draft = d.state.composer.text().to_string();
-            d.state.set_draft("");
-            d.event(ctrl('d'));
-            if !d.quit {
-                d.state.set_draft(&draft);
-            }
-        },
-        "Press Ctrl-D again",
-    );
+    forced_out(&|d| d.event(ctrl('d')), "Press Ctrl-D again", None);
 }
 
 #[test]
@@ -144,6 +139,19 @@ fn exit_typed_during_a_stuck_reply_cancels_then_warns_then_forces_the_exit() {
     typed(&mut d, "/exit");
     assert!(d.quit);
     assert!(d.state.forced_exit);
+}
+
+#[test]
+fn a_second_exit_while_the_first_waits_for_the_reply_interrupts_it() {
+    let mut d = stuck();
+    typed(&mut d, "/exit");
+    assert_eq!(d.kernel.ignored_aborts, 0);
+    assert_eq!(hint(&d), None);
+    assert_eq!(d.state.queued.len(), 1);
+    typed(&mut d, "exit");
+    assert_eq!(d.kernel.ignored_aborts, 1);
+    assert_eq!(hint(&d).as_deref(), Some(STOPPING));
+    assert!(!d.quit);
 }
 
 #[test]

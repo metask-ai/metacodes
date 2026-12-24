@@ -3227,10 +3227,10 @@ pub fn leave_timed<K: Kernel + ?Sized>(
     clock: &ExitClock,
     stop: &mut dyn FnMut(&UiState, Duration) -> bool,
 ) -> Option<String> {
-    if let Some(viewer) = state.share.viewer().filter(|_| state.share.on) {
-        if let Takeover::Requesting { request, .. } = &viewer.takeover {
-            let _ = kernel.cancel_handoff(&viewer.target.id, request);
-        }
+    if let Some(viewer) = state.share.viewer().filter(|_| state.share.on)
+        && let Takeover::Requesting { request, .. } = &viewer.takeover
+    {
+        let _ = kernel.cancel_handoff(&viewer.target.id, request);
     }
     let asked = Instant::now();
     if !state.share.on || state.share.viewer().is_some() || state.share.syncing().is_some() {

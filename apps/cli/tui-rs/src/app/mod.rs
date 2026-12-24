@@ -2955,10 +2955,12 @@ fn submit_input(
     parts: &[String],
     record_history: bool,
 ) -> Vec<Effect> {
+    let exit_held =
+        state.is_generating() && state.queued.iter().any(|q| commands::asks_to_exit(&q.text));
+    if commands::asks_to_exit(&text) && (exit_held || stopping::current(state).is_some()) {
+        return stopping::exit_asked(state, stopping::ExitKey::Command);
+    }
     if stopping::current(state).is_some() {
-        if commands::asks_to_exit(&text) {
-            return stopping::exit_asked(state, stopping::ExitKey::Command);
-        }
         state.set_draft(&text);
         return vec![Effect::Redraw];
     }

@@ -1402,7 +1402,8 @@ removable by running uninstall again), and 2 means a usage error.
   quit` (`Press Ctrl-D again`, `Run /exit again`), and the one after that
   leaves without waiting for the reply, keeping the box's text in the input
   history. `Ctrl+D` with an empty box during a reply interrupts it like
-  `Ctrl+C`; a `/exit` typed before the interrupt still waits for the reply.
+  `Ctrl+C`. A `/exit` typed before the interrupt still waits for the reply;
+  a second one while it waits interrupts the reply like `Ctrl+C`.
 `metacodes --resume [<title>]` (or `--resume=<title>`) resumes a stored
 session of the working directory with its conversation, goal and model route
 restored, appending to the same transcript. In headless `-p`/`-`, `import`, and
