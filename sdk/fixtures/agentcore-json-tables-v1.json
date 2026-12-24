@@ -518,7 +518,72 @@
     "format_version": 1,
     "writer_product": "metacodes",
     "creator_product": "metacodes",
-    "kernel_version": "0.18.2-dev"
+    "kernel_version": "0.18.2-dev",
+    "tool_results": {
+      "referenced": 12,
+      "copied": 10,
+      "missing": 1,
+      "failed": 1,
+      "bytes": 48211456
+    }
+  },
+  "transcript_import_session_images": {
+    "session_id": "0196b2c0a1f2000000000002",
+    "display_label": "rename the flag",
+    "title": "rename the flag",
+    "title_guess": "rename the flag",
+    "auto_title": "",
+    "custom_title": "",
+    "title_source": "guess",
+    "model": "imported:codex",
+    "created_at_ms": 1767225600000,
+    "last_modified_ns": 1767225600000000000,
+    "message_count": 4,
+    "byte_size": 4096,
+    "archived": false,
+    "format_version": 1,
+    "writer_product": "metacodes",
+    "creator_product": "metacodes",
+    "kernel_version": "0.18.2-dev",
+    "tool_results": {
+      "referenced": 12,
+      "copied": 10,
+      "missing": 1,
+      "failed": 1,
+      "bytes": 48211456,
+      "images": {
+        "referenced": 3,
+        "copied": 2,
+        "missing": 1,
+        "failed": 0
+      }
+    }
+  },
+  "runtime_describe_directories": {
+    "shared_sessions_root": {
+      "path": "/home/user/.metask/sessions",
+      "source": "default_shared",
+      "error": null
+    },
+    "metacodes_sessions_root": {
+      "path": "/home/user/.metask/sessions",
+      "source": "default_shared",
+      "error": null
+    },
+    "metacodes_sessions_in_use": {
+      "state": "unverified",
+      "path": "/home/user/.metask/sessions",
+      "basis": "permissions",
+      "reason": null
+    },
+    "unmoved_legacy_sessions": "none"
+  },
+  "transcript_import_progress": {
+    "state": "running",
+    "files_done": 3,
+    "files_total": 12,
+    "bytes_done": 12582912,
+    "bytes_total": 48211456
   },
   "transcript_rename_session": {
     "session_id": "0196b2c0a1f2000000000001",
@@ -533,6 +598,7 @@
     "archived": true
   },
   "transcript_migrate_sessions": {
+    "outcome": "completed",
     "migrated": [
       {
         "session_id": "0196b2c0a1f2000000000001",
@@ -571,8 +637,81 @@
       }
     ]
   },
+  "transcript_session_occupancy": {
+    "sessions": [
+      {
+        "session_id": "0196b2c0a1f2000000000001",
+        "exists": true,
+        "deleted": false,
+        "occupancy": {
+          "state": "held",
+          "self": false,
+          "product": "metawork",
+          "pid": 4821,
+          "phase": "idle",
+          "busy_reason": null,
+          "phase_since_ms": 1767225600000,
+          "wakeups": 0,
+          "handoff": "supported"
+        },
+        "handoff_request": null,
+        "handoff_reply": null,
+        "message_count": 4,
+        "last_modified_ns": 1767225600000000000,
+        "transcript_bytes": 1184,
+        "compact_boundary": 0,
+        "title": "fix the flaky test",
+        "title_source": "guess",
+        "archived": false,
+        "format_version": 1,
+        "writer_product": "metawork"
+      }
+    ]
+  },
+  "transcript_request_handoff": {
+    "outcome": "requested",
+    "request_id": "9f2c41d07a5be813",
+    "holder": {
+      "state": "held",
+      "self": false,
+      "product": "metawork",
+      "pid": 4821,
+      "phase": "idle",
+      "busy_reason": null,
+      "phase_since_ms": 1767225600000,
+      "wakeups": 0,
+      "handoff": "supported"
+    }
+  },
+  "session_handoff_poll": {
+    "request": {
+      "request_id": "9f2c41d07a5be813",
+      "requester_product": "metawork",
+      "requested_at_ms": 1767225600000
+    }
+  },
+  "session_handoff_prepare_yield": {
+    "ready": true,
+    "wakeups": 0,
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+  },
+  "session_handoff_not_ready": {
+    "ready": false,
+    "reason": "background_job"
+  },
+  "session_handoff_confirm_synced": {
+    "synced": true,
+    "wrote": "none",
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+  },
+  "session_handoff_changed_elsewhere": {
+    "synced": false,
+    "reason": "changed_elsewhere",
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"
+  },
   "transcript_read_messages": {
     "session_id": "0196b2c0a1f2000000000001",
+    "content_id": "1184:5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
     "total": 4,
     "offset": 0,
     "next_offset": 2,
@@ -1255,6 +1394,46 @@
       "message",
       "hint"
     ],
+    "invalid_copy_id": [
+      "copy_id"
+    ],
+    "copy_id_in_use": [
+      "copy_id"
+    ],
+    "insufficient_space": [],
+    "content_changed": [
+      "session_id",
+      "content_id"
+    ],
+    "too_many_sessions": [],
+    "invalid_request_id": [
+      "request_id"
+    ],
+    "unexpected_request_id": [],
+    "missing_request_id": [],
+    "handoff_unwritable": [
+      "session_id",
+      "cause"
+    ],
+    "request_pending": [
+      "session_id"
+    ],
+    "handoff_unsupported": [
+      "session_id"
+    ],
+    "holder_busy": [
+      "session_id",
+      "phase",
+      "busy_reason"
+    ],
+    "handoff_in_progress": [
+      "session_id"
+    ],
+    "invalid_content_id": [
+      "content_id"
+    ],
+    "missing_content_id": [],
+    "not_syncing": [],
     "no_plan": [
       "domain"
     ],

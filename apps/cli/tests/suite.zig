@@ -20,6 +20,7 @@ comptime {
     _ = @import("component/custom_providers_cli_test.zig");
     _ = @import("component/session_import_cli_test.zig");
     _ = @import("component/session_occupancy_process_test.zig");
+    _ = @import("component/session_peer_process_test.zig");
     _ = @import("component/runner_forward_test.zig");
     _ = @import("component/abi_session_test.zig");
     _ = @import("component/session_checkpoint_test.zig");
@@ -81,6 +82,7 @@ comptime {
     _ = @import("component/config_diagnostics_test.zig");
     _ = @import("component/workspace_root_refresh_test.zig");
     _ = @import("component/worktree_root_test.zig");
+    _ = @import("component/teammate_worktree_permission_test.zig");
     _ = @import("component/kg_state_test.zig");
     _ = @import("component/jev_default_test.zig");
     _ = @import("component/update_test.zig");

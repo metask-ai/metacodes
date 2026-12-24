@@ -8,6 +8,8 @@ const core = @import("core_imports.zig");
 const Conversation = core.conversation.Conversation;
 const message = core.message;
 const SessionId = core.session_id.SessionId;
+const ContentId = core.content_id.ContentId;
+const content_id_bytes = core.content_id.ENCODED_BYTES;
 
 pub const STATE_SCHEMA_REVISION: u32 = 1;
 pub const FULL_STATE_SCHEMA_REVISION: u32 = 2;
@@ -31,6 +33,7 @@ pub const PROMPT_PROFILE_COMPATIBILITY_MARKER: u32 = 9;
 /// byte; one with a goal is refused by earlier libraries as incompatible.
 pub const GOAL_COMPATIBILITY_MARKER: u32 = 10;
 pub const MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER: u32 = 11;
+pub const CONTENT_ID_COMPATIBILITY_MARKER: u32 = 12;
 pub const HEADER_BYTES: usize = 192;
 pub const DIGEST_BYTES: usize = 32;
 pub const MIN_CHECKPOINT_BUDGET: u64 = HEADER_BYTES + DIGEST_BYTES + 1;
@@ -46,7 +49,9 @@ const magic = "METASK-R6-CKPT\x00\x00";
 const section_count: u32 = 6;
 const prompt_profile_section_count: u32 = 7;
 const goal_section_count: u32 = 8;
+const content_id_section_count: u32 = 9;
 const flag_has_compact_summary: u32 = 1 << 0;
+const flag_has_message_extensions: u32 = 1 << 1;
 const role_ext_flag: u8 = 0x80;
 const ext_flag_unknown_origin: u8 = 1 << 0;
 const ext_flag_extra_json: u8 = 1 << 1;
@@ -119,6 +124,7 @@ pub const Snapshot = struct {
     prompt_profile: []const u8 = "",
     /// The encoded goal section (`goal_checkpoint`); empty without a goal.
     goal: []const u8 = "",
+    content_id: ?ContentId = null,
     conversation_mode: ConversationMode = .projected,
 };
 
@@ -154,6 +160,7 @@ pub const Decoded = struct {
     prompt_profile: []u8,
     /// Empty below marker 10: the Session had no goal.
     goal: []u8,
+    content_id: ?ContentId = null,
 
     pub fn deinit(self: *Decoded) void {
         self.conversation.deinit();
@@ -204,6 +211,7 @@ const Measurement = struct {
     goal_bytes: u64,
     flags: u32,
     has_message_extensions: bool = false,
+    has_content_id: bool = false,
 };
 
 pub fn exportToSink(snapshot: Snapshot, limits: Limits, sink: Sink) Error!ExportReport {
@@ -236,6 +244,7 @@ fn writePrefix(writer: *Writer, header: *const [HEADER_BYTES]u8, snapshot: Snaps
     try writer.writeHashed(snapshot.authority.mcp);
     try writer.writeHashed(snapshot.prompt_profile);
     try writer.writeHashed(snapshot.goal);
+    if (snapshot.content_id) |id| try writer.writeHashed(&id.encode());
 }
 
 pub const MessagePrefix = struct {
@@ -441,6 +450,11 @@ pub fn decodeFromSource(
         parsed.payload_end,
     );
     errdefer allocator.free(goal);
+    const saved_content_id: ?ContentId = if (parsed.measurement.has_content_id) id: {
+        var encoded: [content_id_bytes]u8 = undefined;
+        try reader.readHashed(&encoded);
+        break :id ContentId.decode(&encoded) orelse return error.Corrupt;
+    } else null;
 
     const split = getInt(&header, 16, u32) == split_schema_revision;
     var metadata_hash = reader.hasher;
@@ -518,6 +532,7 @@ pub fn decodeFromSource(
         .mcp_state = mcp_state,
         .prompt_profile = prompt_profile,
         .goal = goal,
+        .content_id = saved_content_id,
     };
 }
 
@@ -572,6 +587,7 @@ fn measureWithPrefix(snapshot: Snapshot, limits: Limits, saved: MessagePrefix) E
     payload_bytes = try checkedAdd(payload_bytes, mcp_bytes);
     payload_bytes = try checkedAdd(payload_bytes, prompt_bytes);
     payload_bytes = try checkedAdd(payload_bytes, goal_bytes);
+    if (snapshot.content_id != null) payload_bytes = try checkedAdd(payload_bytes, content_id_bytes);
     payload_bytes = try checkedAdd(payload_bytes, message_bytes);
     var total_bytes = try checkedAdd(HEADER_BYTES, payload_bytes);
     total_bytes = try checkedAdd(total_bytes, DIGEST_BYTES);
@@ -595,6 +611,7 @@ fn measureWithPrefix(snapshot: Snapshot, limits: Limits, saved: MessagePrefix) E
         else
             0,
         .has_message_extensions = has_message_extensions,
+        .has_content_id = snapshot.content_id != null,
     };
 }
 
@@ -781,7 +798,9 @@ fn encodeHeader(snapshot: Snapshot, measured: Measurement) [HEADER_BYTES]u8 {
     const has_prompt_profile = measured.prompt_bytes != 0;
     const has_goal = measured.goal_bytes != 0;
     const has_message_extensions = measured.has_message_extensions;
-    putInt(&out, 20, u32, if (has_message_extensions)
+    putInt(&out, 20, u32, if (measured.has_content_id)
+        CONTENT_ID_COMPATIBILITY_MARKER
+    else if (has_message_extensions)
         MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER
     else if (has_goal)
         GOAL_COMPATIBILITY_MARKER
@@ -789,8 +808,10 @@ fn encodeHeader(snapshot: Snapshot, measured: Measurement) [HEADER_BYTES]u8 {
         PROMPT_PROFILE_COMPATIBILITY_MARKER
     else
         CHECKPOINT_COMPATIBILITY_MARKER);
-    putInt(&out, 24, u32, measured.flags);
-    putInt(&out, 28, u32, if (has_message_extensions or has_goal)
+    putInt(&out, 24, u32, measured.flags | if (measured.has_content_id and has_message_extensions) flag_has_message_extensions else 0);
+    putInt(&out, 28, u32, if (measured.has_content_id)
+        content_id_section_count
+    else if (has_message_extensions or has_goal)
         goal_section_count
     else if (has_prompt_profile)
         prompt_profile_section_count
@@ -838,6 +859,7 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
         PROMPT_PROFILE_COMPATIBILITY_MARKER,
         GOAL_COMPATIBILITY_MARKER,
         MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER,
+        CONTENT_ID_COMPATIBILITY_MARKER,
         => {},
         else => return error.IncompatibleAbi,
     }
@@ -847,9 +869,12 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
     const expected_sections: u32 = switch (marker) {
         CHECKPOINT_COMPATIBILITY_MARKER => section_count,
         PROMPT_PROFILE_COMPATIBILITY_MARKER => prompt_profile_section_count,
+        CONTENT_ID_COMPATIBILITY_MARKER => content_id_section_count,
         else => goal_section_count,
     };
-    if ((flags & ~flag_has_compact_summary) != 0 or
+    const has_content_id = marker == CONTENT_ID_COMPATIBILITY_MARKER;
+    const known_flags = flag_has_compact_summary | if (has_content_id) flag_has_message_extensions else 0;
+    if ((flags & ~known_flags) != 0 or
         getInt(header, 28, u32) != expected_sections or
         (marker == PROMPT_PROFILE_COMPATIBILITY_MARKER and prompt_bytes == 0) or
         (marker == CHECKPOINT_COMPATIBILITY_MARKER and prompt_bytes != 0) or
@@ -891,6 +916,7 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
     payload_bytes = try checkedAdd(payload_bytes, mcp_bytes);
     payload_bytes = try checkedAdd(payload_bytes, prompt_bytes);
     payload_bytes = try checkedAdd(payload_bytes, goal_bytes);
+    if (has_content_id) payload_bytes = try checkedAdd(payload_bytes, content_id_bytes);
     payload_bytes = try checkedAdd(payload_bytes, message_bytes);
     const expected_total = try checkedAdd(
         try checkedAdd(HEADER_BYTES, payload_bytes),
@@ -942,7 +968,8 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
             .prompt_bytes = prompt_bytes,
             .goal_bytes = goal_bytes,
             .flags = flags,
-            .has_message_extensions = marker == MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER,
+            .has_message_extensions = marker == MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER or (flags & flag_has_message_extensions) != 0,
+            .has_content_id = has_content_id,
         },
         .messages_end = messages_end,
         .payload_end = messages_end,
@@ -1714,6 +1741,7 @@ test "Revision 6 checkpoint snapshot surface excludes runtime capabilities" {
         "authority",
         "prompt_profile",
         "goal",
+        "content_id",
         "conversation_mode",
     };
     const fields = @typeInfo(Snapshot).@"struct".fields;
@@ -1828,7 +1856,8 @@ test "a goal section rides marker 10, and the marker and the goal must agree (#2
             .{ .marker = PROMPT_PROFILE_COMPATIBILITY_MARKER, .expected = error.Corrupt },
             .{ .marker = CHECKPOINT_COMPATIBILITY_MARKER, .expected = error.Corrupt },
             .{ .marker = MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, .expected = error.Corrupt },
-            .{ .marker = MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER + 1, .expected = error.IncompatibleAbi },
+            .{ .marker = CONTENT_ID_COMPATIBILITY_MARKER, .expected = error.Corrupt },
+            .{ .marker = CONTENT_ID_COMPATIBILITY_MARKER + 1, .expected = error.IncompatibleAbi },
         } else &.{
             .{ .marker = GOAL_COMPATIBILITY_MARKER, .expected = error.Corrupt },
             .{ .marker = MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, .expected = error.Corrupt },
@@ -2218,6 +2247,53 @@ test "representableEqual ignores what the checkpoint codec drops and compares ev
         try std.testing.expectEqual(expect_equal, representableEqual(base.messages.items, other.messages.items));
         try std.testing.expectEqual(expect_equal, representableEqual(other.messages.items, base.messages.items));
     }
+}
+
+test "a checkpoint keeps an image reference on a text and a tool result block to the byte, and tells one from another" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        fn build(on_text: []const u8, on_result: []const u8) !Conversation {
+            var conversation = Conversation.init(a);
+            errdefer conversation.deinit();
+            var user = [_]message.Block{ .{ .text = "What is wrong here?" }, .{ .text = "[An image is kept in the session.]" } };
+            var user_extras = [_]message.BlockExtra{.{ .block_index = 1, .extra_json = on_text }};
+            var call = [_]message.Block{.{ .tool_use = .{ .id = "toolu_01", .name = "Read", .input = "{}" } }};
+            var result = [_]message.Block{.{ .tool_result = .{ .tool_use_id = "toolu_01", .content = "[The image is kept in the session.]", .is_error = false } }};
+            var result_extras = [_]message.BlockExtra{.{ .block_index = 0, .extra_json = on_result }};
+            for ([_]message.Message{
+                .{ .role = .user, .blocks = &user, .block_extras = &user_extras },
+                .{ .role = .assistant, .blocks = &call },
+                .{ .role = .user, .blocks = &result, .block_extras = &result_extras },
+            }) |item| try conversation.append(try item.dupe(a));
+            return conversation;
+        }
+    };
+    const on_text = "\"image_ref\":{\"artifact_id\":\"sha256:" ++ "a" ** 64 ++ "\",\"media_type\":\"image/png\",\"bytes\":70,\"withheld\":\"provider_rejected\",\"later\":{\"b\":2,  \"a\":1}}";
+    const on_result = "\"image_ref\":{\"artifact_id\":\"sha256:" ++ "b" ** 64 ++ "\",\"media_type\":\"image/png\",\"bytes\":70}";
+    var conversation = try Fixture.build(on_text, on_result);
+    defer conversation.deinit();
+    var sink: TestSink = .{ .allocator = a };
+    defer sink.deinit();
+    _ = try exportToSink(.{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_id = 1,
+        .terminal_kind = .run,
+        .model = "image-model",
+        .conversation = &conversation,
+        .conversation_mode = .full,
+    }, .{ .hard_bytes = 1024 * 1024 }, .{ .ctx = &sink, .write_fn = TestSink.write });
+    var decoded = try decodeFixture(a, sink.bytes.items);
+    defer decoded.deinit();
+    const restored = decoded.conversation.messages.items;
+    try std.testing.expect(representableEqual(conversation.messages.items, restored));
+    try std.testing.expectEqualStrings(on_text, restored[0].blockExtraJson(1).?);
+    try std.testing.expectEqualStrings(on_result, restored[2].blockExtraJson(0).?);
+    var changed = try Fixture.build(on_text, on_text);
+    defer changed.deinit();
+    try std.testing.expect(!representableEqual(changed.messages.items, restored));
 }
 
 test "representableEqual covers every field of the types the checkpoint codec writes" {
@@ -2656,4 +2732,66 @@ test "pendingImageDeliveryBytes and userPartsDeliveryTrailerBytes match exact ma
     const after = try measureSnapshot(snapshot, limits);
     try std.testing.expectEqual(expected_pending, after.total_bytes - before.total_bytes);
     try std.testing.expectEqual(@as(u64, 0), try pendingImageDeliveryBytes(&conv));
+}
+
+const Revision37Header = struct {
+    const Refusal = error{ Corrupt, UnsupportedSchema, IncompatibleAbi };
+
+    fn check(header: *const [HEADER_BYTES]u8) Refusal!void {
+        if (!std.mem.eql(u8, header[0..16], "METASK-R6-CKPT\x00\x00")) return error.Corrupt;
+        switch (std.mem.readInt(u32, header[16..20], .little)) {
+            1, 2, 3 => {},
+            else => return error.UnsupportedSchema,
+        }
+        switch (std.mem.readInt(u32, header[20..24], .little)) {
+            8, 9, 10, 11 => {},
+            else => return error.IncompatibleAbi,
+        }
+    }
+};
+
+test "a content id rides marker 12 with every other section, and revision 37 refuses it as incompatible, not as corrupt" {
+    const allocator = std.testing.allocator;
+    var conversation = Conversation.init(allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "hello");
+    try conversation.appendHostText("from the host");
+    conversation.messages.items[1].unknown_origin = try allocator.dupe(u8, "later_origin");
+    const limits = Limits{ .hard_bytes = 1024 * 1024 };
+    const version = core.content_id.Transcript.of("{}\n").with(1, "what came before");
+    for ([_]?ContentId{ null, .none, version }) |content| for ([_][]const u8{ "", "GOALSECTION" }) |goal| {
+        var sink = TestSink{ .allocator = allocator };
+        defer sink.deinit();
+        const report = try exportToSink(.{
+            .session_id = core.session_id.gen(),
+            .checkpoint_generation = 1,
+            .last_run_id = 0,
+            .last_compact_id = 0,
+            .terminal_kind = .none,
+            .terminal_id = 0,
+            .model = "model",
+            .conversation = &conversation,
+            .prompt_profile = "PROFILE",
+            .goal = goal,
+            .content_id = content,
+            .conversation_mode = .full,
+        }, limits, .{ .ctx = &sink, .write_fn = TestSink.write });
+        try std.testing.expectEqual(report.total_bytes, sink.bytes.items.len);
+        const marker = getInt(sink.bytes.items[0..HEADER_BYTES], 20, u32);
+        var source = TestSource{ .bytes = sink.bytes.items, .step = 7 };
+        var decoded = try decodeFromSource(allocator, .{ .ctx = &source, .read_fn = TestSource.read }, limits);
+        defer decoded.deinit();
+        try std.testing.expectEqualStrings("PROFILE", decoded.prompt_profile);
+        try std.testing.expectEqualStrings(goal, decoded.goal);
+        try std.testing.expect(representableEqual(conversation.messages.items, decoded.conversation.messages.items));
+        if (content) |expected| {
+            try std.testing.expectEqual(CONTENT_ID_COMPATIBILITY_MARKER, marker);
+            try std.testing.expect(decoded.content_id.?.eql(expected));
+            try std.testing.expectError(error.IncompatibleAbi, Revision37Header.check(sink.bytes.items[0..HEADER_BYTES]));
+        } else {
+            try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, marker);
+            try std.testing.expect(decoded.content_id == null);
+            try Revision37Header.check(sink.bytes.items[0..HEADER_BYTES]);
+        }
+    };
 }
