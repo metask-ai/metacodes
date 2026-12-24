@@ -497,11 +497,14 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Ok(_) => Vec::new(),
             Err(err) if state.start.choosing() => super::sessions::unlisted(state, &err),
-            Err(err) => result(
-                state,
-                CellKind::CommandResult,
-                &super::sessions::unlisted_line(&err),
-            ),
+            Err(err) => {
+                state.share.list_notice = None;
+                result(
+                    state,
+                    CellKind::CommandResult,
+                    &super::sessions::unlisted_line(&err),
+                )
+            }
         },
         Ask::RenameSession { .. } | Ask::Rewind => Vec::new(),
         Ask::Resume {

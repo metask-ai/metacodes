@@ -7,6 +7,7 @@ pub const UNSUPPORTED: &str = "Unsupported";
 pub const NO_CONTENT: &str = "none";
 pub const STATUS_SESSION_IN_USE: u32 = 23;
 pub const STATUS_HANDOFF_IN_PROGRESS: u32 = 37;
+pub const STATUS_BUSY: u32 = 3;
 pub const MAX_PROBED: usize = 200;
 pub const SHARING_REVISION: u32 = 38;
 pub const CONTENT_CHANGED: &str = "content_changed";
@@ -216,6 +217,7 @@ impl HostReason {
 pub enum OpenRefusal {
     InUse,
     HandingOver,
+    Busy(String),
     Failed(String),
 }
 
@@ -256,6 +258,7 @@ pub fn open_refusal(status: u32, detail: String) -> OpenRefusal {
     match status {
         STATUS_SESSION_IN_USE => OpenRefusal::InUse,
         STATUS_HANDOFF_IN_PROGRESS => OpenRefusal::HandingOver,
+        STATUS_BUSY => OpenRefusal::Busy(detail),
         known if known < STATUS_HANDOFF_IN_PROGRESS => OpenRefusal::Failed(detail),
         _ => OpenRefusal::InUse,
     }
@@ -1092,6 +1095,10 @@ mod tests {
         assert_eq!(
             open_refusal(1, "bad".into()),
             OpenRefusal::Failed("bad".into())
+        );
+        assert_eq!(
+            open_refusal(3, "later".into()),
+            OpenRefusal::Busy("later".into())
         );
     }
 

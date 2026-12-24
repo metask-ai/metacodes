@@ -195,7 +195,8 @@ pub fn run(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
         return 1;
     }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
@@ -773,7 +774,8 @@ pub fn resumeSuspended(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
         return 1;
     }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);

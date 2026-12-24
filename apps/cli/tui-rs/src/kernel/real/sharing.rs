@@ -605,7 +605,7 @@ impl RealKernel {
                     }
                     share::Occupant::Free | share::Occupant::Own => None,
                 }),
-            OpenRefusal::Failed(_) => None,
+            OpenRefusal::Busy(_) | OpenRefusal::Failed(_) => None,
         };
         KernelError {
             status: err.status,
@@ -728,7 +728,11 @@ impl RealKernel {
                         }
                         Err(err) => {
                             let err = library.name_denied_dir(&session_id, err);
-                            Err(share::open_refusal(err.status, err.to_string()))
+                            let shown = err.to_string();
+                            Err(match share::open_refusal(err.status, shown) {
+                                OpenRefusal::Busy(_) => OpenRefusal::Busy(err.detail),
+                                refusal => refusal,
+                            })
                         }
                     })
                 };

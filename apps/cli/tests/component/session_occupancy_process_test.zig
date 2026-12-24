@@ -1421,3 +1421,95 @@ test "L2 CLI session_migrate: two OS child processes racing default startup migr
     try std.testing.expectEqualStrings(meta1, old_meta1);
     try std.testing.expectEqualStrings(meta2, old_meta2);
 }
+
+test "L2 CLI session_migrate: -p --resume while another process moves the saved sessions waits and writes only the shared copy, or refuses and writes nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |lets_go| {
+        errdefer std.debug.print("the other process lets go: {}\n", .{lets_go});
+        var case: CliProcessCase = undefined;
+        if (!try case.init()) return error.SkipZigTest;
+        defer case.deinit();
+        const scratch = case.arena_state.allocator();
+        const home = try std.fs.path.join(scratch, &.{ case.root, "home" });
+        const old_state = try std.fs.path.join(scratch, &.{ home, ".metacodes" });
+        const new_sessions = try std.fs.path.join(scratch, &.{ home, ".metask", "sessions" });
+        try core.util_fs.mkdirParents(new_sessions);
+        const sid = "a101a101a101a101a1010019";
+        const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"still here\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+        const saved = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"said before the update\"}]}\n";
+        const old_dir = try seedCliSessionFiles(scratch, old_state, case.work, sid, meta, saved);
+        const new_dir = try core.transcript.sessionDir(scratch, .{ .path = new_sessions }, case.work, core.session_id.SessionId.fromSlice(sid).?);
+
+        const lock_path = try std.fmt.allocPrintSentinel(scratch, "{s}/{s}", .{ new_sessions, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
+        const lock = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(lock >= 0);
+        var held = true;
+        defer if (held) pfs.close(lock);
+        try pfs.tryLockExclusive(lock);
+
+        var server = try harness.MockServer.startCassette(&.{REPLY_ONE}, 0);
+        defer server.stop();
+        var child = try std.process.spawn(std.testing.io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                "-i",
+                try std.fmt.allocPrint(scratch, "HOME={s}", .{home}),
+                "PATH=/usr/bin:/bin",
+                "METASK_API_KEY=test-key",
+                "METACODES_KG_AUTOSTART=0",
+                "METACODES_JEV_URL=off",
+                "METACODES_NO_PROBE=1",
+                "TTY_SKIP_MODEL=1",
+                case.cli,
+                "--model",
+                "test-model",
+                "--base-url",
+                try server.urlOwned(scratch),
+                "--resume",
+                sid,
+                "-p",
+                "said after the update",
+            },
+            .cwd = .{ .path = case.work },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .pipe,
+        });
+        var told: std.ArrayList(u8) = .empty;
+        {
+            const stderr = child.stderr.?;
+            defer {
+                stderr.close(std.testing.io);
+                child.stderr = null;
+            }
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = pfs.read(stderr.handle, &buf);
+                if (n <= 0) break;
+                try told.appendSlice(scratch, buf[0..@intCast(n)]);
+                if (lets_go and held and std.mem.indexOf(u8, told.items, "Another process is moving saved sessions") != null) {
+                    pfs.close(lock);
+                    held = false;
+                }
+            }
+        }
+        const term = try child.wait(std.testing.io);
+        errdefer std.debug.print("{s}\n", .{told.items});
+
+        try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(old_dir));
+        try std.testing.expectEqualStrings(meta, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ old_dir, "meta.json" }), scratch, .limited(65536)));
+        try std.testing.expectEqualStrings(saved, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ old_dir, "transcript.jsonl" }), scratch, .limited(65536)));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, told.items, "Another process is moving saved sessions"));
+        if (lets_go) {
+            try std.testing.expectEqual(@as(u8, 0), term.exited);
+            const written = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ new_dir, "transcript.jsonl" }), scratch, .limited(65536));
+            for ([_][]const u8{ "said before the update", "said after the update", "first reply" }) |part|
+                try std.testing.expect(std.mem.indexOf(u8, written, part) != null);
+        } else {
+            try std.testing.expectEqual(@as(u8, 1), term.exited);
+            try std.testing.expect(std.mem.indexOf(u8, told.items, "saved sessions are being moved to the shared directory; try again in a moment") != null);
+            try std.testing.expect(!pathExists(new_dir));
+            try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+        }
+    }
+}

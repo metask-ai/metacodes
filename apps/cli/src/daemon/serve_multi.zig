@@ -415,6 +415,7 @@ pub const MultiDaemon = struct {
         defer prepared.deinit();
         const slot = md.buildSlot(prepared) catch |err| {
             log.err("daemon", "session {s}: App construction failed: {s}", .{ id.asSlice(), @errorName(err) });
+            if (err == error.MigrationLockBusy) return error.SessionsMoving;
             return error.CreateFailed;
         };
         md.wire(slot) catch |err| {

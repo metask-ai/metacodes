@@ -1803,6 +1803,77 @@ fn an_open_that_fails_outright_keeps_the_current_session() {
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
 }
 
+const MOVING: &str =
+    "saved sessions are being moved to the shared directory; try again in a moment";
+
+#[test]
+fn a_session_chosen_while_sessions_move_leads_back_to_the_list_and_opens_later() {
+    let mut d = shared("");
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Busy(MOVING.into()));
+    choose_other(&mut d);
+    shows(&d, "Resume a session");
+    shows(&d, MOVING);
+    hides(&d, "load failed");
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+
+    press(&mut d, KeyCode::Enter);
+    assert!(writable(&d));
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    shows(&d, "answer 1");
+    unharmed(&d);
+
+    send(&mut d, "/resume");
+    hides(&d, MOVING);
+}
+
+#[test]
+fn messages_queued_behind_a_session_that_is_being_moved_go_back_to_the_box() {
+    let mut d = choosing_with_one_more_thing_queued();
+    send(&mut d, "/compact");
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Busy(MOVING.into()));
+    d.advance(4);
+    shows(&d, "Resume a session");
+    shows(&d, MOVING);
+    press(&mut d, KeyCode::Esc);
+    assert_eq!(d.state.composer.text(), "one more thing");
+    shows(&d, "/compact was cancelled");
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    unharmed(&d);
+}
+
+#[test]
+fn a_session_named_at_startup_while_sessions_move_says_so_and_opens_from_the_list() {
+    let mut d = shared("");
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Busy(MOVING.into()));
+    d.kernel.share.bound = Bound::None {
+        viewing: OTHER.into(),
+    };
+    d.kernel.resume_id = Some(OTHER.into());
+    let fx = attach::start_up(&mut d.state, named_at_startup());
+    d.apply_effects(fx);
+    d.drain();
+    shows(&d, &format!("Could not open 'their work': {MOVING}."));
+    shows(&d, "Resume a session");
+    assert!(!writable(&d));
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+
+    press(&mut d, KeyCode::Enter);
+    assert!(writable(&d));
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    shows(&d, "answer 1");
+    unharmed(&d);
+}
+
 #[test]
 fn the_tab_title_is_marked_only_while_reading() {
     let mut d = viewing(holder("metawork", HolderPhase::Idle));
