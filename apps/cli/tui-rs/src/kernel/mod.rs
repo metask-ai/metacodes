@@ -513,6 +513,9 @@ pub trait Kernel {
     fn wants_resume_picker(&self) -> bool {
         false
     }
+    fn take_rebound_skills(&mut self) -> Option<Result<String, String>> {
+        None
+    }
     fn failed_start(&self) -> Option<crate::app::load_failure::FailedStart> {
         None
     }

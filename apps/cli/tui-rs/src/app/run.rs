@@ -578,18 +578,19 @@ pub fn prepare_state<K: Kernel>(
         &state.info.cwd,
         home.as_deref(),
         state.state_root.as_deref(),
-    ) && let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
-        crate::kernel::Slot::SkillBind,
-        request,
-    )) {
-        super::skills::adopt_bound(&mut state, &json);
-        let names = super::skills::bound_names(&state);
-        if let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
-            crate::kernel::Slot::SkillOverrides,
-            super::skills::states_request(&state.info.cwd, &[], &names),
-        )) {
-            super::skills::adopt_states(&mut state, &json);
-        }
+    ) {
+        let bound = kernel
+            .call(&crate::kernel::Call::Json(
+                crate::kernel::Slot::SkillBind,
+                request,
+            ))
+            .and_then(|reply| match reply {
+                crate::kernel::Reply::Json(json) => Ok(json),
+                _ => Err("InvalidResponse".to_string()),
+            });
+        let fx = super::skills::bound(&mut state, bound);
+        let mut ignored = Pending::default();
+        apply_all(&mut state, fx, kernel, &mut ignored);
     }
     state.transcript_on = kernel.state_root().is_some();
     state.verbose = options.verbose;
@@ -1272,6 +1273,9 @@ pub fn apply_all<K: Kernel>(
                 Ok(effect) => {
                     if let Some(event) = apply(state, effect, kernel, pending) {
                         next.extend(dispatch(state, event, Instant::now()));
+                    }
+                    if let Some(bound) = kernel.take_rebound_skills() {
+                        next.extend(dispatch(state, Event::SkillsBound(bound), Instant::now()));
                     }
                 }
                 Err(fx) => next.extend(fx),

@@ -83,6 +83,7 @@ pub enum Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillsDialog {
     pub catalog: Option<Catalog>,
+    pub unbound: Option<String>,
     pub initial: Vec<SkillState>,
     pub current: Vec<SkillState>,
     pub mode: Mode,
@@ -101,6 +102,7 @@ impl SkillsDialog {
     pub fn new(catalog: Option<Catalog>, states: Vec<SkillState>) -> Self {
         Self {
             catalog,
+            unbound: None,
             initial: states.clone(),
             current: states,
             mode: Mode::List,
@@ -523,6 +525,39 @@ pub fn parse_values(raw: &str) -> Result<Vec<String>, &'static str> {
         }
     }
     Ok(values)
+}
+
+pub fn bound(state: &mut super::UiState, outcome: Result<String, String>) -> Vec<super::Effect> {
+    match outcome {
+        Ok(json) => {
+            state.skills_unbound = None;
+            adopt_bound(state, &json);
+            let request = states_request(&state.info.cwd, &[], &bound_names(state));
+            vec![
+                super::reports::ask(
+                    super::reports::Purpose::SkillsRebound,
+                    crate::kernel::Slot::SkillOverrides,
+                    request,
+                ),
+                super::Effect::Redraw,
+            ]
+        }
+        Err(why) => {
+            crate::term::console_log::record(|| {
+                format!("the skills could not be bound to the session: {why}")
+            });
+            state.skills_unbound = Some(why);
+            Vec::new()
+        }
+    }
+}
+
+pub fn unbound_notice(why: &str) -> String {
+    let why = super::sessions::shown(why);
+    format!(
+        "Skills do not work in this session: {}.",
+        why.trim_end_matches('.')
+    )
 }
 
 pub fn adopt_bound(state: &mut super::UiState, json: &str) {
