@@ -845,7 +845,7 @@ metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
 metacodes-core.agent_session.RestoredSessionState.take_conversation: bool = false
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
-metacodes-core.agent_session.RestoredSessionState.ReadError: const = <681 bytes, sha256 a44e42eebcaa>
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = <700 bytes, sha256 b7422e2022b2>
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
@@ -4891,6 +4891,7 @@ metacodes-core.transcript.Writer.initWithLock: fn initWithLock( allocator: std.m
 metacodes-core.transcript.Writer.openExisting: fn openExisting( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, ) !Writer
 metacodes-core.transcript.Writer.openExistingAcquiring: fn openExistingAcquiring( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, lock_options: session_lock.AcquireOptions, ) !Writer
 metacodes-core.transcript.Writer.setWriterProduct: fn setWriterProduct(self: *Writer, product: []const u8) void
+metacodes-core.transcript.Writer.setModel: fn setModel(self: *Writer, model: []const u8) void
 metacodes-core.transcript.Writer.openExistingWithLock: fn openExistingWithLock( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, held_lock: session_lock.SessionLock, ) Writer
 metacodes-core.transcript.Writer.follow: fn follow(self: *Writer, saved: SavedVersion) void
 metacodes-core.transcript.Writer.notePhase: fn notePhase(self: *const Writer, phase: session_lock.Phase) void
@@ -5286,6 +5287,21 @@ metacodes-core.session_migrate.UNMOVED_BUDGET_MS: const u64 = if (builtin.is_tes
 metacodes-core.session_migrate.unmovedSessions: fn unmovedSessions(legacy_state_root: []const u8, sessions_root: []const u8, budget_ms: u64) Unmoved
 metacodes-core.session_migrate.migrate: fn migrate( allocator: std.mem.Allocator, source_state_dir: []const u8, target_sessions_root: []const u8, options: MigrateOptions, ) error{OutOfMemory}!MigrateReport
 metacodes-core.session_migrate.migrateSingleSession: fn migrateSingleSession( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, ) SingleMigrateError!SingleMigrateResult
+metacodes-core.session_migrate.moving_elsewhere: const = "saved sessions are being moved to the shared directory; try again in a moment"
+metacodes-core.session_migrate.ResumeWait: struct
+metacodes-core.session_migrate.ResumeWait.limit_ms: i64 = LIMIT_MS
+metacodes-core.session_migrate.ResumeWait.waiting: ?*const fn () void = null
+metacodes-core.session_migrate.ResumeWait.LIMIT_MS: const i64 = 10_000
+metacodes-core.session_migrate.ResumeWait.HOST_LIMIT_MS: const i64 = 2_000
+metacodes-core.session_migrate.resume_testing: const = if (builtin.is_test) struct { pub var limit_ms: ?i64 = null; pub var before_retry: ?*const fn () void = null; pub var once_it_stays: ?*const fn () void = null; } else struct {}
+metacodes-core.session_migrate.ResumePlace: union(enum)
+metacodes-core.session_migrate.ResumePlace.shared
+metacodes-core.session_migrate.ResumePlace.stays: SingleMigrateError
+metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, wait: ResumeWait, ) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, OutOfMemory }!ResumePlace
+metacodes-core.session_migrate.LeftInPlace: struct
+metacodes-core.session_migrate.LeftInPlace.sessions_root: []const u8
+metacodes-core.session_migrate.LeftInPlace.shared_dir: []const u8
+metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void
 metacodes-core.session_migrate.MutationRoots: struct
 metacodes-core.session_migrate.MutationRoots.sessions_root: []const u8
 metacodes-core.session_migrate.MutationRoots.legacy_root: ?[]const u8 = null
