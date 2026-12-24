@@ -418,18 +418,14 @@ fn quit(s: &mut Session) {
 }
 
 fn stop_the_reply_and_quit(s: &mut Session) {
+    s.wait_for("the reply runs", |s| s.status().contains("generating"));
+    s.send(if cfg!(windows) { b"\x1b" } else { CTRL_C });
+    s.wait_for("the run ended", |s| s.status().contains("input"));
     if cfg!(windows) {
-        s.send(b"\x1b");
-        s.wait_for("the run ended", |s| s.status().contains("input"));
         return quit(s);
     }
     s.send(CTRL_C);
-    s.settle(Duration::from_millis(100));
     s.send(CTRL_C);
-    s.settle(Duration::from_millis(100));
-    if s.is_running() {
-        s.send(CTRL_C);
-    }
     assert_eq!(s.wait_exit(), 0, "{}", s.dump());
 }
 
@@ -998,7 +994,7 @@ fn a_new_session_can_be_handed_over_from_its_first_turn_on() {
         a.wait_for("the run ended", |s| s.status().contains("input"));
         known.push(fresh);
         say(&mut a, "/clear");
-        a.settle(Duration::from_millis(300));
+        a.wait_for("a new session", |s| !has(s, answer) && has(s, PLACEHOLDER));
     }
 }
 
