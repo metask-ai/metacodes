@@ -63,7 +63,7 @@
 - **The Rust TUI's permission dialog for an MCP tool names its server:** it
   shows `mcp__<server>__<tool>`, the name the model calls, instead of the bare
   tool name. AgentCore permission requests carry the server as
-  `tool.server` (ABI revision 36, [sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+  `tool.server` (ABI revision 39, [sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
 - **`metacodes-tui` sends a `/` line that names no command or Skill to the
   model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
   `/modle hello` used to stop at `Unknown command`. It now goes to the model

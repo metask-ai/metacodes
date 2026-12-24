@@ -26,6 +26,7 @@
   credential tool named in one part of a command counts for an interpreter
   in another part only when the interpreter reads its script from standard
   input (`echo '…' | sh`) or runs a script after that part wrote to a file
-  (`printf '…' > a.sh && bash a.sh`), so
-  `grep -rn find-generic-password docs | python3 fmt.py` runs with its
-  output.
+  (`printf '…' > a.sh && bash a.sh`). Any command that names a keychain
+  read (`find-generic-password`, `find-internet-password`, `dump-keychain`,
+  `secret-tool`, or `security` with one of those subcommands or `export`)
+  counts as a keychain read, or as a write when it also writes a file.

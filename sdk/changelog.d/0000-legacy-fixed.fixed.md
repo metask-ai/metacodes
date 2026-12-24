@@ -44,14 +44,15 @@
   so its searches go to that backend with the backend's model and key. A
   member of a lead without a backend still has none.
 
-- A Bash or Monitor call that reads a stored password no longer asks in full
-  access (`bypassPermissions`), and its output is hidden. The commands are
-  `security find-generic-password` and `find-internet-password` with `-w` or
-  `-g` (also combined, as in `-gw`), `security dump-keychain` without `-d`
-  is an attribute read that does not ask, `secret-tool lookup` and
-  `secret-tool search`, and on Windows `Get-StoredCredential`, the
-  CredentialManager module, `PasswordVault` `.RetrievePassword()` and
-  `.GetNetworkCredential().Password`, in the PowerShell and cmd dialects.
+- A Bash or Monitor call that reads a stored password runs without a prompt in
+  full access (`bypassPermissions`), asks in `default`, `acceptEdits` and `auto`,
+  is denied in `dontAsk`, and has its output hidden in every mode. The commands
+  include `security find-generic-password`, `find-internet-password` and
+  `dump-keychain` (including attribute lookups without `-w` or `-d`), macOS
+  `security -i` and `security -p`, `secret-tool`, and on Windows
+  `Get-StoredCredential`, the CredentialManager module, `PasswordVault`
+  `.RetrievePassword()` and `.GetNetworkCredential().Password`, in the PowerShell
+  and cmd dialects.
   A subcommand or argument taken from a variable, a backquote, `$'...'` or
   `$(...)`, or a password read in a heredoc script, counts as a read too.
   The output reaches no Host callback, transcript, span or tool-result
@@ -61,9 +62,9 @@
   after an approval. A hidden call reports no file change: no diff or path
   of a file it wrote, and the file-change contract says the report is
   incomplete, so a Host reads silence as unknown, not as no change; BashOutput and a background Monitor's end notice say the
-  same. Other attribute reads (`security list-keychains`, `show-keychain-info`,
-  `default-keychain`, `secret-tool store`, `clear`, `lock`, `cmdkey /list`)
-  are not hidden and not asked in full access.
+  same. Other attribute queries (`security list-keychains`, `show-keychain-info`,
+  `default-keychain`, `cmdkey /list`) are not hidden and do not ask in full
+  access.
 
 - A call that writes a stored password to a file, or exports a keychain,
   asks in every permission mode, including full access, and cannot be made

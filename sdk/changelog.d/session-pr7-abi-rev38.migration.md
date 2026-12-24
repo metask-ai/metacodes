@@ -1,12 +1,12 @@
-- Rebuild against the revision 39 headers or bindings. `reserved1` of
-  `SessionCreateConfigV1` and `SessionInitializeConfigV1` is now
-  `sync_gate_code`; zero keeps the earlier behaviour.
+- Rebuild against the revision 39 headers or bindings. `sync_gate_code` occupies
+  offset 84 of `SessionCreateConfigV1` and offset 44 (formerly `reserved1`) of
+  `SessionInitializeConfigV1`; zero keeps the earlier behaviour.
 - When `initialize` returns `CHECKPOINT_SUPERSEDED`, open the conversation with
-  `saved_session_id`. Checkpoints exported by revision 37 and earlier carry no
-  content id, so this is the normal way back for them once the conversation is
-  on disk.
+  `saved_session_id`. Checkpoints exported by prior releases (revision 35 and
+  earlier) carry no content id, so this is the normal way back for them once
+  the conversation is on disk.
 - Full-state checkpoints of saved sessions use compatibility marker 12.
-  Libraries of revision 37 and earlier refuse them as
+  Libraries from prior releases (revision 35 and earlier) refuse them as
   `CHECKPOINT_INCOMPATIBLE`; going back to an earlier library needs the
   conversation on disk.
 - Before you restore a checkpoint of a saved session that carries no content id
