@@ -409,6 +409,6 @@ test "serve says at its start that it does not use the sandbox the settings turn
         const run = try runCli(&case, cli, &.{"METACODES_NO_PROBE=1"}, &.{ "serve", taken_port, "--base-url", url, "--api-key", "sk-test", "--model", "test-model" });
         errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
         try testing.expect(run.exit_code != 0);
-        try testing.expectEqual(times, std.mem.count(u8, run.stderr, "Sandbox is on in your settings, but this interface does not use it"));
+        try testing.expectEqual(times, std.mem.count(u8, run.stderr, "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it, on macOS and Linux."));
     }
 }

@@ -20,7 +20,7 @@ pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";
 pub const SESSIONS_ROOT_ENV: &str = "METACODES_TUI_SESSIONS_ROOT";
 pub const SANDBOX_UNUSED_ENV: &str = "METACODES_TUI_SANDBOX_UNUSED";
-pub const SANDBOX_UNUSED: &str = "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it.";
+pub const SANDBOX_UNUSED: &str = "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it, on macOS and Linux.";
 
 pub fn normalize_recovered(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.to_string())

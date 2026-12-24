@@ -1013,7 +1013,7 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
         .iter()
         .any(|notice| notice == super::startup::SANDBOX_UNUSED)
     {
-        out.plain("  Sandbox:     on in your settings, not used here; only metacodes -p uses it");
+        out.plain("  Sandbox:     on in your settings, not used here; only metacodes -p uses it, on macOS and Linux");
     }
     out.plain(&format!(
         "  Skills:      {}",

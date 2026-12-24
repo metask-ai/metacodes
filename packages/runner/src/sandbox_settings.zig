@@ -4,7 +4,7 @@ const internal_path = @import("metacodes-internal").util.path;
 const paths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
 
-pub const not_used_here = "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it.";
+pub const not_used_here = "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it, on macOS and Linux.";
 
 pub const Places = struct {
     flag: ?[]const u8 = null,

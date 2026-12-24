@@ -955,7 +955,7 @@ fn status_says_that_a_sandbox_in_the_settings_is_not_used_here() {
         let status = d.state.transcript.cells().last().unwrap().text.clone();
         assert!(status.starts_with("Status\n"), "{status}");
         assert_eq!(
-            status.contains("\n  Sandbox:     on in your settings, not used here"),
+            status.contains("\n  Sandbox:     on in your settings, not used here; only metacodes -p uses it, on macOS and Linux"),
             on,
             "{status}"
         );
