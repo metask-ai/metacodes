@@ -6,6 +6,7 @@
 //! 2024-11-05, which a server may select from the 2025-11-25 request.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const canonical = @import("canonical.zig");
 const wire = @import("wire.zig");
 
@@ -370,8 +371,10 @@ fn parseExecutionMode(
 }
 
 fn stringify(allocator: std.mem.Allocator, value: anytype) canonical.Error![]u8 {
-    return std.json.Stringify.valueAlloc(allocator, value, .{}) catch
-        return error.OutOfMemory;
+    return json_depth.writeAlloc(allocator, value, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.ResourceLimit,
+    };
 }
 
 fn mapCanonical(err: canonical.Error, phase: canonical.Phase) canonical.Diagnostic {

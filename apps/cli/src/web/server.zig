@@ -48,6 +48,7 @@
 //! only access control and takes no token.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const time = @import("metacodes-base").util.time;
 const journal_mod = @import("metacodes-base").util.event_journal;
 const backend_mod = @import("backend.zig");
@@ -922,7 +923,7 @@ pub fn parseCreateRequest(body: []const u8) CreateParse {
     if (std.mem.trim(u8, body, " \t\r\n").len == 0) return .{ .ok = .{ .fresh = null } };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch
+    const value = json_depth.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch
         return .{ .invalid = "body is not JSON" };
     if (value != .object) return .{ .invalid = "body must be a JSON object" };
     var id: ?SessionId = null;
@@ -1058,7 +1059,7 @@ fn dupeTrimmedOrNull(allocator: std.mem.Allocator, s: []const u8) ?[]u8 {
 pub fn extractStringKey(allocator: std.mem.Allocator, body: []const u8, key: []const u8) ?[]u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch return null;
+    const v = json_depth.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch return null;
     if (v != .object) return null;
     const f = v.object.get(key) orelse return null;
     if (f != .string) return null;
@@ -1069,7 +1070,7 @@ pub fn extractStringKey(allocator: std.mem.Allocator, body: []const u8, key: []c
 pub fn extractRespondId(body: []const u8) ?u64 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch return null;
+    const v = json_depth.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{}) catch return null;
     if (v != .object) return null;
     const id_v = v.object.get("id") orelse return null;
     return switch (id_v) {
@@ -1198,6 +1199,14 @@ test "#254 parseCreateRequest: empty is fresh; a valid id, resume with an id; ev
             return err;
         };
     }
+}
+
+test "a create, command or respond body nested 300 levels deep is refused like a malformed one" {
+    const deep = try json_depth.nested(testing.allocator, "{\"session_id\":null,\"cmd\":\"/help\",\"id\":1,\"x\":", 300, "}");
+    defer testing.allocator.free(deep);
+    try testing.expect(parseCreateRequest(deep) == .invalid);
+    try testing.expect(extractStringKey(testing.allocator, deep, "cmd") == null);
+    try testing.expect(extractRespondId(deep) == null);
 }
 
 test "originAllowed: 同源放行 / 无 Origin 放行(CLI)/ 跨域拒绝(CSRF)" {
@@ -1400,6 +1409,17 @@ test "loopback: /message 入队(不回显), /state 快照, 404" {
         defer testing.allocator.free(resp);
         try testing.expect(std.mem.indexOf(u8, resp, "400 Bad Request") != null);
         try testing.expect(std.mem.indexOf(u8, resp, "invalid permission_mode") != null);
+    }
+    try testing.expectEqual(@as(usize, 0), inbox.len());
+    {
+        const deep = try json_depth.nested(testing.allocator, "{\"text\":\"x\",\"model\":", 300, "}");
+        defer testing.allocator.free(deep);
+        const req = try std.fmt.allocPrint(testing.allocator, "POST /message HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ deep.len, deep });
+        defer testing.allocator.free(req);
+        const resp = try httpRoundtrip(testing.allocator, srv.port, req);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.indexOf(u8, resp, "400 Bad Request") != null);
+        try testing.expect(std.mem.indexOf(u8, resp, "too deeply") != null);
     }
     try testing.expectEqual(@as(usize, 0), inbox.len());
 

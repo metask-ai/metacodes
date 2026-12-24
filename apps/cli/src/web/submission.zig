@@ -20,6 +20,7 @@
 //! TUI has no per-message configuration.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const sync = @import("platform").sync;
 const PermissionMode = @import("agentcore-sdk").types.PermissionMode;
 
@@ -57,6 +58,7 @@ pub const ParseError = error{
     InvalidPermissionMode,
     /// `idempotency_key` is present and not null: this host cannot honor it.
     UnsupportedIdempotencyKey,
+    NestedTooDeep,
     OutOfMemory,
 };
 
@@ -67,6 +69,7 @@ pub fn reason(err: ParseError) []const u8 {
         error.InvalidModel => "invalid model: expected a non-empty string",
         error.InvalidPermissionMode => "invalid permission_mode (default, acceptEdits, auto, dontAsk, bypassPermissions)",
         error.UnsupportedIdempotencyKey => "idempotency_key not supported: this host does not de-duplicate messages",
+        error.NestedTooDeep => "body nests arrays and objects too deeply",
         error.OutOfMemory => "out of memory",
     };
 }
@@ -76,8 +79,9 @@ pub fn reason(err: ParseError) []const u8 {
 /// object — is the text itself, as it was before messages carried
 /// configuration.
 pub fn parseHttpBody(arena: std.mem.Allocator, body: []const u8) ParseError!Request {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+    const value = json_depth.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.JsonNestingTooDeep => return error.NestedTooDeep,
         else => return .{ .text = try trimmedText(body) },
     };
     if (value != .object) return .{ .text = try trimmedText(body) };
@@ -212,6 +216,13 @@ test "parseHttpBody: JSON text (escapes decoded), plain text, empty refused" {
     try testing.expectError(error.EmptyText, parseForTest(&arena, "{\"nottext\":1}"));
     try testing.expectError(error.EmptyText, parseForTest(&arena, "{\"text\":5}"));
     try testing.expectError(error.EmptyText, parseForTest(&arena, "{\"text\":\"  \"}"));
+}
+
+test "parseHttpBody: a JSON body nested 300 levels deep is refused, not queued as text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const deep = try json_depth.nested(arena.allocator(), "{\"text\":\"hi\",\"x\":", 300, "}");
+    try testing.expectError(error.NestedTooDeep, parseForTest(&arena, deep));
 }
 
 test "parseHttpBody: omitted or null configuration keeps what is in force" {

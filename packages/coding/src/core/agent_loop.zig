@@ -56,6 +56,7 @@ const learning_turn_mod = @import("learning_turn.zig");
 const lesson_mod = @import("../kg/lesson.zig");
 const util_time = @import("metacodes-base").util.time;
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 const log = @import("metacodes-base").util.log;
 const output_semantics = @import("metacodes-guard").core.output_semantics;
 const telemetry = @import("metacodes-telemetry").telemetry;
@@ -1463,6 +1464,12 @@ fn admitToolArgs(
             "InvalidArgumentsJson",
             "the arguments are not one well-formed JSON object; send the call again with a JSON object of the tool's parameters",
             .{},
+            allocator,
+        ),
+        error.ArgumentsTooDeep => try tool_error.errorToJson(
+            "ArgumentsTooDeep",
+            "the arguments nest arrays and objects more than {d} levels deep; send the call again with a flatter JSON object",
+            .{json_depth.max_depth},
             allocator,
         ),
     } };

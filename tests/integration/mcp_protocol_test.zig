@@ -240,3 +240,54 @@ test "L2 MCP config: env, env_vars, the allowlist, cwd and enabled_tools reach t
     try std.testing.expect(registry.find("mcp__probe__env") != null);
     try std.testing.expect(registry.find("mcp__probe__echo") == null);
 }
+
+fn connectDeep(a: std.mem.Allocator, flags: []const [*:0]const u8) !cc.mcp_client.McpClient {
+    var argv: [6]?[*:0]const u8 = .{null} ** 6;
+    argv[0] = "tests/_harness/mock_mcp_deep_server.py";
+    for (flags, 1..) |flag, index| argv[index] = flag;
+    return cc.mcp_client.McpClient.connectWith(a, .{
+        .spawn = .{ .argv = argv[0 .. flags.len + 2] },
+        .startup_timeout_ms = 10_000,
+    });
+}
+
+test "MCP stdio: a tool list or a tool result nested 300 levels deep is an error, and the client keeps answering" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
+    {
+        var client = try connectDeep(a, &.{ "--list-depth", "300" });
+        defer client.close();
+        if (client.listTools()) |tools| {
+            a.free(tools);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+    var client = try connectDeep(a, &.{ "--call-depth", "300" });
+    defer client.close();
+    const tools = try client.listTools();
+    defer a.free(tools);
+    try expectTool(tools, "deep");
+    if (client.callTool("deep", "{}")) |out| {
+        a.free(out);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    const echoed = try client.callTool("echo", "{\"message\":\"still here\"}");
+    defer a.free(echoed);
+    try std.testing.expect(std.mem.indexOf(u8, echoed, "still here") != null);
+}
+
+test "MCP stdio: a tool list and a tool result 200 levels deep fit the product limit and are written back whole" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
+    var client = try connectDeep(a, &.{ "--list-depth", "200", "--call-depth", "200" });
+    defer client.close();
+    const tools = try client.listTools();
+    defer a.free(tools);
+    try expectTool(tools, "echo");
+    try std.testing.expect(std.mem.indexOf(u8, tools, "[" ** 200 ++ "]" ** 200) != null);
+    const out = try client.callTool("deep", "{}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[" ** 200 ++ "]" ** 200) != null);
+}

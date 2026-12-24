@@ -23,6 +23,7 @@
 //! URL exists and long before any network I/O.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const ids = @import("ids.zig");
 const offer = @import("offer.zig");
 const controls_mod = @import("controls.zig");
@@ -125,7 +126,7 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) DefinitionError!Def
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), trimmed, .{}) catch
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch.allocator(), trimmed, .{}) catch
         return error.InvalidDocument;
     if (root != .object) return error.InvalidDocument;
 
@@ -820,7 +821,7 @@ pub fn patchEntry(allocator: std.mem.Allocator, existing: []const u8, patch: Pat
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, existing, .{}) catch |err| switch (err) {
+    var root = json_depth.parseFromSliceLeaky(std.json.Value, arena, existing, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidDocument,
     };
@@ -850,7 +851,10 @@ pub fn patchEntry(allocator: std.mem.Allocator, existing: []const u8, patch: Pat
         }
         try object.put(arena, "models", .{ .array = list });
     }
-    return std.json.Stringify.valueAlloc(allocator, root, .{}) catch error.OutOfMemory;
+    return json_depth.writeAlloc(allocator, root, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.InvalidDocument,
+    };
 }
 
 /// The model object `models` already holds for `request_model_id`.

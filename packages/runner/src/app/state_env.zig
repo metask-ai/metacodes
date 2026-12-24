@@ -58,6 +58,7 @@
 //!   base64 line of a pasted key can end in `=` and look like `NAME=`.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const startup_view = @import("metacodes-base").app.startup_view;
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
@@ -295,7 +296,7 @@ pub fn allowlistFrom(
         }
     };
     if (config_text) |text| catalogs: {
-        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch break :catalogs;
+        const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch break :catalogs;
         if (root != .object) break :catalogs;
         const section = root.object.get("provider_catalogs") orelse break :catalogs;
         if (section != .object) break :catalogs;

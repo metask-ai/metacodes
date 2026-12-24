@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const catalog_mod = @import("catalog.zig");
@@ -169,7 +170,7 @@ fn invalidProvider(failure: *Failure, kind: RefusalKind, fields: []const Field) 
 }
 
 pub fn parse(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
-    return std.json.parseFromSliceLeaky(T, arena, if (bytes.len == 0) "{}" else bytes, .{}) catch |err| switch (err) {
+    return json_depth.parseFromSliceLeaky(T, arena, if (bytes.len == 0) "{}" else bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         else => auth.refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json is not a valid request object for this call"),
     };
@@ -1051,4 +1052,20 @@ fn writeProbeResult(out: *Writer, target: Target, result: model_probe.Probe) !vo
     try out.raw("],\"dropped\":");
     try out.number(dropped);
     try out.raw("}");
+}
+
+test "a Host request nested 300 levels deep is an invalid argument, not a crash" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"entry\":", 300, "}");
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, parse(struct { entry: ?std.json.Value = null }, arena, deep, &failure));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
+    failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, auth.parseRequest(struct { entry: ?std.json.Value = null }, arena, deep, &failure));
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
+    const fits = try json_depth.nested(arena, "{\"entry\":", json_depth.max_depth - 1, "}");
+    const parsed = try parse(struct { entry: ?std.json.Value = null }, arena, fits, &failure);
+    try std.testing.expect(parsed.entry.? == .array);
 }

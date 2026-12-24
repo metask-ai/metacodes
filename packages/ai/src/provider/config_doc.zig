@@ -21,6 +21,7 @@
 //! nothing else, which is what makes redacted export/import safe by default.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const ids = @import("ids.zig");
 const controls_mod = @import("controls.zig");
 const selection_mod = @import("selection.zig");
@@ -796,7 +797,7 @@ fn parseInto(document: *Document, allocator: std.mem.Allocator, text: []const u8
     defer arena.deinit();
     const scratch = arena.allocator();
 
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch
         return error.InvalidDocument;
     if (root != .object) return error.InvalidDocument;
 
@@ -870,7 +871,7 @@ fn parsePresets(document: *Document, allocator: std.mem.Allocator, value: std.js
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidPreset,
         };
-        const raw = try std.json.Stringify.valueAlloc(allocator, pair.value_ptr.*, .{});
+        const raw = try json_depth.writeAlloc(allocator, pair.value_ptr.*, .{});
         errdefer allocator.free(raw);
         try document.presets.append(allocator, .{ .name = name, .selection = selection, .raw = raw });
     }
@@ -904,7 +905,7 @@ fn parseGlobalDefault(value: std.json.Value) DocumentError!?bool {
 pub fn globalDefaultIn(allocator: std.mem.Allocator, text: []const u8) ?bool {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{}) catch return null;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{}) catch return null;
     if (root != .object) return null;
     const value = root.object.get("global_default") orelse return null;
     return switch (value) {
@@ -1328,6 +1329,13 @@ test "an alias that cannot resolve is rejected at parse time" {
     try std.testing.expectError(error.InvalidDocument, parse(a,
         \\{"schema_version":1,"aliases":{"work":{"policy":"floating"}}}
     ));
+}
+
+test "a control-plane document nested 300 levels deep is an invalid document" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"schema_version\":1,\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidDocument, parse(a, deep));
 }
 
 test "a full runtime selection round-trips including its route policy" {

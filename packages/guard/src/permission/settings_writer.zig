@@ -14,6 +14,7 @@
 //! 容错:文件不存在 → 创建 + 完整 JSON;parse 失败 → log + 不写(避免覆盖损坏的 settings)。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const util_json = @import("metacodes-base").util.json;
 const util_fs = @import("metacodes-base").util.fs;
@@ -39,7 +40,7 @@ pub fn addAllowRule(
     defer if (old) |o| alloc.free(o);
 
     if (old) |content| {
-        if (std.json.parseFromSlice(std.json.Value, alloc, content, .{})) |*parsed_v| {
+        if (json_depth.parseFromSlice(std.json.Value, alloc, content, .{})) |*parsed_v| {
             var parsed = parsed_v.*;
             defer parsed.deinit();
             if (parsed.value == .object) {
@@ -349,6 +350,32 @@ test "addAllowRule: 端到端创建文件" {
     const content = try readFile(testing.allocator, written_path);
     defer testing.allocator.free(content);
     try testing.expect(std.mem.indexOf(u8, content, "\"Bash\"") != null);
+}
+
+test "addAllowRule: a settings file nested 300 levels deep is refused and left as it was" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var home_buf: [512]u8 = undefined;
+    const home = @import("metacodes-base").tools.test_tmp.path(&home_buf, "cczig_psave_deep");
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/.claude", .{home});
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrintZ(&file_buf, "{s}/.claude/settings.json", .{home});
+    _ = pfs.mkdir(home.ptr, 0o755);
+    _ = pfs.mkdir(dir.ptr, 0o755);
+    defer {
+        pfs.unlinkPath(file.ptr) catch {};
+        _ = pfs.rmdir(dir.ptr);
+        _ = pfs.rmdir(home.ptr);
+    }
+    const deep = try json_depth.nested(testing.allocator, "{\"x\":", 300, "}");
+    defer testing.allocator.free(deep);
+    try util_fs.writeAtomicMode(testing.allocator, file, deep, 0o644);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectError(error.MalformedSettings, addAllowRule(testing.allocator, null, home, "Bash", &path_buf));
+    const content = try readFile(testing.allocator, file);
+    defer testing.allocator.free(content);
+    try testing.expectEqualStrings(deep, content);
 }
 
 test "addAllowRule: a link a repository planted at the local settings file is replaced, not written through" {

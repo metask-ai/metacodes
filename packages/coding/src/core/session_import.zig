@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const msg_mod = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const session_id = @import("metacodes-kernel").session_id;
@@ -184,11 +185,12 @@ fn flag(v: Value, key: []const u8) bool {
 
 fn objectJson(scratch: std.mem.Allocator, input: ?Value) error{OutOfMemory}![]const u8 {
     const v = input orelse return "{}";
+    if (json_depth.valueExceeds(v, json_depth.max_depth)) return "{}";
     switch (v) {
         .object => return stringify(scratch, v),
         .null => return "{}",
         .string => |s| {
-            const parsed = std.json.parseFromSliceLeaky(Value, scratch, s, .{}) catch null;
+            const parsed = json_depth.parseFromSliceLeaky(Value, scratch, s, .{}) catch null;
             if (parsed) |p| if (p == .object) return s;
         },
         else => {},
@@ -199,8 +201,9 @@ fn objectJson(scratch: std.mem.Allocator, input: ?Value) error{OutOfMemory}![]co
 }
 
 fn stringify(scratch: std.mem.Allocator, v: Value) error{OutOfMemory}![]const u8 {
-    return std.json.Stringify.valueAlloc(scratch, v, .{}) catch |err| switch (err) {
+    return json_depth.writeAlloc(scratch, v, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.JsonNestingTooDeep => "{}",
     };
 }
 
@@ -222,6 +225,7 @@ fn flattenText(scratch: std.mem.Allocator, v: ?Value) error{OutOfMemory}![]const
             return out.items;
         },
         .object => {
+            if (json_depth.valueExceeds(value, json_depth.max_depth)) return "";
             if (str(value, "text")) |t| return t;
             if (field(value, "content")) |c| return flattenText(scratch, c);
             return stringify(scratch, value);
@@ -672,6 +676,45 @@ test "claude code: split assistant records merge, meta and sidechain records and
     try testing.expectEqualStrings("{\"command\":\"ls\"}", messages[1].blocks[0].tool_use.input);
     try testing.expectEqualStrings("a.txt", messages[2].blocks[0].tool_result.content);
     try testing.expectEqualStrings("image/png", messages[4].blocks[0].image.media_type);
+}
+
+test "claude code and codex: values nested 300 levels deep import as an empty object or empty text" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "", 300, "");
+    const claude = try std.mem.concat(arena, u8, &.{
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"go\"}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{\"x\":",
+        deep,
+        "}}]}}\n",
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":{\"content\":",
+        deep,
+        "},\"is_error\":false}]}}\n",
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
+    });
+    const messages = try parse(a, .claude_code, claude);
+    defer freeMessages(messages);
+    try expectShape(messages, &.{ "user:text", "assistant:tool_use", "user:tool_result", "assistant:text" });
+    try testing.expectEqualStrings("{}", messages[1].blocks[0].tool_use.input);
+    try testing.expectEqualStrings("", messages[2].blocks[0].tool_result.content);
+
+    const escaped = try std.json.Stringify.valueAlloc(arena, try std.mem.concat(arena, u8, &.{ "{\"x\":", deep, "}" }), .{});
+    const codex = try std.mem.concat(arena, u8, &.{
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"go\"}]}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":",
+        escaped,
+        ",\"call_id\":\"call_1\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"ok\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}}\n",
+    });
+    const codex_messages = try parse(a, .codex, codex);
+    defer freeMessages(codex_messages);
+    try expectShape(codex_messages, &.{ "user:text", "assistant:tool_use", "user:tool_result", "assistant:text" });
+    const wrapped = try std.json.parseFromSlice(std.json.Value, a, codex_messages[1].blocks[0].tool_use.input, .{});
+    defer wrapped.deinit();
+    try testing.expect(wrapped.value.object.get("input").? == .string);
 }
 
 test "codex: injected context, developer messages and reasoning are dropped; calls pair with outputs" {
