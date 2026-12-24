@@ -1,8 +1,8 @@
 const std = @import("std");
 const cc = @import("test_core");
-const Bench = @import("../helpers/sandbox_bench.zig").Bench;
-const Repo = @import("../helpers/sandbox_bench.zig").Repo;
-const Host = @import("../helpers/sandbox_bench.zig").WorktreeHost;
+const Bench = @import("sandbox_bench.zig").Bench;
+const Repo = @import("sandbox_bench.zig").Repo;
+const Host = @import("sandbox_bench.zig").WorktreeHost;
 
 const controller_git = cc.controller_git;
 const git_confinement = cc.sandbox_git_confinement;

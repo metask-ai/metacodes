@@ -121,7 +121,7 @@ TLS 连接转到后端端口,请求照样由 `MockServer` 记录。后端关连�
 `http_connection.managerClient` 的证书钉扎路径。
 
 只有环境确实缺 python3 或 openssl 时才 skip;前端启动后出任何错都是失败。CI 的 Linux 和
-macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。沙箱测试(`tests/helpers/sandbox_bench.zig`)
+macOS 套件设 `METACODES_TEST_REQUIRE_TLS=1`,缺工具也算失败。沙箱测试(`tests/component/sandbox_bench.zig`)
 同理:Linux 上没有可用的 bubblewrap 时跳过,设了 `METACODES_TEST_REQUIRE_SANDBOX=1`(CI 装好
 bubblewrap 后就设)则算失败;macOS 上没有 `sandbox-exec` 一律算失败。Windows 一律 skip
 (`tls_front.zig` 的 `WINDOWS_SKIP_REASON`):被测的 TLS 客户端是各平台同一份

@@ -6611,6 +6611,9 @@ pub const App = struct {
                 // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
                 app.permission_ctx.sandbox = app.sandboxPtr();
                 @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});
+                const sandbox_exec = @import("metacodes-internal").sandbox.exec;
+                if (sandbox_exec.presence(app.sandboxPtr()) == .unavailable)
+                    @import("metacodes-internal").util.log.warn("sandbox", "{s}: {s}", .{ path, if (sandbox_exec.runsWithoutSandbox(app.sandboxPtr())) sandbox_exec.missingSandboxNotice() else sandbox_exec.refusedRunNotice() });
                 return;
             }
             sb.deinit();

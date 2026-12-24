@@ -1,8 +1,8 @@
 const std = @import("std");
 const cc = @import("test_core");
-const Bench = @import("../helpers/sandbox_bench.zig").Bench;
-const Repo = @import("../helpers/sandbox_bench.zig").Repo;
-const WorktreeHost = @import("../helpers/sandbox_bench.zig").WorktreeHost;
+const Bench = @import("sandbox_bench.zig").Bench;
+const Repo = @import("sandbox_bench.zig").Repo;
+const WorktreeHost = @import("sandbox_bench.zig").WorktreeHost;
 
 const io = std.testing.io;
 const WORDS = "quiet-harbor-words";

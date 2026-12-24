@@ -2,7 +2,7 @@ const std = @import("std");
 const cc = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
-const Bench = @import("../helpers/sandbox_bench.zig").Bench;
+const Bench = @import("sandbox_bench.zig").Bench;
 
 const io = std.testing.io;
 

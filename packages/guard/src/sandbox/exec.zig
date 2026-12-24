@@ -132,7 +132,7 @@ fn mayRunBare(sb: *const config_mod.SandboxSettings) bool {
 pub fn missingSandboxNotice() []const u8 {
     return reasonFor(
         "WARNING: commands in this run are NOT sandboxed, and the file tools are refused. Your settings turn the sandbox on, but ",
-        " To refuse commands instead, set sandbox.failIfUnavailable to true in ~/.claude/settings.json.",
+        " To refuse commands instead, set sandbox.failIfUnavailable to true in the settings file that turns it on.",
     );
 }
 
