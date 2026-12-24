@@ -4929,7 +4929,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 38), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 39), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -5613,6 +5613,35 @@ test "L2 sandbox admission is eager while unrestricted skips the probe" {
     } else {
         try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, status);
         try std.testing.expect(sandboxed == null);
+    }
+}
+
+test "L2 public shell admission says why bubblewrap makes no sandbox and what to do" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const paths = @import("platform").paths;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const saved: ?[:0]const u8 = if (paths.bwrapEnv()) |value| try fixture.arena().dupeZ(u8, value) else null;
+    defer if (saved) |value| paths.setEnv("METACODES_BWRAP", value.ptr) else paths.unsetEnv("METACODES_BWRAP");
+    for ([_][2][:0]const u8{
+        .{ "/nonexistent/bwrap", "bubblewrap is not installed" },
+        .{ "/bin/false", "bubblewrap is installed and cannot create a sandbox" },
+    }) |case| {
+        paths.setEnv("METACODES_BWRAP", case[0].ptr);
+        var host = initializationHost("http://127.0.0.1:9", fixture.settings.root);
+        host.shell_policy_code = wire.SHELL_SANDBOXED;
+        var config = sessionCreateConfig(&host, "test-model");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diagnostic));
+        try std.testing.expect(session == null);
+        const said = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+        errdefer std.debug.print("{s}\n", .{said});
+        for ([_][]const u8{ "CanaryFailed", case[1] }) |part| try std.testing.expect(std.mem.indexOf(u8, said, part) != null);
     }
 }
 

@@ -49,14 +49,14 @@ test('a permission request exposes its optional reason, absent for other request
   assert.equal(plain.reason, undefined);
 });
 
-test('permission mode names map to their Revision 38 codes', () => {
+test('permission mode names map to their wire codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 38);
+  assert.equal(metacodes.ABI_REVISION, 39);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -1514,7 +1514,7 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
     `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
     '(async () => {',
-    "  assert.equal(metacodes.ABI_REVISION, 38);",
+    "  assert.equal(metacodes.ABI_REVISION, 39);",
     "  const provider = await startMockProvider([['text', 'hello rev 37']]);",
     '  const events = [];',
     '  try {',

@@ -21,6 +21,7 @@ const response_candidate = @import("response_candidate.zig");
 const json_mod = @import("metacodes-ai").json;
 const tools_mod = @import("../tools.zig");
 const write_target = @import("../sandbox/filesystem.zig");
+const git_confinement = @import("../sandbox/git_confinement.zig");
 const tools_common = @import("metacodes-guard").tools.common;
 const permission_mod = @import("metacodes-guard").permission_root;
 const message_repair_mod = @import("message_repair.zig");
@@ -597,6 +598,7 @@ pub const Options = struct {
     disable_shell_execution: bool = false,
     /// Sandbox 配置(Bash 工具用):非 null 且 enabled 时包平台沙箱(sandbox-exec / bwrap)。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
+    hidden_watch: ?*const git_confinement.Watch = null,
     /// cwd 绝对路径 + HOME(sandbox profile 用)。
     cwd_abs: []const u8 = "",
     /// 相对工具路径是否以 cwd_abs 为基准解析。默认 false 保持 CLI 既有输出/路径语义；
@@ -2298,6 +2300,10 @@ noinline fn recordLearningTurn(opts: *const Options, state: *const learning_turn
     }
 }
 
+fn gitConfinement(opts: *const Options) git_confinement.GitConfinement {
+    return .{ .sandbox = opts.sandbox, .home_dir = opts.home_dir, .watch = opts.hidden_watch };
+}
+
 noinline fn recordTestIntegrity(
     opts: *const Options,
     integrity: test_integrity_mod.Options,
@@ -2323,6 +2329,7 @@ noinline fn recordTestIntegrity(
                 .kept_cited => .kept_cited,
                 .kept_silent => .kept_silent,
                 .observed => .observed,
+                .unchecked => .unchecked,
             },
             .files_weakened = state.weakenedNow(),
             .files_weakened_peak = state.peak,
@@ -2439,6 +2446,7 @@ fn verifierDeps(
         .state_root = opts.state_root,
         .home_dir = opts.home_dir,
         .sandbox = opts.sandbox,
+        .hidden_watch = opts.hidden_watch,
         .model_tiers = opts.model_tiers,
         .artifact_root = opts.artifact_root,
     };
@@ -2457,7 +2465,7 @@ fn verifierSpawn(
 ) !isolated_verifier_mod.VerifyResult {
     if (!gate.budgetAllowsSpawn()) return isolated_verifier_mod.unavailableResult(allocator, .run_budget);
     if (gate.snapshot == null) {
-        gate.snapshot = @import("../agents/isolation.zig").Snapshot.create(allocator, deps.state_root, root, gate.base_head, deps.abort) catch |err| {
+        gate.snapshot = @import("../agents/isolation.zig").Snapshot.create(allocator, deps.state_root, root, gate.base_head, deps.gitConfinement(), deps.abort) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             log.warn("verifier", "snapshot unavailable: {s}", .{@errorName(err)});
             return isolated_verifier_mod.unavailableResult(allocator, .snapshot_failed);
@@ -2700,10 +2708,18 @@ fn runCounted(
     // Test-integrity sensor (TestIntegrity.lean): the suite as it was when the
     // run started. The check gate reads it too, to taint a pass over weakened
     // tests; only an armed obligation messages, records and reports.
+    var hidden_watch: git_confinement.Watch = .{ .gpa = allocator };
+    defer hidden_watch.deinit();
+    if (opts.hidden_watch == null and (opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
+        if (opts.sandbox) |sandbox| if (sandbox.enabled) {
+            hidden_watch = try .takeIn(allocator, opts.cwd_abs, sandbox.deny_read);
+        };
+        opts.hidden_watch = &hidden_watch;
+    }
     var test_integrity_state = test_integrity_mod.State{};
     defer test_integrity_state.deinit(allocator);
     if ((opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
-        try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, opts.abort);
+        try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, gitConfinement(&opts), opts.abort);
     }
     // A run that ended without a scan after its last tool (turn cap, abort,
     // error) is scanned once more there, so the report shows the end state.
@@ -2720,7 +2736,7 @@ fn runCounted(
     var verifier_borrowed_turns: u32 = 0;
     if (verifier_armed) {
         verifier_gate.task_statement = try allocator.dupe(u8, latestUserText(conversation));
-        verifier_gate.base_head = @import("../agents/isolation.zig").headOf(allocator, opts.cwd_abs, opts.abort);
+        verifier_gate.base_head = @import("../agents/isolation.zig").headOf(gitConfinement(&opts), allocator, opts.cwd_abs, opts.abort);
     }
     // 元规则①:全部 host 注入共享一个计量器——各门自证有界不蕴含合成
     // 有界(Lean HostInjectionMeter.consumed_never_exceeds_cap 对任意门
@@ -5099,7 +5115,7 @@ const TurnDriver = struct {
                 // Where the work is now: a Run may have moved into a worktree.
                 const root = if (opts.host_services) |hs| hs.workingRoot() orelse opts.cwd_abs else opts.cwd_abs;
                 const cwd: ?[]const u8 = if (root.len > 0) root else null;
-                var outcome = check_gate_mod.runCheck(allocator, gate, cwd, opts.abort, check_gate_state) catch |err| {
+                var outcome = check_gate_mod.runCheck(allocator, gate, cwd, gitConfinement(&opts), opts.abort, check_gate_state) catch |err| {
                     backend.emitEvent(sess, .clear_current_tool);
                     switch (err) {
                         // Ctrl+C while the check ran: the answer before it stays final.
@@ -5113,6 +5129,10 @@ const TurnDriver = struct {
                 backend.emitEvent(sess, .clear_current_tool);
                 defer outcome.deinit(allocator);
                 check_gate_state.noteVerdict(&outcome);
+                if (try outcome.hiddenChangeNotice(allocator)) |text| {
+                    defer allocator.free(text);
+                    backend.emitEvent(sess, .{ .notification = .{ .message = text } });
+                }
                 // Only an enforced learning turn ever quotes the verdict.
                 if (opts.learning_turn) |learning| if (learning.mode == .enforce and (depth == 0 or opts.root_process_obligations))
                     learning_state.captureVerdict(allocator, gate.command, &outcome);

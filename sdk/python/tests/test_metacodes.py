@@ -2301,7 +2301,7 @@ runtime.close()
                 f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
                 "import metacodes",
                 "from mock_provider import MockProvider",
-                "assert metacodes.ABI_REVISION == 38",
+                "assert metacodes.ABI_REVISION == 39",
                 "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
                 "migrate_src = os.environ['TEST_MIGRATE_SRC']",
                 "workspace = os.environ['TEST_WORKSPACE']",

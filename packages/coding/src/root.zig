@@ -204,6 +204,8 @@ pub const plugin = struct {
 };
 pub const sandbox = struct {
     pub const filesystem = @import("sandbox/filesystem.zig");
+    pub const git_confinement = @import("sandbox/git_confinement.zig");
+    pub const git_objects = @import("sandbox/git_objects.zig");
     pub const replace_test = @import("sandbox/replace_test.zig");
 };
 pub const skills = struct {
@@ -278,6 +280,7 @@ pub const tools = struct {
     pub const read = @import("tools/read.zig");
     pub const read_artifact = @import("tools/read_artifact.zig");
     pub const result_spool = @import("tools/result_spool.zig");
+    pub const sandbox_routes = @import("tools/sandbox_routes.zig");
     pub const security = @import("tools/security.zig");
     pub const shell_lex = @import("tools/shell_lex.zig");
     pub const symbol_provider = @import("tools/symbol_provider.zig");

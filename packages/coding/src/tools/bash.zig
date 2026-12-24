@@ -808,7 +808,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // Sandbox 包裹(macOS Seatbelt / Linux bubblewrap):若 ctx.sandbox 启用,把 command 改写成
     // `sandbox-exec -f <profile> /bin/bash -c <cmd>` 或 `bwrap ... -- /bin/bash -c <cmd>`。dangerouslyDisableSandbox=true 仅在
     // allowUnsandboxedCommands 允许时跳过(sandbox_exec.escapeHatchHonored,权限链同一判定)。
-    // sandbox_wrap 非 null 时持有临时 profile 文件,函数返回前 deinit 清理。
+    // sandbox_wrap 非 null 时持有包裹后的命令串,函数返回前释放。
     const hidden = hidden_output.hides(credential_store.classify(allocator, raw_command));
     const aliased_command = try withAliasExports(allocator, ctx.path_aliases, raw_command);
     defer allocator.free(aliased_command);
@@ -833,11 +833,18 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
             .additional_dirs = ctx.additional_dirs,
             .disable_for_this_command = sandbox_exec.escapeHatchHonored(sb, args),
         }) catch |e| {
-            // failIfUnavailable=true 时沙箱不可用 → 拒绝执行(不降级裸跑)
-            if (e == error.SandboxUnavailable or e == error.OutOfMemory) return e;
+            if (e == error.OutOfMemory) return e;
             // 沙箱本该包裹(权限链可能正因此 autoAllowBashIfSandboxed 放行)却没备好 profile:
             // 拒跑,绝不降级为裸命令(与 skills/render.zig 注入 shell 同一规则)。
-            common.setErrorDetail(ctx.error_detail, allocator, "the sandbox profile for this command could not be prepared ({s}); the command did not run. Retrying will fail the same way until the sandbox can write its profile to TMPDIR.", .{@errorName(e)});
+            var why_arena = std.heap.ArenaAllocator.init(allocator);
+            defer why_arena.deinit();
+            if (sandbox_exec.describeFailure(why_arena.allocator(), ctx.sandbox.?, e)) |why| {
+                common.setErrorDetail(ctx.error_detail, allocator, "{s}", .{why});
+                return error.SandboxUnavailable;
+            }
+            // failIfUnavailable=true 时沙箱不可用 → 拒绝执行(不降级裸跑)
+            if (e == error.SandboxUnavailable) return e;
+            common.setErrorDetail(ctx.error_detail, allocator, "the sandbox profile for this command could not be prepared ({s}); the command did not run.", .{@errorName(e)});
             return error.SandboxUnavailable;
         };
         if (maybe) |sw| {
@@ -851,8 +858,6 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     if (common.extractJsonArg(args, "run_in_background")) |v| {
         if (std.mem.eql(u8, v, "true")) {
             if (ctx.jobs) |registry| {
-                // 后台:profile 文件不能删(进程还在跑),detach
-                if (sandbox_wrap) |*sw| sw.detached = true;
                 const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
                 const spawned = if (watchdogLimitMs(ctx, args, .background)) |limit_ms|
                     registry.spawnBackgroundWatched(command, cwd_opt, ctx.session, limit_ms)
@@ -934,7 +939,6 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         // Start spooling at byte zero even for governed synchronous runs. A
         // project-rule gate disables only auto-backgrounding; the process is
         // still awaited before PostToolUse/formal re-observation.
-        if (sandbox_wrap) |*sw| sw.detached = true;
         const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
         return runAutoBackgroundable(
             allocator,

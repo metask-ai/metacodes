@@ -38,6 +38,7 @@ const tool_context_mod = @import("metacodes-internal").tools.context;
 const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
 const writer_backend = @import("metacodes-internal").core.writer_backend;
 const stream_json_mod = @import("stream_json_backend.zig");
+const sandbox_exec = @import("metacodes-internal").sandbox.exec;
 const util_json = @import("metacodes-internal").util.json;
 
 /// A headless invocation must not wait forever on a child that never exits.
@@ -276,6 +277,12 @@ pub fn run(
     // host-run 裁决:开工即钉住检查命令(内容哈希),收尾比对后由 host 执行。
     const host_check_mod = @import("metacodes-internal").core.host_check;
     const host_check_pin: ?host_check_mod.Pin = if (self_evo_enabled) host_check_mod.Pin.fromEnv() else null;
+    const git_confinement_mod = @import("metacodes-internal").sandbox.git_confinement;
+    var hidden_watch: git_confinement_mod.Watch = .{ .gpa = allocator };
+    defer hidden_watch.deinit();
+    if (host_check_pin != null) if (app.sandboxPtr()) |sandbox| if (sandbox.enabled) {
+        hidden_watch = try .takeIn(allocator, app.cwdAbs(), sandbox.deny_read);
+    };
     var self_evo_ingested: usize = 0;
     var provisional_gate: ?*self_evolution_mod.ProvisionalGate = null;
     defer if (provisional_gate) |pg| pg.deinit();
@@ -405,6 +412,7 @@ pub fn run(
     defer integrity_report.deinit();
     if (run_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
+    printMissingSandboxNotice(app.sandboxPtr());
     const result = agent_loop.run(
         &app.conversation,
         app.provider(),
@@ -485,6 +493,9 @@ pub fn run(
                         .session = app.session_id,
                         .state_root = app.stateRoot(),
                         .model_tiers = app.activeModelTiers(),
+                        .sandbox = app.sandboxPtr(),
+                        .home_dir = if (@import("metacodes-internal").sandbox.config.isOn(app.sandboxPtr())) app.homeDir() else "",
+                        .hidden_watch = &hidden_watch,
                     },
                 } else null
             else
@@ -498,6 +509,7 @@ pub fn run(
                 @intCast(@import("metacodes-internal").util.time.nowWallNs()),
                 if (learning_mode != null) &learning_evidence else null,
                 if (end_verifier) |*v| v else null,
+                .{ .sandbox = app.sandboxPtr(), .home_dir = app.homeDir(), .watch = &hidden_watch },
             );
             if (learning_mode) |mode| {
                 _ = learning_end_of_run_mod.run(allocator, .{
@@ -578,7 +590,7 @@ pub fn run(
     const abort_reason = app.abort.reason();
 
     if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, result, &app.usage, app.activeModel());
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
     } else {
         // 纯文本：直接打模型最终回复 + 结尾换行
         writeStdout(final_text);
@@ -873,6 +885,7 @@ pub fn resumeSuspended(
     defer integrity_report.deinit();
     if (resume_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
+    printMissingSandboxNotice(app.sandboxPtr());
     const result = agent_loop.resumeRun(
         &app.conversation,
         app.provider(),
@@ -911,7 +924,7 @@ pub fn resumeSuspended(
     defer if (final_text_owned and final_text.len > 0) allocator.free(final_text);
     const abort_reason = app.abort.reason();
     if (json_output) {
-        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, result, &app.usage, app.activeModel());
+        try emitJson(allocator, final_text, text_kind, &app.file_change_journal, &integrity_report, app.mcp_unavailable, sandbox_exec.presence(app.sandboxPtr()), result, &app.usage, app.activeModel());
     } else {
         writeStdout(final_text);
         if (final_text.len == 0 or final_text[final_text.len - 1] != '\n') writeStdout("\n");
@@ -1215,13 +1228,21 @@ fn emitJson(
     changes: ?*@import("metacodes-internal").core.file_change.Journal,
     integrity: ?*const test_integrity_mod.Report,
     mcp_unavailable: []const McpUnavailable,
+    sandbox: ?sandbox_exec.Presence,
     result: agent_loop.RunResult,
     usage: *const app_mod.UsageTotals,
     model: []const u8,
 ) !void {
-    const line = try buildResultLine(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, result, usage, model);
+    const plain = try buildResultLine(allocator, final_text, text_kind, changes, integrity, mcp_unavailable, result, usage, model);
+    defer allocator.free(plain);
+    const line = try withSandbox(allocator, plain, sandbox);
     defer allocator.free(line);
     writeStdout(line);
+}
+
+pub fn withSandbox(allocator: std.mem.Allocator, line: []const u8, sandbox: ?sandbox_exec.Presence) error{OutOfMemory}![]u8 {
+    const present = sandbox orelse return allocator.dupe(u8, line);
+    return std.fmt.allocPrint(allocator, "{s},\"sandbox\":\"{s}\"}}\n", .{ line[0 .. line.len - "}\n".len], @tagName(present) });
 }
 
 /// 构造 result NDJSON 行(owned,含尾部 \n)。提 pub 供 L2 断言格式,不直接写 stdout。
@@ -1318,6 +1339,11 @@ pub fn mcpUnavailableNotice(allocator: std.mem.Allocator, servers: []const McpUn
     errdefer out.deinit();
     for (servers) |server| try out.writer.print("warning: MCP server '{s}' did not connect: {s}\n", .{ server.name, server.detail });
     return try out.toOwnedSlice();
+}
+
+fn printMissingSandboxNotice(settings: ?*const @import("metacodes-internal").sandbox.config.SandboxSettings) void {
+    if (sandbox_exec.presence(settings) != .unavailable) return;
+    std.debug.print("{s}\n", .{if (sandbox_exec.runsWithoutSandbox(settings)) sandbox_exec.missingSandboxNotice() else sandbox_exec.refusedRunNotice()});
 }
 
 fn printMcpUnavailableNotice(allocator: std.mem.Allocator, servers: []const McpUnavailable) void {

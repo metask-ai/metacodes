@@ -1548,7 +1548,7 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 38);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 39);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 127);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),

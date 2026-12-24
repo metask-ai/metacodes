@@ -329,6 +329,10 @@ pub const sandbox = struct {
     pub const bwrap = @import("metacodes-guard").sandbox.bwrap;
     pub const config = @import("metacodes-guard").sandbox.config;
     pub const exec = @import("metacodes-guard").sandbox.exec;
+    pub const filesystem = @import("metacodes-coding").sandbox.filesystem;
+    pub const git_confinement = @import("metacodes-coding").sandbox.git_confinement;
+    pub const git_objects = @import("metacodes-coding").sandbox.git_objects;
+    pub const hidden_paths = @import("metacodes-guard").sandbox.hidden_paths;
     pub const profile = @import("metacodes-guard").sandbox.profile;
 };
 pub const skills = struct {
@@ -430,6 +434,7 @@ pub const tools = struct {
     pub const read = @import("metacodes-coding").tools.read;
     pub const read_artifact = @import("metacodes-coding").tools.read_artifact;
     pub const result_spool = @import("metacodes-coding").tools.result_spool;
+    pub const sandbox_routes = @import("metacodes-coding").tools.sandbox_routes;
     pub const symbol_provider = @import("metacodes-coding").tools.symbol_provider;
     pub const task_batch = @import("metacodes-coding").tools.task_batch;
     pub const task_output = @import("metacodes-coding").tools.task_output;
@@ -441,6 +446,7 @@ pub const tools = struct {
     pub const write = @import("metacodes-coding").tools.write;
 };
 pub const util = struct {
+    pub const controller_git = @import("metacodes-base").util.controller_git;
     pub const abort = @import("metacodes-base").util.abort;
     pub const command_name = @import("metacodes-base").util.command_name;
     pub const event_journal = @import("metacodes-base").util.event_journal;

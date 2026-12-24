@@ -1016,9 +1016,28 @@ fn readFileRange(spool: pfs.FileRef, since: usize, max: usize, allocator: std.me
 }
 
 fn openSpool(spool: pfs.FileRef) !pfs.Fd {
-    const fd = spool.openAt(.{ .ACCMODE = .RDONLY }, 0);
+    const fd = spool.openAt(if (builtin.os.tag == .windows) .{ .ACCMODE = .RDONLY } else .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
     if (fd < 0) return error.OpenFailed;
+    errdefer pfs.close(fd);
+    const info = pfs.fileInfo(fd) catch return error.OpenFailed;
+    if (!info.is_regular) return error.OpenFailed;
     return fd;
+}
+
+test "a spool that is not a regular file is refused without waiting for it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const dir = try pfs.openZ(root, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    defer pfs.close(dir);
+    const pipe = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "pipe" });
+    defer std.testing.allocator.free(pipe);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(pipe.ptr, 0o600));
+    try std.testing.expectError(error.OpenFailed, openSpool(.{ .dir = dir, .path = pipe }));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plain", .data = "output" });
+    try std.testing.expectEqual(@as(u64, 6), try fileSize(.{ .dir = dir, .path = "plain" }));
 }
 
 /// Read only the current spool size for the long-poll readiness check.

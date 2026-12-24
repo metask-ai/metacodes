@@ -17,6 +17,9 @@
 //! 多层 settings 的 filesystem/network 数组**合并**(由 caller 跨层合并;本模块只解析单层)。
 
 const std = @import("std");
+const hidden_paths = @import("hidden_paths.zig");
+
+pub const WriteScope = union(enum) { workspace, only: []const []const u8 };
 
 pub const SandboxSettings = struct {
     enabled: bool = false,
@@ -40,6 +43,13 @@ pub const SandboxSettings = struct {
 
     pub const TempWrites = union(enum) { system, isolated: ?[]const u8 };
 
+    pub fn settleDenyRead(self: *SandboxSettings, root: []const u8, home: []const u8, earlier: []const []const u8) error{OutOfMemory}!void {
+        const a = self.allocator orelse return;
+        const settled = try hidden_paths.settle(a, self.deny_read, root, home, earlier);
+        freeList(a, self.deny_read);
+        self.deny_read = settled;
+    }
+
     pub fn deinit(self: *SandboxSettings) void {
         const a = self.allocator orelse return;
         freeList(a, self.allow_write);
@@ -59,6 +69,10 @@ pub const SandboxSettings = struct {
         return false;
     }
 };
+
+pub fn isOn(settings: ?*const SandboxSettings) bool {
+    return if (settings) |active| active.enabled else false;
+}
 
 fn freeList(a: std.mem.Allocator, list: []const []const u8) void {
     for (list) |s| a.free(s);

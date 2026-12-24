@@ -6623,18 +6623,20 @@ pub const App = struct {
     fn loadSandboxConfig(app: *App, home: ?[]const u8) !void {
         const found = (try @import("sandbox_settings.zig").turnedOn(app.allocator, .{ .flag = app.config.settings_path, .project_dir = app.project_dir, .home = home })) orelse return;
         defer app.allocator.free(found.path);
-        app.sandbox_settings = found.settings;
+        const sandbox_exec = @import("metacodes-internal").sandbox.exec;
+        var sb = found.settings;
+        errdefer sb.deinit();
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = if (app.cwdAbs().len > 0) app.cwdAbs() else pfs.getCwd(&cwd_buf) orelse "/";
+        try sb.settleDenyRead(root, home orelse "", if (app.sandbox_settings) |before| before.deny_read else &.{});
+        try sandbox_exec.noteWritable(&sb, root, home orelse "", app.additionalDirs());
+        app.sandbox_settings = sb;
         // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
         // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
         app.permission_ctx.sandbox = app.sandboxPtr();
         @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{found.path});
-        if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
-            const consequence = if (found.settings.fail_if_unavailable)
-                "failIfUnavailable refuses every Bash command"
-            else
-                "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
-            @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ found.path, consequence });
-        }
+        if (sandbox_exec.presence(app.sandboxPtr()) == .unavailable)
+            @import("metacodes-internal").util.log.warn("sandbox", "{s}: {s}", .{ found.path, if (sandbox_exec.runsWithoutSandbox(app.sandboxPtr())) sandbox_exec.missingSandboxNotice() else sandbox_exec.refusedRunNotice() });
     }
 
     /// 运行时追加一个 additionalDirectory(/add-dir 命令),重建 settings 使其立即生效。

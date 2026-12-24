@@ -39,6 +39,7 @@ pub const SandboxConfig = struct {
     /// 额外工作目录(--add-dir / additionalDirectories,已绝对):与 cwd 同级可写。
     additional_dirs: []const []const u8 = &.{},
     temp_writes: @import("config.zig").SandboxSettings.TempWrites = .system,
+    write_scope: @import("config.zig").WriteScope = .workspace,
 };
 
 /// 标准可写设备/路径(无论何时都 allow,否则普通命令跑不起来)。
@@ -65,14 +66,19 @@ pub fn generate(alloc: std.mem.Allocator, cfg: SandboxConfig) ![]u8 {
     // ---- 可写白名单 ----
     try buf.appendSlice(alloc, "(allow file-write*\n");
 
-    // 工作目录(realpath)
-    try emitSubpath(alloc, &buf, cfg.cwd);
+    switch (cfg.write_scope) {
+        .workspace => {
+            // 工作目录(realpath)
+            try emitSubpath(alloc, &buf, cfg.cwd);
 
-    // 额外工作目录(--add-dir):与 cwd 同级可写
-    for (cfg.additional_dirs) |d| try emitSubpath(alloc, &buf, d);
+            // 额外工作目录(--add-dir):与 cwd 同级可写
+            for (cfg.additional_dirs) |d| try emitSubpath(alloc, &buf, d);
 
-    // worktree:主 repo .git
-    if (cfg.main_git_dir) |g| try emitSubpath(alloc, &buf, g);
+            // worktree:主 repo .git
+            if (cfg.main_git_dir) |g| try emitSubpath(alloc, &buf, g);
+        },
+        .only => |dirs| for (dirs) |dir| try emitSubpath(alloc, &buf, dir),
+    }
 
     // 标准设备节点(literal,realpath 可能软链)
     for (STANDARD_WRITABLE) |dev| {
@@ -81,27 +87,29 @@ pub fn generate(alloc: std.mem.Allocator, cfg: SandboxConfig) ![]u8 {
     // /dev/fd/*(regex)
     try buf.appendSlice(alloc, "  (regex #\"^/dev/fd/\")\n");
 
-    // TMPDIR / 系统临时
-    switch (cfg.temp_writes) {
-        .system => {
-            try emitSubpath(alloc, &buf, @import("platform").paths.tempDir());
-            try emitSubpathRealOrLiteral(alloc, &buf, "/private/tmp", false);
-            try emitSubpathRealOrLiteral(alloc, &buf, "/private/var/folders", false);
-        },
-        .isolated => |dir| if (dir) |path| try emitSubpath(alloc, &buf, path),
-    }
+    if (cfg.write_scope == .workspace) {
+        // TMPDIR / 系统临时
+        switch (cfg.temp_writes) {
+            .system => {
+                try emitSubpath(alloc, &buf, @import("platform").paths.tempDir());
+                try emitSubpathRealOrLiteral(alloc, &buf, "/private/tmp", false);
+                try emitSubpathRealOrLiteral(alloc, &buf, "/private/var/folders", false);
+            },
+            .isolated => |dir| if (dir) |path| try emitSubpath(alloc, &buf, path),
+        }
 
-    // 用户配置的 allowWrite(已是绝对/展开过)
-    for (cfg.allow_write) |p| {
-        const expanded = try expandTilde(alloc, p, cfg.home);
-        defer alloc.free(expanded);
-        try emitSubpath(alloc, &buf, expanded);
+        // 用户配置的 allowWrite(已是绝对/展开过)
+        for (cfg.allow_write) |p| {
+            const expanded = try expandTilde(alloc, p, cfg.home);
+            defer alloc.free(expanded);
+            try emitSubpath(alloc, &buf, expanded);
+        }
     }
 
     try buf.appendSlice(alloc, ")\n");
 
     // ---- denyWrite(优先于上面的 allow,放在后面覆盖)----
-    if (cfg.deny_write.len > 0) {
+    if (cfg.deny_write.len > 0 and cfg.write_scope == .workspace) {
         try buf.appendSlice(alloc, "(deny file-write*\n");
         for (cfg.deny_write) |p| {
             const expanded = try expandTilde(alloc, p, cfg.home);
@@ -246,6 +254,28 @@ test "generate: additional_dirs 进可写白名单(add-dir 沙箱语义)" {
     const deny_at = std.mem.indexOf(u8, p, "(deny file-write*)").?;
     const extra_at = std.mem.indexOf(u8, p, "cczig_extra_a").?;
     try testing.expect(extra_at > deny_at);
+}
+
+test "a write scope of named directories leaves out the working directory, temp roots and allowWrite" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const only = [_][]const u8{"/opt/cczig_only"};
+    const p = try generate(testing.allocator, .{
+        .cwd = "/opt/cczig_cwd",
+        .home = "/Users/foo",
+        .main_git_dir = "/opt/cczig_git",
+        .additional_dirs = &.{"/opt/cczig_added"},
+        .allow_write = &.{"/opt/cczig_allowed"},
+        .deny_read = &.{"/opt/cczig_hidden"},
+        .deny_write = &.{"/opt/cczig_only"},
+        .write_scope = .{ .only = &only },
+    });
+    defer testing.allocator.free(p);
+    const denied = std.mem.indexOf(u8, p, "(deny file-read*").?;
+    try testing.expect(std.mem.indexOf(u8, p[0..denied], "(subpath \"/opt/cczig_only\")") != null);
+    for ([_][]const u8{ "cczig_cwd", "cczig_git", "cczig_added", "cczig_allowed", "/tmp", "/var/folders" }) |absent|
+        try testing.expect(std.mem.indexOf(u8, p[0..denied], absent) == null);
+    try testing.expect(std.mem.indexOf(u8, p[denied..], "(subpath \"/opt/cczig_hidden\")") != null);
+    try testing.expect(std.mem.indexOf(u8, p[0..denied], "(deny file-write*\n") == null);
 }
 
 test "writeSbplString escapes quotes and backslashes" {

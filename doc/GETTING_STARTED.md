@@ -460,8 +460,12 @@ absolute or working-directory-relative forms.
 On Linux the command runs in fresh mount, pid and IPC namespaces with `/`
 mounted read-only and the write roots bound back writable at their physical
 paths, so a symlink cannot carry a write out of them. metacodes probes bwrap
-once per process; a missing bwrap, or one the kernel does not let create a
-user namespace, counts as no sandbox. With no backend, `failIfUnavailable`
+once per process; a missing bwrap, or one that is installed and cannot create a
+sandbox, counts as no sandbox. The second is common on Ubuntu 23.10 and later,
+where the kernel does not let ordinary users create user namespaces until
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (which lasts
+until the next restart), and in containers. With no backend, `-p` says at every
+run which of the two it is and what to do. `failIfUnavailable`
 refuses every Bash command; without it the command runs unconfined and
 `autoAllowBashIfSandboxed` does not apply. Differences from Seatbelt: a
 `denyWrite` path that does not exist yet makes its nearest existing ancestor

@@ -79,6 +79,9 @@ test {
     _ = @import("component/file_change_test.zig");
     _ = @import("component/compound_perm_test.zig");
     _ = @import("component/bash_auto_allow_test.zig");
+    _ = @import("component/sandboxed_tools_test.zig");
+    _ = @import("component/sandbox_routes_test.zig");
+    _ = @import("component/sandboxed_git_test.zig");
     _ = @import("component/credential_read_masking_test.zig");
     _ = @import("component/grep_option_injection_test.zig");
     _ = @import("component/busybox_shell_test.zig");

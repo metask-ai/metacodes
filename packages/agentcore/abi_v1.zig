@@ -6603,6 +6603,15 @@ fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     return fail(status, message, out_error);
 }
 
+fn failSandboxAdmission(err: sandbox_admission.AdmissionError, out_error: ?*wire.OwnedBytesV1) u32 {
+    if (err == error.OutOfMemory) return failError(wire.STATUS_OUT_OF_MEMORY, err, out_error);
+    if (core.sandbox_exec.hostSupported()) return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    var buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&buf, "{s}: {s}: {s}", .{ statusText(wire.STATUS_INVALID_ARGUMENT), @errorName(err), core.sandbox_exec.sessionRefusal() }) catch
+        return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    return fail(wire.STATUS_INVALID_ARGUMENT, message, out_error);
+}
+
 fn failInputError(err: anyerror, detail: ?[]const u8, out_error: ?*wire.OwnedBytesV1) u32 {
     const status = inputErrorStatus(err);
     if (detail) |message| return fail(status, message, out_error);
@@ -9940,11 +9949,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const team_config = parseTeamConfig(host.team) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     if (shell == .sandboxed) {
-        sandbox_admission.validate(allocator) catch |err| return failError(
-            if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_INVALID_ARGUMENT,
-            err,
-            out_error,
-        );
+        sandbox_admission.validate(allocator) catch |err| return failSandboxAdmission(err, out_error);
     }
 
     var lock_holder: core.session_lock.LockHolder = .none;
@@ -10158,11 +10163,7 @@ fn sessionRestoreWithState(
     const limits = parseCheckpointLimits(limits_raw) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     if (shell == .sandboxed) sandbox_admission.validate(allocator) catch |err|
-        return failError(
-            if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_INVALID_ARGUMENT,
-            err,
-            out_error,
-        );
+        return failSandboxAdmission(err, out_error);
     const workspace_scope_id = runtime.catalogs.scopeId(&workspace) catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     const repository_scope_id = runtime.catalogs.repositoryScopeId(&workspace) catch |err|
@@ -13193,7 +13194,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 38), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 39), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);

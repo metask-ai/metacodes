@@ -35,16 +35,10 @@ pub const Backend = enum {
 pub const WrappedCommand = struct {
     /// argv(以 NUL 结尾的指针数组由 caller 构造;这里给 []const []const u8)
     argv: []const []const u8,
-    /// Seatbelt 的临时 profile 文件路径(deinit 时 unlink + free);bwrap 无文件 = null。
-    profile_path: ?[]const u8,
     backend: Backend,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *WrappedCommand) void {
-        if (self.profile_path) |p| {
-            unlinkProfile(p);
-            self.allocator.free(p);
-        }
         for (self.argv) |a| self.allocator.free(a);
         self.allocator.free(self.argv);
     }
@@ -61,15 +55,6 @@ pub const WrappedCommand = struct {
     }
 };
 
-fn unlinkProfile(path: []const u8) void {
-    var pz: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len < pz.len) {
-        @memcpy(pz[0..path.len], path);
-        pz[path.len] = 0;
-        pfs.unlinkPath(@ptrCast(&pz)) catch {};
-    }
-}
-
 pub const WrapOptions = struct {
     cwd: []const u8,
     home: []const u8 = "",
@@ -78,6 +63,7 @@ pub const WrapOptions = struct {
     main_git_dir: ?[]const u8 = null,
     /// 额外工作目录(--add-dir / additionalDirectories,绝对路径):与 cwd 同级可写。
     additional_dirs: []const []const u8 = &.{},
+    write_scope: config_mod.WriteScope = .workspace,
     /// 单次调用显式禁用沙箱(dangerouslyDisableSandbox 逃生口)
     disable_for_this_command: bool = false,
 };
@@ -116,7 +102,7 @@ pub fn plan(sb: *const config_mod.SandboxSettings, cmd: []const u8, disable_for_
     if (builtin.os.tag == .linux and !seccomp.supported()) return .unavailable;
     // 2. 本机无可用后端(非 macOS/Linux、sandbox-exec 不存在、bwrap 缺失或建不了命名空间)
     //    → unavailable / passthrough
-    if (!hostSupported()) return if (sb.fail_if_unavailable) .unavailable else .passthrough;
+    if (!hostSupported()) return if (mayRunBare(sb)) .passthrough else .unavailable;
     // 3. excludedCommands:命令首 token 命中 → passthrough
     if (sb.isExcludedCommand(firstToken(cmd))) return .passthrough;
     return .sandboxed;
@@ -126,6 +112,94 @@ pub fn plan(sb: *const config_mod.SandboxSettings, cmd: []const u8, disable_for_
 /// /usr/bin/sandbox-exec, or Linux with a bubblewrap that passed its probe.
 pub fn hostSupported() bool {
     return hostBackend() != null;
+}
+
+pub const Presence = enum { on, unavailable };
+
+pub fn presence(settings: ?*const config_mod.SandboxSettings) ?Presence {
+    if (!config_mod.isOn(settings)) return null;
+    return if (hostSupported()) .on else .unavailable;
+}
+
+pub fn runsWithoutSandbox(settings: ?*const config_mod.SandboxSettings) bool {
+    return presence(settings) == .unavailable and mayRunBare(settings.?);
+}
+
+fn mayRunBare(sb: *const config_mod.SandboxSettings) bool {
+    return !sb.fail_if_unavailable and (builtin.os.tag != .linux or seccomp.supported());
+}
+
+pub fn missingSandboxNotice() []const u8 {
+    return reasonFor(
+        "WARNING: commands in this run are NOT sandboxed, and the file tools are refused. Your settings turn the sandbox on, but ",
+        " To refuse commands instead, set sandbox.failIfUnavailable to true in the settings file that turns it on.",
+    );
+}
+
+pub fn refusedRunNotice() []const u8 {
+    return reasonFor(
+        "WARNING: commands in this run will be REFUSED. Your settings turn the sandbox on, but ",
+        " To run commands without a sandbox, set sandbox.enabled to false in the settings file that turns it on.",
+    );
+}
+
+pub fn sessionRefusal() []const u8 {
+    return reasonFor("a Session with a sandboxed shell cannot start here, because ", "");
+}
+
+pub fn refusalReason() []const u8 {
+    return reasonFor(
+        "This did not run. The settings turn the sandbox on, but ",
+        " Tell the user; only they can change this.",
+    );
+}
+
+fn reasonFor(comptime before: []const u8, comptime after: []const u8) []const u8 {
+    return reasonOn(before, after, builtin.os.tag, bwrap_mod.availability(), .read());
+}
+
+fn reasonOn(comptime before: []const u8, comptime after: []const u8, os: std.Target.Os.Tag, linux: bwrap_mod.Availability, blocker: bwrap_mod.Blocker) []const u8 {
+    const stuck = "bubblewrap is installed and cannot create a sandbox here: ";
+    return switch (os) {
+        .macos => before ++ "/usr/bin/sandbox-exec is missing. It is part of macOS: repair or update the system." ++ after,
+        .linux => switch (linux) {
+            .missing => before ++ "bubblewrap is not installed. Install it with `sudo apt install bubblewrap` (Debian, Ubuntu), `sudo dnf install bubblewrap` (Fedora) or `sudo pacman -S bubblewrap` (Arch)." ++ after,
+            .override_not_absolute => before ++ "METACODES_BWRAP is not an absolute path. Give the whole path of bubblewrap, or unset it." ++ after,
+            .unsupported_architecture => before ++ "there is no sandbox for this processor yet." ++ after,
+            else => switch (blocker) {
+                .apparmor => before ++ stuck ++ "the kernel does not let ordinary users create user namespaces. `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them until the next restart." ++ after,
+                .namespaces_off => before ++ stuck ++ "the kernel does not let ordinary users create user namespaces. `sudo sysctl -w kernel.unprivileged_userns_clone=1` allows them until the next restart." ++ after,
+                .none_left => before ++ stuck ++ "the kernel allows no user namespaces. `sudo sysctl -w user.max_user_namespaces=15000` allows them until the next restart." ++ after,
+                .unknown => before ++ stuck ++ "a container may forbid user namespaces, or this bubblewrap is too old for system call filters. Run `bwrap --ro-bind / / --unshare-pid true` to see its error, then update it or leave the container." ++ after,
+            },
+        },
+        else => before ++ "there is no sandbox for this system. Run metacodes on macOS, on Linux or in WSL2 to have one." ++ after,
+    };
+}
+
+test "a sandbox that is missing and one that cannot start each say what is wrong and how to mend it" {
+    const cases = [_]struct { os: std.Target.Os.Tag, linux: bwrap_mod.Availability = .unsupported_os, blocker: bwrap_mod.Blocker = .unknown, says: []const u8 }{
+        .{ .os = .macos, .says = "sandbox-exec" },
+        .{ .os = .linux, .linux = .missing, .says = "apt install bubblewrap" },
+        .{ .os = .linux, .linux = .override_not_absolute, .says = "METACODES_BWRAP" },
+        .{ .os = .linux, .linux = .probe_failed, .blocker = .apparmor, .says = "kernel.apparmor_restrict_unprivileged_userns=0" },
+        .{ .os = .linux, .linux = .probe_failed, .blocker = .namespaces_off, .says = "kernel.unprivileged_userns_clone=1" },
+        .{ .os = .linux, .linux = .probe_failed, .blocker = .none_left, .says = "user.max_user_namespaces" },
+        .{ .os = .linux, .linux = .probe_failed, .says = "container" },
+        .{ .os = .windows, .says = "WSL2" },
+    };
+    for (cases) |case| {
+        const text = reasonOn("before ", " after", case.os, case.linux, case.blocker);
+        for ([_][]const u8{ "before ", case.says, " after" }) |part| try testing.expect(std.mem.indexOf(u8, text, part) != null);
+        try testing.expect(std.mem.indexOfScalar(u8, text, '\n') == null);
+        try testing.expectEqual(case.linux == .probe_failed, std.mem.indexOf(u8, text, "is installed and cannot") != null);
+    }
+    for ([_][]const u8{ "NOT sandboxed", "failIfUnavailable" }) |part| try testing.expect(std.mem.indexOf(u8, missingSandboxNotice(), part) != null);
+    try testing.expect(std.mem.indexOf(u8, refusedRunNotice(), "REFUSED") != null);
+    try testing.expectEqual(@as(?Presence, null), presence(null));
+    try testing.expectEqual(@as(?Presence, null), presence(&.{ .enabled = false }));
+    try testing.expect(presence(&.{ .enabled = true }) != null);
+    try testing.expect(!runsWithoutSandbox(&.{ .enabled = true, .fail_if_unavailable = true }));
 }
 
 /// The backend this host confines commands with, null when it has none.
@@ -156,6 +230,53 @@ pub fn escapeHatchHonored(sb: *const config_mod.SandboxSettings, args_json: []co
     return util_json.topLevelBoolField(args_json, "dangerouslyDisableSandbox") orelse false;
 }
 
+pub fn noteWritable(sb: *const config_mod.SandboxSettings, cwd: []const u8, home: []const u8, additional_dirs: []const []const u8) error{OutOfMemory}!void {
+    if (!sb.enabled or builtin.os.tag == .windows) return;
+    const controller_git = @import("metacodes-base").util.controller_git;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dirs: std.ArrayList([]const u8) = .empty;
+    try dirs.append(arena, cwd);
+    try dirs.appendSlice(arena, additional_dirs);
+    var process_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (sb.allow_write) |path| {
+        const expanded = try @import("hidden_paths.zig").expandHome(arena, path, home);
+        for ([_][]const u8{ cwd, pfs.getCwd(&process_dir_buf) orelse cwd }) |from| try dirs.append(arena, try std.fs.path.resolve(arena, &.{ from, expanded }));
+    }
+    switch (sb.temp_writes) {
+        .system => {
+            try dirs.append(arena, ppaths.tempDir());
+            try dirs.appendSlice(arena, if (builtin.os.tag == .macos) &.{ "/private/tmp", "/private/var/folders" } else &.{ "/tmp", "/var/tmp" });
+        },
+        .isolated => |dir| if (dir) |path| try dirs.append(arena, path),
+    }
+    try controller_git.noteWritable(dirs.items);
+}
+
+const max_rule_path_bytes = 60_000;
+
+fn pathBytes(rules: []const u8) usize {
+    var total: usize = 0;
+    var parts = std.mem.splitScalar(u8, rules, '"');
+    _ = parts.first();
+    while (parts.next()) |quoted| {
+        total += quoted.len;
+        _ = parts.next() orelse break;
+    }
+    return total;
+}
+
+pub fn describeFailure(arena: std.mem.Allocator, sb: *const config_mod.SandboxSettings, err: anyerror) ?[]const u8 {
+    _ = arena;
+    _ = sb;
+    return switch (err) {
+        error.SandboxRulesTooLong => "This did not run. macOS accepts about 60 KB of paths in a sandbox's rules, and denyRead, denyWrite and allowWrite name more. Name a directory instead of the files in it, or ask the user to shorten the lists.",
+        error.SandboxUnavailable => if (hostSupported()) null else refusalReason(),
+        else => null,
+    };
+}
+
 /// 决定是否 / 如何沙箱化一条 bash 命令。
 pub fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions) !WrapResult {
     const sb = opts.sandbox;
@@ -165,7 +286,8 @@ pub fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions)
         .sandboxed => {},
     }
 
-    const backend = hostBackend() orelse return if (sb.fail_if_unavailable) .unavailable else .passthrough;
+    const backend = hostBackend() orelse return if (mayRunBare(sb)) .passthrough else .unavailable;
+    if (opts.write_scope == .workspace) try noteWritable(sb, opts.cwd, opts.home, opts.additional_dirs);
     if (backend == .bwrap) {
         var located_buf: [std.fs.max_path_bytes]u8 = undefined;
         const bwrap_path = switch (bwrap_mod.locate(&located_buf)) {
@@ -184,8 +306,9 @@ pub fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions)
             .network = bwrapNetwork(sb),
             .tmpdir = ppaths.tempDir(),
             .temp_writes = sb.temp_writes,
+            .write_scope = opts.write_scope,
         }, cmd);
-        return .{ .wrapped = .{ .argv = argv, .profile_path = null, .backend = .bwrap, .allocator = alloc } };
+        return .{ .wrapped = .{ .argv = argv, .backend = .bwrap, .allocator = alloc } };
     }
 
     // 4. 生成 profile
@@ -199,30 +322,21 @@ pub fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions)
         .main_git_dir = opts.main_git_dir,
         .additional_dirs = opts.additional_dirs,
         .temp_writes = sb.temp_writes,
+        .write_scope = opts.write_scope,
     });
     defer alloc.free(prof);
 
-    // 5. 写临时 profile 文件
-    const prof_path = try writeTempProfile(alloc, prof);
-    errdefer {
-        var pz: [std.fs.max_path_bytes]u8 = undefined;
-        if (prof_path.len < pz.len) {
-            @memcpy(pz[0..prof_path.len], prof_path);
-            pz[prof_path.len] = 0;
-            pfs.unlinkPath(@ptrCast(&pz)) catch {};
-        }
-        alloc.free(prof_path);
-    }
+    if (pathBytes(prof) > max_rule_path_bytes) return error.SandboxRulesTooLong;
 
-    // 6. 构造 argv: sandbox-exec -f <profile> /bin/bash -c <cmd>
+    // 5. 构造 argv: sandbox-exec -p <profile> /bin/bash -c <cmd>
     var argv: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (argv.items) |a| alloc.free(a);
         argv.deinit(alloc);
     }
     try argv.append(alloc, try alloc.dupe(u8, "/usr/bin/sandbox-exec"));
-    try argv.append(alloc, try alloc.dupe(u8, "-f"));
-    try argv.append(alloc, try alloc.dupe(u8, prof_path));
+    try argv.append(alloc, try alloc.dupe(u8, "-p"));
+    try argv.append(alloc, try alloc.dupe(u8, prof));
     if (sb.temp_writes == .isolated) if (sb.temp_writes.isolated) |path| {
         try argv.append(alloc, try alloc.dupe(u8, "/usr/bin/env"));
         for ([_][]const u8{ "TMPDIR", "TMP", "TEMP" }) |key| {
@@ -239,7 +353,6 @@ pub fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions)
 
     return .{ .wrapped = .{
         .argv = try argv.toOwnedSlice(alloc),
-        .profile_path = prof_path,
         .backend = .seatbelt,
         .allocator = alloc,
     } };
@@ -260,7 +373,7 @@ fn firstToken(cmd: []const u8) []const u8 {
 /// 字符串级包裹:返回可直接喂 `/bin/sh -c <ret.command>` 的命令串。
 ///
 /// 形式: wrapCommand 的 argv 逐个单引号转义后以空格拼接,如
-///   '/usr/bin/sandbox-exec' '-f' '<profile>' '/bin/bash' '-c' '<original-cmd>'
+///   '/usr/bin/sandbox-exec' '-p' '<profile>' '/bin/bash' '-c' '<original-cmd>'
 ///   '/usr/bin/bwrap' '--ro-bind' '/' '/' ... '--' '/bin/bash' '-c' '<original-cmd>'
 /// 与 wrapCommand 不同:不返回 argv 而是 shell 串(单引号转义),
 /// 方便复用现有 job_registry / spawnBackground 的 `/bin/sh -c` 路径。
@@ -275,31 +388,20 @@ pub fn wrapAsShellString(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOp
         .wrapped => |wc| {
             var w = wc;
             const command = joinQuoted(alloc, w.argv) catch |e| {
-                w.deinit(); // unlinks the profile too
+                w.deinit();
                 return e;
             };
-            // 释放 argv 但保留 profile 文件(交给 ShellWrap 管)
-            for (w.argv) |a| alloc.free(a);
-            alloc.free(w.argv);
-            return ShellWrap{ .command = command, .profile_path = w.profile_path, .allocator = alloc };
+            w.deinit();
+            return ShellWrap{ .command = command, .allocator = alloc };
         },
     }
 }
 
 pub const ShellWrap = struct {
     command: []const u8,
-    /// Seatbelt 的 profile 文件;bwrap = null。
-    profile_path: ?[]const u8,
     allocator: std.mem.Allocator,
-    /// detached:不删 profile 文件(后台作业场景——进程还在跑,profile 不能删)。
-    detached: bool = false,
 
-    /// 删 profile 文件 + free。前台命令执行完后调。
     pub fn deinit(self: *ShellWrap) void {
-        if (self.profile_path) |p| {
-            if (!self.detached) unlinkProfile(p);
-            self.allocator.free(p);
-        }
         self.allocator.free(self.command);
     }
 };
@@ -333,41 +435,6 @@ fn shellSingleQuote(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
     return try buf.toOwnedSlice(alloc);
 }
 
-/// 把 profile 写到临时文件,返回路径(owned)。用 pid + 计数避免冲突。
-var profile_counter: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
-
-fn writeTempProfile(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
-    const pid: i64 = pprocess.currentPid();
-    const n = profile_counter.fetchAdd(1, .monotonic);
-    const tmpdir_raw = ppaths.tempDir();
-    // 去掉末尾 / ,统一用 fmt 的显式 / 拼
-    const tmpdir = if (tmpdir_raw.len > 1 and tmpdir_raw[tmpdir_raw.len - 1] == '/')
-        tmpdir_raw[0 .. tmpdir_raw.len - 1]
-    else
-        tmpdir_raw;
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_z = try std.fmt.bufPrint(&path_buf, "{s}/cczig_sb_{d}_{d}.sb\x00", .{ tmpdir, pid, n });
-    const path = path_z[0 .. path_z.len - 1];
-
-    const fd = pfs.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) {
-        const e = pfs.lastErrno();
-        log.err("sandbox", "open Seatbelt temporary profile failed errno={s}({d})", .{ pfs.errnoName(e), e });
-        return error.WriteProfileFailed;
-    }
-    errdefer pfs.unlinkPath(@ptrCast(path_z.ptr)) catch {};
-    defer _ = pfs.close(fd);
-
-    var written: usize = 0;
-    while (written < content.len) {
-        const n2 = pfs.write(fd, content[written..][0 .. content.len - written]);
-        if (n2 <= 0) return error.WriteProfileFailed;
-        written += @intCast(n2);
-    }
-
-    return try alloc.dupe(u8, path);
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
@@ -393,6 +460,25 @@ pub fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
             const common = worktreeCommonDir(current, dot_git, &common_buf) orelse return null;
             var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
             const real = pfs.finalPath(common.ptr, &real_buf) orelse return null;
+            return alloc.dupe(u8, std.mem.span(real)) catch null;
+        } else |_| {}
+        const parent = std.fs.path.dirname(current) orelse return null;
+        if (parent.len == current.len) return null;
+        current = parent;
+    }
+}
+
+pub fn repositoryGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8 {
+    if (linkedWorktreeGitDir(alloc, dir)) |common| return common;
+    if (!std.fs.path.isAbsolute(dir)) return null;
+    var current: []const u8 = dir;
+    while (true) {
+        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const dot_git = std.fmt.bufPrintZ(&buf, "{s}{s}.git", .{ current, if (std.mem.endsWith(u8, current, "/")) "" else "/" }) catch return null;
+        if (pfs.statNoFollow(dot_git.ptr)) |st| {
+            if (st.kind != .directory) return null;
+            var real_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const real = pfs.finalPath(dot_git.ptr, &real_buf) orelse return null;
             return alloc.dupe(u8, std.mem.span(real)) catch null;
         } else |_| {}
         const parent = std.fs.path.dirname(current) orelse return null;
@@ -509,17 +595,48 @@ test "wrapCommand: enabled on macos → wrapped argv" {
     var wc = r.wrapped;
     defer wc.deinit();
     try testing.expectEqualStrings("/usr/bin/sandbox-exec", wc.argv[0]);
-    try testing.expectEqualStrings("-f", wc.argv[1]);
+    try testing.expectEqualStrings("-p", wc.argv[1]);
+    try testing.expect(std.mem.startsWith(u8, wc.argv[2], "(version 1)\n"));
+    try testing.expect(std.mem.indexOf(u8, wc.argv[2], "(deny file-write*)") != null);
     try testing.expectEqualStrings("/bin/bash", wc.argv[3]);
     try testing.expectEqualStrings("-c", wc.argv[4]);
     try testing.expectEqualStrings("echo hi", wc.argv[5]);
     try testing.expectEqual(Backend.seatbelt, wc.backend);
-    // profile 文件应已写入(用 std.c.access 检查存在)
-    const profile_path = wc.profile_path.?;
-    var pz: [std.fs.max_path_bytes]u8 = undefined;
-    @memcpy(pz[0..profile_path.len], profile_path);
-    pz[profile_path.len] = 0;
-    try testing.expect(pfs.exists(@ptrCast(&pz)));
+}
+
+test "noteWritable: a relative allowWrite entry is remembered where the sandbox resolves it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try noteWritable(&.{ .enabled = true, .allow_write = &.{ "../noted-tools", "~/noted-home" } }, "/nowhere-noted/ws", "/nowhere-noted/me", &.{"/nowhere-noted/extra"});
+    const noted = try @import("metacodes-base").util.controller_git.notedWritable(arena);
+    for ([_][]const u8{ "/nowhere-noted/ws", "/nowhere-noted/noted-tools", "/nowhere-noted/me/noted-home", "/nowhere-noted/extra" }) |want| {
+        const found = for (noted) |dir| {
+            if (std.mem.eql(u8, dir, want)) break true;
+        } else false;
+        errdefer std.debug.print("{s}\n", .{want});
+        try testing.expect(found);
+    }
+}
+
+test "wrapCommand: more paths than macOS accepts are refused with a reason, not handed to sandbox-exec" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try arena.alloc([]const u8, 400);
+    for (paths, 0..) |*path, i| path.* = try std.fmt.allocPrint(arena, "/nowhere/{d:0>200}", .{i});
+    for ([_]usize{ 100, 400 }) |count| {
+        const sb = config_mod.SandboxSettings{ .enabled = true, .deny_read = paths[0..count] };
+        const wrapped = wrapCommand(arena, "true", .{ .cwd = "/tmp", .sandbox = &sb });
+        if (count == 100) {
+            try testing.expect(try wrapped == .wrapped);
+        } else {
+            try testing.expectError(error.SandboxRulesTooLong, wrapped);
+            try testing.expect(std.mem.indexOf(u8, describeFailure(arena, &sb, error.SandboxRulesTooLong).?, "denyRead") != null);
+        }
+    }
 }
 
 test "firstToken" {
@@ -779,7 +896,6 @@ fn runWrapped(cmd: []const u8, opts: WrapOptions) !Ran {
     var wc = r.wrapped;
     defer wc.deinit();
     try testing.expectEqual(Backend.bwrap, wc.backend);
-    try testing.expect(wc.profile_path == null);
     return captureWrapped(&wc);
 }
 
@@ -982,7 +1098,6 @@ test "bwrap L2: the exit code and a killing signal pass through" {
     // shell's: 128+N for a signal, as bash itself reports it.
     var w = (try wrapAsShellString(testing.allocator, "exit 7", .{ .cwd = t.root(), .sandbox = &sb })).?;
     defer w.deinit();
-    try testing.expect(w.profile_path == null);
     const cmd_z = try testing.allocator.dupeZ(u8, w.command);
     defer testing.allocator.free(cmd_z);
     var argv = [_]?[*:0]const u8{ "/bin/sh", "-c", cmd_z.ptr, null };
@@ -1017,6 +1132,9 @@ test "bwrap L2: a bwrap that is missing, relative or cannot sandbox fails closed
         // failIfUnavailable=false runs it bare, and says so: not `.sandboxed`,
         // so autoAllowBashIfSandboxed does not apply.
         try testing.expectEqual(Plan.passthrough, plan(&lax, "touch x", false));
+        try testing.expect(runsWithoutSandbox(&lax) and !runsWithoutSandbox(&strict));
+        for ([_][]const u8{ missingSandboxNotice(), describeFailure(testing.allocator, &strict, error.SandboxUnavailable).? }) |text|
+            try testing.expectEqual(case.want == .probe_failed, std.mem.indexOf(u8, text, "is installed and cannot") != null);
     }
 }
 
@@ -1211,8 +1329,6 @@ test "bwrap L2 seccomp: detached shell carries its filter without files or paren
     , opts)).?;
     const command = try alloc.dupe(u8, shell.command);
     defer alloc.free(command);
-    try testing.expect(shell.profile_path == null);
-    shell.detached = true;
     shell.deinit(); // Before launcher startup, exercising the spawn race.
     const stdout = try runShell(alloc, command);
     defer alloc.free(stdout);

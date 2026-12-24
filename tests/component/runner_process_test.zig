@@ -17,6 +17,14 @@ const QUICK_REPLY =
     "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
     "data: {\"type\":\"message_stop\"}\n\n";
 
+const TOUCH_CALL =
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\",\"input\":{}}}\n\n" ++
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo x > made.txt\\\"}\"}}\n\n" ++
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n" ++
+    "data: {\"type\":\"message_stop\"}\n\n";
+
 const SLOW_REPLY =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -619,4 +627,33 @@ fn transcriptContaining(scratch: *Scratch, needle: []const u8) ![]const u8 {
         if (std.mem.indexOf(u8, bytes, needle) != null) return path;
     }
     return error.NoTranscript;
+}
+
+test "L2 runner: every run says that there is no sandbox and why, and failIfUnavailable refuses the commands" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const cases = [_]struct { bwrap: []const u8, strict: bool, why: []const u8 }{
+        .{ .bwrap = "/nonexistent/bwrap", .strict = false, .why = "bubblewrap is not installed" },
+        .{ .bwrap = "/nonexistent/bwrap", .strict = true, .why = "bubblewrap is not installed" },
+        .{ .bwrap = "/bin/false", .strict = false, .why = "bubblewrap is installed and cannot create a sandbox" },
+        .{ .bwrap = "/bin/false", .strict = true, .why = "bubblewrap is installed and cannot create a sandbox" },
+    };
+    for (cases) |case| for ([_][]const []const u8{ &.{}, &.{"--json"} }) |extra| {
+        errdefer std.debug.print("{s} strict={} json={}\n", .{ case.bwrap, case.strict, extra.len > 0 });
+        var scratch: Scratch = undefined;
+        try scratch.init();
+        defer scratch.deinit();
+        const a = scratch.arena();
+        try scratch.tmp.dir.createDirPath(io, "home/.claude");
+        try scratch.tmp.dir.writeFile(io, .{ .sub_path = "home/.claude/settings.json", .data = try std.fmt.allocPrint(a, "{{\"sandbox\":{{\"enabled\":true,\"failIfUnavailable\":{}}}}}", .{case.strict}) });
+        var server = try harness.MockServer.startCassette(&.{ TOUCH_CALL, QUICK_REPLY }, 0);
+        defer server.stop();
+        const out = try scratch.run(&.{try std.fmt.allocPrint(a, "METACODES_BWRAP={s}", .{case.bwrap})}, try scratch.promptArgs(server, extra));
+        try std.testing.expectEqual(@as(i32, 0), out.exit_code);
+        for ([_][]const u8{ if (case.strict) "REFUSED" else "NOT sandboxed", case.why, if (case.strict) "sandbox.enabled" else "failIfUnavailable" }) |part| try std.testing.expect(std.mem.indexOf(u8, out.stderr, part) != null);
+        if (extra.len > 0) try std.testing.expect(std.mem.indexOf(u8, out.stdout, "\"sandbox\":\"unavailable\"") != null);
+        const made = if (scratch.tmp.dir.access(io, "work/made.txt", .{})) true else |_| false;
+        try std.testing.expectEqual(!case.strict, made);
+        const told = (server.lastRequest() orelse return error.NoRequestCaptured).body();
+        try std.testing.expectEqual(case.strict, std.mem.indexOf(u8, told, case.why) != null);
+    };
 }

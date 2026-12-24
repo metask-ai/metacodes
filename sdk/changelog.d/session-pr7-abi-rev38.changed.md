@@ -1,5 +1,5 @@
-- Bumped AgentCore Binary ABI from revision 37 to revision 38
-  (`METASK_AGENTCORE_ABI_REVISION == 38`): the Runtime, Transcript and Session
+- Bumped AgentCore Binary ABI from revision 37 to revision 38, an
+  intermediate step (this release has revision 39): the Runtime, Transcript and Session
   Control tables are 48, 104 and 192 bytes.
 - `session_control->initialize` with `restore_transcript = 1` compares the
   content id the checkpoint carries with the saved conversation. Anything

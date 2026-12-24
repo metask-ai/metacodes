@@ -1570,6 +1570,14 @@ pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceEr
     return error.Unsupported;
 }
 
+pub fn renameFresh(from: [*:0]const u8, to: [*:0]const u8) bool {
+    renameNoReplace(from, to) catch |err| switch (err) {
+        error.Unsupported => return renameReplace(from, to) == 0,
+        else => return false,
+    };
+    return true;
+}
+
 const darwin_rename = struct {
     extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
 };
