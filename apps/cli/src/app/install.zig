@@ -375,9 +375,7 @@ fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []con
     if (!std.fs.path.isAbsolute(home_dir)) return null;
     const shared = try state_root.legacyDefault(arena, home_dir);
     if (!std.mem.eql(u8, shared, resolved_root)) return null;
-    const report = state_recovery.recover(arena, io, legacy_root, shared, .{ .bundled_models = bundled_models });
-    if (report.failure == null) state_recovery.markChecked(arena, io, shared, legacy_root);
-    return report;
+    return state_recovery.atInstall(arena, io, legacy_root, shared, .{ .bundled_models = bundled_models });
 }
 
 fn placeFile(arena: std.mem.Allocator, io: std.Io, source: []const u8, destination: []const u8) !void {

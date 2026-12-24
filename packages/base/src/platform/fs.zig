@@ -510,11 +510,18 @@ pub fn fileInfo(fd: Fd) error{StatFailed}!FileInfo {
         .is_regular = (@as(u32, @intCast(st.mode)) & S_IFMT) == S_IFREG,
         .link_count = @intCast(st.nlink),
         .mode = @intCast(st.mode),
-        .device = @intCast(st.dev),
+        .device = deviceNumber(st.dev),
         .inode = @intCast(st.ino),
         .uid = @intCast(st.uid),
         .is_dir = (@as(u32, @intCast(st.mode)) & S_IFMT) == S_IFDIR,
         .modified_wall_ns = @as(i128, st.mtime().sec) * std.time.ns_per_s + st.mtime().nsec,
+    };
+}
+
+fn deviceNumber(dev: anytype) u64 {
+    return switch (@typeInfo(@TypeOf(dev)).int.signedness) {
+        .signed => @bitCast(@as(i64, dev)),
+        .unsigned => dev,
     };
 }
 
@@ -634,7 +641,7 @@ pub fn statPath(path: []const u8) !StatInfo {
         return .{ .mtime_ns = sec * std.time.ns_per_s + nsec, .size = stx.size };
     } else {
         // macOS arm64: std.c.stat 绑定缺失（private.stat 未声明）。改为 open + fstat。
-        const fd = open(path_z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        const fd = open(path_z, nonBlocking(.{ .ACCMODE = .RDONLY }), @as(std.c.mode_t, 0));
         if (fd < 0) return error.StatFailed;
         defer _ = close(fd);
         return statFd(fd);
@@ -2121,6 +2128,156 @@ const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFDIR: u32 = 0o040000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFIFO: u32 = 0o010000;
+
+pub const SpecialFile = enum {
+    character_device,
+    block_device,
+    fifo,
+    socket,
+
+    pub fn label(self: SpecialFile) []const u8 {
+        return switch (self) {
+            .character_device => "character device",
+            .block_device => "block device",
+            .fifo => "FIFO",
+            .socket => "socket",
+        };
+    }
+};
+
+fn specialFileOfMode(mode: u32) ?SpecialFile {
+    return switch (mode & S_IFMT) {
+        S_IFCHR => .character_device,
+        S_IFBLK => .block_device,
+        S_IFIFO => .fifo,
+        S_IFSOCK => .socket,
+        else => null,
+    };
+}
+
+const FILE_TYPE_CHAR: u32 = 0x0002;
+const FILE_TYPE_PIPE: u32 = 0x0003;
+extern "kernel32" fn GetFileType(hFile: std.os.windows.HANDLE) callconv(.winapi) u32;
+
+pub fn specialFile(fd: Fd) ?SpecialFile {
+    if (is_windows) {
+        const raw = _get_osfhandle(fd);
+        if (raw == -1) return null;
+        return switch (GetFileType(@ptrFromInt(@as(usize, @bitCast(raw))))) {
+            FILE_TYPE_CHAR => .character_device,
+            FILE_TYPE_PIPE => .fifo,
+            else => null,
+        };
+    }
+    const info = fileInfo(fd) catch return null;
+    return specialFileOfMode(info.mode);
+}
+
+pub fn specialFileAt(path_z: [*:0]const u8) ?SpecialFile {
+    const mode = statMode(path_z, true) orelse return null;
+    return specialFileOfMode(mode);
+}
+
+pub fn nonBlocking(flags: O) O {
+    if (is_windows) return flags;
+    var with = flags;
+    with.NONBLOCK = true;
+    return with;
+}
+
+pub const Opened = union(enum) { file: Fd, special: SpecialFile };
+
+pub fn settleOpened(fd: Fd) Opened {
+    if (specialFile(fd)) |kind| {
+        close(fd);
+        return .{ .special = kind };
+    }
+    if (!is_windows) {
+        const current = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        const nonblock: c_int = @bitCast(@as(u32, @bitCast(O{ .NONBLOCK = true })));
+        if (current >= 0) _ = std.c.fcntl(fd, std.c.F.SETFL, current & ~nonblock);
+    }
+    return .{ .file = fd };
+}
+
+pub fn openForReading(path: []const u8) error{OpenFailed}!Opened {
+    const fd = openZ(path, nonBlocking(.{ .ACCMODE = .RDONLY }), 0) catch |err| {
+        const failed = lastErrno();
+        defer if (errnoTag(failed)) |tag| setErrno(tag);
+        var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (path.len >= pbuf.len) return err;
+        @memcpy(pbuf[0..path.len], path);
+        pbuf[path.len] = 0;
+        if (specialFileAt(@ptrCast(&pbuf))) |kind| return .{ .special = kind };
+        return err;
+    };
+    return settleOpened(fd);
+}
+
+test "openForReading names a device instead of opening it for reading, and opens a regular file" {
+    const device = if (is_windows) "NUL" else "/dev/null";
+    switch (try openForReading(device)) {
+        .file => |fd| {
+            close(fd);
+            return error.TestExpectedSpecialFile;
+        },
+        .special => |kind| try std.testing.expectEqual(SpecialFile.character_device, kind),
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "plain.txt", .data = "body" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "plain.txt" });
+    defer std.testing.allocator.free(path);
+    const fd = switch (try openForReading(path)) {
+        .file => |fd| fd,
+        .special => return error.TestExpectedRegularFile,
+    };
+    defer close(fd);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try readZ(fd, &buf));
+    if (!is_windows) {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        const nonblock: c_int = @bitCast(@as(u32, @bitCast(O{ .NONBLOCK = true })));
+        try std.testing.expectEqual(@as(c_int, 0), flags & nonblock);
+    }
+}
+
+test "openForReading returns at once for a FIFO that has no writer" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "pipe" });
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqual(@as(c_int, 0), makeFifo(path.ptr, 0o600));
+    try std.testing.expectEqual(Opened{ .special = .fifo }, try openForReading(path));
+    try std.testing.expectEqual(@as(?SpecialFile, .fifo), specialFileAt(path.ptr));
+}
+
+test "openForReading names a socket that cannot be opened" {
+    if (is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(std.testing.allocator, &.{ root, "s" });
+    defer std.testing.allocator.free(path);
+    var addr: std.c.sockaddr.un = .{ .family = std.c.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    if (path.len >= addr.path.len) return error.SkipZigTest;
+    @memcpy(addr.path[0..path.len], path);
+    const sock = std.c.socket(std.c.AF.UNIX, std.c.SOCK.STREAM, 0);
+    try std.testing.expect(sock >= 0);
+    defer close(sock);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)));
+    try std.testing.expectEqual(Opened{ .special = .socket }, try openForReading(path));
+}
 
 /// Bounded lstat-style classification for pre-dispatch policy sensors. It
 /// distinguishes a proven absence from lookup failure so a caller may allow
@@ -2381,7 +2538,7 @@ pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {
         .size = @intCast(st.size),
         .modified_ns = @as(i128, st.mtime().sec) * std.time.ns_per_s + st.mtime().nsec,
         .changed_ns = @as(i128, st.ctime().sec) * std.time.ns_per_s + st.ctime().nsec,
-        .device = @intCast(st.dev),
+        .device = deviceNumber(st.dev),
         .inode = @intCast(st.ino),
     };
 }
