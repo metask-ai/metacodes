@@ -11660,7 +11660,7 @@ test "delivery watermark: a placeholder sibling in a parallel turn does not pin 
     blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t_png"), .content = png, .is_error = false } };
     blocks[1] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t_webp"), .content = webp, .is_error = false } };
     try c.append(.{ .role = .user, .blocks = blocks });
-    const placeholders = [_]hooks_mod.HookCommand{.{ .command = "t_webp" }};
+    const placeholders = [_][]const u8{"t_webp"};
     c.markDelivered(.{ .image_placeholder_ids = &placeholders });
     try std.testing.expect(!c.messages.items[1].delivered);
     try std.testing.expect(c.messages.items[1].blocks[0].tool_result.delivered);

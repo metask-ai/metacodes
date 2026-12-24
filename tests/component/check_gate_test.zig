@@ -297,7 +297,7 @@ test "L2 check gate: a turn without new work is never checked" {
     {
         const done = try endTurn(a, "done", "just an answer");
         defer a.free(done);
-        const responses = [_]hooks.HookCommand{.{ .command = done }};
+        const responses = [_][]const u8{done};
         var run = try runGate(a, root, .{ .gate = .{ .command = CHECK, .mode = .enforce } }, &responses);
         defer run.deinit(a);
         try run.expectMarkers(&.{0});
