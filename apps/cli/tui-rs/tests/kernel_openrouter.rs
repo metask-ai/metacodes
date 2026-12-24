@@ -75,13 +75,20 @@ fn openrouter_models(kernel: &mut RealKernel) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1780: the kernel reads METACODES_OPENROUTER_URL from the CRT copy of the environment"
+)]
 fn a_fetched_listing_is_kept_where_the_kernel_reads_it_and_model_lists_it() {
     if std::process::Command::new(listing::CURL)
         .arg("--version")
         .output()
         .is_err()
     {
-        eprintln!("skipped: no curl on this machine");
+        kernel_support::record_skip(
+            kernel_support::SkipKind::Environment,
+            "no curl on this machine",
+        );
         return;
     }
     kernel_support::run_on_big_stack(|| {

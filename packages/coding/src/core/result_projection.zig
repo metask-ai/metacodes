@@ -304,8 +304,9 @@ pub fn project(allocator: std.mem.Allocator, items: []Item, config: Config) !Sta
     }
 
     // Wire-size cap for the turn's native images (the agent loop passes what
-    // `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` leaves after the history's
-    // non-trimmable pictures). Images bypass the byte budget, so this is the
+    // `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` leaves after the request's
+    // non-image bytes, its headroom and the history's non-trimmable
+    // pictures). Images bypass the byte budget, so this is the
     // one rule that can spill a picture: largest first (strict > keeps the
     // ordinal as the deterministic tie-breaker) and with no preview - a base64
     // preview is noise for the model and would put part of the payload on the

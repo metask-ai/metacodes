@@ -110,9 +110,11 @@ fn mcp_namespaced_tool_call_prompts_denies_allows_and_renders_card() {
         let script = sandbox.dir.path().join("srv.sh");
         let log = sandbox.dir.path().join("calls.log");
         std::fs::write(&script, SERVER).unwrap();
+        let (command, args) =
+            kernel_support::sh_command(&[script.display().to_string(), log.display().to_string()]);
         let config = json!({"mcpServers": {"srv": {
-            "command": "/bin/sh",
-            "args": [script.display().to_string(), log.display().to_string()],
+            "command": command,
+            "args": args,
         }}});
         std::fs::write(sandbox.state.join("config.json"), config.to_string()).unwrap();
         let provider = MockProvider::start(vec![

@@ -35,7 +35,7 @@ fn state_project(sandbox: &kernel_support::Sandbox) -> PathBuf {
 fn rules_text(sandbox: &kernel_support::Sandbox) -> String {
     format!(
         "{}/projects/{}/project-rules",
-        sandbox.state.display(),
+        metacodes_tui::kernel::without_verbatim(sandbox.state.clone()).display(),
         workspace_hash(sandbox)
     )
 }

@@ -117,6 +117,10 @@ fn a_plain_session_keeps_the_conservative_defaults() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1782: on Windows hooks run in PowerShell, and this hook is written for a POSIX shell"
+)]
 fn hooks_load_at_start_and_slash_hooks_reloads_changes() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
@@ -250,7 +254,9 @@ fn a_failed_resume_keeps_the_current_session() {
 fn a_new_session_that_cannot_be_set_up_keeps_the_current_one() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
-        let extra = sandbox.dir.path().canonicalize().unwrap().join("extra");
+        let extra = metacodes_tui::kernel::real_path(sandbox.dir.path())
+            .unwrap()
+            .join("extra");
         std::fs::create_dir_all(&extra).unwrap();
         let provider = MockProvider::start(vec![
             Step::Text("记住了".into()),
@@ -282,7 +288,9 @@ fn a_new_session_that_cannot_be_set_up_keeps_the_current_one() {
 fn add_dir_persists_across_clear() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
-        let extra = sandbox.dir.path().canonicalize().unwrap().join("extra-dir");
+        let extra = metacodes_tui::kernel::real_path(sandbox.dir.path())
+            .unwrap()
+            .join("extra-dir");
         std::fs::create_dir_all(&extra).unwrap();
         let note = extra.join("note.txt");
         std::fs::write(&note, "EXTRA-DIR-PERSISTED\n").unwrap();
@@ -431,7 +439,7 @@ fn kernel_logs_reach_stderr_only_when_it_is_redirected() {
 fn the_kg_service_is_found_by_name_on_the_path_or_by_absolute_path() {
     use metacodes_tui::kernel::real::kg_service;
     let dir = tempfile::tempdir().unwrap();
-    let program = dir.path().join("metacodes");
+    let program = dir.path().join(metacodes_tui::kernel::CLI_PROGRAM);
     std::fs::write(&program, "").unwrap();
     let path = std::env::join_paths([dir.path()]).unwrap();
     assert_eq!(
@@ -452,7 +460,7 @@ fn the_kg_service_is_found_by_name_on_the_path_or_by_absolute_path() {
     );
     assert_eq!(kg_service(None, None, None), None);
     let install = tempfile::tempdir().unwrap();
-    let beside = install.path().join("metacodes");
+    let beside = install.path().join(metacodes_tui::kernel::CLI_PROGRAM);
     std::fs::write(&beside, "").unwrap();
     assert_eq!(
         kg_service(None, Some(install.path()), Some(path.clone())),
@@ -484,7 +492,9 @@ fn only_the_cli_session_asks_for_progress_updates() {
 fn a_custom_agent_in_the_home_claude_directory_runs_as_a_subagent() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
-        let home = sandbox.dir.path().canonicalize().unwrap().join("own-home");
+        let home = metacodes_tui::kernel::real_path(sandbox.dir.path())
+            .unwrap()
+            .join("own-home");
         let agents = home.join(".claude/agents");
         std::fs::create_dir_all(&agents).unwrap();
         std::fs::write(

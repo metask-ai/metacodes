@@ -220,6 +220,10 @@ impl RuntimeApi {
     pub fn unlock_process_spawn(self) -> raw::metask_agentcore_unlock_process_spawn_fn_v1 {
         self.table().unlock_process_spawn
     }
+
+    pub fn describe_directories(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().describe_directories
+    }
 }
 
 #[repr(C)]
@@ -234,6 +238,27 @@ struct SessionPrefixV1 {
     pub update_credential: metask_agentcore_session_update_credential_fn_v1,
     pub run_shell: metask_agentcore_session_json_request_fn_v1,
     pub request_background: metask_agentcore_session_request_background_fn_v1,
+}
+
+macro_rules! covers_slot {
+    ($table:expr, $slot:ident) => {{
+        let table = $table;
+        let start = table as usize;
+        let slot = unsafe { ptr::addr_of!((*table).$slot) } as usize;
+        let size = unsafe { ptr::addr_of!((*table).struct_size).read() } as usize;
+        size >= slot - start + size_of::<usize>()
+    }};
+}
+
+macro_rules! optional_slot {
+    ($table:expr, $slot:ident) => {{
+        let table = $table;
+        if covers_slot!(table, $slot) {
+            unsafe { ptr::addr_of!((*table).$slot).read() }
+        } else {
+            None
+        }
+    }};
 }
 
 #[derive(Clone, Copy)]
@@ -255,16 +280,10 @@ impl SessionApi {
     pub fn run_input_constrained(
         self,
     ) -> raw::metask_agentcore_session_run_input_constrained_fn_v1 {
-        if self.table().struct_size < 80 {
-            return None;
-        }
-        unsafe { (*self.raw.as_ptr()).run_input_constrained }
+        optional_slot!(self.raw.as_ptr(), run_input_constrained)
     }
     pub fn abort_shell(self) -> raw::metask_agentcore_session_abort_shell_fn_v1 {
-        if self.table().struct_size < 88 {
-            return None;
-        }
-        unsafe { (*self.raw.as_ptr()).abort_shell }
+        optional_slot!(self.raw.as_ptr(), abort_shell)
     }
     pub fn run_input(self) -> raw::metask_agentcore_session_run_input_fn_v1 {
         self.table().run_input
@@ -386,53 +405,27 @@ impl SessionControlApi {
     }
 
     pub fn initialize(self) -> raw::metask_agentcore_session_initialize_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, initialize)
-                + size_of::<raw::metask_agentcore_session_initialize_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).initialize).read() }
+        optional_slot!(self.raw.as_ptr(), initialize)
     }
 
     pub fn export_state(self) -> raw::metask_agentcore_session_export_checkpoint_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, export_state)
-                + size_of::<raw::metask_agentcore_session_export_checkpoint_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_state).read() }
+        optional_slot!(self.raw.as_ptr(), export_state)
     }
 
     pub fn export_increment(self) -> raw::metask_agentcore_session_export_increment_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, export_increment)
-                + size_of::<raw::metask_agentcore_session_export_increment_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).export_increment).read() }
+        optional_slot!(self.raw.as_ptr(), export_increment)
     }
 
     pub fn rollback_for_retry(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rollback_for_retry)
-                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).rollback_for_retry).read() }
+        optional_slot!(self.raw.as_ptr(), rollback_for_retry)
     }
 
     pub fn rename_session(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
-        if (self.table().struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rename_session)
-                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
-        {
-            return None;
-        }
-        unsafe { ptr::addr_of!((*self.raw.as_ptr()).rename_session).read() }
+        optional_slot!(self.raw.as_ptr(), rename_session)
+    }
+
+    pub fn handoff(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        optional_slot!(self.raw.as_ptr(), handoff)
     }
 }
 
@@ -755,9 +748,26 @@ pub struct TranscriptApi {
     raw: NonNull<raw::metask_agentcore_transcript_api_v1>,
 }
 
+#[repr(C)]
+struct TranscriptPrefixV1 {
+    struct_size: u32,
+    reserved0: u32,
+    list_sessions: raw::metask_agentcore_json_request_fn_v1,
+    read_messages: raw::metask_agentcore_json_request_fn_v1,
+    resolve_session_id: raw::metask_agentcore_json_request_fn_v1,
+    import_session: raw::metask_agentcore_json_request_fn_v1,
+    delete_session: raw::metask_agentcore_json_request_fn_v1,
+    export_session: raw::metask_agentcore_json_request_fn_v1,
+    rename_session: raw::metask_agentcore_json_request_fn_v1,
+    set_archived: raw::metask_agentcore_json_request_fn_v1,
+    migrate_sessions: raw::metask_agentcore_json_request_fn_v1,
+    session_occupancy: raw::metask_agentcore_json_request_fn_v1,
+    request_handoff: raw::metask_agentcore_json_request_fn_v1,
+}
+
 impl TranscriptApi {
-    fn table(self) -> &'static raw::metask_agentcore_transcript_api_v1 {
-        unsafe { self.raw.as_ref() }
+    fn table(self) -> &'static TranscriptPrefixV1 {
+        unsafe { self.raw.cast::<TranscriptPrefixV1>().as_ref() }
     }
 
     pub fn list_sessions(self) -> raw::metask_agentcore_json_request_fn_v1 {
@@ -787,6 +797,15 @@ impl TranscriptApi {
     pub fn migrate_sessions(self) -> raw::metask_agentcore_json_request_fn_v1 {
         self.table().migrate_sessions
     }
+    pub fn session_occupancy(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().session_occupancy
+    }
+    pub fn request_handoff(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        self.table().request_handoff
+    }
+    pub fn import_progress(self) -> raw::metask_agentcore_json_request_fn_v1 {
+        optional_slot!(self.raw.as_ptr(), import_progress)
+    }
 }
 
 unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_api_v1) -> bool {
@@ -795,8 +814,9 @@ unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_a
     {
         return false;
     }
-    let table = unsafe { &*ptr };
-    table.struct_size as usize == size_of::<raw::metask_agentcore_transcript_api_v1>()
+    let table = unsafe { &*ptr.cast::<TranscriptPrefixV1>() };
+    table.struct_size as usize >= size_of::<TranscriptPrefixV1>()
+        && table.struct_size as usize % std::mem::align_of::<TranscriptPrefixV1>() == 0
         && table.reserved0 == 0
         && table.list_sessions.is_some()
         && table.read_messages.is_some()
@@ -807,6 +827,8 @@ unsafe fn validate_transcript_api(ptr: *const raw::metask_agentcore_transcript_a
         && table.rename_session.is_some()
         && table.set_archived.is_some()
         && table.migrate_sessions.is_some()
+        && table.session_occupancy.is_some()
+        && table.request_handoff.is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -970,6 +992,7 @@ unsafe fn validate_runtime_api(ptr: *const raw::metask_agentcore_runtime_api_v1)
         && table.destroy.is_some()
         && table.lock_process_spawn.is_some()
         && table.unlock_process_spawn.is_some()
+        && table.describe_directories.is_some()
 }
 
 unsafe fn validate_session_api(ptr: *const raw::metask_agentcore_session_api_v1) -> bool {
@@ -1025,10 +1048,8 @@ unsafe fn validate_session_control_api(
         && table.set_additional_directories.is_some()
         && table.poll_events.is_some()
         && table.append_input.is_some()
-        && ((table.struct_size as usize)
-            < std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, rename_session)
-                + size_of::<raw::metask_agentcore_session_json_request_fn_v1>()
-            || unsafe { ptr::addr_of!((*ptr).rename_session).read() }.is_some())
+        && (!covers_slot!(ptr, rename_session) || optional_slot!(ptr, rename_session).is_some())
+        && (!covers_slot!(ptr, handoff) || optional_slot!(ptr, handoff).is_some())
 }
 
 unsafe fn validate_skill_api(ptr: *const raw::metask_agentcore_skill_api_v1) -> bool {
@@ -1459,6 +1480,27 @@ mod tests {
     }
 
     #[test]
+    fn a_96_byte_transcript_table_has_no_import_progress_and_is_not_read_past_its_end() {
+        let api = Api::discover().unwrap();
+        let full = unsafe { &*(*api.as_raw()).transcript };
+        assert_eq!(full.struct_size, 104);
+        assert!(api.transcript().import_progress().is_some());
+        assert_eq!(size_of::<TranscriptPrefixV1>(), 96);
+        let mut older: Box<TranscriptPrefixV1> = Box::new(unsafe {
+            ptr::read((*api.as_raw()).transcript.cast::<TranscriptPrefixV1>())
+        });
+        older.struct_size = 96;
+        let mut root = unsafe { *api.as_raw() };
+        root.transcript = (&*older as *const TranscriptPrefixV1).cast();
+        let library = unsafe { Api::from_raw(&root) }.unwrap();
+        assert!(library.transcript().request_handoff().is_some());
+        assert!(library.transcript().import_progress().is_none());
+        older.struct_size = 88;
+        root.transcript = (&*older as *const TranscriptPrefixV1).cast();
+        assert!(unsafe { Api::from_raw(&root) }.is_err());
+    }
+
+    #[test]
     fn permission_mode_names_map_to_their_codes() {
         let path = std::env::var("METACODES_PERMISSION_MODES_FIXTURE")
             .unwrap_or_else(|_| "tests/contract/abi/permission_modes.tsv".into());
@@ -1506,8 +1548,8 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 37);
-        assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 38);
+        assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 127);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
             136
@@ -1549,12 +1591,18 @@ mod tests {
             80
         );
         assert_eq!(
-            std::mem::offset_of!(raw::metask_agentcore_session_create_config_v1, reserved1),
+            std::mem::offset_of!(raw::metask_agentcore_session_create_config_v1, sync_gate_code),
             84
         );
         assert_eq!(raw::METASK_AGENTCORE_AUTO_TITLE_DEFAULT, 0);
         assert_eq!(raw::METASK_AGENTCORE_AUTO_TITLE_ON, 1);
         assert_eq!(raw::METASK_AGENTCORE_AUTO_TITLE_OFF, 2);
+        assert_eq!(raw::METASK_AGENTCORE_SYNC_GATE_OFF, 0);
+        assert_eq!(raw::METASK_AGENTCORE_SYNC_GATE_ON, 1);
+        assert_eq!(
+            raw::METASK_AGENTCORE_STATUS_SESSION_HANDOFF_IN_PROGRESS,
+            37
+        );
         assert_eq!(raw::METASK_AGENTCORE_STATUS_SKILL_CATALOG_INCOMPLETE, 27);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_IMAGE_INPUT_UNSUPPORTED, 28);
         assert_eq!(
@@ -1621,7 +1669,7 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_APPLIED, 1);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
-        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 48);
         assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 88);
         assert_eq!(size_of::<raw::metask_agentcore_run_constraints_v1>(), 72);
         assert_eq!(size_of::<raw::metask_agentcore_request_bound_v1>(), 24);
@@ -1644,6 +1692,10 @@ mod tests {
         );
         assert_eq!(
             size_of::<raw::metask_agentcore_session_control_api_v1>(),
+            192
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_control_api_v1, handoff),
             184
         );
         assert_eq!(
@@ -1686,7 +1738,7 @@ mod tests {
         assert_eq!(size_of::<raw::metask_agentcore_provider_api_v1>(), 56);
         assert_eq!(size_of::<raw::metask_agentcore_models_api_v1>(), 40);
         assert_eq!(size_of::<raw::metask_agentcore_agents_api_v1>(), 16);
-        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_transcript_api_v1>(), 104);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, export_session),
             48
@@ -1702,6 +1754,18 @@ mod tests {
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, migrate_sessions),
             72
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, session_occupancy),
+            80
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, request_handoff),
+            88
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_transcript_api_v1, import_progress),
+            96
         );
         assert_eq!(size_of::<raw::metask_agentcore_jobs_api_v1>(), 56);
         assert_eq!(

@@ -184,6 +184,83 @@ const SESSION_TASK_UPDATE_PROPS: []const json.PropSpec = &.{
     json.PropSpec{ .name = "addBlockedBy", .type = "array", .description = "Task ids that block this task", .items_type = "string" },
 };
 
+const TASK_BASIS_PROP: json.PropSpec = .{ .name = "basis", .type = "string", .description = "Required with status=completed: the rule, requirement or instruction the conclusion rests on, quoted word for word, and where it is written (file, section, or the task statement)." };
+const TASK_EVIDENCE_PROP: json.PropSpec = .{ .name = "evidence", .type = "string", .description = "Required with status=completed: what you actually observed that meets the basis (file contents, command output, figures), and where." };
+const TASK_OVERTURNED_BY_PROP: json.PropSpec = .{ .name = "overturned_by", .type = "string", .description = "Required to reopen a closed task (status=pending or in_progress): the new evidence or rule text that overturns the recorded basis, quoted, and where it is." };
+const TASK_CONCLUSION_PROP: json.PropSpec = .{ .name = "conclusion", .type = "string", .description = "Required with status=completed: the conclusion you reached. Required with failed or deleted: why the task is dropped." };
+
+const TASK_VERIFICATION_PROP: json.PropSpec = .{
+    .name = "verification",
+    .type = "object",
+    .description = "How completing this task is checked. When Bash is available the host refuses status=completed until this exact command has run through Bash in this session, in an earlier turn and after the last file change, and exited 0. Set it when creating the task or later with TaskUpdate, and replace it with TaskUpdate whenever the right check changes.",
+    .object_props = &.{
+        json.PropSpec{ .name = "criteria", .type = "string", .description = "What is checked and what result counts as passing, including the number for any limit (e.g. 'peak executor memory at most 1.2x the baseline')" },
+        json.PropSpec{ .name = "command", .type = "string", .description = "Shell command that exits 0 only when the criteria hold, and non-zero otherwise, also when a value could not be measured. No unquoted ';', '|', '||', '&' or line break, because they hide the exit code; put a longer check in a script file" },
+    },
+    .object_required = &.{ "criteria", "command" },
+};
+
+const TaskVariant = struct { description: []const u8, prop_specs: []const json.PropSpec };
+
+fn taskVariant(name: []const u8, tinykg: bool, preview: @import("metacodes-ai").preview.Features) ?TaskVariant {
+    if (preview.task_verification) {
+        inline for (.{ "TaskCreate", "TaskUpdate" }) |task_tool| {
+            if (std.mem.eql(u8, name, task_tool)) return switch (tinykg) {
+                inline else => |graph| switch (preview.task_evidence) {
+                    inline else => |evidence| comptime withVerification(task_tool, graph, evidence),
+                },
+            };
+        }
+    }
+    return if (preview.task_evidence) taskEvidenceVariant(name, tinykg) else null;
+}
+
+fn withVerification(comptime name: []const u8, comptime tinykg: bool, comptime evidence: bool) TaskVariant {
+    const creating = std.mem.eql(u8, name, "TaskCreate");
+    const base: TaskVariant = if (evidence)
+        taskEvidenceVariant(name, tinykg).?
+    else if (creating) .{
+        .description = if (tinykg) descriptions.TASK_CREATE_TINYKG_DESC else descriptions.TASK_CREATE_SESSION_DESC,
+        .prop_specs = builtinEntry(name).?.input_schema.prop_specs.?,
+    } else .{
+        .description = if (tinykg) descriptions.TASK_UPDATE_TINYKG_DESC else descriptions.TASK_UPDATE_SESSION_DESC,
+        .prop_specs = if (tinykg) builtinEntry(name).?.input_schema.prop_specs.? else SESSION_TASK_UPDATE_PROPS,
+    };
+    return .{
+        .description = base.description ++ if (creating) descriptions.TASK_CREATE_VERIFICATION_GUIDANCE else descriptions.TASK_UPDATE_VERIFICATION_GUIDANCE,
+        .prop_specs = base.prop_specs ++ &[_]json.PropSpec{TASK_VERIFICATION_PROP},
+    };
+}
+
+fn taskEvidenceVariant(name: []const u8, tinykg: bool) ?TaskVariant {
+    if (std.mem.eql(u8, name, "TaskCreate")) return .{
+        .description = if (tinykg) descriptions.TASK_CREATE_TINYKG_EVIDENCE_DESC else descriptions.TASK_CREATE_SESSION_EVIDENCE_DESC,
+        .prop_specs = comptime builtinEntry("TaskCreate").?.input_schema.prop_specs.? ++ &[_]json.PropSpec{
+            .{ .name = "objects", .type = "array", .description = "Create one task per listed object (for example one per claim, file or record), titled \"<subject>: <object>\" with the same description. At most 200.", .items_type = "string" },
+        },
+    };
+    if (std.mem.eql(u8, name, "TaskUpdate")) return if (tinykg) .{
+        .description = descriptions.TASK_UPDATE_TINYKG_EVIDENCE_DESC,
+        .prop_specs = comptime &(withConclusion(builtinEntry("TaskUpdate").?.input_schema.prop_specs.?) ++ [_]json.PropSpec{ TASK_BASIS_PROP, TASK_EVIDENCE_PROP, TASK_OVERTURNED_BY_PROP }),
+    } else .{
+        .description = descriptions.TASK_UPDATE_SESSION_EVIDENCE_DESC,
+        .prop_specs = SESSION_TASK_UPDATE_PROPS ++ &[_]json.PropSpec{ TASK_CONCLUSION_PROP, TASK_BASIS_PROP, TASK_EVIDENCE_PROP, TASK_OVERTURNED_BY_PROP },
+    };
+    if (std.mem.eql(u8, name, "TaskStop")) return .{
+        .description = descriptions.TASK_STOP_EVIDENCE_DESC,
+        .prop_specs = builtinEntry("TaskStop").?.input_schema.prop_specs.?,
+    };
+    return null;
+}
+
+fn withConclusion(comptime specs: []const json.PropSpec) [specs.len]json.PropSpec {
+    var out = specs[0..specs.len].*;
+    for (&out) |*spec| {
+        if (std.mem.eql(u8, spec.name, TASK_CONCLUSION_PROP.name)) spec.* = TASK_CONCLUSION_PROP;
+    }
+    return out;
+}
+
 const MONITOR_EVENTS_PROP_SPECS: []const json.PropSpec = &.{
     .{ .name = "command", .type = "string", .description = "Shell command to run; each stdout line becomes an event" },
     .{ .name = "description", .type = "string", .description = "Short description of what is being monitored, shown in every event notification" },
@@ -633,7 +710,7 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskUpdate",
         .category = .read,
-        .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Close every claimed task with a verified conclusion and actual acts_on/uses/produces when known, then inspect the returned frontier.",
+        .description = "Update a task's status (pending/in_progress/completed/failed/deleted) and/or fields. For persistent kg-* tasks: claim with in_progress before work (the successful response contains the bounded task_packet); completed/failed are terminal while preserving the stable id; deleted is only a compatibility alias for failed. Set completed only after a check run in this session showed the result, and give that result as the conclusion; work that was not measured or could not be compared is not completed, so leave its task open. Add actual acts_on/uses/produces when known, then inspect the returned frontier.",
         .describe_fn = descriptions.describeTaskUpdate,
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The id of the task to update" },
@@ -644,7 +721,7 @@ pub const registry: []const ToolEntry = &.{
             .{ .name = "owner", .type = "string", .description = "New owner (agent name)" },
             .{ .name = "addBlocks", .type = "array", .description = "Task ids that this task blocks", .items_type = "string" },
             .{ .name = "addBlockedBy", .type = "array", .description = "Task ids that block this task", .items_type = "string" },
-            .{ .name = "conclusion", .type = "string", .description = "On completion: one-line summary of what this task accomplished (used as closure evidence)." },
+            .{ .name = "conclusion", .type = "string", .description = "On completion: one line with what was done and the result its check showed (used as closure evidence)." },
             .{ .name = "acts_on", .type = "array", .description = "On completion: objects/files/modules this task actually acted on (KG projection).", .items_type = "string" },
             .{ .name = "uses", .type = "array", .description = "On completion: methods/concepts/tools this task actually used (KG projection).", .items_type = "string" },
             .{ .name = "produces", .type = "array", .description = "On completion: artifacts/outputs this task produced (KG projection).", .items_type = "string" },
@@ -654,7 +731,7 @@ pub const registry: []const ToolEntry = &.{
     .{
         .name = "TaskStop",
         .category = .read,
-        .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed).",
+        .description = "Stop a task by id. For a backgrounded agent job (agent_* id, or agent_job_id arg), requests termination of the running subagent. For a todo task id, marks it completed (shortcut for TaskUpdate status=completed, under the same condition: a check run in this session showed the result).",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "taskId", .type = "string", .description = "The task id (todo id or agent_* job id) to stop" },
             .{ .name = "agent_job_id", .type = "string", .description = "Alternative: the backgrounded agent job id to terminate" },
@@ -699,7 +776,7 @@ pub const registry: []const ToolEntry = &.{
         .description = "Fan out a batch of subagents in parallel: one subagent per item, each running the same prompt template with the item's fields substituted. Use `{field}` placeholders in prompt_template (e.g. \"Review the file {path} for {concern}\") and pass items as an array of objects. Prefer this over emitting many individual Task calls when running the SAME task over a list of inputs — it guarantees parallel fan-out, avoids repeating the prompt, and returns aggregated results. Runs up to 8 concurrently; max 32 items. Results are returned inline (not persisted); for long-running detached work use Task with run_in_background.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "prompt_template", .type = "string", .description = "Prompt with {field} placeholders substituted per item. {{ }} are literal braces." },
-            .{ .name = "items", .type = "array", .description = "Array of objects; each spawns one subagent with the template filled from its fields." },
+            .{ .name = "items", .type = "array", .description = "Array of objects; each spawns one subagent with the template filled from its fields.", .items_type = "object" },
             .{ .name = "subagent_type", .type = "string", .description = "Agent type for all items (Explore/Plan/general-purpose/custom); defaults to general-purpose" },
             .{ .name = "max_turns", .type = "integer", .description = "Max agent loop turns per subagent (default 20)" },
         }, .required = &.{ "prompt_template", "items" } },
@@ -746,8 +823,8 @@ pub const registry: []const ToolEntry = &.{
         .description = "Searches the web and returns matching results. allowed_domains narrows the search scope; blocked_domains filters final returned results.",
         .input_schema = .{ .type = "object", .prop_specs = &.{
             .{ .name = "query", .type = "string", .description = "The search query to use." },
-            .{ .name = "allowed_domains", .type = "array", .description = "Restrict search results to these domains." },
-            .{ .name = "blocked_domains", .type = "array", .description = "Exclude these domains from final returned results." },
+            .{ .name = "allowed_domains", .type = "array", .description = "Restrict search results to these domains.", .items_type = "string" },
+            .{ .name = "blocked_domains", .type = "array", .description = "Exclude these domains from final returned results.", .items_type = "string" },
         }, .required = &.{"query"} },
         .execute = .{ .legacy_inline = web_search_tool.execute },
         .display_name = "Web Search",
@@ -916,17 +993,21 @@ pub fn toToolDefinitionsFull(
     for (registry) |*tool| {
         if (!tool.offeredIn(offer)) continue;
         const monitor_events = preview.monitor_events and std.mem.eql(u8, tool.name, "Monitor");
+        const task_variant = taskVariant(tool.name, offer.tinykg, preview);
         const desc: []const u8 = blk: {
             // env override(slot "TOOL_DESC_<UPPER_NAME>")优先于 describe_fn / 静态描述。
             // 用于提示词 A/B 实验:同一二进制按 env 切换工具描述,无需重编译。
             if (overrideToolDesc(allocator, tool.name)) |ov| break :blk ov;
             if (monitor_events) break :blk monitor_tool.EVENTS_DESCRIPTION;
+            if (task_variant) |variant| break :blk variant.description;
             if (prompt_ctx) |pc| {
                 if (tool.describe_fn) |df| break :blk try df(allocator, pc);
             }
             break :blk tool.description;
         };
-        const prop_specs = if (!offer.tinykg and std.mem.eql(u8, tool.name, "TaskUpdate"))
+        const prop_specs = if (task_variant) |variant|
+            variant.prop_specs
+        else if (!offer.tinykg and std.mem.eql(u8, tool.name, "TaskUpdate"))
             SESSION_TASK_UPDATE_PROPS
         else if (monitor_events)
             MONITOR_EVENTS_PROP_SPECS
@@ -997,6 +1078,10 @@ pub fn redescribeForContext(
             }
             if (t.describe_fn) |df| {
                 d.description = try df(allocator, prompt_ctx);
+            }
+            if (taskVariant(d.name, prompt_ctx.tinykg_enabled, prompt_ctx.preview)) |variant| {
+                d.description = variant.description;
+                d.input_schema.prop_specs = variant.prop_specs;
             }
         }
     }
@@ -1592,6 +1677,67 @@ test "toToolDefinitions keeps every builtin resident and always offers ToolSearc
     try std.testing.expect(found_call_tool);
 }
 
+fn collectArraysWithoutItems(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    path: []const u8,
+    out: *std.ArrayList(u8),
+) !void {
+    switch (value) {
+        .object => |object| {
+            if (object.get("type")) |ty| {
+                const is_array = switch (ty) {
+                    .string => |s| std.mem.eql(u8, s, "array"),
+                    .array => |types| for (types.items) |t| {
+                        if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+                    } else false,
+                    else => false,
+                };
+                if (is_array and object.get("items") == null) {
+                    try out.appendSlice(arena, path);
+                    try out.append(arena, '\n');
+                }
+            }
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                const child = try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, entry.key_ptr.* });
+                try collectArraysWithoutItems(arena, entry.value_ptr.*, child, out);
+            }
+        },
+        .array => |items| for (items.items, 0..) |item, i| {
+            const child = try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, i });
+            try collectArraysWithoutItems(arena, item, child, out);
+        },
+        else => {},
+    }
+}
+
+test "every builtin tool schema declares items for each array at any depth" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const skill_tool = @import("skills/runtime/model_tool.zig");
+
+    const Named = struct { name: []const u8, schema: json.InputSchema };
+    var schemas: std.ArrayList(Named) = .empty;
+    for (registry) |tool| try schemas.append(arena, .{ .name = tool.name, .schema = tool.input_schema });
+    try schemas.append(arena, .{ .name = "TaskUpdate(session)", .schema = .{ .prop_specs = SESSION_TASK_UPDATE_PROPS } });
+    try schemas.append(arena, .{ .name = "Monitor(monitor_events)", .schema = .{ .prop_specs = MONITOR_EVENTS_PROP_SPECS } });
+    try schemas.append(arena, .{ .name = skill_tool.TOOL_NAME, .schema = .{ .prop_specs = &skill_tool.INPUT_PROPERTIES } });
+
+    const offer_pc = PromptContext{ .preview = @import("metacodes-ai").preview.Features.all, .agent_teams = true };
+    for (try toToolDefinitionsFull(arena, null, &offer_pc)) |def| try schemas.append(arena, .{ .name = def.name, .schema = def.input_schema });
+
+    var missing: std.ArrayList(u8) = .empty;
+    for (schemas.items) |named| {
+        var buf: std.ArrayList(u8) = .empty;
+        try @import("metacodes-ai").api.request.serializeInputSchema(named.schema, &buf, arena);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, buf.items, .{});
+        try collectArraysWithoutItems(arena, parsed, named.name, &missing);
+    }
+    try std.testing.expectEqualStrings("", missing.items);
+}
+
 fn monitorDefinition(defs: []const json.ToolDefinition) !json.ToolDefinition {
     for (defs) |d| if (std.mem.eql(u8, d.name, "Monitor")) return d;
     return error.MonitorNotAdvertised;
@@ -1632,6 +1778,50 @@ test "Monitor schema and description stay byte-identical unless monitor_events i
         if (std.mem.eql(u8, prop.name, "timeout_ms")) has_timeout = true;
     }
     try std.testing.expect(has_timeout);
+}
+
+test "Task tool definitions change only while task_evidence or task_verification is enabled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Features = @import("metacodes-ai").preview.Features;
+    for ([_]bool{ true, false }) |tinykg| {
+        const plain = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg });
+        const others = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg, .preview = Features.all.with(.task_evidence, false).with(.task_verification, false) });
+        for ([_]Features{ .{ .task_evidence = true }, .{ .task_verification = true }, .{ .task_evidence = true, .task_verification = true } }) |preview| {
+            const enabled = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg, .preview = preview });
+            const redescribed = try toToolDefinitionsFull(a, null, &.{ .tinykg_enabled = tinykg });
+            try redescribeForContext(a, redescribed, &.{ .tinykg_enabled = tinykg, .preview = preview });
+            for ([_]struct { tool: []const u8, evidence_field: []const u8 }{
+                .{ .tool = "TaskCreate", .evidence_field = "objects" },
+                .{ .tool = "TaskUpdate", .evidence_field = "overturned_by" },
+            }) |case| {
+                const definition = definitionNamed(enabled, case.tool);
+                try std.testing.expectEqualDeep(definitionNamed(plain, case.tool), definitionNamed(others, case.tool));
+                try std.testing.expectEqualDeep(definition, definitionNamed(redescribed, case.tool));
+                for ([_][]const u8{ case.evidence_field, "verification" }) |field| {
+                    try std.testing.expect(!hasProp(definitionNamed(plain, case.tool), field));
+                }
+                try std.testing.expectEqual(preview.task_evidence, hasProp(definition, case.evidence_field));
+                try std.testing.expectEqual(preview.task_verification, hasProp(definition, "verification"));
+                for (definition.input_schema.prop_specs.?, 0..) |prop, index| {
+                    for (definition.input_schema.prop_specs.?[0..index]) |earlier| {
+                        try std.testing.expect(!std.mem.eql(u8, earlier.name, prop.name));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn definitionNamed(defs: []const json.ToolDefinition, name: []const u8) json.ToolDefinition {
+    for (defs) |def| if (std.mem.eql(u8, def.name, name)) return def;
+    unreachable;
+}
+
+fn hasProp(def: json.ToolDefinition, name: []const u8) bool {
+    for (def.input_schema.prop_specs.?) |prop| if (std.mem.eql(u8, prop.name, name)) return true;
+    return false;
 }
 
 test "toToolDefinitionsWithDyn appends dynamic tools after static (no server-tool web_search)" {

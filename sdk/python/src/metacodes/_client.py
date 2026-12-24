@@ -660,7 +660,7 @@ class Runtime:
         diagnostic = n.OwnedBytes()
         status = fn(self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
         data = self._lib.take_bytes(output)
-        self._lib.check(operation, status, diagnostic)
+        self._lib.check(operation, status, diagnostic, data)
         return json.loads(data.decode("utf-8"))
 
     def list_sessions(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -677,6 +677,27 @@ class Runtime:
 
     def migrate_sessions(self, request: Dict[str, Any]) -> Dict[str, Any]:
         return self._transcript_call("transcript.migrate_sessions", self._lib.api.transcript.contents.migrate_sessions, request)
+
+    def session_occupancy(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.session_occupancy", self._lib.api.transcript.contents.session_occupancy, request)
+
+    def request_handoff(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.request_handoff", self._lib.api.transcript.contents.request_handoff, request)
+
+    def delete_session(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.delete_session", self._lib.api.transcript.contents.delete_session, request)
+
+    def import_session(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        return self._transcript_call("transcript.import_session", self._lib.api.transcript.contents.import_session, request)
+
+    def import_progress(self, copy_id: str) -> Dict[str, Any]:
+        slot = n.optional_slot(self._lib.api.transcript.contents, "import_progress")
+        if slot is None:
+            raise RuntimeError("transcript.import_progress is unavailable in this library")
+        return self._transcript_call("transcript.import_progress", slot, {"copy_id": copy_id})
+
+    def describe_directories(self) -> Dict[str, Any]:
+        return self._transcript_call("runtime.describe_directories", self._lib.api.runtime.contents.describe_directories, {})
 
     def close(self, timeout: Optional[float] = None) -> None:
         """Close every Session (see :meth:`Session.close`; ``timeout`` applies
@@ -813,6 +834,7 @@ class Session:
         initial_goal_json: str = "",
         persist_transcript: bool = False,
         auto_title: Optional[bool] = None,
+        sync_gate: bool = False,
         diagnostic_events: bool = False,
         extended_events: bool = False,
         background_host_tools: bool = True,
@@ -831,6 +853,8 @@ class Session:
     ) -> None:
         if not isinstance(persist_transcript, bool):
             raise TypeError("persist_transcript must be a boolean")
+        if not isinstance(sync_gate, bool):
+            raise TypeError("sync_gate must be a boolean")
         if auto_title is not None and not isinstance(auto_title, bool):
             raise TypeError("auto_title must be a boolean or None")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
@@ -923,7 +947,7 @@ class Session:
             config.auto_title_code = n.AUTO_TITLE_DEFAULT
         else:
             config.auto_title_code = n.AUTO_TITLE_ON if auto_title else n.AUTO_TITLE_OFF
-        config.reserved1 = 0
+        config.sync_gate_code = n.SYNC_GATE_ON if sync_gate else n.SYNC_GATE_OFF
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)
@@ -944,7 +968,7 @@ class Session:
         diagnostic = n.OwnedBytes()
         if initial_goal_json:
             control = self._lib.api.session_control.contents
-            if control.struct_size < n.SessionControlApi.initialize.offset + ctypes.sizeof(ctypes.c_void_p) or not control.initialize:
+            if n.optional_slot(control, "initialize") is None:
                 raise RuntimeError("Session initialization is unavailable in this library")
             initialize = n.SessionInitializeConfig(struct_size=ctypes.sizeof(n.SessionInitializeConfig))
             initialize.create_config = ctypes.pointer(config)
@@ -1212,7 +1236,7 @@ class Session:
             bridge = None
             if constraints is not None or request_gate is not None:
                 table = self._lib.api.session.contents
-                if table.struct_size < 80 or not table.run_input_constrained:
+                if n.optional_slot(table, "run_input_constrained") is None:
                     raise RuntimeError("the AgentCore library has no per-Run constraints extension")
                 if constraints is not None and not isinstance(constraints, dict):
                     raise TypeError("constraints must be a dict")
@@ -1313,7 +1337,7 @@ class Session:
 
     def abort_shell(self, operation_id: int) -> None:
         table = self._lib.api.session.contents
-        if table.struct_size < 88 or not table.abort_shell:
+        if n.optional_slot(table, "abort_shell") is None:
             raise RuntimeError("the AgentCore library has no shell abort extension")
         diagnostic = n.OwnedBytes()
         with self._borrow_handle() as handle:
@@ -1376,7 +1400,7 @@ class Session:
         if not isinstance(custom_title, str):
             raise TypeError("custom_title must be a string")
         control = self._lib.api.session_control.contents
-        if control.struct_size < n.SessionControlApi.rename_session.offset + ctypes.sizeof(ctypes.c_void_p) or not control.rename_session:
+        if n.optional_slot(control, "rename_session") is None:
             raise RuntimeError("session.rename_session is unavailable in this library")
         arena = n.ViewArena()
         output = n.OwnedBytes()
@@ -1386,7 +1410,22 @@ class Session:
                 handle, arena.view(json.dumps({"custom_title": custom_title})), ctypes.byref(output), ctypes.byref(diagnostic)
             )
         data = self._lib.take_bytes(output)
-        self._lib.check("session.rename_session", status, diagnostic)
+        self._lib.check("session.rename_session", status, diagnostic, data)
+        return json.loads(data.decode("utf-8"))
+
+    def handoff(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        control = self._lib.api.session_control.contents
+        if n.optional_slot(control, "handoff") is None:
+            raise RuntimeError("session.handoff is unavailable in this library")
+        arena = n.ViewArena()
+        output = n.OwnedBytes()
+        diagnostic = n.OwnedBytes()
+        with self._borrow_handle() as handle:
+            status = control.handoff(
+                handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic)
+            )
+        data = self._lib.take_bytes(output)
+        self._lib.check("session.handoff", status, diagnostic, data)
         return json.loads(data.decode("utf-8"))
 
     def set_run_policy(self, policy: Dict[str, Any]) -> Dict[str, Any]:
@@ -1476,10 +1515,9 @@ class Session:
         diagnostic = n.OwnedBytes()
         with self._borrow_handle() as handle:
             status = call(handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
-        if status != n.STATUS_OK:
-            self._lib.take_bytes(output)
-        self._lib.check(operation, status, diagnostic)
-        return json.loads(self._lib.take_bytes(output).decode("utf-8"))
+        data = self._lib.take_bytes(output)
+        self._lib.check(operation, status, diagnostic, data)
+        return json.loads(data.decode("utf-8"))
 
     def set_permission_mode(self, mode: str) -> None:
         permission_code = n.permission_mode_code(mode)

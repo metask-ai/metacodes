@@ -8,6 +8,7 @@ const terminal = @import("platform").terminal;
 pub const tui_file = if (builtin.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui";
 pub const choice_env_name = "METACODES_TUI";
 pub const newline_env_name = "METACODES_TUI_NEWLINE";
+pub const sessions_root_env_name = "METACODES_TUI_SESSIONS_ROOT";
 pub const zig_flag = "--zig-tui";
 
 var saved_argv: []const [:0]const u8 = &.{};

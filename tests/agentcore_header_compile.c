@@ -1,6 +1,6 @@
 #include <metask/agentcore.h>
 
-_Static_assert(METASK_AGENTCORE_ABI_REVISION == 37,
+_Static_assert(METASK_AGENTCORE_ABI_REVISION == 38,
                "AgentCore revision changed");
 _Static_assert(sizeof(metask_agentcore_runtime_config_v1) == 96,
                "RuntimeConfigV1 layout changed");
@@ -10,7 +10,7 @@ _Static_assert(sizeof(metask_agentcore_runtime_settings_v1) == 136,
                "RuntimeSettingsV1 layout changed");
 _Static_assert(sizeof(metask_agentcore_model_price_v1) == 72,
                "ModelPriceV1 layout changed");
-_Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x1fULL,
+_Static_assert(METASK_AGENTCORE_PREVIEW_ALL == 0x7fULL,
                "preview bits changed");
 _Static_assert(sizeof(metask_agentcore_api_v1) == 144,
                "AgentCore root layout changed");
@@ -37,6 +37,8 @@ _Static_assert(METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED == 35u,
                "checkpoint superseded status changed");
 _Static_assert(METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED == 36u,
                "transcript format unsupported status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_SESSION_HANDOFF_IN_PROGRESS == 37u,
+               "session hand-over status changed");
 _Static_assert(METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 == 128ULL &&
                    METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT == 8u &&
                    offsetof(metask_agentcore_runtime_settings_v1, writer_product) == 104 &&
@@ -60,37 +62,43 @@ _Static_assert(offsetof(metask_agentcore_run_options_v1, stream_retry_budget) ==
                "RunOptionsV1 stream retry budget moved");
 _Static_assert(METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 == 8u,
                "stream retry budget limit changed");
-_Static_assert(sizeof(metask_agentcore_runtime_api_v1) == 40,
+_Static_assert(sizeof(metask_agentcore_runtime_api_v1) == 48,
                "Runtime table layout changed");
 _Static_assert(offsetof(metask_agentcore_runtime_api_v1, lock_process_spawn) == 24,
                "Runtime table lock_process_spawn moved");
 _Static_assert(offsetof(metask_agentcore_runtime_api_v1, unlock_process_spawn) == 32,
                "Runtime table unlock_process_spawn moved");
+_Static_assert(offsetof(metask_agentcore_runtime_api_v1, describe_directories) == 40,
+               "Runtime table describe_directories moved");
 _Static_assert(sizeof(metask_agentcore_session_api_v1) == 88 &&
                    offsetof(metask_agentcore_session_api_v1, run_input_constrained) == 72 &&
                    offsetof(metask_agentcore_session_api_v1, abort_shell) == 80,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
-_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 184 &&
+_Static_assert(sizeof(metask_agentcore_session_control_api_v1) == 192 &&
                    offsetof(metask_agentcore_session_control_api_v1, poll_events) == 128 &&
                    offsetof(metask_agentcore_session_control_api_v1, append_input) == 136 &&
                    offsetof(metask_agentcore_session_control_api_v1, initialize) == 144 &&
                    offsetof(metask_agentcore_session_control_api_v1, export_state) == 152 &&
                    offsetof(metask_agentcore_session_control_api_v1, rollback_for_retry) == 160 &&
                    offsetof(metask_agentcore_session_control_api_v1, export_increment) == 168 &&
-                   offsetof(metask_agentcore_session_control_api_v1, rename_session) == 176,
+                   offsetof(metask_agentcore_session_control_api_v1, rename_session) == 176 &&
+                   offsetof(metask_agentcore_session_control_api_v1, handoff) == 184,
                "Session Control table layout changed");
 _Static_assert(sizeof(metask_agentcore_session_create_config_v1) == 88 &&
                    offsetof(metask_agentcore_session_create_config_v1, auto_title_code) == 80 &&
-                   offsetof(metask_agentcore_session_create_config_v1, reserved1) == 84 &&
+                   offsetof(metask_agentcore_session_create_config_v1, sync_gate_code) == 84 &&
+                   METASK_AGENTCORE_SYNC_GATE_OFF == 0u &&
+                   METASK_AGENTCORE_SYNC_GATE_ON == 1u &&
                    METASK_AGENTCORE_AUTO_TITLE_DEFAULT == 0u &&
                    METASK_AGENTCORE_AUTO_TITLE_ON == 1u &&
                    METASK_AGENTCORE_AUTO_TITLE_OFF == 2u,
                "Session Create config layout changed");
 _Static_assert(sizeof(metask_agentcore_session_initialize_config_v1) == 48 &&
                    offsetof(metask_agentcore_session_initialize_config_v1, initial_goal_json) == 24 &&
-                   offsetof(metask_agentcore_session_initialize_config_v1, restore_transcript) == 40,
+                   offsetof(metask_agentcore_session_initialize_config_v1, restore_transcript) == 40 &&
+                   offsetof(metask_agentcore_session_initialize_config_v1, sync_gate_code) == 44,
                "Session initialization layout changed");
 _Static_assert(sizeof(metask_agentcore_skill_api_v1) == 40,
                "Skill table layout changed");
@@ -106,12 +114,15 @@ _Static_assert(offsetof(metask_agentcore_api_v1, transcript) == 112 &&
 _Static_assert(offsetof(metask_agentcore_api_v1, teamwork) == 136 &&
                    sizeof(metask_agentcore_teamwork_api_v1) == 48,
                "AgentCore root teamwork table moved");
-_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 80 &&
+_Static_assert(sizeof(metask_agentcore_transcript_api_v1) == 104 &&
                    offsetof(metask_agentcore_transcript_api_v1, delete_session) == 40 &&
                    offsetof(metask_agentcore_transcript_api_v1, export_session) == 48 &&
                    offsetof(metask_agentcore_transcript_api_v1, rename_session) == 56 &&
                    offsetof(metask_agentcore_transcript_api_v1, set_archived) == 64 &&
                    offsetof(metask_agentcore_transcript_api_v1, migrate_sessions) == 72 &&
+                   offsetof(metask_agentcore_transcript_api_v1, session_occupancy) == 80 &&
+                   offsetof(metask_agentcore_transcript_api_v1, request_handoff) == 88 &&
+                   offsetof(metask_agentcore_transcript_api_v1, import_progress) == 96 &&
                    offsetof(metask_agentcore_run_result_v1, transcript_outcome_code) == 48 &&
                    offsetof(metask_agentcore_run_result_v1, transcript_error_code) == 52 &&
                    offsetof(metask_agentcore_compact_result_v1, transcript_outcome_code) == 72 &&

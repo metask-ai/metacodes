@@ -162,7 +162,9 @@ left checked cannot leave installs and updates pointing at it.
 --product`. For AgentCore it reads every archive, wheel and Node package back,
 compares them with each other and with the ledger, refuses anything that is not
 an AgentCore deliverable, and compares every asset with the `SHA256SUMS` of every
-published release. For the main project it requires the units, each stating the
+published release. The job then removes the Node packages: they are the input of
+the npm packages (stage C′), and neither the release nor its `SHA256SUMS` carries
+them. For the main project it requires the units, each stating the
 tree's ABI revision, and refuses any AgentCore deliverable.
 
 **The rehearsal.** `SDK bindings` runs `agentcore_release.py rehearse` on every PR:
@@ -392,8 +394,8 @@ branch `release/agentcore-<version>`, and opens `release(agentcore): <version>`
 with the `release` label. The main project's version files are left alone, as the
 main-project cut leaves AgentCore's alone. One release PR is in flight at a time.
 
-The PR is gated by the ordinary ruleset (four required checks, branch up to
-date). Its merge commit carries the bare version before any tag exists, which
+The PR is gated by the ordinary ruleset (five required checks; the branch
+need not be up to date). Its merge commit carries the bare version before any tag exists, which
 the existing chain refuses (`release:manifest` stable channel needs `git
 describe --exact-match`); CI therefore runs `check_version_state.py
 --rehearse` first, which on a `release/<version>` head (and on main's own run
@@ -544,7 +546,8 @@ skips each package the registry already has at that version, so a rerun
 finishes what a failed run left. `npm_publish.py stage --product` stages only
 the product the tag releases: the `@metask-labs/agentcore*` packages on an
 `agentcore-vX.Y.Z` tag, the `@metask-labs/metacodes*` packages on a bare tag,
-and all thirteen on a dry run.
+and all thirteen on a dry run. The packed files are the run's `npm-packages`
+artifact, kept for 7 days.
 
 Trusted publishing is configured per package and only for a package that
 exists. `python3 scripts/npm_publish.py bootstrap`, run once by a maintainer
@@ -556,21 +559,31 @@ Each package's Trusted Publisher is then GitHub Actions with organization
 
 A maintainer can publish a release's packages from their own machine when the
 workflow cannot, for example a release cut before its npm step worked.
-For older Node archives with a fixed library path, run the publisher from
-the matching release tag to preserve that layout.
-`npm_publish.py fetch` downloads the release's archives with `gh` and checks
-each against its `.sha256`; `stage` and `publish --manual` then pack them and
-publish with the maintainer's `npm login` (npm asks for its two-factor
-confirmation on each package). A manual publish carries no provenance and,
-like the workflow, skips what the registry already has:
+`publish --manual` publishes with the maintainer's `npm login` (npm asks for its
+two-factor confirmation on each package). A manual publish carries no provenance
+and, like the workflow, skips what the registry already has.
+
+AgentCore is published from the `npm-packages` artifact of the tag's
+`release.yml` run, which already holds the packed files. Once it has expired, a
+dry run of `release.yml` on the tag builds it again:
 
 ```sh
-python3 scripts/npm_publish.py fetch --tag agentcore-vX.Y.Z --dist /tmp/npm-dist
-python3 scripts/npm_publish.py stage --product agentcore --dist /tmp/npm-dist --work /tmp/npm-work --out /tmp/npm-out
+gh run list -R metask-ai/metacodes --workflow release.yml --branch agentcore-vX.Y.Z
+gh run download <run id> -R metask-ai/metacodes --name npm-packages --dir /tmp/npm-out
 python3 scripts/npm_publish.py publish --packages /tmp/npm-out --manual
 ```
 
-For the CLI, `--tag X.Y.Z` and `--product metacodes`.
+For AgentCore 0.21.0 to 0.23.0, whose releases carry the Node packages, run
+`fetch`, `stage` and `publish` of the publisher at the matching release tag.
+
+For the CLI, `npm_publish.py fetch` downloads the release's archives with `gh`
+and checks each against its `.sha256`, and `stage` packs them:
+
+```sh
+python3 scripts/npm_publish.py fetch --tag X.Y.Z --dist /tmp/npm-dist
+python3 scripts/npm_publish.py stage --product metacodes --dist /tmp/npm-dist --work /tmp/npm-work --out /tmp/npm-out
+python3 scripts/npm_publish.py publish --packages /tmp/npm-out --manual
+```
 
 ### Stage C″ — CDN publish (`scripts/cdn_publish.py`, run by the owner)
 

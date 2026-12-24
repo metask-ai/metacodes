@@ -464,7 +464,7 @@ pub const MockServer = struct {
     }
 
     /// `waitUntilResponseGated` 的上限:服务线程要先 accept、读完请求才进闸门,满载 CI 上给足余量。
-    const RESPONSE_GATE_WAIT_MS: i64 = 10_000;
+    const RESPONSE_GATE_WAIT_MS: i64 = 60_000;
 
     /// 等服务线程进入 `gateNextResponse` 设下的闸门。上限按 awake 时钟计,不按自旋次数:
     /// 一百万次 `Thread.yield()` 在空闲的 macOS 上只要 ~0.1 s,本核没有其它就绪线程时
@@ -681,6 +681,13 @@ pub const MockServer = struct {
                 const n = net.recv(conn, buf[total..][0..want]);
                 if (n <= 0) break;
                 total += @intCast(n);
+            }
+            var unread = content_length -| (total - he);
+            var discard: [64 * 1024]u8 = undefined;
+            while (unread > 0) {
+                const n = net.recv(conn, discard[0..@min(unread, discard.len)]);
+                if (n <= 0) break;
+                unread -= @intCast(n);
             }
         }
         return total;

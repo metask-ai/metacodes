@@ -213,12 +213,28 @@ pub const RestoreReport = struct {
 pub const TranscriptPersistOutcome = union(enum) {
     none,
     written,
+    meta_failed: core.transcript.FlushError,
     failed: core.transcript.FlushError,
+
+    pub fn owesSave(self: TranscriptPersistOutcome) bool {
+        return switch (self) {
+            .none, .written => false,
+            .meta_failed, .failed => true,
+        };
+    }
+
+    pub fn reason(self: TranscriptPersistOutcome) ?core.transcript.FlushError {
+        return switch (self) {
+            .none, .written => null,
+            .meta_failed, .failed => |err| err,
+        };
+    }
 };
 
 pub const TranscriptDescription = struct {
     persisting: bool = false,
     last_outcome: TranscriptPersistOutcome = .none,
+    content_id: ?core.content_id.ContentId = null,
 };
 
 pub const WebSearchDescription = struct {

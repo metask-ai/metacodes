@@ -6,8 +6,13 @@ const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const session_id = @import("metacodes-kernel").session_id;
+const msg_mod = @import("metacodes-kernel").message;
 const transcript = @import("transcript.zig");
 const session_import = @import("session_import.zig");
+const session_copy = @import("session_copy.zig");
+const session_lock = @import("session_lock.zig");
+const session_migrate = @import("session_migrate.zig");
+const log = @import("metacodes-base").util.log;
 
 pub const source_name = "metacodes";
 pub const transcript_name = "transcript.jsonl";
@@ -274,14 +279,16 @@ pub const RestoreError = error{
     SessionTooLarge,
     UnsupportedTranscriptFormat,
     WriteFailed,
+    NoSpace,
     OutOfMemory,
 };
 
-fn writeSessionFile(gpa: std.mem.Allocator, session_dir: []const u8, name: []const u8, bytes: []const u8) error{ WriteFailed, OutOfMemory }!void {
+fn writeSessionFile(gpa: std.mem.Allocator, session_dir: []const u8, name: []const u8, bytes: []const u8) error{ WriteFailed, NoSpace, OutOfMemory }!void {
     const path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ session_dir, name });
     defer gpa.free(path);
     util_fs.writeAtomicPrivate(gpa, path, bytes) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.NoSpace => error.NoSpace,
         else => error.WriteFailed,
     };
 }
@@ -304,16 +311,36 @@ pub fn restoreWithProduct(
     report_id: ?[]const u8,
     writer_product: []const u8,
 ) RestoreError!session_import.Imported {
-    if (report_id) |id| if (!isReportId(id)) return error.InvalidReportId;
-    const bytes = try session_import.readSessionFile(gpa, transcript_path);
-    defer gpa.free(bytes);
+    const restored = try restoreCopy(gpa, state_root, cwd, transcript_path, .{ .report_id = report_id, .writer_product = writer_product });
+    return .{ .id = restored.id, .message_count = restored.message_count };
+}
+
+pub const RestoreOptions = struct {
+    report_id: ?[]const u8 = null,
+    writer_product: []const u8 = transcript.DEFAULT_WRITER_PRODUCT,
+    earlier_state_dirs: []const []const u8 = &.{},
+    observer: ?session_migrate.CopyObserver = null,
+};
+
+pub const Restored = struct {
+    id: session_id.SessionId,
+    message_count: usize,
+    tool_results: session_migrate.ToolResultsCopied,
+};
+
+pub fn restoreCopy(
+    gpa: std.mem.Allocator,
+    state_root: transcript.StateRoot,
+    cwd: []const u8,
+    transcript_path: []const u8,
+    options: RestoreOptions,
+) RestoreError!Restored {
+    if (options.report_id) |id| if (!isReportId(id)) return error.InvalidReportId;
     const source_dir = std.fs.path.dirname(transcript_path) orelse return error.FileNotReadable;
-    const meta = readPresent(gpa, source_dir, meta_name, max_meta_bytes) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.ReadFailed => error.FileNotReadable,
-        error.FileTooLarge => error.InvalidSession,
-    };
-    defer if (meta) |owned| gpa.free(owned);
+    const source = try readSource(gpa, source_dir, transcript_path);
+    defer source.deinit(gpa);
+    const bytes = source.transcript;
+    const meta = source.meta;
     if (meta) |meta_bytes| transcript.checkWritableMetaBytes(meta_bytes, gpa) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
@@ -333,7 +360,7 @@ pub fn restoreWithProduct(
     const message_count = validated.message_count;
     if (message_count == 0) return error.EmptySession;
 
-    const final_meta = restoredMetaWithProduct(arena, meta, report_id, message_count, writer_product) catch |err| return switch (err) {
+    const final_meta = restoredMetaWithProduct(arena, meta, options.report_id, message_count, options.writer_product) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.MetaTooLarge => error.SessionTooLarge,
     };
@@ -344,13 +371,78 @@ pub fn restoreWithProduct(
         error.InvalidCwd => cwd,
     };
     const dir = try transcript.sessionDir(arena, state_root, session_cwd, sid);
-    util_fs.mkdirParents(dir) catch return error.WriteFailed;
-    var held = @import("session_lock.zig").SessionLock.acquire(dir) catch return error.WriteFailed;
-    errdefer transcript.deleteSession(gpa, state_root, session_cwd, sid) catch {};
+    if (std.fs.path.dirname(dir)) |project_dir| _ = try session_copy.removeAbandoned(gpa, project_dir);
+    util_fs.mkdirParents(dir) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
+    errdefer discard(gpa, dir, sid);
+    var held = session_lock.SessionLock.acquire(dir) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
     defer held.release();
-    try writeSessionFile(gpa, dir, transcript_name, validated.repaired_bytes orelse bytes);
+    try session_copy.begin(dir, &held);
+    const copied_transcript = validated.repaired_bytes orelse bytes;
+    const references = try session_copy.referencedToolResults(gpa, copied_transcript);
+    defer references.deinit(gpa);
+    const tool_results = try session_migrate.copyToolResults(gpa, try toolResultSources(arena, source_dir, options.earlier_state_dirs), dir, references.view(), options.observer);
+    try writeSessionFile(gpa, dir, transcript_name, copied_transcript);
     try writeSessionFile(gpa, dir, meta_name, final_meta);
-    return .{ .id = sid, .message_count = message_count };
+    session_copy.finish(dir);
+    return .{ .id = sid, .message_count = message_count, .tool_results = tool_results };
+}
+
+fn discard(gpa: std.mem.Allocator, session_dir: []const u8, id: session_id.SessionId) void {
+    if (std.fmt.allocPrint(gpa, "{s}/tool-results", .{session_dir})) |tool_results| {
+        defer gpa.free(tool_results);
+        util_fs.removeTreeNoFollow(gpa, tool_results, .{}) catch {};
+    } else |_| {}
+    transcript.deleteSessionDir(gpa, session_dir, id) catch |err|
+        log.warn("session_bundle", "unfinished copy {s} stays until the next copy: {s}", .{ session_dir, @errorName(err) });
+}
+
+fn toolResultSources(arena: std.mem.Allocator, source_dir: []const u8, earlier_state_dirs: []const []const u8) error{OutOfMemory}![]const []const u8 {
+    var sources: std.ArrayList([]const u8) = .empty;
+    try sources.append(arena, source_dir);
+    if (session_id.SessionId.fromSlice(std.fs.path.basename(source_dir))) |source_id| for (earlier_state_dirs) |state_dir|
+        try sources.append(arena, try std.fmt.allocPrint(arena, "{s}/agentcore/sessions/{s}", .{ state_dir, source_id.asSlice() }));
+    return sources.items;
+}
+
+const Source = struct {
+    transcript: []u8,
+    meta: ?[]u8,
+
+    fn deinit(self: Source, gpa: std.mem.Allocator) void {
+        gpa.free(self.transcript);
+        if (self.meta) |bytes| gpa.free(bytes);
+    }
+};
+
+const SOURCE_READ_ATTEMPTS = 8;
+const SOURCE_RETRY_MS = 5;
+
+fn readSource(gpa: std.mem.Allocator, source_dir: []const u8, transcript_path: []const u8) RestoreError!Source {
+    var attempt: usize = 1;
+    while (true) : (attempt += 1) {
+        const before = try readSourceMeta(gpa, source_dir);
+        defer if (before) |bytes| gpa.free(bytes);
+        const saved = try session_import.readSessionFile(gpa, transcript_path);
+        errdefer gpa.free(saved);
+        const after = try readSourceMeta(gpa, source_dir);
+        if (attempt == SOURCE_READ_ATTEMPTS or sameMeta(before, after)) return .{ .transcript = saved, .meta = after };
+        gpa.free(saved);
+        if (after) |bytes| gpa.free(bytes);
+        util_time.sleepMs(SOURCE_RETRY_MS);
+    }
+}
+
+fn readSourceMeta(gpa: std.mem.Allocator, source_dir: []const u8) RestoreError!?[]u8 {
+    return readPresent(gpa, source_dir, meta_name, max_meta_bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ReadFailed => error.FileNotReadable,
+        error.FileTooLarge => error.InvalidSession,
+    };
+}
+
+fn sameMeta(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 const testing = std.testing;
@@ -391,7 +483,7 @@ fn saveCompactedSession(state: *const TestState, cwd: []const u8, secret: []cons
     const sid = session_id.gen();
     var writer = try transcript.Writer.init(testing.allocator, cwd, state.stateRoot(), "test-model", sid);
     defer writer.deinit();
-    writer.flush(&conversation);
+    try testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&conversation));
     try testing.expect(!writer.needs_repair);
     return sid;
 }
@@ -504,6 +596,51 @@ test "restore copies an exported session into a new one that loads with the same
     const restored_transcript = try readTestFile(list[0].path, transcript_name);
     defer testing.allocator.free(restored_transcript);
     try testing.expectEqualStrings(bundle.files[0].redacted.text, restored_transcript);
+}
+
+test "export and restore keep a tool result of 20 MiB once escaped on a line past 16 MiB" {
+    var state: TestState = .{ .tmp = undefined };
+    try state.init();
+    defer state.deinit();
+    const content = try testing.allocator.alloc(u8, 10 * 1024 * 1024);
+    for (content, 0..) |*c, i| c.* = if (i % 2 == 0) '"' else '\\';
+    var conversation = Conversation.init(testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "cat out");
+    const call_blocks = try testing.allocator.alloc(msg_mod.Block, 1);
+    call_blocks[0] = .{ .tool_use = .{ .id = try testing.allocator.dupe(u8, "t1"), .name = try testing.allocator.dupe(u8, "Bash"), .input = try testing.allocator.dupe(u8, "{\"command\":\"cat out\"}") } };
+    try conversation.append(.{ .role = .assistant, .blocks = call_blocks });
+    const result_blocks = try testing.allocator.alloc(msg_mod.Block, 1);
+    result_blocks[0] = .{ .tool_result = .{ .tool_use_id = try testing.allocator.dupe(u8, "t1"), .content = content, .is_error = false } };
+    try conversation.append(.{ .role = .user, .blocks = result_blocks });
+    const sid = session_id.gen();
+    {
+        var writer = try transcript.Writer.init(testing.allocator, "/work/project", state.stateRoot(), "test-model", sid);
+        defer writer.deinit();
+        try testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&conversation));
+        try testing.expect(!writer.needs_repair);
+    }
+    const dir = try transcript.sessionDir(testing.allocator, state.stateRoot(), "/work/project", sid);
+    defer testing.allocator.free(dir);
+    var bundle = try collect(testing.allocator, dir);
+    defer bundle.deinit(testing.allocator);
+    try testing.expect(bundle.files[0].redacted.text.len > 20 * 1024 * 1024);
+    try state.tmp.dir.createDirPath(testing.io, "out");
+    const dest = try std.fmt.allocPrint(testing.allocator, "{s}/out", .{state.root()});
+    defer testing.allocator.free(dest);
+    try writeNew(testing.allocator, &bundle, dest);
+    const exported = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dest, transcript_name });
+    defer testing.allocator.free(exported);
+
+    const restored = try restore(testing.allocator, state.stateRoot(), "/other/project", exported, null);
+    try testing.expectEqual(@as(usize, 3), restored.message_count);
+    const list = try transcript.listSessions("/other/project", state.stateRoot(), testing.allocator);
+    defer transcript.freeSessionList(list, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), list.len);
+    var reloaded = Conversation.init(testing.allocator);
+    defer reloaded.deinit();
+    try transcript.loadTranscript(&reloaded, list[0].path, testing.allocator);
+    try testing.expectEqualStrings(content, reloaded.messages.items[2].blocks[0].tool_result.content);
 }
 
 test "restore without a report id keeps the title, and a transcript without meta.json gets its own" {
@@ -657,7 +794,7 @@ test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered me
 
     const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
     const repair_suffix = "\"}]}\n";
-    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line_len: usize = 128 * 1024 * 1024 - 1;
     const repair_line = try testing.allocator.alloc(u8, repair_line_len + 1);
     defer testing.allocator.free(repair_line);
     const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);

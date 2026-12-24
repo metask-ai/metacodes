@@ -808,6 +808,7 @@ pub const App = struct {
     transcript_conflict: ?@import("metacodes-internal").core.session_lock.LockHolder = null,
     transcript_format_unsupported: ?[]u8 = null,
     transcript_meta_error: ?anyerror = null,
+    transcript_not_opened: ?transcript.FlushError = null,
     /// `sessionDir()` published for other threads (web `GET /spans`); kept in
     /// step with `transcript_writer` by `publishSessionDir`.
     session_dir_cell: @import("metacodes-internal").telemetry.store.DirCell = .{},
@@ -838,7 +839,8 @@ pub const App = struct {
     hook_diagnostics: ?@import("metacodes-internal").permission.hooks.Diagnostics = null,
     /// 会话根目录:启动时对进程 cwd 拍的字符串快照。读它的有七处(Bash 子进程 chdir、
     /// Read/Write/Edit 的 base_dir、权限 match_ctx.cwd、沙箱 profile、系统提示词、
-    /// project_dir、KG 项目目录),而 agent 的工作本身就会改名/搬走目录。写它的只有两条路:
+    /// project_dir、KG 项目目录),而 agent 的工作本身就会改名/搬走目录。写它的有三条路:
+    /// `enterTeammateWorktree`(进程队友启动后换到自己的 worktree)、
     /// `refreshWorkspaceRoot`(每轮 run 装配前校验一次,改名了就整体跟过去)与
     /// `switchWorkingRoot`(EnterWorktree / ExitWorktree,run 中途也会发生;工具每次调用经
     /// HostServices.workingRoot 读当前值)。旧串一律退役,不释放。
@@ -1088,6 +1090,7 @@ pub const App = struct {
             .model_context = @import("metacodes-internal").api.model_context.ModelContext.init(allocator),
         };
         app.permission_ctx.sessions_root_abs = app.sessionsRoot();
+        app.permission_ctx.state_root_abs = app.stateRoot();
         login = null;
         errdefer if (app.oauth_session) |*session| session.deinit();
         if (owned_key) |key| app.route_strings.installSecret(key);
@@ -1454,7 +1457,7 @@ pub const App = struct {
         }
 
         // 初始化 job registry
-        app.jobs = JobRegistry.init(allocator) catch |err| blk: {
+        app.jobs = JobRegistry.initFor(allocator, app.stateRoot()) catch |err| blk: {
             @import("metacodes-internal").util.log.warn("job", "registry init failed: {s}", .{@errorName(err)});
             break :blk null;
         };
@@ -2926,7 +2929,10 @@ pub const App = struct {
         if (app.agent_jobs) |*aj| aj.deinit();
         // Swarm:abort+join 全 teammate → free（必须早于共享资源释放，同 agent_jobs 理由）。
         app.swarm.deinit();
-        if (app.transcript_writer) |*w| w.deinit();
+        if (app.transcript_writer) |*w| {
+            w.settleMeta(&app.conversation);
+            w.deinit();
+        }
         if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
         app.borrowed_session_dir = null;
         if (app.transcript_format_unsupported) |msg| app.allocator.free(msg);
@@ -5153,12 +5159,20 @@ pub const App = struct {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
                 app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => app.transcript_meta_error = err,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted => app.transcript_meta_error = err,
             else => {},
         }
     }
 
     fn initTranscriptWriter(app: *App) !void {
+        app.transcript_not_opened = null;
+        app.openTranscriptWriter() catch |err| {
+            if (@as(anyerror, err) == error.NoSpace or pfs.lastErrnoIsNoSpace()) app.transcript_not_opened = .no_space;
+            return err;
+        };
+    }
+
+    fn openTranscriptWriter(app: *App) !void {
         const sessions_dir = app.sessionsRoot();
         const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
         defer files.deinit(app.allocator);
@@ -5180,10 +5194,10 @@ pub const App = struct {
                     if (@import("metacodes-internal").core.session_migrate.migrateSingleSession(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id)) |_| {} else |err| switch (err) {
                         error.SessionLocked => {
                             var conflict_holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
-                            if (@import("metacodes-internal").core.session_lock.SessionLock.acquireWithHolder(found.path, &conflict_holder)) |probe| {
-                                var p = probe;
-                                p.release();
-                            } else |_| {}
+                            switch (@import("metacodes-internal").core.session_lock.probe(found.path) catch .free) {
+                                .free => {},
+                                .held => |held_by| conflict_holder = held_by,
+                            }
                             app.transcript_conflict = conflict_holder;
                             return error.SessionAlreadyOpen;
                         },
@@ -5208,7 +5222,7 @@ pub const App = struct {
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
-            const opened = transcript.Writer.openExistingWithHolder(app.allocator, dir_owned, app.activeModel(), 0, &holder) catch |err| {
+            const opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
@@ -5220,7 +5234,7 @@ pub const App = struct {
                 app.recordTranscriptError(files, err);
                 return err;
             };
-            break :blk transcript.Writer.initWithHolder(app.allocator, files.cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
+            break :blk transcript.Writer.initWithLock(app.allocator, files.cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
                 app.recordTranscriptError(files, err);
                 return err;
@@ -5248,7 +5262,12 @@ pub const App = struct {
 
     /// Agent loop 每轮结束后调用一次，把 conversation 新增的 message 刷到 transcript。
     pub fn persistTranscript(app: *App) void {
-        if (app.transcript_writer) |*w| w.flush(&app.conversation);
+        _ = app.saveTranscript();
+    }
+
+    pub fn saveTranscript(app: *App) transcript.FlushOutcome {
+        const writer = if (app.transcript_writer) |*w| w else return if (app.transcript_not_opened) |err| .{ .failed = err } else .written;
+        return writer.flushWithOutcome(&app.conversation);
     }
 
     fn goalChanged(raw: *anyopaque, _: *const GoalState, _: @import("metacodes-internal").core.goal.Meter.Change) void {
@@ -6320,6 +6339,26 @@ pub const App = struct {
         }
         if (old_root) |old| app.retireWorkspaceString(old);
         app.root_missing_warned = false;
+    }
+
+    pub fn enterTeammateWorktree(app: *App, cwd: ?[]u8, project_dir: ?[]u8) void {
+        const old_cwd = app.cwd_abs;
+        const old_project_dir = app.project_dir;
+        if (cwd) |owned| app.cwd_abs = owned;
+        if (project_dir) |owned| app.project_dir = owned;
+        app.permission_ctx.match_ctx.cwd = app.cwdAbs();
+        app.permission_ctx.match_ctx.project_root = app.project_dir orelse app.cwdAbs();
+        if (cwd) |owned| {
+            if (app.buildSystemPrompt(owned)) |sp| {
+                if (app.system_prompt) |old| app.retireWorkspaceString(old);
+                app.system_prompt = sp;
+            } else |err| {
+                @import("metacodes-internal").util.log.warn("workspace", "system prompt rebuild after entering the teammate worktree failed: {s}", .{@errorName(err)});
+            }
+            if (old_cwd) |old| app.retireWorkspaceString(old);
+            app.root_missing_warned = false;
+        }
+        if (project_dir != null) if (old_project_dir) |old| app.retireWorkspaceString(old);
     }
 
     /// L5:把 App 提供给工具的宿主能力(Skill 激活 / Worktree push-pop 与

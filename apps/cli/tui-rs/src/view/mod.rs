@@ -8,6 +8,7 @@ pub mod metask;
 pub mod model_picker;
 pub mod pane;
 pub mod panel;
+pub mod readonly;
 pub mod sessions;
 pub mod skills;
 pub mod splash;
@@ -89,14 +90,25 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
         return Some(skills::lines(dialog, width, state.height));
     }
     if let Some(picker) = &state.resume_picker {
-        return Some(sessions::lines(picker, width, state.height));
+        return Some(sessions::lines(
+            picker,
+            &state.share.list.seen,
+            width,
+            state.height,
+        ));
     }
     if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
         return Some(teamwork::dialog_lines(p, width));
     }
-    state.picker.as_ref().map(|picker| {
-        model_picker::lines_for(picker, width, state.is_generating(), state.theme.unicode())
-    })
+    if let Some(picker) = &state.picker {
+        return Some(model_picker::lines_for(
+            picker,
+            width,
+            state.is_generating(),
+            state.theme.unicode(),
+        ));
+    }
+    readonly::lines(state, width)
 }
 
 pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
@@ -452,6 +464,8 @@ fn render_body(state: &UiState, frame: &mut Frame) {
                 input.y,
                 if state.shell_mode {
                     SHELL_PLACEHOLDER
+                } else if state.share.entering_command() {
+                    crate::app::share_text::COMMAND_PLACEHOLDER
                 } else {
                     PLACEHOLDER
                 },
@@ -467,6 +481,9 @@ fn render_body(state: &UiState, frame: &mut Frame) {
         if let Some((x, y)) = state.composer.cursor_pos(input) {
             frame.set_cursor_position(Position::new(x, y));
         }
+    }
+    if state.share.yielding().is_some() {
+        frame.buffer_mut().set_style(input, theme::dim());
     }
     let menu = menu_lines(state, state.width);
     draw_lines(frame.buffer_mut(), areas.menu.intersection(area), &menu);
@@ -718,10 +735,11 @@ fn render_transcript(state: &UiState, area: Rect, buf: &mut Buffer) {
     }
     if viewport.show_new_content_hint {
         let y = area.bottom() - 1;
+        let unseen = readonly::unseen(state);
         buf.set_stringn(
             area.x,
             y,
-            NEW_CONTENT_HINT,
+            unseen.as_deref().unwrap_or(NEW_CONTENT_HINT),
             area.width as usize,
             Style::default()
                 .fg(Color::Black)
@@ -777,6 +795,7 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
 
 pub fn activity_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
     let mut out = generating_lines(state, width);
+    out.extend(readonly::notice_lines(state, width));
     if state.switcher.view == crate::app::agents::AgentView::Viewing {
         out.extend(agents::viewing_lines(state, width));
     } else {
@@ -1157,6 +1176,10 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     let room = (state.width as usize).saturating_sub(1);
     if let Some(text) = state.exit_hint() {
         let shown = truncate_to_width(text, room.saturating_sub(1));
+        return Line::styled(format!(" {shown}"), theme::dim());
+    }
+    if let Some(text) = readonly::footer(state) {
+        let shown = truncate_to_width(&text, room.saturating_sub(1));
         return Line::styled(format!(" {shown}"), theme::dim());
     }
     if state.ctrl_x {

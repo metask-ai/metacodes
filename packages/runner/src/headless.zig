@@ -156,6 +156,11 @@ fn buildImageUserMessage(
     return .{ .role = .user, .blocks = try blocks.toOwnedSlice(allocator) };
 }
 
+fn saveTurn(app: *app_mod.App) void {
+    const unsaved = @import("metacodes-internal").core.transcript.unsavedTurn(app.saveTranscript()) orelse return;
+    std.debug.print("warning: {s}\n", .{unsaved});
+}
+
 /// headless 用 WriterBackend null-sink:吞掉 agent_loop 的流式输出（ANSI + tool 注解），
 /// 只要最终文本。工具卡事件 no-op,text_chunk/颜色括号全丢弃。
 /// 跑单次 prompt。返回进程退出码。
@@ -174,7 +179,7 @@ pub fn run(
 ) !u8 {
     if (app.transcript_conflict) |conflict| {
         const session_lock = @import("metacodes-internal").core.session_lock;
-        var msg_buf: [256]u8 = undefined;
+        var msg_buf: [session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
         std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
         return 1;
     }
@@ -535,7 +540,7 @@ pub fn run(
         if (eval_runtime) |*runtime| try runtime.appendEvaluation(evaluation);
     }
 
-    app.persistTranscript();
+    saveTurn(app);
 
     // L3:挂起 → 落 suspend.json(挂起元数据 + 同轮已完成结果),供跨进程恢复。
     if (result.suspend_info) |si| {
@@ -722,7 +727,7 @@ pub fn resumeSuspended(
 ) !u8 {
     if (app.transcript_conflict) |conflict| {
         const session_lock = @import("metacodes-internal").core.session_lock;
-        var msg_buf: [256]u8 = undefined;
+        var msg_buf: [session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
         std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
         return 1;
     }
@@ -844,7 +849,7 @@ pub fn resumeSuspended(
     };
     try run_control.finishRun(@tagName(result.stop_reason));
 
-    app.persistTranscript();
+    saveTurn(app);
 
     // 完成 → 清 suspend.json;再次挂起(resume 链式)→ 重写新挂起点。
     if (result.suspend_info) |si| {

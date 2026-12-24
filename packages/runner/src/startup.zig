@@ -244,6 +244,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         };
     }
     var migration_notice: ?[]const u8 = null;
+    var decided_sessions_root: ?[]const u8 = null;
     if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, config.state_root)) {
         const migrates_legacy = blk: {
             const resolved_sessions = state_root_mod.resolveSessionsRoot() catch break :blk false;
@@ -260,13 +261,14 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             defer if (mig) |*m| m.deinit(allocator);
             if (mig) |m| {
                 if (m.used_fallback) {
-                    if (m.warning) |w| std.debug.print("{s}\n", .{w});
                     _ = state_root_mod.fallbackSessionsRootToStateRoot() catch {};
                     config.sessions_root = config.state_root;
                 } else {
                     state_root_mod.setLegacySessionsRoot(config.state_root) catch {};
                 }
-                if (m.notice) |n| migration_notice = allocator.dupe(u8, n) catch null;
+                decided_sessions_root = config.sessions_root;
+                const warning: ?[:0]const u8 = if (m.used_fallback) if (m.warning) |w| allocator.dupeZ(u8, w) catch null else null else null;
+                migration_notice = joinStartupNotices(allocator, warning, m.notice);
             }
         } else {
             @import("metacodes-internal").util.fs.mkdirParents(config.sessions_root) catch |err| {
@@ -321,7 +323,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         },
     };
     if (interactive_tui) if (terminal) |ui| {
-        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null);
+        ui.offerUpdate(init, allocator, config.state_root, if (hands_recovered_over) recovered_state else null, decided_sessions_root);
         if (hands_recovered_over) {
             std.debug.print("{s}\n", .{recovered_state.?});
         }
@@ -954,7 +956,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
 
     if (terminal) |ui| {
         if (config.serve_port == null or config.serve_sessions != 0) {
-            var buf: [256]u8 = undefined;
+            var buf: [@import("metacodes-internal").core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             if (sessionOpenFailure(app, &buf)) |reason| {
                 ui.abandon(ui.ctx);
                 if (resumed_display_label) |label| {
@@ -1017,7 +1019,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const resumed = if (config.resume_session != null)
         app.resumePersistedConversation() catch |err| {
             ui.abandon(ui.ctx);
-            var buf: [256]u8 = undefined;
+            var buf: [@import("metacodes-internal").core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             const reason = switch (err) {
                 error.SessionAlreadyOpen => app.describeTranscriptConflict(&buf),
                 error.UnsupportedTranscriptFormat => app.transcript_format_unsupported orelse resumeLoadFailure(err),
@@ -1069,6 +1071,7 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
     if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.HandoffInProgress) return "session is being handed over to another application; try again in a moment";
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
     if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
@@ -1451,15 +1454,7 @@ pub const TeammateHost = struct {
     }
 
     fn enterWorktree(ctx: *anyopaque, cwd_abs: ?[]u8, project_dir: ?[]u8) void {
-        const self = of(ctx);
-        if (cwd_abs) |new_cwd| {
-            if (self.app.cwd_abs) |old| self.gpa.free(old);
-            self.app.cwd_abs = new_cwd;
-        }
-        if (project_dir) |new_root| {
-            if (self.app.project_dir) |old| self.gpa.free(old);
-            self.app.project_dir = new_root;
-        }
+        of(ctx).app.enterTeammateWorktree(cwd_abs, project_dir);
     }
 
     fn stateRoot(ctx: *anyopaque) []const u8 {

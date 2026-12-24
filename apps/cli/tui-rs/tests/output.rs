@@ -219,6 +219,22 @@ fn committed_live_cards_use_past_tense_and_denials_say_did_not_run() {
 }
 
 #[test]
+fn a_diff_line_that_starts_with_a_non_ascii_character_is_shown_whole() {
+    let diff = r#"{"file_path":"src/a.md","gitDiff":"--- a\n+++ b\n@@ -1,2 +1,2 @@\n-é旧\n+工作\n工具\n"}"#;
+    let edit = texts(tool_card::result_lines(
+        "Edit",
+        "{}",
+        diff,
+        false,
+        10,
+        opts(),
+    ));
+    assert_eq!(edit[0].trim_end(), "  ⎿     1 -é旧");
+    assert_eq!(edit[1].trim_end(), "        1 +工作");
+    assert!(edit[2].trim_end().ends_with("工具"), "{edit:?}");
+}
+
+#[test]
 fn result_bodies_follow_the_tool_policy() {
     let diff = r#"{"file_path":"src/a.rs","gitDiff":"--- a\n+++ b\n@@ -3,1 +3,2 @@\n-let a = 1;\n+let a = 2;\n+let b = 3;\n"}"#;
     let edit = texts(tool_card::result_lines(

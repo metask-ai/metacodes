@@ -39,6 +39,8 @@ pub const MODIFY_OTHER_KEYS_ON: &str = "\x1b[>4;2m";
 pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
 pub const MOUSE_OVER_VT: bool = cfg!(not(windows));
+pub const FOCUS_ENABLE: &str = "\x1b[?1004h";
+pub const FOCUS_DISABLE: &str = "\x1b[?1004l";
 pub const AUTOWRAP_OFF: &str = "\x1b[?7l";
 pub const AUTOWRAP_ON: &str = "\x1b[?7h";
 pub const FAIL_RAW_ENV: &str = "METACODES_TUI_TEST_FAIL_RAW";
@@ -47,6 +49,7 @@ pub const NO_VT: &str = "this console does not take VT sequences";
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY: AtomicBool = AtomicBool::new(false);
 static MOUSE: AtomicBool = AtomicBool::new(false);
+static FOCUS: AtomicBool = AtomicBool::new(false);
 static CONTINUED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -139,6 +142,7 @@ pub struct TermOptions {
     pub probe_background: bool,
     pub mouse: bool,
     pub title: bool,
+    pub focus: bool,
 }
 
 pub struct TermGuard {
@@ -146,6 +150,7 @@ pub struct TermGuard {
     kitty: bool,
     mouse: bool,
     title: bool,
+    focus: bool,
     startup_text: String,
 }
 
@@ -180,6 +185,7 @@ impl TermGuard {
             kitty,
             mouse: options.mouse,
             title: options.title,
+            focus: options.focus,
             startup_text: probe::startup_text(&answer.typed),
         };
         if std::env::var_os(FAIL_RAW_ENV).is_some() {
@@ -199,6 +205,10 @@ impl TermGuard {
         ACTIVE.store(true, Ordering::SeqCst);
         execute!(out, EnterAlternateScreen)?;
         let _ = execute!(out, EnableBracketedPaste);
+        if self.focus {
+            out.write_all(FOCUS_ENABLE.as_bytes())?;
+        }
+        FOCUS.store(self.focus, Ordering::SeqCst);
         out.write_all(AUTOWRAP_OFF.as_bytes())?;
         if self.kitty {
             execute!(
@@ -214,7 +224,12 @@ impl TermGuard {
         }
         MOUSE.store(self.mouse, Ordering::SeqCst);
         #[cfg(any(unix, windows))]
-        rescue::arm(self.mouse && MOUSE_OVER_VT, self.kitty, self.title);
+        rescue::arm(
+            self.mouse && MOUSE_OVER_VT,
+            self.kitty,
+            self.title,
+            self.focus,
+        );
         Ok(())
     }
 
@@ -224,6 +239,10 @@ impl TermGuard {
 
     pub fn kitty_enabled(&self) -> bool {
         self.kitty
+    }
+
+    pub fn focus_reported(&self) -> bool {
+        self.focus
     }
 
     pub fn mouse_enabled(&self) -> bool {
@@ -334,6 +353,9 @@ fn leave_screen() {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
         let _ = out.write_all(undo::MODIFY_OTHER_KEYS_OFF.as_bytes());
     }
+    if FOCUS.swap(false, Ordering::SeqCst) {
+        let _ = out.write_all(FOCUS_DISABLE.as_bytes());
+    }
     let _ = out.write_all(AUTOWRAP_ON.as_bytes());
     let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
     let _ = out.flush();
@@ -386,10 +408,15 @@ pub fn defer_panic_message(on: bool) {
     DEFER_PANIC.with(|d| d.set(on));
 }
 
-pub fn catch_quietly<T>(body: impl FnOnce() -> T) -> std::thread::Result<T> {
+pub fn catch_in_job<T>(body: impl FnOnce() -> T) -> std::thread::Result<T> {
     let outer = CATCHING.with(|c| c.replace(true));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
     CATCHING.with(|c| c.set(outer));
+    result
+}
+
+pub fn catch_quietly<T>(body: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let result = catch_in_job(body);
     if result.is_err() {
         CAUGHT_PANIC.store(true, Ordering::SeqCst);
     }

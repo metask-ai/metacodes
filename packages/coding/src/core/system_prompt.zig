@@ -103,7 +103,7 @@ const DOING_TASKS_WITHOUT_IDENTITY = doingTasks(false, false);
 const VALIDATION_SECTION =
     \\# Completing and validating your work
     \\ - Keep going until the task is fully resolved before ending your turn. Do not stop at analysis or a partial fix; carry the change through implementation and verification. If a tool call fails, diagnose and continue — do not give up early.
-    \\ - After your FINAL edit, re-run the narrowest check that covers what you changed (the failing test, the file's test module, or a quick build). Never end the turn with the workspace failing to build, or with a check you ran earlier now failing — fix it, or revert to the last working state, before finishing.
+    \\ - After your FINAL edit, re-run the narrowest check that covers what you changed (the failing test, the file's test module, or a quick build). When the task states limits such as time, memory or size, measure each of them again too. Never end the turn with the workspace failing to build, or with a check you ran earlier now failing — fix it, or revert to the last working state, before finishing.
     \\ - Run the most specific test first, then broaden only as needed for confidence. Do not re-read a file you just edited merely to verify a successful edit; spend that step running a real check instead.
     \\ - Fix problems at the root cause rather than papering over symptoms. Do not fix unrelated bugs or failing tests you did not cause; mention them in your final message instead.
 ;

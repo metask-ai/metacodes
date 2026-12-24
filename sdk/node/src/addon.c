@@ -68,6 +68,7 @@ static const char *status_name(uint32_t status) {
     case METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: return "CONFIG_CONFLICT";
     case METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED: return "CHECKPOINT_SUPERSEDED";
     case METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: return "TRANSCRIPT_FORMAT_UNSUPPORTED";
+    case METASK_AGENTCORE_STATUS_SESSION_HANDOFF_IN_PROGRESS: return "SESSION_HANDOFF_IN_PROGRESS";
     default: return "STATUS_ERROR";
     }
 }
@@ -688,12 +689,30 @@ fail_after_list:
     return NULL;
 }
 
+static void attach_refusal(napi_env env, const metask_agentcore_owned_bytes_v1 *refusal) {
+    napi_value error, global, json, parse, text, parsed;
+    if (refusal->ptr == NULL || refusal->len == 0) return;
+    if (napi_get_and_clear_last_exception(env, &error) != napi_ok) return;
+    if (napi_get_global(env, &global) == napi_ok &&
+        napi_get_named_property(env, global, "JSON", &json) == napi_ok &&
+        napi_get_named_property(env, json, "parse", &parse) == napi_ok &&
+        napi_create_string_utf8(env, (const char *)refusal->ptr, (size_t)refusal->len, &text) == napi_ok &&
+        napi_call_function(env, json, parse, 1, &text, &parsed) == napi_ok) {
+        napi_set_named_property(env, error, "refusal", parsed);
+    } else {
+        napi_value ignored;
+        napi_get_and_clear_last_exception(env, &ignored);
+    }
+    napi_throw(env, error);
+}
+
 static napi_value json_output(napi_env env, const char *operation, uint32_t status,
                               metask_agentcore_owned_bytes_v1 *output,
                               metask_agentcore_owned_bytes_v1 *diagnostic) {
     if (status != METASK_AGENTCORE_STATUS_OK) {
-        g_api->buffer_release(output);
         throw_status(env, operation, status, diagnostic);
+        attach_refusal(env, output);
+        g_api->buffer_release(output);
         return NULL;
     }
     g_api->buffer_release(diagnostic);
@@ -741,6 +760,22 @@ static napi_value runtime_transcript_set_archived(napi_env env, napi_callback_in
 
 static napi_value runtime_transcript_migrate_sessions(napi_env env, napi_callback_info info) {
     return runtime_transcript_json(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
+}
+
+static napi_value runtime_transcript_session_occupancy(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.session_occupancy", g_api->transcript->session_occupancy);
+}
+
+static napi_value runtime_transcript_delete_session(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.delete_session", g_api->transcript->delete_session);
+}
+
+static napi_value runtime_transcript_request_handoff(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.request_handoff", g_api->transcript->request_handoff);
+}
+
+static napi_value runtime_describe_directories(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "runtime.describe_directories", g_api->runtime->describe_directories);
 }
 
 static napi_value runtime_connect_configured(napi_env env, napi_callback_info info) {
@@ -1138,12 +1173,12 @@ static void session_finalize(napi_env env, void *data, void *hint) {
 }
 
 static int session_has_run_input_constrained(const metask_agentcore_session_api_v1 *table) {
-    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, run_input_constrained) + sizeof(void *) &&
+    return metask_agentcore_table_covers(table->struct_size, offsetof(metask_agentcore_session_api_v1, run_input_constrained)) &&
            table->run_input_constrained != NULL;
 }
 
 static int session_has_abort_shell(const metask_agentcore_session_api_v1 *table) {
-    return table->struct_size >= offsetof(metask_agentcore_session_api_v1, abort_shell) + sizeof(void *) &&
+    return metask_agentcore_table_covers(table->struct_size, offsetof(metask_agentcore_session_api_v1, abort_shell)) &&
            table->abort_shell != NULL;
 }
 
@@ -1178,6 +1213,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     owned_t new_session_id = {0}, initial_goal = {0};
     uint32_t persist_transcript = 0;
     uint32_t auto_title_code = METASK_AGENTCORE_AUTO_TITLE_DEFAULT;
+    uint32_t sync_gate_code = METASK_AGENTCORE_SYNC_GATE_OFF;
     uint32_t callback_flags = 0;
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
@@ -1200,6 +1236,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "initialGoalJson", &initial_goal) ||
         !get_property_u32(env, cfg, "persistTranscript", &persist_transcript) ||
         !get_property_u32(env, cfg, "autoTitleCode", &auto_title_code) ||
+        !get_property_u32(env, cfg, "syncGateCode", &sync_gate_code) ||
         !get_property_u32(env, cfg, "callbackFlags", &callback_flags) ||
         !get_property_u32(env, cfg, "pendingInputEnabled", &pending_input_enabled) ||
         !get_property_string(env, cfg, "model", &model) ||
@@ -1238,7 +1275,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.new_session_id = view_of(&new_session_id);
     config.persist_transcript = persist_transcript;
     config.auto_title_code = auto_title_code;
-    config.reserved1 = 0;
+    config.sync_gate_code = sync_gate_code;
 
     session = (session_t *)calloc(1, sizeof(session_t));
     if (session == NULL) {
@@ -1273,7 +1310,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     uint32_t status;
     if (initial_goal.len != 0) {
         const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
-        if (control->struct_size < offsetof(metask_agentcore_session_control_api_v1, initialize) + sizeof(control->initialize) || control->initialize == NULL) {
+        if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, initialize)) ||
+        control->initialize == NULL) {
             napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
             free(session);
             session = NULL;
@@ -1523,6 +1561,26 @@ static napi_value session_table_tails(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value transcript_table_has_import_progress(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (g_api == NULL) {
+        napi_throw_error(env, "NOT_LOADED", "the AgentCore library is not loaded");
+        return NULL;
+    }
+    uint32_t struct_size = 0;
+    if (argc < 1 || napi_get_value_uint32(env, argv[0], &struct_size) != napi_ok) {
+        napi_throw_type_error(env, NULL, "expected (structSize)");
+        return NULL;
+    }
+    if (struct_size > g_api->transcript->struct_size) struct_size = g_api->transcript->struct_size;
+    napi_value result;
+    napi_get_boolean(env, metask_agentcore_table_covers(struct_size, offsetof(metask_agentcore_transcript_api_v1, import_progress)) &&
+                               g_api->transcript->import_progress != NULL, &result);
+    return result;
+}
+
 /* sessionSubmit(session, runId, inputId, text) -> receipt sequence */
 static napi_value session_submit(napi_env env, napi_callback_info info) {
     size_t argc = 4;
@@ -1595,7 +1653,7 @@ static napi_value session_rename_session(napi_env env, napi_callback_info info) 
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
     const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
-    if (control->struct_size < offsetof(metask_agentcore_session_control_api_v1, rename_session) + sizeof(control->rename_session) ||
+    if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, rename_session)) ||
         control->rename_session == NULL) {
         napi_throw_error(env, "UNSUPPORTED", "session.rename_session is unavailable in this library");
         return NULL;
@@ -1606,6 +1664,27 @@ static napi_value session_rename_session(napi_env env, napi_callback_info info) 
     uint32_t status = control->rename_session(session->handle, view_of(&request), &output, &diagnostic);
     free(request.ptr);
     return json_output(env, "session.rename_session", status, &output, &diagnostic);
+}
+
+static napi_value session_handoff(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
+    if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, handoff)) ||
+        control->handoff == NULL) {
+        napi_throw_error(env, "UNSUPPORTED", "session.handoff is unavailable in this library");
+        return NULL;
+    }
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = control->handoff(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "session.handoff", status, &output, &diagnostic);
 }
 
 static napi_value session_set_run_policy(napi_env env, napi_callback_info info) {
@@ -2050,15 +2129,21 @@ NAPI_MODULE_INIT() {
     EXPORT("runtimeTranscriptRenameSession", runtime_transcript_rename_session);
     EXPORT("runtimeTranscriptSetArchived", runtime_transcript_set_archived);
     EXPORT("runtimeTranscriptMigrateSessions", runtime_transcript_migrate_sessions);
+    EXPORT("runtimeTranscriptSessionOccupancy", runtime_transcript_session_occupancy);
+    EXPORT("runtimeTranscriptDeleteSession", runtime_transcript_delete_session);
+    EXPORT("runtimeTranscriptRequestHandoff", runtime_transcript_request_handoff);
+    EXPORT("runtimeDescribeDirectories", runtime_describe_directories);
     EXPORT("sessionCreate", session_create);
     EXPORT("sessionRun", session_run);
     EXPORT("sessionAbort", session_abort);
     EXPORT("sessionAbortShell", session_abort_shell);
     EXPORT("sessionTableTails", session_table_tails);
+    EXPORT("transcriptTableHasImportProgress", transcript_table_has_import_progress);
     EXPORT("sessionSubmit", session_submit);
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
     EXPORT("sessionRenameSession", session_rename_session);
+    EXPORT("sessionHandoff", session_handoff);
     EXPORT("sessionSetRunPolicy", session_set_run_policy);
     EXPORT("sessionSetRoute", session_set_route);
     EXPORT("sessionAbortTeamworkInterview", session_abort_teamwork_interview);

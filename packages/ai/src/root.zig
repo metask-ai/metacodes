@@ -38,6 +38,7 @@ pub const api = struct {
     pub const http_status = @import("api/http_status.zig");
     pub const image_capability = @import("api/image_capability.zig");
     pub const last_error = @import("api/last_error.zig");
+    pub const leaked_tool_call = @import("api/leaked_tool_call.zig");
     pub const liveness_reader = @import("api/liveness_reader.zig");
     pub const login_worker = @import("api/login_worker.zig");
     pub const metask_listing = @import("api/metask_listing.zig");

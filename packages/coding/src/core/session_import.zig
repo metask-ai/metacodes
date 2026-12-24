@@ -585,8 +585,7 @@ pub fn importSessionWithProduct(
     var writer = try transcript.Writer.init(gpa, canon_cwd orelse cwd, state_root, label, sid);
     defer writer.deinit();
     writer.setWriterProduct(writer_product);
-    writer.flush(&conversation);
-    if (writer.needs_repair) return error.WriteFailed;
+    if (writer.flushWithOutcome(&conversation) != .written) return error.WriteFailed;
     return .{ .id = sid, .message_count = messages.len };
 }
 
@@ -897,7 +896,7 @@ test "a session the transcript loader could not read back is refused and nothing
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
-    const big = try testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    const big = try testing.allocator.alloc(u8, 16 * 1024 * 1024 + 1);
     defer testing.allocator.free(big);
     @memset(big, 'a');
     const bytes = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{s}\"}}}}\n", .{big});
@@ -907,4 +906,15 @@ test "a session the transcript loader could not read back is refused and nothing
     const list = try transcript.listSessions("/work/project", .{ .path = root }, testing.allocator);
     defer transcript.freeSessionList(list, testing.allocator);
     try testing.expectEqual(@as(usize, 0), list.len);
+
+    const fit = try std.fmt.allocPrint(testing.allocator, "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"\\\"{s}\"}}}}\n", .{big[2..]});
+    defer testing.allocator.free(fit);
+    const imported = try importSession(testing.allocator, .{ .path = root }, "/work/project", .claude_code, fit);
+    try testing.expectEqual(@as(usize, 1), imported.message_count);
+    const kept = try transcript.listSessions("/work/project", .{ .path = root }, testing.allocator);
+    defer transcript.freeSessionList(kept, testing.allocator);
+    var reloaded = Conversation.init(testing.allocator);
+    defer reloaded.deinit();
+    try transcript.loadTranscript(&reloaded, kept[0].path, testing.allocator);
+    try testing.expectEqual(@as(usize, 16 * 1024 * 1024), reloaded.messages.items[0].blocks[0].text.len);
 }

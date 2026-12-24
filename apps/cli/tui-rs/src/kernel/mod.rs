@@ -1,9 +1,12 @@
 pub mod event;
 pub mod fake;
+pub mod fake_share;
 pub mod lean_wait;
 pub mod protections;
 #[cfg(feature = "kernel")]
 pub mod real;
+pub mod share;
+pub mod share_steps;
 
 use std::sync::Arc;
 
@@ -137,6 +140,7 @@ pub enum KernelMsg {
     Warning(String),
     McpWait(bool),
     LeanWait(bool),
+    Share(share::JobDone),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -370,9 +374,18 @@ pub enum CompactOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTarget {
+    pub id: String,
+    pub line: String,
+    pub title: Option<String>,
+    pub untitled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Done,
     Json(String),
+    GoalUnsaved { json: String, why: String },
     Messages(Vec<event::SavedMessage>),
     Compact(CompactReport),
 }
@@ -588,6 +601,68 @@ pub trait Kernel {
     fn call(&mut self, _call: &Call) -> Result<Reply, String> {
         Err("Unsupported".to_string())
     }
+    fn sharing(&self) -> bool {
+        false
+    }
+    fn begin_sharing(&mut self) -> bool {
+        self.sharing()
+    }
+    fn startup_target(&self) -> Option<OpenTarget> {
+        None
+    }
+    fn open_startup_target(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn probe_sessions(&mut self, _ids: &[String]) -> Result<Vec<share::Probe>, String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn request_handoff(&mut self, _session_id: &str) -> share::HandoffAnswer {
+        share::HandoffAnswer::Failed(share::UNSUPPORTED.to_string())
+    }
+    fn cancel_handoff(
+        &mut self,
+        _session_id: &str,
+        _request: &share::RequestId,
+    ) -> Result<(), String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn poll_handoff(&mut self, _host_wakeups: u32) -> Result<Option<share::SeenRequest>, String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn decline_handoff(
+        &mut self,
+        _request: &share::RequestId,
+        _reason: share::HostReason,
+    ) -> Result<(), String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn abort_yield(&mut self) -> Result<(), String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn start_job(&mut self, _id: share::JobId, _job: &share::Job) -> Result<(), String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn fork_progress(&mut self, _job: share::JobId) -> Option<share::ForkProgress> {
+        None
+    }
+    fn adopt_opened(&mut self, _job: share::JobId) -> Result<(), String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn discard_opened(&mut self, _job: share::JobId) {}
+    fn release_session(&mut self, _view: &str) -> Result<(), String> {
+        Err(share::UNSUPPORTED.to_string())
+    }
+    fn settle_for_exit(
+        &mut self,
+        _limit: std::time::Duration,
+        _stop: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> share::Exit {
+        share::Exit::Unfinished
+    }
+    fn goal_anchor(&mut self) -> Option<share::ContentId> {
+        None
+    }
+    fn store_goal_anchor(&mut self, _content_id: Option<&share::ContentId>) {}
     fn state_root(&self) -> Option<std::path::PathBuf> {
         None
     }
@@ -641,7 +716,7 @@ pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
         return path;
     };
     if let Some(rest) = text.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if starts_with_ignore_ascii_case(rest, r"UNC\") {
             return std::path::PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
         if rest.as_bytes().get(1) == Some(&b':') {
@@ -649,6 +724,12 @@ pub fn without_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
         }
     }
     path
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 pub fn real_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
@@ -776,7 +857,7 @@ fn is_win32_reserved_name(component: &str) -> bool {
         return true;
     }
     for prefix in ["COM", "LPT"] {
-        if stem.len() > prefix.len() && stem[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if stem.len() > prefix.len() && starts_with_ignore_ascii_case(stem, prefix) {
             let suffix = &stem[prefix.len()..];
             if [
                 "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{00B9}", "\u{00B2}",
@@ -831,7 +912,7 @@ fn is_unsupported_verbatim(path: &std::path::Path) -> bool {
         return !plain_win32_components(&rest[3..], 0)
             || rest.encode_utf16().count() > WIN32_MAX_PLAIN_PATH_UNITS;
     }
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+    if starts_with_ignore_ascii_case(rest, r"UNC\") {
         let tail = &rest[4..];
         if tail == "?" || tail.starts_with(r"?\") {
             return true;

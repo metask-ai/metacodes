@@ -105,13 +105,18 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 88)
         self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(_native.SessionCreateConfig.auto_title_code.offset, 80)
-        self.assertEqual(_native.SessionCreateConfig.reserved1.offset, 84)
-        self.assertEqual(ctypes.sizeof(_native.SessionControlApi), 184)
+        self.assertEqual(_native.SessionCreateConfig.sync_gate_code.offset, 84)
+        self.assertEqual(ctypes.sizeof(_native.SessionControlApi), 192)
         self.assertEqual(_native.SessionControlApi.rename_session.offset, 176)
-        self.assertEqual(ctypes.sizeof(_native.TranscriptApi), 80)
+        self.assertEqual(_native.SessionControlApi.handoff.offset, 184)
+        self.assertEqual(ctypes.sizeof(_native.TranscriptApi), 104)
         self.assertEqual(_native.TranscriptApi.rename_session.offset, 56)
         self.assertEqual(_native.TranscriptApi.set_archived.offset, 64)
         self.assertEqual(_native.TranscriptApi.migrate_sessions.offset, 72)
+        self.assertEqual(_native.TranscriptApi.session_occupancy.offset, 80)
+        self.assertEqual(_native.TranscriptApi.request_handoff.offset, 88)
+        self.assertEqual(_native.TranscriptApi.import_progress.offset, 96)
+        self.assertEqual(_native.RuntimeApi.describe_directories.offset, 40)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
@@ -122,7 +127,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(_native.RuntimeSettings.writer_product.offset, 104)
         self.assertEqual(_native.RuntimeSettings.sessions_dir.offset, 120)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
-        self.assertEqual(_native.PREVIEW_ALL, 0x1F)
+        self.assertEqual(_native.PREVIEW_ALL, 0x7F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
         self.assertEqual(metacodes.permission_mode_code("bypass"), 5)
         self.assertEqual(metacodes.permission_mode_code("prompt"), 1)
@@ -331,6 +336,53 @@ print(json.dumps(requests))
                 self.assertEqual(session.describe()["last_run_id"], 0)
                 self.assertEqual(provider.requests, [])
                 self.assertEqual(session.run("ordinary").text, "still usable")
+
+    def test_a_96_byte_transcript_table_has_no_import_progress_and_is_not_read_past_its_end(self):
+        library = _native.load()
+        self.assertEqual(library.api.transcript.contents.struct_size, 104)
+        self.assertIsNotNone(_native.optional_slot(library.api.transcript.contents, "import_progress"))
+
+        def tables(size):
+            api = _native.ApiV1.from_buffer_copy(library.api)
+            storage = ctypes.create_string_buffer(b"\xa5" * ctypes.sizeof(_native.TranscriptApi), ctypes.sizeof(_native.TranscriptApi))
+            ctypes.memmove(storage, library.api.transcript, 96)
+            table = _native.TranscriptApi.from_buffer(storage)
+            table.struct_size = size
+            api.transcript = ctypes.pointer(table)
+            return api
+
+        probe = _native.Library.__new__(_native.Library)
+        probe.path = library.path
+        probe.api = tables(96)
+        probe._validate()
+        self.assertIsNotNone(_native.optional_slot(probe.api.transcript.contents, "request_handoff"))
+        with metacodes.Runtime(tools=()) as runtime:
+            self.assertEqual(runtime.import_progress("nobody"), {"state": "none"})
+            with mock.patch.object(runtime._lib, "api", probe.api):
+                with self.assertRaisesRegex(RuntimeError, "import_progress is unavailable"):
+                    runtime.import_progress("nobody")
+        probe.api = tables(88)
+        with self.assertRaises(Exception):
+            probe._validate()
+
+    def test_a_refusal_that_is_not_json_does_not_hide_the_error(self):
+        library = _native.load()
+        for refusal, expected in ((b'{"error":"content_changed"}', {"error": "content_changed"}), (b"not json", None), (b"\xff", None), (b"", None)):
+            with self.subTest(refusal=refusal):
+                with self.assertRaises(metacodes.AgentCoreError) as raised:
+                    library.check("transcript.delete_session", 23, _native.OwnedBytes(), refusal)
+                self.assertEqual(raised.exception.status_name, "LOGICAL_SESSION_CONFLICT")
+                self.assertEqual(raised.exception.refusal, expected)
+
+    def test_directories_are_described_in_the_shape_of_the_fixture(self):
+        fixture = Path(__file__).resolve().parents[3] / "sdk/fixtures/agentcore-json-tables-v1.json"
+        expected = json.loads(fixture.read_text(encoding="utf-8"))["runtime_describe_directories"]
+        with metacodes.Runtime(tools=()) as runtime:
+            described = runtime.describe_directories()
+        self.assertEqual(described.keys(), expected.keys())
+        for name in ("shared_sessions_root", "metacodes_sessions_root", "metacodes_sessions_in_use"):
+            self.assertEqual(described[name].keys(), expected[name].keys())
+        self.assertIn(described["unmoved_legacy_sessions"], ("some", "none", "unknown"))
 
     def test_each_optional_session_tail_is_read_at_its_own_end_offset(self):
         library = _native.load()
@@ -2023,7 +2075,7 @@ print(json.dumps({"child": status}), flush=True)
                 f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
                 "import metacodes",
                 "from mock_provider import MockProvider",
-                "assert metacodes.ABI_REVISION == 37",
+                "assert metacodes.ABI_REVISION == 38",
                 "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
                 "migrate_src = os.environ['TEST_MIGRATE_SRC']",
                 "workspace = os.environ['TEST_WORKSPACE']",
@@ -2061,6 +2113,8 @@ print(json.dumps({"child": status}), flush=True)
                 "            raise AssertionError('inactive rename of active session must conflict')",
                 "        except metacodes.AgentCoreError as err:",
                 "            assert err.status_name == 'LOGICAL_SESSION_CONFLICT', err",
+                "            assert err.refusal['error'] == 'session_open', err.refusal",
+                "        version = session.describe()['transcript']",
                 "        session.close()",
                 "        listed = runtime.list_sessions({'cwd': workspace, 'query': 'Active Renamed'})",
                 "        assert len(listed['sessions']) == 1",
@@ -2082,8 +2136,21 @@ print(json.dumps({"child": status}), flush=True)
                 "        unarch = runtime.set_archived({'cwd': workspace, 'session_id': sid, 'archived': False})",
                 "        assert unarch['archived'] is False",
                 "        migrated = runtime.migrate_sessions({'source_state_dir': migrate_src, 'dry_run': True})",
+                "        assert migrated['outcome'] == 'completed'",
                 "        assert migrated['migrated'] == []",
                 "        assert migrated['failed'] == []",
+                "        content_id = version['content_id']",
+                "        named = {'cwd': workspace, 'session_id': sid}",
+                "        def refused(expected):",
+                "            try:",
+                "                runtime.delete_session({**named, 'expected_content_id': expected})",
+                "            except metacodes.AgentCoreError as err:",
+                "                return err.status_name, err.refusal['error']",
+                "            raise AssertionError('the delete must be refused')",
+                "        assert refused('none') == ('LOGICAL_SESSION_CONFLICT', 'content_changed'), refused('none')",
+                "        assert refused('newest') == ('INVALID_ARGUMENT', 'invalid_content_id'), refused('newest')",
+                "        assert runtime.delete_session({**named, 'expected_content_id': content_id}) == {'session_id': sid, 'deleted': True}",
+                "        assert runtime.list_sessions({'cwd': workspace})['sessions'] == []",
             ])
             env = os.environ.copy()
             env["METACODES_HOME"] = str(state_dir)

@@ -70,7 +70,7 @@ pub fn run(
             error.SessionFileTooLarge => "the file is larger than 256 MiB",
             error.InvalidSession => "it is not a session file this source writes",
             error.EmptySession => "it holds no messages",
-            error.SessionTooLarge => "it is larger than a session metacodes can load (16 MiB per message, 128 MiB in all)",
+            error.SessionTooLarge => "it is larger than a session metacodes can load (128 MiB in all, 16 MiB for one text, tool input or result)",
             error.UnsupportedTranscriptFormat => "the target session uses a newer saved-session format version than this build supports; upgrade before continuing",
             else => @errorName(err),
         };

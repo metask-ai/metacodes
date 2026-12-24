@@ -254,6 +254,65 @@ test "Kgd: declaring a custom type's scope does not fence the session's later wr
     _ = try kg.remember(.observation, "a base-type note", "observation", false);
 }
 
+test "Kgd: editing a task's text and dependencies does not fence the session's later writes" {
+    const a = std.testing.allocator;
+    var harness = (try Harness.start(a, TEST_KEY)) orelse return error.SkipZigTest;
+    defer harness.deinit();
+    const endpoint = try harness.url(a);
+    defer a.free(endpoint);
+
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try harness.tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var kg = try core.kg_client.KgClient.init(a, .{
+        .state_root = root,
+        .domain = "task-edit-project",
+        .io = harness.io_runtime.io(),
+        .daemon_url = endpoint,
+        .daemon_api_key = TEST_KEY,
+        .daemon_expected_build_id = harness.supervisor.identity.buildId(),
+    });
+    defer kg.deinit();
+    kg.ensureReady();
+    try std.testing.expect(kg.ready);
+
+    var tasks = core.core_task_store.TaskStore.init(a);
+    defer tasks.deinit();
+    const ctx = core.tool_context.ToolContext{ .allocator = a, .tasks = &tasks, .kg = &kg, .kg_projects_dir = root };
+    var ids: [2]u64 = undefined;
+    for (&ids, [_][]const u8{ "first", "second" }) |*id, subject| {
+        const args = try std.fmt.allocPrint(a, "{{\"subject\":\"{s}\",\"description\":\"before\"}}", .{subject});
+        defer a.free(args);
+        const created = try core.task_tools.executeCreate(&ctx, args);
+        defer a.free(created);
+        const start = (std.mem.indexOf(u8, created, "kg-") orelse return error.NotPersisted) + 3;
+        id.* = try std.fmt.parseInt(u64, created[start..std.mem.indexOfScalarPos(u8, created, start, '"').?], 10);
+    }
+    const service_can_rewrite_text = @import("builtin").os.tag != .windows;
+    const rewording = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"description\":\"after\"}}", .{ids[1]});
+    defer a.free(rewording);
+    if (core.task_tools.executeUpdate(&ctx, rewording)) |updated| {
+        defer a.free(updated);
+        try std.testing.expect(service_can_rewrite_text);
+    } else |err| {
+        errdefer std.debug.print("task edit refused by the service: {s}\n", .{kg.detail()});
+        try std.testing.expect(!service_can_rewrite_text);
+        try std.testing.expectEqual(error.KgUpdateFailed, err);
+    }
+    try std.testing.expect(kg.transport.daemon.ambiguousRequestId() == null);
+    const text = try kg.fetchNodeText(ids[1]);
+    defer a.free(text);
+    try std.testing.expectEqualStrings(if (service_can_rewrite_text) "second\nafter" else "second\nbefore", text);
+
+    const blocking = try std.fmt.allocPrint(a, "{{\"taskId\":\"kg-{d}\",\"addBlockedBy\":[\"kg-{d}\"]}}", .{ ids[1], ids[0] });
+    defer a.free(blocking);
+    const blocked = try core.task_tools.executeUpdate(&ctx, blocking);
+    defer a.free(blocked);
+    try std.testing.expect(kg.transport.daemon.ambiguousRequestId() == null);
+    try std.testing.expect(try kg.taskReadiness(ids[1]) != .ready);
+    try kg.closeTask(ids[0], "done");
+    try std.testing.expectEqual(.ready, try kg.taskReadiness(ids[1]));
+}
+
 /// Test stand-in for the host's `KgClient.Autostart`: brings the harness's
 /// service back on the port the client is configured with.
 const Restarter = struct {

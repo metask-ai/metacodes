@@ -1051,3 +1051,77 @@ test "L2 product checkpoint: reopened session appends only new records to the sa
     session = try fixture.open(server, true);
     try fixture.history(1, "replacement");
 }
+
+test "L2 product checkpoint: a conversation the checkpoint does not describe opens from disk with its goal paused, one notice and the old checkpoint kept" {
+    const Case = enum { saved_by_revision_37, continued_elsewhere };
+    for (std.enums.values(Case)) |case| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        var server = try harness.MockServer.startCassette(&.{ answer, answer }, 0);
+        defer server.stop();
+        var session: ?*Session = try fixture.open(server, false);
+        defer if (session) |live| live.close() catch unreachable;
+        try fixture.setGoal(session.?.handle.?, "final objective", 0);
+        const goal_id = (try fixture.goal(session.?.handle.?)).id;
+        _ = try session.?.runText(1, "do the work", options());
+        var file = try savedFile(session.?);
+        defer file.deinit();
+        try session.?.close();
+        session = null;
+        const written = try file.load();
+        defer a.free(written);
+        switch (case) {
+            .saved_by_revision_37 => {
+                const detached = try fixture.restore(server, written, wire.PERMISSION_DEFAULT);
+                defer fixture.destroy(detached);
+                var saved = try file.open();
+                const digest = saved.digest;
+                saved.deinit();
+                _ = try file.save(fixture.api, detached, digest);
+            },
+            .continued_elsewhere => {
+                const other = try fixture.restoreRecorded(server, written, wire.PERMISSION_DEFAULT);
+                defer fixture.destroy(other);
+                var result = std.mem.zeroes(wire.RunResultV1);
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer fixture.api.bufferRelease()(&diagnostic);
+                const once = options();
+                try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(other, 2, sdk.bytesView("written elsewhere"), &once, &result, &diagnostic));
+            },
+        }
+        const superseded = try file.load();
+        defer a.free(superseded);
+        const requests = server.requestCount();
+        const messages: usize = if (case == .continued_elsewhere) 4 else 2;
+
+        session = try fixture.open(server, true);
+        const notice = session.?.takeOpenNotice() orelse return error.NoNotice;
+        try std.testing.expect(std.mem.indexOf(u8, notice, "paused") != null and std.mem.indexOfScalar(u8, notice, '\n') == null);
+        const goal = try fixture.goal(session.?.handle.?);
+        try std.testing.expectEqualStrings(goal_id, goal.id);
+        try std.testing.expectEqual(sdk.protocol.GoalStatus.paused, goal.status);
+        try fixture.history(messages, "do the work");
+        const directory = try session.?.sessionDirectory();
+        defer a.free(directory);
+        var kept: usize = 0;
+        var entries = try std.Io.Dir.cwd().openDir(std.testing.io, directory, .{ .iterate = true });
+        defer entries.close(std.testing.io);
+        var iterator = entries.iterate();
+        while (try iterator.next(std.testing.io)) |entry| if (std.mem.startsWith(u8, entry.name, checkpoint.filename ++ ".superseded-")) {
+            kept += 1;
+            const bytes = try entries.readFileAlloc(std.testing.io, entry.name, a, .limited(checkpoint.max_bytes));
+            defer a.free(bytes);
+            try std.testing.expectEqualSlices(u8, superseded, bytes);
+        };
+        try std.testing.expectEqual(@as(usize, 1), kept);
+        try session.?.close();
+        session = null;
+
+        session = try fixture.open(server, true);
+        try std.testing.expect(session.?.takeOpenNotice() == null);
+        try std.testing.expectEqual(sdk.protocol.GoalStatus.paused, (try fixture.goal(session.?.handle.?)).status);
+        try fixture.history(messages, "do the work");
+        try std.testing.expectEqual(requests, server.requestCount());
+    }
+}

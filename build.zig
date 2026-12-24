@@ -187,6 +187,7 @@ fn addAgentCorePackages(b: *std.Build, mod: *std.Build.Module, evaluation_shadow
 }
 
 const ReleaseInstall = struct { step: *std.Build.Step, debug_file: ?std.Build.LazyPath };
+const windows_main_stack_bytes = 16 * 1024 * 1024;
 const ReleaseExecutable = struct { module: *std.Build.Module, exe: *std.Build.Step.Compile, install: ReleaseInstall, stripped: bool };
 
 fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, release_symbols: bool, objcopy_tool: []const u8, cli: bool, tui_lib: ?[]const u8) ReleaseExecutable {
@@ -227,6 +228,7 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
     const exe = b.addExecutable(.{ .name = name, .root_module = mod });
     if (cli) {
         exe.rdynamic = false;
+        if (target.result.os.tag == .windows) exe.stack_size = windows_main_stack_bytes;
     }
     const install: ReleaseInstall = if (release_symbols) blk: {
         if (target.result.os.tag != .linux)
@@ -1989,6 +1991,24 @@ pub fn build(b: *std.Build) void {
     });
     const install_tui_stub = b.addInstallArtifact(tui_stub_exe, .{});
 
+    const session_peer_mod = b.createModule(.{
+        .root_source_file = b.path("apps/cli/tests/_harness/session_peer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addCliBase(b, session_peer_mod);
+    session_peer_mod.addImport("test_core", cli_test_core_mod);
+    session_peer_mod.addImport("agentcore-sdk", cli_tests.agentcore.sdk);
+    session_peer_mod.addImport("agentcore-abi", cli_tests.agentcore.abi);
+    const session_peer_exe = b.addExecutable(.{
+        .name = "session_peer",
+        .root_module = session_peer_mod,
+    });
+    session_peer_exe.link_data_sections = needsCoffTlsDataSections(target.result);
+    const install_session_peer = b.addInstallArtifact(session_peer_exe, .{});
+    b.step("session-peer", "Build only the session_peer test helper, as bin/session_peer (.exe on Windows) under --prefix").dependOn(&install_session_peer.step);
+
     // replay_server 二进制(Stage 7):从 cassette 起 mock,供 e2e replay。测试专用。
     // 三端可编:曾经的三个 Windows blocker 已清(socket server→platform/net、
     // args→iterateAllocator、cassette 文件 IO→pfs)。
@@ -2482,6 +2502,17 @@ pub fn build(b: *std.Build) void {
         "Run the zero-provider immutable plugin snapshot regression benchmark",
     );
     plugin_bench_step.dependOn(&b.addRunArtifact(plugin_bench_exe).step);
+
+    const session_bench_mod = b.createModule(.{
+        .root_source_file = b.path("scripts/saved_session_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    session_bench_mod.addImport("metacodes-core", core_mod);
+    const session_bench_run = b.addRunArtifact(b.addExecutable(.{ .name = "saved-session-bench", .root_module = session_bench_mod }));
+    if (b.args) |args| session_bench_run.addArgs(args);
+    b.step("session:bench", "Time reading a saved session of 1000, 5000 and 20000 messages, and its content id alone (-- <an empty directory>)").dependOn(&session_bench_run.step);
 
     // Load benchmark for the sealed gateway (doc/SEALED_GATEWAY_SCALE_DESIGN.md
     // §10): in-process mock model, N concurrent clients, Steps per second and
@@ -3039,7 +3070,9 @@ pub fn build(b: *std.Build) void {
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     const cli_suite_test = addAggregateSuite(b, "cli-suite", cli_suite_mod, tfilter);
-    cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs));
+    var cli_suite_inputs = aggregate_suite_inputs;
+    cli_suite_inputs.installs = std.mem.concat(b.allocator, *std.Build.Step, &.{ aggregate_suite_inputs.installs, &.{&install_session_peer.step} }) catch @panic("OOM");
+    cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, cli_suite_inputs));
 
     const integration_monolithic_run = addTestRunArtifact(b, integration_suite_test);
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");

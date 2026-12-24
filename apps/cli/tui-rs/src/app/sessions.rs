@@ -11,6 +11,7 @@ use super::UiState;
 use super::calls::Ask;
 use super::model_picker::Key;
 use super::model_picker::key_from_event;
+use crate::kernel::OpenTarget;
 use crate::kernel::SessionListQuery;
 use crate::kernel::event::SavedMessage;
 use crate::transcript::CellKind;
@@ -64,6 +65,10 @@ impl SessionEntry {
         } else {
             crate::term::title::sanitize(raw)
         }
+    }
+
+    pub fn shown_source(&self) -> String {
+        super::share_text::app_name(&self.effective_source()).unwrap_or_default()
     }
 
     pub fn untitled(&self) -> bool {
@@ -175,14 +180,6 @@ pub struct RenameDraft {
     pub session_id: String,
     pub input: String,
     pub hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfirmedResume {
-    pub id: String,
-    pub line: String,
-    pub title: Option<String>,
-    pub untitled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,7 +752,7 @@ pub fn report(picker: &Picker) -> String {
     }
     let mut out = "Recent sessions (most recent first):\n".to_string();
     for e in picker.sessions.iter().take(LINE_LIST_MAX) {
-        let mut details = vec![format!("{} msgs", e.message_count), e.effective_source()];
+        let mut details = vec![format!("{} msgs", e.message_count), e.shown_source()];
         let size = format_size(e.byte_size);
         if !size.is_empty() {
             details.push(size);
@@ -776,6 +773,25 @@ pub fn report(picker: &Picker) -> String {
     }
     out.push_str(&format!("\n{LINE_MODE_HINT}\n"));
     out
+}
+
+pub fn resume(state: &mut UiState, target: OpenTarget) -> Vec<Effect> {
+    if state.share.on {
+        return super::attach::open(state, target);
+    }
+    vec![
+        Effect::Kernel(Ask::Resume {
+            id: target.id,
+            line: target.line,
+            title: target.title,
+            untitled: target.untitled,
+        }),
+        Effect::Redraw,
+    ]
+}
+
+fn renames(key: &KeyEvent) -> bool {
+    key_from_event(*key, true, true) == Some(Key::Retry)
 }
 
 fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
@@ -811,7 +827,7 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
             if state.is_generating() {
                 return super::hold_confirmed_resume(
                     state,
-                    ConfirmedResume {
+                    OpenTarget {
                         id,
                         line,
                         title: session_title,
@@ -819,20 +835,23 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
                     },
                 );
             }
-            vec![
-                Effect::Kernel(Ask::Resume {
+            resume(
+                state,
+                OpenTarget {
                     id,
                     line,
                     title: session_title,
                     untitled,
-                }),
-                Effect::Redraw,
-            ]
+                },
+            )
         }
         Step::RenameSubmit {
             session_id,
             custom_title,
         } => {
+            if state.share.on {
+                return super::attach::rename(state, session_id, custom_title);
+            }
             vec![
                 Effect::Kernel(Ask::RenameSession {
                     session_id,
@@ -845,9 +864,19 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
 }
 
 pub fn key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    let holder = state
+        .resume_picker
+        .as_ref()
+        .filter(|picker| picker.renaming.is_none())
+        .and_then(|picker| picker.sessions.get(picker.sel))
+        .and_then(|entry| super::attach::row_holder(state, &entry.session_id));
     let Some(picker) = &mut state.resume_picker else {
         return Vec::new();
     };
+    if let Some(app) = holder.filter(|_| renames(&key)) {
+        picker.notice = Some(super::share_text::rename_refused(&app));
+        return vec![Effect::Redraw];
+    }
     let step = picker.key(key);
     picker.scroll_into_view(list_rows(state.height as usize));
     apply_step(state, step)
@@ -885,7 +914,9 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
     } else {
         state.resume_picker = Some(Picker::with_query(list, arg.trim().to_string(), now));
     }
-    vec![Effect::Redraw]
+    let mut fx = vec![Effect::Redraw];
+    fx.extend(super::attach::probe_list(state));
+    fx
 }
 
 pub fn renamed(
@@ -935,12 +966,15 @@ pub fn renamed(
     }
 }
 
-pub fn resumed(
-    state: &mut UiState,
-    line: &str,
-    messages: &[SavedMessage],
-    untitled: bool,
-) -> Vec<Effect> {
+pub fn note_dropped(state: &mut UiState, dropped: Vec<super::Queued>) {
+    for q in dropped {
+        state
+            .transcript
+            .push(CellKind::Notice, &super::cancelled_note(&q.text));
+    }
+}
+
+pub fn reset(state: &mut UiState, untitled: bool) -> Vec<super::Queued> {
     let dropped = std::mem::take(&mut state.queued);
     state.pending_resume = None;
     state.pending_skill_changes.clear();
@@ -961,19 +995,28 @@ pub fn resumed(
     state.agents.clear();
     state.switcher = super::agents::AgentSwitcher::default();
     state.push_banner();
+    dropped
+}
+
+pub fn resumed(
+    state: &mut UiState,
+    line: &str,
+    messages: &[SavedMessage],
+    untitled: bool,
+) -> Vec<Effect> {
+    let dropped = reset(state, untitled);
     super::replay(state, messages);
     state.echo_user(line);
     state.transcript.push(
         CellKind::CommandResult,
         &super::resumed_summary(messages.len()),
     );
-    for q in dropped {
-        state
-            .transcript
-            .push(CellKind::Notice, &super::cancelled_note(&q.text));
-    }
+    note_dropped(state, dropped);
     state.transcript.scroll_to_bottom();
     let mut fx = super::feedback::new_session(state);
+    if let Some(text) = state.warning_after_resume.take() {
+        state.transcript.push(CellKind::ResultWarn, &text);
+    }
     fx.push(Effect::Kernel(Ask::GoalRefresh {
         epoch: state.session_epoch,
     }));

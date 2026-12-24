@@ -1145,8 +1145,11 @@ fn this_tree_kernel_never_skips_the_revision_37_tests() {
         "this tree's kernel is revision {tree_revision}"
     );
     if ABI_REVISION < tree_revision {
-        eprintln!(
-            "linked kernel revision {ABI_REVISION} is older than this tree's {tree_revision}; the revision 37 tests run in TUI kernel"
+        kernel_support::record_skip(
+            kernel_support::SkipKind::Revision,
+            &format!(
+                "linked kernel revision {ABI_REVISION} is older than this tree's {tree_revision}; the revision 37 tests run in TUI kernel"
+            ),
         );
         return;
     }

@@ -158,6 +158,7 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_DIRECTORY: u32 = 267;
 
 fn windowsOflag(flags: WindowsO) c_int {
     var o: c_int = _O_BINARY;
@@ -418,6 +419,10 @@ pub fn lastErrnoIs(code: std.c.E) bool {
     return lastErrno() == @intFromEnum(code);
 }
 
+pub fn lastErrnoIsNoSpace() bool {
+    return lastErrnoIs(.NOSPC) or (if (comptime @hasField(std.c.E, "DQUOT")) lastErrnoIs(.DQUOT) else false);
+}
+
 /// `raw` 对应的 `std.c.E` 名;没命名的值返回 null(而不是 panic)。非穷举枚举(Linux)同样只认命名值。
 pub fn errnoTag(raw: c_int) ?std.c.E {
     inline for (@typeInfo(std.c.E).@"enum".fields) |field| {
@@ -661,19 +666,45 @@ pub fn makeCloseOnExec(fd: Fd) error{CloseOnExecFailed}!void {
 /// any content: a Windows byte-range lock is mandatory for its range, and a
 /// reader that finds the lock taken must still read what the file says.
 pub fn tryLockExclusive(fd: Fd) error{ WouldBlock, LockFailed }!void {
+    return tryLock(fd, .exclusive);
+}
+
+pub fn tryLockShared(fd: Fd) error{ WouldBlock, LockFailed }!void {
+    return tryLock(fd, .shared);
+}
+
+fn tryLock(fd: Fd, mode: enum { shared, exclusive }) error{ WouldBlock, LockFailed }!void {
     if (is_windows) {
         const raw = _get_osfhandle(fd);
         if (raw == -1) return error.LockFailed;
         var overlapped: Overlapped = .{ .OffsetHigh = lock_range_offset_high };
-        const flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+        const flags: u32 = LOCKFILE_FAIL_IMMEDIATELY | switch (mode) {
+            .shared => 0,
+            .exclusive => LOCKFILE_EXCLUSIVE_LOCK,
+        };
         if (LockFileEx(@ptrFromInt(@as(usize, @bitCast(raw))), flags, 0, 1, 0, &overlapped) == 0)
             return if (GetLastError() == ERROR_LOCK_VIOLATION) error.WouldBlock else error.LockFailed;
         return;
     }
-    while (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) {
+    const operation: c_int = switch (mode) {
+        .shared => std.c.LOCK.SH,
+        .exclusive => std.c.LOCK.EX,
+    };
+    while (std.c.flock(fd, operation | std.c.LOCK.NB) != 0) {
         if (lastErrnoIs(.INTR)) continue;
         return if (lastErrnoIs(.AGAIN)) error.WouldBlock else error.LockFailed;
     }
+}
+
+pub fn unlock(fd: Fd) void {
+    if (is_windows) {
+        const raw = _get_osfhandle(fd);
+        if (raw == -1) return;
+        var overlapped: Overlapped = .{ .OffsetHigh = lock_range_offset_high };
+        _ = UnlockFileEx(@ptrFromInt(@as(usize, @bitCast(raw))), 0, 1, 0, &overlapped);
+        return;
+    }
+    while (std.c.flock(fd, std.c.LOCK.UN) != 0 and lastErrnoIs(.INTR)) {}
 }
 
 pub fn lockFirstByte(fd: Fd) error{LockFailed}!void {
@@ -708,6 +739,13 @@ extern "kernel32" fn LockFileEx(
     dwReserved: u32,
     nNumberOfBytesToLockLow: u32,
     nNumberOfBytesToLockHigh: u32,
+    lpOverlapped: *Overlapped,
+) callconv(.winapi) c_int;
+extern "kernel32" fn UnlockFileEx(
+    hFile: *anyopaque,
+    dwReserved: u32,
+    nNumberOfBytesToUnlockLow: u32,
+    nNumberOfBytesToUnlockHigh: u32,
     lpOverlapped: *Overlapped,
 ) callconv(.winapi) c_int;
 
@@ -921,6 +959,48 @@ const HandleNames = struct {
         return std.mem.span(plain);
     }
 };
+
+pub fn fdFinalPath(fd: Fd, out: []u8) ?[]const u8 {
+    switch (builtin.os.tag) {
+        .windows => {
+            const raw = _get_osfhandle(fd);
+            if (raw == -1) return null;
+            return firstVolumeSpelling(HandleNames{ .handle = @ptrFromInt(@as(usize, @bitCast(raw))) }, out);
+        },
+        .macos, .ios, .tvos, .watchos, .visionos => {
+            if (out.len < 1024) return null;
+            if (std.c.fcntl(fd, std.c.F.GETPATH, out.ptr) == -1) return null;
+            return std.mem.sliceTo(out, 0);
+        },
+        .linux => {
+            var link_buf: [32]u8 = undefined;
+            const link = std.fmt.bufPrintZ(&link_buf, "/proc/self/fd/{d}", .{fd}) catch return null;
+            const count = std.c.readlink(link.ptr, out.ptr, out.len);
+            if (count <= 0 or @as(usize, @intCast(count)) >= out.len) return null;
+            return out[0..@intCast(count)];
+        },
+        else => return null,
+    }
+}
+
+test "fdFinalPath names the physical file an open descriptor refers to" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "opened.txt", .data = "x" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.joinZ(std.testing.allocator, &.{ root, "opened.txt" });
+    defer std.testing.allocator.free(path);
+    const fd = try openZ(path, .{ .ACCMODE = .RDONLY }, 0);
+    defer close(fd);
+    const expected_buf = try std.testing.allocator.alloc(u8, std.fs.max_path_bytes);
+    defer std.testing.allocator.free(expected_buf);
+    const expected = finalPathAnyVolume(path.ptr, expected_buf) orelse return error.SkipZigTest;
+    const got_buf = try std.testing.allocator.alloc(u8, std.fs.max_path_bytes);
+    defer std.testing.allocator.free(got_buf);
+    const got = fdFinalPath(fd, got_buf) orelse return error.SkipZigTest;
+    try std.testing.expectEqualStrings(expected, got);
+}
 
 pub fn finalPathAnyVolume(file_name: [*:0]const u8, resolved_name: []u8) ?[]const u8 {
     if (is_windows) {
@@ -1643,6 +1723,36 @@ test "openReadSharedNoFollow: a held reader does not block renameReplace, and a 
     try std.testing.expect(lastErrnoIs(.LOOP));
 }
 
+test "tryLockShared: shared holders admit each other and exclude an exclusive one, and unlock frees the lock before the file is closed" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/shared.lock", .{root}, 0);
+    defer a.free(path);
+    const writer = open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);
+    try std.testing.expect(writer >= 0);
+    defer close(writer);
+    const first = openReadShared(path.ptr);
+    try std.testing.expect(first >= 0);
+    defer close(first);
+    const second = openReadShared(path.ptr);
+    try std.testing.expect(second >= 0);
+    defer close(second);
+
+    try tryLockShared(first);
+    try tryLockShared(second);
+    try std.testing.expectError(error.WouldBlock, tryLockExclusive(writer));
+    unlock(first);
+    try std.testing.expectError(error.WouldBlock, tryLockExclusive(writer));
+    unlock(second);
+    try tryLockExclusive(writer);
+    try std.testing.expectError(error.WouldBlock, tryLockShared(first));
+    unlock(writer);
+    try tryLockShared(first);
+}
+
 test "tryLockExclusive: one open file holds the lock until it is closed" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1879,6 +1989,69 @@ pub fn presence(path: [*:0]const u8) Presence {
     }
     if (std.c.access(path, std.c.F_OK) == 0) return .present;
     return if (lastErrnoIs(.NOENT) or lastErrnoIs(.NOTDIR)) .absent else .unknown;
+}
+
+pub const WriteAccess = enum { granted, denied, unknown };
+
+pub const WriteUse = enum { add_entries, read_write_file };
+
+pub fn writeAccess(path: [*:0]const u8, use: WriteUse) WriteAccess {
+    if (is_windows) {
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(std.mem.span(path), &wbuf) catch return .unknown;
+        const wanted: u32 = switch (use) {
+            .add_entries => FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+            .read_write_file => GENERIC_READ_WRITE,
+        };
+        const flags: u32 = if (use == .add_entries) FILE_FLAG_BACKUP_SEMANTICS else 0;
+        const handle = CreateFileW(wide.ptr, wanted, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null, OPEN_EXISTING, flags, null);
+        if (handle != std.os.windows.INVALID_HANDLE_VALUE) {
+            std.os.windows.CloseHandle(handle);
+            return .granted;
+        }
+        return switch (GetLastError()) {
+            5, 19 => .denied,
+            else => .unknown,
+        };
+    }
+    const wanted: c_uint = switch (use) {
+        .add_entries => std.c.W_OK | std.c.X_OK,
+        .read_write_file => std.c.R_OK | std.c.W_OK,
+    };
+    if (std.c.faccessat(std.c.AT.FDCWD, path, wanted, AT_EACCESS) == 0) return .granted;
+    return if (lastErrnoIs(.ACCES) or lastErrnoIs(.PERM) or lastErrnoIs(.ROFS)) .denied else .unknown;
+}
+const AT_EACCESS: c_uint = if (builtin.os.tag == .linux) 0x200 else std.c.AT.EACCESS;
+const FILE_ADD_FILE: u32 = 0x2;
+const FILE_ADD_SUBDIRECTORY: u32 = 0x4;
+const GENERIC_READ_WRITE: u32 = 0xC000_0000;
+
+test "writeAccess tells a place that refuses writing from one that allows it and one it cannot judge, and leaves both alone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "place");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "place/file", .data = "x" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&dir_buf, "{s}/place", .{root});
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = try std.fmt.bufPrintZ(&file_buf, "{s}/place/file", .{root});
+    var gone_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const gone = try std.fmt.bufPrintZ(&gone_buf, "{s}/place/gone", .{root});
+    const before = try statNoFollow(file);
+    try std.testing.expectEqual(WriteAccess.granted, writeAccess(dir, .add_entries));
+    try std.testing.expectEqual(WriteAccess.granted, writeAccess(file, .read_write_file));
+    try std.testing.expectEqual(WriteAccess.unknown, writeAccess(gone, .read_write_file));
+    try std.testing.expectEqual(WriteAccess.unknown, writeAccess(gone, .add_entries));
+    try std.testing.expectEqual(Presence.absent, presence(gone));
+    try std.testing.expectEqual(before.modified_ns, (try statNoFollow(file)).modified_ns);
+    if (is_windows or std.c.geteuid() == 0) return;
+    try std.testing.expectEqual(@as(c_int, 0), chmod(file, 0o400));
+    try std.testing.expectEqual(WriteAccess.denied, writeAccess(file, .read_write_file));
+    try std.testing.expectEqual(@as(c_int, 0), chmod(dir, 0o500));
+    defer _ = chmod(dir, 0o700);
+    try std.testing.expectEqual(WriteAccess.denied, writeAccess(dir, .add_entries));
 }
 
 test "presence tells a path that is gone from one that cannot be looked up" {
@@ -2150,7 +2323,7 @@ pub fn statNoFollow(path_z: [*:0]const u8) StatError!PathStat {
         const handle = FindFirstFileW(wide.ptr, &data);
         if (handle == std.os.windows.INVALID_HANDLE_VALUE) {
             const code = GetLastError();
-            return if (code == 2 or code == 3) error.NotFound else error.Unavailable;
+            return if (code == 2 or code == 3 or code == ERROR_DIRECTORY) error.NotFound else error.Unavailable;
         }
         _ = FindClose(handle);
         const is_link = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 and
@@ -2260,6 +2433,22 @@ test "statNoFollow sees a rewrite and does not follow a symlink" {
         defer allocator.free(link);
         if (std.c.symlink(file.ptr, link.ptr) != 0) return error.SymlinkFailed;
         try std.testing.expectEqual(PathStat.Kind.symlink, (try statNoFollow(link.ptr)).kind);
+    }
+}
+
+test "nothing is found below a regular file, whichever stat looks" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = "one" });
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    for ([_][]const u8{ "file/below", "file/below/deeper" }) |below| {
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ root, below }, 0);
+        defer allocator.free(path);
+        errdefer std.debug.print("path below a file: {s}\n", .{below});
+        try std.testing.expectError(error.NotFound, statNoFollow(path.ptr));
+        try std.testing.expectError(error.NotFound, statNoFollowByHandle(path.ptr));
     }
 }
 

@@ -95,7 +95,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 37 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 38 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -135,6 +135,8 @@ Preview features default to disabled, and each has its own switch:
 | `comment_guard` | The no-comment instruction and the editors' comment check |
 | `background_watchdog` | A time limit on background Bash jobs (`timeout`, default 30 minutes, at most 2 hours) and a one-time notice when a background job seems to wait for interactive input |
 | `monitor_events` | `Monitor` pushes each batch of stdout lines to the model as a `<task-notification>` event |
+| `task_evidence` | A task closes only with a conclusion, its basis and the evidence; reopening it needs a reason; the conclusions are reviewed once before the final answer |
+| `task_verification` | A task takes a `verification` (criteria and command) and completes only after that command has run and passed in this session |
 
 `--preview` enables every feature and `--no-preview` disables every feature.
 `--preview=<list>` and `--no-preview=<list>` take comma-separated feature names
@@ -151,15 +153,23 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 37 extends `TranscriptApiV1` (80 bytes) with
-`rename_session`, `set_archived`, and `migrate_sessions`, extends
-`SessionControlApiV1` (184 bytes) with `rename_session` for active sessions,
-extends `SessionCreateConfigV1` (88 bytes) with `auto_title_code`
+AgentCore ABI revision 38 lets applications on one computer share saved
+sessions: `transcript->session_occupancy` tells who has a session,
+`transcript->request_handoff` and `session_control->handoff` pass it on while
+its holder is idle, `sync_gate_code` keeps a Session from changing a
+conversation its Host has not shown yet, and `runtime->describe_directories`
+names the shared sessions root before a Runtime exists
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#sharing-saved-sessions-between-applications)).
+
+Revision 37 had extended `TranscriptApiV1` with
+`rename_session`, `set_archived`, and `migrate_sessions`,
+`SessionControlApiV1` with `rename_session` for active sessions, and
+`SessionCreateConfigV1` (88 bytes) with `auto_title_code`
 (`DEFAULT = 0` off when the Host does not opt in, `ON = 1` opt in subject to
 `config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost
-provider matrix, `OFF = 2` off) and `reserved1`, adds the
-`session_title_updated` observation event delivered via `poll_events` or Run
-(never from a background thread while idle), and supports background auto-title
+provider matrix, `OFF = 2` off). It added the
+`session_title_updated` observation event, delivered via `poll_events` or Run
+(never from a background thread while idle), and background auto-title
 for persisted interactive ABI sessions that opt in via `AUTO_TITLE_ON`. `list_sessions` and
 `resolve_session_id` return `display_label`, `title_guess`, `auto_title`,
 `custom_title`, `title_source`, `creator_product`, `created_at_ms`,
@@ -169,7 +179,7 @@ UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
 shift by 1 hour in `display_label`).
 
-AgentCore ABI revision 37 carries `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 38 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -186,9 +196,10 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 37 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 38 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
-`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
+`_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
+`_TASK_VERIFICATION`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
 `new Runtime({ preview: true })` set every bit. The SDKs include `ExecuteCode`
 when enabled. Selecting a preview built-in by name while its feature is
@@ -204,6 +215,57 @@ text with a known baseline and up to 512 KiB on each side. It uses the bundled
 highlighter's string and comment rules, so language-specific constructs can be
 misclassified. It skips Bash sources containing `<<`, and YAML and CSS files entirely. Writes by shell commands,
 external tools and edits to unsupported formats rely on the prompt guidance.
+
+`task_evidence` ties each decision to the task it settles. It changes the
+`Task*` tools and adds one message at the end of a Run:
+
+- `TaskUpdate` with `status=completed` requires `conclusion`, `basis` (the rule
+  or requirement, quoted, with its source) and `evidence` (what was observed);
+  `failed` and `deleted` require `conclusion`. A call that lacks one fails with
+  `TaskEvidenceRequired` and changes nothing. A persistent `kg-*` task stores
+  all three as its closure evidence; `TaskGet` returns them as `closure` for an
+  in-session task.
+- A closed task is reopened with `status=in_progress` or `pending` and
+  `overturned_by`, the evidence or rule text that overturns the old basis. An
+  in-session task keeps its id. A `kg-*` task is terminal in TinyKG, so a
+  successor task linked by `derived_from` continues it, and the result names it
+  in `reopened_as`.
+- `TaskCreate` accepts `objects`, up to 200 names, and creates one task for
+  each, titled `<subject>: <object>`.
+- `TaskStop` stops background agent jobs only.
+- When the model ends its turn, a Run that closed at least one task as
+  completed gets one `[task review]` message listing the conclusions closed in
+  that Run with their basis and evidence, and the model compares them with its
+  final answer and files.
+
+The runtime checks that the fields are present, not that a quotation is
+accurate or that the conclusion follows from it. The list behind the review is
+kept in memory: conclusions closed before a restart are in TinyKG only.
+
+`task_verification` lets a task complete only after its check has run:
+
+- `TaskCreate` and `TaskUpdate` take `verification`: `criteria`, what is checked
+  and what counts as passing, and `command`, a shell command that exits 0 only
+  when the criteria hold. `TaskUpdate` replaces it at any time while the task is
+  open.
+- `TaskUpdate` with `status=completed` and `TaskStop` fail with
+  `TaskNotVerified`, and the task stays open, until exactly that command has run
+  through `Bash` in this session, in an earlier turn and after the last observed
+  file change, and exited 0. The last run of a command decides. A background run
+  counts once `BashOutput` reports that it exited. Files written by running a
+  task's verification command, such as build output, do not void other runs.
+- A command that hides its exit code (an unquoted `;`, `|`, `||`, `&` or line
+  break) or only prints text is refused when the verification is set.
+- A persistent `kg-*` task stores the criteria, the command and its output with
+  the closure evidence.
+- `deleted` (`failed` for `kg-*` tasks) needs no verification.
+- Without `Bash` in the request, a verification cannot be set, a task that has
+  one stays open, and other tasks complete as before.
+
+The runtime checks that the command ran and passed, not that it is the right
+check for the criteria. File changes that the workspace observation does not see,
+including those of subagents, do not void an earlier run, and runs are not kept
+across a restart.
 
 `monitor_events` turns `Monitor` from a job the model polls with `BashOutput`
 into an event stream. Each non-empty stdout line of the monitored command is an
@@ -430,7 +492,7 @@ that (a `/model` queued during the reply, or a Host's `set_route` right after
 the Run) does not change them, so one provider's key is never sent to another
 provider's endpoint.
 
-Host opt-in and configuration precedence: in AgentCore ABI revision 37,
+Host opt-in and configuration precedence: since AgentCore's revision 37,
 `SessionCreateConfigV1.auto_title_code` defaults to `DEFAULT` (0), which leaves
 background auto-title off until a Host explicitly opts in with `ON` (1)
 (`OFF` (2) also disables it, and checkpoint-restored sessions keep it off).
@@ -1296,7 +1358,7 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/resume` with or without a filter (`metacodes-tui` opens its session picker, prefilled with the filter; a session chosen there during a reply loads once the reply ends), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/release` (refused with the reason), `/resume` with or without a filter (`metacodes-tui` opens its session picker, prefilled with the filter; a session chosen there during a reply loads once the reply ends), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
   | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
@@ -1408,9 +1470,75 @@ highlighted session; a filter with a single match still waits for `Enter`.
 `Ctrl+R` renames the highlighted session in place: the new name is checked as
 it is typed (at most 256 bytes, no control characters), renaming the open
 session while a reply or compact runs says `Cannot rename active session while
-a run or compact is in progress.`, and a session open in another process or
-written in a newer transcript format gets its own one-line hint. A session in a
-newer format is marked `[v<N> read-only]` and `Enter` only says to upgrade.
+a run or compact is in progress.`, a session another application has open says
+`In use in <app>. Continue here first.`, and one written in a newer transcript
+format gets its own one-line hint. A session in a newer format is marked
+`[v<N> read-only]` and `Enter` only says to upgrade.
+
+A saved session can be open in several terminals and applications of one
+computer, and only one of them can change it at a time. In `metacodes-tui`:
+
+- The picker marks a session another one has open, `● running in <app>` or
+  `○ open in <app>` (`another MetaCodes window` for a second terminal,
+  `○ open elsewhere` when the holder does not say who it is), and
+  `○ handing over` while it changes hands. The marks are refreshed every 5 s.
+- Choosing such a session, or naming it with `--resume` in a terminal, opens it
+  read-only: the history follows what the other side saves, about 2 s behind
+  (10 s while the terminal reports that it has lost the focus), and a card with
+  the reason takes the place of the prompt. The tab title starts with
+  `[read-only] `. A reply appears once it has ended, not while it is written.
+- `c` continues the session here while the other side is idle; that side then
+  becomes read-only, keeps its draft and can take the session back the same
+  way. It cannot be taken while the other side runs, compacts, waits for an
+  answer, has background tasks or queued messages. A loop there is stopped only
+  after a second confirmation. When the other side does not answer within 10 s
+  the request is withdrawn; nothing is ever taken by force.
+- `f` opens a copy as a new session and shows how many files are copied. When
+  saved images or tool outputs are missing or could not be copied, the card says
+  how many before the copy is opened: `Enter` opens it anyway, `r` copies again (when a
+  file could not be read) and replaces the first copy only once the new one
+  exists, and `Esc` deletes it, unless it has been opened or changed since; then
+  the card says that it is still in the session list. `r` checks again, `Esc` leaves for a new
+  session, and `/` takes the commands that change nothing: `/resume`, `/clear`,
+  `/exit`, `/help`, `/status`, `/transcript`, `/model` (to look) and
+  `/terminal-setup`.
+- `Esc` also leaves a session that is still being opened or copied: the current
+  session stays, a message that was waiting for it goes back to the prompt, and
+  a session named with `--resume` gives way to a new one.
+- When the other side closes the session or ends, the prompt comes back with
+  the draft. The session is taken again only when a message is sent. What the
+  other side wrote is shown first: a message sent at the very moment new content
+  arrived goes back to the prompt instead of being sent.
+- `/release` lets go of the open session without leaving, for an application
+  that cannot ask for it (versions up to 0.18.2). It is refused while a reply
+  runs, background tasks remain or messages are queued, and when the goal could
+  not be saved.
+- A session with an active goal that may have been continued elsewhere, also
+  after a crash here, comes back with the goal paused; `/goal resume` continues
+  it. A `/goal run` loop ends when the
+  session is handed over and is not started again.
+- Leaving waits up to 5 s for the session to be saved; another Ctrl+C leaves at
+  once. When the terminal is closed or the process is told to end while a reply
+  runs, the reply is stopped and saved first, for up to 60 s. A terminal that
+  closes may say so twice; the second time changes nothing. SIGTERM makes a
+  process that is already leaving end at once. Only when the first of them was a
+  SIGHUP does a SIGTERM within 200 ms after it count as the same closing and
+  change nothing. Windows ends a
+  process soon after its console window is closed, so there it is 3 s. When the
+  time runs out, background commands are told to stop and stderr says `Warning:
+  this turn may not have been saved in the session.` On macOS and Linux a
+  process told to end is gone after 75 s.
+- When the last turn or the goal could not be saved it prints
+  `Warning: the last turn could not be saved to the shared session folder.` or
+  `Warning: the goal could not be saved: <reason>.` and exits as usual.
+
+Without a full-screen terminal and with `-p`, a session that is in use is not
+opened and not asked for: the command ends with a non-zero exit code and names
+who has it. `metacodes --resume` says `session is in use in <app> (pid <n>);
+close it there, or run interactively to continue here`; `-p --resume` says
+`session is in use in <product> (pid <n>); session is already open in another
+process` and how to go on, with the product as the holder gives it.
+
 The terminal tab title follows the open session as `<title> · metacodes`
 (`✳ ` while a reply runs, `● ` while it waits for you): it shows the generated
 title a few seconds after the first normal reply of a new session (and of a
@@ -1459,9 +1587,10 @@ migration completes, `<sessions root>/.migration-state` records it and later
 starts only check whether `<state root>/projects` changed. Rename and archive
 never mutate legacy source originals: a legacy-only session is moved into
 `<sessions root>` first and the moved copy changes. Deleting a session removes the shared
-copy and the legacy original, and when the legacy original cannot be removed a
-marker under `<sessions root>/.deleted-sessions/` keeps it out of listing,
-resume and migration. Product configuration, credentials, MCP settings,
+copy and the legacy original, and leaves a marker with the session's id and the
+time under `<sessions root>/.deleted-sessions/`, which keeps an original that
+stays, here or in the state root of another application sharing the sessions
+root, out of listing, resume and migration. Product configuration, credentials, MCP settings,
 `models.toml`, TinyKG, and memdir stay under `<state root>`.
 
 Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
@@ -1498,9 +1627,8 @@ A tool call without its result and a result without its call are dropped,
 messages of one role in a row are merged and the conversation starts at the
 first user message, so the provider accepts the history. The session's model
 reads `imported:<source>`. A file that is not that source's session, and a
-session larger than the transcript loader reads back (16 MiB per message, 128
-MiB in all), exit 1 and store nothing. Every
-NDJSON line is valid UTF-8: string fields go through the repository's JSON
+session larger than the transcript loader reads back (128 MiB in all, 16 MiB
+for one text, tool input or result), exit 1 and store nothing. Every NDJSON line is valid UTF-8: string fields go through the repository's JSON
 encoder, which replaces bytes that are not valid UTF-8 (binary tool output,
 such as a PDF read with `Read`) with U+FFFD while `content_bytes` and
 `input_bytes` keep counting the raw payload; a `text`/`thinking` delta cut
@@ -1766,18 +1894,23 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
-(16 MiB, under every wired provider's inline-image request limit): the
-projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop clears the oldest
-already-delivered images — both image tool results and first-class user
-`.image` blocks — until the active history fits
-(`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). A cleared user image is replaced in place
+on the wire are capped separately: a request's images get what
+`types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
+`provider_request_cap_bytes`, under every wired provider's inline-image
+request limit) leaves after the request's other bytes — system prompt, tool
+definitions and conversation text, measured the way the AgentCore budget
+measures them — and 128 KiB of headroom, and never more than
+`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+loop clears the oldest already-delivered images — both image tool results
+and first-class user `.image` blocks — until the active history fits, and
+the projection spills the largest images of the current turn that would not
+fit, estimated from the last request's other bytes, into artifact envelopes.
+A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
+the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
-what the cap leaves after undelivered (non-trimmable) images.
+what is left after undelivered (non-trimmable) images.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -2096,6 +2229,18 @@ items ends a row. The count lives in memory with the conversation, per endpoint
 and model. Compaction and a copy of the conversation keep it; a sub-agent and a
 resumed session start without it. This covers Bedrock's items too.
 
+A 400 worded in any other way may be the same refusal, and so may an error
+frame inside an accepted stream that stands for a 400 and comes before any
+output. When the refused request carried such items and the answer names no
+other cause the agent loop knows (context window, output limit, image, rate
+limit, quota, billing or credit, authentication, model, unsupported endpoint,
+`cache_control`), the loop sends it once more with the items left out of the
+request only. Once that answer starts to stream normally, the items leave the
+conversation and the refusal counts as above. If it fails too, whatever the
+reason, the items stay, nothing is counted and the first failure is the one
+reported. A request without such items is never sent again for this. OpenAI
+Responses' encrypted reasoning takes the same path.
+
 Each item counts as 2,048 tokens in the conversation's own estimate, like the
 Responses items. The estimate and the AgentCore byte budget that serialize the
 request in the Anthropic shape count an Anthropic item's real bytes and leave
@@ -2314,7 +2459,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 37 does not carry them.
+AgentCore revision 38 does not carry them.
 
 ### Permission modes at startup
 
@@ -2389,6 +2534,12 @@ keep their stricter names, plus `full_access` and `full-access` for
 the file in one warning: a startup notice in the Rust TUI, a line on stderr
 for `-p` and `serve`, and the log while the built-in Zig interface
 owns the terminal.
+
+Rules in the older `permission_rules` array of that `config.json` are enforced by
+`-p` and not by the Rust TUI. When the array holds a `deny` or `ask` rule that
+`-p` would load, the TUI says so in one warning at startup, on stderr in line
+mode, and `/permissions` marks each rule `not enforced here`
+([rewriting them](LOCAL_CONFIG.md#permission_rules-in-configjson)).
 
 A protected path is recognized however a call spells it. `/` and `\` both
 separate segments and names compare case-insensitively, so `.ENV`,
@@ -2477,6 +2628,21 @@ permission modes such a read asks first. A call that writes a password to a file
 or exports a keychain asks in every mode, including full access, and offers no
 "always allow". Its permission request carries `"reason":"credential_to_file"`
 (also on the wire v1 `permission` request); every other request has no `reason`.
+A `source`, `.` or `eval` of a variable or a command substitution, or a
+`bash -c`, `python3 -c`, `node -e` or `pwsh -Command` whose script holds one,
+counts as such a read only when the command's text names a credential tool
+somewhere (`find-generic-password`, `secret-tool`, `Get-StoredCredential`,
+...), for example `X="security find-generic-password -s x -w"; eval "$X"`.
+`source "$HOME/.cargo/env"`, `eval "$(brew shellenv)"` or
+`bash -c "cd $DIR && make"` run like any other command, with their output.
+A program taken from a variable counts only when its first non-option
+argument is a credential tool. `.RetrievePassword(` and
+`.GetNetworkCredential(` count as calls and `PasswordVault` only as a type in
+brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
+`git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
+part of the command counts for an interpreter only when the interpreter reads
+its script from standard input or runs a script after that part wrote to a
+file.
 
 ### Permission modes the settings disable
 
@@ -2749,7 +2915,15 @@ A stop identifier metacodes does not recognize counts as a finished answer, with
 one exception: when a tool call of that response has arguments that are not valid
 JSON, no tool runs and the turn ends with `api_error` and `code`
 `malformed_tool_call`. After a recognized normal stop such arguments are repaired
-and the call runs. A Chat Completions endpoint that finishes with
+and the call runs.
+
+DeepSeek sometimes writes a tool call into its reasoning and sends neither a tool
+call nor text. When the call is complete and names a tool offered in that request,
+it runs like any other call, permission checks included. When it is not, the
+model is asked to send it again; the fourth such reply in a row ends the turn
+with `api_error` and `code` `malformed_tool_call`.
+
+A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
 reports a failure of its own, and `code` is that word. The first is retried like
 an overloaded service. The others are sent again only where a Run may repeat any
@@ -3246,7 +3420,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 37,
+table tails with fallback to the original profile. Both require ABI revision 38,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.

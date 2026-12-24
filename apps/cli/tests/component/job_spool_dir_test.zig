@@ -35,8 +35,10 @@ const Fixture = struct {
     cli: []const u8,
     shared: []const u8,
     server: *harness.MockServer,
+    extra_env: []const []const u8,
 
     fn init(self: *Fixture) !void {
+        self.extra_env = &.{};
         const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
         self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer self.arena_state.deinit();
@@ -82,7 +84,9 @@ const Fixture = struct {
             "--state-dir",
             try std.fs.path.join(a, &.{ self.root, "state" }),
         };
-        for (env_args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for (env_args[0..2]) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for (self.extra_env) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        for (env_args[2..]) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         for (cli_args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
         const work = try std.fs.path.join(a, &.{ self.root, "work" });
@@ -108,4 +112,24 @@ test "L2 a read-only metacodes-jobs left in TMPDIR by another account does not s
     try testing.expectEqual(@as(i32, 0), out.exit_code);
     try fixture.expectBashReached();
     try testing.expect(std.mem.indexOf(u8, out.stdout, "done") != null);
+}
+
+test "L2 a TMPDIR where no private directory can be made moves the spool to /tmp and logs why" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena_state.allocator();
+    const temp = try std.fs.path.join(a, &.{ fixture.root, "tmp" });
+    try setMode(temp, 0o555);
+    defer setMode(temp, 0o755) catch {};
+    fixture.extra_env = &.{"METACODES_LOG=warn"};
+
+    const out = try fixture.run(null, &.{ "--permission", "bypassPermissions", "-p", "run the spool check" });
+    errdefer std.debug.print("exit {d}; stdout:\n{s}\nstderr:\n{s}\n", .{ out.exit_code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try fixture.expectBashReached();
+    const logged = try std.fmt.allocPrint(a, "no private spool directory under {s} (a directory could not be created there); using /tmp/metacodes-jobs-", .{temp});
+    try testing.expect(std.mem.indexOf(u8, out.stderr, logged) != null);
 }

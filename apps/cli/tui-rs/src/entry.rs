@@ -56,6 +56,7 @@ pub struct LaunchHandoff {
     pub invoked_command: Option<String>,
     pub newline: Option<Newline>,
     pub recovered: Option<String>,
+    pub sessions_root: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -542,8 +543,10 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let (sessions_dir, sessions_warning) =
-        crate::kernel::prepare_tui_sessions_dir(resolved_sessions, &state_dir);
+    let (sessions_dir, sessions_warning) = match handoff.sessions_root {
+        Some(decided) => (Some(std::path::PathBuf::from(decided)), None),
+        None => crate::kernel::prepare_tui_sessions_dir(resolved_sessions, &state_dir),
+    };
     if let Some(warning) = sessions_warning {
         write_stderr(&warning);
     }
@@ -589,6 +592,7 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
         Some(ResumeArg::Query(query)) => {
             config.resume_session_id = Some(query);
             config.announce_resume = !interactive_tty;
+            config.view_when_held = interactive_tty;
         }
         None => {}
     }

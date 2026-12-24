@@ -468,7 +468,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .add_file => |af| {
                 const abs = try path_mod.normalizeChecked(arena, af.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
                 // Add File 撞已存在文件 → 报错(不静默 TRUNC 覆盖,那会把 diff 画成"新建"却毁掉旧文件)。
-                if ((read_state.statPath(abs) catch null) != null) {
+                if (statResolved(ctx, arena, abs) != null) {
                     setDetail(ctx, allocator, "apply_patch: cannot add '{s}' (already exists)", .{af.path});
                     return error.AddFileExists;
                 }
@@ -476,7 +476,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .delete_file => |df| {
                 const abs = try path_mod.normalizeChecked(arena, df.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const old = readFileArena(arena, abs) catch {
+                const old = readFileArena(ctx, arena, abs) catch {
                     setDetail(ctx, allocator, "apply_patch: cannot delete '{s}' (not found)", .{df.path});
                     return error.FileNotFound;
                 };
@@ -484,7 +484,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             },
             .update_file => |uf| {
                 const abs = try path_mod.normalizeChecked(arena, uf.path, .{ .home = ctx.home_dir, .base_dir = ctx.cwd_abs, .resolve_relative = ctx.resolve_relative_paths });
-                const original = readFileArena(arena, abs) catch {
+                const original = readFileArena(ctx, arena, abs) catch {
                     setDetail(ctx, allocator, "apply_patch: cannot update '{s}' (not found)", .{uf.path});
                     return error.FileNotFound;
                 };
@@ -525,7 +525,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         for (plans.items) |pl| {
             for ([_]?[]const u8{ pl.move_from, pl.path }) |touched| {
                 const path = touched orelse continue;
-                if (decision_mod.isProtectedSessionTarget(arena, pctx.sessions_root_abs, path)) {
+                const roots: decision_mod.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
+                if (roots.protects(arena, path)) {
                     setDetail(ctx, allocator, "apply_patch denied: '{s}' is protected session metadata.", .{path});
                     return error.PermissionDenied;
                 }
@@ -622,6 +623,28 @@ pub fn publishRejectedTargets(ctx: *const ToolContext, args: []const u8) void {
     }
 }
 
+pub fn firstUnsupportedPath(arena: std.mem.Allocator, args: []const u8, windows: bool) error{OutOfMemory}!?[]const u8 {
+    const patch_raw = common.extractJsonArg(args, "patch") orelse
+        common.extractJsonArg(args, "input") orelse return null;
+    const patch_text = util_json.unescapeString(patch_raw, arena) catch return error.OutOfMemory;
+    const hunks = Parser.parse(arena, patch_text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    for (hunks.items) |h| {
+        const paths: [2]?[]const u8 = switch (h) {
+            .add_file => |af| .{ af.path, null },
+            .delete_file => |df| .{ df.path, null },
+            .update_file => |uf| .{ uf.path, uf.move_path },
+        };
+        for (paths) |maybe| {
+            const raw = maybe orelse continue;
+            if (path_mod.toolPathForm(raw, windows) == .network_or_device) return raw;
+        }
+    }
+    return null;
+}
+
 pub fn plannedTargets(gpa: std.mem.Allocator, ctx: *const ToolContext, args: []const u8) error{OutOfMemory}!?[]filesystem.Target {
     const patch_raw = common.extractJsonArg(args, "patch") orelse
         common.extractJsonArg(args, "input") orelse return null;
@@ -681,7 +704,7 @@ fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite) !void {
             if (pl.kind == .move) if (pl.move_from) |from| try deleteFile(ctx, from);
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
             if (ctx.read_state) |rs| {
-                if (read_state.statPath(pl.path) catch null) |st| {
+                if (statResolved(ctx, ctx.allocator, pl.path)) |st| {
                     rs.recordHashed(pl.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, pl.new_content)) catch {};
                 }
             }
@@ -752,8 +775,15 @@ fn buildResult(allocator: std.mem.Allocator, arena: std.mem.Allocator, plans: []
 }
 
 // ── 文件 IO helpers ──────────────────────────────────────────────────────────
-fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
-    const fd = pfs.openZ(abs, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+fn statResolved(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ?read_state.StatInfo {
+    const absolute = filesystem.absolutePath(ctx, allocator, path) catch return null;
+    defer allocator.free(absolute);
+    return read_state.statPath(absolute) catch null;
+}
+
+fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ![]u8 {
+    const absolute = filesystem.absolutePath(ctx, arena, path) catch return error.FileNotFound;
+    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
     defer _ = pfs.close(fd);
     if (read_state.statFd(fd) catch null) |s| {
         if (s.size > MAX_PATCH_FILE_SIZE) return error.FileTooLarge;
@@ -764,6 +794,11 @@ fn readFileArena(arena: std.mem.Allocator, abs: []const u8) ![]u8 {
 fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8) !void {
     const fd = filesystem.openForWrite(ctx, "Write", abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, true) catch |err| switch (err) {
         error.PermissionDenied => return err,
+        error.MkdirFailed => {
+            const errno_raw = pfs.lastErrno();
+            setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
+            return error.WriteError;
+        },
         else => return error.WriteError,
     };
     defer _ = pfs.close(fd);
@@ -1073,6 +1108,36 @@ test "execute e2e: Move(重命名到新目录)写新 + 删旧(codex fixture 004)
     defer a.free(moved);
     try testing.expectEqualStrings("new content\n", moved);
     try testing.expectError(error.FileNotFound, readWhole(a, src));
+}
+
+test "execute e2e: Add File says why a missing parent directory could not be created" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    var db: [256]u8 = undefined;
+    const dir = tt.path(&db, "ap-ro-parent-3e9c");
+    try testing.expect(pfs.mkdir(dir.ptr, 0o500) == 0);
+    defer {
+        _ = pfs.chmod(dir.ptr, 0o700);
+        _ = pfs.rmdir(dir.ptr);
+    }
+    var pb: [256]u8 = undefined;
+    const fpath = tt.path(&pb, "ap-ro-parent-3e9c/sub/new.txt");
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.error_detail = &detail;
+    const patch_body = try std.fmt.allocPrint(a, "*** Begin Patch\\n*** Add File: {s}\\n+new\\n*** End Patch\\n", .{fpath});
+    defer a.free(patch_body);
+    const args = try std.fmt.allocPrint(a, "{{\"patch\":\"{s}\"}}", .{patch_body});
+    defer a.free(args);
+
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "cannot create the parent directories") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "ACCES") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, fpath) != null);
 }
 
 test "execute e2e: Add File 撞已存在文件 → 报错不覆盖(比 codex 更安全)" {
@@ -1417,4 +1482,134 @@ test "execute: ApplyPatch denies edits and moves touching session meta.json or s
     const updated = try readWhole(a, work_meta);
     defer a.free(updated);
     try testing.expectEqualStrings("AFTER\n", updated);
+}
+
+test "execute: ApplyPatch leaves every file the engine keeps in a session directory alone, edited, added, deleted or moved over" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const session = "sessions/projects/abcd/0123456789abcdef01234567";
+    const engine = [_][]const u8{ "transcript.jsonl", "tool-observations.jsonl", "tool-observations.000001.jsonl", "tool-observations.r.moved.jsonl", "tool-observations.lock", "agentcore.checkpoint", "goal.json", "goal.anchor", "spans.jsonl", "tool-results/sha256/kept.blob" };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, session ++ "/tool-results/sha256");
+    try tmp.dir.createDirPath(testing.io, "work");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "work/mine.txt", .data = "BEFORE\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const mine = try std.fs.path.join(a, &.{ root, "work", "mine.txt" });
+    defer a.free(mine);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.permission_ctx = &pctx;
+
+    inline for (engine) |name| {
+        const path = try std.fs.path.join(a, &.{ root, session, name });
+        defer a.free(path);
+        const added = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}\n+tampered\n*** End Patch\n", .{path});
+        defer a.free(added);
+        try expectSessionPatchDenied(&ctx, added);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, session ++ "/" ++ name, .{}));
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = session ++ "/" ++ name, .data = "kept\n" });
+        for ([_][]u8{
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n@@\n-kept\n+tampered\n*** End Patch\n", .{path}),
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Delete File: {s}\n*** End Patch\n", .{path}),
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}\n@@\n-BEFORE\n+AFTER\n*** End Patch\n", .{ mine, path }),
+            try std.fmt.allocPrint(a, "*** Begin Patch\n*** Update File: {s}\n*** Move to: {s}.out\n@@\n-kept\n+tampered\n*** End Patch\n", .{ path, mine }),
+        }) |patch| {
+            defer a.free(patch);
+            try expectSessionPatchDenied(&ctx, patch);
+        }
+        var kept: [16]u8 = undefined;
+        try testing.expectEqualStrings("kept\n", try tmp.dir.readFile(testing.io, session ++ "/" ++ name, &kept));
+    }
+    const near = try std.fmt.allocPrint(a, "*** Begin Patch\n*** Add File: {s}/{s}/tool-observations.txt\n+mine\n*** End Patch\n", .{ root, session });
+    defer a.free(near);
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = near }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+    try tmp.dir.access(testing.io, session ++ "/tool-observations.txt", .{});
+}
+
+test "execute: ApplyPatch gives the earlier sessions root the write protection of the shared one" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const earlier = "state/projects/abcd/0123456789abcdef01234567/transcript.jsonl";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, std.fs.path.dirname(earlier).?);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = earlier, .data = "kept\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "shared" });
+    defer a.free(sessions);
+    const state = try std.fs.path.join(a, &.{ root, "state" });
+    defer a.free(state);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    pctx.state_root_abs = state;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.permission_ctx = &pctx;
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: {s}/" ++ earlier ++ "\n@@\n-kept\n+changed\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: {s}/state/.deleted-sessions/0123456789abcdef01234567\n+x\n*** End Patch\n",
+    }) |format| {
+        const patch = try std.mem.replaceOwned(u8, a, format, "{s}", root);
+        defer a.free(patch);
+        try expectSessionPatchDenied(&ctx, patch);
+    }
+    var kept: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept\n", try tmp.dir.readFile(testing.io, earlier, &kept));
+}
+
+test "execute: a relative path leaves the files the engine keeps in a session directory alone when the tool's directory is not the process one" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const session = "sessions/projects/abcd/0123456789abcdef01234567";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, session);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = session ++ "/transcript.jsonl", .data = "kept\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sessions = try std.fs.path.join(a, &.{ root, "sessions" });
+    defer a.free(sessions);
+    const started_in = try std.fs.path.join(a, &.{ root, session });
+    defer a.free(started_in);
+    var pctx = permission.createContext(.bypass_permissions, a);
+    pctx.sessions_root_abs = sessions;
+    pctx.match_ctx = .{ .cwd = started_in, .project_root = started_in, .alloc = a };
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = started_in;
+    ctx.resolve_relative_paths = false;
+    ctx.permission_ctx = &pctx;
+
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Update File: transcript.jsonl\n@@\n-kept\n+changed\n*** End Patch\n",
+        "*** Begin Patch\n*** Delete File: transcript.jsonl\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: meta.json\n+{}\n*** End Patch\n",
+    }) |patch| try expectSessionPatchDenied(&ctx, patch);
+    for ([_][2][]const u8{
+        .{ "Write", "{\"file_path\":\"transcript.jsonl\"}" },
+        .{ "Edit", "{\"file_path\":\"./transcript.jsonl\"}" },
+        .{ "NotebookEdit", "{\"notebook_path\":\"transcript.jsonl\"}" },
+    }) |call| {
+        errdefer std.debug.print("not denied: {s}\n", .{call[0]});
+        try testing.expectEqual(permission.PermissionResult.deny, permission.checkPermission(&pctx, call[0], call[1]));
+    }
+    try testing.expectEqual(permission.PermissionResult.allow, permission.checkPermission(&pctx, "Write", "{\"file_path\":\"notes.txt\"}"));
+    var kept: [16]u8 = undefined;
+    try testing.expectEqualStrings("kept\n", try tmp.dir.readFile(testing.io, session ++ "/transcript.jsonl", &kept));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, session ++ "/meta.json", .{}));
+}
+
+fn expectSessionPatchDenied(ctx: *const ToolContext, patch: []const u8) !void {
+    errdefer std.debug.print("not denied: {s}\n", .{patch});
+    const args = try std.json.Stringify.valueAlloc(testing.allocator, .{ .patch = patch }, .{});
+    defer testing.allocator.free(args);
+    try testing.expectError(error.PermissionDenied, execute(ctx, args));
 }
