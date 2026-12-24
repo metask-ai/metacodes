@@ -180,7 +180,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 覆盖显式 limit=huge 在 <10MB 文件上绕过守卫返回过多的情形。
     var selected = full[line_start..end];
     var repaired_selected: ?[]u8 = null;
-    if (!std.unicode.utf8ValidateSlice(selected)) {
+    const not_utf8 = !std.unicode.utf8ValidateSlice(selected);
+    if (not_utf8) {
         repaired_selected = try utf8.repairInvalidUtf8(allocator, selected);
         selected = repaired_selected.?;
     }
@@ -194,6 +195,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
             try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (not_utf8) {
+        const noted = try appendNotUtf8Note(allocator, rendered);
         allocator.free(rendered);
         rendered = noted;
     }
@@ -256,6 +262,14 @@ fn appendTruncNote(allocator: std.mem.Allocator, rendered: []const u8, resume_li
     );
 }
 
+fn appendNotUtf8Note(allocator: std.mem.Allocator, rendered: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n\n<system-reminder>This file is not valid UTF-8 (it may use GBK, Latin-1 or another encoding). Bytes that are not UTF-8 are shown as U+FFFD and cannot be written back: change only the lines you need with Edit, which keeps the other bytes, and do not rewrite the whole file with Write.</system-reminder>",
+        .{rendered},
+    );
+}
+
 /// 数一段内容里的行数(\n 数),用于算续读行号。
 fn countLines(s: []const u8) usize {
     return std.mem.count(u8, s, "\n");
@@ -315,7 +329,8 @@ fn readRangeStreaming(
     }
     // 流式未读全文件 → content_hash=0(保守:mtime 变即 stale,强制重读)。
     if (ctx.read_state) |rs| rs.recordHashed(path, st.mtime_ns, st.size, 0) catch {};
-    if (!std.unicode.utf8ValidateSlice(out.items)) {
+    const not_utf8 = !std.unicode.utf8ValidateSlice(out.items);
+    if (not_utf8) {
         const repaired = try utf8.repairInvalidUtf8(allocator, out.items);
         out.clearRetainingCapacity();
         try out.appendSlice(allocator, repaired);
@@ -328,6 +343,11 @@ fn readRangeStreaming(
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
             try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (not_utf8) {
+        const noted = try appendNotUtf8Note(allocator, rendered);
         allocator.free(rendered);
         rendered = noted;
     }

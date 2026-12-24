@@ -65,6 +65,16 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         else => null,
     };
 
+    if (old_content) |old| {
+        if (!std.unicode.utf8ValidateSlice(old) and std.mem.indexOf(u8, content, "\u{FFFD}") != null) {
+            if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(
+                ctx.allocator,
+                "'{s}' is not valid UTF-8 (it may use GBK, Latin-1 or another encoding), and the new content contains U+FFFD, which is how Read shows its other bytes. Writing it would destroy those bytes. Change only the lines you need with Edit, which keeps the other bytes.",
+                .{path},
+            ) catch null;
+            return error.InvalidUtf8Rewrite;
+        }
+    }
     if (before != .unknown) try @import("comment_check.zig").checkFile(ctx, path, old_content orelse "", content);
     const write_flags: pfs.O = if (ctx.project_write_exclusive_create)
         .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .EXCL = true }
