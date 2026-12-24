@@ -3068,9 +3068,19 @@ DeepSeek sometimes writes a tool call into its reasoning or its answer as text a
 sends no real tool call. When the call is complete, ends the reply and names a tool
 offered in that request, it runs like any other call, permission checks included.
 When it is incomplete, the model is asked to send it again; the fourth such reply
-in a row ends the turn with `api_error` and `code` `malformed_tool_call`. An answer
-that shows the syntax in a code block, or goes on after it, is left as it is. Text
-already streamed is not withdrawn, so the raw call can stay on the screen.
+ends the turn with `api_error` and `code` `malformed_tool_call`. The count starts
+again only after a reply that is neither incomplete nor cut off at the output
+limit, and a cut-off reply's continuation count starts again on the same
+condition, so the two cannot keep each other going. Text already streamed is not
+withdrawn, so the raw call can stay on the screen.
+
+The answer is read this way only when the model is DeepSeek: its name contains
+`deepseek` in any letter case, or the endpoint is DeepSeek's. Any other model's
+answer stays text whatever it contains. For DeepSeek, an answer is left as it is
+when it shows the syntax in a code block (a fence closes only on a fence of the
+same character that is at least as long), on lines indented by four spaces or a
+tab, in a list item or in a block quote, when it goes on after the call, or when
+it only ends a sentence with a closing `calls` or `invoke` tag.
 
 A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`

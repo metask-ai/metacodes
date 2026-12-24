@@ -37,14 +37,14 @@ pub fn inspectAnswer(arena: std.mem.Allocator, answer: []const u8, offered: []co
     const written = std.mem.trimEnd(u8, answer, WHITESPACE);
     const start = firstMarkup(written) orelse return .none;
     if (insideCodeFence(written[0..start])) return .none;
-    if (startsLine(written, start)) {
+    if (startsLine(written, start) and !readsAsQuoted(written, start)) {
         const block = written[start..];
         if (try parseCalls(arena, block, offered)) |calls| {
             return .{ .recovered = .{ .kept_len = std.mem.trimEnd(u8, written[0..start], WHITESPACE).len, .calls = calls } };
         }
         if (attemptsCall(block)) return .unrecoverable;
     }
-    return if (endsWithClosingTag(written)) .unrecoverable else .none;
+    return if (endsWithCallTail(written)) .unrecoverable else .none;
 }
 
 const Tag = struct {
@@ -109,19 +109,114 @@ fn firstMarkup(source: []const u8) ?usize {
     return null;
 }
 
+const INDENTED_CODE_WIDTH = 4;
+const MIN_FENCE_LEN = 3;
+const MAX_LIST_NUMBER_DIGITS = 9;
+
+const Fence = struct {
+    mark: u8,
+    len: usize,
+    rest: []const u8,
+
+    fn at(line: []const u8) ?Fence {
+        const indent = indentation(line);
+        if (indent >= INDENTED_CODE_WIDTH or indent == line.len) return null;
+        const mark = line[indent];
+        if (mark != '`' and mark != '~') return null;
+        const end = std.mem.indexOfNonePos(u8, line, indent, &[_]u8{mark}) orelse line.len;
+        if (end - indent < MIN_FENCE_LEN) return null;
+        return .{ .mark = mark, .len = end - indent, .rest = line[end..] };
+    }
+
+    fn opens(fence: Fence) bool {
+        return fence.mark != '`' or std.mem.indexOfScalar(u8, fence.rest, '`') == null;
+    }
+
+    fn closes(fence: Fence, opened: Fence) bool {
+        return fence.mark == opened.mark and fence.len >= opened.len and isBlank(fence.rest);
+    }
+};
+
 fn insideCodeFence(preceding: []const u8) bool {
-    var inside = false;
+    var opened: ?Fence = null;
     var lines = std.mem.splitScalar(u8, preceding, '\n');
     while (lines.next()) |line| {
-        const content = std.mem.trimStart(u8, line, WHITESPACE);
-        if (std.mem.startsWith(u8, content, "```") or std.mem.startsWith(u8, content, "~~~")) inside = !inside;
+        const fence = Fence.at(line) orelse continue;
+        if (opened) |opening| {
+            if (fence.closes(opening)) opened = null;
+        } else if (fence.opens()) opened = fence;
     }
-    return inside;
+    return opened != null;
+}
+
+fn isBlank(line: []const u8) bool {
+    return std.mem.trim(u8, line, WHITESPACE).len == 0;
+}
+
+fn indentation(line: []const u8) usize {
+    var width: usize = 0;
+    for (line) |byte| switch (byte) {
+        ' ' => width += 1,
+        '\t' => width += INDENTED_CODE_WIDTH,
+        else => break,
+    };
+    return width;
+}
+
+fn lineStart(source: []const u8, position: usize) usize {
+    return if (std.mem.lastIndexOfScalar(u8, source[0..position], '\n')) |newline| newline + 1 else 0;
+}
+
+fn lineAt(source: []const u8, line_start: usize) []const u8 {
+    return source[line_start .. std.mem.indexOfScalarPos(u8, source, line_start, '\n') orelse source.len];
+}
+
+const Container = enum { list_item, block_quote };
+
+fn containerOpenedBy(line: []const u8) ?Container {
+    const indent = indentation(line);
+    if (indent >= INDENTED_CODE_WIDTH or indent == line.len) return null;
+    const content = line[indent..];
+    const marker_len: usize = switch (content[0]) {
+        '>' => return .block_quote,
+        '-', '*', '+' => 1,
+        '0'...'9' => numbered: {
+            const digits = std.mem.indexOfNone(u8, content, "0123456789") orelse return null;
+            if (digits > MAX_LIST_NUMBER_DIGITS or (content[digits] != '.' and content[digits] != ')')) return null;
+            break :numbered digits + 1;
+        },
+        else => return null,
+    };
+    return if (isBlank(content[marker_len..]) or content[marker_len] == ' ' or content[marker_len] == '\t') .list_item else null;
+}
+
+fn readsAsQuoted(source: []const u8, position: usize) bool {
+    var line_start = lineStart(source, position);
+    const own_line = lineAt(source, line_start);
+    const indent = indentation(own_line);
+    if (indent >= INDENTED_CODE_WIDTH or containerOpenedBy(own_line) != null) return true;
+    var same_paragraph = true;
+    while (line_start != 0) {
+        line_start = lineStart(source, line_start - 1);
+        const line = lineAt(source, line_start);
+        if (isBlank(line)) {
+            if (indent == 0) return false;
+            same_paragraph = false;
+            continue;
+        }
+        if (Fence.at(line) != null) return false;
+        const container = containerOpenedBy(line);
+        if (same_paragraph) {
+            if (container != null) return true;
+        } else if (indentation(line) < indent) {
+            return if (container) |opened| opened == .list_item else false;
+        }
+    }
+    return false;
 }
 
 fn startsLine(source: []const u8, start: usize) bool {
-    const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..start], '\n')) |newline| newline + 1 else 0;
-    return std.mem.trim(u8, source[line_start..start], WHITESPACE).len == 0;
+    return isBlank(source[lineStart(source, start)..start]);
 }
 
 fn attemptsCall(block: []const u8) bool {
@@ -143,6 +238,20 @@ fn endsWithClosingTag(source: []const u8) bool {
     const start = std.mem.lastIndexOfScalar(u8, source, '<') orelse return false;
     const tag = tagAt(source, start) orelse return false;
     return tag.closing and tag.end == source.len;
+}
+
+fn endsWithCallTail(source: []const u8) bool {
+    if (!endsWithClosingTag(source)) return false;
+    const start = std.mem.lastIndexOfScalar(u8, source, '<').?;
+    if (readsAsQuoted(source, start)) return false;
+    return tagAt(source, start).?.kind == .parameter or startsLine(source, start) or followsTag(source, start);
+}
+
+fn followsTag(source: []const u8, start: usize) bool {
+    const before = std.mem.trimEnd(u8, source[0..start], WHITESPACE);
+    const opening = std.mem.lastIndexOfScalar(u8, before, '<') orelse return false;
+    const tag = tagAt(before, opening) orelse return false;
+    return tag.end == before.len;
 }
 
 fn tagAt(source: []const u8, start: usize) ?Tag {
@@ -373,4 +482,77 @@ test "an answer that explains or quotes the call syntax is not a leak" {
         "It looks like this:\n```\n" ++ BASH_LS ++ CLOSE_BASH,
         "It looks like this:\n" ++ BASH_LS ++ CLOSE_BASH ++ "\nThe server turns it into JSON.",
     }) |answer| try expectFinding(inspectAnswer, .none, answer);
+}
+
+fn onEachLine(comptime prefix: []const u8, comptime block: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var prefixed: []const u8 = "";
+        var lines = std.mem.splitScalar(u8, block, '\n');
+        while (lines.next()) |line| prefixed = prefixed ++ (if (prefixed.len == 0) "" else "\n") ++ prefix ++ line;
+        return prefixed;
+    }
+}
+
+test "a call on lines indented as code is ordinary text" {
+    for ([_][]const u8{
+        "It looks like this:\n\n" ++ comptime onEachLine("    ", BASH_LS ++ CLOSE_BASH),
+        "It looks like this:\n\n" ++ comptime onEachLine("\t", BASH_LS ++ CLOSE_BASH),
+        "It looks like this:\n\n" ++ comptime onEachLine("    ", BASH_LS),
+        "It looks like this:\n\n" ++ comptime onEachLine("\t", OPEN_BASH ++ "<｜DSML｜ parameter name=\"command\" string=\"true\">rm -rf bui"),
+        "It ends like this:\n\n    ls</｜DSML｜ parameter>",
+    }) |answer| try expectFinding(inspectAnswer, .none, answer);
+}
+
+test "a call inside a list item is ordinary text" {
+    for ([_][]const u8{
+        "- It looks like this:\n" ++ comptime onEachLine("  ", BASH_LS ++ CLOSE_BASH),
+        "1. It looks like this:\n\n" ++ comptime onEachLine("   ", BASH_LS ++ CLOSE_BASH),
+        "* It looks like this:\n" ++ BASH_LS ++ CLOSE_BASH,
+        "- " ++ BASH_LS ++ CLOSE_BASH,
+        "- It opens like this:\n  <｜DSML｜ calls>",
+        "- The closing tag of an argument is </｜DSML｜ parameter>",
+        "2) The list of calls ends with\n</｜DSML｜ calls>",
+    }) |answer| try expectFinding(inspectAnswer, .none, answer);
+}
+
+test "a call inside a block quote is ordinary text" {
+    for ([_][]const u8{
+        "The log says:\n\n" ++ comptime onEachLine("> ", BASH_LS ++ CLOSE_BASH),
+        "> The log says:\n" ++ BASH_LS ++ CLOSE_BASH,
+        "> The log says:\n" ++ BASH_LS,
+        "> It opens like this:\n<｜DSML｜ calls>",
+        ">ls</｜DSML｜ parameter>",
+    }) |answer| try expectFinding(inspectAnswer, .none, answer);
+}
+
+test "a call inside a longer code fence or a fence of another mark is ordinary text" {
+    for ([_][]const u8{
+        "````markdown\n```xml\n" ++ BASH_LS ++ CLOSE_BASH,
+        "````markdown\n```xml\n" ++ BASH_LS ++ "\n```\n````",
+        "```markdown\n~~~\n" ++ BASH_LS ++ CLOSE_BASH,
+        "~~~~\n~~~\n" ++ OPEN_BASH,
+        "```\n``` not a closing fence\n" ++ BASH_LS ++ CLOSE_BASH,
+    }) |answer| try expectFinding(inspectAnswer, .none, answer);
+    const ls = [_]Call{.{ .name = "Bash", .input = "{\"command\":\"ls\"}" }};
+    try expectRecovered(inspectAnswer, "````\n```\nls\n```\n`````\n" ++ BASH_LS ++ CLOSE_BASH, "````\n```\nls\n```\n`````", &ls);
+    try expectRecovered(inspectAnswer, "~~~sh\nls\n~~~\n\n  " ++ BASH_LS, "~~~sh\nls\n~~~", &ls);
+}
+
+test "a sentence that ends with a closing calls or invoke tag is ordinary text" {
+    for ([_][]const u8{
+        "The list of calls ends with </｜DSML｜ calls>",
+        "The closing tag is called </｜｜DSML｜｜tool_calls>",
+        "Each call ends with\nthe tag </｜DSML｜ invoke>",
+    }) |answer| try expectFinding(inspectAnswer, .none, answer);
+}
+
+test "the tail of a call at the end of the answer is still unrecoverable" {
+    for ([_][]const u8{
+        "ls</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        "ls</｜DSML｜ parameter>\n</｜DSML｜ invoke>",
+        "PY</｜DSML｜ parameter>  </｜DSML｜ invoke>",
+        "Done.\n</｜DSML｜ calls>",
+        "Go.\n\n   <｜DSML｜ calls>",
+    }) |answer| try expectFinding(inspectAnswer, .unrecoverable, answer);
 }
