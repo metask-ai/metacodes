@@ -1003,6 +1003,75 @@ print(json.dumps({"child": status}), flush=True)
         runtime.close()
         self.assertFalse(runtime._handle)
 
+    def test_a_refused_stop_background_work_leaves_the_closing_notice_of_the_admitted_one(self) -> None:
+        child = self.run_child("""
+import ctypes, os
+entered = threading.Event()
+noticed = threading.Event()
+release = threading.Event()
+answers = []
+ran = []
+make_execute = metacodes.Runtime._make_execute
+original_event = metacodes.Session._event
+
+def gated_make_execute(self, host_tool):
+    execute = make_execute(self, host_tool)
+
+    def gated(ctx, run, arguments, out):
+        entered.set()
+        release.wait(60)
+        status = execute(ctx, run, arguments, out)
+        answers.append([status, ctypes.string_at(out.contents.ptr, out.contents.len).decode("utf-8")])
+        return status
+    return gated
+
+def watched_event(self, ctx, run, view):
+    closing = not run and b"background_host_calls_closing" in _native.view_bytes(view)
+    status = original_event(self, ctx, run, view)
+    if closing:
+        noticed.set()
+    return status
+
+metacodes.Runtime._make_execute = gated_make_execute
+metacodes.Session._event = watched_event
+
+@metacodes.tool(description="Never returns.")
+def hold(_arguments):
+    ran.append(True)
+    threading.Event().wait(120)
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+with MockProvider(script) as provider:
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+    session.run("PARENT delegate", max_turns=1)
+    assert entered.wait(30)
+    stopper = threading.Thread(target=session.stop_background_work, daemon=True)
+    stopper.start()
+    assert noticed.wait(30)
+    try:
+        session.stop_background_work()
+        refused = None
+    except metacodes.AgentCoreError as error:
+        refused = error.status_name
+    release.set()
+    stopper.join(20)
+    print(json.dumps({"refused": refused, "answers": answers, "ran": ran, "stopped": not stopper.is_alive(), "left": len(runtime._closing_sessions)}), flush=True)
+    if stopper.is_alive():
+        os._exit(0)
+    runtime.close()
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(
+            json.loads(child.stdout.strip().splitlines()[-1]),
+            {"refused": "BUSY", "answers": [[_native.HOST_FAILED, "background jobs stopped"]], "ran": [], "stopped": True, "left": 0},
+        )
+
     @unittest.skipIf(os.name == "nt", "needs POSIX signals")
     def test_an_interrupt_during_destroy_does_not_destroy_the_session_twice(self) -> None:
         child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """

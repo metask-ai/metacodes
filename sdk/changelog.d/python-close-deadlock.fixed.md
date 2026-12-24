@@ -11,10 +11,11 @@
   wait for those calls too. Neither `close()` nor `stop_background_work()` can
   be called from one of the Session's own callbacks.
 - Python: `Runtime.close()` waits for calls other threads have made on the
-  Runtime (`request_handoff()`, `import_session()`, `list_sessions()`, creating a
-  Session and the like) before it destroys the Runtime, instead of raising
-  `BUSY` or, when the call had not reached AgentCore yet, letting it use the
-  destroyed Runtime. Its `timeout` bounds that wait as well.
+  Runtime (`request_handoff()`, `import_session()`, `list_sessions()` and the
+  like) before it destroys the Runtime, instead of raising `BUSY` or, when the
+  call had not reached AgentCore yet, letting it use the destroyed Runtime. Its
+  `timeout` bounds that wait as well. When such a call opened a new Session,
+  `Runtime.close()` still raises `BUSY`; a second call closes that Session too.
 - Python: Ctrl+C while AgentCore destroys a Session or Runtime no longer leaves
   the destroyed handle in place for the next `close()` to destroy again.
 - Python: a background sub-agent's Host tool handler runs on a thread of its

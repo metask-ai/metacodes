@@ -12,7 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, TypedDict, Union
 
 from . import _native as n
 
@@ -47,6 +47,11 @@ _CLOSING_NOTICES = {
     b'{"background_host_calls_closing":{"reason":"destroy"}}': "session closing",
     b'{"background_host_calls_closing":{"reason":"stop_background"}}': "background jobs stopped",
 }
+
+
+class _ClosingNotice(NamedTuple):
+    thread: int
+    reason: str
 
 
 class _HostCall:
@@ -502,25 +507,19 @@ class _NativeHandle:
         with self._handle_lock:
             if me == self._closer or me in self._handle_callers:
                 raise RuntimeError("%s.close() cannot be called while this thread is inside another call on the %s" % (self._kind, self._kind))
-            wait_until(lambda: self._closer is None)
-            handle = self._handle if self._handle else None
-            if handle is not None:
-                self._closer = me
-                try:
-                    wait_until(lambda: not self._handle_callers)
-                except BaseException:
-                    self._closer = None
-                    self._handle_idle.notify_all()
-                    raise
-        if handle is None:
-            yield None
-            return
         try:
+            with self._handle_lock:
+                wait_until(lambda: self._closer is None)
+                if self._handle:
+                    self._closer = me
+                    wait_until(lambda: not self._handle_callers)
+                handle = self._handle or None
             yield handle
         finally:
             with self._handle_lock:
-                self._closer = None
-                self._handle_idle.notify_all()
+                if self._closer == me:
+                    self._closer = None
+                    self._handle_idle.notify_all()
 
     def _destroy_handle(self, destroy: Callable[..., int], handle: ctypes.c_void_p, diagnostic: n.OwnedBytes) -> int:
         statuses: List[int] = []
@@ -574,7 +573,7 @@ class Runtime(_NativeHandle):
         self._results_lock = threading.Lock()
         self._pid = os.getpid()
         self._host_calls: List[_HostCall] = []
-        self._closing_sessions: Dict[int, str] = {}
+        self._closing_sessions: Dict[int, _ClosingNotice] = {}
         self._host_calls_lock = threading.Lock()
         self._release_fn = n.HostReleaseFn(self._release_result)
         tool_structs = []
@@ -637,14 +636,16 @@ class Runtime(_NativeHandle):
 
     def _close_host_calls(self, session: int, reason: str) -> None:
         with self._host_calls_lock:
-            self._closing_sessions[session] = reason
+            self._closing_sessions[session] = _ClosingNotice(threading.get_ident(), reason)
             pending = [call for call in self._host_calls if call.session == session]
         for call in pending:
             call.finish(n.HOST_FAILED, reason.encode("utf-8"))
 
     def _reopen_host_calls(self, session: int) -> None:
         with self._host_calls_lock:
-            self._closing_sessions.pop(session, None)
+            notice = self._closing_sessions.get(session)
+            if notice is not None and notice.thread == threading.get_ident():
+                del self._closing_sessions[session]
 
     def _make_execute(self, host_tool: Tool) -> Callable[..., int]:
         def execute(_ctx: Any, run: Any, arguments: n.BytesView, out: Any) -> int:
@@ -678,11 +679,11 @@ class Runtime(_NativeHandle):
         def run_in_background(session: int, context: ToolContext, raw: bytes) -> Any:
             call = _HostCall(session)
             with self._host_calls_lock:
-                reason = self._closing_sessions.get(session)
-                if reason is None:
+                notice = self._closing_sessions.get(session)
+                if notice is None:
                     self._host_calls.append(call)
-            if reason is not None:
-                return n.HOST_FAILED, reason.encode("utf-8")
+            if notice is not None:
+                return n.HOST_FAILED, notice.reason.encode("utf-8")
 
             def handle() -> None:
                 result = (n.HOST_FAILED, b"the Host tool handler did not return")

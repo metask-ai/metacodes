@@ -190,7 +190,9 @@ callbacks.
 the Runtime from other threads, such as `request_handoff()`,
 `import_session()` or creating a Session: it waits for them, refuses new ones
 with RuntimeError, and destroys the Runtime once they have returned. Its
-`timeout` applies to each Session and once more to that wait.
+`timeout` applies to each Session and once more to that wait. When one of those
+calls opened a new Session, `runtime.close()` raises `AgentCoreError` (`BUSY`)
+and the Runtime stays open; call it again to close that Session too.
 
 A Runtime you drop without closing is never collected: it stays alive, with
 its Sessions, until the interpreter exits, so a background sub-agent can still
