@@ -5180,10 +5180,18 @@ pub const App = struct {
 
     fn initTranscriptWriter(app: *App) !void {
         app.transcript_not_opened = null;
-        app.openTranscriptWriter() catch |err| {
-            if (@as(anyerror, err) == error.NoSpace or pfs.lastErrnoIsNoSpace()) app.transcript_not_opened = .no_space;
-            return err;
-        };
+        var tries: usize = 1;
+        while (true) : (tries += 1) {
+            return app.openTranscriptWriter() catch |err| {
+                if (@as(anyerror, err) == error.MovedMeanwhile) {
+                    if (tries < 3) continue;
+                    app.transcript_meta_error = error.MigrationLockBusy;
+                    return error.MigrationLockBusy;
+                }
+                if (@as(anyerror, err) == error.NoSpace or pfs.lastErrnoIsNoSpace()) app.transcript_not_opened = .no_space;
+                return err;
+            };
+        }
     }
 
     fn tellSessionsMoving() void {
@@ -5249,12 +5257,17 @@ pub const App = struct {
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
-            const opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
+            var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
             fallback_dir = null;
+            const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{ .sessions_root = sessions_dir, .shared_dir = files.dir };
+            left.confirm() catch {
+                opened.deinit();
+                return error.MovedMeanwhile;
+            };
             break :blk opened;
         } else blk: {
             files.checkWritable(app.allocator) catch |err| {

@@ -4145,7 +4145,7 @@ another process moves the saved sessions is waited for up to 2 seconds and
 then is `BUSY`, with `saved sessions are being moved to the shared directory;
 try again in a moment` in `out_error`: no Session is created and neither copy
 is written, so the Host repeats the call later. `session_control->initialize`
-and a recording restore answer the same way. Other values of `persist_transcript` are
+with a `create_config` answers the same way. Other values of `persist_transcript` are
 `INVALID_ARGUMENT`. `persist_transcript = 0` (the default) saves nothing and
 takes no session lock, as before.
 

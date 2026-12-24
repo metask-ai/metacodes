@@ -1420,6 +1420,7 @@ pub const RestoredSessionState = struct {
         SessionAlreadyOpen,
         HandoffInProgress,
         SessionLockFailed,
+        MigrationLockBusy,
         PathTooLong,
         NoParentDir,
         AccessDenied,

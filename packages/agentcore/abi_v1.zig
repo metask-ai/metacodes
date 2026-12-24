@@ -8347,6 +8347,7 @@ const SavedTranscriptRead = struct {
     dir: []const u8,
     lock_options: core.session_lock.AcquireOptions,
     repairs: core.transcript.Repairs,
+    left_in_place: ?core.session_migrate.LeftInPlace,
     session_lock: ?core.session_lock.SessionLock = null,
     opened: ?core.transcript.Opened = null,
 
@@ -8357,6 +8358,7 @@ const SavedTranscriptRead = struct {
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         try core.transcript.checkWritableFormat(self.dir, allocator);
         self.session_lock = try core.session_lock.SessionLock.acquireWith(self.dir, self.lock_options);
+        if (self.left_in_place) |left| try left.confirm();
         self.opened = try core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs);
     }
 };
@@ -8886,10 +8888,16 @@ fn buildAbiSession(
     defer saved_conversation.deinit();
     const own_requests = runtime.handoffs.snapshot();
     const lock_options = lockOptions(config.sync_gate, own_requests.slice(), config.lock_holder_out);
+    const shared_dir: ?[]u8 = if (saved_id) |id| try core.transcript.sessionDir(allocator, config.transcript.?.state_root, session_cwd, id) else null;
+    defer if (shared_dir) |dir| allocator.free(dir);
     var saved_read: SavedTranscriptRead = .{
         .dir = saved_dir orelse "",
         .lock_options = lock_options,
         .repairs = if (config.sync_gate) .deferred else .now,
+        .left_in_place = if (shared_dir) |dir| if (std.mem.eql(u8, dir, saved_dir.?)) null else .{
+            .sessions_root = config.transcript.?.state_root.path,
+            .shared_dir = dir,
+        } else null,
     };
     defer if (saved_read.session_lock) |*lock| lock.release();
     var new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
@@ -10211,7 +10219,6 @@ fn sessionRestoreWithState(
     ) catch |err| {
         if (supersession) |refused| return failSuperseded(refused, out_error);
         if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
-        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);

@@ -887,6 +887,7 @@ test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAl
 const OtherMover = struct {
     var fd: pfs.Fd = pfs.invalid_fd;
     var retries: usize = 0;
+    var root: []const u8 = "";
     var source: []const u8 = "";
     var target: []const u8 = "";
 
@@ -906,6 +907,7 @@ const OtherMover = struct {
         fd = pfs.invalid_fd;
         session_migrate.resume_testing.limit_ms = null;
         session_migrate.resume_testing.before_retry = null;
+        session_migrate.resume_testing.once_it_stays = null;
     }
 
     fn letsGoAtTheThirdRetry() void {
@@ -917,7 +919,17 @@ const OtherMover = struct {
 
     fn movesItAtTheThirdRetry() void {
         retries += 1;
-        if (retries != 3) return;
+        if (retries == 3) movesIt();
+    }
+
+    fn movesItOnceTheTargetCanBeWritten() void {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const blocked = std.fmt.bufPrintZ(&path_buf, "{s}/projects", .{root}) catch unreachable;
+        pfs.unlinkPath(blocked.ptr) catch return;
+        movesIt();
+    }
+
+    fn movesIt() void {
         const a = std.testing.allocator;
         for ([_][]const u8{ "meta.json", "transcript.jsonl" }) |name| {
             const bytes = readFile(a, source, name) catch unreachable;
@@ -1106,6 +1118,47 @@ test "L2 session_migrate: a SessionHost resumes on the shared copy once the othe
             try std.testing.expect(!try pathExists(a, left.new_dir));
         }
         try left.expectOldUntouched();
+    }
+}
+
+test "L2 session_migrate: a resume that was about to stay in the old directory leaves it when a shared copy appears before it holds the lock" {
+    const a = std.testing.allocator;
+    for ([_]enum { app, session_host }{ .app, .session_host }) |entry| {
+        errdefer std.debug.print("{s}\n", .{@tagName(entry)});
+        var left: SessionLeftBehind = undefined;
+        try left.init();
+        defer left.deinit();
+        const arena = left.arena_state.allocator();
+        OtherMover.root = left.new_root;
+        OtherMover.source = left.old_dir;
+        OtherMover.target = left.new_dir;
+        try writeFile(arena, left.new_root, "projects", "not a directory");
+        session_migrate.resume_testing.once_it_stays = &OtherMover.movesItOnceTheTargetCanBeWritten;
+        switch (entry) {
+            .app => {
+                const app = try left.openApp();
+                defer app.deinit();
+                const resumed = try app.resumePersistedConversation();
+                try std.testing.expectEqual(@as(usize, 1), resumed.messages);
+                try std.testing.expectEqualStrings(left.new_dir, app.sessionDir().?);
+            },
+            .session_host => {
+                const runtime = try core.agent_session.AgentRuntime.create(a, .{ .builtin_tools = &.{} });
+                defer runtime.destroy() catch unreachable;
+                var host = SessionHost.init(a, runtime, .{});
+                defer host.deinit();
+                const request: core.session_host.OpenSpec = .{ .id = left.sid, .mode = .@"resume", .config = left.hostConfig() };
+                try std.testing.expectError(error.MigrationLockBusy, host.open(request));
+                const hosted = try host.open(request);
+                defer {
+                    host.close(left.sid) catch {};
+                    host.release(hosted);
+                }
+                try std.testing.expectEqualStrings(left.new_dir, hosted.writer.?.dir);
+            },
+        }
+        try expectFileBytes(arena, left.old_dir, "transcript.jsonl", SessionLeftBehind.saved);
+        try std.testing.expect(try session_lock.probe(left.old_dir) == .free);
     }
 }
 

@@ -1458,6 +1458,7 @@ pub fn migrateSingleSession(
         .dst_project_dir = dst_project_dir,
         .dst_session_z = dst_dir_z,
         .session_id = sid.asSlice(),
+        .source_has_no_lock = src_lock == .no_lock,
         .heal = target_state == .no_payload,
         .dst_lock = &dst_lock,
         .hook_target_root = target_sessions_root,
@@ -1467,6 +1468,10 @@ pub fn migrateSingleSession(
         error.ChecksumMismatch => error.ChecksumMismatch,
         error.TargetMkdirFailed, error.StagingMkdirFailed => error.TargetUnwritable,
         error.TargetCleanupFailed => error.RenameFailed,
+        error.OpenedWhileMoving => switch (try probeAndHoldSourceLock(allocator, source_session_dir, true)) {
+            .locked => error.SessionLocked,
+            else => error.MigrationLockBusy,
+        },
         else => error.CopyFailed,
     };
     return switch (placed) {
@@ -1500,6 +1505,7 @@ pub const ResumeWait = struct {
 pub const resume_testing = if (builtin.is_test) struct {
     pub var limit_ms: ?i64 = null;
     pub var before_retry: ?*const fn () void = null;
+    pub var once_it_stays: ?*const fn () void = null;
 } else struct {};
 
 pub const ResumePlace = union(enum) {
@@ -1535,10 +1541,39 @@ pub fn moveForResume(
             error.TargetUnwritable, error.UnsafeSource, error.ChecksumMismatch, error.CopyFailed, error.RenameFailed => {
                 const target = try std.fmt.allocPrintSentinel(allocator, "{s}/projects/{s}/{s}", .{ target_sessions_root, target_cwd_hash, sid.asSlice() }, 0);
                 defer allocator.free(target);
-                return if (inspectTarget(target) == .payload) .shared else .{ .stays = failure };
+                if (inspectTarget(target) == .payload) return .shared;
+                if (builtin.is_test) if (resume_testing.once_it_stays) |hook| hook();
+                return .{ .stays = failure };
             },
         }
     }
+}
+
+pub const LeftInPlace = struct {
+    sessions_root: []const u8,
+    shared_dir: []const u8,
+
+    pub fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void {
+        if (isMoverActive(self.sessions_root) or sessionDirHasPayload(self.shared_dir)) return error.MigrationLockBusy;
+    }
+};
+
+fn isMoverActive(sessions_root: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ sessions_root, MIGRATION_LOCK_NAME }) catch return false;
+    var fd = pfs.open(path.ptr, .{ .ACCMODE = .RDWR, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (fd < 0) fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (fd < 0) return false;
+    defer pfs.close(fd);
+    pfs.tryLockShared(fd) catch |err| return err == error.WouldBlock;
+    pfs.unlock(fd);
+    return false;
+}
+
+fn hasLockFile(session_dir: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ session_dir, session_lock.FILE_NAME }) catch return false;
+    return pfs.exists(path.ptr);
 }
 
 pub const MutationRoots = struct {
@@ -1644,6 +1679,7 @@ const PlaceRequest = struct {
     dst_project_dir: []const u8,
     dst_session_z: [:0]const u8,
     session_id: []const u8,
+    source_has_no_lock: bool,
     heal: bool,
     dst_lock: *session_lock.SessionLock,
     hook_target_root: ?[]const u8 = null,
@@ -1651,7 +1687,7 @@ const PlaceRequest = struct {
     failed_source: ?*FailedSource = null,
 };
 
-const PlaceError = CopyError || error{ TargetMkdirFailed, StagingMkdirFailed, StagingSyncFailed, TargetCleanupFailed };
+const PlaceError = CopyError || error{ TargetMkdirFailed, StagingMkdirFailed, StagingSyncFailed, TargetCleanupFailed, OpenedWhileMoving };
 
 const PlaceOutcome = union(enum) {
     moved: CopyStats,
@@ -1666,6 +1702,7 @@ fn placeErrorReason(err: PlaceError) []const u8 {
         error.StagingMkdirFailed => "staging_mkdir_failed",
         error.StagingSyncFailed => "fsync_failed",
         error.TargetCleanupFailed => "target_cleanup_failed",
+        error.OpenedWhileMoving => "opened_while_moving",
         error.SymlinkRejected => "symlink_rejected",
         error.HardlinkRejected => "hardlink_rejected",
         error.UnsupportedFileKind => "unsupported_file_kind",
@@ -1703,6 +1740,7 @@ fn placeSessionCopy(allocator: std.mem.Allocator, req: PlaceRequest) PlaceError!
         try mergeMissingTree(allocator, req.dst_session_z, staging_z, "", 0, &stats);
     }
     fsyncDirectory(allocator, staging_z) catch return error.StagingSyncFailed;
+    if (req.source_has_no_lock and hasLockFile(req.source_session_dir)) return error.OpenedWhileMoving;
 
     if (req.heal) {
         req.dst_lock.release();
@@ -2016,12 +2054,14 @@ fn migrateCandidate(
         .dst_project_dir = dst_proj_dir,
         .dst_session_z = dst_session_z,
         .session_id = name,
+        .source_has_no_lock = src_lock == .no_lock,
         .heal = target_state == .no_payload,
         .dst_lock = &dst_lock,
         .tracker = tracker,
         .failed_source = &failed_source,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.OpenedWhileMoving) return builder.recordLocked(name);
         return builder.recordFailedAt(name, placeErrorReason(err), failed_source.get());
     };
     switch (placed) {
@@ -3387,6 +3427,94 @@ test "L2 session_migrate: a move for resume that fails stays with the old copy, 
         const place = try moveForResume(allocator, src_dir, new_root, cwd_hash[0..], sid, .{});
         try std.testing.expectEqual(if (appears) ResumePlace.shared else ResumePlace{ .stays = error.RenameFailed }, place);
     }
+}
+
+test "L2 session_migrate: a session without a lock file that somebody opens during the copy is not moved then, and is moved whole the next time" {
+    const allocator = std.testing.allocator;
+    const Opener = struct {
+        var source: []const u8 = "";
+        var stays_open: bool = false;
+        var lock: session_lock.SessionLock = .{};
+        var opened: bool = false;
+
+        fn write(fd: pfs.Fd, bytes: []const u8) CopyError!void {
+            if (!opened) {
+                opened = true;
+                lock = session_lock.SessionLock.acquire(source) catch return error.WriteFailed;
+                if (!stays_open) lock.release();
+            }
+            if (!pfs.writeAll(fd, bytes)) return error.WriteFailed;
+        }
+    };
+    defer testing_hooks.write_override = null;
+    for ([_]bool{ true, false }) |stays_open| for ([_]bool{ true, false }) |single| {
+        errdefer std.debug.print("stays open {}, single {}\n", .{ stays_open, single });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+        const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+        defer allocator.free(old_root);
+        const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+        defer allocator.free(new_root);
+        const cwd_hash = transcript.hashCwd("/work/opened-while-moving");
+        const sid = transcript.genSessionId();
+        const source = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+        defer allocator.free(source);
+        const target = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+        defer allocator.free(target);
+        const line = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"x\"}]}\n";
+        try testWriteFile(allocator, source, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":200,\"message_count\":1,\"title_guess\":\"t\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+        try testWriteFile(allocator, source, "transcript.jsonl", line);
+
+        Opener.source = source;
+        Opener.stays_open = stays_open;
+        Opener.opened = false;
+        testing_hooks.write_override = Opener.write;
+        if (single) {
+            const expected = if (stays_open) error.SessionLocked else error.MigrationLockBusy;
+            try std.testing.expectError(expected, migrateSingleSession(allocator, source, new_root, cwd_hash[0..], sid));
+        } else {
+            var report = try migrate(allocator, old_root, new_root, .{});
+            defer report.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+            try std.testing.expectEqual(@as(usize, 1), report.skipped_locked.len);
+        }
+        testing_hooks.write_override = null;
+        try std.testing.expect(Opener.opened);
+        try std.testing.expect(!sessionDirHasPayload(target));
+        if (stays_open) Opener.lock.release();
+
+        try testWriteFile(allocator, source, "transcript.jsonl", line ++ line);
+        if (single) {
+            try std.testing.expectEqual(SingleMigrateResult.migrated, try migrateSingleSession(allocator, source, new_root, cwd_hash[0..], sid));
+        } else {
+            var report = try migrate(allocator, old_root, new_root, .{});
+            defer report.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 1), report.migrated.len);
+        }
+        const moved = try testReadFile(allocator, target, "transcript.jsonl");
+        defer allocator.free(moved);
+        try std.testing.expectEqualStrings(line ++ line, moved);
+    };
+}
+
+test "L2 session_migrate: a session stays in its old directory only while nobody moves sessions and there is no shared copy" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const shared_dir = try std.fmt.allocPrint(allocator, "{s}/projects/p/s", .{base});
+    defer allocator.free(shared_dir);
+    const left: LeftInPlace = .{ .sessions_root = base, .shared_dir = shared_dir };
+    try left.confirm();
+    var mover = try MigrationLock.tryAcquire(allocator, base);
+    try std.testing.expectError(error.MigrationLockBusy, left.confirm());
+    mover.release();
+    try left.confirm();
+    try testWriteFile(allocator, shared_dir, "meta.json", "{}");
+    try std.testing.expectError(error.MigrationLockBusy, left.confirm());
 }
 
 test "L2 session_migrate: Windows sharing violation retry via migrate() preserves staging and source on exhaustion and succeeds on bounded retry" {

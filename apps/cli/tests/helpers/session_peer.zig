@@ -107,7 +107,16 @@ pub const Peer = struct {
     }
 
     pub fn open(self: *Peer, request: Open) !OpenAttempt {
-        return switch (try self.ask(.{ .open = request })) {
+        try self.beginOpen(request);
+        return self.finishOpen();
+    }
+
+    pub fn beginOpen(self: *Peer, request: Open) !void {
+        try self.send(.{ .open = request });
+    }
+
+    pub fn finishOpen(self: *Peer) !OpenAttempt {
+        return switch (try self.receive()) {
             .opened => .opened,
             .open_refused => |refusal| .{ .refused = refusal },
             else => |other| unexpected(other),
