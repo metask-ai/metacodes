@@ -178,12 +178,13 @@ while True:
 assert '"ok":true' in it2, "interrupt while generating was refused: "+it2
 
 # The interrupt really ends the run as aborted.
-deadline = time.time() + 6; aborted_done = False
+deadline = time.time() + 6; aborted_done = False; seen = []
 while time.time() < deadline:
-    if any('"run_done"' in l and '"aborted"' in l for l in attach_lines(B, 0, 1)):
+    seen = attach_lines(B, 0, 1)
+    if any('"run_done"' in l and '"aborted"' in l for l in seen):
         aborted_done = True; break
     time.sleep(0.3)
-assert aborted_done, "the SLOWGEN interrupt did not end B's run as aborted"
+assert aborted_done, "the SLOWGEN interrupt did not end B's run as aborted; B's journal ends with: " + "\n".join(seen)[-2000:]
 
 # Consecutive messages each run.
 rd_before = sum(1 for l in attach_lines(A, 0, 1) if '"run_done"' in l)
