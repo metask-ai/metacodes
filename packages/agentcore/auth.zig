@@ -267,7 +267,7 @@ fn addressOnly(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]
     const host_end = std.mem.indexOfAny(u8, after, "/?#") orelse after.len;
     const rest = after[host_end..];
     const path = rest[0 .. std.mem.indexOfAny(u8, rest, "?#") orelse rest.len];
-    return try std.mem.concat(arena, u8, &.{ raw[0..scheme_end], after[0..host_end], path });
+    return try std.mem.concat(arena, u8, &.{ raw[0..scheme_end], after[0..host_end], std.mem.trimEnd(u8, path, "/") });
 }
 
 fn nonEmptyEnv(name: [*:0]const u8) bool {
@@ -1321,6 +1321,7 @@ test "addressOnly drops user info, query and fragment and keeps scheme, host, po
     try std.testing.expectEqualStrings("https://site.example/base", (try addressOnly(arena, "https://u:p@site.example/base?x=1#frag")).?);
     try std.testing.expectEqualStrings("https://site.example", (try addressOnly(arena, "https://u:p?x@site.example?q")).?);
     try std.testing.expectEqualStrings("http://127.0.0.1:9/a@b", (try addressOnly(arena, "http://127.0.0.1:9/a@b?k=v")).?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41011", (try addressOnly(arena, "http://user:secret@127.0.0.1:41011/?token=abc#frag")).?);
     try std.testing.expectEqualStrings("https://www.metask-ai.com", (try addressOnly(arena, core_auth.METASK_SITE_URL)).?);
     try std.testing.expect((try addressOnly(arena, "not a url")) == null);
 }
