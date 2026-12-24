@@ -172,7 +172,7 @@ pub fn nested(allocator: std.mem.Allocator, prefix: []const u8, depth: usize, su
 
 const testing = std.testing;
 
-test "exceeds counts arrays and objects and ignores brackets inside strings" {
+test "exceeds counts the levels deep of arrays and objects and ignores brackets inside strings" {
     try testing.expect(!exceeds("{}", 1));
     try testing.expect(exceeds("{\"a\":[]}", 1));
     try testing.expect(!exceeds("{\"a\":\"[[[[\"}", 1));
@@ -182,7 +182,7 @@ test "exceeds counts arrays and objects and ignores brackets inside strings" {
     try testing.expect(!exceeds("]]]][[", 2));
 }
 
-test "the limit admits max_depth levels and rejects one more" {
+test "the limit admits 100 levels deep and rejects one more" {
     const a = testing.allocator;
     const at = try nested(a, "{\"x\":", max_depth - 1, "}");
     defer a.free(at);
@@ -196,7 +196,7 @@ test "the limit admits max_depth levels and rejects one more" {
     try testing.expectError(error.JsonNestingTooDeep, parseFromSliceLeaky(struct { x: std.json.Value }, a, over, .{}));
 }
 
-test "write refuses a value deeper than std's writer allows instead of panicking" {
+test "write refuses a value 300 levels deep, past std's writer, instead of panicking" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -211,7 +211,7 @@ test "write refuses a value deeper than std's writer allows instead of panicking
     try testing.expectEqual(2 * writer_max_depth, (try writeAlloc(arena, fits, .{})).len);
 }
 
-test "write counts the levels a struct, a slice and an optional add around a Value" {
+test "write counts the levels deep a struct, a slice and an optional add around a Value" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
