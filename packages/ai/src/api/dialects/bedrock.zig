@@ -575,6 +575,21 @@ test "Bedrock Claude: the generation table follows the AWS adaptive-thinking pag
     }
 }
 
+test "Bedrock Claude: a run of 10 or 20 digits in the model id reads as no version, not an overflow" {
+    const cases = [_]struct { []const u8, ClaudeGeneration }{
+        .{ "anthropic.claude-opus-4-20261224001-v1:0", .budgeted },
+        .{ "anthropic.claude-sonnet-4-12345678901234567890", .budgeted },
+        .{ "anthropic.claude-opus-4294967296", .none },
+        .{ "anthropic.claude-haiku-12345678901234567890-v1:0", .none },
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case[1], claudeVersion(case[0]).generation) catch |err| {
+            std.debug.print("model {s}\n", .{case[0]});
+            return err;
+        };
+    }
+}
+
 test "Bedrock Claude: models that cannot switch thinking off never get disabled; Claude 3.5 gets no thinking" {
     const a = std.testing.allocator;
     var out: std.ArrayList(u8) = .empty;

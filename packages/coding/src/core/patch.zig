@@ -360,6 +360,127 @@ test "computeBounded agrees with compute on small inputs and refuses an oversize
     fits.deinit(a);
 }
 
+const CappedAllocator = struct {
+    child: std.mem.Allocator,
+    cap: usize,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *CappedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn admit(self: *CappedAllocator, grow: usize) bool {
+        if (self.live +| grow > self.cap) return false;
+        self.live += grow;
+        self.peak = @max(self.peak, self.live);
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.admit(len)) return null;
+        return self.child.rawAlloc(len, alignment, ret_addr) orelse {
+            self.live -= len;
+            return null;
+        };
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.admit(new_len - memory.len)) return false;
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) {
+            if (new_len > memory.len) self.live -= new_len - memory.len;
+            return false;
+        }
+        if (new_len < memory.len) self.live -= memory.len - new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.admit(new_len - memory.len)) return null;
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
+            if (new_len > memory.len) self.live -= new_len - memory.len;
+            return null;
+        };
+        if (new_len < memory.len) self.live -= memory.len - new_len;
+        return moved;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        self.live -= memory.len;
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn expectOpsRebuild(ops: []const DiffLine, old_text: []const u8, new_text: []const u8) !void {
+    const a = std.testing.allocator;
+    var old_out: std.Io.Writer.Allocating = .init(a);
+    defer old_out.deinit();
+    var new_out: std.Io.Writer.Allocating = .init(a);
+    defer new_out.deinit();
+    for (ops) |op| {
+        if (op.op != .add) try old_out.writer.print("{s}\n", .{op.text});
+        if (op.op != .del) try new_out.writer.print("{s}\n", .{op.text});
+    }
+    try std.testing.expectEqualStrings(old_text, old_out.written());
+    try std.testing.expectEqualStrings(new_text, new_out.written());
+}
+
+test "compute diffs a one-line change in a 20 000-line file with a bounded peak" {
+    const a = std.testing.allocator;
+    var old_text: std.Io.Writer.Allocating = .init(a);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(a);
+    defer new_text.deinit();
+    for (0..20_000) |i| {
+        try old_text.writer.print("line {d}\n", .{i});
+        try new_text.writer.print("line {d}{s}\n", .{ i, if (i == 10_000) " changed" else "" });
+    }
+    var capped: CappedAllocator = .{ .child = a, .cap = 16 * 1024 * 1024 };
+    const ca = capped.allocator();
+    var patch = try compute(ca, old_text.written(), new_text.written());
+    defer patch.deinit(ca);
+    const d = try toGitDiff(a, "big.txt", patch.hunks);
+    defer a.free(d);
+    try std.testing.expectEqualStrings(
+        "--- a/big.txt\n+++ b/big.txt\n@@ -9998,7 +9998,7 @@\n" ++
+            " line 9997\n line 9998\n line 9999\n-line 10000\n+line 10000 changed\n line 10001\n line 10002\n line 10003\n",
+        d,
+    );
+    try expectOpsRebuild(patch.ops, old_text.written(), new_text.written());
+    try std.testing.expect(capped.peak <= 4 * 1024 * 1024);
+}
+
+test "compute falls back to a coarse diff when the differing middle of a 20 000-line file is too large" {
+    const a = std.testing.allocator;
+    var old_text: std.Io.Writer.Allocating = .init(a);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(a);
+    defer new_text.deinit();
+    for (0..20_000) |i| {
+        try old_text.writer.print("line {d}\n", .{i});
+        const edge = i == 0 or i == 19_999;
+        try new_text.writer.print("line {d}{s}\n", .{ i, if (edge) " changed" else "" });
+    }
+    var capped: CappedAllocator = .{ .child = a, .cap = 16 * 1024 * 1024 };
+    const ca = capped.allocator();
+    var patch = try compute(ca, old_text.written(), new_text.written());
+    defer patch.deinit(ca);
+    try std.testing.expectEqual(@as(usize, 1), patch.hunks.len);
+    try std.testing.expectEqual(@as(usize, 1), patch.hunks[0].old_start);
+    try std.testing.expectEqual(@as(usize, 20_000), patch.hunks[0].old_lines);
+    try std.testing.expectEqual(@as(usize, 1), patch.hunks[0].new_start);
+    try std.testing.expectEqual(@as(usize, 20_000), patch.hunks[0].new_lines);
+    try expectOpsRebuild(patch.ops, old_text.written(), new_text.written());
+    const d = try toGitDiff(a, "big.txt", patch.hunks);
+    defer a.free(d);
+    try expectWellFormed(d);
+    try std.testing.expect(capped.peak <= 4 * 1024 * 1024);
+}
+
 /// Every hunk header's counts must equal its body, and hunks must not overlap:
 /// that is what `git apply` checks before it touches a file.
 fn expectWellFormed(diff: []const u8) !void {

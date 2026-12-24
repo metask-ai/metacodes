@@ -1495,6 +1495,29 @@ test "S5: Claude whitelist rejects unknown future Claude names and allows only k
     }
 }
 
+test "S5: a Claude name with a run of 10 or 20 digits is an unknown generation, not an overflow" {
+    const long_digit_models = [_][]const u8{
+        "claude-opus-4-20261224001",
+        "claude-sonnet-4-12345678901234567890",
+        "claude-opus-4294967296",
+        "claude-haiku-12345678901234567890",
+        "us.anthropic.claude-sonnet-4-99999999999-v1",
+    };
+    for (long_digit_models) |m| {
+        try testing.expect(knownClaudeGeneration(m) == null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "metask",
+            .wire = .anthropic_messages,
+            .current_model = m,
+        }) == null);
+        try testing.expect(selectProfile(.{
+            .provider_id = "bedrock",
+            .wire = .bedrock_converse,
+            .current_model = m,
+        }) == null);
+    }
+}
+
 test "S8: truncateToDisplayAndByteBudget preserves grapheme clusters for ZWJ emoji, flags, and combining marks" {
     const a = testing.allocator;
     const zwj_tech = "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb";
