@@ -1055,8 +1055,12 @@ background when it opens, and a run that needs it waits at most 60 seconds
 (`auto_download` off, the download failed, timed out or was cancelled, or the
 build pins no archive), the run is refused with a hint to run
 `metacodes lean install`; it never runs without the rules. A project without
-active project rules makes no request. `lean_kernel` is validated strictly: a
-`lean_kernel` that is not an object, an unknown key inside it, a non-boolean
+active project rules makes no request. AgentCore packages pin no archive and do
+not download the kernel: a host that enforces project rules is started with
+`METACODES_LEAN_KERNEL_PATH` and `METACODES_LEAN_KERNEL_SHA256` set to the
+`path` and `sha256` that `metacodes lean status --json` prints, using the
+metacodes version that activated the rules. `lean_kernel` is validated
+strictly: a `lean_kernel` that is not an object, an unknown key inside it, a non-boolean
 `auto_download` or an invalid `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` is an error,
 which `lean status` and `doctor` report. `metacodes terminal-setup
 [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]` (also

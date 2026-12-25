@@ -10,7 +10,7 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-## 0.19.0 — 2026-12-25
+## 0.19.1 — 2026-12-25
 
 ### Security
 
@@ -320,6 +320,8 @@ status, compatibility boundaries, and entry points are defined by
   multi-session `serve` already did with its sessions. Every other route,
   admission and the token rules are unchanged
   ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
+
+- 0.19.0 was tagged but never published. This release carries its changes.
 
 - **Explicit `build.tui` manifest field, bidirectional TUI notice validation, archive symbol-hiding fixes, legacy binary upgrade cleanup, and single-binary docs:**
   - `release/manifest.schema.json`, `release/manifest_contract.zig`, `scripts/release_manifest.zig`, `build.zig`, `build/release.zig`, `scripts/verify_release_bundle.py`, and `scripts/verify_install_prefix.py` now require an explicit `build.tui` value of `"embedded"` or `"off"` (passed from the build graph rather than inferred from disk), enforce `share/licenses/metacodes-tui-NOTICES.md` bidirectionally, and forbid `bin/metacodes-tui[.exe]` in both layouts.

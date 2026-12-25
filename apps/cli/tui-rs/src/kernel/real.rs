@@ -3161,6 +3161,13 @@ impl Kernel for RealKernel {
         self.persisted.then(|| self.session_id()).flatten()
     }
 
+    fn open_session_id(&self) -> Option<String> {
+        if self.session.is_null() {
+            return None;
+        }
+        described_session_id(self.api, self.session).or_else(|| self.session_id())
+    }
+
     fn resume_hint_target(&mut self) -> Option<String> {
         let id = self.resume_id()?;
         let listing = match self.dispatch_call(&super::Call::ListSessions) {
@@ -4633,6 +4640,17 @@ fn resolve_session_id(
     {
         return Some(id);
     }
+    let id = described_session_id(api, session)?;
+    if let Ok(mut slot) = bridge.session_id.lock() {
+        *slot = Some(id.clone());
+    }
+    Some(id)
+}
+
+fn described_session_id(
+    api: sys::Api,
+    session: *mut raw::metask_agentcore_session,
+) -> Option<String> {
     if session.is_null() {
         return None;
     }
@@ -4644,11 +4662,10 @@ fn resolve_session_id(
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(&buffer_text(&out)).ok()?;
-    let id = value["session_id"].as_str().filter(|s| !s.is_empty())?;
-    if let Ok(mut slot) = bridge.session_id.lock() {
-        *slot = Some(id.to_string());
-    }
-    Some(id.to_string())
+    value["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 const GOAL_FILE: &str = "goal.json";

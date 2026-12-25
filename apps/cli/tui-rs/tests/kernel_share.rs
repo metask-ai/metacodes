@@ -26,6 +26,11 @@ use common::Spawn;
 use kernel_support::Gate;
 use kernel_support::MockProvider;
 use kernel_support::Step;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::attach;
+use metacodes_tui::app::attach::Act;
+use metacodes_tui::app::attach::Answer;
+use metacodes_tui::app::attach::HandedOver;
 use metacodes_tui::app::share_text::COPY_KEPT;
 use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::GoalCall;
@@ -39,6 +44,7 @@ use metacodes_tui::kernel::share::Exit;
 use metacodes_tui::kernel::share::Job;
 use metacodes_tui::kernel::share::JobId;
 use metacodes_tui::kernel::share::JobResult;
+use metacodes_tui::kernel::share::Prepared;
 use metacodes_tui::kernel::share_steps::ExitClock;
 use metacodes_tui::term::console_log;
 use serde_json::Value;
@@ -48,6 +54,7 @@ const PEER_ENV: &str = "METACODES_SESSION_PEER";
 const LONG: Duration = Duration::from_secs(90);
 const PEER_REPLY: Duration = Duration::from_secs(20);
 const BUSY: u64 = 3;
+const HANDING_OVER: u64 = 37;
 
 fn skipped() -> bool {
     kernel_support::skip_below_abi_revision(38)
@@ -737,6 +744,62 @@ fn a_goal_that_cannot_be_written_keeps_the_session_and_the_request_is_declined()
     until(&mut a, "Not released: the goal could not be saved.");
     say(&mut a, "/clear");
     until(&mut a, "Warning: the goal could not be saved:");
+}
+
+#[test]
+fn a_session_opened_while_it_is_being_renamed_gets_the_next_message() {
+    if skipped() {
+        return;
+    }
+    let world = World::new(vec![
+        text("first answer"),
+        text("second answer"),
+        text("third answer"),
+    ]);
+    let mut s = world.tui(&[]);
+    turn(&mut s, "first question", "first answer");
+    let first = world.session_once_saved();
+    say(&mut s, "/clear");
+    s.wait_for("a new session", |s| !has(s, "first answer"));
+    turn(&mut s, "second question", "second answer");
+    let second = world
+        .session_dirs()
+        .into_iter()
+        .find(|dir| *dir != first)
+        .expect("a second session");
+    let untouched = transcript_of(&second);
+    say(&mut s, "/resume first");
+    until(&mut s, "enter");
+    s.settle(Duration::from_millis(300));
+    s.send(b"\x12");
+    until(&mut s, "Rename:");
+    s.send(b"2");
+    s.settle(Duration::from_millis(300));
+    let kept = first.join("transcript.jsonl.lock");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    std::fs::write(&kept, format!("{} {now}", std::process::id())).expect("lock");
+    s.send(ENTER);
+    s.settle(Duration::from_millis(150));
+    s.send(b"\x1b");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.settle(Duration::from_millis(600));
+    std::fs::remove_file(&kept).expect("unlock");
+    until(&mut s, "⏺ first answer");
+    s.settle(Duration::from_millis(1500));
+    turn(&mut s, "for the first", "third answer");
+    let asked: Vec<String> = world
+        .asked()
+        .into_iter()
+        .filter(|text| !text.starts_with("<system-reminder>"))
+        .collect();
+    assert_eq!(asked, ["first question", "first answer", "for the first"]);
+    assert!(transcript_of(&first).contains("for the first"));
+    assert_eq!(transcript_of(&second), untouched);
+    quit(&mut s);
 }
 
 #[test]
@@ -1623,6 +1686,81 @@ fn a_goal_that_was_not_saved_moves_no_anchor_until_it_is() {
 }
 
 #[test]
+fn a_session_asked_for_again_while_it_is_handed_over_is_let_go_without_another_ask() {
+    if skipped() {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        const SESSION: &str = "0123456789abcdef01234567";
+        let world = World::new(vec![text("first answer"), text("second answer")]);
+        let mut sandbox = kernel_support::sandbox();
+        sandbox.workspace = world.path("work");
+        let mut peer = world.peer("metawork");
+        peer.roots["state_dir"] = json!(sandbox.state);
+        peer.roots["sessions_dir"] = json!(sandbox.state);
+        peer.look();
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &world.provider);
+        cfg.new_session_id = Some(SESSION.into());
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        assert!(kernel.begin_sharing());
+        kernel.run_input("first question").expect("run");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        kernel.run_finished();
+        assert_eq!(kernel.poll_handoff(0), Ok(None));
+
+        let (status, answer) = peer.ask(SESSION);
+        assert_eq!((status, &answer["outcome"]), (0, &json!("requested")));
+        let request = kernel
+            .poll_handoff(0)
+            .expect("poll")
+            .expect("the request")
+            .request_id;
+        let prepare = Job::PrepareYield {
+            request: Some(request.clone()),
+        };
+        let JobResult::Prepared(Ok(Prepared::Ready {
+            wakeups,
+            content_id,
+        })) = job(&mut kernel, &mut inbox, 1, prepare)
+        else {
+            panic!("not ready: {:#?}", inbox.seen);
+        };
+        assert_eq!(peer.seen(SESSION)["occupancy"]["phase"], "yielding");
+        let (status, answer) = peer.ask(SESSION);
+        assert_eq!(
+            (status, &answer["error"]),
+            (HANDING_OVER, &json!("request_pending"))
+        );
+
+        let hand_over = Act::HandOver {
+            request: Some(request),
+            content_id,
+            wakeups,
+        };
+        let done = attach::perform(&mut kernel, hand_over);
+        assert!(
+            matches!(
+                done,
+                Some(Event::Share(Answer::HandedOver(
+                    HandedOver::Released { .. }
+                )))
+            ),
+            "{done:?}"
+        );
+        assert_eq!(peer.seen(SESSION)["occupancy"]["state"], "free");
+        peer.open(SESSION);
+        peer.runs("second question");
+        let asked = world.asked();
+        for question in ["first question", "second question"] {
+            assert!(asked.iter().any(|t| t.contains(question)), "{asked:#?}");
+        }
+        peer.close();
+    });
+}
+
+#[test]
 fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_application() {
     if skipped() {
         return;
@@ -1644,6 +1782,7 @@ fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_applicati
     let id = id_of(&world.session_once_saved());
 
     let limit = Instant::now() + Duration::from_secs(12);
+    let mut requested = false;
     while peer.seen(&id)["occupancy"]["state"] != "free" {
         assert!(Instant::now() < limit, "still held\n{}", a.dump());
         a.pump();
@@ -1657,8 +1796,11 @@ fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_applicati
                 String::from_utf8_lossy(&s.raw[last_mark.unwrap_or(0)..])
                     .contains(";generating\x07")
             });
+        } else if status == HANDING_OVER && requested {
+            assert_eq!(answer["error"], "request_pending", "{answer}");
         } else {
             assert_eq!(status, 0, "{answer}");
+            requested |= answer["outcome"] == "requested";
         }
         std::thread::sleep(Duration::from_millis(300));
     }

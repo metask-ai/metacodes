@@ -811,13 +811,14 @@ impl Driver {
         use metacodes_tui::app::Effect;
         use metacodes_tui::kernel::Kernel;
         for effect in effects {
-            let effect = match metacodes_tui::app::attach::admit(&mut self.state, effect) {
-                Ok(effect) => effect,
-                Err(fx) => {
-                    self.apply(fx);
-                    continue;
-                }
-            };
+            let effect =
+                match metacodes_tui::app::attach::admit(&mut self.state, &self.kernel, effect) {
+                    Ok(effect) => effect,
+                    Err(fx) => {
+                        self.apply(fx);
+                        continue;
+                    }
+                };
             match effect {
                 Effect::RunInput(text) => {
                     metacodes_tui::app::calls::prepare_turn(&mut self.state, &mut self.kernel);

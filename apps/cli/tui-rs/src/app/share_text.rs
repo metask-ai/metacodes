@@ -31,6 +31,8 @@ pub const GOAL_PAUSED: &str =
     "Goal paused: this session may have been continued elsewhere. /goal resume to continue it.";
 pub const UNSAVED_WARNING: &str =
     "Warning: the last turn could not be saved to the shared session folder.";
+pub const OTHER_SESSION_OPEN: &str =
+    "Not sent: this session is not the one that is open. Open it again with /resume.";
 pub const GOAL_KEEPS_SESSION: &str = "Not released: the goal could not be saved.";
 pub const SAVING: &str = "Saving before exit… · ctrl+c exit now";
 pub const COPYING: &str = "Copying session…";

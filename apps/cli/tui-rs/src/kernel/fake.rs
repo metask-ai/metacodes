@@ -1013,6 +1013,10 @@ impl Kernel for FakeKernel {
         self.resume_id.clone()
     }
 
+    fn open_session_id(&self) -> Option<String> {
+        self.own_id()
+    }
+
     fn resume_hint_target(&mut self) -> Option<String> {
         self.resume_hint_target.clone()
     }

@@ -1119,6 +1119,7 @@ pub fn reset(state: &mut UiState, untitled: bool) -> Vec<super::Queued> {
     state.auto_title_ever_armed = !untitled;
     state.loop_remaining = None;
     super::attach::leave_wakeups(state);
+    state.share.on_screen = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
     state.usage = crate::kernel::event::Usage::default();

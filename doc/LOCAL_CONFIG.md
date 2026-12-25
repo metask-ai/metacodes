@@ -329,7 +329,10 @@ object in `<state root>/config.json`:
   or lacks a compile-time archive pin. `self_evolution.loadProvisionalGate`
   checks `collectEnvelopes()` first so an empty KG triggers zero requests and
   degrades gracefully on failure. Projects without active project rules perform
-  zero network requests.
+  zero network requests. AgentCore packages carry no archive pin, so an
+  AgentCore host downloads nothing and supplies the kernel through the
+  `METACODES_LEAN_KERNEL_PATH` / `METACODES_LEAN_KERNEL_SHA256` pair
+  ([API.md](API.md)).
 - Every Run the TUI starts takes the project rules the same way, whatever
   started it: a typed prompt, a Skill, `/init`, `/commit`, `/review`,
   `/retry`, a `/goal` continuation or a scheduled prompt. Each waits for Lean

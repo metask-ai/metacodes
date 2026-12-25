@@ -41751,6 +41751,26 @@ const ShareRig = struct {
         return answer.get("request_id").?.string;
     }
 
+    fn placeRequest(self: *ShareRig, request_id: []const u8) !void {
+        try self.files().write("handoff.request", try std.fmt.allocPrint(
+            self.fixture.arena(),
+            "{{\"schema_version\":\"metacodes.session_handoff.v1\",\"kind\":\"request\",\"request_id\":\"{s}\",\"requester_product\":\"metawork\",\"requester_pid\":1,\"requested_wall_ns\":{d}}}",
+            .{ request_id, core.util_time.nowWallNs() },
+        ));
+        try self.expectOwnRequest(request_id);
+    }
+
+    fn expectOwnRequest(self: *ShareRig, request_id: []const u8) !void {
+        const pending = (try self.seen(self.other)).get("handoff_request").?;
+        try std.testing.expect(pending == .object);
+        try std.testing.expectEqualStrings(request_id, pending.object.get("request_id").?.string);
+        try std.testing.expect(pending.object.get("mine").?.bool);
+    }
+
+    fn expectNoRequest(self: *ShareRig) !void {
+        try std.testing.expect((try self.seen(self.other)).get("handoff_request").? == .null);
+    }
+
     fn withdraw(self: *ShareRig, request_id: []const u8) !void {
         const answer = try expectProviderOk(self.fixture, try self.call(self.other, self.fixture.api.transcript().requestHandoff(), .{ .cwd = self.root, .session_id = self.id, .action = "cancel", .request_id = request_id }));
         try std.testing.expectEqualStrings("cancelled", answer.get("outcome").?.string);
@@ -42064,6 +42084,113 @@ test "L2 rev 38 hand-over: the holder answers, yields only while idle, lets only
     try std.testing.expectEqual(@as(i64, 4), try rig.total());
     try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 1), "from the holder") != null);
     if (@import("builtin").os.tag == .windows) std.debug.print("ran on Windows: a session is handed over through the ABI\n", .{});
+}
+
+test "L2 hand-over: asking again while the holder yields leaves the request in place, and only the requester takes the session" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    var taker: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &taker);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "from the holder");
+    try std.testing.expect(try rig.polled(holder) == null);
+
+    const asked = try rig.requested();
+    try std.testing.expect((try rig.prepared(holder, asked)).get("ready").?.bool);
+    try rig.expectPhase("yielding", null);
+    for (0..2) |_| {
+        _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "request_pending");
+        try rig.expectOwnRequest(asked);
+        try std.testing.expectEqualStrings(asked, (try rig.polled(holder)).?);
+    }
+    destroyTranscriptSession(&fixture, &holder);
+    try std.testing.expectEqual(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, try rig.open(.{}, &holder));
+    try rig.expectOpen(.{ .runtime = rig.other }, &taker);
+    destroyTranscriptSession(&fixture, &taker);
+    try rig.expectFree();
+}
+
+test "L2 hand-over: asking again of a holder that cannot yield, or of a free session, takes the earlier request back" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "first input");
+    try std.testing.expect(try rig.polled(holder) == null);
+
+    const replaced = try rig.requested();
+    var declined: [3][]const u8 = undefined;
+    for (&declined) |*request_id| {
+        request_id.* = try rig.requested();
+        try std.testing.expect(!std.mem.eql(u8, replaced, request_id.*));
+        try std.testing.expectEqualStrings(request_id.*, (try rig.polled(holder)).?);
+        _ = try expectProviderOk(&fixture, try rig.handoff(holder, .{ .action = "decline", .request_id = request_id.*, .reason = "host_busy" }));
+    }
+
+    {
+        server.gateNextResponse();
+        var running = LeasedRun{ .fixture = &fixture, .session = holder, .run_id = rig.next_run_id };
+        const thread = try std.Thread.spawn(.{}, LeasedRun.go, .{&running});
+        defer thread.join();
+        defer server.releaseGatedResponse();
+        try server.waitUntilResponseGated();
+        try rig.placeRequest(declined[0]);
+        try rig.expectPhase("busy", "run");
+        _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_BUSY, "holder_busy");
+        try rig.expectNoRequest();
+    }
+    destroyTranscriptSession(&fixture, &holder);
+
+    try rig.placeRequest(declined[1]);
+    const freed = try expectProviderOk(&fixture, try rig.ask());
+    try std.testing.expectEqualStrings("free", freed.get("outcome").?.string);
+    try rig.expectNoRequest();
+
+    try rig.expectOpen(.{ .sync_gate = wire.SYNC_GATE_ON }, &holder);
+    try rig.expectPhase("syncing", null);
+    try rig.placeRequest(declined[2]);
+    _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_INVALID_STATE, "handoff_unsupported");
+    try rig.expectNoRequest();
+}
+
+test "L2 hand-over: a request that cannot be taken back stays the requester's own" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .fresh = true }, &holder);
+    try rig.run(holder, "first input");
+    try std.testing.expect(try rig.polled(holder) == null);
+    const asked = try rig.requested();
+    const dir = try fixture.arena().dupeZ(u8, rig.dir);
+    {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o555));
+        defer _ = pfs.chmod(dir.ptr, 0o700);
+        _ = try expectProviderRefusal(&fixture, try rig.ask(), wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, "request_pending");
+        try rig.withdraw(asked);
+        try rig.expectOwnRequest(asked);
+    }
+    try rig.withdraw(asked);
+    try rig.expectNoRequest();
 }
 
 test "L2 rev 38 hand-over: a request that finds the holder running is answered with run, and a withdrawn request leaves the yielded session free" {

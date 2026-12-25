@@ -428,6 +428,7 @@ pub struct Share {
     wakeups: Wakeups,
     transcript: Option<JobId>,
     renaming: Option<(JobId, String)>,
+    pub(crate) on_screen: Option<String>,
     born: Instant,
 }
 
@@ -455,6 +456,7 @@ impl Default for Share {
             wakeups: Wakeups::default(),
             transcript: None,
             renaming: None,
+            on_screen: None,
             born: Instant::now(),
         }
     }
@@ -535,6 +537,7 @@ pub enum HandedOver {
 pub enum Answer {
     Looked {
         target: OpenTarget,
+        open_here: bool,
         seen: Result<Option<Probed>, String>,
     },
     LookedToView {
@@ -1228,6 +1231,7 @@ const NOT_FOUND: &str = "session_not_found";
 fn looked(
     state: &mut UiState,
     target: OpenTarget,
+    open_here: bool,
     seen: Result<Option<Probed>, String>,
 ) -> Vec<Effect> {
     let seen = match seen {
@@ -1245,7 +1249,7 @@ fn looked(
         return lock(state, target, How::Switch);
     }
     match seen.occupant {
-        Occupant::Own if state.share.ready() => {
+        Occupant::Own if open_here && state.share.ready() => {
             let job = state.share.job();
             let effect = read(job, &target.id, Plan::All);
             state.share.opening = Some(Opening::Rereading { job, target });
@@ -1259,7 +1263,11 @@ fn looked(
 
 pub fn answered(state: &mut UiState, answer: Answer) -> Vec<Effect> {
     let fx = match answer {
-        Answer::Looked { target, seen } => looked(state, target, seen),
+        Answer::Looked {
+            target,
+            open_here,
+            seen,
+        } => looked(state, target, open_here, seen),
         Answer::LookedToView {
             target,
             handing,
@@ -1860,6 +1868,7 @@ fn read_finished(
                     let wakeups = state.share.wakeups;
                     let mut fx =
                         sessions::resumed(state, &target.line, &content.messages, target.untitled);
+                    state.share.on_screen = Some(target.id.clone());
                     state.pending_cron = waiting;
                     state.wakeup_stop_owed = stop_owed;
                     state.share.wakeups = wakeups;
@@ -1905,6 +1914,7 @@ fn viewing(
         view: target.id.clone(),
     })];
     let dropped = sessions::reset(state, target.untitled);
+    state.share.on_screen = Some(target.id.clone());
     state.session_title.clone_from(&target.title);
     let mut viewer = Viewer::of(target, Came::Opened, now);
     viewer.disk_hint = Some(seen.hint);
@@ -2121,6 +2131,7 @@ fn adopted(state: &mut UiState, result: Result<(), String>) -> Vec<Effect> {
     }
     state.share.notice = None;
     state.share.unreleased = None;
+    let on_screen = Some(target.id.clone());
     let same = state
         .share
         .viewer()
@@ -2132,6 +2143,7 @@ fn adopted(state: &mut UiState, result: Result<(), String>) -> Vec<Effect> {
             Some(shown) => confirm(state, &mut syncing, shown.id),
             None => sync_from(state, &mut syncing, None),
         };
+        state.share.on_screen = on_screen;
         state.share.become_syncing(syncing);
         return fx;
     }
@@ -2144,6 +2156,7 @@ fn adopted(state: &mut UiState, result: Result<(), String>) -> Vec<Effect> {
         }
     };
     syncing.dropped = sessions::reset(state, syncing.target.untitled);
+    state.share.on_screen = on_screen;
     state.session_title.clone_from(&syncing.target.title);
     let mut fx = super::feedback::new_session(state);
     fx.extend(sync_from(state, &mut syncing, None));
@@ -3244,13 +3257,29 @@ pub fn begins_work(effect: &Effect) -> bool {
     }
 }
 
-pub fn admit(state: &mut UiState, effect: Effect) -> Result<Effect, Vec<Effect>> {
+pub fn admit<K: Kernel + ?Sized>(
+    state: &mut UiState,
+    kernel: &K,
+    effect: Effect,
+) -> Result<Effect, Vec<Effect>> {
     let turn = matches!(
         effect,
         Effect::RunInput(_) | Effect::RunMacro(_) | Effect::TakeDue
     );
-    if !turn || !state.share.on || state.share.accepts_work() {
+    if !turn || !state.share.on {
         return Ok(effect);
+    }
+    if state.share.accepts_work() {
+        let elsewhere = state
+            .share
+            .on_screen
+            .as_ref()
+            .is_some_and(|shown| kernel.open_session_id().as_ref() != Some(shown));
+        if !elsewhere {
+            return Ok(effect);
+        }
+        state.push_result(text::OTHER_SESSION_OPEN);
+        state.transcript.scroll_to_bottom();
     }
     let fx = never_started(state, effect);
     settle_box(state);
@@ -3337,7 +3366,12 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, act: Act) -> Option<Event> {
     let answer = match act {
         Act::Look(target) => {
             let seen = look(kernel, &target.id);
-            Answer::Looked { target, seen }
+            let open_here = kernel.open_session_id().as_deref() == Some(target.id.as_str());
+            Answer::Looked {
+                target,
+                open_here,
+                seen,
+            }
         }
         Act::LookToView { target, handing } => {
             let seen = look(kernel, &target.id);
