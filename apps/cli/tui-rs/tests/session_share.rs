@@ -327,6 +327,89 @@ fn a_rename_runs_as_a_job_and_updates_the_list() {
     shows(&d, "their work2");
 }
 
+fn rename_the_other_and_leave_the_box(d: &mut Driver) {
+    d.kernel.share.hold_jobs = true;
+    send(d, "/resume");
+    d.event(key_with(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    char(d, '2');
+    press(d, KeyCode::Enter);
+    press(d, KeyCode::Esc);
+}
+
+fn only_the_other_got(d: &mut Driver, line: &str) {
+    d.drain();
+    assert_eq!(d.kernel.inputs, vec![line.to_string()]);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    let mut asked = texts(&turn(1));
+    asked.push(line.to_string());
+    assert_eq!(texts(&d.kernel.history), asked);
+    assert_eq!(texts(&disk(d, OWN).messages), texts(&turn(7)));
+    unharmed(d);
+}
+
+fn texts(messages: &[SavedMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .flat_map(|m| m.blocks.iter().map(|b| b.text.clone()))
+        .collect()
+}
+
+#[test]
+fn a_session_opened_while_it_is_being_renamed_gets_the_next_message() {
+    let mut d = shared("");
+    rename_the_other_and_leave_the_box(&mut d);
+    press(&mut d, KeyCode::Enter);
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    shows(&d, "answer 1");
+    hides(&d, "answer 7");
+    send(&mut d, "for their work");
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    only_the_other_got(&mut d, "for their work");
+}
+
+#[test]
+fn a_session_that_cannot_be_opened_while_it_is_being_renamed_is_only_read_until_it_can() {
+    let mut d = shared("");
+    rename_the_other_and_leave_the_box(&mut d);
+    d.kernel.share.hold_jobs = false;
+    press(&mut d, KeyCode::Enter);
+    shows(&d, "answer 1");
+    assert!(!d.state.share.ready());
+    assert!(d.kernel.finish_held_job());
+    d.drain();
+    wait(&mut d, attach::VIEW_PROBE);
+    send(&mut d, "for their work");
+    assert!(writable(&d));
+    only_the_other_got(&mut d, "for their work");
+}
+
+#[test]
+fn a_message_is_not_sent_when_another_session_is_open_than_the_one_shown() {
+    let mut d = shared("");
+    choose_other(&mut d);
+    shows(&d, "answer 1");
+    assert!(writable(&d));
+    d.kernel.resume_id = Some(OWN.into());
+    send(&mut d, "for their work");
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    assert_eq!(d.state.composer.text(), "for their work");
+    shows(&d, "Not sent:");
+    d.kernel.resume_id = Some(OTHER.into());
+    press(&mut d, KeyCode::Enter);
+    only_the_other_got(&mut d, "for their work");
+    send(&mut d, "/clear");
+    d.kernel.resume_id = Some("cccc00000000000000000003".into());
+    send(&mut d, "a new one");
+    assert_eq!(
+        d.kernel.inputs.last().map(String::as_str),
+        Some("a new one")
+    );
+}
+
 #[test]
 fn choosing_a_held_session_opens_it_read_only_with_its_history() {
     let d = viewing(holder("metawork", HolderPhase::Idle));

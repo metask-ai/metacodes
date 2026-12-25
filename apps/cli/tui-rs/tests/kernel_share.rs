@@ -740,6 +740,62 @@ fn a_goal_that_cannot_be_written_keeps_the_session_and_the_request_is_declined()
 }
 
 #[test]
+fn a_session_opened_while_it_is_being_renamed_gets_the_next_message() {
+    if skipped() {
+        return;
+    }
+    let world = World::new(vec![
+        text("first answer"),
+        text("second answer"),
+        text("third answer"),
+    ]);
+    let mut s = world.tui(&[]);
+    turn(&mut s, "first question", "first answer");
+    let first = world.session_once_saved();
+    say(&mut s, "/clear");
+    s.wait_for("a new session", |s| !has(s, "first answer"));
+    turn(&mut s, "second question", "second answer");
+    let second = world
+        .session_dirs()
+        .into_iter()
+        .find(|dir| *dir != first)
+        .expect("a second session");
+    let untouched = transcript_of(&second);
+    say(&mut s, "/resume first");
+    until(&mut s, "enter");
+    s.settle(Duration::from_millis(300));
+    s.send(b"\x12");
+    until(&mut s, "Rename:");
+    s.send(b"2");
+    s.settle(Duration::from_millis(300));
+    let kept = first.join("transcript.jsonl.lock");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    std::fs::write(&kept, format!("{} {now}", std::process::id())).expect("lock");
+    s.send(ENTER);
+    s.settle(Duration::from_millis(150));
+    s.send(b"\x1b");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.settle(Duration::from_millis(600));
+    std::fs::remove_file(&kept).expect("unlock");
+    until(&mut s, "⏺ first answer");
+    s.settle(Duration::from_millis(1500));
+    turn(&mut s, "for the first", "third answer");
+    let asked: Vec<String> = world
+        .asked()
+        .into_iter()
+        .filter(|text| !text.starts_with("<system-reminder>"))
+        .collect();
+    assert_eq!(asked, ["first question", "first answer", "for the first"]);
+    assert!(transcript_of(&first).contains("for the first"));
+    assert_eq!(transcript_of(&second), untouched);
+    quit(&mut s);
+}
+
+#[test]
 fn a_message_sent_onto_unseen_content_comes_back_and_the_content_is_shown() {
     if skipped() {
         return;

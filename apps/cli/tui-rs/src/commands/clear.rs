@@ -38,6 +38,7 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.segment_cell = None;
     state.goal_status = None;
     state.session_title = None;
+    state.share.on_screen = None;
     state.auto_title_pending = false;
     state.auto_title_armed_at = None;
     state.auto_title_polled_at = None;

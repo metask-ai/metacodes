@@ -86,6 +86,7 @@ pub struct Disk {
     pub reply: Option<SeenReply>,
     pub title: String,
     pub writes: i128,
+    pub kept_by_a_job: bool,
 }
 
 impl Disk {
@@ -97,6 +98,7 @@ impl Disk {
             reply: None,
             title: String::new(),
             writes: 1,
+            kept_by_a_job: false,
         }
     }
 
@@ -285,7 +287,7 @@ impl FakeShare {
 }
 
 impl super::fake::FakeKernel {
-    fn own_id(&self) -> Option<String> {
+    pub(super) fn own_id(&self) -> Option<String> {
         match self.share.bound {
             Bound::Session { .. } => self.resume_id.clone(),
             Bound::None { .. } => None,
@@ -351,7 +353,7 @@ impl super::fake::FakeKernel {
                 Some(disk) => Found::There(Box::new(Probed {
                     occupant: match &disk.holder {
                         Some(holder) => Occupant::Held(holder.clone()),
-                        None if own.as_deref() == Some(id) => Occupant::Own,
+                        None if disk.kept_by_a_job || own.as_deref() == Some(id) => Occupant::Own,
                         None => Occupant::Free,
                     },
                     request: disk.request.clone(),
@@ -441,6 +443,7 @@ impl super::fake::FakeKernel {
     pub(super) fn fake_start(&mut self, id: JobId, job: &Job) {
         self.share.log.push(Logged::Start(job.clone()));
         if self.share.hold_jobs {
+            self.keep_while_renaming(job, true);
             self.share.held.push_back((id, job.clone()));
             return;
         }
@@ -451,8 +454,17 @@ impl super::fake::FakeKernel {
         let Some((id, job)) = self.share.held.pop_front() else {
             return false;
         };
+        self.keep_while_renaming(&job, false);
         self.finish_job(id, &job);
         true
+    }
+
+    fn keep_while_renaming(&mut self, job: &Job, kept: bool) {
+        if let Job::Rename { session_id, .. } = job
+            && let Some(disk) = self.share.disk.get_mut(session_id)
+        {
+            disk.kept_by_a_job = kept;
+        }
     }
 
     fn finish_job(&mut self, id: JobId, job: &Job) {
@@ -505,7 +517,7 @@ impl super::fake::FakeKernel {
         let Some(disk) = self.share.disk.get_mut(id) else {
             return Err(OpenRefusal::Failed("session_not_found".into()));
         };
-        if disk.holder.is_some() {
+        if disk.holder.is_some() || disk.kept_by_a_job {
             return Err(OpenRefusal::InUse);
         }
         if disk.request.as_ref().is_some_and(|r| !r.mine) {

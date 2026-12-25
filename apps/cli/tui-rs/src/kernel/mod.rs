@@ -507,6 +507,9 @@ pub trait Kernel {
     fn resume_id(&self) -> Option<String> {
         None
     }
+    fn open_session_id(&self) -> Option<String> {
+        None
+    }
     fn resume_hint_target(&mut self) -> Option<String> {
         None
     }
