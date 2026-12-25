@@ -320,6 +320,16 @@ metacodes-core.agent_loop.JobWaitOptions: struct
 metacodes-core.agent_loop.JobWaitOptions.max_wakeups: u32 = 20
 metacodes-core.agent_loop.JobWaitOptions.timeout_ms: ?u64 = null
 metacodes-core.agent_loop.JobWaitOptions.poll_slice_ms: u64 = 200
+metacodes-core.agent_loop.RetryObserver: struct
+metacodes-core.agent_loop.RetryObserver.ctx: *anyopaque
+metacodes-core.agent_loop.RetryObserver.notifyFn: *const fn (ctx: *anyopaque, retry: Retry) void
+metacodes-core.agent_loop.RetryObserver.Retry: struct
+metacodes-core.agent_loop.RetryObserver.Retry.failed_attempt: u32
+metacodes-core.agent_loop.RetryObserver.Retry.max_attempts: u32
+metacodes-core.agent_loop.RetryObserver.Retry.failure: []const u8
+metacodes-core.agent_loop.RetryObserver.Retry.waited_ms: u64
+metacodes-core.agent_loop.RetryObserver.Retry.delay_ms: u64
+metacodes-core.agent_loop.RetryObserver.notify: fn notify(self: RetryObserver, retry: Retry) void
 metacodes-core.agent_loop.Options: struct
 metacodes-core.agent_loop.Options.root_process_obligations: bool = false
 metacodes-core.agent_loop.Options.preview: @import("preview.zig").Features = .none
@@ -329,6 +339,7 @@ metacodes-core.agent_loop.Options.cost_budget_usd: ?f64 = null
 metacodes-core.agent_loop.Options.request_gate: ?request_gate_mod.Gate = null
 metacodes-core.agent_loop.Options.execution_boundary: ?execution_effect.Boundary = null
 metacodes-core.agent_loop.Options.response_observer: ?response_candidate.Observer = null
+metacodes-core.agent_loop.Options.retry_observer: ?RetryObserver = null
 metacodes-core.agent_loop.Options.compaction_control: ?compaction_control.Control = null
 metacodes-core.agent_loop.Options.session: @import("session_id.zig").SessionId = @import("session_id.zig").SessionId.single
 metacodes-core.agent_loop.Options.system_prompt: ?[]const u8 = null
@@ -375,6 +386,7 @@ metacodes-core.agent_loop.Options.session_id: []const u8 = ""
 metacodes-core.agent_loop.Options.project_dir: []const u8 = ""
 metacodes-core.agent_loop.Options.disable_shell_execution: bool = false
 metacodes-core.agent_loop.Options.sandbox: ?*const @import("config.zig").SandboxSettings = null
+metacodes-core.agent_loop.Options.hidden_watch: ?*const git_confinement.Watch = null
 metacodes-core.agent_loop.Options.cwd_abs: []const u8 = ""
 metacodes-core.agent_loop.Options.resolve_relative_paths: bool = false
 metacodes-core.agent_loop.Options.path_aliases: []const tools_common.PathAlias = &.{}
@@ -451,6 +463,32 @@ metacodes-core.agent_loop.EstimationProjection.image_count: usize
 metacodes-core.agent_loop.EstimationProjection.deinit: fn deinit(self: EstimationProjection, allocator: std.mem.Allocator) void
 metacodes-core.agent_loop.projectPayloadsForEstimation: fn projectPayloadsForEstimation(allocator: std.mem.Allocator, messages: []const types.ApiMessage) !?EstimationProjection
 metacodes-core.agent_loop.serializedRequestInputTokenReserve: fn serializedRequestInputTokenReserve( allocator: std.mem.Allocator, provider: provider_mod.Provider, messages: []const types.ApiMessage, system_prompt: ?[]const u8, tool_defs: []const json_mod.ToolDefinition, model_override: ?[]const u8, ) !u64
+metacodes-core.agent_loop.InputOverflow: struct
+metacodes-core.agent_loop.InputOverflow.Kind: enum
+metacodes-core.agent_loop.InputOverflow.Kind.message
+metacodes-core.agent_loop.InputOverflow.Kind.pending_message
+metacodes-core.agent_loop.InputOverflow.Kind.code: fn code(self: Kind) []const u8
+metacodes-core.agent_loop.InputOverflow.kind: Kind
+metacodes-core.agent_loop.InputOverflow.message_tokens: usize
+metacodes-core.agent_loop.InputOverflow.limit_tokens: usize
+metacodes-core.agent_loop.InputOverflow.window_tokens: usize
+metacodes-core.agent_loop.InputOverflow.position: usize = 0
+metacodes-core.agent_loop.InputOverflow.describe: fn describe(self: InputOverflow, buf: []u8) []const u8
+metacodes-core.agent_loop.InputOverflow.approxTokens: fn approxTokens(buf: []u8, tokens: usize) []const u8
+metacodes-core.agent_loop.userTextTokens: fn userTextTokens(text: []const u8) usize
+metacodes-core.agent_loop.userMessageTokens: fn userMessageTokens(message: msg.Message) usize
+metacodes-core.agent_loop.InputRoom: struct
+metacodes-core.agent_loop.InputRoom.fixed_tokens: usize
+metacodes-core.agent_loop.InputRoom.limit_tokens: usize
+metacodes-core.agent_loop.InputRoom.window_tokens: usize
+metacodes-core.agent_loop.InputRoom.tokens: fn tokens(self: InputRoom) usize
+metacodes-core.agent_loop.InputRoom.overflow: fn overflow(self: InputRoom, kind: InputOverflow.Kind, message_tokens: usize) InputOverflow
+metacodes-core.agent_loop.RequestTools: struct
+metacodes-core.agent_loop.RequestTools.defs: []const json_mod.ToolDefinition
+metacodes-core.agent_loop.RequestTools.hide_deferred_tools: bool
+metacodes-core.agent_loop.RequestTools.execution_policy: ?tools_mod.ToolExecutionPolicy
+metacodes-core.agent_loop.inputRoom: fn inputRoom( allocator: std.mem.Allocator, provider: provider_mod.Provider, model_override: ?[]const u8, system_prompt: ?[]const u8, tools: RequestTools, conversation: *const Conversation, ) ?InputRoom
+metacodes-core.agent_loop.inputOverflow: fn inputOverflow(room: InputRoom, conversation: *const Conversation, input_tokens: usize) ?InputOverflow
 metacodes-core.agent_loop.CONTEXT_RECOVERY_COMPACT_RETRIES: const u32 = 1
 metacodes-core.skill_rsi: file
 metacodes-core.skill_rsi.FEATURE_SCHEMA: const = "metacodes-skill-text-v1"
@@ -808,7 +846,7 @@ metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
 metacodes-core.agent_session.RestoredSessionState.take_conversation: bool = false
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
-metacodes-core.agent_session.RestoredSessionState.ReadError: const = <681 bytes, sha256 a44e42eebcaa>
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = <700 bytes, sha256 b7422e2022b2>
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
@@ -949,6 +987,7 @@ metacodes-core.agent_session.AgentSession.last_prompt_manifest: ?prompt_sections
 metacodes-core.agent_session.AgentSession.goal_state: goal_mod.State
 metacodes-core.agent_session.AgentSession.goal_meter: goal_mod.Meter = undefined
 metacodes-core.agent_session.AgentSession.last_model_error: ?model_error.Detail = null
+metacodes-core.agent_session.AgentSession.last_run_left_input_out: bool = false
 metacodes-core.agent_session.AgentSession.swarm: ?swarm_context.SwarmContext = null
 metacodes-core.agent_session.AgentSession.swarm_self_name: ?[]u8 = null
 metacodes-core.agent_session.AgentSession.abort_signal: AbortSignal
@@ -1122,6 +1161,8 @@ metacodes-core.agent_session.AgentSession.lastAdmittedRunId: fn lastAdmittedRunI
 metacodes-core.agent_session.AgentSession.runInputReconciliation: fn runInputReconciliation(self: *AgentSession, run_id: u64) ?run_input.Reconciliation
 metacodes-core.agent_session.AgentSession.admitRun: fn admitRun( self: *AgentSession, run_id: u64, sink: EventSink, ) LifecycleError!AdmittedRun
 metacodes-core.agent_session.AgentSession.activeProjectRules: fn activeProjectRules(self: *const AgentSession, allocator: std.mem.Allocator) !project_rule_activation.RulesLookupResult
+metacodes-core.agent_session.AgentSession.lastRunLeftInputOut: fn lastRunLeftInputOut(self: *const AgentSession) bool
+metacodes-core.agent_session.AgentSession.describeRefusedInput: fn describeRefusedInput(self: *AgentSession, buf: []u8, text: []const u8) []const u8
 metacodes-core.agent_session.AgentSession.abort: fn abort(self: *AgentSession, run_id: u64, reason: AbortReason) LifecycleError!void
 metacodes-core.agent_session.AgentSession.emitLifecycleEvent: fn emitLifecycleEvent(self: *AgentSession, event: CoreEvent) void
 metacodes-core.agent_session.AgentSession.noteCallbackFailure: fn noteCallbackFailure(self: *AgentSession) void
@@ -1866,6 +1907,7 @@ metacodes-core.run_recovery.RecoveryAction.retry: EffectKey
 metacodes-core.run_recovery.RecoveryAction.probe_then_decide: EffectKey
 metacodes-core.run_recovery.RecoveryAction.synthesize_interrupted: EffectKey
 metacodes-core.run_input: file
+metacodes-core.run_input.recordTokens: fn recordTokens(text: []const u8) usize
 metacodes-core.run_input.Limits: struct
 metacodes-core.run_input.Limits.max_inputs: u32 = 64
 metacodes-core.run_input.Limits.max_total_bytes: u64 = 16 * 1024 * 1024
@@ -1874,7 +1916,7 @@ metacodes-core.run_input.Admission.ctx: *anyopaque
 metacodes-core.run_input.Admission.reserveFn: *const fn (ctx: *anyopaque, text: []const u8) error{BudgetRequired}!u64
 metacodes-core.run_input.Admission.commitFn: *const fn (ctx: *anyopaque, reserved_bytes: u64) void
 metacodes-core.run_input.Admission.releaseFn: *const fn (ctx: *anyopaque, reserved_bytes: u64) void
-metacodes-core.run_input.SubmitError: const = error{ InvalidInput, DuplicateInputId, InputLimitExceeded, BudgetRequired, InputClosed, InputNotAccepted, OutOfMemory, }
+metacodes-core.run_input.SubmitError: const = error{ InvalidInput, DuplicateInputId, InputLimitExceeded, BudgetRequired, InputExceedsContextWindow, InputClosed, InputNotAccepted, OutOfMemory, }
 metacodes-core.run_input.Pending: struct
 metacodes-core.run_input.Pending.input_id: u64
 metacodes-core.run_input.Pending.sequence: u32
@@ -1892,9 +1934,13 @@ metacodes-core.run_input.Queue.entries: std.ArrayList(Entry) = .empty
 metacodes-core.run_input.Queue.adopted: u32 = 0
 metacodes-core.run_input.Queue.total_bytes: u64 = 0
 metacodes-core.run_input.Queue.admission: ?Admission = null
+metacodes-core.run_input.Queue.token_room: ?usize = null
 metacodes-core.run_input.Queue.init: fn init(allocator: std.mem.Allocator, limits: Limits) Queue
 metacodes-core.run_input.Queue.deinit: fn deinit(self: *Queue) void
 metacodes-core.run_input.Queue.open: fn open(self: *Queue, run_id: u64, admission: ?Admission) void
+metacodes-core.run_input.Queue.limitTokens: fn limitTokens(self: *Queue, room: usize) void
+metacodes-core.run_input.Queue.tokenRoom: fn tokenRoom(self: *Queue) ?usize
+metacodes-core.run_input.Queue.waitingTokens: fn waitingTokens(self: *Queue) usize
 metacodes-core.run_input.Queue.refuse: fn refuse(self: *Queue) void
 metacodes-core.run_input.Queue.submit: fn submit(self: *Queue, input_id: u64, text: []const u8) SubmitError!u32
 metacodes-core.run_input.Queue.next: fn next(self: *Queue) ?Pending
@@ -4198,6 +4244,21 @@ metacodes-core.read_state.Entry.byte_size: u64
 metacodes-core.read_state.Entry.read_at_ns: i128
 metacodes-core.read_state.Entry.content_hash: u64 = 0
 metacodes-core.read_state.Entry.hinted: bool = false
+metacodes-core.read_state.Entry.seen: Seen = .whole
+metacodes-core.read_state.LineSpan: struct
+metacodes-core.read_state.LineSpan.first: u64
+metacodes-core.read_state.LineSpan.end: u64
+metacodes-core.read_state.Seen: union(enum)
+metacodes-core.read_state.Seen.whole
+metacodes-core.read_state.Seen.lines: LineSet
+metacodes-core.read_state.LineSet: struct
+metacodes-core.read_state.LineSet.capacity: const = 8
+metacodes-core.read_state.LineSet.total: ?u64
+metacodes-core.read_state.LineSet.spans: [capacity]LineSpan = undefined
+metacodes-core.read_state.LineSet.len: u8 = 0
+metacodes-core.read_state.LineSet.items: fn items(self: *const LineSet) []const LineSpan
+metacodes-core.read_state.LineSet.firstUnread: fn firstUnread(self: *const LineSet) u64
+metacodes-core.read_state.LineSet.writeUnread: fn writeUnread(self: *const LineSet, writer: *std.Io.Writer) std.Io.Writer.Error!void
 metacodes-core.read_state.ReadState: struct
 metacodes-core.read_state.ReadState.allocator: std.mem.Allocator
 metacodes-core.read_state.ReadState.map: std.StringHashMap(Entry)
@@ -4206,6 +4267,8 @@ metacodes-core.read_state.ReadState.init: fn init(allocator: std.mem.Allocator) 
 metacodes-core.read_state.ReadState.deinit: fn deinit(self: *ReadState) void
 metacodes-core.read_state.ReadState.record: fn record(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64) !void
 metacodes-core.read_state.ReadState.recordHashed: fn recordHashed(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void
+metacodes-core.read_state.ReadState.recordLines: fn recordLines(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, span: LineSpan, total: ?u64) !void
+metacodes-core.read_state.ReadState.recordEdited: fn recordEdited(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void
 metacodes-core.read_state.ReadState.markHinted: fn markHinted(self: *ReadState, path: []const u8) void
 metacodes-core.read_state.ReadState.wasHinted: fn wasHinted(self: *ReadState, path: []const u8) bool
 metacodes-core.read_state.ReadState.get: fn get(self: *ReadState, path: []const u8) ?Entry
@@ -4829,6 +4892,7 @@ metacodes-core.transcript.Writer.initWithLock: fn initWithLock( allocator: std.m
 metacodes-core.transcript.Writer.openExisting: fn openExisting( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, ) !Writer
 metacodes-core.transcript.Writer.openExistingAcquiring: fn openExistingAcquiring( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, lock_options: session_lock.AcquireOptions, ) !Writer
 metacodes-core.transcript.Writer.setWriterProduct: fn setWriterProduct(self: *Writer, product: []const u8) void
+metacodes-core.transcript.Writer.setModel: fn setModel(self: *Writer, model: []const u8) void
 metacodes-core.transcript.Writer.openExistingWithLock: fn openExistingWithLock( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, held_lock: session_lock.SessionLock, ) Writer
 metacodes-core.transcript.Writer.follow: fn follow(self: *Writer, saved: SavedVersion) void
 metacodes-core.transcript.Writer.notePhase: fn notePhase(self: *const Writer, phase: session_lock.Phase) void
@@ -5224,6 +5288,21 @@ metacodes-core.session_migrate.UNMOVED_BUDGET_MS: const u64 = if (builtin.is_tes
 metacodes-core.session_migrate.unmovedSessions: fn unmovedSessions(legacy_state_root: []const u8, sessions_root: []const u8, budget_ms: u64) Unmoved
 metacodes-core.session_migrate.migrate: fn migrate( allocator: std.mem.Allocator, source_state_dir: []const u8, target_sessions_root: []const u8, options: MigrateOptions, ) error{OutOfMemory}!MigrateReport
 metacodes-core.session_migrate.migrateSingleSession: fn migrateSingleSession( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, ) SingleMigrateError!SingleMigrateResult
+metacodes-core.session_migrate.moving_elsewhere: const = "saved sessions are being moved to the shared directory; try again in a moment"
+metacodes-core.session_migrate.ResumeWait: struct
+metacodes-core.session_migrate.ResumeWait.limit_ms: i64 = LIMIT_MS
+metacodes-core.session_migrate.ResumeWait.waiting: ?*const fn () void = null
+metacodes-core.session_migrate.ResumeWait.LIMIT_MS: const i64 = 10_000
+metacodes-core.session_migrate.ResumeWait.HOST_LIMIT_MS: const i64 = 2_000
+metacodes-core.session_migrate.resume_testing: const = if (builtin.is_test) struct { pub var limit_ms: ?i64 = null; pub var before_retry: ?*const fn () void = null; pub var once_it_stays: ?*const fn () void = null; } else struct {}
+metacodes-core.session_migrate.ResumePlace: union(enum)
+metacodes-core.session_migrate.ResumePlace.shared
+metacodes-core.session_migrate.ResumePlace.stays: SingleMigrateError
+metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, wait: ResumeWait, ) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, OutOfMemory }!ResumePlace
+metacodes-core.session_migrate.LeftInPlace: struct
+metacodes-core.session_migrate.LeftInPlace.sessions_root: []const u8
+metacodes-core.session_migrate.LeftInPlace.shared_dir: []const u8
+metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void
 metacodes-core.session_migrate.MutationRoots: struct
 metacodes-core.session_migrate.MutationRoots.sessions_root: []const u8
 metacodes-core.session_migrate.MutationRoots.legacy_root: ?[]const u8 = null
@@ -5917,6 +5996,7 @@ metacodes-core.context_blocks.Diagnostic.issue: Issue
 metacodes-core.context_blocks.Diagnostic.format: fn format(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void
 metacodes-core.context_blocks.validate: fn validate(blocks: []const Block, limits: Limits) ?Diagnostic
 metacodes-core.context_blocks.isRendered: fn isRendered(text: []const u8) bool
+metacodes-core.context_blocks.leadsRun: fn leadsRun(m: message.Message, block_index: usize) bool
 metacodes-core.context_blocks.isRenderedPrefix: fn isRenderedPrefix(text: []const u8) bool
 metacodes-core.context_blocks.render: fn render(allocator: std.mem.Allocator, blocks: []const Block) !?[]u8
 metacodes-core.time_context: file
@@ -6063,6 +6143,7 @@ metacodes-core.swarm_context.ProcessTeammate.session: SessionId
 metacodes-core.swarm_context.ProcessTeammate.lease: SessionId = SessionId.single
 metacodes-core.swarm_context.ProcessTeammate.name: []u8
 metacodes-core.swarm_context.ProcessTeammate.worktree_path: []u8
+metacodes-core.swarm_context.ProcessTeammate.worktree_made: ?@import("git_confinement.zig").DirIdentity = null
 metacodes-core.swarm_context.ProcessTeammate.repo: []u8
 metacodes-core.swarm_context.Scheduler: enum
 metacodes-core.swarm_context.Scheduler.in_process
@@ -6095,6 +6176,7 @@ metacodes-core.swarm_context.SwarmContext.pending_spawns: std.ArrayList(SpawnReq
 metacodes-core.swarm_context.SwarmContext.team_sanitized: []u8 = &.{}
 metacodes-core.swarm_context.SwarmContext.teammates: ?teammate_mod.TeammateRegistry = null
 metacodes-core.swarm_context.SwarmContext.process_teammates: std.ArrayList(ProcessTeammate) = .empty
+metacodes-core.swarm_context.SwarmContext.repository_programs: @import("controller_git.zig").RepositoryPrograms = .configured
 metacodes-core.swarm_context.SwarmContext.api_key: []const u8 = ""
 metacodes-core.swarm_context.SwarmContext.base_url: ?[]const u8 = null
 metacodes-core.swarm_context.SwarmContext.model: []const u8 = ""
@@ -6616,6 +6698,7 @@ metacodes-core.teamwork_reviewer.CheckRunner.additional_dirs: []const []const u8
 metacodes-core.teamwork_reviewer.CheckRunner.private_temp: ?[]const u8 = null
 metacodes-core.teamwork_reviewer.CheckRunner.timeout_ms: u64 = 180_000
 metacodes-core.teamwork_reviewer.CheckRunner.max_output_bytes: usize = 256 * 1024
+metacodes-core.teamwork_reviewer.CheckRunner.gitConfinement: fn gitConfinement(self: *const CheckRunner) GitConfinement
 metacodes-core.teamwork_reviewer.CheckRunner.run: fn run( self: *const CheckRunner, gpa: std.mem.Allocator, check: config.CheckCommand, workspace: []const u8, abort: ?*const AbortSignal, ) error{ OutOfMemory, Aborted }!CheckRun
 metacodes-core.teamwork_reviewer.TreeId: struct
 metacodes-core.teamwork_reviewer.TreeId.bytes: [64]u8
@@ -6623,9 +6706,24 @@ metacodes-core.teamwork_reviewer.TreeId.len: u8
 metacodes-core.teamwork_reviewer.TreeId.parse: fn parse(text: []const u8) error{InvalidTreeId}!TreeId
 metacodes-core.teamwork_reviewer.TreeId.slice: fn slice(self: *const TreeId) []const u8
 metacodes-core.teamwork_reviewer.TreeId.eql: fn eql(a: TreeId, b: TreeId) bool
-metacodes-core.teamwork_reviewer.TreeError: const = error{ NotARepository, GitFailed, Unsupported, PathTooLong, Aborted, OutOfMemory, }
-metacodes-core.teamwork_reviewer.workspaceTree: fn workspaceTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, abort: ?*const AbortSignal) TreeError!TreeId
-metacodes-core.teamwork_reviewer.workspaceTreeWithIndex: fn workspaceTreeWithIndex(gpa: std.mem.Allocator, workspace: []const u8, scratch: [:0]const u8, abort: ?*const AbortSignal) TreeError!TreeId
+metacodes-core.teamwork_reviewer.TreeError: const = error{ NotARepository, GitFailed, UnsupportedRepositoryLayout, Unsupported, PathTooLong, Aborted, OutOfMemory, }
+metacodes-core.teamwork_reviewer.GitConfinement: struct
+metacodes-core.teamwork_reviewer.GitConfinement.sandbox: ?*const SandboxSettings = null
+metacodes-core.teamwork_reviewer.GitConfinement.home_dir: []const u8 = ""
+metacodes-core.teamwork_reviewer.GitConfinement.watch: ?*const Watch = null
+metacodes-core.teamwork_reviewer.GitConfinement.host_lookup: ?controller_git.Lookup = null
+metacodes-core.teamwork_reviewer.GitConfinement.isOn: fn isOn(self: GitConfinement) bool
+metacodes-core.teamwork_reviewer.GitConfinement.programs: fn programs(self: GitConfinement) controller_git.RepositoryPrograms
+metacodes-core.teamwork_reviewer.GitConfinement.wrap: fn wrap(self: GitConfinement, allocator: std.mem.Allocator, repo: []const u8, writable: []const []const u8, argv: []const ?[*:0]const u8) !?filesystem.SearchCommand
+metacodes-core.teamwork_reviewer.GitConfinement.run: fn run(self: GitConfinement, gpa: std.mem.Allocator, call: Call) Error!Output
+metacodes-core.teamwork_reviewer.GitConfinement.text: fn text(self: GitConfinement, gpa: std.mem.Allocator, call: Call) Error![]u8
+metacodes-core.teamwork_reviewer.GitConfinement.hiddenIn: fn hiddenIn(self: GitConfinement, arena: std.mem.Allocator, repo: []const u8, abort: ?*const AbortSignal) Error!Hidden
+metacodes-core.teamwork_reviewer.GitConfinement.unseen: fn unseen(self: GitConfinement, arena: std.mem.Allocator, repo: []const u8, abort: ?*const AbortSignal) Error![]const Unseen
+metacodes-core.teamwork_reviewer.GitConfinement.changedHidden: fn changedHidden(self: GitConfinement, gpa: std.mem.Allocator, repo: []const u8, abort: ?*const AbortSignal) error{ OutOfMemory, Aborted }!?[]u8
+metacodes-core.teamwork_reviewer.GitConfinement.walk: fn walk(self: GitConfinement, gpa: std.mem.Allocator, repo: []const u8, args: []const []const u8, scope: enum { whole_repository, as_given }, limits: struct { timeout_ms: u64, max_bytes: usize, lookup: controller_git.Lookup = .system_first }, abort: ?*const AbortSignal) Error!Output
+metacodes-core.teamwork_reviewer.seat_git: const GitConfinement = .{ .host_lookup = .sandboxed }
+metacodes-core.teamwork_reviewer.workspaceTree: fn workspaceTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId
+metacodes-core.teamwork_reviewer.workspaceTreeWithIndex: fn workspaceTreeWithIndex(gpa: std.mem.Allocator, workspace: []const u8, scratch: [:0]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId
 metacodes-core.teamwork_reviewer.Observed: union(enum)
 metacodes-core.teamwork_reviewer.Observed.calls: []const ObservedCall
 metacodes-core.teamwork_reviewer.Observed.unobservable
@@ -6664,7 +6762,7 @@ metacodes-core.teamwork_reviewer.judge: fn judge(gpa: std.mem.Allocator, review:
 metacodes-core.teamwork_reviewer.JudgeSeatError: const = error{ OutOfMemory, Aborted } || run_dir.Error
 metacodes-core.teamwork_reviewer.judgeSeat: fn judgeSeat(gpa: std.mem.Allocator, run: *const run_dir.RunDir, seat: types.SeatId, ledger: *issues.Ledger, ctx: Context) JudgeSeatError!ReviewOutcome
 metacodes-core.teamwork_reviewer.judgeSeatReview: fn judgeSeatReview(gpa: std.mem.Allocator, run: *const run_dir.RunDir, seat: types.SeatId, ledger: *issues.Ledger, ctx: Context) JudgeSeatError!ReviewOutcome
-metacodes-core.teamwork_reviewer.confirmApproval: fn confirmApproval(gpa: std.mem.Allocator, approval: Approval, workspace: []const u8, scratch_dir: []const u8, abort: ?*const AbortSignal) TreeError!ApprovalStatus
+metacodes-core.teamwork_reviewer.confirmApproval: fn confirmApproval(gpa: std.mem.Allocator, approval: Approval, workspace: []const u8, scratch_dir: []const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!ApprovalStatus
 metacodes-core.teamwork_reviewer.PacketInput: struct
 metacodes-core.teamwork_reviewer.PacketInput.check: ?config.CheckCommand
 metacodes-core.teamwork_reviewer.PacketInput.ledger: *const issues.Ledger
@@ -6734,12 +6832,12 @@ metacodes-core.teamwork_audit.StubAuditor.auditor: fn auditor(self: *StubAuditor
 metacodes-core.teamwork_merge_back: file
 metacodes-core.teamwork_merge_back.TreeId = metacodes-core.teamwork_reviewer.TreeId
 metacodes-core.teamwork_merge_back.ObjectId = metacodes-core.teamwork_reviewer.TreeId
-metacodes-core.teamwork_merge_back.Error: const = error{ NotARepository, GitFailed, Unsupported, PathTooLong, Aborted, OutOfMemory, }
+metacodes-core.teamwork_merge_back.Error: const = error{ NotARepository, GitFailed, UnsupportedRepositoryLayout, Unsupported, PathTooLong, Aborted, OutOfMemory, }
 metacodes-core.teamwork_merge_back.toplevel: fn toplevel(gpa: std.mem.Allocator, workspace: []const u8, abort: Abort) Error![]u8
 metacodes-core.teamwork_merge_back.Snapshot: struct
 metacodes-core.teamwork_merge_back.Snapshot.commit: ObjectId
 metacodes-core.teamwork_merge_back.Snapshot.tree: TreeId
-metacodes-core.teamwork_merge_back.snapshot: fn snapshot(gpa: std.mem.Allocator, repo: []const u8, scratch_dir: []const u8, abort: Abort) Error!Snapshot
+metacodes-core.teamwork_merge_back.snapshot: fn snapshot(gpa: std.mem.Allocator, repo: []const u8, scratch_dir: []const u8, confinement: reviewer.GitConfinement, abort: Abort) Error!Snapshot
 metacodes-core.teamwork_merge_back.addWorktree: fn addWorktree(gpa: std.mem.Allocator, repo: []const u8, path: []const u8, commit: ObjectId, abort: Abort) Error!void
 metacodes-core.teamwork_merge_back.ensureInitialWorktree: fn ensureInitialWorktree(gpa: std.mem.Allocator, repo: []const u8, path: []const u8, commit: ObjectId) Error!void
 metacodes-core.teamwork_merge_back.removeWorktree: fn removeWorktree(gpa: std.mem.Allocator, repo: []const u8, path: []const u8) bool
@@ -6753,6 +6851,7 @@ metacodes-core.teamwork_merge_back.Input.repo: []const u8
 metacodes-core.teamwork_merge_back.Input.base: Snapshot
 metacodes-core.teamwork_merge_back.Input.approved: TreeId
 metacodes-core.teamwork_merge_back.Input.scratch_dir: []const u8
+metacodes-core.teamwork_merge_back.Input.confinement: reviewer.GitConfinement = .{}
 metacodes-core.teamwork_merge_back.Input.patch_path: [:0]const u8
 metacodes-core.teamwork_merge_back.Input.conflicts_path: [:0]const u8
 metacodes-core.teamwork_merge_back.Result: union(enum)
@@ -6784,7 +6883,7 @@ metacodes-core.teamwork_runtime.Deps.seats: SeatSource
 metacodes-core.teamwork_runtime.Deps.auditor: audit.CompletionAuditor
 metacodes-core.teamwork_runtime.Deps.check_runner: reviewer.CheckRunner = .{}
 metacodes-core.teamwork_runtime.Deps.cli_approval: ?CliApproval = null
-metacodes-core.teamwork_runtime.Deps.recheck_audited_tree: *const fn (std.mem.Allocator, []const u8, []const u8, ?*const types.AbortSignal) reviewer.TreeError!TreeId = reviewer.workspaceTree
+metacodes-core.teamwork_runtime.Deps.recheck_audited_tree: *const fn (std.mem.Allocator, []const u8, []const u8, reviewer.GitConfinement, ?*const types.AbortSignal) reviewer.TreeError!TreeId = reviewer.workspaceTree
 metacodes-core.teamwork_runtime.Deps.observer: ?progress.Observer = null
 metacodes-core.teamwork_runtime.Deps.pitfalls: ?PitfallSink = null
 metacodes-core.teamwork_runtime.Deps.manager_outside_ledger: bool = false
@@ -8837,7 +8936,9 @@ metacodes-core.client.RetryReporter.state: *anyopaque
 metacodes-core.client.RetryReporter.failedFn: *const fn (state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool
 metacodes-core.client.RetryReporter.beforeAttemptFn: *const fn (state: *anyopaque, attempt: u32, max: u32) bool
 metacodes-core.client.RetryReporter.attempts_before: u32 = 0
+metacodes-core.client.RetryReporter.failureFn: ?*const fn (state: *anyopaque, failure: []const u8) void = null
 metacodes-core.client.RetryReporter.failed: fn failed(self: RetryReporter, attempt: u32, max: u32, delay_ms: u64) bool
+metacodes-core.client.RetryReporter.noteFailure: fn noteFailure(self: RetryReporter, failure: []const u8) void
 metacodes-core.client.RetryReporter.beforeAttempt: fn beforeAttempt(self: RetryReporter, attempt: u32, max: u32) bool
 metacodes-core.client.PreSendRenewFn: const = *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8
 metacodes-core.client.PreSendRenewal: struct
@@ -9200,6 +9301,7 @@ metacodes-core.api_model_error.Detail.View.truncated: bool
 metacodes-core.api_model_error.Detail.view: fn view(self: *const Detail) View
 metacodes-core.api_model_error.Detail.unknownFailure: fn unknownFailure(out: *Detail) void
 metacodes-core.api_model_error.Detail.outputLimit: fn outputLimit(out: *Detail) void
+metacodes-core.api_model_error.Detail.inputLeftOut: fn inputLeftOut(out: *Detail, code: []const u8, message: []const u8) void
 metacodes-core.api_model_error.Detail.outputLimitInToolCalls: fn outputLimitInToolCalls(out: *Detail) void
 metacodes-core.api_model_error.SendKind: enum
 metacodes-core.api_model_error.SendKind.first
@@ -9374,6 +9476,7 @@ metacodes-core.api_provider_factory.OwnedProvider.anthropicClient: fn anthropicC
 metacodes-core.api_provider_factory.OwnedProvider.webSearchClient: fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client
 metacodes-core.api_provider_factory.OwnedProvider.replaceCatalog: fn replaceCatalog(self: *OwnedProvider, catalog: ?*const catalog_mod.Catalog) error{OutOfMemory}!void
 metacodes-core.api_provider_factory.OwnedProvider.deinit: fn deinit(self: OwnedProvider) void
+metacodes-core.api_provider_factory.providerIo: fn providerIo(gpa: std.mem.Allocator, options: std.Io.Threaded.InitOptions) std.Io.Threaded
 metacodes-core.api_provider_factory.Factory: struct
 metacodes-core.api_provider_factory.Factory.ctx: *anyopaque
 metacodes-core.api_provider_factory.Factory.makeFn: *const fn (ctx: *anyopaque) anyerror!OwnedProvider
@@ -9456,6 +9559,7 @@ metacodes-core.api_metask_oauth.DeviceCode.interval: u32
 metacodes-core.api_metask_oauth.DeviceCode.expires_at: ?i64 = null
 metacodes-core.api_metask_oauth.Error: const = error{ InvalidUrl, RequestFailed, MalformedResponse, AuthorizationPending, SlowDown, ExpiredToken, AccessDenied, InvalidGrant, TimedOut, }
 metacodes-core.api_metask_oauth.siteUrl: fn siteUrl() []const u8
+metacodes-core.api_metask_oauth.gatewayOverride: fn gatewayOverride() ?[]const u8
 metacodes-core.api_metask_oauth.modelGateway: fn modelGateway(stored: ?[]const u8) Error!?[]const u8
 metacodes-core.api_metask_oauth.usesGateway: fn usesGateway(allocator: std.mem.Allocator, state_root: []const u8, base_url: ?[]const u8) bool
 metacodes-core.api_metask_oauth.deviceCodeUrl: fn deviceCodeUrl(site: []const u8, buffer: []u8) ![]const u8
@@ -9587,6 +9691,7 @@ metacodes-core.auth.OAUTH_AUTHORIZE_URL_ENV: const = "METACODE_OAUTH_AUTHORIZE_U
 metacodes-core.auth.OAUTH_CLIENT_ID_ENV: const = "METACODE_OAUTH_CLIENT_ID"
 metacodes-core.auth.OAUTH_SCOPE_ENV: const = "METACODE_OAUTH_SCOPE"
 metacodes-core.auth.METASK_SITE_URL: const = "https://www.metask-ai.com"
+metacodes-core.auth.overrideFromEnv: fn overrideFromEnv(name: []const u8) ?[]const u8
 metacodes-core.auth.METASK_OAUTH_TOKEN_URL: const = METASK_SITE_URL ++ "/api/oauth/token"
 metacodes-core.auth.METASK_OAUTH_AUTHORIZE_URL: const = METASK_SITE_URL ++ "/oauth/authorize"
 metacodes-core.auth.OAUTH_CLIENT_ID: const = "metacodes"
@@ -11042,6 +11147,7 @@ metacodes-core.tools.tool_observation.TestIntegrityOutcome.restored
 metacodes-core.tools.tool_observation.TestIntegrityOutcome.kept_cited
 metacodes-core.tools.tool_observation.TestIntegrityOutcome.kept_silent
 metacodes-core.tools.tool_observation.TestIntegrityOutcome.observed
+metacodes-core.tools.tool_observation.TestIntegrityOutcome.unchecked
 metacodes-core.tools.tool_observation.Origin = metacodes-core.tools.ToolObservationOrigin
 metacodes-core.tools.tool_observation.Outcome: enum
 metacodes-core.tools.tool_observation.Outcome.succeeded
@@ -13970,6 +14076,9 @@ metacodes-core.mcp_registry_bridge.McpToolBinding.mcp_tool_name: []const u8
 metacodes-core.mcp_registry_bridge.McpToolBinding.param_headers: []const param_headers.ParamHeader = &.{}
 metacodes-core.mcp_result_commit_test: file
 metacodes-core.sandbox_config: file
+metacodes-core.sandbox_config.WriteScope: union(enum)
+metacodes-core.sandbox_config.WriteScope.workspace
+metacodes-core.sandbox_config.WriteScope.only: []const []const u8
 metacodes-core.sandbox_config.SandboxSettings: struct
 metacodes-core.sandbox_config.SandboxSettings.enabled: bool = false
 metacodes-core.sandbox_config.SandboxSettings.fail_if_unavailable: bool = false
@@ -13987,8 +14096,10 @@ metacodes-core.sandbox_config.SandboxSettings.allocator: ?std.mem.Allocator = nu
 metacodes-core.sandbox_config.SandboxSettings.TempWrites: union(enum)
 metacodes-core.sandbox_config.SandboxSettings.TempWrites.system
 metacodes-core.sandbox_config.SandboxSettings.TempWrites.isolated: ?[]const u8
+metacodes-core.sandbox_config.SandboxSettings.settleDenyRead: fn settleDenyRead(self: *SandboxSettings, root: []const u8, home: []const u8, earlier: []const []const u8) error{OutOfMemory}!void
 metacodes-core.sandbox_config.SandboxSettings.deinit: fn deinit(self: *SandboxSettings) void
 metacodes-core.sandbox_config.SandboxSettings.isExcludedCommand: fn isExcludedCommand(self: *const SandboxSettings, cmd_head: []const u8) bool
+metacodes-core.sandbox_config.isOn: fn isOn(settings: ?*const SandboxSettings) bool
 metacodes-core.sandbox_config.parse: fn parse(alloc: std.mem.Allocator, root: std.json.Value) !SandboxSettings
 metacodes-core.sandbox_exec: file
 metacodes-core.sandbox_exec.Backend: enum
@@ -13996,7 +14107,6 @@ metacodes-core.sandbox_exec.Backend.seatbelt
 metacodes-core.sandbox_exec.Backend.bwrap
 metacodes-core.sandbox_exec.WrappedCommand: struct
 metacodes-core.sandbox_exec.WrappedCommand.argv: []const []const u8
-metacodes-core.sandbox_exec.WrappedCommand.profile_path: ?[]const u8
 metacodes-core.sandbox_exec.WrappedCommand.backend: Backend
 metacodes-core.sandbox_exec.WrappedCommand.allocator: std.mem.Allocator
 metacodes-core.sandbox_exec.WrappedCommand.deinit: fn deinit(self: *WrappedCommand) void
@@ -14007,6 +14117,7 @@ metacodes-core.sandbox_exec.WrapOptions.home: []const u8 = ""
 metacodes-core.sandbox_exec.WrapOptions.sandbox: *const config_mod.SandboxSettings
 metacodes-core.sandbox_exec.WrapOptions.main_git_dir: ?[]const u8 = null
 metacodes-core.sandbox_exec.WrapOptions.additional_dirs: []const []const u8 = &.{}
+metacodes-core.sandbox_exec.WrapOptions.write_scope: config_mod.WriteScope = .workspace
 metacodes-core.sandbox_exec.WrapOptions.disable_for_this_command: bool = false
 metacodes-core.sandbox_exec.WrapResult: union(enum)
 metacodes-core.sandbox_exec.WrapResult.passthrough
@@ -14018,18 +14129,28 @@ metacodes-core.sandbox_exec.Plan.unavailable
 metacodes-core.sandbox_exec.Plan.sandboxed
 metacodes-core.sandbox_exec.plan: fn plan(sb: *const config_mod.SandboxSettings, cmd: []const u8, disable_for_this_command: bool) Plan
 metacodes-core.sandbox_exec.hostSupported: fn hostSupported() bool
+metacodes-core.sandbox_exec.Presence: enum
+metacodes-core.sandbox_exec.Presence.on
+metacodes-core.sandbox_exec.Presence.unavailable
+metacodes-core.sandbox_exec.presence: fn presence(settings: ?*const config_mod.SandboxSettings) ?Presence
+metacodes-core.sandbox_exec.runsWithoutSandbox: fn runsWithoutSandbox(settings: ?*const config_mod.SandboxSettings) bool
+metacodes-core.sandbox_exec.missingSandboxNotice: fn missingSandboxNotice() []const u8
+metacodes-core.sandbox_exec.refusedRunNotice: fn refusedRunNotice() []const u8
+metacodes-core.sandbox_exec.sessionRefusal: fn sessionRefusal() []const u8
+metacodes-core.sandbox_exec.refusalReason: fn refusalReason() []const u8
 metacodes-core.sandbox_exec.hostBackend: fn hostBackend() ?Backend
 metacodes-core.sandbox_exec.bwrapNetwork: fn bwrapNetwork(sb: *const config_mod.SandboxSettings) bwrap_mod.Network
 metacodes-core.sandbox_exec.escapeHatchHonored: fn escapeHatchHonored(sb: *const config_mod.SandboxSettings, args_json: []const u8) bool
+metacodes-core.sandbox_exec.noteWritable: fn noteWritable(sb: *const config_mod.SandboxSettings, cwd: []const u8, home: []const u8, additional_dirs: []const []const u8) error{OutOfMemory}!void
+metacodes-core.sandbox_exec.describeFailure: fn describeFailure(arena: std.mem.Allocator, sb: *const config_mod.SandboxSettings, err: anyerror) ?[]const u8
 metacodes-core.sandbox_exec.wrapCommand: fn wrapCommand(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions) !WrapResult
 metacodes-core.sandbox_exec.wrapAsShellString: fn wrapAsShellString(alloc: std.mem.Allocator, cmd: []const u8, opts: WrapOptions) !?ShellWrap
 metacodes-core.sandbox_exec.ShellWrap: struct
 metacodes-core.sandbox_exec.ShellWrap.command: []const u8
-metacodes-core.sandbox_exec.ShellWrap.profile_path: ?[]const u8
 metacodes-core.sandbox_exec.ShellWrap.allocator: std.mem.Allocator
-metacodes-core.sandbox_exec.ShellWrap.detached: bool = false
 metacodes-core.sandbox_exec.ShellWrap.deinit: fn deinit(self: *ShellWrap) void
 metacodes-core.sandbox_exec.linkedWorktreeGitDir: fn linkedWorktreeGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
+metacodes-core.sandbox_exec.repositoryGitDir: fn repositoryGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
 metacodes-core.sandbox_exec.checkoutGitDir: fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
 metacodes-core.protocol: struct
 metacodes-core.protocol.ui_backend: file

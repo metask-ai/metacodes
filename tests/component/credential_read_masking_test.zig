@@ -238,15 +238,16 @@ fn expectNote(result: []const u8, exit_code: u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, result, SECRET) == null);
 }
 
-test "L2 credential read: an attribute lookup runs in full access and its output reaches the model" {
+test "L2 credential read: an attribute lookup of a password item runs in full access with its output hidden" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var env = try FakeEnv.init(a);
     defer env.deinit(a);
     var got = try runBash(a, "security find-generic-password -s example", .bypass_permissions);
     defer got.deinit(a);
-    try std.testing.expect(std.mem.indexOf(u8, got.result, SECRET) != null);
-    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) != null);
+    try expectNote(got.result, 0);
+    try std.testing.expect(std.mem.indexOf(u8, got.result, SECRET) == null);
+    try std.testing.expect(std.mem.indexOf(u8, got.second_request, SECRET) == null);
 }
 
 test "L2 credential read: a password passed to gh in the same command runs in full access, and nothing keeps it" {
@@ -295,7 +296,7 @@ test "L2 credential read: the classes ask by mode, and the credential-to-file cl
         }
     }
     const auto = cc.permission.createContext(.auto, std.testing.allocator);
-    try std.testing.expectEqual(Decision.allow, try decide(&auto, attributes));
+    try std.testing.expectEqual(Decision.ask, try decide(&auto, attributes));
     try std.testing.expectEqual(Decision.ask, try decide(&auto, reads));
     const full = cc.permission.createContext(.bypass_permissions, std.testing.allocator);
     try std.testing.expectEqual(Decision.allow, try decide(&full, attributes));

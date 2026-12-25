@@ -651,6 +651,12 @@ pub const Writer = struct {
         self.writer_product = if (product.len > 0) product else DEFAULT_WRITER_PRODUCT;
     }
 
+    pub fn setModel(self: *Writer, model: []const u8) void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        self.model = model;
+    }
+
     pub fn openExistingWithLock(
         allocator: std.mem.Allocator,
         dir_owned: []const u8,
@@ -1636,6 +1642,7 @@ fn stageMetaFile(dir: []const u8, bytes: []const u8) !void {
     if (stops_at == .create) return error.NoSpace;
     const tfd = pfs.open(tpath, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (tfd < 0) return errnoOpenError();
+    if (comptime @import("builtin").is_test) if (testing_hooks.while_writing_meta) |hook| hook();
     errdefer pfs.unlinkPath(tpath) catch {};
 
     var write_err: ?anyerror = null;
@@ -3730,6 +3737,7 @@ const testing_hooks = struct {
     var marker_room: MarkerRoom = .record;
     var before_replace: ?*const fn (fd: pfs.Fd) error{AccessDenied}!void = null;
     var set_size: ?*const fn (fd: pfs.Fd, size: u64) error{ResizeFailed}!void = null;
+    var while_writing_meta: if (@import("builtin").is_test) ?*const fn () void else void = if (@import("builtin").is_test) null else {};
 };
 
 pub const MergeMetaError = error{ OutOfMemory, InvalidLegacyMeta, InvalidSharedMeta, MetaTooLarge };
@@ -4456,6 +4464,240 @@ test "a flush replaces meta.json while a session reader still holds it open, and
     const landed = try readMetaForTest(a, writer.dir);
     defer a.free(landed);
     try std.testing.expect(!std.mem.eql(u8, opened, landed));
+}
+
+const TitleBesideModelSwitch = struct {
+    writer: Writer,
+    dir_tmp: std.testing.TmpDir,
+    names: [2][8]u8 = .{ "model-a1".*, "model-b2".* },
+    titled: ?MetaMutationError!bool = null,
+    switched: std.atomic.Value(bool) = .init(false),
+    title_thread: ?std.Thread = null,
+    switch_thread: ?std.Thread = null,
+
+    var current: *TitleBesideModelSwitch = undefined;
+    var in_the_write: std.atomic.Value(bool) = .init(false);
+    var go_on: std.atomic.Value(bool) = .init(false);
+
+    const WAIT_MS = 30_000;
+    const STAYS_BLOCKED_MS = 200;
+    const GONE: u8 = '?';
+
+    fn init(self: *TitleBesideModelSwitch, meta: []const u8) !void {
+        const a = std.testing.allocator;
+        self.* = .{ .writer = undefined, .dir_tmp = std.testing.tmpDir(.{}) };
+        errdefer self.dir_tmp.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try self.dir_tmp.dir.realPath(std.testing.io, &root_buf)];
+        self.writer = try Writer.init(a, "/dummy/cwd", .{ .path = root }, &self.names[0], genSessionId());
+        errdefer self.writer.deinit();
+        const path = try std.fmt.allocPrint(a, "{s}/meta.json", .{self.writer.dir});
+        defer a.free(path);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = meta });
+        current = self;
+        in_the_write.store(false, .release);
+        go_on.store(false, .release);
+    }
+
+    fn deinit(self: *TitleBesideModelSwitch) void {
+        self.writer.deinit();
+        self.dir_tmp.cleanup();
+    }
+
+    fn becomes(flag: *std.atomic.Value(bool), limit_ms: i64) bool {
+        const until = util_time.nowMs() + limit_ms;
+        while (!flag.load(.acquire)) {
+            if (util_time.nowMs() >= until) return false;
+            util_time.sleepMs(5);
+        }
+        return true;
+    }
+
+    fn title(self: *TitleBesideModelSwitch) void {
+        self.titled = self.writer.writeAutoTitle("a title");
+    }
+
+    fn switchModel(self: *TitleBesideModelSwitch) void {
+        self.writer.setModel(&self.names[1]);
+        @memset(&self.names[0], GONE);
+        self.switched.store(true, .release);
+    }
+
+    fn holdTheWrite() void {
+        in_the_write.store(true, .release);
+        _ = becomes(&go_on, WAIT_MS);
+    }
+
+    fn writtenModel(self: *TitleBesideModelSwitch, arena: std.mem.Allocator) ![]const u8 {
+        const bytes = try readMetaBytes(self.writer.dir, arena);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+        try std.testing.expectEqualStrings("a title", parsed.object.get("auto_title").?.string);
+        return parsed.object.get("model").?.string;
+    }
+};
+
+test "switching the model while a title is being written waits for the write, and the next save names the new model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var beside: TitleBesideModelSwitch = undefined;
+    try beside.init("{\"format_version\":1,\"model\":\"model-a1\",\"message_count\":1,\"title_guess\":\"t\"}\n");
+    defer beside.deinit();
+    testing_hooks.while_writing_meta = TitleBesideModelSwitch.holdTheWrite;
+    defer testing_hooks.while_writing_meta = null;
+    const title_thread = try std.Thread.spawn(.{}, TitleBesideModelSwitch.title, .{&beside});
+    const writing = TitleBesideModelSwitch.becomes(&TitleBesideModelSwitch.in_the_write, TitleBesideModelSwitch.WAIT_MS);
+    const switch_thread = try std.Thread.spawn(.{}, TitleBesideModelSwitch.switchModel, .{&beside});
+    const waited = !TitleBesideModelSwitch.becomes(&beside.switched, TitleBesideModelSwitch.STAYS_BLOCKED_MS);
+    TitleBesideModelSwitch.go_on.store(true, .release);
+    title_thread.join();
+    switch_thread.join();
+    testing_hooks.while_writing_meta = null;
+    try std.testing.expect(writing);
+    try std.testing.expect(waited);
+    try std.testing.expect(try beside.titled.?);
+    try std.testing.expectEqualStrings("model-a1", try beside.writtenModel(arena_state.allocator()));
+
+    var conv = Conversation.init(std.testing.allocator);
+    defer conv.deinit();
+    try conv.appendText(.user, "after the switch");
+    try std.testing.expectEqual(FlushOutcome.written, beside.writer.flushWithOutcome(&conv));
+    try std.testing.expectEqualStrings("model-b2", try beside.writtenModel(arena_state.allocator()));
+}
+
+test "a title written into a meta.json without a model never names one that a switch has already freed" {
+    const Pausing = struct {
+        inner: std.mem.Allocator,
+        paused: bool = false,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+
+        fn switchDuringTheRead(beside: *TitleBesideModelSwitch) void {
+            beside.switch_thread = std.Thread.spawn(.{}, TitleBesideModelSwitch.switchModel, .{beside}) catch return;
+            _ = TitleBesideModelSwitch.becomes(&beside.switched, TitleBesideModelSwitch.STAYS_BLOCKED_MS);
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.paused) {
+                self.paused = true;
+                switchDuringTheRead(TitleBesideModelSwitch.current);
+            }
+            return self.inner.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var beside: TitleBesideModelSwitch = undefined;
+    try beside.init("{\"format_version\":1,\"message_count\":1,\"title_guess\":\"t\"}\n");
+    defer beside.deinit();
+    var pausing: Pausing = .{ .inner = std.testing.allocator };
+    beside.writer.allocator = pausing.allocator();
+    beside.title();
+    beside.writer.allocator = std.testing.allocator;
+    try std.testing.expect(pausing.paused);
+    const switch_thread = beside.switch_thread orelse return error.ModelNeverSwitched;
+    switch_thread.join();
+    try std.testing.expect(try beside.titled.?);
+    try std.testing.expectEqualStrings("model-a1", try beside.writtenModel(arena_state.allocator()));
+    try std.testing.expectEqualStrings("model-b2", beside.writer.model);
+}
+
+const SaveMoment = enum { appending, rewriting, writing_meta };
+
+fn expectSavedWhileAProgramRuns(moment: SaveMoment) !void {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Child = @import("platform").test_support.InheritingChild;
+    const Started = struct {
+        var child: ?Child = null;
+
+        fn start() void {
+            if (child == null) child = Child.start() catch null;
+        }
+
+        fn write(fd: pfs.Fd, bytes: []const u8) error{ NoSpace, WriteFailed }!void {
+            start();
+            if (!pfs.writeAll(fd, bytes)) return error.WriteFailed;
+        }
+
+        fn stop() void {
+            if (child) |*running| running.stop();
+            child = null;
+        }
+    };
+    var step: []const u8 = "the first save";
+    errdefer std.debug.print("a program started while {s}, failed at: {s}\n", .{ @tagName(moment), step });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = root }, "m", genSessionId());
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "turn one");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    step = "the save it is started in";
+    defer Started.stop();
+    switch (moment) {
+        .appending, .rewriting => testing_hooks.write = Started.write,
+        .writing_meta => testing_hooks.while_writing_meta = Started.start,
+    }
+    defer {
+        testing_hooks.write = null;
+        testing_hooks.while_writing_meta = null;
+    }
+    try conv.appendText(.assistant, "turn two");
+    if (moment == .rewriting) writer.rewriteOnNextFlush();
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    testing_hooks.write = null;
+    testing_hooks.while_writing_meta = null;
+    try std.testing.expect(Started.child != null);
+
+    step = "replacing the whole file afterwards";
+    try conv.appendText(.user, "turn three");
+    writer.rewriteOnNextFlush();
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    step = "adding a turn afterwards";
+    try conv.appendText(.assistant, "turn four");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+    step = "reading it back";
+    try std.testing.expect(Started.child.?.isRunning());
+    const saved = try readFileForTest(a, writer.dir, "transcript.jsonl");
+    defer a.free(saved);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, saved, "\n"));
+    for ([_][]const u8{ "turn one", "turn two", "turn three", "turn four" }) |turn| try std.testing.expect(std.mem.indexOf(u8, saved, turn) != null);
+    std.debug.print("ran on Windows: a program started while {s} does not keep the conversation from being saved\n", .{@tagName(moment)});
+}
+
+test "a program started while a turn is being added does not keep the conversation from being saved" {
+    try expectSavedWhileAProgramRuns(.appending);
+}
+
+test "a program started while the conversation is being rewritten does not keep it from being saved" {
+    try expectSavedWhileAProgramRuns(.rewriting);
+}
+
+test "a program started while meta.json is being written does not keep the conversation from being saved" {
+    try expectSavedWhileAProgramRuns(.writing_meta);
 }
 
 test "write then load roundtrip" {

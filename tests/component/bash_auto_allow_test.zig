@@ -444,8 +444,7 @@ test "L2 dangerouslyDisableSandbox: honored only where allowUnsandboxedCommands 
     }
 }
 
-test "L2 a sandbox profile that cannot be written fails the call instead of running it bare" {
-    // Seatbelt writes a profile file; bubblewrap has none to fail on.
+test "L2 the sandbox's rules are passed as an argument: a command runs confined without a temporary directory, and leaves no file in one" {
     if (cc.sandbox_exec.hostBackend() != .seatbelt) return error.SkipZigTest;
     const a = std.testing.allocator;
     const paths = @import("platform").paths;
@@ -453,29 +452,32 @@ test "L2 a sandbox profile that cannot be written fails the call instead of runn
     const dir = cc.util_fs.testing.uniqueDir(&dir_buf, "cc-zig-bash-profile-fail");
     _ = pfs.mkdir(dir.ptr, 0o755);
     defer cc.util_fs.testing.rmrfBestEffort(dir);
+    var temp_buf: [560]u8 = undefined;
+    const temp = try pathZ(&temp_buf, dir, "temp");
+    _ = pfs.mkdir(temp.ptr, 0o755);
 
-    var log_file = try harness.LogFile.create("seatbelt-profile");
-    defer log_file.deinit();
-    const previous_log = cc.util_log.setLogFileFdForTest(log_file.fd);
-    defer cc.util_log.restoreForTest(previous_log);
-
-    // The profile goes to TMPDIR: point it at a directory that does not exist
-    // for this one call, and restore it before anything else runs.
     const saved: ?[:0]u8 = if (std.c.getenv("TMPDIR")) |value| try a.dupeZ(u8, std.mem.span(value)) else null;
     defer if (saved) |value| a.free(value);
-    paths.setEnv("TMPDIR", "/nonexistent-cc-zig-sandbox-profile-dir");
     defer if (saved) |value| paths.setEnv("TMPDIR", value.ptr) else paths.unsetEnv("TMPDIR");
 
-    const sandbox = cc.sandbox_config.SandboxSettings{ .enabled = true };
+    const guarded = [_][]const u8{dir};
+    const sandbox = cc.sandbox_config.SandboxSettings{ .enabled = true, .deny_write = &guarded };
     var ctx = cc.tool_context.ToolContext.simple(a);
     ctx.sandbox = &sandbox;
     ctx.cwd_abs = dir;
-    var command_buf: [1024]u8 = undefined;
-    var args_buf: [1200]u8 = undefined;
-    const args = try bashArgs(&args_buf, try std.fmt.bufPrint(&command_buf, "touch {s}/ran", .{dir}));
-    try std.testing.expectError(error.SandboxUnavailable, cc.tools.dispatch(&ctx, "Bash", args));
-    var ran_buf: [640]u8 = undefined;
-    try std.testing.expect(!pfs.exists((try pathZ(&ran_buf, dir, "ran")).ptr));
-    var log_buf: [8192]u8 = undefined;
-    try std.testing.expect(contains(try log_file.readAll(&log_buf), "open Seatbelt temporary profile failed errno=NOENT(2)"));
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    ctx.allocator = arena_state.allocator();
+    for ([_][*:0]const u8{ "/nonexistent-cc-zig-sandbox-profile-dir", temp.ptr }) |temporary| {
+        paths.setEnv("TMPDIR", temporary);
+        var command_buf: [1024]u8 = undefined;
+        var args_buf: [1200]u8 = undefined;
+        const args = try bashArgs(&args_buf, try std.fmt.bufPrint(&command_buf, "touch {s}/ran; echo confined; ls {s}", .{ dir, temp }));
+        var outcome = try cc.tools.dispatch(&ctx, "Bash", args);
+        const result = (try outcome.ok.takeModelBytes(arena_state.allocator())).bytes;
+        try std.testing.expect(contains(result, "confined"));
+        try std.testing.expect(!contains(result, ".sb"));
+        var ran_buf: [640]u8 = undefined;
+        try std.testing.expect(!pfs.exists((try pathZ(&ran_buf, dir, "ran")).ptr));
+    }
 }

@@ -1,5 +1,5 @@
 //! Native filesystem executor. The agent stays outside the OS sandbox; each
-//! open (and Write's mkdir -p) runs in a tiny confined process. SCM_RIGHTS
+//! open (and Write's mkdir -p) and each ApplyPatch removal runs in a tiny confined process. SCM_RIGHTS
 //! transfers that exact open file description back for existing fd-based
 //! read_state, exact recovery, mutation observations, and rendering.
 const std = @import("std");
@@ -9,6 +9,7 @@ const pfs = platform.fs;
 const log = @import("metacodes-base").util.log;
 const exec = @import("metacodes-guard").sandbox.exec;
 const protocol = @import("metacodes-guard").sandbox.filesystem_helper;
+const WriteScope = @import("metacodes-guard").sandbox.config.WriteScope;
 const rule_spec = @import("metacodes-guard").permission.rule_spec;
 const decision = @import("metacodes-guard").permission.decision;
 const settings_mod = @import("metacodes-guard").permission.settings;
@@ -28,19 +29,33 @@ pub fn enabled(ctx: *const ToolContext) bool {
 /// Filesystem tools have no excluded-command or unsandboxed escape hatch.
 /// An explicitly enabled sandbox must produce a wrapper on every platform.
 pub fn wrap(ctx: *const ToolContext, command: []const u8) !exec.WrappedCommand {
+    return wrapWithin(ctx, command, .workspace);
+}
+
+fn wrapWithin(ctx: *const ToolContext, command: []const u8, scope: WriteScope) !exec.WrappedCommand {
     var strict = (ctx.sandbox orelse return error.SandboxUnavailable).*;
     strict.fail_if_unavailable = true;
     strict.excluded_commands = &.{};
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
-    return switch (try exec.wrapCommand(ctx.allocator, command, .{
+    const result = exec.wrapCommand(ctx.allocator, command, .{
         .cwd = cwd,
         .home = ctx.home_dir,
         .sandbox = &strict,
         .additional_dirs = ctx.additional_dirs,
-    })) {
+        .write_scope = scope,
+    }) catch |err| {
+        var why_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer why_arena.deinit();
+        if (exec.describeFailure(why_arena.allocator(), &strict, err)) |why| common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{why});
+        return err;
+    };
+    return switch (result) {
         .wrapped => |wrapped| wrapped,
-        .unavailable, .passthrough => error.SandboxUnavailable,
+        .unavailable, .passthrough => {
+            common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{exec.refusalReason()});
+            return error.SandboxUnavailable;
+        },
     };
 }
 
@@ -48,6 +63,10 @@ pub fn wrap(ctx: *const ToolContext, command: []const u8) !exec.WrappedCommand {
 /// interface. Every argument is quoted independently, including executable
 /// paths; request paths and flags travel over IPC, never in shell source.
 pub fn wrapArgv(ctx: *const ToolContext, argv: []const ?[*:0]const u8) !?SearchCommand {
+    return wrapArgvWithin(ctx, argv, .workspace);
+}
+
+pub fn wrapArgvWithin(ctx: *const ToolContext, argv: []const ?[*:0]const u8, scope: WriteScope) !?SearchCommand {
     if (!enabled(ctx)) return null;
     var command: std.ArrayList(u8) = .empty;
     defer command.deinit(ctx.allocator);
@@ -69,7 +88,7 @@ pub fn wrapArgv(ctx: *const ToolContext, argv: []const ?[*:0]const u8) !?SearchC
         try command.append(ctx.allocator, ' ');
         try command.appendSlice(ctx.allocator, quoted);
     }
-    var wrapped = try wrap(ctx, command.items);
+    var wrapped = try wrapWithin(ctx, command.items, scope);
     errdefer wrapped.deinit();
     const result = try ctx.allocator.alloc(?[*:0]const u8, wrapped.argv.len + 1);
     @memset(result, null);
@@ -79,6 +98,37 @@ pub fn wrapArgv(ctx: *const ToolContext, argv: []const ?[*:0]const u8) !?SearchC
     }
     for (wrapped.argv, 0..) |arg, i| result[i] = (try ctx.allocator.dupeZ(u8, arg)).ptr;
     return .{ .wrapped = wrapped, .argv = result, .allocator = ctx.allocator };
+}
+
+pub fn repositoryPrograms(ctx: *const ToolContext) error{OutOfMemory}!@import("metacodes-base").util.controller_git.RepositoryPrograms {
+    if (!enabled(ctx)) return .configured;
+    try exec.noteWritable(ctx.sandbox.?, ctx.cwd_abs, ctx.home_dir, ctx.additional_dirs);
+    return .disabled;
+}
+
+pub fn wrapGit(ctx: *const ToolContext, repo: []const u8, writable: []const []const u8, argv: []const ?[*:0]const u8) !?SearchCommand {
+    if (!enabled(ctx)) return null;
+    const allocator = ctx.allocator;
+    const git_dir = exec.repositoryGitDir(allocator, repo);
+    defer if (git_dir) |dir| allocator.free(dir);
+    const own: []const []const u8 = if (git_dir) |*dir| dir[0..1] else &.{};
+    const dirs = try std.mem.concat(allocator, []const u8, &.{ ctx.additional_dirs, writable, own });
+    defer allocator.free(dirs);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var settings = ctx.sandbox.?.*;
+    const hidden = try arena.alloc([]const u8, settings.deny_read.len);
+    for (hidden, settings.deny_read) |*slot, path| {
+        const from_home = std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/");
+        slot.* = if (from_home or std.fs.path.isAbsolute(path) or ctx.cwd_abs.len == 0) path else try std.fs.path.resolve(arena, &.{ ctx.cwd_abs, path });
+    }
+    settings.deny_read = hidden;
+    var scoped = ctx.*;
+    scoped.sandbox = &settings;
+    scoped.cwd_abs = repo;
+    scoped.additional_dirs = dirs;
+    return wrapArgv(&scoped, argv);
 }
 
 pub const SearchCommand = struct {
@@ -148,10 +198,238 @@ pub fn openForWrite(
             return error.MkdirFailed;
         }
     }
-    return pfs.openWithoutLinks(physical, flags, mode) catch |err| switch (err) {
+    const fd = pfs.openWithoutLinks(physical, pfs.nonBlocking(flags), mode) catch |err| switch (err) {
         error.PathChanged => return refuse(ctx, "writing '{s}' refused: a directory or link on its path changed while it was being opened.", path),
-        error.OpenFailed => return error.OpenFailed,
+        error.OpenFailed => {
+            const failed = pfs.lastErrno();
+            defer if (pfs.errnoTag(failed)) |tag| pfs.setErrno(tag);
+            const physical_z = try allocator.dupeZ(u8, physical);
+            defer allocator.free(physical_z);
+            if (pfs.specialFileAt(physical_z.ptr)) |kind| return refuseSpecial(ctx, path, kind);
+            return error.OpenFailed;
+        },
     };
+    return switch (pfs.settleOpened(fd)) {
+        .file => |file| file,
+        .special => |kind| refuseSpecial(ctx, path, kind),
+    };
+}
+
+pub fn openRead(ctx: *const ToolContext, path: []const u8) anyerror!pfs.Fd {
+    if (enabled(ctx)) return open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false);
+    const absolute = try absolutePath(ctx, ctx.allocator, path);
+    defer ctx.allocator.free(absolute);
+    return switch (try pfs.openForReading(absolute)) {
+        .file => |fd| fd,
+        .special => |kind| refuseSpecial(ctx, path, kind),
+    };
+}
+
+pub fn expectRegularOrMissing(ctx: *const ToolContext, path: []const u8) anyerror!void {
+    if (enabled(ctx)) return;
+    const absolute = try absolutePath(ctx, ctx.allocator, path);
+    defer ctx.allocator.free(absolute);
+    const absolute_z = try ctx.allocator.dupeZ(u8, absolute);
+    defer ctx.allocator.free(absolute_z);
+    if (pfs.specialFileAt(absolute_z.ptr)) |kind| return refuseSpecial(ctx, path, kind);
+}
+
+pub fn refuseSpecial(ctx: *const ToolContext, path: []const u8, kind: pfs.SpecialFile) error{NotRegularFile} {
+    if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(
+        ctx.allocator,
+        "'{s}' is a {s}, not a regular file. File tools only read and write regular files; opening this one could wait forever or never reach an end.",
+        .{ path, kind.label() },
+    ) catch null;
+    return error.NotRegularFile;
+}
+
+pub fn openForReplace(
+    ctx: *const ToolContext,
+    tool_name: []const u8,
+    path: []const u8,
+    flags: pfs.O,
+    mode: c_uint,
+    mkdir_parents: bool,
+) anyerror!pfs.Fd {
+    var read_write = flags;
+    read_write.ACCMODE = .RDWR;
+    read_write.TRUNC = false;
+    return openForWrite(ctx, tool_name, path, read_write, mode, mkdir_parents) catch |err| {
+        if (err != error.OpenFailed and err != error.SandboxAccessDenied) return err;
+        const mode_bits_may_refuse = pfs.lastErrnoIs(.ACCES) or (!enabled(ctx) and pfs.lastErrnoIs(.PERM));
+        if (!mode_bits_may_refuse) return err;
+        var write_only = read_write;
+        write_only.ACCMODE = .WRONLY;
+        return openForWrite(ctx, tool_name, path, write_only, mode, mkdir_parents);
+    };
+}
+
+pub const WritePhase = enum { extend, overwrite, restore };
+
+pub var write_faults_for_test: std.EnumSet(WritePhase) = .initEmpty();
+pub var sync_failures_for_test: u8 = 0;
+pub var sync_errno_for_test: std.c.E = .NOSPC;
+
+pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, content: []const u8) error{ OutOfMemory, WriteError }!void {
+    const info = pfs.fileInfo(fd) catch return error.WriteError;
+    const old_len = std.math.cast(usize, info.size) orelse return error.WriteError;
+    const kept = @min(old_len, content.len);
+    const original = try readFront(ctx.allocator, fd, kept);
+    defer if (original) |bytes| ctx.allocator.free(bytes);
+
+    if (content.len > old_len) {
+        var appended: usize = 0;
+        writeAt(fd, old_len, content[old_len..], .extend, &appended) catch {
+            const errno_raw = pfs.lastErrno();
+            if (pfs.setSize(fd, old_len)) |_| {
+                setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed; the file was left as it was.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            } else |_| {
+                setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed, but the file could not be cut back to its old length, so it may end with part of the new content.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            }
+            return error.WriteError;
+        };
+    }
+    var overwritten: usize = 0;
+    writeAt(fd, 0, content[0..kept], .overwrite, &overwritten) catch return restoreOriginal(ctx, path, fd, original, overwritten, old_len, pfs.lastErrno());
+    if (old_len > 0) flush(fd) catch return restoreOriginal(ctx, path, fd, original, kept, old_len, pfs.lastErrno());
+    if (content.len < old_len) {
+        pfs.setSize(fd, content.len) catch return restoreOriginal(ctx, path, fd, original, kept, old_len, pfs.lastErrno());
+        flush(fd) catch {
+            const errno_raw = pfs.lastErrno();
+            setWriteDetail(ctx, "writing '{s}': the new content was stored, but cutting the file to its new length could not be confirmed (errno {d}, {s}), so it may still end with part of its old content.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            return error.WriteError;
+        };
+    }
+}
+
+fn flush(fd: pfs.Fd) error{WriteError}!void {
+    const errno_raw = syncErrno(fd) orelse return;
+    const tag = pfs.errnoTag(errno_raw) orelse return;
+    if (tag != .NOSPC and tag != .IO and tag != dquot) return;
+    pfs.setErrno(tag);
+    return error.WriteError;
+}
+
+const dquot: std.c.E = if (@hasField(std.c.E, "DQUOT")) .DQUOT else .NOSPC;
+
+fn syncErrno(fd: pfs.Fd) ?c_int {
+    if (builtin.is_test and sync_failures_for_test != 0) {
+        const fail = sync_failures_for_test & 1 != 0;
+        sync_failures_for_test >>= 1;
+        if (fail) return @intFromEnum(sync_errno_for_test);
+    }
+    if (comptime builtin.os.tag == .windows) return null;
+    while (std.c.fsync(fd) != 0) {
+        if (!pfs.lastErrnoIs(.INTR)) return pfs.lastErrno();
+    }
+    return null;
+}
+
+fn readFront(allocator: std.mem.Allocator, fd: pfs.Fd, len: usize) error{OutOfMemory}!?[]u8 {
+    const bytes = try allocator.alloc(u8, len);
+    if (readExact(fd, bytes)) return bytes;
+    allocator.free(bytes);
+    return null;
+}
+
+fn readExact(fd: pfs.Fd, buf: []u8) bool {
+    if (pfs.lseek(fd, 0, .set) != 0) return false;
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        const n = pfs.read(fd, buf[filled..]);
+        if (n < 0 and builtin.os.tag != .windows and pfs.lastErrnoIs(.INTR)) continue;
+        if (n <= 0) return false;
+        filled += @intCast(n);
+    }
+    return true;
+}
+
+fn writeAt(fd: pfs.Fd, offset: usize, bytes: []const u8, phase: WritePhase, written: *usize) error{WriteError}!void {
+    if (pfs.lseek(fd, @intCast(offset), .set) != @as(i64, @intCast(offset))) return error.WriteError;
+    const limit = if (builtin.is_test and write_faults_for_test.contains(phase)) bytes.len / 2 else bytes.len;
+    while (written.* < limit) {
+        const n = pfs.write(fd, bytes[written.*..limit]);
+        if (n < 0 and builtin.os.tag != .windows and pfs.lastErrnoIs(.INTR)) continue;
+        if (n <= 0) return error.WriteError;
+        written.* += @intCast(n);
+    }
+    if (limit < bytes.len) {
+        pfs.setErrno(.NOSPC);
+        return error.WriteError;
+    }
+}
+
+fn restoreOriginal(
+    ctx: *const ToolContext,
+    path: []const u8,
+    fd: pfs.Fd,
+    original: ?[]const u8,
+    changed: usize,
+    old_len: usize,
+    errno_raw: c_int,
+) error{ OutOfMemory, WriteError } {
+    const errno_name = pfs.errnoName(errno_raw);
+    const bytes = original orelse {
+        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be read back, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
+        return error.WriteError;
+    };
+    var restored: usize = 0;
+    if (writeAt(fd, 0, bytes[0..changed], .restore, &restored)) |_| {
+        if (pfs.setSize(fd, old_len)) |_| {
+            if (flush(fd)) |_| {
+                setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}); its original content was written back, so the file is unchanged.", .{ path, errno_raw, errno_name });
+                return error.WriteError;
+            } else |_| {}
+        } else |_| {}
+    } else |_| {}
+    const backup = try saveOriginal(ctx, path, fd, bytes, old_len);
+    defer if (backup) |saved| ctx.allocator.free(saved);
+    if (backup) |saved| {
+        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be written back, so the file may hold part of the new content. The original content was saved to '{s}'.", .{ path, errno_raw, errno_name, saved });
+    } else {
+        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could neither be written back nor saved to the session directory, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
+    }
+    return error.WriteError;
+}
+
+fn saveOriginal(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, front: []const u8, old_len: usize) error{OutOfMemory}!?[:0]u8 {
+    if (ctx.artifact_root.len == 0) return null;
+    const stamp: u64 = @truncate(@as(u128, @intCast(@import("metacodes-base").util.time.nowWallNs())));
+    const backup = try std.fmt.allocPrintSentinel(ctx.allocator, "{s}/write-recovery/{x}-{s}", .{ ctx.artifact_root, stamp, std.fs.path.basename(path) }, 0);
+    if (writeBackup(backup, fd, front, old_len)) return backup;
+    ctx.allocator.free(backup);
+    return null;
+}
+
+fn writeBackup(backup: [:0]const u8, fd: pfs.Fd, front: []const u8, old_len: usize) bool {
+    @import("metacodes-base").util.fs.mkdirParentsOf(backup) catch return false;
+    const out = pfs.openZ(backup, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600) catch return false;
+    const complete = copyOriginal(out, fd, front, old_len);
+    _ = pfs.close(out);
+    if (!complete) pfs.unlinkPath(backup.ptr) catch {};
+    return complete;
+}
+
+fn copyOriginal(out: pfs.Fd, fd: pfs.Fd, front: []const u8, old_len: usize) bool {
+    if (!pfs.writeAll(out, front)) return false;
+    if (old_len == front.len) return true;
+    if (pfs.lseek(fd, @intCast(front.len), .set) != @as(i64, @intCast(front.len))) return false;
+    var remaining = old_len - front.len;
+    var chunk: [64 * 1024]u8 = undefined;
+    while (remaining > 0) {
+        const n = pfs.read(fd, chunk[0..@min(chunk.len, remaining)]);
+        if (n <= 0) return false;
+        const got: usize = @intCast(n);
+        if (!pfs.writeAll(out, chunk[0..got])) return false;
+        remaining -= got;
+    }
+    return true;
+}
+
+fn setWriteDetail(ctx: *const ToolContext, comptime fmt: []const u8, args: anytype) void {
+    const slot = ctx.error_detail orelse return;
+    if (slot.*) |previous| ctx.allocator.free(previous);
+    slot.* = std.fmt.allocPrint(ctx.allocator, fmt, args) catch null;
 }
 
 pub const OpenedFile = struct {
@@ -192,10 +470,13 @@ pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: OpenedFil
     defer allocator.free(physical);
     const physical_z = try allocator.dupeZ(u8, physical);
     defer allocator.free(physical_z);
-    const fd = pfs.openZ(physical_z, .{ .ACCMODE = .RDONLY }, 0) catch {
+    const fd = switch (pfs.openForReading(physical_z) catch {
         if (pfs.lastErrnoIs(.NOENT)) return refuse(ctx, "editing '{s}' refused: the file it read is no longer at that path.", path);
         if (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM)) return expectSamePhysical(ctx, path, read.physical, physical);
         return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+    }) {
+        .file => |file| file,
+        .special => |kind| return refuseSpecial(ctx, path, kind),
     };
     defer _ = pfs.close(fd);
     if (read.identity) |read_identity| if (fileIdentity(fd)) |target| {
@@ -300,9 +581,184 @@ pub fn deleteBound(ctx: *const ToolContext, path: []const u8) anyerror!void {
     defer if (now) |physical| allocator.free(physical);
     try expectBound(ctx, path, absolute, false, now);
     const physical = now orelse return refuse(ctx, "deleting '{s}' refused: the file system reports no path for its directory.", path);
+    if (enabled(ctx)) {
+        _ = try request(ctx, physical, .unlink);
+        return;
+    }
     const z = try allocator.dupeZ(u8, physical);
     defer allocator.free(z);
     try pfs.unlinkPath(z.ptr);
+}
+
+pub const MoveRelation = enum { distinct, same_entry, rename, link_to_source, other_name };
+
+pub const Known = struct {
+    arena: std.mem.Allocator,
+    paths: std.StringHashMapUnmanaged(Standing) = .empty,
+
+    const Standing = union(enum) {
+        missing,
+        unreadable,
+        file: File,
+    };
+    const File = struct { identity: ?pfs.FileIdentity, physical: ?[]const u8, links: u64 };
+
+    fn standing(self: *Known, ctx: *const ToolContext, path: []const u8) anyerror!Standing {
+        const absolute = try absolutePath(ctx, self.arena, path);
+        if (self.paths.get(absolute)) |found| return found;
+        const found = try self.lookUp(ctx, path, absolute);
+        try self.paths.put(self.arena, absolute, found);
+        return found;
+    }
+
+    fn lookUp(self: *Known, ctx: *const ToolContext, path: []const u8, absolute: []const u8) anyerror!Standing {
+        const fd = if (enabled(ctx)) open(ctx, absolute, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| switch (err) {
+            error.FileNotFound => return .missing,
+            error.SandboxAccessDenied => return .unreadable,
+            else => return err,
+        } else switch (pfs.openForReading(absolute) catch return .missing) {
+            .file => |fd| fd,
+            .special => |kind| return refuseSpecial(ctx, path, kind),
+        };
+        defer pfs.close(fd);
+        return .{ .file = .{
+            .identity = fileIdentity(fd),
+            .physical = try fdPhysical(self.arena, fd),
+            .links = if (pfs.fileInfo(fd)) |info| info.link_count else |_| 1,
+        } };
+    }
+};
+
+pub fn moveRelation(ctx: *const ToolContext, known: *Known, from: []const u8, to: []const u8) anyerror!MoveRelation {
+    const allocator = ctx.allocator;
+    const abs_from = try absolutePath(ctx, allocator, from);
+    defer allocator.free(abs_from);
+    const abs_to = try absolutePath(ctx, allocator, to);
+    defer allocator.free(abs_to);
+    if (std.mem.eql(u8, abs_from, abs_to)) return .same_entry;
+    const source = switch (try known.standing(ctx, from)) {
+        .file => |file| file,
+        .missing => return .distinct,
+        .unreadable => return error.SandboxAccessDenied,
+    };
+    const target = switch (try known.standing(ctx, to)) {
+        .file => |file| file,
+        .missing => return .distinct,
+        .unreadable => return error.SandboxAccessDenied,
+    };
+    if (!sameFile(source, target)) return .distinct;
+
+    const to_z = try allocator.dupeZ(u8, abs_to);
+    defer allocator.free(to_z);
+    if (pfs.isSymlink(to_z.ptr)) return .link_to_source;
+    const from_z = try allocator.dupeZ(u8, abs_from);
+    defer allocator.free(from_z);
+    if (pfs.isSymlink(from_z.ptr)) return .other_name;
+
+    const links = source.links;
+    const from_entry = try resolvePhysical(allocator, abs_from, false);
+    defer if (from_entry) |entry| allocator.free(entry);
+    const to_entry = try resolvePhysical(allocator, abs_to, false);
+    defer if (to_entry) |entry| allocator.free(entry);
+    const a = from_entry orelse return if (links <= 1) .rename else .other_name;
+    const b = to_entry orelse return if (links <= 1) .rename else .other_name;
+    if (std.mem.eql(u8, a, b)) return .same_entry;
+    if (links <= 1) return if (std.mem.eql(u8, std.fs.path.basename(a), std.fs.path.basename(b))) .same_entry else .rename;
+    if (std.ascii.eqlIgnoreCase(a, b)) return .rename;
+    return .other_name;
+}
+
+pub fn sameTarget(ctx: *const ToolContext, known: *Known, a: []const u8, b: []const u8) anyerror!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const relation = moveRelation(ctx, known, a, b) catch |err| if (err == error.SandboxAccessDenied) .distinct else return err;
+    if (relation != .distinct) return true;
+    const allocator = ctx.allocator;
+    const abs_a = try absolutePath(ctx, allocator, a);
+    defer allocator.free(abs_a);
+    const abs_b = try absolutePath(ctx, allocator, b);
+    defer allocator.free(abs_b);
+    const entry_a = try resolvePhysical(allocator, abs_a, false);
+    defer if (entry_a) |entry| allocator.free(entry);
+    const entry_b = try resolvePhysical(allocator, abs_b, false);
+    defer if (entry_b) |entry| allocator.free(entry);
+    if (!std.ascii.eqlIgnoreCase(entry_a orelse abs_a, entry_b orelse abs_b)) return false;
+    const a_z = try allocator.dupeZ(u8, abs_a);
+    defer allocator.free(a_z);
+    const b_z = try allocator.dupeZ(u8, abs_b);
+    defer allocator.free(b_z);
+    return !(pfs.exists(a_z.ptr) and pfs.exists(b_z.ptr));
+}
+
+fn sameFile(a: Known.File, b: Known.File) bool {
+    if (a.identity) |left| if (b.identity) |right| {
+        return left.volume == right.volume and std.mem.eql(u8, &left.id, &right.id);
+    };
+    return std.mem.eql(u8, a.physical orelse return false, b.physical orelse return false);
+}
+
+pub fn permissionBits(ctx: *const ToolContext, path: []const u8) ?u32 {
+    if (comptime builtin.os.tag == .windows) return null;
+    if (enabled(ctx)) {
+        const fd = open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch return null;
+        defer pfs.close(fd);
+        const info = pfs.fileInfo(fd) catch return null;
+        return info.mode & 0o7777;
+    }
+    const absolute = absolutePath(ctx, ctx.allocator, path) catch return null;
+    defer ctx.allocator.free(absolute);
+    const absolute_z = ctx.allocator.dupeZ(u8, absolute) catch return null;
+    defer ctx.allocator.free(absolute_z);
+    const bits = pfs.statMode(absolute_z.ptr, true) orelse return null;
+    return bits & 0o7777;
+}
+
+pub var direct_rename_fails_for_test = false;
+pub var second_rename_fails_for_test = false;
+
+pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    const allocator = ctx.allocator;
+    const abs_from = try absolutePath(ctx, allocator, from);
+    defer allocator.free(abs_from);
+    const abs_to = try absolutePath(ctx, allocator, to);
+    defer allocator.free(abs_to);
+    const from_entry = try resolvePhysical(allocator, abs_from, false);
+    defer if (from_entry) |entry| allocator.free(entry);
+    try expectBound(ctx, from, abs_from, false, from_entry);
+    const to_target = try resolvePhysical(allocator, abs_to, true);
+    defer if (to_target) |target| allocator.free(target);
+    try expectBound(ctx, to, abs_to, true, to_target);
+    const to_entry = try resolvePhysical(allocator, abs_to, false);
+    defer if (to_entry) |entry| allocator.free(entry);
+    const old_z = try allocator.dupeZ(u8, from_entry orelse return refuse(ctx, "renaming '{s}' refused: the file system reports no path for its directory.", from));
+    defer allocator.free(old_z);
+    const new_z = try allocator.dupeZ(u8, to_entry orelse return refuse(ctx, "renaming to '{s}' refused: the file system reports no path for its directory.", to));
+    defer allocator.free(new_z);
+
+    if (!(builtin.is_test and direct_rename_fails_for_test) and try renameEntry(ctx, old_z, new_z, .replacing)) return;
+
+    var random: [8]u8 = undefined;
+    if (!platform.rng.randomBytes(&random)) return error.WriteError;
+    const parent = std.fs.path.dirname(old_z) orelse return error.WriteError;
+    const step_z = try std.fmt.allocPrintSentinel(allocator, "{s}{c}.{s}.metacodes-rename-{x}", .{ parent, std.fs.path.sep, std.fs.path.basename(old_z), random[0..] }, 0);
+    defer allocator.free(step_z);
+    if (!try renameEntry(ctx, old_z, step_z, .fresh)) return error.WriteError;
+    if (!(builtin.is_test and second_rename_fails_for_test) and try renameEntry(ctx, step_z, new_z, .fresh)) return;
+    if (!try renameEntry(ctx, step_z, old_z, .fresh)) {
+        if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(allocator, "renaming '{s}' to '{s}' failed half way; the file is now at '{s}'.", .{ from, to, step_z }) catch null;
+    }
+    return error.WriteError;
+}
+
+fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: enum { replacing, fresh }) error{OutOfMemory}!bool {
+    if (enabled(ctx)) {
+        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing } }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else false;
+        return true;
+    }
+    return switch (how) {
+        .replacing => pfs.renameReplace(from.ptr, to.ptr) == 0,
+        .fresh => pfs.renameFresh(from.ptr, to.ptr),
+    };
 }
 
 pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
@@ -381,7 +837,17 @@ pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uin
         if (mkdir_parents) try @import("metacodes-base").util.fs.mkdirParentsOf(absolute);
         return pfs.openZ(absolute, flags, mode);
     }
+    const fd = try request(ctx, path, .{ .open = .{ .flags = flags, .mode = mode, .mkdir_parents = mkdir_parents } });
+    return fd orelse error.SandboxHelperProtocol;
+}
+
+pub var helper_for_test: ?*const fn (path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd = null;
+
+fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd {
     if (comptime !protocol.supported) return error.SandboxUnavailable;
+    if (builtin.is_test) if (helper_for_test) |answer| return answer(path, operation);
+    var refused_with: c_int = 0;
+    defer if (refused_with != 0) if (pfs.errnoTag(refused_with)) |tag| pfs.setErrno(tag);
     const allocator = ctx.allocator;
     const helper = try helperPath(allocator);
     defer allocator.free(helper);
@@ -479,13 +945,16 @@ pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uin
         var status: c_int = 0;
         while (std.c.waitpid(pid, &status, 0) < 0 and pfs.lastErrnoIs(.INTR)) {}
     }
-    try protocol.sendRequest(pair[0], .{ .path = absolute, .flags = flags, .mode = mode, .mkdir_parents = mkdir_parents });
+    try protocol.sendRequest(pair[0], .{ .path = absolute, .operation = operation });
     // Darwin has no MSG_CMSG_CLOEXEC. Serialize receive+fcntl against every
     // production fork so an authorized descriptor cannot leak to another tool.
     try protocol.wait(pair[0], std.c.POLL.IN);
     platform.process.forkSerialLock();
     defer platform.process.forkSerialUnlock();
-    return protocol.receiveResponse(pair[0]);
+    return protocol.receiveResponse(pair[0], operation) catch |err| {
+        refused_with = pfs.lastErrno();
+        return err;
+    };
 }
 
 // Darwin has no closefrom. POSIX_SPAWN_CLOEXEC_DEFAULT closes unmentioned
@@ -1098,6 +1567,31 @@ test "L2 native filesystem sandbox: missing or relative host helper fails closed
     try std.testing.expect(!pfs.exists(pz));
 }
 
+test "L2 native filesystem sandbox: a file is renamed only where the sandbox may write" {
+    if (comptime !protocol.supported) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true, .deny_write = &.{fixture.outside} };
+    const ctx = fixture.context(&sb);
+    var paths: [4][]u8 = undefined;
+    for (&paths, [_][]const u8{ "workspace/from.txt", "workspace/to.txt", "outside/from.txt", "outside/to.txt" }) |*slot, rel| slot.* = try fixture.path(rel);
+    defer for (paths) |path| allocator.free(path);
+    try TestFixture.write(paths[0], "inside\n");
+    try TestFixture.write(paths[2], "outside\n");
+    try renameBound(&ctx, paths[0], paths[1]);
+    try TestFixture.expectBytes(paths[1], "inside\n");
+    for ([_][2][]const u8{ .{ paths[2], paths[3] }, .{ paths[1], paths[3] }, .{ paths[2], paths[0] } }) |pair|
+        try std.testing.expectError(error.WriteError, renameBound(&ctx, pair[0], pair[1]));
+    try TestFixture.expectBytes(paths[1], "inside\n");
+    try TestFixture.expectBytes(paths[2], "outside\n");
+    for ([_][]const u8{ paths[0], paths[3] }) |path| {
+        const z = try allocator.dupeZ(u8, path);
+        defer allocator.free(z);
+        try std.testing.expect(!pfs.exists(z.ptr));
+    }
+}
+
 test "native filesystem sandbox: unsupported hosts refuse explicit sandbox settings" {
     if (comptime protocol.supported) return error.SkipZigTest;
     const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true, .fail_if_unavailable = false };
@@ -1355,4 +1849,21 @@ test "Edit refuses when the file it read is gone but not when it can no longer r
     } else |_| {}
     try expectSameFile(&fixture.ctx, "write.txt", writable);
     try fixture.expectRefused("read.txt", writable, "is no longer at that path");
+}
+
+test "openForWrite on a FIFO returns an error at once instead of waiting for a reader" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .error_detail = &detail };
+    try std.testing.expectError(error.NotRegularFile, openForWrite(&ctx, "Write", fifo, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
 }

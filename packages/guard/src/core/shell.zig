@@ -34,8 +34,8 @@ pub const Shell = struct {
 
 // Windows 系统自带 shell 固定路径。powershell.exe(Windows PowerShell 5.1)Win10+ 必有;
 // pwsh.exe(PowerShell 7)需单独装,有则优先(体验更好);cmd.exe 永远存在,终极兜底。
-const PWSH7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
-const WINPS = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+pub const PWSH7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+pub const WINPS = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WINCMD = "C:\\Windows\\System32\\cmd.exe";
 const GIT_BASH_INSTALLS = [_][:0]const u8{
     "C:\\Program Files\\Git\\bin\\bash.exe",
@@ -48,11 +48,22 @@ var cache_done = std.atomic.Value(bool).init(false);
 var cache_mutex: platform.sync.Mutex = .{};
 var cached: Detected = undefined;
 var git_bash_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+var pwsh_path_buf: [platform.exe_lookup.max_exe_path_bytes:0]u8 = undefined;
 
 pub const Detected = struct {
     system: Shell,
     bash_tool: Shell,
+    hooks: HookShells,
 };
+
+pub const HookShells = struct {
+    sh: ?Shell,
+    powershell: ?Shell,
+};
+
+pub fn detectHookShells() HookShells {
+    return detected().hooks;
+}
 
 pub fn detectDefault() Shell {
     return detected().system;
@@ -89,7 +100,13 @@ fn detectUncached() Detected {
             .busybox = busyboxPtr(),
         }, &git_bash_path_buf);
     }
-    return selectPosix(.{ .exists = fileExists, .busybox = busyboxPtr() });
+    return selectPosix(.{ .exists = fileExists, .busybox = busyboxPtr(), .pwsh = pwshOnPath() });
+}
+
+fn pwshOnPath() ?[*:0]const u8 {
+    const found = platform.exe_lookup.lookup("pwsh", pwsh_path_buf[0..pwsh_path_buf.len]) orelse return null;
+    pwsh_path_buf[found.len] = 0;
+    return pwsh_path_buf[0..found.len :0].ptr;
 }
 
 fn busyboxPtr() ?[*:0]const u8 {
@@ -99,6 +116,7 @@ fn busyboxPtr() ?[*:0]const u8 {
 pub const PosixInstall = struct {
     exists: *const fn ([:0]const u8) bool,
     busybox: ?[*:0]const u8,
+    pwsh: ?[*:0]const u8 = null,
 };
 
 pub fn selectPosix(install: PosixInstall) Detected {
@@ -109,7 +127,8 @@ pub fn selectPosix(install: PosixInstall) Detected {
         .{ .kind = .busybox, .path = path }
     else
         sh;
-    return .{ .system = shell, .bash_tool = shell };
+    const powershell: ?Shell = if (install.pwsh) |path| .{ .kind = .powershell, .path = path } else null;
+    return .{ .system = shell, .bash_tool = shell, .hooks = .{ .sh = shell, .powershell = powershell } };
 }
 
 pub const WindowsInstall = struct {
@@ -120,19 +139,20 @@ pub const WindowsInstall = struct {
 };
 
 pub fn selectWindows(install: WindowsInstall, path_buf: []u8) Detected {
-    const system: Shell = if (install.exists(PWSH7))
+    const powershell: ?Shell = if (install.exists(PWSH7))
         .{ .kind = .powershell, .path = PWSH7 }
     else if (install.exists(WINPS))
         .{ .kind = .powershell, .path = WINPS }
     else
-        .{ .kind = .cmd, .path = WINCMD };
-    const bash_tool: Shell = if (gitBashPath(install, path_buf)) |path|
+        null;
+    const system: Shell = powershell orelse .{ .kind = .cmd, .path = WINCMD };
+    const hook_sh: ?Shell = if (gitBashPath(install, path_buf)) |path|
         .{ .kind = .bash, .path = path.ptr }
     else if (install.busybox) |path|
         .{ .kind = .busybox, .path = path }
     else
-        system;
-    return .{ .system = system, .bash_tool = bash_tool };
+        null;
+    return .{ .system = system, .bash_tool = hook_sh orelse system, .hooks = .{ .sh = hook_sh, .powershell = powershell } };
 }
 
 fn gitBashPath(install: WindowsInstall, path_buf: []u8) ?[:0]const u8 {
@@ -453,4 +473,31 @@ test "bashToolEnvironment: inherits unchanged without a bundled tools directory"
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expect(try bashToolEnvironment(arena_state.allocator()) == null);
+}
+
+test "selectWindows: hooks take Git Bash, then the bundled BusyBox, and keep PowerShell apart; cmd is never a hook shell" {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const busybox = "C:\\metacodes\\bin\\busybox.exe";
+    const everything = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{ GIT_BASH_INSTALLS[0], PWSH7, WINPS }), .busybox = busybox }, &buf);
+    try testing.expectEqual(ShellType.bash, everything.hooks.sh.?.kind);
+    try testing.expectEqualStrings(PWSH7, std.mem.span(everything.hooks.powershell.?.path));
+    const bundled = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{WINPS}), .busybox = busybox }, &buf);
+    try testing.expectEqual(ShellType.busybox, bundled.hooks.sh.?.kind);
+    try testing.expectEqualStrings(WINPS, std.mem.span(bundled.hooks.powershell.?.path));
+    const powershell_only = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{PWSH7}) }, &buf);
+    try testing.expect(powershell_only.hooks.sh == null);
+    try testing.expectEqual(ShellType.powershell, powershell_only.hooks.powershell.?.kind);
+    const bare = selectWindows(.{ .git_bash_env = null, .git_exe = null, .exists = installedOnly(&.{}) }, &buf);
+    try testing.expect(bare.hooks.sh == null);
+    try testing.expect(bare.hooks.powershell == null);
+    try testing.expectEqual(ShellType.cmd, bare.system.kind);
+}
+
+test "selectPosix: hooks run in the sh the Bash tool uses; PowerShell is pwsh from PATH or nothing" {
+    const with_pwsh = selectPosix(.{ .exists = installedOnly(&.{"/bin/sh"}), .busybox = null, .pwsh = "/usr/local/bin/pwsh" });
+    try testing.expectEqualStrings("/bin/sh", std.mem.span(with_pwsh.hooks.sh.?.path));
+    try testing.expectEqualStrings("/usr/local/bin/pwsh", std.mem.span(with_pwsh.hooks.powershell.?.path));
+    const without = selectPosix(.{ .exists = installedOnly(&.{}), .busybox = "/opt/metacodes/bin/busybox" });
+    try testing.expectEqual(ShellType.busybox, without.hooks.sh.?.kind);
+    try testing.expect(without.hooks.powershell == null);
 }

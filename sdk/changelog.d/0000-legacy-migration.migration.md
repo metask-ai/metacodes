@@ -1,16 +1,20 @@
 - A Host whose callback thread blocks until `destroy` or `stop_all` returns
   answers its pending background Host calls on `background_host_calls_closing`.
-  The C, Python and Rust SDKs need no change.
+  A Host that answers them on its own threads ignores the notice, but must not
+  call `destroy` or `stop_all` while holding a lock that its callbacks take.
+  The Node and Python packages answer pending calls themselves; the C, Rust and
+  Zig SDKs need no change.
 - A Host that loads the library from a metacodes install
   (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
   Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to
   an AgentCore bundle of its own, or reinstalls the SDK with
   `scripts/install.sh --sdk <AgentCore bundle>` and updates with
   `metacodes update --no-sdk`.
-- ABI revision 37. The fixed size of `metask_agentcore_run_context_v1` stays 56
-  bytes, but its last 16 bytes were `reserved[2]` and are now the `job_id`
-  `bytes_view`. Rebuild against the revision-38 header, bindings and SDK; a
-  library of revision 37 or earlier is refused at discovery.
+- ABI revision 39 (up from revision 35). The fixed size of
+  `metask_agentcore_run_context_v1` stays 56 bytes, with its last 16 bytes
+  (formerly `reserved[2]`) now the `job_id` `bytes_view`. Rebuild against the
+  revision-39 header, bindings and SDK; a library from prior releases (revision
+  35 and earlier) is refused at discovery.
 - A background sub-agent's tool list changes when the Session lacks
   `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
   provider requests of a background sub-agent carry different bytes than before.

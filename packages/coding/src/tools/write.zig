@@ -34,6 +34,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     });
     defer allocator.free(path);
 
+    try filesystem.expectRegularOrMissing(ctx, path);
     // must-read-first 校验：若挂了 ReadState（正式 agent 路径），文件存在但没读过 → 拒绝
     // 两个例外：1) 文件不存在（即将创建）；2) ReadState 未挂（单测/dev 路径）
     if (ctx.read_state) |rs| {
@@ -48,6 +49,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             if (rec.mtime_ns != st.mtime_ns) {
                 const cur_hash = try filesystem.hashFileContent(ctx, path);
                 if (rec.content_hash == 0 or cur_hash != rec.content_hash) return error.StaleFile;
+            }
+            switch (rec.seen) {
+                .whole => {},
+                .lines => |lines| {
+                    try describePartlyRead(ctx, path, lines);
+                    return error.PartiallyRead;
+                },
             }
         }
     }
@@ -65,13 +73,23 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         else => null,
     };
 
+    if (old_content) |old| {
+        if (!std.unicode.utf8ValidateSlice(old) and std.mem.indexOf(u8, content, "\u{FFFD}") != null) {
+            if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(
+                ctx.allocator,
+                "'{s}' is not valid UTF-8 (it may use GBK, Latin-1 or another encoding), and the new content contains U+FFFD, which is how Read shows its other bytes. Writing it would destroy those bytes. Change only the lines you need with Edit, which keeps the other bytes.",
+                .{path},
+            ) catch null;
+            return error.InvalidUtf8Rewrite;
+        }
+    }
     if (before != .unknown) try @import("comment_check.zig").checkFile(ctx, path, old_content orelse "", content);
     const write_flags: pfs.O = if (ctx.project_write_exclusive_create)
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .EXCL = true }
+        .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }
     else
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true };
-    // Parent creation and O_TRUNC happen only after the helper is confined.
-    const fd = filesystem.openForWrite(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
+        .{ .ACCMODE = .RDWR, .CREAT = true };
+    // Parent creation happens only after the helper is confined.
+    const fd = filesystem.openForReplace(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         // EACCES/EROFS 与其他 open 失败对模型是不同的可行动作:权限失败应换目标
         // 路径或报告权限问题,而不是盲目重试。带 errno 的富 detail 走 error_detail
@@ -103,13 +121,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     };
     defer _ = pfs.close(fd);
 
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const remaining = content.len - pos;
-        const n = pfs.write(fd, content[pos..][0..remaining]);
-        if (n <= 0) return error.WriteError;
-        pos += @as(usize, @intCast(n));
-    }
+    try filesystem.replaceContents(ctx, path, fd, content);
 
     ctx.reportFileMutation(path, before, content);
 
@@ -133,11 +145,26 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 /// 超此值 readAllFromFdCapped 返 error → caller catch null → 无 diff,Write 仍正常写。10MB 对齐 Read 快路径门槛。
 const MAX_WRITE_OLD_SIZE: usize = 10 * 1024 * 1024;
 
+fn describePartlyRead(ctx: *const ToolContext, path: []const u8, lines: read_state.LineSet) !void {
+    const slot = ctx.error_detail orelse return;
+    var text: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer text.deinit();
+    if (lines.len == 0) {
+        try text.writer.print("'{s}' was only partly read before it was last changed. Read all of it again (several Reads with offset are fine) before replacing the whole file with Write, or change it with Edit.", .{path});
+    } else {
+        try text.writer.print("'{s}' was only partly read. Not read yet: ", .{path});
+        try lines.writeUnread(&text.writer);
+        try text.writer.print(". Writing the whole file would replace lines you have not seen. Read them first (Read with offset={d}), or change the file with Edit.", .{lines.firstUnread()});
+    }
+    slot.* = try text.toOwnedSlice();
+}
+
 /// Capture the exact bytes observed immediately before Write opens the target
-/// with TRUNC. This is evidence of the tool's observation, not a claim that the
+/// to replace its content. This is evidence of the tool's observation, not a claim that the
 /// path stayed unchanged across the unavoidable open/read/write interval.
 fn captureBeforeContent(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) !observation.BeforeContent {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile) return err;
         if (filesystem.enabled(ctx)) return switch (err) {
             error.FileNotFound => .missing,
             // A denied read supplies no before evidence, but must not grant
@@ -504,6 +531,37 @@ test "WriteTool: a CJK path with CJK parent directories is created at exactly th
     try std.testing.expectEqual(@as(usize, 1), try countEntriesNamed(root_z.ptr, "测试目录"));
     try std.testing.expectEqual(@as(usize, 1), try countEntriesNamed(l1.ptr, "子目录"));
     try std.testing.expectEqual(@as(usize, 1), try countEntriesNamed(l2.ptr, "测试.txt"));
+}
+
+test "WriteTool refuses to write replacement characters over a file that is not valid UTF-8" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf.ini", .data = gbk });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\"}}", .{root});
+    defer a.free(read_args);
+    a.free(try @import("read.zig").execute(&ctx, read_args));
+
+    const garbled = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\",\"content\":\"# \\ufffd\\ufffd\\ufffd\\ufffd\\nname = \\\"\\ufffd\\ufffd\\\"\\nvalue = 2\\ncity = \\ufffd\\ufffd\\n\"}}", .{root});
+    defer a.free(garbled);
+    try std.testing.expectError(error.InvalidUtf8Rewrite, execute(&ctx, garbled));
+    const kept = try tmp.dir.readFileAlloc(io, "conf.ini", a, .limited(256));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(gbk, kept);
+
+    const converted = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\",\"content\":\"city = \\u5317\\u4eac\\n\"}}", .{root});
+    defer a.free(converted);
+    a.free(try execute(&ctx, converted));
+    const rewritten = try tmp.dir.readFileAlloc(io, "conf.ini", a, .limited(256));
+    defer a.free(rewritten);
+    try std.testing.expectEqualStrings("city = \u{5317}\u{4eac}\n", rewritten);
 }
 
 test "WriteTool: must-read-first still rejects an existing CJK-path file" {
@@ -952,5 +1010,131 @@ test "WriteTool writes when the file system reports no drive path, falls back to
             try std.testing.expect(std.mem.indexOf(u8, detail.?, case.name) != null);
             try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, case.name, .{}));
         }
+    }
+}
+
+fn numberedLines(a: std.mem.Allocator, count: usize) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(a);
+    for (1..count + 1) |i| try body.print(a, "r{d}\n", .{i});
+    return body.toOwnedSlice(a);
+}
+
+const PartReadFixture = struct {
+    tmp: std.testing.TmpDir,
+    root_buf: [std.fs.max_path_bytes]u8 = undefined,
+    rs: read_state.ReadState,
+    detail: ?[]const u8 = null,
+
+    fn init(self: *PartReadFixture, a: std.mem.Allocator, lines: usize) !void {
+        self.* = .{ .tmp = std.testing.tmpDir(.{}), .rs = read_state.ReadState.init(a) };
+        const body = try numberedLines(a, lines);
+        defer a.free(body);
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.txt", .data = body });
+    }
+
+    fn deinit(self: *PartReadFixture, a: std.mem.Allocator) void {
+        if (self.detail) |d| a.free(d);
+        self.rs.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn ctx(self: *PartReadFixture, a: std.mem.Allocator) !ToolContext {
+        const root = tt.normalizeSlashes(self.root_buf[0..try self.tmp.dir.realPath(std.testing.io, &self.root_buf)]);
+        return .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = &self.rs, .error_detail = &self.detail };
+    }
+
+    fn read(self: *PartReadFixture, a: std.mem.Allocator, args: []const u8) !void {
+        const c = try self.ctx(a);
+        a.free(try @import("read.zig").execute(&c, args));
+    }
+
+    fn lineCount(self: *PartReadFixture, a: std.mem.Allocator) !usize {
+        const bytes = try self.tmp.dir.readFileAlloc(std.testing.io, "big.txt", a, .unlimited);
+        defer a.free(bytes);
+        return std.mem.count(u8, bytes, "\n");
+    }
+};
+
+fn writeArgs(a: std.mem.Allocator, content: []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = "big.txt", .content = content }, .{});
+}
+
+test "Write refuses to replace a file that was only partly read and names the lines it did not read" {
+    const a = std.testing.allocator;
+    var fx: PartReadFixture = undefined;
+    try fx.init(a, 3000);
+    defer fx.deinit(a);
+
+    try fx.read(a, "{\"file_path\":\"big.txt\"}");
+    const shown = try numberedLines(a, 2000);
+    defer a.free(shown);
+    const args = try writeArgs(a, shown);
+    defer a.free(args);
+    const c = try fx.ctx(a);
+    try std.testing.expectError(error.PartiallyRead, execute(&c, args));
+    try std.testing.expect(std.mem.indexOf(u8, fx.detail.?, "lines 2001-3000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fx.detail.?, "offset=2001") != null);
+    try std.testing.expectEqual(@as(usize, 3000), try fx.lineCount(a));
+}
+
+test "Write replaces a partly read file once several Reads covered it from first line to last" {
+    const a = std.testing.allocator;
+    var fx: PartReadFixture = undefined;
+    try fx.init(a, 3000);
+    defer fx.deinit(a);
+
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":2001}");
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1,\"limit\":1500}");
+    const c = try fx.ctx(a);
+    {
+        const args = try writeArgs(a, "x\n");
+        defer a.free(args);
+        try std.testing.expectError(error.PartiallyRead, execute(&c, args));
+        try std.testing.expect(std.mem.indexOf(u8, fx.detail.?, "lines 1501-2000") != null);
+        a.free(fx.detail.?);
+        fx.detail = null;
+    }
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1400,\"limit\":700}");
+    const args = try writeArgs(a, "x\n");
+    defer a.free(args);
+    a.free(try execute(&c, args));
+    try std.testing.expectEqual(@as(usize, 1), try fx.lineCount(a));
+}
+
+test "Write still creates new files, and Edit still changes a partly read file" {
+    const a = std.testing.allocator;
+    var fx: PartReadFixture = undefined;
+    try fx.init(a, 30);
+    defer fx.deinit(a);
+    const c = try fx.ctx(a);
+
+    a.free(try execute(&c, "{\"file_path\":\"fresh.txt\",\"content\":\"new\\n\"}"));
+    try fx.read(a, "{\"file_path\":\"big.txt\",\"offset\":1,\"limit\":10}");
+    a.free(try @import("edit.zig").execute(&c, "{\"file_path\":\"big.txt\",\"old_string\":\"r5\\n\",\"new_string\":\"five\\n\"}"));
+    try std.testing.expectEqual(@as(usize, 30), try fx.lineCount(a));
+    const args = try writeArgs(a, "x\n");
+    defer a.free(args);
+    try std.testing.expectError(error.PartiallyRead, execute(&c, args));
+}
+
+test "Write to a FIFO returns an error at once, whether or not reads are tracked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    for ([_]?*read_state.ReadState{ &rs, null }) |tracked| {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = tracked, .error_detail = &detail };
+        try std.testing.expectError(error.NotRegularFile, execute(&ctx, "{\"file_path\":\"pipe.txt\",\"content\":\"x\"}"));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
     }
 }

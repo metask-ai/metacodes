@@ -24,6 +24,7 @@ use super::event::ToolStart;
 use super::event::Usage;
 
 pub const CALLBACK_PANIC: &str = "demo script panicked inside a kernel callback";
+const WIND_DOWN_CHECK: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pace {
@@ -76,6 +77,7 @@ pub enum Step {
     Stderr(String),
     Panic,
     CallbackPanic,
+    Stuck,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +267,7 @@ impl Script {
                 "stderr" => Step::Stderr(unescape(rest)),
                 "panic" => Step::Panic,
                 "callback-panic" => Step::CallbackPanic,
+                "stuck" => Step::Stuck,
                 other => return Err(err(&format!("unknown step `{other}`"))),
             };
             steps.push(step);
@@ -343,6 +346,7 @@ enum Blocked {
     No,
     Input,
     Answer,
+    Stuck,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,6 +384,7 @@ pub struct FakeKernel {
     pub cancelled: Vec<String>,
     pub background_shells: usize,
     pub due: Vec<String>,
+    pub rebound_skills: Option<Result<String, String>>,
     pub wakeup: Result<super::Wakeup, String>,
     pub refuse_wakeup_cancel: Option<String>,
     pub cancelled_wakeups: Vec<String>,
@@ -425,6 +430,7 @@ pub struct FakeKernel {
     pub resume_id: Option<String>,
     pub resume_hint_target: Option<String>,
     pub open_resume_picker: bool,
+    pub failed_start: Option<crate::app::load_failure::FailedStart>,
     pub rename_error: Option<String>,
     pub poll_events_calls: usize,
     pub pending_poll_events: std::collections::VecDeque<CoreEvent>,
@@ -434,6 +440,7 @@ pub struct FakeKernel {
     pub compact_held: bool,
     compacting: bool,
     pub compact_aborts: usize,
+    pub ignored_aborts: usize,
     pub compact_finishes: usize,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
@@ -499,6 +506,7 @@ impl FakeKernel {
             cancelled: Vec::new(),
             background_shells: 0,
             due: Vec::new(),
+            rebound_skills: None,
             wakeup: Ok(super::Wakeup::Absent),
             refuse_wakeup_cancel: None,
             cancelled_wakeups: Vec::new(),
@@ -544,6 +552,7 @@ impl FakeKernel {
             resume_id: None,
             resume_hint_target: None,
             open_resume_picker: false,
+            failed_start: None,
             rename_error: None,
             poll_events_calls: 0,
             pending_poll_events: std::collections::VecDeque::new(),
@@ -553,6 +562,7 @@ impl FakeKernel {
             compact_held: false,
             compacting: false,
             compact_aborts: 0,
+            ignored_aborts: 0,
             compact_finishes: 0,
             goal: None,
             refuse_goal: None,
@@ -929,6 +939,10 @@ impl FakeKernel {
                 })
                 .join();
             }
+            Step::Stuck => {
+                self.blocked = Blocked::Stuck;
+                return false;
+            }
         }
         true
     }
@@ -941,6 +955,10 @@ impl FakeKernel {
 }
 
 impl FakeKernel {
+    pub fn is_stuck(&self) -> bool {
+        self.blocked == Blocked::Stuck
+    }
+
     fn start(&mut self, text: &str, source: super::protections::RunSource) -> Result<(), String> {
         if self.compacting {
             return Err("Busy".to_string());
@@ -995,12 +1013,20 @@ impl Kernel for FakeKernel {
         self.resume_id.clone()
     }
 
+    fn open_session_id(&self) -> Option<String> {
+        self.own_id()
+    }
+
     fn resume_hint_target(&mut self) -> Option<String> {
         self.resume_hint_target.clone()
     }
 
     fn wants_resume_picker(&self) -> bool {
         self.open_resume_picker
+    }
+
+    fn failed_start(&self) -> Option<crate::app::load_failure::FailedStart> {
+        self.failed_start.clone()
     }
 
     fn poll_events(&mut self) -> Result<(), String> {
@@ -1062,6 +1088,10 @@ impl Kernel for FakeKernel {
                 outcome: super::CompactOutcome::Aborted,
                 ..Default::default()
             })));
+            return;
+        }
+        if self.blocked == Blocked::Stuck {
+            self.ignored_aborts += 1;
             return;
         }
         if !self.run_active && self.blocked != Blocked::Answer {
@@ -1186,6 +1216,7 @@ impl Kernel for FakeKernel {
                 Ok(Reply::Done)
             }
             Call::Rewind(position) => {
+                self.writable("rewind")?;
                 let index = (*position as usize).wrapping_sub(1);
                 let Some(m) = self.history.get(index) else {
                     return Err("PositionOutOfRange".into());
@@ -1405,10 +1436,26 @@ impl Kernel for FakeKernel {
 
     fn settle_for_exit(
         &mut self,
-        limit: Duration,
+        clock: &super::share_steps::ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> super::share::Exit {
-        self.fake_exit(limit, stop)
+        self.fake_exit(clock, stop)
+    }
+
+    fn wind_down(
+        &mut self,
+        clock: &super::share_steps::ExitClock,
+        stop: &mut dyn FnMut(Duration) -> bool,
+    ) -> bool {
+        if self.blocked != Blocked::Stuck {
+            return true;
+        }
+        loop {
+            let left = clock.left();
+            if left.is_zero() || stop(left.min(WIND_DOWN_CHECK)) {
+                return false;
+            }
+        }
     }
 
     fn goal_anchor(&mut self) -> Option<super::share::ContentId> {
@@ -1417,6 +1464,10 @@ impl Kernel for FakeKernel {
 
     fn store_goal_anchor(&mut self, content_id: Option<&super::share::ContentId>) {
         self.fake_store_anchor(content_id);
+    }
+
+    fn take_rebound_skills(&mut self) -> Option<Result<String, String>> {
+        self.rebound_skills.take()
     }
 
     fn take_due(&mut self) -> Result<Vec<String>, String> {

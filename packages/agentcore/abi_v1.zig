@@ -3236,9 +3236,10 @@ const AbiSession = struct {
     fn setTranscriptModel(self: *AbiSession, model: []const u8) void {
         const writer = if (self.transcript_writer) |*writer| writer else return;
         const owned = allocator.dupe(u8, model) catch return;
-        allocator.free(self.transcript_model);
+        const previous = self.transcript_model;
         self.transcript_model = owned;
-        writer.model = owned;
+        writer.setModel(owned);
+        allocator.free(previous);
     }
 
     fn tryBeginCompact(self: *AbiSession, operation: session_hold.Operation) ?session_hold.Refused {
@@ -6602,6 +6603,15 @@ fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     return fail(status, message, out_error);
 }
 
+fn failSandboxAdmission(err: sandbox_admission.AdmissionError, out_error: ?*wire.OwnedBytesV1) u32 {
+    if (err == error.OutOfMemory) return failError(wire.STATUS_OUT_OF_MEMORY, err, out_error);
+    if (core.sandbox_exec.hostSupported()) return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    var buf: [1024]u8 = undefined;
+    const message = std.fmt.bufPrint(&buf, "{s}: {s}: {s}", .{ statusText(wire.STATUS_INVALID_ARGUMENT), @errorName(err), core.sandbox_exec.sessionRefusal() }) catch
+        return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    return fail(wire.STATUS_INVALID_ARGUMENT, message, out_error);
+}
+
 fn failInputError(err: anyerror, detail: ?[]const u8, out_error: ?*wire.OwnedBytesV1) u32 {
     const status = inputErrorStatus(err);
     if (detail) |message| return fail(status, message, out_error);
@@ -8347,6 +8357,7 @@ const SavedTranscriptRead = struct {
     dir: []const u8,
     lock_options: core.session_lock.AcquireOptions,
     repairs: core.transcript.Repairs,
+    left_in_place: ?core.session_migrate.LeftInPlace,
     session_lock: ?core.session_lock.SessionLock = null,
     opened: ?core.transcript.Opened = null,
 
@@ -8357,6 +8368,7 @@ const SavedTranscriptRead = struct {
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         try core.transcript.checkWritableFormat(self.dir, allocator);
         self.session_lock = try core.session_lock.SessionLock.acquireWith(self.dir, self.lock_options);
+        if (self.left_in_place) |left| try left.confirm();
         self.opened = try core.transcript.openTranscript(conversation, self.dir, allocator, &self.session_lock.?, self.repairs);
     }
 };
@@ -8637,7 +8649,7 @@ fn prepareSavedSessionDirForResume(
         else => {},
     };
     const canonical_hash = try core.transcript.sessionCwdHash(a, canonical_root);
-    _ = core.session_migrate.migrateSingleSession(a, found.path, sessions_root.path, canonical_hash[0..], id) catch |err| switch (err) {
+    const place = core.session_migrate.moveForResume(a, found.path, sessions_root.path, canonical_hash[0..], id, .{ .limit_ms = core.session_migrate.ResumeWait.HOST_LIMIT_MS }) catch |err| switch (err) {
         error.SessionLocked => {
             if (lock_holder_out) |out| switch (core.session_lock.probe(found.path) catch .free) {
                 .free => {},
@@ -8646,14 +8658,16 @@ fn prepareSavedSessionDirForResume(
             return error.SessionAlreadyOpen;
         },
         error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(err) });
+        error.MigrationLockBusy, error.OutOfMemory => |e| return e,
+    };
+    switch (place) {
+        .shared => return core.transcript.sessionDir(a, sessions_root, canonical_root, id),
+        .stays => |why| {
+            core.util_log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ id.asSlice(), found.path, @errorName(why) });
             free_found = false;
             return found.path;
         },
-    };
-    return core.transcript.sessionDir(a, sessions_root, canonical_root, id);
+    }
 }
 
 fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
@@ -8884,10 +8898,16 @@ fn buildAbiSession(
     defer saved_conversation.deinit();
     const own_requests = runtime.handoffs.snapshot();
     const lock_options = lockOptions(config.sync_gate, own_requests.slice(), config.lock_holder_out);
+    const shared_dir: ?[]u8 = if (saved_id) |id| try core.transcript.sessionDir(allocator, config.transcript.?.state_root, session_cwd, id) else null;
+    defer if (shared_dir) |dir| allocator.free(dir);
     var saved_read: SavedTranscriptRead = .{
         .dir = saved_dir orelse "",
         .lock_options = lock_options,
         .repairs = if (config.sync_gate) .deferred else .now,
+        .left_in_place = if (shared_dir) |dir| if (std.mem.eql(u8, dir, saved_dir.?)) null else .{
+            .sessions_root = config.transcript.?.state_root.path,
+            .shared_dir = dir,
+        } else null,
     };
     defer if (saved_read.session_lock) |*lock| lock.release();
     var new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
@@ -9929,11 +9949,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const team_config = parseTeamConfig(host.team) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     if (shell == .sandboxed) {
-        sandbox_admission.validate(allocator) catch |err| return failError(
-            if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_INVALID_ARGUMENT,
-            err,
-            out_error,
-        );
+        sandbox_admission.validate(allocator) catch |err| return failSandboxAdmission(err, out_error);
     }
 
     var lock_holder: core.session_lock.LockHolder = .none;
@@ -9966,6 +9982,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .auto_title_enabled = auto_title_enabled,
     }) catch |err| {
         if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
+        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
@@ -10146,11 +10163,7 @@ fn sessionRestoreWithState(
     const limits = parseCheckpointLimits(limits_raw) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     if (shell == .sandboxed) sandbox_admission.validate(allocator) catch |err|
-        return failError(
-            if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_INVALID_ARGUMENT,
-            err,
-            out_error,
-        );
+        return failSandboxAdmission(err, out_error);
     const workspace_scope_id = runtime.catalogs.scopeId(&workspace) catch |err|
         return failError(catalogLifecycleStatus(err), err, out_error);
     const repository_scope_id = runtime.catalogs.repositoryScopeId(&workspace) catch |err|
@@ -10893,7 +10906,7 @@ fn sessionRunInputImpl(
     var autotitle_cleared = false;
     defer {
         const admitted_here = admitted_before != run_id and self.core_session.lastAdmittedRunId() == run_id;
-        if (admitted_here) {
+        if (admitted_here and !self.core_session.lastRunLeftInputOut()) {
             const persist_outcome = self.persistTranscript();
             if (out_result) |out| {
                 out.transcript_outcome_code = transcriptOutcomeCode(persist_outcome);
@@ -11390,12 +11403,15 @@ fn sessionSubmitInput(
     if (input.text.len > wire.MAX_SUBMITTED_INPUT_BYTES_V1)
         return fail(wire.STATUS_RESOURCE_LIMIT, "input exceeds AgentCore ABI v1 limit", out_error);
     const body = text(input.text) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const sequence = self.core_session.submitInput(run_id, input.input_id, body) catch |err| return failError(switch (err) {
+    const sequence = self.core_session.submitInput(run_id, input.input_id, body) catch |err| return if (err == error.InputExceedsContextWindow) refused: {
+        var refusal: [512]u8 = undefined;
+        break :refused fail(wire.STATUS_RESOURCE_LIMIT, self.core_session.describeRefusedInput(&refusal, body), out_error);
+    } else failError(switch (err) {
         error.StaleRun => wire.STATUS_STALE_RUN,
         error.InputTooLate => wire.STATUS_TOO_LATE,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
         error.InvalidInput, error.DuplicateInputId => wire.STATUS_INVALID_ARGUMENT,
-        error.InputLimitExceeded => wire.STATUS_RESOURCE_LIMIT,
+        error.InputLimitExceeded, error.InputExceedsContextWindow => wire.STATUS_RESOURCE_LIMIT,
         error.BudgetRequired => wire.STATUS_CHECKPOINT_BUDGET_REQUIRED,
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         // The Session maps these to the outcomes above; reaching here is a Core bug.
@@ -13178,7 +13194,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 38), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 39), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
@@ -20747,6 +20763,179 @@ test "issue #430: context-window recovery is bounded and never trims durable his
         const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(core.api_model_error.Category.context_window, recorded.category);
     }
+}
+
+fn expectLeftOut(fixture: *AutoCompactFixture, code: []const u8, phrase: []const u8) !void {
+    try std.testing.expect(fixture.session.core_session.lastRunLeftInputOut());
+    const recorded = fixture.session.core_session.last_model_error orelse return error.TestUnexpectedResult;
+    const seen = recorded.view();
+    try std.testing.expectEqual(core.api_model_error.Category.context_window, seen.category);
+    try std.testing.expectEqual(core.api_model_error.Retry.not_retryable, seen.retry);
+    try std.testing.expectEqual(@as(?u16, null), seen.http_status);
+    try std.testing.expectEqual(@as(u32, 0), seen.attempts);
+    try std.testing.expectEqualStrings(code, seen.code orelse return error.TestUnexpectedResult);
+    try std.testing.expect(std.mem.indexOf(u8, seen.message, phrase) != null);
+    try std.testing.expect(std.mem.indexOf(u8, seen.message, "K tokens") != null);
+}
+
+test "a message that alone does not fit the model's window is left out of the Conversation before any request" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(0, 0, 2);
+    try fixture.setProfile(.{});
+    const huge = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'h');
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-message",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "answer to the small message" }},
+    };
+    const before = fixture.session.core_session.conversation.len();
+    const usage_before = fixture.session.budget_state.durable_usage_bytes;
+    const execution = try fixture.run(1, huge, &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
+    try std.testing.expectEqual(@as(u32, 0), script.sampling_calls);
+    try std.testing.expectEqual(@as(u32, 0), script.summary_calls);
+    try std.testing.expectEqual(before, fixture.session.core_session.conversation.len());
+    try std.testing.expectEqual(usage_before, fixture.session.budget_state.durable_usage_bytes);
+    try expectLeftOut(&fixture, "message_exceeds_context_window", "It was not sent and is not part of the conversation.");
+
+    const next = try fixture.run(2, "a small message", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(next));
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expect(!fixture.session.core_session.lastRunLeftInputOut());
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(&fixture.session.core_session.conversation, "a small message"));
+    try std.testing.expectEqual(before + 2, fixture.session.core_session.conversation.len());
+}
+
+test "an unanswered earlier message that alone does not fit leaves every new message out until it is rewound" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(0, 0, 2);
+    const huge = try std.testing.allocator.alloc(u8, 200 * 1024);
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'h');
+    try fixture.session.core_session.conversation.appendText(.user, huge);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-pending",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "answer after the rewind" }},
+    };
+    const before = fixture.session.core_session.conversation.len();
+    const execution = try fixture.run(1, "a small follow-up", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.api_error, try completedStop(execution));
+    try std.testing.expectEqual(@as(u32, 0), script.sampling_calls);
+    try std.testing.expectEqual(@as(u32, 0), script.summary_calls);
+    try std.testing.expectEqual(before, fixture.session.core_session.conversation.len());
+    try std.testing.expectEqual(@as(usize, 0), conversationHasText(&fixture.session.core_session.conversation, "a small follow-up"));
+    try expectLeftOut(&fixture, "pending_message_exceeds_context_window", "(position 3)");
+
+    try fixture.session.core_session.rewindToUserMessage(try core.conversation.MessagePosition.fromOrdinal(3));
+    const next = try fixture.run(2, "a small follow-up", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(next));
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(&fixture.session.core_session.conversation, "a small follow-up"));
+}
+
+test "a large history with a small message still compacts before the first request and keeps the message" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.seed(4, 40 * 1024, 10);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-history",
+        .window_tokens = 60_000,
+        .sampling = &.{.{ .text = "done" }},
+    };
+    const execution = try fixture.run(1, "next step", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(execution));
+    try std.testing.expect(!fixture.session.core_session.lastRunLeftInputOut());
+    try std.testing.expectEqual(@as(u32, 1), script.summary_calls);
+    try std.testing.expectEqual(@as(u32, 1), script.sampling_calls);
+    try std.testing.expectEqualStrings("pre_sampling_pending_turn_threshold;", fixture.events.causeList());
+    const conversation = &fixture.session.core_session.conversation;
+    try std.testing.expect(conversation.compact_summary != null);
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(conversation, "next step"));
+}
+
+fn submitOversizedInputs(script: *AutoCompactScriptProvider) void {
+    if (script.sampling_calls != 1) return;
+    const facade = script.facade orelse {
+        script.hook_failed = true;
+        return;
+    };
+    const session = facade.core_session;
+    const huge = std.heap.page_allocator.alloc(u8, 200 * 1024) catch {
+        script.hook_failed = true;
+        return;
+    };
+    defer std.heap.page_allocator.free(huge);
+    @memset(huge, 'h');
+    const medium = std.heap.page_allocator.alloc(u8, 72 * 1024) catch {
+        script.hook_failed = true;
+        return;
+    };
+    defer std.heap.page_allocator.free(medium);
+    @memset(medium, 'm');
+    if (session.submitInput(script.run_id, 1, huge)) |_| {
+        script.hook_failed = true;
+    } else |err| if (err != error.InputExceedsContextWindow) {
+        script.hook_failed = true;
+    }
+    const first = session.submitInput(script.run_id, 2, medium) catch 0;
+    if (first != 1) script.hook_failed = true;
+    medium[0] = 'n';
+    if (session.submitInput(script.run_id, 3, medium)) |_| {
+        script.hook_failed = true;
+    } else |err| if (err != error.InputExceedsContextWindow) {
+        script.hook_failed = true;
+    }
+    var refusal: [512]u8 = undefined;
+    if (std.mem.indexOf(u8, session.describeRefusedInput(&refusal, medium), "It was not accepted.") == null)
+        script.hook_failed = true;
+    const small = session.submitInput(script.run_id, 4, "a small interjection") catch 0;
+    if (small != 2) script.hook_failed = true;
+}
+
+test "submit_input refuses an input that does not fit, alone or with the inputs waiting before it, and the Run goes on" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{ .tools = &.{"Read"}, .permission_mode = .bypass_permissions });
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "note" });
+    try fixture.seed(0, 0, 2);
+    try fixture.setProfile(.{});
+    var script = AutoCompactScriptProvider{
+        .model_name = "oversize-interjection",
+        .window_tokens = 60_000,
+        .sampling = &.{
+            .{ .tool = .{ .text = "reading", .name = "Read", .input = "{\"file_path\":\"note.txt\"}" } },
+            .{ .text = "done" },
+        },
+        .on_sampling = submitOversizedInputs,
+    };
+    const execution = try fixture.run(1, "start", &script);
+    try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, try completedStop(execution));
+    try std.testing.expect(!script.hook_failed);
+    try std.testing.expectEqual(@as(u32, 2), script.sampling_calls);
+    const counts = fixture.session.core_session.runInputReconciliation(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), counts.accepted);
+    try std.testing.expectEqual(@as(u32, 2), counts.adopted);
+    const conversation = &fixture.session.core_session.conversation;
+    try std.testing.expectEqual(@as(usize, 1), conversationHasText(conversation, "a small interjection"));
+    for (conversation.messages.items) |message| for (message.blocks) |block| switch (block) {
+        .text => |body| {
+            try std.testing.expect(!std.mem.startsWith(u8, body, "hhhh"));
+            try std.testing.expect(!std.mem.startsWith(u8, body, "nmmm"));
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(session_budget.Outcome.none, fixture.session.budget_state.last_outcome);
+    try std.testing.expectEqual(try fixture.exportedBytes(), fixture.session.budget_state.durable_usage_bytes);
 }
 
 test "issue #430: checkpoint soft pressure compacts; usage is re-measured and pending input survives" {

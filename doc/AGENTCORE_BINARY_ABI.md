@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 38 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 39 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -150,8 +150,12 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 38**. Revision 38 is a
-hard-cut replacement for every earlier revision. Against Revision 37 it lets
+The current experimental bundle is **ABI v1 revision 39**. Revision 39 is a
+hard-cut replacement for every earlier revision. Against Revision 38 no table,
+layout or status code changes. A Session with a sandboxed shell reports more
+refusals as tool results, such as `capability_unsupported` for `CodeMap` and
+`FindSymbol`; the table after `SHELL_SANDBOXED` lists them with what the Host
+does. Revision 38 lets
 several applications on one computer share the saved sessions of a folder:
 `TranscriptApiV1` grows from 80 to 104 bytes (`import_progress`, `session_occupancy` and
 `request_handoff`), `SessionControlApiV1` from 184 to 192 bytes (`handoff` at
@@ -168,7 +172,7 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 38`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 39`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   48, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 104, 56, 32, and 48 bytes
@@ -211,7 +215,7 @@ optional-capability negotiation, or compatibility shim:
   subject to Session tool selection and ordinary kernel admission. The set
   propagates to children. It is runtime configuration, never a
   model-controlled wire field.
-- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 120 and 72 bytes
+- `RuntimeSettingsV1` and `ModelPriceV1` are respectively 136 and 72 bytes
   (see "Runtime settings");
   `RunInputPartV1` is 72 bytes, and `RunInputV1` replaces two former reserved
   words with the `parts` pointer (offset 72) and `part_count` (offset 80) of
@@ -276,11 +280,11 @@ optional-capability negotiation, or compatibility shim:
   bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 38 and root size
+- `manifest.json` keeps schema version 1 and records revision 39 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 38 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 39 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -289,16 +293,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 38 deliberately exposes explicit process-package sources, their
+Revision 39 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-38 consumer must not infer plugin
+later explicit ABI revision. A revision-39 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 38 table topology
+### Revision 39 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -306,7 +310,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 38 |
+| 8 | `abi_revision` | exactly 39 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 48-byte table |
@@ -977,11 +981,11 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the base Revision 38 tables, including the exact 72-byte Session table.
+the base Revision 39 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 38. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 39. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
-a revision 38 Host using only the base profile can still discover argument 1.
+a revision 39 Host using only the base profile can still discover argument 1.
 ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
@@ -1141,7 +1145,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 38, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 39, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -1349,7 +1353,7 @@ slot or revision, and an older Host decodes it through the `unknown` path.
 | `request_id` | From `x-metask-request-id`, `request-id`, `x-request-id`, `x-goog-request-id`, `x-amzn-requestid` or `x-ms-request-id`, in that order, else the error body's `request_id`. Null if none |
 | `retry` | `retryable`, `not_retryable` or `unknown` |
 | `retry_after_ms` | The failing response's `Retry-After`, when it sent one |
-| `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget") |
+| `attempts` | Physical attempts of the request that failed, AgentCore's own retries included: connection retries and same-turn re-issues alike (see "Stream retry budget"). 0 means nothing was sent to the model, and only with `http_status` null (an input left out for its size, see "Automatic compaction inside a Run") |
 | `truncated` | A string above was cut at its size limit |
 
 `category` describes the failure, from transport facts and the provider's
@@ -1377,7 +1381,7 @@ already have been prefetched). Its `model_error` reads:
   `refusal`. An unrecognized stop identifier is accepted as a completed answer,
   except when a tool call's arguments are not valid JSON: that reports
   `malformed_tool_call`. So does a Run whose model wrote an incomplete tool call
-  into its reasoning four replies in a row
+  into its reasoning or answer four replies in a row
   ([API.md](API.md#why-a-model-turn-failed)); those replies stay in the
   conversation.
 - `message`: the provider's explanation when it sent one (OpenAI's refusal text,
@@ -1611,6 +1615,40 @@ Compaction answers to the Run's durable budget:
   refusal is never reported as `aborted`, which only a cancellation
   (`session_abort`) produces.
 
+An input that compaction can never make fit is left out instead. Before the
+Run appends its input and before any request, AgentCore estimates the input
+(text, image and context parts) with the system prompt and tools, against the
+model's local blocking limit (the window minus the output reservation and a
+small buffer). The Run then returns `STATUS_OK` with `STOP_API_ERROR`,
+`turns` 0, and one `model_error` with `category` `context_window`, `retry`
+`not_retryable`, `http_status` null and `attempts` 0, in two cases:
+
+| `code` | When | What the Host does |
+|---|---|---|
+| `message_exceeds_context_window` | The input by itself reaches the limit | Give the text back to the user: shorten it, or use a model with a larger window |
+| `pending_message_exceeds_context_window` | The input fits, but a user message after the last assistant reply already in the Conversation reaches the limit by itself (a session an earlier release saved) | Rewind: `rewind_to_user_message` at the first user message after the last assistant reply always removes it. Give the new text back too |
+
+In both cases the input does not enter the Conversation and is not saved:
+nothing is appended, no compaction runs, the transcript is not written
+(`transcript.jsonl` and `meta.json` stay byte for byte) and
+`RunResultV1.transcript_outcome_code` is `TRANSCRIPT_OUTCOME_NONE`. A
+`STATUS_OK` result with either code never means the input was kept. The Run
+itself was admitted: its `run_id` is consumed like that of any admitted Run
+(`describe`'s and a checkpoint's `last_run_id` name it), so a Host counts it
+when it checks `last_run_id`, and a compact or checkpoint export right after
+it succeeds as after any other Run. The
+`message` says how large the message is and how much room the model leaves
+for a message once the system prompt and tools are counted ("about 402K
+tokens", "at most 150K tokens for a message", K = 1000, rounded), and for the second
+code the message's 1-based position (`(position N)`) as `rewind_to_user_message`
+counts it. These are display text; a Host must not parse them, and finds the
+position by the rule above. A large history with an input that fits is not
+affected: it compacts as described above.
+
+There is no preflight for a given text and no single call that replaces a
+user message and runs: an edit-and-rerun Host rewinds first, so when the
+edited input is then left out, the rewound turn does not come back.
+
 Recovery is bounded and stops with an actionable reason:
 
 - A provider refusal is answered with at most one compaction per turn and one
@@ -1686,7 +1724,8 @@ spelling is an absolute path.
 `SHELL_SANDBOXED` eagerly verifies the platform executor at Session creation:
 Seatbelt on macOS, or bubblewrap with seccomp on Linux. An unavailable backend
 returns `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` without publishing a handle.
-On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
+The diagnostic says whether bubblewrap is missing or is installed and cannot
+create a sandbox, and what the user can do; show it as it is. On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
 and hashed in `files`. Native file operations under an enabled sandbox use
 that helper; deploy it beside the Host executable or set the trusted Host
 environment variable `METACODES_SANDBOX_HELPER` to its absolute path. There is
@@ -1694,6 +1733,17 @@ no PATH/project-config lookup and no unsandboxed file-operation fallback. The
 helper is an implementation dependency; its private fd-passing protocol adds
 no ABI table, struct field or negotiated capability. Windows currently cannot
 admit a sandboxed shell Session. See [sandbox execution](SANDBOX_DESIGN.md).
+
+A tool call the sandbox refuses does not fail the Run. The model gets a tool
+result `{"error":{"code","category","detail","recoverable"}}`, and the Host
+reads the same text in the tool's events. `detail` is written for the user and
+the model; show it as it is and do not match on its words.
+
+| When | `code` | `recoverable` | What the Host does |
+| :- | :- | :- | :- |
+| `CodeMap` or `FindSymbol` is called: language servers run outside the sandbox | `capability_unsupported` | `false` | Nothing. Do not select them for a sandboxed Session |
+| `ApplyPatch` cannot read, write or remove one of its files | `other` | `true` | Nothing. `detail` names the file; when the patch had started, it also lists the files already changed |
+| The executor or `metacodes-fs-helper` cannot be started for a call | `other` | `true` | Check that the helper is where the bundle puts it. No call falls back to running outside the sandbox |
 
 ### Provider protocol selection
 
@@ -2079,6 +2129,7 @@ Conversation byte for byte. `out_receipt` is required and written only on
 | `run_id` names the active Run and it takes input | `OK`: the input is queued |
 | zero `run_id` or `input_id`, a malformed struct, a duplicate `input_id`, empty, all-whitespace, or invalid UTF-8 text | `INVALID_ARGUMENT` |
 | text above `MAX_SUBMITTED_INPUT_BYTES_V1`, or a Run that already accepted `MAX_SUBMITTED_INPUTS_V1` inputs or that many text bytes in total | `RESOURCE_LIMIT` |
+| text that by itself, or together with the inputs accepted and not yet adopted, would not fit one request of the Run's model (the room the Run's system prompt and tools leave under the local blocking limit; see "Automatic compaction inside a Run") | `RESOURCE_LIMIT` |
 | the Run's durable budget cannot hold the input | `CHECKPOINT_BUDGET_REQUIRED` |
 | another Run is active, or no Run with this id is active or most recent | `STALE_RUN` |
 | the most recent Run has ended, or is ending (abort requested, a callback failed) — whatever the Session does after it, compact and checkpoint export included | `TOO_LATE` |
@@ -2407,7 +2458,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 38 does **not** expose in-place active-Run resume, automatic
+revision 39 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -3107,7 +3158,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 38 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 39 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3306,7 +3357,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 38. None of these changes anything.
+  does not occur in revision 39. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -3575,7 +3626,7 @@ key, a device code or a PKCE verifier.
 
 | Slot | Request | Result |
 |---|---|---|
-| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
+| `status(runtime, out_status_json, out_error)` | none | `{"config_warning","shadowed_notice","state_root", "metask": {"session": null \| {"path","gateway","expires_at"}, "auth_file": {"path","state": "absent"\|"stored"\|"unreadable", "model","effort","api_key","browser_sign_in"}, "api_key_env", "site", "gateway_override"}, "providers": [{"id","label","aliases","sign_in": null \| {"path","expires_at"}, "key": null \| {"state","path","obtained","label","expires_at","stored_at","described","limit_usd","free_tier","manage_url"}, "oauth", "oauth_support", "key_grant": null \| {"origin"}, "key_setup": null \| {"note","default_page","pages": [{"id","label","url"}]}, "methods": ["browser","device_code","api_key"]}]}` |
 | `begin_login(runtime, request_json, out_login, out_error)` | `{"provider": "metask", "method": "browser"\|"device_code"\|"api_key"\|"token_response"\|"stored_session", "open_browser": true, "client_id": null, "key_page": null, "port": null, "paste_prompt": false, "check": true, "timeout_ms": null, "progress": true, "list_models": true}` | a login handle |
 | `poll_login(login, out_state_json, out_error)` | none | `{"provider","method","state","transcript","accepts_pasted_address","paste_refusal","failure","failure_cause","failure_step","account","gateway","models_json","verification_uri","user_code","models": null \| [{"id","max_input_tokens","max_output_tokens","efforts","effort_vocabulary"}]}` |
 | `submit_login_input(login, input, out_error)` | the pasted callback address, the API key, a key grant's code, or a Metask token response | none |
@@ -3584,6 +3635,13 @@ key, a device code or a PKCE verifier.
 | `release_login(login)` | none | none |
 | `logout(runtime, request_json, out_result_json, out_error)` | `{"provider": "metask"}` | Metask: `{"provider","known": true,"session_path","auth_file_path","removed": {"session","auth_file","key"}, "revocation", "default_cleared", "default_error", "api_key_env"}`; another provider: `{"provider","known": true,"label","key_grant","accepts": {"key","sign_in"},"removed": {"key","sign_in"}, "revocation", "key_manage_url"}`; a provider no profile defines: `{"provider","known": false}`, nothing removed. A Metask logout whose `auth.json` is not a regular file or a link to one, or whose link target cannot be reached, fails with status 7 and a message saying the session was not revoked, before anything is revoked or removed; a symlinked `auth.json` is followed (its target, then the link), and a dangling link is removed alone on POSIX; on Windows a link target cannot be read here, so a dangling link is refused instead, with nothing removed. Every logout result also carries `config_warning` (why part of `config.json` did not apply, or null) and `shadowed_notice` (a configured provider a built-in one now replaces, or null), which the CLI prints as warnings |
 | `import_token_response(runtime, request_json, token_response, out_result_json, out_error)` | `{"provider": "metask", "client_id": null}` plus the token endpoint's answer | `{"config_warning","shadowed_notice","provider","replaced"}`; a refusal also writes `{"config_warning","shadowed_notice","provider","error","cause"}`, where `error` is `UnknownProvider`, `ProviderHasNoTokenEndpoint`, `ProviderAcceptsNoOAuthKind`, `InvalidTokenResponse`, `MissingRefreshToken`, `MetaskGatewayMissing`, `MetaskGatewayNotOrigin`, `StoreOpenFailed`, `ClientRecordFailed` or `TokenStoreFailed` and `cause` names the failing step's own error or is null; Metask ignores `client_id` |
+
+In `status`, `metask.site` is the Metask site the library signs in with and
+renews against (`METASK_SITE_URL`, else the built-in site) and
+`metask.gateway_override` is the gateway `METASK_GATEWAY_URL` names, or null.
+Both are the address alone, without user name, password, query or fragment,
+and both follow a value the Host sets while the library runs, as
+`providers[].key_grant.origin` follows `METACODES_OPENROUTER_URL`.
 
 The Zig SDK exposes `decodeAuthLogoutResult` and `decodeAuthImportResult`,
 each returning an owned `std.json.Parsed` value that the caller releases with
@@ -4140,7 +4198,12 @@ it. An id that is not a session id, or names no saved session for that
 `workspace_root`, is `INVALID_ARGUMENT`; one a live Session already holds —
 in this Runtime, another Runtime, or another process, including while idle
 between Runs — is `LOGICAL_SESSION_CONFLICT` with the holding process ID in
-`out_error` when available. Other values of `persist_transcript` are
+`out_error` when available. One that is still in the legacy location while
+another process moves the saved sessions is waited for up to 2 seconds and
+then is `BUSY`, with `saved sessions are being moved to the shared directory;
+try again in a moment` in `out_error`: no Session is created and neither copy
+is written, so the Host repeats the call later. `session_control->initialize`
+with a `create_config` answers the same way. Other values of `persist_transcript` are
 `INVALID_ARGUMENT`. `persist_transcript = 0` (the default) saves nothing and
 takes no session lock, as before.
 
@@ -4411,9 +4474,14 @@ are removed.
 
 `limit` is 1 to 1000. `next_offset` is null on the last page. `origin` is
 `participant` or `host`; a `text` block's `host_injected` is true for text the
-Host or the harness added (a `host` message, or the progress, delivery and
-test-integrity notes older records carry without `origin`), which a viewer
-hides. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
+Host or the harness added (a `host` message, the context a Run started with,
+today's date included, or the progress, delivery and test-integrity notes older
+records carry without `origin`), which a viewer hides. A Run's context is the
+first block of a `participant` message whose own input follows it, in the exact
+form the runtime writes. The same text typed by the user is not marked when it
+is the whole input or comes after the Run's context. The saved record does not
+tell the two apart when it is the first of several `parts` of a Run that had no
+context of its own; it is then marked. Blocks are `text`, `tool_use` (`id`, `name`, `input` as a JSON
 string), `tool_result` (`tool_use_id`, `content`, `is_error`), `thinking`,
 `image` (`media_type`, base64 `data`) and `reasoning_item` (`model` only; the
 item stays opaque). Messages before `compact_boundary` were summarized into
@@ -4691,6 +4759,12 @@ with `phase` and `busy_reason`), `INVALID_STATE` (`handoff_unsupported`),
 (`session_open`), `INVALID_ARGUMENT` (`session_not_found`) or
 `TRANSCRIPT_FORMAT_UNSUPPORTED`. The requester cancels whenever it stops
 waiting without having opened the session.
+
+Asking again while the holder is `yielding` is `request_pending` and leaves the
+request, with its id, in place: the hand-over goes on. In any other phase the
+Runtime takes its earlier request back first, so `requested` names a new
+request, and after `free`, `holder_busy` or `handoff_unsupported` none of its
+requests waits any more.
 
 `session_control->handoff(session, request_json, out_result_json, out_error)`
 is the holder's side:
@@ -5013,8 +5087,18 @@ pending background Host calls: the wait for the job threads cannot finish while 
 callback is still blocked, so a Host whose callback thread waits for that wait to
 end (a JavaScript thread blocked inside `destroy`, for example) must answer those
 calls in `on_event` on this notice. The Node addon does that on the calling
-thread and refuses later calls with `session closing`; a Host with no such calls
-ignores the notice, and the C, Python and Rust SDKs need no change. The notice
+thread and refuses later calls with `session closing`. A Host with no such calls
+ignores the notice, but must not call `destroy` or `stop_all` while holding a
+lock that its callbacks take: the notice reaches `on_event` on that thread, and
+the call waits for the job threads whose background Host tools run there, so a
+callback that takes the lock waits for the call that waits for it. The Python
+package answers as the Node addon does: it runs a background sub-agent's Host
+tool handler on a thread of its own, answers the pending calls `session
+closing` (or `background jobs stopped`) on the notice and refuses later ones
+with the same text until `destroy` or `stop_all` returns, keeps the notice
+from its listeners, and calls `destroy` and `stop_all` without holding a lock
+that its other methods take. The C, Rust and Zig SDKs leave callbacks and
+locking to the Host and change nothing. The notice
 does not depend on any callback flag and does not go through `poll_events`.
 If the Host's `on_event` returns anything other than `EVENT_CONTINUE` for the
 notice, the cleanup still runs to its end. `stop_all` then returns
@@ -5398,8 +5482,9 @@ the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
 A `PreToolUse` hook that gives no complete verdict (it times out, the call's
-hooks run out of their shared time, its shell cannot start, its output passes
-4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+hooks run out of their shared time, its shell or program cannot start,
+PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
+passes 4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 
@@ -5584,7 +5669,8 @@ patch), `NotebookEdit` (replaces, inserts or deletes a Jupyter cell) and
 `Monitor` (starts a command in the background; it is a `shell` entry of the
 `jobs` table, and with `PREVIEW_MONITOR_EVENTS` its output lines reach the
 model as they arrive). Their relative paths resolve against the workspace
-root and they write under the Session's sandbox, as `Write` and `Edit` do.
+root and they write under the Session's sandbox, as `Write` and `Edit` do;
+`ApplyPatch` reads and removes files under it as well.
 `ApplyPatch` asks for each file it writes as a `Write` would: the Session's
 rules and the Host's `on_ui_request` see `Write` with the file's path, even
 when the Session does not offer `Write` itself.
@@ -5593,7 +5679,9 @@ when the Session does not offer `Write` itself.
 Session that selects either starts its own language-server service in the
 workspace root, as the CLI starts one for its process, and stops it when the
 Session is destroyed. For a file type with no language server installed the
-tools say that no server is registered for it.
+tools say that no server is registered for it. Language servers run outside
+the sandbox, so in a Session with a sandboxed shell both tools return the
+error code `capability_unsupported`.
 A Runtime that names none of these five tools is unchanged, its requests
 carry the same bytes.
 
@@ -5602,7 +5690,9 @@ Session's working root, permission cwd and subsequent environment prompts,
 without changing the process cwd or another Session. Relative file operations
 and Bash use the current working root, including calls later in the same batch.
 The stack persists across Runs; `keep` and `remove` both restore the previous
-root, and `remove` reports whether Git removed the worktree. The CLI keeps its
+root, and `remove` reports whether Git removed the worktree. In a Session with
+a sandboxed shell, Git creates and removes the worktree inside the sandbox and
+runs none of the repository's hooks or filters. The CLI keeps its
 process-cwd behavior.
 
 The registry coverage test in `abi_cli_parity_test.zig` enumerates every
@@ -6085,7 +6175,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 38 remains
+`struct_size`; every reserved field must be zero. While Revision 39 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -6116,11 +6206,11 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 38's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 39's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 38 has no root capability mask. The fifteen typed table pointers and
+Revision 39 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

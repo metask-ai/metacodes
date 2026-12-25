@@ -8,4 +8,4 @@
   call whose derived `<id>/js/<index>` exceeds 1024 bytes is rejected the same
   way. Valid `tool_call_id` values of 1 to 1024 bytes keep the existing
   permission checks and audit records. No C layout, status code, or ABI
-  revision change of its own (ships in revision 38).
+  revision change of its own (ships in revision 39).

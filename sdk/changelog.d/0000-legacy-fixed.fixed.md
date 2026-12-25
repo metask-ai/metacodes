@@ -1,10 +1,11 @@
 - A Session's PreToolUse hooks (loaded with `reload_hooks`) refuse the tool
   call when the hook gives no complete verdict: it times out, the call's hooks
   use up their shared time, its shell cannot be started, its output passes
-  4 KB and is cut off, or the Run is stopped while it runs. Before, the call
-  went ahead. `on_event` then receives a `notification` that names the hook
-  and the cause. A hook's time limit now starts when its command starts, so a
-  slow PowerShell start on Windows no longer uses it up.
+  4 KB and is cut off, or the Run is stopped while it runs. `on_event` then
+  receives a `notification` that names the hook and the cause. A hook's time
+  limit starts when its command starts; the time before the shell starts the
+  command (such as starting PowerShell on Windows) counts only against the
+  shared time of the call's hooks.
 - `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
   at once and fetches and keeps the gateway's model list once on a library
   thread when no listing is cached under `cache/models/` (renewing an expired
@@ -18,9 +19,8 @@
   no migration
   ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
   [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
-- `set_route` now zeroes its JSON parsing arena with `std.crypto.secureZero`
-  before freeing it, so copies of the route's `api_key` and `web_search`
-  backend `api_key` decoded into the arena are not left in freed memory
+- `set_route` zeroes its JSON parsing arena with `std.crypto.secureZero`
+  before freeing it
   ([#1588](https://github.com/metask-ai/metacodes/issues/1588)). Detached
   providers (`OwnedRoute`) now own copies of both the route's and the
   `web_search` backend's `auth_scheme` header names and prefixes, preventing
@@ -44,14 +44,15 @@
   so its searches go to that backend with the backend's model and key. A
   member of a lead without a backend still has none.
 
-- A Bash or Monitor call that reads a stored password no longer asks in full
-  access (`bypassPermissions`), and its output is hidden. The commands are
-  `security find-generic-password` and `find-internet-password` with `-w` or
-  `-g` (also combined, as in `-gw`), `security dump-keychain` without `-d`
-  is an attribute read that does not ask, `secret-tool lookup` and
-  `secret-tool search`, and on Windows `Get-StoredCredential`, the
-  CredentialManager module, `PasswordVault` `.RetrievePassword()` and
-  `.GetNetworkCredential().Password`, in the PowerShell and cmd dialects.
+- A Bash or Monitor call that reads a stored password runs without a prompt in
+  full access (`bypassPermissions`), asks in `default`, `acceptEdits` and `auto`,
+  is denied in `dontAsk`, and has its output hidden in every mode. The commands
+  include `security find-generic-password`, `find-internet-password` and
+  `dump-keychain` (including attribute lookups without `-w` or `-d`), macOS
+  `security -i` and `security -p`, `secret-tool`, and on Windows
+  `Get-StoredCredential`, the CredentialManager module, `PasswordVault`
+  `.RetrievePassword()` and `.GetNetworkCredential().Password`, in the PowerShell
+  and cmd dialects.
   A subcommand or argument taken from a variable, a backquote, `$'...'` or
   `$(...)`, or a password read in a heredoc script, counts as a read too.
   The output reaches no Host callback, transcript, span or tool-result
@@ -61,9 +62,9 @@
   after an approval. A hidden call reports no file change: no diff or path
   of a file it wrote, and the file-change contract says the report is
   incomplete, so a Host reads silence as unknown, not as no change; BashOutput and a background Monitor's end notice say the
-  same. Other attribute reads (`security list-keychains`, `show-keychain-info`,
-  `default-keychain`, `secret-tool store`, `clear`, `lock`, `cmdkey /list`)
-  are not hidden and not asked in full access.
+  same. Other attribute queries (`security list-keychains`, `show-keychain-info`,
+  `default-keychain`, `cmdkey /list`) are not hidden and do not ask in full
+  access.
 
 - A call that writes a stored password to a file, or exports a keychain,
   asks in every permission mode, including full access, and cannot be made

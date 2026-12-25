@@ -172,3 +172,5 @@ zig:L2 restore superseded: a rewind and new turn, a different compact state, an 
 zig:L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; an absent session is written whole	zig:L2 restore metadata: a missing, stale or unreadable meta.json is rewritten alone and reported written; a session never saved is written whole
 zig:a provider Io whose default async limit is 1 or 3 starts a request within 2 s when the first resolved address never answers	zig:a provider Io whose default async limit is 1 or 3 starts a request within 10 s when the first resolved address never answers
 zig:eight requests at once on one provider Io each start within 2 s when the first resolved address never answers	zig:eight requests at once on one provider Io each start within 10 s when the first resolved address never answers
+zig:Revision 38 keeps MCP wire codes stable	zig:the revision and the MCP wire codes are the ones the header names
+zig:update writeInstallerWarnings forwards only warning lines	zig:update writeInstallerNotices forwards only warning lines and the recovery line

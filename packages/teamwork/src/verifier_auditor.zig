@@ -50,7 +50,8 @@ pub const VerifierAuditor = struct {
     fn auditFn(ptr: *anyopaque, gpa: std.mem.Allocator, request: audit.AuditRequest) audit.CompletionAuditor.Error!audit.AuditVerdict {
         const self: *VerifierAuditor = @ptrCast(@alignCast(ptr));
         if (!request.preview.teamwork) return .{ .unavailable = try gpa.dupe(u8, "Teamwork preview is disabled.\n") };
-        var snapshot = isolation.Snapshot.create(gpa, request.scratch_dir, request.workspace, request.base, request.abort) catch |err| switch (err) {
+        const confinement: reviewer.GitConfinement = .{ .sandbox = self.check_runner.sandbox orelse self.deps.sandbox, .home_dir = self.deps.home_dir };
+        var snapshot = isolation.Snapshot.create(gpa, request.scratch_dir, request.workspace, request.base, confinement, request.abort) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .unavailable = try gpa.dupe(u8, "The approved audit snapshot could not be created.\n") },
         };
@@ -122,7 +123,7 @@ pub const VerifierAuditor = struct {
     }
 
     fn snapshotMatches(gpa: std.mem.Allocator, snapshot: *const isolation.Snapshot, request: audit.AuditRequest) error{OutOfMemory}!bool {
-        const tree = reviewer.workspaceTree(gpa, snapshot.path, snapshot.root, request.abort) catch |err| switch (err) {
+        const tree = reviewer.workspaceTree(gpa, snapshot.path, snapshot.root, snapshot.confinement, request.abort) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return false,
         };

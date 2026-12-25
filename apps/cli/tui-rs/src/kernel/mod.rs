@@ -5,6 +5,7 @@ pub mod lean_wait;
 pub mod protections;
 #[cfg(feature = "kernel")]
 pub mod real;
+pub mod saved_place;
 pub mod share;
 pub mod share_steps;
 
@@ -506,11 +507,20 @@ pub trait Kernel {
     fn resume_id(&self) -> Option<String> {
         None
     }
+    fn open_session_id(&self) -> Option<String> {
+        None
+    }
     fn resume_hint_target(&mut self) -> Option<String> {
         None
     }
     fn wants_resume_picker(&self) -> bool {
         false
+    }
+    fn take_rebound_skills(&mut self) -> Option<Result<String, String>> {
+        None
+    }
+    fn failed_start(&self) -> Option<crate::app::load_failure::FailedStart> {
+        None
     }
     fn poll_events(&mut self) -> Result<(), String> {
         Ok(())
@@ -654,10 +664,17 @@ pub trait Kernel {
     }
     fn settle_for_exit(
         &mut self,
-        _limit: std::time::Duration,
+        _clock: &share_steps::ExitClock,
         _stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> share::Exit {
         share::Exit::Unfinished
+    }
+    fn wind_down(
+        &mut self,
+        _clock: &share_steps::ExitClock,
+        _stop: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> bool {
+        true
     }
     fn goal_anchor(&mut self) -> Option<share::ContentId> {
         None

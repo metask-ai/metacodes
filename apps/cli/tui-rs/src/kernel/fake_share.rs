@@ -40,6 +40,7 @@ use super::share::SeenRequest;
 use super::share::SessionText;
 use super::share::Wrote;
 use super::share::delete_copy_request;
+use super::share_steps::ExitClock;
 use super::share_steps::Leaving;
 use super::share_steps::SessionSteps;
 use super::share_steps::confirm_and_offer;
@@ -51,6 +52,7 @@ pub const MINE: &str = "00000000000000aa";
 pub const THEIRS: &str = "00000000000000bb";
 pub const SESSION_NEEDED: &str = "NoSession";
 pub const GOAL_WITHHELD: &str = "HandoffInProgress";
+const SAVING_STEP: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Bound {
@@ -84,6 +86,7 @@ pub struct Disk {
     pub reply: Option<SeenReply>,
     pub title: String,
     pub writes: i128,
+    pub kept_by_a_job: bool,
 }
 
 impl Disk {
@@ -95,6 +98,7 @@ impl Disk {
             reply: None,
             title: String::new(),
             writes: 1,
+            kept_by_a_job: false,
         }
     }
 
@@ -155,6 +159,7 @@ pub struct FakeShare {
     pub incoming: Option<SeenRequest>,
     pub probe_error: Option<String>,
     pub unreachable: bool,
+    pub denied: bool,
     pub handoff_answer: Option<HandoffAnswer>,
     pub open_refusals: VecDeque<OpenRefusal>,
     pub adopt_error: Option<String>,
@@ -178,6 +183,9 @@ pub struct FakeShare {
     pub anchor: Option<ContentId>,
     pub engine_wakeups: u32,
     pub fork_error: Option<ForkFailure>,
+    pub title_is_slow: bool,
+    titling: HashMap<JobId, Result<Forked, ForkFailure>>,
+    kept: HashMap<JobId, String>,
     offered: bool,
     forks: usize,
     opened: HashMap<JobId, String>,
@@ -200,6 +208,7 @@ impl Default for FakeShare {
             incoming: None,
             probe_error: None,
             unreachable: false,
+            denied: false,
             handoff_answer: None,
             open_refusals: VecDeque::new(),
             adopt_error: None,
@@ -223,6 +232,9 @@ impl Default for FakeShare {
             anchor: None,
             engine_wakeups: 0,
             fork_error: None,
+            title_is_slow: false,
+            titling: HashMap::new(),
+            kept: HashMap::new(),
             offered: true,
             forks: 0,
             opened: HashMap::new(),
@@ -281,7 +293,7 @@ impl FakeShare {
 }
 
 impl super::fake::FakeKernel {
-    fn own_id(&self) -> Option<String> {
+    pub(super) fn own_id(&self) -> Option<String> {
         match self.share.bound {
             Bound::Session { .. } => self.resume_id.clone(),
             Bound::None { .. } => None,
@@ -341,12 +353,13 @@ impl super::fake::FakeKernel {
         Probe {
             session_id: id.to_string(),
             found: match self.share.disk.get(id) {
+                _ if self.share.denied => Found::Denied,
                 _ if self.share.unreachable => Found::Missing,
                 None => Found::Deleted,
                 Some(disk) => Found::There(Box::new(Probed {
                     occupant: match &disk.holder {
                         Some(holder) => Occupant::Held(holder.clone()),
-                        None if own.as_deref() == Some(id) => Occupant::Own,
+                        None if disk.kept_by_a_job || own.as_deref() == Some(id) => Occupant::Own,
                         None => Occupant::Free,
                     },
                     request: disk.request.clone(),
@@ -436,6 +449,7 @@ impl super::fake::FakeKernel {
     pub(super) fn fake_start(&mut self, id: JobId, job: &Job) {
         self.share.log.push(Logged::Start(job.clone()));
         if self.share.hold_jobs {
+            self.keep_what_it_writes(id, job);
             self.share.held.push_back((id, job.clone()));
             return;
         }
@@ -446,8 +460,38 @@ impl super::fake::FakeKernel {
         let Some((id, job)) = self.share.held.pop_front() else {
             return false;
         };
+        self.let_go(id);
         self.finish_job(id, &job);
         true
+    }
+
+    fn keep_what_it_writes(&mut self, id: JobId, job: &Job) {
+        let kept = match job {
+            Job::Rename { session_id, .. } => session_id.clone(),
+            Job::DeleteCopy(copy) => copy.session_id.clone(),
+            Job::Fork { session_id, title } if self.share.title_is_slow => {
+                let forked = self.fake_fork(session_id, title);
+                let copied = forked.as_ref().ok().map(|f| f.copy.session_id.clone());
+                self.share.titling.insert(id, forked);
+                match copied {
+                    Some(copied) => copied,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        if let Some(disk) = self.share.disk.get_mut(&kept) {
+            disk.kept_by_a_job = true;
+            self.share.kept.insert(id, kept);
+        }
+    }
+
+    fn let_go(&mut self, id: JobId) {
+        if let Some(kept) = self.share.kept.remove(&id)
+            && let Some(disk) = self.share.disk.get_mut(&kept)
+        {
+            disk.kept_by_a_job = false;
+        }
     }
 
     fn finish_job(&mut self, id: JobId, job: &Job) {
@@ -475,7 +519,12 @@ impl super::fake::FakeKernel {
             }
             Job::PrepareYield { request } => JobResult::Prepared(give_way(self, request.as_ref())),
             Job::DeleteCopy(copy) => JobResult::CopyDeleted(self.fake_delete(copy)),
-            Job::Fork { session_id, title } => JobResult::Forked(self.fake_fork(session_id, title)),
+            Job::Fork { session_id, title } => JobResult::Forked(
+                self.share
+                    .titling
+                    .remove(&job_id)
+                    .unwrap_or_else(|| self.fake_fork(session_id, title)),
+            ),
             Job::Rename {
                 session_id,
                 custom_title,
@@ -500,7 +549,7 @@ impl super::fake::FakeKernel {
         let Some(disk) = self.share.disk.get_mut(id) else {
             return Err(OpenRefusal::Failed("session_not_found".into()));
         };
-        if disk.holder.is_some() {
+        if disk.holder.is_some() || disk.kept_by_a_job {
             return Err(OpenRefusal::InUse);
         }
         if disk.request.as_ref().is_some_and(|r| !r.mine) {
@@ -705,26 +754,35 @@ impl super::fake::FakeKernel {
 
     pub(super) fn fake_exit(
         &mut self,
-        limit: Duration,
+        clock: &ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Exit {
         self.share.log.push(Logged::ExitSettled);
-        let leaving = Leaving::default();
+        let leaving = Leaving::timed_by(clock);
         let (done, settled) = std::sync::mpsc::channel();
-        if !self.share.exit_hangs {
+        if !self.share.exit_hangs && !self.is_stuck() {
             let settlement = settle_exit(self, &leaving);
             let done = done.clone();
             let takes = self.share.exit_takes.unwrap_or_default();
             if takes.is_zero() {
                 let _ = done.send(settlement);
             } else {
+                let saving = leaving.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(takes);
+                    let until = std::time::Instant::now() + takes;
+                    loop {
+                        let left = until.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(left.min(SAVING_STEP));
+                        saving.progressed();
+                    }
                     let _ = done.send(settlement);
                 });
             }
         }
-        let exit = wait_for_exit(&settled, &leaving, limit, stop);
+        let exit = wait_for_exit(&settled, &leaving, clock, stop);
         drop(done);
         exit
     }

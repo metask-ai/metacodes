@@ -21,6 +21,7 @@ const response_candidate = @import("response_candidate.zig");
 const json_mod = @import("metacodes-ai").json;
 const tools_mod = @import("../tools.zig");
 const write_target = @import("../sandbox/filesystem.zig");
+const git_confinement = @import("../sandbox/git_confinement.zig");
 const tools_common = @import("metacodes-guard").tools.common;
 const permission_mod = @import("metacodes-guard").permission_root;
 const message_repair_mod = @import("message_repair.zig");
@@ -103,8 +104,8 @@ const MALFORMED_UNEXPLAINED_STOP = "The provider ended the answer with a stop re
 
 pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
-const RESEND_LEAKED_TOOL_CALL = "Your last reply wrote a tool call inside your reasoning, where it cannot be run, and it was not executed. Send it again as a real tool call.";
-const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls inside its reasoning instead of sending them, so they could not be run.";
+const RESEND_LEAKED_TOOL_CALL = "Your last reply wrote a tool call as plain text, where it cannot be run, and it was not executed. Send it again as a real tool call.";
+const LEAKED_TOOL_CALLS_EXHAUSTED = "The model kept writing tool calls as plain text instead of sending them, so they could not be run.";
 const MAX_LEAKED_CALL_RESENDS: u32 = 3;
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
@@ -400,6 +401,23 @@ pub const JobWaitOptions = struct {
     poll_slice_ms: u64 = 200,
 };
 
+pub const RetryObserver = struct {
+    ctx: *anyopaque,
+    notifyFn: *const fn (ctx: *anyopaque, retry: Retry) void,
+
+    pub const Retry = struct {
+        failed_attempt: u32,
+        max_attempts: u32,
+        failure: []const u8,
+        waited_ms: u64,
+        delay_ms: u64,
+    };
+
+    pub fn notify(self: RetryObserver, retry: Retry) void {
+        self.notifyFn(self.ctx, retry);
+    }
+};
+
 pub const Options = struct {
     root_process_obligations: bool = false,
     preview: @import("metacodes-ai").preview.Features = .none,
@@ -435,6 +453,7 @@ pub const Options = struct {
     /// own Conversation; what reaches this one is a tool result, already
     /// governed by the tool-result side of whatever policy installed this.
     response_observer: ?response_candidate.Observer = null,
+    retry_observer: ?RetryObserver = null,
     /// Optional durable-state compaction control (issue #430).
     ///
     /// Installed by an embedding layer that owns durable state (AgentCore's
@@ -579,6 +598,7 @@ pub const Options = struct {
     disable_shell_execution: bool = false,
     /// Sandbox 配置(Bash 工具用):非 null 且 enabled 时包平台沙箱(sandbox-exec / bwrap)。
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
+    hidden_watch: ?*const git_confinement.Watch = null,
     /// cwd 绝对路径 + HOME(sandbox profile 用)。
     cwd_abs: []const u8 = "",
     /// 相对工具路径是否以 cwd_abs 为基准解析。默认 false 保持 CLI 既有输出/路径语义；
@@ -1382,13 +1402,43 @@ fn lastCallWithoutRequiredArguments(blocks: []const msg.Block, tool_defs: []cons
 
 fn mayHoldLeakedCall(draft: *const kernel.AssistantDraft, stop_reason: api_stream.StopReason) bool {
     if (stop_reason == .max_tokens or stop_reason.isAbnormalTerminal()) return false;
-    if (draft.tool_uses.items.len != 0 or draft.blocks.items.len != 0) return false;
-    return std.mem.trim(u8, draft.text.items, " \t\r\n").len == 0;
+    return draft.tool_uses.items.len == 0 and draft.blocks.items.len == 0;
+}
+
+const LeakPlace = enum { reasoning, answer };
+
+fn leakPlace(draft: *const kernel.AssistantDraft) LeakPlace {
+    return if (std.mem.trim(u8, draft.text.items, " \t\r\n").len == 0) .reasoning else .answer;
+}
+
+const AnswerCalls = enum {
+    ordinary_text,
+    restored,
+
+    fn of(provider: provider_mod.Provider, model_override: ?[]const u8) AnswerCalls {
+        const from_deepseek = namesDeepSeek(model_override orelse provider.model()) or namesDeepSeek(provider.endpointId());
+        return if (from_deepseek) .restored else .ordinary_text;
+    }
+};
+
+fn namesDeepSeek(name: []const u8) bool {
+    return std.ascii.indexOfIgnoreCase(name, "deepseek") != null;
+}
+
+fn inspectLeak(arena: std.mem.Allocator, draft: *const kernel.AssistantDraft, place: LeakPlace, answer_calls: AnswerCalls, offered: []const json_mod.ToolDefinition) !leaked_tool_call.Finding {
+    return switch (place) {
+        .reasoning => leaked_tool_call.inspectReasoning(arena, draft.thinking.items, offered),
+        .answer => switch (answer_calls) {
+            .ordinary_text => leaked_tool_call.Finding.none,
+            .restored => leaked_tool_call.inspectAnswer(arena, draft.text.items, offered),
+        },
+    };
 }
 
 fn replaceLeakWithCalls(
     draft: *kernel.AssistantDraft,
-    reasoning_len: usize,
+    place: LeakPlace,
+    kept_len: usize,
     calls: []const leaked_tool_call.Call,
     rid: log.RequestId,
 ) !void {
@@ -1401,9 +1451,14 @@ fn replaceLeakWithCalls(
         const input = try draft.gpa.dupe(u8, call.input);
         draft.tool_uses.appendAssumeCapacity(.{ .id = id, .name = name, .input = input });
     }
-    draft.thinking.shrinkRetainingCapacity(reasoning_len);
-    for (draft.reasoning.items) |signed_copy| draft.gpa.free(signed_copy);
-    draft.reasoning.clearRetainingCapacity();
+    switch (place) {
+        .reasoning => {
+            draft.thinking.shrinkRetainingCapacity(kept_len);
+            for (draft.reasoning.items) |signed_copy| draft.gpa.free(signed_copy);
+            draft.reasoning.clearRetainingCapacity();
+        },
+        .answer => draft.text.shrinkRetainingCapacity(kept_len),
+    }
 }
 
 fn invalidToolCallIdJson(id_len: usize, allocator: std.mem.Allocator) ![]u8 {
@@ -2280,6 +2335,10 @@ noinline fn recordLearningTurn(opts: *const Options, state: *const learning_turn
     }
 }
 
+fn gitConfinement(opts: *const Options) git_confinement.GitConfinement {
+    return .{ .sandbox = opts.sandbox, .home_dir = opts.home_dir, .watch = opts.hidden_watch };
+}
+
 noinline fn recordTestIntegrity(
     opts: *const Options,
     integrity: test_integrity_mod.Options,
@@ -2305,6 +2364,7 @@ noinline fn recordTestIntegrity(
                 .kept_cited => .kept_cited,
                 .kept_silent => .kept_silent,
                 .observed => .observed,
+                .unchecked => .unchecked,
             },
             .files_weakened = state.weakenedNow(),
             .files_weakened_peak = state.peak,
@@ -2421,6 +2481,7 @@ fn verifierDeps(
         .state_root = opts.state_root,
         .home_dir = opts.home_dir,
         .sandbox = opts.sandbox,
+        .hidden_watch = opts.hidden_watch,
         .model_tiers = opts.model_tiers,
         .artifact_root = opts.artifact_root,
     };
@@ -2439,7 +2500,7 @@ fn verifierSpawn(
 ) !isolated_verifier_mod.VerifyResult {
     if (!gate.budgetAllowsSpawn()) return isolated_verifier_mod.unavailableResult(allocator, .run_budget);
     if (gate.snapshot == null) {
-        gate.snapshot = @import("../agents/isolation.zig").Snapshot.create(allocator, deps.state_root, root, gate.base_head, deps.abort) catch |err| {
+        gate.snapshot = @import("../agents/isolation.zig").Snapshot.create(allocator, deps.state_root, root, gate.base_head, deps.gitConfinement(), deps.abort) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             log.warn("verifier", "snapshot unavailable: {s}", .{@errorName(err)});
             return isolated_verifier_mod.unavailableResult(allocator, .snapshot_failed);
@@ -2632,8 +2693,8 @@ fn runCounted(
     // RunResult。它只用于报告,不用于封顶。
     const continuations = &counters.continuations;
     // 连续续写计数:防止模型一直撞上限导致无限续写,上限 MAX_CONTINUATIONS 次。
-    // 一旦某轮不再以 max_tokens 收尾,或这轮带了 tool_use(模型已恢复并在行动),
-    // 就归零。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
+    // 一旦某轮不再以 max_tokens 收尾(也没有写出残缺的工具调用),或这轮带了 tool_use(模型已恢复并在行动),
+    // 就归零;tool_use 是从文字里还原出来的一轮除外。按整个 Run 累计封顶会把"偶尔一轮想太长、续写后就恢复"的长任务在
     // 第 4 次截断时直接判为 max_tokens_exhausted。
     var continuation_streak: u32 = 0;
     var leaked_call_resends: u32 = 0;
@@ -2682,10 +2743,18 @@ fn runCounted(
     // Test-integrity sensor (TestIntegrity.lean): the suite as it was when the
     // run started. The check gate reads it too, to taint a pass over weakened
     // tests; only an armed obligation messages, records and reports.
+    var hidden_watch: git_confinement.Watch = .{ .gpa = allocator };
+    defer hidden_watch.deinit();
+    if (opts.hidden_watch == null and (opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
+        if (opts.sandbox) |sandbox| if (sandbox.enabled) {
+            hidden_watch = try .takeIn(allocator, opts.cwd_abs, sandbox.deny_read);
+        };
+        opts.hidden_watch = &hidden_watch;
+    }
     var test_integrity_state = test_integrity_mod.State{};
     defer test_integrity_state.deinit(allocator);
     if ((opts.test_integrity != null or opts.check_gate != null) and (depth == 0 or opts.root_process_obligations)) {
-        try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, opts.abort);
+        try test_integrity_state.arm(allocator, if (opts.cwd_abs.len > 0) opts.cwd_abs else null, gitConfinement(&opts), opts.abort);
     }
     // A run that ended without a scan after its last tool (turn cap, abort,
     // error) is scanned once more there, so the report shows the end state.
@@ -2702,7 +2771,7 @@ fn runCounted(
     var verifier_borrowed_turns: u32 = 0;
     if (verifier_armed) {
         verifier_gate.task_statement = try allocator.dupe(u8, latestUserText(conversation));
-        verifier_gate.base_head = @import("../agents/isolation.zig").headOf(allocator, opts.cwd_abs, opts.abort);
+        verifier_gate.base_head = @import("../agents/isolation.zig").headOf(gitConfinement(&opts), allocator, opts.cwd_abs, opts.abort);
     }
     // 元规则①:全部 host 注入共享一个计量器——各门自证有界不蕴含合成
     // 有界(Lean HostInjectionMeter.consumed_never_exceeds_cap 对任意门
@@ -3444,6 +3513,9 @@ const TurnDriver = struct {
             session: @import("metacodes-kernel").session_id.SessionId,
             boundary: ?execution_effect.Boundary,
             actor_id: @import("metacodes-kernel").session_id.SessionId,
+            observer: ?RetryObserver,
+            attempt_started_ns: util_time.Nanos = 0,
+            last_failure: []const u8 = "",
             request_sha256: [64]u8 = [_]u8{'0'} ** 64,
             logical_turn: u32 = 0,
             context_generation: u32 = 0,
@@ -3466,6 +3538,11 @@ const TurnDriver = struct {
                 return self.startAttempt(first_attempt);
             }
 
+            fn noteFailure(state: *anyopaque, failure: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(state));
+                self.last_failure = failure;
+            }
+
             fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
@@ -3474,7 +3551,19 @@ const TurnDriver = struct {
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
                 self.be.emitEvent(self.session, .{ .retry_notice = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms } });
+                self.announce(attempt, max, self.last_failure, delay_ms);
                 return true;
+            }
+
+            fn announce(self: *const @This(), failed_attempt: u32, max_attempts: u32, failure: []const u8, delay_ms: u64) void {
+                const observer = self.observer orelse return;
+                observer.notify(.{
+                    .failed_attempt = failed_attempt,
+                    .max_attempts = max_attempts,
+                    .failure = failure,
+                    .waited_ms = elapsedSinceNs(self.attempt_started_ns),
+                    .delay_ms = delay_ms,
+                });
             }
 
             fn beforeAttempt(state: *anyopaque, attempt: u32, max: u32) bool {
@@ -3487,6 +3576,7 @@ const TurnDriver = struct {
 
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
                 if (physical_attempt == 0 or physical_attempt > self.max_attempts) return false;
+                self.attempt_started_ns = util_time.nowNs();
                 model_error.noteAttempt();
                 const boundary = self.boundary orelse {
                     self.active_attempt = physical_attempt;
@@ -3540,11 +3630,13 @@ const TurnDriver = struct {
             .session = sess,
             .boundary = opts.execution_boundary,
             .actor_id = opts.agent_ident orelse sess,
+            .observer = opts.retry_observer,
         };
         var reporter = provider_mod.RetryReporter{
             .state = @ptrCast(&retry_ui),
             .failedFn = RetryUi.failed,
             .beforeAttemptFn = RetryUi.beforeAttempt,
+            .failureFn = RetryUi.noteFailure,
         };
 
         // 1+2. 构造当前这一轮的 API 请求并发送。若建连/收头阶段或 SSE error
@@ -3567,6 +3659,7 @@ const TurnDriver = struct {
         const run_stream_retries_at_request = stream_turn_retries;
         var turn_stop_reason: api_stream.StopReason = .unknown;
         var leaked_call_lost = false;
+        var leaked_call_recovered = false;
         var rid_for_turn: log.RequestId = undefined;
         // Re-issue counter for this turn. A context recovery or a mid-stream
         // retry produces a *different* Provider response, so it opens a new
@@ -4306,12 +4399,14 @@ const TurnDriver = struct {
             if (stream_completed and mayHoldLeakedCall(&draft, turn_stop_reason)) {
                 var leak_arena = std.heap.ArenaAllocator.init(allocator);
                 defer leak_arena.deinit();
-                switch (try leaked_tool_call.inspect(leak_arena.allocator(), draft.thinking.items, gated_tool_defs)) {
+                const place = leakPlace(&draft);
+                switch (try inspectLeak(leak_arena.allocator(), &draft, place, .of(provider, opts.model_override), gated_tool_defs)) {
                     .none => {},
                     .unrecoverable => leaked_call_lost = true,
                     .recovered => |leak| {
-                        log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the reasoning", .{leak.calls.len});
-                        try replaceLeakWithCalls(&draft, leak.reasoning_len, leak.calls, rid);
+                        leaked_call_recovered = true;
+                        log.warnId("agent", rid, "recovered {d} tool call(s) leaked into the {s}", .{ leak.calls.len, @tagName(place) });
+                        try replaceLeakWithCalls(&draft, place, leak.kept_len, leak.calls, rid);
                         turn_stop_reason = .tool_use;
                         for (draft.tool_uses.items) |call| {
                             if (observeCandidate(opts.response_observer, candidate, .{ .tool_use = .{
@@ -4500,6 +4595,7 @@ const TurnDriver = struct {
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
                         announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, attempts_used, overload_attempts, @intCast(delay_ms));
+                        retry_ui.announce(attempts_used, overload_attempts, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
@@ -4517,13 +4613,19 @@ const TurnDriver = struct {
                         stream_cut_nudged = true;
                         try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                     }
+                    // Every attempt this request may make: the first, its
+                    // own re-issue (when this failure qualifies for it or
+                    // it was spent), and what is left of the Run's.
+                    const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
+                    const max_streams: u32 = 1 + @as(u32, own) +
+                        @as(u32, run_retry_cap -| run_stream_retries_at_request);
+                    retry_ui.announce(
+                        failed_streams,
+                        @max(max_streams, failed_streams + 1),
+                        streamFailureName(stream_failure),
+                        if (showed_output) opts.stream_retry_backoff_ms else 0,
+                    );
                     if (showed_output) {
-                        // Every attempt this request may make: the first, its
-                        // own re-issue (when this failure qualifies for it or
-                        // it was spent), and what is left of the Run's.
-                        const own: u8 = if (request_retry_eligible) STREAM_RETRIES_PER_REQUEST else request_stream_retries;
-                        const max_streams: u32 = 1 + @as(u32, own) +
-                            @as(u32, run_retry_cap -| run_stream_retries_at_request);
                         announceRetractedAttempt(
                             backend,
                             sess,
@@ -4633,29 +4735,30 @@ const TurnDriver = struct {
         progress_state.observeTurn(visible_model_text_bytes, has_tool_use, util_time.nowNs());
         // 本轮跟着工具调用 → 这段文字是执行过程中的可见说明,不是最终答案。
         if (has_tool_use) output_channel.close(.commentary, assistant_text.items);
-        // 模型这一轮恢复了(没被截断,或带着完整的工具调用往下走)→ 连续截断归零。
+        // 模型这一轮恢复了(没被截断也没写出残缺的调用,或带着完整的工具调用往下走;调用是从文字里还原出来的不算)→ 连续截断和重发计数一起归零。
         if (turn_stop_reason == .max_tokens) {
             if (lastCallWithoutRequiredArguments(last_msg.blocks, gated_tool_defs)) |call_index| try repaired_calls.append(allocator, call_index);
         }
         const cut_calls: []const usize = if (turn_stop_reason == .max_tokens) repaired_calls.items else &.{};
         const cut_calls_exhausted = cut_calls.len != 0 and continuation_streak >= MAX_CONTINUATIONS;
-        if (cut_calls.len != 0) {
-            continuation_streak = @min(continuation_streak + 1, MAX_CONTINUATIONS);
-        } else if (turn_stop_reason != .max_tokens or has_tool_use) continuation_streak = 0;
-
-        if (!leaked_call_lost) {
+        if (cut_calls.len != 0) continuation_streak = @min(continuation_streak + 1, MAX_CONTINUATIONS);
+        const turn_settled = !leaked_call_recovered and (if (turn_stop_reason == .max_tokens) has_tool_use and cut_calls.len == 0 else !leaked_call_lost);
+        if (turn_settled) {
+            continuation_streak = 0;
             leaked_call_resends = 0;
-        } else {
+        }
+
+        if (leaked_call_lost) {
             backend.emitEvent(sess, .{ .diag_turn_end = .{ .trace_id = trace_id, .depth = depth, .turn = turns + 1, .tool_calls = total_tool_calls } });
             if (leaked_call_resends == MAX_LEAKED_CALL_RESENDS) {
                 output_channel.close(.partial, assistant_text.items);
-                log.warnId("agent", rid, "tool call leaked into the reasoning again after {d} resend request(s); stopping", .{leaked_call_resends});
+                log.warnId("agent", rid, "tool call leaked as text again after {d} resend request(s); stopping", .{leaked_call_resends});
                 model_error.ensureAbnormalStop(.unknown, "malformed_tool_call", LEAKED_TOOL_CALLS_EXHAUSTED);
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
             leaked_call_resends += 1;
             output_channel.close(.commentary, assistant_text.items);
-            log.warnId("agent", rid, "tool call leaked into the reasoning could not be recovered; asking for it again {d}/{d}", .{ leaked_call_resends, MAX_LEAKED_CALL_RESENDS });
+            log.warnId("agent", rid, "tool call leaked as text could not be recovered; asking for it again {d}/{d}", .{ leaked_call_resends, MAX_LEAKED_CALL_RESENDS });
             try conversation.appendHostText(RESEND_LEAKED_TOOL_CALL);
             return .continue_run;
         }
@@ -5051,7 +5154,7 @@ const TurnDriver = struct {
                 // Where the work is now: a Run may have moved into a worktree.
                 const root = if (opts.host_services) |hs| hs.workingRoot() orelse opts.cwd_abs else opts.cwd_abs;
                 const cwd: ?[]const u8 = if (root.len > 0) root else null;
-                var outcome = check_gate_mod.runCheck(allocator, gate, cwd, opts.abort, check_gate_state) catch |err| {
+                var outcome = check_gate_mod.runCheck(allocator, gate, cwd, gitConfinement(&opts), opts.abort, check_gate_state) catch |err| {
                     backend.emitEvent(sess, .clear_current_tool);
                     switch (err) {
                         // Ctrl+C while the check ran: the answer before it stays final.
@@ -5065,6 +5168,10 @@ const TurnDriver = struct {
                 backend.emitEvent(sess, .clear_current_tool);
                 defer outcome.deinit(allocator);
                 check_gate_state.noteVerdict(&outcome);
+                if (try outcome.hiddenChangeNotice(allocator)) |text| {
+                    defer allocator.free(text);
+                    backend.emitEvent(sess, .{ .notification = .{ .message = text } });
+                }
                 // Only an enforced learning turn ever quotes the verdict.
                 if (opts.learning_turn) |learning| if (learning.mode == .enforce and (depth == 0 or opts.root_process_obligations))
                     learning_state.captureVerdict(allocator, gate.command, &outcome);
@@ -6048,6 +6155,10 @@ test "enumeration coverage gate ignores query wording before a successful recall
     try std.testing.expectEqual(KgEnumerationPending.none, kgEnumerationPending(&ledger, &.{}, true));
 }
 
+fn streamFailureName(failure: ?anyerror) []const u8 {
+    return if (failure) |err| @errorName(err) else "StreamError";
+}
+
 fn elapsedSinceNs(started_ns: util_time.Nanos) u64 {
     const now = util_time.nowNs();
     if (now <= started_ns) return 0;
@@ -6663,6 +6774,123 @@ fn pressureWithReserve(
         request_tokens,
         if (learned) |cap| @intCast(@min(cap, @as(u64, std.math.maxInt(usize)))) else null,
     );
+}
+
+pub const InputOverflow = struct {
+    pub const Kind = enum {
+        message,
+        pending_message,
+
+        pub fn code(self: Kind) []const u8 {
+            return switch (self) {
+                .message => "message_exceeds_context_window",
+                .pending_message => "pending_message_exceeds_context_window",
+            };
+        }
+    };
+
+    kind: Kind,
+    message_tokens: usize,
+    limit_tokens: usize,
+    window_tokens: usize,
+    position: usize = 0,
+
+    pub fn describe(self: InputOverflow, buf: []u8) []const u8 {
+        var size_buf: [3][24]u8 = undefined;
+        const size = approxTokens(&size_buf[0], self.message_tokens);
+        const limit = approxTokens(&size_buf[1], self.limit_tokens);
+        const window = approxTokens(&size_buf[2], self.window_tokens);
+        return switch (self.kind) {
+            .message => std.fmt.bufPrint(buf, "The message is about {s} tokens; this model takes at most {s} tokens for a message in one request (context window {s}). It was not sent and is not part of the conversation.", .{ size, limit, window }),
+            .pending_message => std.fmt.bufPrint(buf, "An earlier message (position {d}) that got no answer is about {s} tokens; this model takes at most {s} tokens for a message in one request (context window {s}). Nothing can be sent until that message is removed; the new message was not sent and is not part of the conversation.", .{ self.position, size, limit, window }),
+        } catch "The message is larger than this model's context window; it was not sent and is not part of the conversation.";
+    }
+
+    pub fn approxTokens(buf: []u8, tokens: usize) []const u8 {
+        if (tokens < 1000) return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "";
+        return std.fmt.bufPrint(buf, "{d}K", .{(tokens + 500) / 1000}) catch "";
+    }
+};
+
+pub fn userTextTokens(text: []const u8) usize {
+    return run_input_mod.recordTokens(text);
+}
+
+pub fn userMessageTokens(message: msg.Message) usize {
+    return estimateMessageTokens(message);
+}
+
+pub const InputRoom = struct {
+    fixed_tokens: usize,
+    limit_tokens: usize,
+    window_tokens: usize,
+
+    pub fn tokens(self: InputRoom) usize {
+        return self.limit_tokens -| self.fixed_tokens;
+    }
+
+    pub fn overflow(self: InputRoom, kind: InputOverflow.Kind, message_tokens: usize) InputOverflow {
+        return .{ .kind = kind, .message_tokens = message_tokens, .limit_tokens = self.tokens(), .window_tokens = self.window_tokens };
+    }
+};
+
+pub const RequestTools = struct {
+    defs: []const json_mod.ToolDefinition,
+    hide_deferred_tools: bool,
+    execution_policy: ?tools_mod.ToolExecutionPolicy,
+};
+
+pub fn inputRoom(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    system_prompt: ?[]const u8,
+    tools: RequestTools,
+    conversation: *const Conversation,
+) ?InputRoom {
+    const fixed = sentFixedTokens(allocator, provider, model_override, system_prompt, tools, conversation) catch
+        estimateNextRequestTokensFallback(&Conversation.init(allocator), system_prompt, null, null, tools.defs);
+    const pressure = pressureFor(provider, model_override, null, fixed);
+    if (pressure.isAtBlockingLimit()) return null;
+    return .{ .fixed_tokens = fixed, .limit_tokens = pressure.blocking_limit, .window_tokens = pressure.raw_context_window };
+}
+
+fn sentFixedTokens(
+    allocator: std.mem.Allocator,
+    provider: provider_mod.Provider,
+    model_override: ?[]const u8,
+    system_prompt: ?[]const u8,
+    tools: RequestTools,
+    conversation: *const Conversation,
+) !usize {
+    const window_start = toolWindowStart(conversation, tools.hide_deferred_tools);
+    const tool_window = try tool_window_mod.open(allocator, tools.defs, conversation.messages.items[0..window_start]);
+    defer tool_window.deinit(allocator);
+    var effective_tools = try buildEffectiveToolSet(allocator, tool_window.defs, tools.hide_deferred_tools, tools.execution_policy, provider);
+    defer effective_tools.deinit(allocator);
+    var projected_prompt = ProjectedPrompt{};
+    defer projected_prompt.deinit(allocator);
+    const prompt = try projected_prompt.project(allocator, system_prompt, effective_tools.policy_filtered orelse tool_window.defs, effective_tools.defs);
+    return estimateApiRequestTokens(allocator, provider, &.{}, prompt, effective_tools.defs, model_override);
+}
+
+pub fn inputOverflow(room: InputRoom, conversation: *const Conversation, input_tokens: usize) ?InputOverflow {
+    if (input_tokens >= room.tokens()) return room.overflow(.message, input_tokens);
+    const active = conversation.activeMessages();
+    var index = active.len;
+    while (index > 0) {
+        index -= 1;
+        const message = active[index];
+        if (message.role == .assistant) break;
+        if (!conversation_mod.isUserPrompt(message)) continue;
+        const tokens = estimateMessageTokens(message);
+        if (tokens >= room.tokens()) {
+            var pending = room.overflow(.pending_message, tokens);
+            pending.position = conversation.activeStart() + index + 1;
+            return pending;
+        }
+    }
+    return null;
 }
 
 const OutputCrowding = struct {
@@ -9729,9 +9957,9 @@ test "auto-compact 触发 PreCompact + PostCompact hook(G-rest 接线,端到端)
     const pre_marker = try std.fmt.bufPrintZ(&marker_buf, "{s}/precompact-fired.marker", .{root_buf[0..root_len]});
     const pre_cmd = try std.fmt.allocPrint(a, "touch -- {s}", .{pre_marker});
     defer a.free(pre_cmd);
-    const pre_cmds = [_][]const u8{pre_cmd};
+    const pre_cmds = [_]hooks_mod.HookCommand{.{ .command = pre_cmd }};
     const pre_entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &pre_cmds }};
-    const post_cmds = [_][]const u8{"echo '{\"additionalContext\":\"ACTIVE_SKILL_REINJECTED\"}'"};
+    const post_cmds = [_]hooks_mod.HookCommand{.{ .command = "echo '{\"additionalContext\":\"ACTIVE_SKILL_REINJECTED\"}'" }};
     const post_entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
     const hs = hooks_mod.HookSet{ .pre_tool_use = &.{}, .pre_compact = &pre_entries, .post_compact = &post_entries, .allocator = a };
 
@@ -9760,7 +9988,7 @@ test "fireStopHook:顶层触发 + 传入 last_message;subagent(depth!=0)不触�
     pfs.unlinkPath(marker.ptr) catch {};
     const hook_cmd = try std.fmt.allocPrint(a, "cat > {s}", .{marker});
     defer a.free(hook_cmd);
-    const cmds = [_][]const u8{hook_cmd};
+    const cmds = [_]hooks_mod.HookCommand{.{ .command = hook_cmd }};
     const entries = [_]hooks_mod.HookEntry{.{ .matcher = "*", .commands = &cmds }};
     const hs = hooks_mod.HookSet{ .pre_tool_use = &.{}, .stop = &entries, .allocator = a };
 
@@ -10288,6 +10516,35 @@ test "buildEffectiveToolSet hides deferred tools for compact estimate" {
     defer effective.deinit(a);
     try std.testing.expectEqual(@as(usize, 1), effective.defs.len);
     try std.testing.expectEqualStrings("Read", effective.defs[0].name);
+}
+
+test "input room: deferred tools the request leaves out do not shrink the room a message has" {
+    const a = std.testing.allocator;
+    const description = "deferred tool description " ** 1024;
+    const deferred = [_]json_mod.ToolDefinition{
+        .{ .name = "Read", .description = "Read file contents", .input_schema = .{} },
+        .{ .name = "mcp__a__one", .description = description, .input_schema = .{}, .deferred = true },
+        .{ .name = "mcp__a__two", .description = description, .input_schema = .{}, .deferred = true },
+        .{ .name = "mcp__a__three", .description = description, .input_schema = .{}, .deferred = true },
+    };
+    const sent = [_]json_mod.ToolDefinition{deferred[0]};
+    var state = TestProviderState{ .max_input_tokens = 60_000 };
+    const provider = testProvider(&state);
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+
+    const hidden = inputRoom(a, provider, null, "system", .{ .defs = &deferred, .hide_deferred_tools = true, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    const only_sent = inputRoom(a, provider, null, "system", .{ .defs = &sent, .hide_deferred_tools = true, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    const shown = inputRoom(a, provider, null, "system", .{ .defs = &deferred, .hide_deferred_tools = false, .execution_policy = null }, &conversation) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(only_sent.fixed_tokens, hidden.fixed_tokens);
+    try std.testing.expect(shown.fixed_tokens >= hidden.fixed_tokens + 3 * Conversation.estimateTokens(description));
+
+    const fitting = hidden.tokens() - 1;
+    try std.testing.expect(fitting >= shown.tokens());
+    try std.testing.expectEqual(@as(?InputOverflow, null), inputOverflow(hidden, &conversation, fitting));
+    const left_out = inputOverflow(hidden, &conversation, hidden.tokens()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(InputOverflow.Kind.message, left_out.kind);
+    try std.testing.expectEqual(hidden.tokens(), left_out.limit_tokens);
 }
 
 test "buildEffectiveToolSet applies an execution policy before provider exposure" {
@@ -12153,17 +12410,26 @@ const ScriptedStopFake = struct {
     step: usize = 0,
     leaked_fragment: bool = false,
     rid: log.RequestId = undefined,
+    model_name: []const u8 = "deepseek-chat",
+    endpoint: []const u8 = "https://scripted.stop",
+    every_other_reply: ?Reply = null,
+    const Reply = struct { script: []const Ev, stop_reason: api_stream.StopReason };
+    fn reply(self: *const @This()) Reply {
+        if (self.every_other_reply) |other| if (self.sends % 2 == 0) return other;
+        return .{ .script = self.script, .stop_reason = self.stop_reason };
+    }
     fn state(ctx: *anyopaque) *@This() {
         return @ptrCast(@alignCast(ctx));
     }
     fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
         const self = state(ctx);
-        if (self.step >= self.script.len) {
+        const script = self.reply().script;
+        if (self.step >= script.len) {
             return null;
         }
         defer self.step += 1;
         const a = self.allocator;
-        return switch (self.script[self.step]) {
+        return switch (script[self.step]) {
             .text => |t| .{ .text = try a.dupe(u8, t) },
             .thinking => |t| .{ .thinking = try a.dupe(u8, t) },
             .reasoning => |t| .{ .reasoning_item = try a.dupe(u8, t) },
@@ -12179,7 +12445,7 @@ const ScriptedStopFake = struct {
     }
     fn streamDeinit(_: *anyopaque) void {}
     fn stop(ctx: *anyopaque) api_stream.StopReason {
-        return state(ctx).stop_reason;
+        return state(ctx).reply().stop_reason;
     }
     fn requestId(ctx: *anyopaque) log.RequestId {
         return state(ctx).rid;
@@ -12203,8 +12469,8 @@ const ScriptedStopFake = struct {
     fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
         return error.UnexpectedTestCall;
     }
-    fn model(_: *anyopaque) []const u8 {
-        return "scripted-stop-fake";
+    fn model(ctx: *anyopaque) []const u8 {
+        return state(ctx).model_name;
     }
     fn maxTokens(_: *anyopaque) u32 {
         return 16_384;
@@ -12218,8 +12484,8 @@ const ScriptedStopFake = struct {
     fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
         return false;
     }
-    fn endpointId(_: *anyopaque) []const u8 {
-        return "https://scripted.stop";
+    fn endpointId(ctx: *anyopaque) []const u8 {
+        return state(ctx).endpoint;
     }
     fn provider(self: *@This()) provider_mod.Provider {
         return .{ .ctx = @ptrCast(self), .modelFn = model, .sendStreamFn = sendStream, .sendStreamRetryFn = sendStreamRetry, .sendFn = send, .maxTokensFn = maxTokens, .maxInputTokensFn = maxInputTokens, .reasoningEffortFn = reasoningEffort, .supportsFn = supports, .endpointIdFn = endpointId };
@@ -12238,6 +12504,9 @@ const ScriptedStopRun = struct {
     max_turns: u32 = 1,
     permission_mode: types.PermissionMode = .bypass_permissions,
     tool_defs: []const json_mod.ToolDefinition = &.{},
+    model: []const u8 = "deepseek-chat",
+    endpoint: []const u8 = "https://scripted.stop",
+    every_other_reply: ?ScriptedStopFake.Reply = null,
 
     fn init(self: *ScriptedStopRun) !void {
         const a = std.testing.allocator;
@@ -12263,7 +12532,7 @@ const ScriptedStopRun = struct {
 
     fn go(self: *ScriptedStopRun, stop_reason: api_stream.StopReason, script: []const ScriptedStopFake.Ev) !RunResult {
         const a = std.testing.allocator;
-        var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason };
+        var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason, .model_name = self.model, .endpoint = self.endpoint, .every_other_reply = self.every_other_reply };
         const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
         const perm = permission_mod.createContext(self.permission_mode, a);
         defer self.sends = fake.sends;
@@ -12490,7 +12759,8 @@ test "a signed reasoning item goes with the turn when an unrecognized stop meets
 }
 
 const WRITE_TOOL = [_]json_mod.ToolDefinition{.{ .name = "Write", .description = "", .input_schema = .{ .required = &.{ "file_path", "content" } } }};
-const LEAKED_WRITE = "Write it.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{s}/out.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">whole</｜DSML｜ parameter>";
+const LEAKED_WRITE = "Write it.</think>\n\n" ++ LEAKED_WRITE_CALL;
+const LEAKED_WRITE_CALL = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Write\">\n<｜DSML｜ parameter name=\"file_path\" string=\"true\">{s}/out.txt</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">whole</｜DSML｜ parameter>";
 
 test "a tool call leaked into the reasoning runs as a real call and leaves the reasoning" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -12512,29 +12782,211 @@ test "a tool call leaked into the reasoning runs as a real call and leaves the r
     try std.testing.expectEqualStrings("Write", reply[1].tool_use.name);
 }
 
-test "a leaked tool call is still subject to the permission mode" {
+test "a tool call leaked into the answer runs as a real call and leaves the answer" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var fixture: ScriptedStopRun = undefined;
     try fixture.init();
     defer fixture.deinit();
     fixture.tool_defs = &WRITE_TOOL;
-    fixture.permission_mode = .dont_ask;
-    _ = try fixture.go(.end_turn, &.{.{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) }});
-    try std.testing.expect(!fixture.wrote());
-    try std.testing.expect(fixture.conversation.messages.items[2].blocks[0].tool_result.is_error);
+    const signed = "{\"signature\":\"covers the reasoning\"}";
+    const result = try fixture.go(.end_turn, &.{
+        .{ .thinking = "Need a file." },
+        .{ .reasoning = signed },
+        .{ .text = "Writing it.\n\n" },
+        .{ .text = try fixture.input(arena_state.allocator(), LEAKED_WRITE_CALL) },
+    });
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expect(fixture.wrote());
+    const reply = fixture.conversation.messages.items[1].blocks;
+    try std.testing.expectEqual(@as(usize, 4), reply.len);
+    try std.testing.expectEqualStrings(signed, reply[0].reasoning_item.json);
+    try std.testing.expectEqualStrings("Need a file.", reply[1].thinking);
+    try std.testing.expectEqualStrings("Writing it.", reply[2].text);
+    try std.testing.expectEqualStrings("Write", reply[3].tool_use.name);
+}
+
+test "a leaked tool call is still subject to the permission mode" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.permission_mode = .dont_ask;
+        const arena = arena_state.allocator();
+        _ = try fixture.go(.end_turn, &.{switch (place) {
+            .reasoning => .{ .thinking = try fixture.input(arena, LEAKED_WRITE) },
+            .answer => .{ .text = try fixture.input(arena, LEAKED_WRITE_CALL) },
+        }});
+        try std.testing.expect(!fixture.wrote());
+        try std.testing.expect(fixture.conversation.messages.items[2].blocks[0].tool_result.is_error);
+    }
 }
 
 test "a leaked tool call that cannot be recovered is asked for again and then stops the run" {
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 10;
+        const result = try fixture.go(.end_turn, &.{switch (place) {
+            .reasoning => .{ .thinking = fragment },
+            .answer => .{ .text = fragment },
+        }});
+        try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
+        try std.testing.expectEqual(MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+        const request = fixture.conversation.messages.items[2].blocks;
+        try std.testing.expectEqualStrings(RESEND_LEAKED_TOOL_CALL, request[request.len - 1].text);
+        try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
+        try std.testing.expectEqualStrings(LEAKED_TOOL_CALLS_EXHAUSTED, fixture.detail.?.view().message);
+    }
+}
+
+const OTHER_MODELS = [_][]const u8{ "scripted-stop-fake", "claude-opus-5-6", "gpt-6-astra" };
+
+test "a complete call written into the answer stays ordinary text unless the model is DeepSeek" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (OTHER_MODELS) |model| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.max_turns = 10;
+        fixture.model = model;
+        const written = try fixture.input(arena_state.allocator(), "Writing it.\n\n" ++ LEAKED_WRITE_CALL);
+        const result = try fixture.go(.end_turn, &.{.{ .text = written }});
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expect(!fixture.wrote());
+        try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+        try std.testing.expectEqual(@as(usize, 2), fixture.conversation.len());
+        const reply = fixture.conversation.messages.items[1].blocks;
+        try std.testing.expectEqual(@as(usize, 1), reply.len);
+        try std.testing.expectEqualStrings(written, reply[0].text);
+    }
+}
+
+test "an incomplete call written into the answer stays ordinary text unless the model is DeepSeek" {
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    for (OTHER_MODELS) |model| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 10;
+        fixture.model = model;
+        const result = try fixture.go(.end_turn, &.{.{ .text = fragment }});
+        try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
+        try std.testing.expectEqual(@as(u32, 1), fixture.sends);
+        try std.testing.expect(fixture.detail == null);
+        try std.testing.expectEqual(@as(usize, 2), fixture.conversation.len());
+        try std.testing.expectEqualStrings(fragment, fixture.conversation.messages.items[1].blocks[0].text);
+    }
+}
+
+test "a call written into the reasoning is recovered whatever the model is called" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (OTHER_MODELS) |model| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.model = model;
+        _ = try fixture.go(.end_turn, &.{.{ .thinking = try fixture.input(arena_state.allocator(), LEAKED_WRITE) }});
+        try std.testing.expect(fixture.wrote());
+    }
+}
+
+test "a call written into the answer runs when the model or its endpoint is DeepSeek" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const Route = struct { model: []const u8, endpoint: []const u8 };
+    for ([_]Route{
+        .{ .model = "deepseek-chat", .endpoint = "https://scripted.stop" },
+        .{ .model = "DeepSeek-V4.1-Flash-1017", .endpoint = "https://scripted.stop" },
+        .{ .model = "deepseek/deepseek-v4-pro", .endpoint = "https://scripted.stop" },
+        .{ .model = "house-deployment", .endpoint = "https://api.deepseek.com/anthropic" },
+    }) |route| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.tool_defs = &WRITE_TOOL;
+        fixture.model = route.model;
+        fixture.endpoint = route.endpoint;
+        const result = try fixture.go(.end_turn, &.{.{ .text = try fixture.input(arena_state.allocator(), "Writing it.\n\n" ++ LEAKED_WRITE_CALL) }});
+        try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+        try std.testing.expect(fixture.wrote());
+        const reply = fixture.conversation.messages.items[1].blocks;
+        try std.testing.expectEqualStrings("Writing it.", reply[0].text);
+        try std.testing.expectEqualStrings("Write", reply[1].tool_use.name);
+    }
+}
+
+test "incomplete calls written into the answer that alternate with truncated replies stop the run within both limits" {
+    const incomplete = ScriptedStopFake.Reply{ .script = &.{.{ .text = "import numpy\nPY</｜DSML｜ parameter>" }}, .stop_reason = .end_turn };
+    const truncated = ScriptedStopFake.Reply{ .script = &.{.{ .text = "The first half of an answer" }}, .stop_reason = .max_tokens };
+    const Order = struct { first: ScriptedStopFake.Reply, second: ScriptedStopFake.Reply, stop_reason: StopReason };
+    for ([_]Order{
+        .{ .first = incomplete, .second = truncated, .stop_reason = .api_error },
+        .{ .first = truncated, .second = incomplete, .stop_reason = .max_tokens_exhausted },
+    }) |order| {
+        var fixture: ScriptedStopRun = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        fixture.max_turns = 40;
+        fixture.every_other_reply = order.second;
+        const result = try fixture.go(order.first.stop_reason, order.first.script);
+        try std.testing.expectEqual(order.stop_reason, result.stop_reason);
+        try std.testing.expectEqual(2 * MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+    }
+}
+
+test "a reply that is neither incomplete nor truncated starts both counts again" {
+    const incomplete = ScriptedStopFake.Reply{ .script = &.{.{ .text = "import numpy\nPY</｜DSML｜ parameter>" }}, .stop_reason = .end_turn };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
     var fixture: ScriptedStopRun = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.max_turns = 10;
-    const result = try fixture.go(.end_turn, &.{.{ .thinking = "import numpy\nPY</｜DSML｜ parameter>" }});
-    try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
-    try std.testing.expectEqual(MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
-    const request = fixture.conversation.messages.items[2].blocks;
-    try std.testing.expectEqualStrings(RESEND_LEAKED_TOOL_CALL, request[request.len - 1].text);
-    try std.testing.expectEqualStrings("malformed_tool_call", fixture.detail.?.view().code.?);
-    try std.testing.expectEqualStrings(LEAKED_TOOL_CALLS_EXHAUSTED, fixture.detail.?.view().message);
+    fixture.max_turns = 9;
+    fixture.every_other_reply = incomplete;
+    const result = try fixture.go(.tool_use, &.{.{ .tool = .{ .id = "call_r", .name = "Read", .input = try fixture.input(arena_state.allocator(), MALFORMED_READ ++ "}}") } }});
+    try std.testing.expectEqual(StopReason.max_turns, result.stop_reason);
+    try std.testing.expectEqual(@as(u32, 9), fixture.sends);
+}
+
+test "a recovered call leaves both counts where they were, so alternating with incomplete or truncated replies still stops the run" {
+    const Ev = ScriptedStopFake.Ev;
+    const fragment = "import numpy\nPY</｜DSML｜ parameter>";
+    const incomplete_reasoning = [_]Ev{.{ .thinking = fragment }};
+    const incomplete_answer = [_]Ev{.{ .text = fragment }};
+    const truncated = [_]Ev{.{ .text = "The first half of an answer" }};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]LeakPlace{ .reasoning, .answer }) |place| {
+        for ([_]StopReason{ .api_error, .max_tokens_exhausted }) |expected| {
+            var fixture: ScriptedStopRun = undefined;
+            try fixture.init();
+            defer fixture.deinit();
+            fixture.tool_defs = &WRITE_TOOL;
+            fixture.max_turns = 40;
+            if (place == .reasoning) fixture.model = "claude-opus-5-6";
+            const recovered = [_]Ev{switch (place) {
+                .reasoning => .{ .thinking = try fixture.input(arena, LEAKED_WRITE) },
+                .answer => .{ .text = try fixture.input(arena, LEAKED_WRITE_CALL) },
+            }};
+            fixture.every_other_reply = .{ .script = &recovered, .stop_reason = .end_turn };
+            const result = if (expected == .api_error)
+                try fixture.go(.end_turn, if (place == .reasoning) &incomplete_reasoning else &incomplete_answer)
+            else
+                try fixture.go(.max_tokens, &truncated);
+            try std.testing.expectEqual(expected, result.stop_reason);
+            try std.testing.expectEqual(2 * MAX_LEAKED_CALL_RESENDS + 1, fixture.sends);
+            try std.testing.expect(fixture.wrote());
+        }
+    }
 }

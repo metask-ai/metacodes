@@ -1873,3 +1873,214 @@ fn a_resume_that_cannot_open_the_session_names_it_once_and_exits_1() {
     assert!(!has_session_id(&stderr), "{stderr}");
     assert_eq!(provider.bodies().len(), 1);
 }
+
+#[test]
+fn the_full_screen_says_once_that_a_sandbox_in_the_settings_is_not_used() {
+    let notice = metacodes_tui::app::startup::SANDBOX_UNUSED;
+    let provider = MockProvider::start(vec![]);
+    let state = tempfile::tempdir().expect("state");
+    let work = tempfile::tempdir().expect("workspace");
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    spec.cols = 200;
+    spec.env.push((
+        metacodes_tui::app::startup::SANDBOX_UNUSED_ENV.into(),
+        "1".into(),
+    ));
+    let mut s = Session::start(spec, work);
+    let shown = |s: &Session| s.lines().iter().filter(|l| l.contains(notice)).count();
+    s.wait_to_show("the notice", 1, shown);
+    s.wait_for("the prompt", |s| screen_has(s, PLACEHOLDER));
+    assert_eq!(shown(&s), 1, "{}", s.dump());
+    quit(&mut s);
+    s.wait_to_show("the conversation left in the terminal", 1, shown);
+    let beside_it = |s: &Session| {
+        s.lines()
+            .iter()
+            .filter(|l| l.contains(notice) && !l.contains('⎿'))
+            .count()
+    };
+    assert_eq!(beside_it(&s), 0, "{}", s.dump());
+}
+
+const OVERSIZE_MARK: &str = "OVERSIZE-MARK";
+const LEFT_OUT: &str = "a message too large for the window left out of the conversation";
+const CTRL_U: &[u8] = b"\x15";
+
+fn oversized_text() -> String {
+    let mut text = String::from(OVERSIZE_MARK);
+    text.push_str(&"h".repeat(1024 * 1024));
+    text
+}
+
+fn paste_in_chunks(s: &mut Session, text: &str) {
+    let bytes = bracketed_paste(text);
+    for chunk in bytes.chunks(16 * 1024) {
+        s.send(chunk);
+        s.settle(std::time::Duration::ZERO);
+    }
+}
+
+fn saved_transcripts_with_mark(state: &std::path::Path) -> Vec<std::path::PathBuf> {
+    files_named(state, "transcript.jsonl")
+        .into_iter()
+        .filter(|p| {
+            std::fs::read_to_string(p)
+                .map(|t| t.contains(OVERSIZE_MARK))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the frame mark arrives before the screen it marks"
+)]
+fn a_paste_too_large_for_the_window_is_not_sent_and_goes_back_to_the_input_box() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), LEFT_OUT) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("small answer".into())]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    paste_in_chunks(&mut s, &oversized_text());
+    s.wait_for("placeholder", |s| {
+        s.draft_lines().concat().starts_with("[Pasted text #")
+    });
+    let placeholder = s.draft_lines().concat();
+    s.send(ENTER);
+    s.wait_for("refusal", |s| {
+        screen_has(s, "Not sent: The message is about")
+    });
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert_eq!(s.draft_lines().concat(), placeholder, "{}", s.dump());
+    assert!(
+        screen_has(&s, "Your text is back in the input box."),
+        "{}",
+        s.dump()
+    );
+    assert!(!screen_has(&s, "/retry"), "{}", s.dump());
+    assert!(provider.bodies().is_empty());
+    assert!(saved_transcripts_with_mark(state.path()).is_empty());
+
+    s.send(CTRL_U);
+    s.wait_for("empty draft", |s| s.draft_lines().concat().is_empty());
+    type_line(&mut s, "hi");
+    s.wait_for("answer", |s| screen_has(s, "⏺ small answer"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1);
+    let texts = kernel_support::user_texts(&bodies[0]);
+    assert!(texts.iter().any(|t| t.trim() == "hi"), "{texts:#?}");
+    assert!(
+        !texts.iter().any(|t| t.contains(OVERSIZE_MARK)),
+        "{texts:#?}"
+    );
+    assert!(saved_transcripts_with_mark(state.path()).is_empty());
+}
+
+fn append_unanswered_oversized_message(state: &std::path::Path) -> String {
+    let transcripts = files_named(state, "transcript.jsonl");
+    assert_eq!(transcripts.len(), 1, "{transcripts:?}");
+    let path = &transcripts[0];
+    let saved = std::fs::read_to_string(path).expect("transcript");
+    let line = saved
+        .lines()
+        .find(|l| l.contains("\"role\":\"user\"") && l.contains("hello"))
+        .expect("the first message's line");
+    let mut record: serde_json::Value = serde_json::from_str(line).expect("record");
+    let mut replaced = 0;
+    for block in record["blocks"].as_array_mut().expect("blocks") {
+        if block["type"] == "text" && block["text"] == "hello" {
+            block["text"] = serde_json::Value::String(oversized_text());
+            replaced += 1;
+        }
+    }
+    assert_eq!(replaced, 1, "{line}");
+    let mut out = saved.clone();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&record.to_string());
+    out.push('\n');
+    std::fs::write(path, out).expect("write transcript");
+    let meta_path = path.with_file_name("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).expect("meta")).expect("meta");
+    if let Some(count) = meta["message_count"].as_u64() {
+        meta["message_count"] = json!(count + 1);
+    }
+    std::fs::write(&meta_path, meta.to_string()).expect("write meta");
+    path.parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .expect("session id")
+        .to_string()
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "#1784: under ConPTY the resumed first frame is not on the screen when its mark arrives"
+)]
+fn a_resumed_session_stuck_on_an_oversized_unanswered_message_is_freed_by_rewind() {
+    if kernel_support::skip_below_kernel_version((0, 23, 1), LEFT_OUT) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Text("first answer".into()),
+        Step::Text("answer after the rewind".into()),
+    ]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "hello");
+    s.wait_for("answer", |s| screen_has(s, "⏺ first answer"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    quit(&mut s);
+    drop(s);
+    let id = append_unanswered_oversized_message(state.path());
+
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), Some(&id)), dir);
+    s.wait_for("resumed", |s| s.status().contains("input"));
+    type_line(&mut s, "next one");
+    s.wait_for("refusal", |s| screen_has(s, "Not sent: An earlier message"));
+    s.wait_for("back to input", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "/rewind"), "{}", s.dump());
+    assert!(screen_has(&s, "/clear"), "{}", s.dump());
+    assert!(!screen_has(&s, "/retry"), "{}", s.dump());
+    assert_eq!(s.draft_lines().concat(), "next one", "{}", s.dump());
+    assert_eq!(provider.bodies().len(), 1);
+
+    s.send(CTRL_U);
+    s.wait_for("empty draft", |s| s.draft_lines().concat().is_empty());
+    type_line(&mut s, "/rewind");
+    s.wait_for("rewound", |s| screen_has(s, "Removed your last message"));
+    s.wait_for("text back", |s| {
+        s.draft_lines().concat().starts_with("[Pasted text #")
+    });
+    assert_eq!(provider.bodies().len(), 1);
+
+    s.send(CTRL_U);
+    s.wait_for("empty draft", |s| s.draft_lines().concat().is_empty());
+    type_line(&mut s, "after");
+    s.wait_for("answer", |s| screen_has(s, "⏺ answer after the rewind"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 2);
+    let texts = kernel_support::user_texts(&bodies[1]);
+    assert!(texts.iter().any(|t| t.trim() == "after"), "{texts:#?}");
+    assert!(
+        !texts.iter().any(|t| t.contains(OVERSIZE_MARK)),
+        "{texts:#?}"
+    );
+    assert!(saved_transcripts_with_mark(state.path()).is_empty());
+}

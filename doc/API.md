@@ -95,7 +95,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 38 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 39 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -153,7 +153,7 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 38 lets applications on one computer share saved
+AgentCore ABI revision 39 lets applications on one computer share saved
 sessions: `transcript->session_occupancy` tells who has a session,
 `transcript->request_handoff` and `session_control->handoff` pass it on while
 its holder is idle, `sync_gate_code` keeps a Session from changing a
@@ -179,7 +179,7 @@ UTC `created_at_ms` (note: Windows uses the current timezone offset only rather
 than historical DST offsets, so historical sessions across a DST boundary may
 shift by 1 hour in `display_label`).
 
-AgentCore ABI revision 38 carries `RunContextV1.job_id`, set only on a Host tool
+AgentCore ABI revision 39 carries `RunContextV1.job_id`, set only on a Host tool
 call made by a background sub-agent, and the Session callback flag
 `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4). With the flag off, a background
 sub-agent is not offered the Host tools; Python and Node default it on. A
@@ -196,7 +196,7 @@ the route's `protocol` and a displayable `message`; Anthropic Messages leaves
 out all five, Bedrock Converse `response_format`, `prompt_cache_key` and
 `parallel_tool_calls` among others (the run policy section of
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md) lists them for each route).
-AgentCore ABI revision 38 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 39 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`, `_TASK_EVIDENCE`,
 `_TASK_VERIFICATION`; `_ALL` sets every
@@ -441,7 +441,7 @@ normative model; the entry points are:
 | Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. A chosen model is never replaced by the list. A Metask sign-in with no chosen model starts on a DeepSeek model from the list: `deepseek-v4-pro` when the gateway lists it, otherwise the first listed model whose id starts with `deepseek` in any ASCII case (`DeepSeek-V3.2` counts; `deepseek-v4-pro` itself is matched exactly). The start says so once: the TUI shows, and a headless start prints on stderr, `No model was chosen; started on <model>. /model chooses another.` That model is not saved as the chosen model, so the next such start takes it from the list again. When the list has no DeepSeek model, or there is no list, the interactive TUI opens unbound (its banner reads `not set — /model chooses one`), and on a terminal the first-start chooser asks for a model once (`/login metask` chooses at once); a headless start (`-p`, `-`, `serve`, teammates) exits 2 before any turn with `error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.` `METACODES_NO_PROBE` skips the request and uses only the kept copy. Scope boundary: this changes only the sign-in flow. The Metask API key route (`--api-key`, or `METASK_API_KEY` alone) is unchanged: with no model it still binds the first listed model, as before. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
 | Metask session, chosen model | a start on the Metask session with a chosen model (`--model`, `METACODES_MODEL`, `--provider metask --model`, `.env` `METACODES_MODEL` or `auth.json` `selected_model`) binds it from the gateway's `GET <gateway>/v1/models` list (#1559), read once at start and handed to the session, so the start makes no second listing. A chosen model is listed even with `METACODES_NO_PROBE` set, as the session's own listing was before; only when the gateway does not answer with a model list does it bind from the list kept on this machine, and with neither it keeps the compiled route. The route is the wire the list offers the model on: a model whose entry offers only `capabilities.endpoints.chat_completions` (its `messages` endpoint `false`, absent or not a boolean) binds `openai_chat` at `<gateway>/v1/chat/completions` and never `/v1/messages`; a model the list offers on both wires keeps Messages; an entry that declares neither keeps Messages as before. The AgentCore offer list (`offers` without `refresh`) answers a cold process with the list kept for the signed-in gateway, so a TUI start picks the same wire without asking the gateway. When that kept list is older than the gateway and a turn sent to Messages is answered `unsupported_endpoint`, AgentCore lists the gateway once and, if the current list offers the model on Chat Completions only, sends the turn once more to `<gateway>/v1/chat/completions` and keeps the session there (#1571); otherwise the turn ends with the refusal. The API-key route is unchanged: it lists Messages models only, and a gateway answer `unsupported_endpoint` to a request sent to Messages ends `-p` with `Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions`; a refused request that already went to Chat Completions (`--openai-protocol chat_completions`) gets no such line (#1572) |
-| `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), deletes the copy of the session's model list kept on this machine, and prints one line (`Logged out of Metask.`, or `Not signed in to Metask.` when nothing was stored) with a `warning:` line only when the revocation failed or timed out, a stored default could not be checked, or a `METASK_API_KEY` left in the shell or `.env` still signs a start in (named, never printed, never removed); a symlinked `auth.json` is followed (its target is removed, then the link; a dangling link is removed alone on POSIX, and refused on Windows, where a link target cannot be read, so nothing is removed), and a link to anything other than a regular file, or a target that cannot be reached, refuses the logout before the session is revoked, so nothing is removed and the session stays as it was; `logout --provider <id>` prints `Logged out of <label>.` only when everything it held was removed. For an id not defined here, when something stayed it prints only the `warning:` line for what is left and exits 1; for a defined provider the same failure is `Logout failed: the stored key could not be removed` (or `Logout failed: the stored sign-in could not be removed`) and exits 1. The warning lines it can print: `<label> could not revoke it; it stays valid there until it expires.`, `<label> did not answer the revocation in time; it may stay valid there until it expires.`, `the key still works on <label> until you delete it there: <url>`, `<id> is not defined here, so its login was not revoked at the server.`, `the stored key for <id> could not be removed: <path>`, `the stored login for <id> could not be removed: <path>`, and for Metask `the stored default could not be checked (<error>)`. `logout --provider metask` is the same (#499) |
+| `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), deletes the copy of the session's model list kept on this machine, and prints one line (`Logged out of Metask.`, or `Not signed in to Metask.` when nothing was stored) with a `warning:` line only when the revocation failed or timed out, a stored default could not be checked, or a `METASK_API_KEY` left in the shell or `.env` still signs a start in (named, never printed, never removed); a symlinked `auth.json` is followed (its target is removed, then the link; a dangling link is removed alone on POSIX, and refused on Windows, where a link target cannot be read, so nothing is removed), and a link to anything other than a regular file, or a target that cannot be reached, refuses the logout before the session is revoked, so nothing is removed and the session stays as it was; `logout --provider <id>` prints `Logged out of <label>.` only when everything it held was removed. For an id not defined here, when something stayed it prints only the `warning:` line for what is left and exits 1; for a defined provider the same failure is `Logout failed: the stored key could not be removed` (or `Logout failed: the stored sign-in could not be removed`) and exits 1. The warning lines it can print: `<label> could not revoke it; it stays valid there until it expires.`, `<label> did not answer the revocation in time; it may stay valid there until it expires.`, `the key still works on <label> until you delete it there: <url>`, `<id> is not defined here, so its login was not revoked at the server.`, `the stored key for <id> could not be removed: <path>`, `the stored login for <id> could not be removed: <path>`, and for Metask `the stored default could not be checked (<error>)`. When an older install left its state in `<prefix>/state` and the install now uses `~/.metacodes`, a Metask logout also prints `note: an older install left a copy of your sign-in and keys in <prefix>/state (<files>); delete them there if you no longer need them.`, naming whichever of `auth.json`, `oauth`, `mcp-oauth`, `sealed-credentials.json`, `keys` and `.env` are there; nothing there is removed. `logout --provider metask` is the same (#499) |
 | `--channel <id>` | narrow to one endpoint/region/plan/account binding |
 | `--offer <offer-id>` | pin one exact reproducible route |
 | `--base-url <url>` | validated against the selected profile and route policy before any request URL is built; a trailing endpoint suffix matching the route's own suffix (`/chat/completions`, `/responses`, `/v1/messages`, or a custom route's `path_suffix`) is dropped once so the base and the full endpoint both send to the same URL without repeating the suffix; on an Anthropic Messages route a trailing `/v1` is also dropped before `/v1/messages` (`<url>/v1` and `<url>` both send to `<url>/v1/messages`), as it is for a `base_url` in `config.json` |
@@ -718,7 +718,10 @@ and everything after it are dropped: later prompts, replies, tool calls and
 tool results. They are discarded, not kept as a branch. In the built-in
 Zig interface, `/edit` alone lists the messages that can be edited with their
 numbers. `metacodes-tui` has no `/edit`: there `/retry` reruns the last
-message.
+message, and `/rewind` removes the user's messages after the last answer that
+got no answer and puts their text back in the input box (a large text as a
+paste placeholder). Answered turns stay; with every message answered it says
+so and changes nothing.
 
 - **Persistence.** Dropping messages rewrites the transcript from the live
   conversation at its next flush (the rewrite `/retry` uses), so a resumed
@@ -1052,8 +1055,12 @@ background when it opens, and a run that needs it waits at most 60 seconds
 (`auto_download` off, the download failed, timed out or was cancelled, or the
 build pins no archive), the run is refused with a hint to run
 `metacodes lean install`; it never runs without the rules. A project without
-active project rules makes no request. `lean_kernel` is validated strictly: a
-`lean_kernel` that is not an object, an unknown key inside it, a non-boolean
+active project rules makes no request. AgentCore packages pin no archive and do
+not download the kernel: a host that enforces project rules is started with
+`METACODES_LEAN_KERNEL_PATH` and `METACODES_LEAN_KERNEL_SHA256` set to the
+`path` and `sha256` that `metacodes lean status --json` prints, using the
+metacodes version that activated the rules. `lean_kernel` is validated
+strictly: a `lean_kernel` that is not an object, an unknown key inside it, a non-boolean
 `auto_download` or an invalid `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` is an error,
 which `lean status` and `doctor` report. `metacodes terminal-setup
 [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]` (also
@@ -1110,6 +1117,12 @@ or ends), and a drag also copies to the Windows clipboard and, in a local
 session, a right-click pastes the Windows clipboard's text into the prompt
 as one paste; Windows Terminal selects for itself with Shift held
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#on-windows)).
+A scheduled prompt that comes due (`CronCreate`, `ScheduleWakeup`) starts a
+turn once nothing is running or queued. While a list or form waits for the
+user (`/model`, `/skills`, `/resume`, `/login`, `/metask`, a feedback report,
+a Teamwork interview) it waits too, and runs once when that is closed;
+choosing another session there cancels it and says so. The transcript view,
+`/help` and the question that follows a failed turn do not hold it back.
 `metacodes mcp add <name> <url> [--type http|sse] [--header <name>=<value>]... [--force] [--no-check]`,
 `metacodes mcp add <name> [--env <name>=<value>]... [--force] [--no-check] -- <command> [<arg>...]`
 and `metacodes mcp add-json <name> '<json>'` write a server into `mcpServers`
@@ -1142,6 +1155,9 @@ ignored, because evaluation harnesses pass treatment configuration through
 this surface. Headless
 automation uses `-p/--print` (or `-` for stdin) with `--json`/`--stream-json`
 NDJSON output; introspection uses `--dump-prompt` and `--dump-plugins`.
+Before each retry of a model request, print mode writes one line to stderr,
+`model request attempt <n>/<max> failed after <s>s: <reason>; retrying in <s>s`;
+stdout and `--json` are unchanged.
 `metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
 takes the same print-mode options and prints the same
 output without the terminal UI; see [HEADLESS_RUNNER.md](HEADLESS_RUNNER.md).
@@ -1277,7 +1293,9 @@ removable by running uninstall again), and 2 means a usage error.
   has no full-screen terminal); without a full-screen terminal it prints
   `Resuming: <display_label>` to stderr in both cases, and a query the engine
   refuses exits 1 with the engine's single `error: --resume: ...` line, as the
-  CLI does. `metacodes-tui` exits 2
+  CLI does; on a full-screen terminal it opens the picker with the reason
+  ([when a session does not open](#when-a-session-does-not-open)).
+  `metacodes-tui` exits 2
   on an argument it does not take (`error: unknown flag '<argument>' (use
   --help to list supported flags)`), on an argument that is not UTF-8, and
   when `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` or
@@ -1360,7 +1378,7 @@ removable by running uninstall again), and 2 means a usage error.
   |---|---|
   | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/permissions`, `/transcript`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/memory` (list), `/release` (refused with the reason), `/resume` with or without a filter (`metacodes-tui` opens its session picker, prefilled with the filter; a session chosen there during a reply loads once the reply ends), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, and a command that only prints its usage |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
-  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/commit`, `/init`, `/review`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/rewind`, `/commit`, `/init`, `/review`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
@@ -1393,6 +1411,19 @@ removable by running uninstall again), and 2 means a usage error.
   keeps waiting plain text and shell lines, which run next. An `Esc` that
   arrives after the reply has ended on its own interrupts nothing, and the
   waiting commands run.
+  Until an interrupted reply has stopped, the footer says `Stopping…`, or
+  `Stopping… <tool> has not responded yet` while a tool call has not
+  returned; text typed meanwhile stays in the input box, also after `Enter`.
+  When it has not stopped 3 s after the interrupt, the footer adds
+  `ctrl+c to quit`: the next `Ctrl+C`, `Ctrl+D` (with an empty box) or
+  `/exit` prints `This turn is not saved yet. Press Ctrl-C again to force
+  quit` (`Press Ctrl-D again`, `Run /exit again`), and the one after that
+  leaves without waiting for the reply, keeping the box's text in the input
+  history. `Ctrl+D` with an empty box during a reply interrupts it like
+  `Ctrl+C`. A `/exit` (or `exit`) typed during a reply still waits for the
+  reply to end, and the footer says `Exits after this reply. Run /exit again
+  to stop it now.`; a second one while it waits interrupts the reply like the
+  first `Ctrl+C`.
 `metacodes --resume [<title>]` (or `--resume=<title>`) resumes a stored
 session of the working directory with its conversation, goal and model route
 restored, appending to the same transcript. In headless `-p`/`-`, `import`, and
@@ -1475,6 +1506,43 @@ a run or compact is in progress.`, a session another application has open says
 format gets its own one-line hint. A session in a newer format is marked
 `[v<N> read-only]` and `Enter` only says to upgrade.
 
+#### When a session does not open
+
+`metacodes-tui` never sends a message to another session than the one on
+screen, and starts a new one only when the user chooses to:
+
+- **At startup**, with `--resume <title>` or a session chosen in the picker, the
+  picker comes back with `Could not open '<title>': <reason>` above the list and
+  the failed session selected. `Enter` opens the selected session (or tries the
+  same one again) and `Esc` starts a new session, which is then said in the
+  transcript. A title that matches no session, or several, opens the picker the
+  same way, filtered by that title when anything matches. `Esc` while the named
+  or chosen session is still being opened goes to the picker too. When the saved
+  sessions cannot be listed, the picker says why, and `Enter` tries again.
+- **During a session**, `/resume` leaves the open session as it was and says
+  `Could not open '<title>': <reason>. You are still in the session you had open.`
+  Messages queued behind it are not sent: they go back to the prompt in order,
+  before anything already typed there, with their pasted texts. Queued commands
+  are cancelled, each with a line that says so, and stay in the input history.
+- **Without a full-screen terminal** the command prints
+  `error: cannot resume session '<title>': <reason>` and exits 1; its input is
+  not read. A terminal that cannot show the picker for a value-less `--resume`
+  ends the command the same way.
+
+The reason says what is wrong (the saved file is damaged, larger than metacodes
+can load, not readable, or written by a newer version) and keeps the engine's
+own words in parentheses; any other reason is shown as the engine gives it. A
+session the engine refuses with `session_access_denied`, or opens with a
+diagnostic that ends in `AccessDenied`, is told as `no permission to read
+<directory>` (`no permission to read or write <directory>` when it was being
+opened). `session_not_found` also covers sessions that an engine without that
+code may not read, so wherever `metacodes-tui` shows it, it says `session not
+found, or it cannot be read; check permissions`, without the engine's words. A
+session that is in use elsewhere is opened read-only instead, as below. When the
+engine cannot find or read a session while it is followed or asked for, the card
+says `Session unavailable` with the reason; it is checked again by itself, and
+with `r`.
+
 A saved session can be open in several terminals and applications of one
 computer, and only one of them can change it at a time. In `metacodes-tui`:
 
@@ -1503,8 +1571,8 @@ computer, and only one of them can change it at a time. In `metacodes-tui`:
   `/exit`, `/help`, `/status`, `/transcript`, `/model` (to look) and
   `/terminal-setup`.
 - `Esc` also leaves a session that is still being opened or copied: the current
-  session stays, a message that was waiting for it goes back to the prompt, and
-  a session named with `--resume` gives way to a new one.
+  session stays and a message that was waiting for it goes back to the prompt.
+  At startup it goes to the picker instead, where `Esc` starts a new session.
 - When the other side closes the session or ends, the prompt comes back with
   the draft. The session is taken again only when a message is sent. What the
   other side wrote is shown first: a message sent at the very moment new content
@@ -1517,17 +1585,22 @@ computer, and only one of them can change it at a time. In `metacodes-tui`:
   after a crash here, comes back with the goal paused; `/goal resume` continues
   it. A `/goal run` loop ends when the
   session is handed over and is not started again.
-- Leaving waits up to 5 s for the session to be saved; another Ctrl+C leaves at
-  once. When the terminal is closed or the process is told to end while a reply
-  runs, the reply is stopped and saved first, for up to 60 s. A terminal that
-  closes may say so twice; the second time changes nothing. SIGTERM makes a
-  process that is already leaving end at once. Only when the first of them was a
-  SIGHUP does a SIGTERM within 200 ms after it count as the same closing and
-  change nothing. Windows ends a
+- Leaving, by `/exit`, `Ctrl+C`, `Ctrl+D`, a closed terminal (SIGHUP),
+  SIGTERM or SIGINT, first stops a running reply and saves the session. It
+  waits 5 s, and again 5 s from each sign of progress (an event of the
+  stopping reply, a finished save step), but never more than 30 s in all;
+  another Ctrl+C leaves at once. A tool call that does not return is no
+  progress, so a reply stuck in one is given up 5 s after leaving began, and
+  background commands are told to stop in the last 2 s of those 5 s. A
+  terminal that closes may say so twice; the second time changes nothing.
+  SIGTERM or SIGINT makes a process that is already leaving end at once. Only
+  when the first of them was a SIGHUP does a SIGTERM or SIGINT within 200 ms
+  after it count as the same closing and change nothing. Windows ends a
   process soon after its console window is closed, so there it is 3 s. When the
-  time runs out, background commands are told to stop and stderr says `Warning:
-  this turn may not have been saved in the session.` On macOS and Linux a
-  process told to end is gone after 75 s.
+  time runs out stderr says `Warning: this turn may not have been saved in the
+  session.`, the terminal is restored and the process ends, which lets another
+  window or application take the session. On macOS and Linux a process told to
+  end is gone after 40 s at the latest.
 - When the last turn or the goal could not be saved it prints
   `Warning: the last turn could not be saved to the shared session folder.` or
   `Warning: the goal could not be saved: <reason>.` and exits as usual.
@@ -1644,7 +1717,9 @@ placeholders rather than a claim of free work. Explicit numeric zero usage is
 `metacodes mcp login` command for a server that answered 401), and the run
 writes one `warning: MCP server '<name>' did not connect: <detail>` line per
 server to stderr before it starts; with every server connected, neither
-appears. Flag removals or semantic changes require a changelog entry.
+appears. When the settings turn the sandbox on, the result line carries
+`"sandbox":"on"`, or `"sandbox":"unavailable"` on a machine without one
+([SANDBOX_DESIGN.md](SANDBOX_DESIGN.md)); otherwise it has no such field. Flag removals or semantic changes require a changelog entry.
 
 ### Feedback
 
@@ -2295,7 +2370,7 @@ characters.
 | Method and path | Result |
 |---|---|
 | `GET /sessions` | `200 {"sessions":[{"session_id","generating","model","permission_mode","pending_request_id"}]}`, live sessions in id order (ids sort by creation time). The fields are read the way `/state` reads them; `pending_request_id` is the pending `ui_request` id, 0 when none. |
-| `POST /sessions/create` | Body empty or `{"session_id"?:"<id>","resume"?:bool}`. `201 {"session_id":"<id>","messages":N}`: a new session (the given id, or a generated one), the same as a startup session; `N` is the number of messages restored, 0 for a fresh one. `"resume":true` rebuilds the conversation persisted under that id (its transcript under the state root, the session's goal and its own model route). `400` for a malformed body or id, or `resume` without `session_id`; `409` when the id is live, when it names a destroyed session that is not freed yet (`{"error":"session is still closing"}`; see destroy), or when a fresh create names an id whose transcript is persisted (restore it with `"resume":true`; a fresh create never overwrites a conversation); `404` when `"resume":true` names an id with no transcript; `422` with an upgrade diagnostic naming the detected `format_version`, `writer_product`, and `kernel_version` when the target session directory uses a newer saved-session format version than this build supports (zero disk mutations); `429 {"error":"session limit reached","max_sessions":M}` at the cap; `503` while the daemon shuts down. A refused create builds nothing and writes nothing. The request holds its connection for the whole session construction, which starts the session's MCP and language servers and can take seconds; a client that gives up waiting may still have created the session, so after a timed-out create it should look in `GET /sessions` (or create again with its own `session_id`, which answers 409 if the first one landed) and destroy what it does not want. |
+| `POST /sessions/create` | Body empty or `{"session_id"?:"<id>","resume"?:bool}`. `201 {"session_id":"<id>","messages":N}`: a new session (the given id, or a generated one), the same as a startup session; `N` is the number of messages restored, 0 for a fresh one. `"resume":true` rebuilds the conversation persisted under that id (its transcript under the state root, the session's goal and its own model route). `400` for a malformed body or id, or `resume` without `session_id`; `409` when the id is live, when it names a destroyed session that is not freed yet (`{"error":"session is still closing"}`; see destroy), or when a fresh create names an id whose transcript is persisted (restore it with `"resume":true`; a fresh create never overwrites a conversation); `404` when `"resume":true` names an id with no transcript; `422` with an upgrade diagnostic naming the detected `format_version`, `writer_product`, and `kernel_version` when the target session directory uses a newer saved-session format version than this build supports (zero disk mutations); `429 {"error":"session limit reached","max_sessions":M}` at the cap; `503` while the daemon shuts down, or when `"resume":true` names a session that another process is still moving to the shared sessions directory after 10 seconds (`{"error":"saved sessions are being moved to the shared directory; try again in a moment"}`; nothing is written, so repeat the request). A refused create builds nothing and writes nothing. The request holds its connection for the whole session construction, which starts the session's MCP and language servers and can take seconds; a client that gives up waiting may still have created the session, so after a timed-out create it should look in `GET /sessions` (or create again with its own `session_id`, which answers 409 if the first one landed) and destroy what it does not want. |
 | `POST /sessions/<id>/resume` | `200 {"session_id":"<id>","live":true}` when the session is live, `404` otherwise; it loads nothing (a caller restores with `create {"resume":true}`). |
 | `POST /sessions/<id>/destroy` | `200 {"ok":true,"session_id":"<id>"}` once the session's work has stopped and been joined: its driver (an in-flight run is aborted and its provider request cancelled) and its background work (background agent jobs, swarm teammates, background shell commands); `404` when it is not live. From then on the id resolves nowhere (`/s/<id>/...` is 404); every `GET /s/<id>/events` stream and UDS `attach` receives the aborted run's last events, then `session_lifecycle.closed`, then its transport's close, and ends. The destroy never waits for such readers: the session's memory is freed once the last request using it has finished, normally milliseconds later. Until then the session still owns its directory, and a create with its id answers `409 {"error":"session is still closing"}`; retry. The persisted transcript stays. |
 
@@ -2459,7 +2534,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 38 does not carry them.
+AgentCore revision 39 does not carry them.
 
 ### Permission modes at startup
 
@@ -2619,6 +2694,8 @@ and `disableAutoMode` do not apply to them; the host decides which modes it offe
 A `Bash` or `Monitor` call that reads a password from a credential store
 (`security find-generic-password -w` or `-g`, `secret-tool lookup`,
 `Get-StoredCredential`, and similar) runs without a prompt in full access.
+`security -i` and `security -p`, which take their subcommands from standard
+input, count as such a read whatever feeds them.
 Its output is hidden from every Host, the transcript, the tool-results
 artifacts and the hooks: the tool result is `Output hidden: this command read a
 stored password. Exit code N. To use the password, pass it to the target program
@@ -2642,7 +2719,12 @@ brackets or after `New-Object`, and none of them counts in `rg`, `grep`,
 `git`, `ag`, `findstr` or `Select-String`. A credential tool named in another
 part of the command counts for an interpreter only when the interpreter reads
 its script from standard input or runs a script after that part wrote to a
-file.
+file. A command that matches none of these but names a keychain read
+(`find-generic-password`, `find-internet-password`, `dump-keychain`,
+`secret-tool`, or `security` followed by one of those subcommands or by
+`export`) counts as a read, and as a write when it also writes a file. This
+includes attribute lookups such as `security find-generic-password -s x`
+without `-w`.
 
 ### Permission modes the settings disable
 
@@ -2676,6 +2758,54 @@ way to disable a mode, so the refusal above cannot trigger for a Session today:
 the Host owns which modes it offers its users and must not pass one it
 forbids. The check is in place for a Session that does carry such settings.
 
+### Hook shells and exec form
+
+A command hook in `.claude/settings.json` takes the same `shell` and `args`
+fields as in Claude Code.
+
+- **Shell form** (no `args`): the `command` string runs in a shell. With no
+  `shell`, or `"shell": "bash"`, that is `/bin/sh` on macOS and Linux (the
+  bundled BusyBox `sh` when there is no `/bin/sh`). On Windows it is Git Bash
+  (the one the Bash tool uses), then the bundled BusyBox `sh`, then PowerShell
+  7 or Windows PowerShell; hooks never run in cmd. `"shell": "powershell"`
+  runs the command in PowerShell 7 or Windows PowerShell (`pwsh` on `PATH` on
+  macOS and Linux); without one the hook cannot be started.
+- **Exec form** (`args` is a list of strings, possibly empty): `command` is
+  looked up as an executable on `PATH` and started with `args` as its
+  arguments, each one exactly as written, with no shell; `shell` is ignored.
+  On Windows `command` must be a real executable such as `node.exe`; a
+  `.cmd` or `.bat` shim cannot be started this way.
+- **Hooks written for Windows without `shell`** (Windows only; a hook with
+  `shell` or `args` is never affected):
+  - A command that shows a clear PowerShell sign (`$env:`, `$LASTEXITCODE`,
+    `[Console]::`, a statement that starts with a `Verb-Noun` cmdlet such as
+    `Get-Content`, or a leading `& `), or whose program is `powershell`,
+    `pwsh`, `cmd` (with or without `.exe`) or a `.ps1` script, runs in
+    PowerShell, and `/hooks` suggests adding `"shell": "powershell"`.
+  - A command with other Windows syntax (a drive path with backslashes such
+    as `C:\hooks\guard.exe`, a path that starts with `.\` or `..\`, a
+    relative backslash path to a script or program such as
+    `.claude\hooks\guard.js`, or a `.ps1`, `.bat` or `.cmd` file) runs in
+    `sh`, and `/hooks` suggests adding
+    `"shell": "powershell"` or `"shell": "bash"`.
+  - Any other command runs in `sh` with Claude Code's rules.
+
+In PowerShell, metacodes keeps the hook's own exit code: when the last
+statement fails and `$LASTEXITCODE` is a non-zero integer, the hook exits with
+it, so a hook whose last command is a program that exits with 2 blocks; a
+failing cmdlet alone still exits with 1. If an earlier program exited with 2
+and the last cmdlet then fails, the hook exits with 2 (PowerShell itself would
+report 1). A command that ends with a backtick line continuation is joined to
+the line metacodes appends and may fail to parse, which blocks.
+
+A `shell` value other than `"bash"` or `"powershell"`, or an `args` that is
+not a list of strings, is reported by `/hooks` and in `reload_hooks`
+`problems`; such a hook does not run. `onFailure` is reported as unsupported
+and ignored: a `PreToolUse` hook that cannot run, times out or gives no
+complete verdict already blocks the call (below), which is what Claude Code
+does with `"onFailure": "block"`, and a failing hook of another event changes
+nothing.
+
 ### PreToolUse hooks that give no complete verdict
 
 A `PreToolUse` hook blocks a tool call when it exits with 2 or prints a
@@ -2685,9 +2815,17 @@ is also blocked when the hook gives no complete verdict:
 - it runs past its time limit (5 s, or the hook's `"timeout"` in seconds);
 - the hooks of the call have used up their shared time (15 s, or the sum of
   their limits when that is larger) before it could run;
-- its shell cannot be started;
+- its shell or its exec-form program cannot be started;
+- PowerShell cannot parse it, so none of it runs;
+- its `shell` or `args` value is invalid;
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
-- the run is stopped while it runs.
+- the run is stopped while it runs;
+- it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
+  found (Claude Code applies the same rule when it falls back to PowerShell),
+  or, on Windows with no `shell`, it was written for Windows as described
+  above, and it exited with a code other than 0 or 2;
+- on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
+  command was not found or could not run.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
@@ -2696,8 +2834,8 @@ logs a warning and sends a `notification` event naming the hook command and
 the cause, for example ``PreToolUse hook `./check.sh` timed out after 5 s; the
 tool call was blocked. Raise the hook's "timeout" in settings if it needs
 longer.`` The model receives the same `PreToolUseBlocked` tool error as for any
-other hook block. A hook that exits with a code other than 0 or 2 still lets
-the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
+other hook block. Otherwise a hook that exits with a code other than 0 or 2
+still lets the call through, as in Claude Code. `PostToolUse`, `Stop`, `PreCompact` and
 `PostCompact` hooks keep their handling: one that gives no complete verdict
 changes nothing.
 
@@ -2907,6 +3045,19 @@ text, Anthropic's `stop_details.explanation`, Gemini's `finishMessage` or
 `The response was cancelled by the provider.` for a cancelled one. The
 interactive interface shows it under `API request failed; the turn stopped.`
 
+A message that by itself does not fit the model's window never reaches the
+provider: `api_error` with `category` `context_window`, `http_status` null,
+`attempts` 0 and `code` `message_exceeds_context_window`. It is not added to
+the conversation or saved. `metacodes-tui` puts the text back in the input box
+under `Not sent: <message>`; `-p` prints the message on stderr and exits 1.
+When a saved session already holds such a message after the last answer, a new
+message is left out the same way with `code`
+`pending_message_exceeds_context_window`, and the interface points to
+`/rewind` and `/clear`. A follow-up typed during a reply that does not fit is
+refused the same way and goes back to the input box. The `message` gives the
+sizes, as "about 402K tokens" and "at most 150K tokens for a message" (the
+room the system prompt and tools leave).
+
 What such a response had already streamed is `partial`. It stays on the screen,
 but it does not enter the conversation, so the next turn does not carry it, and
 none of its tool calls is committed.
@@ -2917,11 +3068,27 @@ JSON, no tool runs and the turn ends with `api_error` and `code`
 `malformed_tool_call`. After a recognized normal stop such arguments are repaired
 and the call runs.
 
-DeepSeek sometimes writes a tool call into its reasoning and sends neither a tool
-call nor text. When the call is complete and names a tool offered in that request,
-it runs like any other call, permission checks included. When it is not, the
-model is asked to send it again; the fourth such reply in a row ends the turn
-with `api_error` and `code` `malformed_tool_call`.
+DeepSeek sometimes writes a tool call into its reasoning or its answer as text and
+sends no real tool call. When the call is complete, ends the reply and names a tool
+offered in that request, it runs like any other call, permission checks included.
+When it is incomplete, the model is asked to send it again; the fourth such reply
+ends the turn with `api_error` and `code` `malformed_tool_call`. The count starts
+again only after a reply that is neither incomplete nor cut off at the output
+limit, and a cut-off reply's continuation count starts again on the same
+condition, so the two cannot keep each other going. A reply whose call was
+recovered from text leaves both counts where they were. Text already streamed is
+not withdrawn, so the raw call can stay on the screen.
+
+The answer is read this way only when the model is DeepSeek: its name contains
+`deepseek` in any letter case, or the endpoint is DeepSeek's. Any other model's
+answer stays text whatever it contains. For DeepSeek, an answer is left as it is
+when it shows the syntax in a code block (a fence closes only on a fence of the
+same character that is at least as long), on lines indented by four spaces or a
+tab, in a list item or in a block quote, when it goes on after the call, or when
+it only ends a sentence with a closing `calls` or `invoke` tag. A call counts as
+inside a list item or a block quote when its paragraph (the lines above it up to
+a blank line) has a list item or a quoted line, and an indented call also when
+any earlier line of the answer is a list item.
 
 A Chat Completions endpoint that finishes with
 `insufficient_system_resource`, `aborted`, `network_error` (GLM) or `error`
@@ -3420,7 +3587,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 38,
+table tails with fallback to the original profile. Both require ABI revision 39,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.

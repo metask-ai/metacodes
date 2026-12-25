@@ -292,7 +292,14 @@ root. The base module `app/state_recovery.zig` copies back what the shared
 root lacks. It runs when the root in use is `<home>/.metacodes`, the install
 record names that root, and `<prefix>/state` is a directory (not a link)
 holding `auth.json`, `config.json`, `oauth/`, `projects/` or `history`. It
-copies a fixed list of user entries the shared root does not have at all;
+copies a fixed list of user entries the shared root does not have at all,
+except the sign-in entries (`auth.json`, `oauth/`, `mcp-oauth/`,
+`sealed-credentials.json`) and `.env`: those stay in `<prefix>/state`, and
+the line names the ones the shared root lacks
+(`the earlier sign-in and keys stay in <prefix>/state (auth.json, .env): sign
+in again, or copy them into ~/.metacodes if you need them`). A sign-out under
+0.17 or 0.18 left nothing that tells it apart from a sign-in the installer
+lost, so the recovery never signs anyone back in;
 `projects/` is filled per project and per session directory, `pastes/` and
 `agentcore/sessions/` per entry, and `kg/` leaves out `daemon.json`, the
 service log and its lock, so the next autostart provisions a configuration
@@ -335,11 +342,24 @@ a failure, never "no data", "already there" or "already checked". `install.zig` 
 `install.ps1` and `metacodes update` alike, and prints one line
 (`recovered sign-in, settings and 23 sessions from <prefix>/state (left in
 place)`), the entries under it with `--verbose`; a failure is named in that
-line and never fails the install. The runner calls it once at startup,
-before `--resume` is resolved, and writes `.metacodes-recovery-checked` in
-the shared root after a run without failures, so later starts stat only that
-file; an install whose record names `state` resolves another root and skips
-it without any filesystem access. The line goes to stderr, or, for an
+line and never fails the install. `metacodes update` without `--verbose`
+shows that line with the installer's warnings. The runner calls it once at
+startup, before `--resume` is resolved. Both write
+`.metacodes-recovery-checked` in the shared root after a run without
+failures, and both read only that file once it is there, so an entry the
+user removes afterwards (`CLAUDE.md`, a session) is not copied back; an
+install whose record names `state` resolves another root and skips it
+without any filesystem access. When the installer leaves a sign-in behind,
+its marker has a second line, `left-sign-in`: the next start drops that line
+and names the sign-in entries `<prefix>/state` holds and the shared root
+still lacks, through the same notice, because an update run by 0.18.2 or
+earlier shows none of the installer's output. Signing out of Metask
+(`sign_out.removeMetaskSignIns`, behind `metacodes logout`, `/logout` and the
+AgentCore logout) writes the marker as well when it is missing and the
+running executable's record names the shared root, which also ends the
+retries of a recovery that has not finished. `metacodes logout`
+then names the sign-in and key files `<prefix>/state` still holds and leaves
+them there. The line goes to stderr, or, for an
 interactive start, directly into the embedded terminal interface as a notice
 (in external handoff builds, via `METACODES_RECOVERED_STATE`, which the TUI
 removes from its environment). `<prefix>/state` is never changed.

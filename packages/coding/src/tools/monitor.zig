@@ -74,8 +74,11 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .additional_dirs = ctx.additional_dirs,
             .disable_for_this_command = false, // Monitor 无 dangerouslyDisableSandbox 参数
         }) catch |e| {
-            if (e == error.SandboxUnavailable or e == error.OutOfMemory) return e; // failIfUnavailable → 拒绝
-            // 其它 error(profile 写失败):拒跑,绝不降级为裸命令(同 bash.zig / skills/render.zig)
+            if (e == error.OutOfMemory) return e;
+            var why_arena = std.heap.ArenaAllocator.init(ctx.allocator);
+            defer why_arena.deinit();
+            if (sandbox_exec.describeFailure(why_arena.allocator(), ctx.sandbox.?, e)) |why| common.setErrorDetail(ctx.error_detail, ctx.allocator, "{s}", .{why});
+            // 其它 error:拒跑,绝不降级为裸命令(同 bash.zig / skills/render.zig)
             return error.SandboxUnavailable;
         };
         if (maybe) |sw| {
@@ -84,7 +87,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         }
         break :blk shell_command;
     };
-    if (sandbox_wrap) |*sw| sw.detached = true; // 后台:profile 不能随本函数返回删
 
     // 启动后台 job(已 sandbox 包裹)
     const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;

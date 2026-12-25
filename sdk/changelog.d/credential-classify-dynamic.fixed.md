@@ -12,4 +12,9 @@
   bracketed type or after `New-Object`, never in `rg`, `grep`, `git`, `ag`,
   `findstr` or `Select-String`; a credential tool named in another part of
   the command counts for an interpreter only when it reads its script from
-  standard input or runs a script after that part wrote to a file.
+  standard input or runs a script after that part wrote to a file. Any
+  command that names a keychain read (`find-generic-password`,
+  `find-internet-password`, `dump-keychain`, `secret-tool`, or `security`
+  with one of those subcommands, `export`, `-i` or `-p`) is treated as a
+  keychain read (including attribute lookups), or as a write when it also
+  writes a file.

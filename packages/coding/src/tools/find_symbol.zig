@@ -11,13 +11,13 @@
 //! 真 language server 的确定性测法,故不在本次修复内假装解决。CodeMap 的 glob cap 有明说。)
 const std = @import("std");
 const pfs = @import("platform").fs;
+const filesystem = @import("../sandbox/filesystem.zig");
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const read_state = @import("../core/read_state.zig");
 const toolchain = @import("metacodes-base").util.toolchain;
 const symbols = @import("metacodes-base").symbols.symbol;
 const symbol_provider = @import("symbol_provider.zig");
-const filesystem = @import("../sandbox/filesystem.zig");
 const capability = @import("metacodes-lsp").capability;
 const ToolContext = @import("context.zig").ToolContext;
 const ToolResultBody = @import("context.zig").ToolResultBody;
@@ -63,6 +63,7 @@ pub fn executeBody(ctx: *const ToolContext, args: []const u8) anyerror!ToolResul
 
 fn executeToWriter(ctx: *const ToolContext, args: []const u8, w: *std.Io.Writer) anyerror!void {
     const allocator = ctx.allocator;
+    if (filesystem.enabled(ctx)) return symbol_provider.refuseInSandbox(ctx, "FindSymbol");
     const name = common.extractJsonArg(args, "name") orelse return error.MissingName;
     if (name.len == 0) return error.EmptyName;
 
@@ -266,7 +267,10 @@ const writeJsonString = @import("metacodes-base").util.json.writeJsonString;
 fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const absolute = try filesystem.absolutePath(ctx, allocator, path);
     defer allocator.free(absolute);
-    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+    const fd = switch (pfs.openForReading(absolute) catch return error.FileNotFound) {
+        .file => |file| file,
+        .special => return error.NotRegularFile,
+    };
     defer pfs.close(fd);
     return try common.readAllFromFdCapped(fd, allocator, MAX_SOURCE_BYTES);
 }

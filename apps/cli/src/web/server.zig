@@ -226,6 +226,7 @@ pub const CreateError = error{
     UnsupportedTranscriptFormat,
     /// The transcript exists but could not be loaded (500).
     RestoreFailed,
+    SessionsMoving,
     /// Building the session failed (500).
     CreateFailed,
 };
@@ -1008,6 +1009,7 @@ fn writeCreateError(fd: net.Socket, err: CreateError, max_sessions: usize, detai
             "422 Unprocessable Content",
             if (detail.len > 0) detail else "saved session uses a newer format version than this build supports; upgrade before continuing",
         ),
+        error.SessionsMoving => writeError(fd, "503 Service Unavailable", "saved sessions are being moved to the shared directory; try again in a moment"),
         error.RestoreFailed => writeError(fd, "500 Internal Server Error", "the persisted transcript could not be restored"),
         error.CreateFailed => writeError(fd, "500 Internal Server Error", "session could not be created"),
     }

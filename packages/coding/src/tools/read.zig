@@ -85,7 +85,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         DEFAULT_LIMIT_LINES;
     if (offset_1based == 0) return error.InvalidOffset;
 
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile) return err;
         if (filesystem.enabled(ctx) and err != error.FileNotFound) return err;
         // 缓存失效优雅提示:tool-results 落盘缓存被 TTL/LRU 清理后,transcript 里的旧 path → 打不开。
         // 返回可操作提示(而非裸 FileNotFound),消除"文件被清了 vs 路径错了"的神秘失败。
@@ -138,7 +139,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // offset/limit 能到这——默认无参路径已被 256KB 守卫拦。
     if (st) |s| {
         if (s.size >= STREAM_PATH_MIN_SIZE) {
-            return try readRangeStreaming(allocator, ctx, path, fd, s, offset_1based, limit);
+            return try readRangeStreaming(allocator, ctx, path, fd, s, offset_1based, limit, !has_limit);
         }
     }
 
@@ -171,29 +172,40 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         end = nl + 1;
     }
 
-    // 成功读取（不管有没有内容）都记录 ReadState，后续 Write/Edit 才能放行
-    if (ctx.read_state) |rs| {
-        if (st) |s| rs.recordHashed(path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, full)) catch {};
-    }
-
     // 输出封顶(对齐 cc maxBytes):区间内容超 MAX_READ_OUTPUT_BYTES → 截到最后完整行 + 提示。
     // 覆盖显式 limit=huge 在 <10MB 文件上绕过守卫返回过多的情形。
     var selected = full[line_start..end];
     var repaired_selected: ?[]u8 = null;
-    if (!std.unicode.utf8ValidateSlice(selected)) {
+    const not_utf8 = !std.unicode.utf8ValidateSlice(selected);
+    if (not_utf8) {
         repaired_selected = try utf8.repairInvalidUtf8(allocator, selected);
         selected = repaired_selected.?;
     }
     defer if (repaired_selected) |bytes| allocator.free(bytes);
     const capd = capToLastLine(selected, MAX_READ_OUTPUT_BYTES);
+    const lines_shown = wholeLines(capd.slice, !capd.truncated);
+    const file_lines = wholeLines(full, true);
+    // 成功读取（不管有没有内容）都记录 ReadState，后续 Write/Edit 才能放行
+    if (ctx.read_state) |rs| {
+        if (st) |s| rs.recordLines(path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, full), .{ .first = offset_1based, .end = offset_1based + lines_shown }, file_lines) catch {};
+    }
     var rendered = try renderWithLineNumbers(capd.slice, offset_1based, allocator);
+    if (!capd.truncated and !has_limit and offset_1based - 1 + lines_shown < file_lines) {
+        const noted = try std.fmt.allocPrint(allocator, "{s}… [Showing lines {d}-{d} of {d}. To read the rest, call Read with offset={d}.]", .{ rendered, offset_1based, offset_1based + lines_shown - 1, file_lines, offset_1based + lines_shown });
+        allocator.free(rendered);
+        rendered = noted;
+    }
     if (capd.truncated) {
         // 有完整行 → 给精确续读行号(offset 分页);无完整行(单行超 cap)→ 长行提示(offset 会死循环)。
-        const lines_shown = countLines(capd.slice);
         const noted = if (lines_shown > 0)
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
             try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (not_utf8) {
+        const noted = try appendNotUtf8Note(allocator, rendered);
         allocator.free(rendered);
         rendered = noted;
     }
@@ -256,9 +268,22 @@ fn appendTruncNote(allocator: std.mem.Allocator, rendered: []const u8, resume_li
     );
 }
 
+fn appendNotUtf8Note(allocator: std.mem.Allocator, rendered: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{s}\n\n<system-reminder>This file is not valid UTF-8 (it may use GBK, Latin-1 or another encoding). Bytes that are not UTF-8 are shown as U+FFFD and cannot be written back: change only the lines you need with Edit, which keeps the other bytes, and do not rewrite the whole file with Write.</system-reminder>",
+        .{rendered},
+    );
+}
+
 /// 数一段内容里的行数(\n 数),用于算续读行号。
 fn countLines(s: []const u8) usize {
     return std.mem.count(u8, s, "\n");
+}
+
+fn wholeLines(s: []const u8, ends_at_eof: bool) usize {
+    const unterminated = ends_at_eof and s.len > 0 and s[s.len - 1] != '\n';
+    return countLines(s) + @intFromBool(unterminated);
 }
 
 /// 单行超 cap(无完整行边界)的截断提示:**不给 offset**(续读行号不前进 → 模型死循环)。改引导 Grep。
@@ -281,6 +306,7 @@ fn readRangeStreaming(
     st: read_state.StatInfo,
     offset_1based: usize,
     limit: usize,
+    default_limit: bool,
 ) ![]u8 {
     var chunk: [65536]u8 = undefined;
     var out = std.ArrayList(u8).empty;
@@ -288,9 +314,15 @@ fn readRangeStreaming(
     var line_no: usize = 1;
     const end_line = offset_1based +| limit; // saturating:limit 巨大不溢出
     var capped = false;
+    var at_eof = false;
+    var last_byte: u8 = '\n';
     stream: while (true) {
         const n = pfs.readZ(fd, &chunk) catch return error.ReadError;
-        if (n == 0) break;
+        if (n == 0) {
+            at_eof = true;
+            break;
+        }
+        last_byte = chunk[@as(usize, @intCast(n)) - 1];
         for (chunk[0..@intCast(n)]) |b| {
             if (line_no >= offset_1based and line_no < end_line) {
                 if (out.items.len < MAX_READ_OUTPUT_BYTES) {
@@ -313,21 +345,33 @@ fn readRangeStreaming(
     if (capped) {
         if (std.mem.lastIndexOfScalar(u8, out.items, '\n')) |nl| out.items.len = nl + 1;
     }
+    const lines_shown = wholeLines(out.items, at_eof and !capped);
+    const total_lines: ?usize = if (at_eof and !capped) line_no - 1 + @intFromBool(last_byte != '\n') else null;
     // 流式未读全文件 → content_hash=0(保守:mtime 变即 stale,强制重读)。
-    if (ctx.read_state) |rs| rs.recordHashed(path, st.mtime_ns, st.size, 0) catch {};
-    if (!std.unicode.utf8ValidateSlice(out.items)) {
+    if (ctx.read_state) |rs| rs.recordLines(path, st.mtime_ns, st.size, 0, .{ .first = offset_1based, .end = offset_1based + lines_shown }, total_lines) catch {};
+    const not_utf8 = !std.unicode.utf8ValidateSlice(out.items);
+    if (not_utf8) {
         const repaired = try utf8.repairInvalidUtf8(allocator, out.items);
         out.clearRetainingCapacity();
         try out.appendSlice(allocator, repaired);
         allocator.free(repaired);
     }
     var rendered = try renderWithLineNumbers(out.items, offset_1based, allocator);
+    if (default_limit and !capped and !at_eof and lines_shown > 0) {
+        const noted = try std.fmt.allocPrint(allocator, "{s}… [Showing lines {d}-{d}; the file goes on. To read the rest, call Read with offset={d}.]", .{ rendered, offset_1based, offset_1based + lines_shown - 1, offset_1based + lines_shown });
+        allocator.free(rendered);
+        rendered = noted;
+    }
     if (capped) {
-        const lines_shown = countLines(out.items);
         const noted = if (lines_shown > 0)
             try appendTruncNote(allocator, rendered, offset_1based + lines_shown)
         else
             try appendLongLineNote(allocator, rendered);
+        allocator.free(rendered);
+        rendered = noted;
+    }
+    if (not_utf8) {
+        const noted = try appendNotUtf8Note(allocator, rendered);
         allocator.free(rendered);
         rendered = noted;
     }
@@ -340,8 +384,8 @@ fn isTrue(s: ?[]const u8) bool {
 
 /// outline 模式:打开文件、读全量、渲染符号大纲。三态见 `code_map.Outline`(调用方按态分流)。
 fn readOutline(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []const u8) !code_map.Outline {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     defer _ = pfs.close(fd);
@@ -462,8 +506,8 @@ pub const MAX_IMAGE_BYTES: usize = types.MAX_IMAGE_BYTES;
 /// 读图像 → base64 → 返回结构化 JSON：{"type":"image","media_type":"...","data":"<b64>"}。
 /// api/request.zig 的 serializeContent 检测到此形态会发成真正的 image content block。
 fn readImage(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []const u8, ext: ImageExtension) ![]u8 {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     defer _ = pfs.close(fd);
@@ -803,6 +847,32 @@ test "ReadTool offset/limit extracts correct slice" {
     const r = try execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\",\"offset\":3,\"limit\":2}}", .{path_cstr}));
     defer std.testing.allocator.free(r);
     try std.testing.expectEqualStrings("     3\tline3\n     4\tline4\n", r);
+}
+
+test "ReadTool says when a file is not valid UTF-8 and leaves a UTF-8 file unmarked" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf.ini", .data = gbk });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "utf8.ini", .data = "city = \u{5317}\u{4eac}\n" });
+    const ctx = ToolContext.simple(a);
+
+    const gbk_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/conf.ini\"}}", .{root});
+    defer a.free(gbk_args);
+    const gbk_out = try execute(&ctx, gbk_args);
+    defer a.free(gbk_out);
+    try std.testing.expect(std.mem.indexOf(u8, gbk_out, "value = 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gbk_out, "not valid UTF-8") != null);
+
+    const utf8_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/utf8.ini\"}}", .{root});
+    defer a.free(utf8_args);
+    const utf8_out = try execute(&ctx, utf8_args);
+    defer a.free(utf8_out);
+    try std.testing.expect(std.mem.indexOf(u8, utf8_out, "not valid UTF-8") == null);
 }
 
 test "ReadTool first line has line-number prefix 1" {
@@ -1305,4 +1375,136 @@ fn e2eWrite(path: []const u8, content: []const u8) void {
     if (fd < 0) return;
     defer _ = pfs.close(fd);
     _ = pfs.write(fd, content);
+}
+
+fn writeNumberedLines(dir: std.Io.Dir, sub_path: []const u8, count: usize) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    for (1..count + 1) |i| try body.print(std.testing.allocator, "r{d}\n", .{i});
+    try dir.writeFile(std.testing.io, .{ .sub_path = sub_path, .data = body.items });
+}
+
+fn tmpFilePath(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) ![]u8 {
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try dir.realPath(std.testing.io, &root_buf)];
+    return std.fs.path.join(a, &.{ root, name });
+}
+
+fn readArgs(a: std.mem.Allocator, path: []const u8, offset: ?usize, limit: ?usize) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .file_path = path, .offset = offset, .limit = limit }, .{ .emit_null_optional_fields = false });
+}
+
+test "Read output without a range stops at 2000 lines and ends with the lines it showed, the total and the offset to read on" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNumberedLines(tmp.dir, "long.txt", 3000);
+    const path = try tmpFilePath(a, tmp.dir, "long.txt");
+    defer a.free(path);
+    const ctx = testCtx();
+
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    const shown = try execute(&ctx, args);
+    defer a.free(shown);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "  2000\tr2000\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "r2001") == null);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "  2000\tr2000\n… [Showing lines 1-2000 of 3000. To read the rest, call Read with offset=2001.]"));
+
+    const rest_args = try readArgs(a, path, 2001, null);
+    defer a.free(rest_args);
+    const rest = try execute(&ctx, rest_args);
+    defer a.free(rest);
+    try std.testing.expect(std.mem.startsWith(u8, rest, "  2001\tr2001\n"));
+    try std.testing.expect(std.mem.endsWith(u8, rest, "  3000\tr3000\n"));
+}
+
+test "Read output of a file it shows to the end is unchanged" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNumberedLines(tmp.dir, "exact.txt", 2000);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.txt", .data = "alpha\nbeta\ngamma" });
+    const exact = try tmpFilePath(a, tmp.dir, "exact.txt");
+    defer a.free(exact);
+    const short = try tmpFilePath(a, tmp.dir, "short.txt");
+    defer a.free(short);
+    const ctx = testCtx();
+
+    const exact_args = try readArgs(a, exact, null, null);
+    defer a.free(exact_args);
+    const whole = try execute(&ctx, exact_args);
+    defer a.free(whole);
+    try std.testing.expect(std.mem.endsWith(u8, whole, "  1999\tr1999\n  2000\tr2000\n"));
+
+    const short_args = try readArgs(a, short, null, null);
+    defer a.free(short_args);
+    const small = try execute(&ctx, short_args);
+    defer a.free(small);
+    try std.testing.expectEqualStrings("     1\talpha\n     2\tbeta\n     3\tgamma", small);
+
+    const range_args = try readArgs(a, exact, 10, 2);
+    defer a.free(range_args);
+    const range = try execute(&ctx, range_args);
+    defer a.free(range);
+    try std.testing.expectEqualStrings("    10\tr10\n    11\tr11\n", range);
+}
+
+test "Read refuses a link to a character device and an image-named link to one" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(std.testing.io, "/dev/null", "null.txt", .{});
+    try tmp.dir.symLink(std.testing.io, "/dev/null", "null.png", .{});
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    for ([_][]const u8{ "null.txt", "null.png" }) |name| {
+        const path = try tmpFilePath(a, tmp.dir, name);
+        defer a.free(path);
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+        const args = try readArgs(a, path, null, null);
+        defer a.free(args);
+        try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "character device") != null);
+        try std.testing.expect(rs.get(path) == null);
+    }
+}
+
+test "Read refuses a link to /dev/zero before reading a byte" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(std.testing.io, "/dev/zero", "zero", .{});
+    const path = try tmpFilePath(a, tmp.dir, "zero");
+    defer a.free(path);
+    const ctx = testCtx();
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
+    const ranged = try readArgs(a, path, 1, 10);
+    defer a.free(ranged);
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, ranged));
+}
+
+test "Read of a FIFO with no writer returns an error at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmpFilePath(a, tmp.dir, "pipe");
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(path_z.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .error_detail = &detail };
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
 }

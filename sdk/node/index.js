@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 38;
+const ABI_REVISION = 39;
 const AUTO_TITLE_DEFAULT = 0;
 const AUTO_TITLE_ON = 1;
 const AUTO_TITLE_OFF = 2;

@@ -375,9 +375,7 @@ fn recoverOrphanedState(arena: std.mem.Allocator, io: std.Io, legacy_root: []con
     if (!std.fs.path.isAbsolute(home_dir)) return null;
     const shared = try state_root.legacyDefault(arena, home_dir);
     if (!std.mem.eql(u8, shared, resolved_root)) return null;
-    const report = state_recovery.recover(arena, io, legacy_root, shared, .{ .bundled_models = bundled_models });
-    if (report.failure == null) state_recovery.markChecked(arena, io, shared, legacy_root);
-    return report;
+    return state_recovery.atInstall(arena, io, legacy_root, shared, .{ .bundled_models = bundled_models });
 }
 
 fn placeFile(arena: std.mem.Allocator, io: std.Io, source: []const u8, destination: []const u8) !void {
@@ -1836,7 +1834,7 @@ fn selfCheck(arena: std.mem.Allocator, io: std.Io, outcome: Outcome, log: *std.I
             var text: std.Io.Writer.Allocating = .init(arena);
             try writeDoctorOutput(&text.writer, captured);
             if (verdict == .wrong_root) try writeWrongRoot(&text.writer, verdict.wrong_root, outcome.state_root);
-            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = report, .data = text.written() }) catch {
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = report, .data = text.written(), .flags = .{ .exclusive = true } }) catch {
                 try log.writeAll(text.written());
                 return error.SelfCheckFailed;
             };

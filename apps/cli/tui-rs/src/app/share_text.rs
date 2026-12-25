@@ -9,8 +9,13 @@ use crate::kernel::share::Refusal;
 
 pub const DELETED_TITLE: &str = "Session deleted";
 pub const DELETED: &str = "This session was deleted in another app.";
+pub const UNAVAILABLE_TITLE: &str = "Session unavailable";
+pub const UNAVAILABLE: &str = "The session was not found, or it cannot be read; check permissions.";
+pub const CHECK_AGAIN: &str = "Press r to check again, or esc to start a new session.";
 pub const CHECKING_TITLE: &str = "Checking…";
 pub const CHECKING: &str = "Read-only here until the session state is confirmed.";
+pub const WAKEUP_LEFT_BEHIND: &str =
+    "Scheduled wake-up cancelled: you left the session it belonged to.";
 pub const HANDING_TITLE: &str = "Being handed over";
 pub const OPENING: &str = "Opening session…";
 pub const SYNCING_TITLE: &str = "Loading the latest content…";
@@ -26,6 +31,8 @@ pub const GOAL_PAUSED: &str =
     "Goal paused: this session may have been continued elsewhere. /goal resume to continue it.";
 pub const UNSAVED_WARNING: &str =
     "Warning: the last turn could not be saved to the shared session folder.";
+pub const OTHER_SESSION_OPEN: &str =
+    "Not sent: this session is not the one that is open. Open it again with /resume.";
 pub const GOAL_KEEPS_SESSION: &str = "Not released: the goal could not be saved.";
 pub const SAVING: &str = "Saving before exit… · ctrl+c exit now";
 pub const COPYING: &str = "Copying session…";
@@ -211,8 +218,14 @@ pub fn handing_over(app: &App) -> String {
 }
 
 pub fn load_failed(why: &str) -> String {
-    let why = super::sessions::shown(why);
+    let why = super::load_failure::in_words(why);
     format!("The session was released. Press r to try again. ({why})")
+}
+
+pub fn denied(told: &str) -> String {
+    let mut chars = told.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    format!("{}{}.", first.collect::<String>(), chars.as_str())
 }
 
 pub fn read_only(app: &App) -> String {
@@ -308,7 +321,7 @@ pub fn fork_failed(failure: &ForkFailure) -> String {
     match failure {
         ForkFailure::NoSpace => "Fork failed: not enough disk space.".to_string(),
         ForkFailure::Failed(why) => {
-            let why = super::sessions::shown(why);
+            let why = super::load_failure::in_words(why);
             format!("Fork failed: {}.", why.trim_end_matches('.'))
         }
     }

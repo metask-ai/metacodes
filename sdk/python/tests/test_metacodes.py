@@ -502,6 +502,23 @@ print(json.dumps(requests))
         self.assertEqual(recovered.stop_reason, "end_turn")
         self.assertIsNone(recovered.model_error)
 
+    def test_a_message_too_large_for_the_window_is_left_out_with_zero_attempts(self) -> None:
+        with MockProvider([("text", "small answer")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                left_out = session.run("h" * (1024 * 1024))
+                answered = session.run("small")
+        self.assertEqual(left_out.stop_reason, "api_error")
+        detail = left_out.model_error
+        self.assertEqual(detail.category, "context_window")
+        self.assertEqual(detail.code, "message_exceeds_context_window")
+        self.assertEqual(detail.attempts, 0)
+        self.assertIsNone(detail.http_status)
+        self.assertEqual(detail.retry, "not_retryable")
+        self.assertIn("K tokens", detail.message)
+        self.assertEqual(answered.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 1)
+
     def test_a_stream_cut_after_thinking_is_sent_again_under_the_budget(self) -> None:
         # Issue #452: thinking, then the body ends with no stop reason.
         events = []
@@ -681,6 +698,502 @@ print(json.dumps(requests))
                 session.close(timeout=10)
                 releaser.join()
                 self.assertTrue(release.is_set())
+
+    def run_child(self, body: str, timeout: float = 60) -> subprocess.CompletedProcess:
+        tests_dir = Path(__file__).resolve().parent
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        source_path = "" if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") == "1" else f"sys.path.insert(0, {str(src_dir)!r})"
+        script = "\n".join([
+            "import gc, json, sys, threading, weakref",
+            source_path,
+            f"sys.path.insert(0, {str(tests_dir)!r})",
+            "import metacodes",
+            "from metacodes import _native",
+            "from mock_provider import MockProvider",
+            f"root = {str(self.root)!r}",
+            body,
+        ])
+        try:
+            return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as expired:
+            self.fail("the child did not finish within %ss (deadlock)\nstdout:\n%s\nstderr:\n%s" % (timeout, expired.stdout, expired.stderr))
+
+    CALLBACKS_CALL_BACK_DURING = """
+entered = threading.Event()
+noticed = threading.Event()
+returned = threading.Event()
+tool_done = threading.Event()
+box = {"listener": [], "tool": []}
+original_event = metacodes.Session._event
+
+def watched_event(self, ctx, run, view):
+    if not run and b"background_host_calls_closing" in _native.view_bytes(view):
+        noticed.set()
+    return original_event(self, ctx, run, view)
+
+metacodes.Session._event = watched_event
+
+def list_jobs(record):
+    try:
+        box["session"].list_jobs()
+        record.append("listed")
+    except RuntimeError as error:
+        record.append(str(error))
+
+def on_event(event):
+    tag = next(iter(event))
+    if tag == "background_host_calls_closing":
+        box["listener"].append(tag)
+    if not noticed.is_set():
+        return
+    list_jobs(box["listener"])
+
+@metacodes.tool(description="Waits until the call that stops it has returned, then lists the jobs.")
+def hold(_arguments):
+    entered.set()
+    noticed.wait(30)
+    returned.wait(120)
+    list_jobs(box["tool"])
+    tool_done.set()
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+with MockProvider(script) as provider:
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto", on_event=on_event)
+    box["session"] = session
+    session.run("PARENT delegate", max_turns=1)
+    assert entered.wait(30)
+    %s
+    returned.set()
+    assert tool_done.wait(30)
+    noticed_once = noticed.is_set()
+    runtime.close()
+print(json.dumps({"noticed": noticed_once, "listener": box["listener"], "tool": box["tool"]}))
+"""
+
+    def test_close_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
+        child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.close()")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        outcome = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertTrue(outcome["noticed"])
+        self.assertNotIn("background_host_calls_closing", outcome["listener"])
+        self.assertEqual(outcome["tool"], ["the Session is closed"])
+
+    def test_stop_background_work_while_a_background_host_tool_and_the_listener_call_the_session(self) -> None:
+        child = self.run_child(self.CALLBACKS_CALL_BACK_DURING % "session.stop_background_work()")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        outcome = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertTrue(outcome["noticed"])
+        self.assertNotIn("background_host_calls_closing", outcome["listener"])
+        self.assertEqual(outcome["tool"], ["listed"])
+
+    def test_a_dropped_runtime_keeps_the_host_tool_a_background_job_calls_later(self) -> None:
+        child = self.run_child("""
+collected = threading.Event()
+called = threading.Event()
+
+@metacodes.tool(description="Echo a value.")
+def echo(_arguments):
+    called.set()
+    return "host-ok"
+
+def start(provider):
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[echo])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+    session.run("PARENT delegate", max_turns=1)
+
+script = [
+    ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+    ("wait", collected, ("tool", "echo", {})),
+    ("echo",),
+]
+with MockProvider(script) as provider:
+    start(provider)
+    gc.collect()
+    collected.set()
+    print(json.dumps({"called": called.wait(30)}), flush=True)
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"called": True})
+
+    BLOCKED_BACKGROUND_TOOL = """
+entered = threading.Event()
+never = threading.Event()
+
+@metacodes.tool(description="Never returns.")
+def hold(_arguments):
+    entered.set()
+    never.wait(120)
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+provider = MockProvider(script).__enter__()
+runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+session.run("PARENT delegate", max_turns=1)
+assert entered.wait(30)
+"""
+
+    def test_exit_answers_a_blocked_background_host_tool_instead_of_waiting_for_it(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + 'print("exiting", flush=True)\n')
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(child.stdout.strip().splitlines()[-1], "exiting")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
+    def test_a_forked_child_exits_without_touching_the_parents_runtime(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
+import os
+sys.stdout.flush()
+pid = os.fork()
+if pid == 0:
+    sys.exit(0)
+_, status = os.waitpid(pid, 0)
+print(json.dumps({"child": status}), flush=True)
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"child": 0})
+
+    def test_close_waiting_for_a_call_restores_the_session_on_timeout_and_interrupt(self) -> None:
+        for interruption in ("timeout", "interrupt"):
+            with self.subTest(interruption=interruption):
+                self.close_waiting_for_a_call(interruption)
+
+    def close_waiting_for_a_call(self, interruption: str) -> None:
+        entered = threading.Event()
+        go = threading.Event()
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                library = session._lib
+                table = library.api.session_control.contents
+                caller = {}
+
+                def describe(*args):
+                    if threading.current_thread() is caller.get("thread"):
+                        entered.set()
+                        go.wait(30)
+                    return table.describe(*args)
+
+                class Interrupted(threading.Condition):
+                    def wait(self, timeout=None):
+                        raise KeyboardInterrupt
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+                session._lib.api.session_control.contents = mock.Mock(wraps=table, describe=describe)
+                caller["thread"] = threading.Thread(target=session.describe)
+                caller["thread"].start()
+                self.assertTrue(entered.wait(30))
+                if interruption == "timeout":
+                    with self.assertRaises(TimeoutError):
+                        session.close(timeout=0.2)
+                else:
+                    waiting = session._handle_idle
+                    session._handle_idle = Interrupted(session._handle_lock)
+                    with self.assertRaises(KeyboardInterrupt):
+                        session.close()
+                    session._handle_idle = waiting
+                self.assertEqual(session.describe()["last_run_id"], 0)
+                go.set()
+                caller["thread"].join(30)
+                session.close()
+                self.assertFalse(session._handle)
+
+    def test_handoff_calls_on_another_thread_return_before_close_destroys(self) -> None:
+        self.assertEqual(self.handoff_racing_close("session"), ["handoff", "session.destroy", "runtime.destroy"])
+        self.assertEqual(self.handoff_racing_close("runtime"), ["session.destroy", "request_handoff", "runtime.destroy"])
+
+    def handoff_racing_close(self, owner: str) -> list:
+        entered = threading.Event()
+        go = threading.Event()
+        closing = threading.Event()
+        order = []
+        answers = []
+
+        def held(name, real, handle_owner):
+            def call(*args):
+                entered.set()
+                go.wait(30)
+                if handle_owner + ".destroy" in order:
+                    order.append(name + " after destroy")
+                    return _native.STATUS_INVALID_STATE
+                status = real(*args)
+                order.append(name)
+                return status
+            return call
+
+        def destroying(name, real):
+            def destroy(*args):
+                order.append(name)
+                if name.startswith(owner):
+                    closing.set()
+                    if not go.is_set():
+                        go.wait(30)
+                        return _native.STATUS_BUSY
+                return real(*args)
+            return destroy
+
+        class Watched(threading.Condition):
+            def wait(self, timeout=None):
+                closing.set()
+                return super().wait(timeout)
+
+        with MockProvider([]) as provider:
+            runtime = metacodes.Runtime(tools=())
+            session = self.session(runtime, provider)
+            library = runtime._lib
+            api = library.api
+            probe = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+            probe.api.session.contents = mock.Mock(wraps=api.session.contents, destroy=destroying("session.destroy", api.session.contents.destroy))
+            probe.api.runtime.contents = mock.Mock(wraps=api.runtime.contents, destroy=destroying("runtime.destroy", api.runtime.contents.destroy))
+            request = {"cwd": str(self.root), "session_id": "11111111-1111-4111-8111-111111111111", "action": "request"}
+            if owner == "session":
+                target, call = session, lambda: session.handoff({"action": "poll"})
+                probe.api.session_control.contents = mock.Mock(
+                    wraps=api.session_control.contents, handoff=held("handoff", api.session_control.contents.handoff, owner),
+                )
+            else:
+                target, call = runtime, lambda: runtime.request_handoff(request)
+                probe.api.transcript.contents = mock.Mock(
+                    wraps=api.transcript.contents, request_handoff=held("request_handoff", api.transcript.contents.request_handoff, owner),
+                )
+
+            def ask():
+                try:
+                    answers.append(call())
+                except RuntimeError as error:
+                    answers.append(error)
+
+            with mock.patch.object(_native, "optional_slot", getattr):
+                runtime._lib = session._lib = probe
+                if hasattr(target, "_handle_lock"):
+                    target._handle_idle = Watched(target._handle_lock)
+                caller = threading.Thread(target=ask)
+                caller.start()
+                self.assertTrue(entered.wait(30))
+                closer = threading.Thread(target=runtime.close, daemon=True)
+                closer.start()
+                self.assertTrue(closing.wait(30))
+                with self.assertRaisesRegex(RuntimeError, "is closing"):
+                    call()
+                go.set()
+                caller.join(30)
+                closer.join(30)
+                self.assertFalse(closer.is_alive())
+            self.assertEqual(len(answers), 1)
+            self.assertFalse(runtime._handle)
+        return order
+
+    def test_runtime_close_restores_the_runtime_when_a_call_outlasts_the_timeout(self) -> None:
+        entered = threading.Event()
+        go = threading.Event()
+        runtime = metacodes.Runtime(tools=())
+        library = runtime._lib
+        table = library.api.transcript.contents
+        caller = threading.Thread(target=lambda: runtime.list_sessions({"cwd": str(self.root)}))
+
+        def list_sessions(*args):
+            if threading.current_thread() is caller:
+                entered.set()
+                go.wait(30)
+            return table.list_sessions(*args)
+
+        runtime._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check, take_bytes=library.take_bytes)
+        runtime._lib.api.transcript.contents = mock.Mock(wraps=table, list_sessions=list_sessions)
+        caller.start()
+        self.assertTrue(entered.wait(30))
+        with self.assertRaisesRegex(TimeoutError, "the Runtime stays open"):
+            runtime.close(timeout=0.2)
+        runtime.list_sessions({"cwd": str(self.root)})
+        with runtime._borrow_handle(), self.assertRaisesRegex(RuntimeError, "inside another call"):
+            runtime.close()
+        go.set()
+        caller.join(30)
+        runtime.close()
+        self.assertFalse(runtime._handle)
+
+    def test_a_refused_stop_background_work_leaves_the_closing_notice_of_the_admitted_one(self) -> None:
+        child = self.run_child("""
+import ctypes, os
+entered = threading.Event()
+noticed = threading.Event()
+release = threading.Event()
+answers = []
+ran = []
+make_execute = metacodes.Runtime._make_execute
+original_event = metacodes.Session._event
+
+def gated_make_execute(self, host_tool):
+    execute = make_execute(self, host_tool)
+
+    def gated(ctx, run, arguments, out):
+        entered.set()
+        release.wait(60)
+        status = execute(ctx, run, arguments, out)
+        answers.append([status, ctypes.string_at(out.contents.ptr, out.contents.len).decode("utf-8")])
+        return status
+    return gated
+
+def watched_event(self, ctx, run, view):
+    closing = not run and b"background_host_calls_closing" in _native.view_bytes(view)
+    status = original_event(self, ctx, run, view)
+    if closing:
+        noticed.set()
+    return status
+
+metacodes.Runtime._make_execute = gated_make_execute
+metacodes.Session._event = watched_event
+
+@metacodes.tool(description="Never returns.")
+def hold(_arguments):
+    ran.append(True)
+    threading.Event().wait(120)
+    return "late"
+
+script = [
+    ("tool", "Task", {"description": "hold", "prompt": "Hold", "run_in_background": True}),
+    ("tool", "hold", {}),
+    ("text", "done"),
+]
+with MockProvider(script) as provider:
+    runtime = metacodes.Runtime(tools=("Task",), host_tools=[hold])
+    session = runtime.session("mock-model", base_url=provider.base_url, workspace=root, api_key="test-key", permission_mode="auto")
+    session.run("PARENT delegate", max_turns=1)
+    assert entered.wait(30)
+    stopper = threading.Thread(target=session.stop_background_work, daemon=True)
+    stopper.start()
+    assert noticed.wait(30)
+    try:
+        session.stop_background_work()
+        refused = None
+    except metacodes.AgentCoreError as error:
+        refused = error.status_name
+    release.set()
+    stopper.join(20)
+    print(json.dumps({"refused": refused, "answers": answers, "ran": ran, "stopped": not stopper.is_alive(), "left": len(runtime._closing_sessions)}), flush=True)
+    if stopper.is_alive():
+        os._exit(0)
+    runtime.close()
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(
+            json.loads(child.stdout.strip().splitlines()[-1]),
+            {"refused": "BUSY", "answers": [[_native.HOST_FAILED, "background jobs stopped"]], "ran": [], "stopped": True, "left": 0},
+        )
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_an_interrupt_during_destroy_does_not_destroy_the_session_twice(self) -> None:
+        child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
+import os, signal, time
+answer = metacodes.Runtime._close_host_calls
+
+def interrupt_then_answer(*args):
+    def later():
+        time.sleep(1)
+        os.kill(os.getpid(), signal.SIGINT)
+        answer(*args)
+    threading.Thread(target=later).start()
+
+metacodes.Runtime._close_host_calls = interrupt_then_answer
+interrupted = False
+try:
+    session.close()
+except KeyboardInterrupt:
+    interrupted = True
+print(json.dumps({"interrupted": interrupted, "open": bool(session._handle)}), flush=True)
+if session._handle:
+    os._exit(0)
+runtime.close()
+""")
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(json.loads(child.stdout.strip().splitlines()[-1]), {"interrupted": True, "open": False})
+
+    def test_submit_and_abort_on_another_thread_return_before_close_destroys(self) -> None:
+        for operation in ("submit", "abort"):
+            with self.subTest(operation=operation):
+                self.assertEqual(self.call_racing_close(operation), [operation, "destroy"])
+
+    def call_racing_close(self, operation: str) -> list:
+        in_tool = threading.Event()
+        entered = threading.Event()
+        go = threading.Event()
+        closing = threading.Event()
+        order = []
+        caller = {}
+
+        @metacodes.tool(description="Waits for the other thread's call.")
+        def hold(_arguments):
+            in_tool.set()
+            entered.wait(30)
+            return "held"
+
+        with MockProvider([("tool", "hold", {}), ("text", "done")]) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[hold]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                library = session._lib
+                table = library.api.session.contents
+
+                def held(name, real):
+                    def call(*args):
+                        if threading.current_thread() is not caller.get("thread"):
+                            return real(*args)
+                        entered.set()
+                        go.wait(30)
+                        if "destroy" in order:
+                            order.append(operation + " after destroy")
+                            return _native.STATUS_INVALID_STATE
+                        status = real(*args)
+                        order.append(operation)
+                        return status
+                    return call
+
+                def destroy(*args):
+                    order.append("destroy")
+                    closing.set()
+                    return table.destroy(*args)
+
+                class Watched(threading.Condition):
+                    def wait(self, timeout=None):
+                        closing.set()
+                        return super().wait(timeout)
+
+                session._handle_idle = Watched(session._handle_lock)
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(
+                    wraps=table, submit_input=held("submit", table.submit_input), abort=held("abort", table.abort), destroy=destroy,
+                )
+                runner = threading.Thread(target=session.run, args=("go",))
+                runner.start()
+                self.assertTrue(in_tool.wait(30))
+
+                def call():
+                    try:
+                        if operation == "submit":
+                            session.submit("more")
+                        else:
+                            session.abort()
+                    except (RuntimeError, metacodes.AgentCoreError):
+                        pass
+
+                caller["thread"] = threading.Thread(target=call)
+                caller["thread"].start()
+                runner.join(30)
+                closer = threading.Thread(target=session.close)
+                closer.start()
+                self.assertTrue(closing.wait(30))
+                go.set()
+                caller["thread"].join(30)
+                closer.join(30)
+                self.assertFalse(closer.is_alive())
+        return order
 
     def test_builtin_read_tool_reads_the_workspace(self) -> None:
         (self.root / "notes.txt").write_text("the secret is 42\n", encoding="utf-8")
@@ -1788,7 +2301,7 @@ print(json.dumps(requests))
                 f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
                 "import metacodes",
                 "from mock_provider import MockProvider",
-                "assert metacodes.ABI_REVISION == 38",
+                "assert metacodes.ABI_REVISION == 39",
                 "sessions_dir = Path(os.environ['TEST_SESSIONS'])",
                 "migrate_src = os.environ['TEST_MIGRATE_SRC']",
                 "workspace = os.environ['TEST_WORKSPACE']",

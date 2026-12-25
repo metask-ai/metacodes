@@ -360,8 +360,9 @@ const update_usage =
     \\still succeeds and warns how to repair it. Otherwise nothing is downloaded.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
-    \\A release update prints the new version and how to run it, and the
-    \\installer's output only when it fails.
+    \\A release update prints the new version and how to run it, the installer's
+    \\warnings and the line naming what it recovered from an earlier install, and
+    \\the rest of the installer's output only when it fails.
     \\--verbose shows the downloads, the installer's doctor report and the TinyKG repin.
     \\
 ;
@@ -505,7 +506,7 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
     return 0;
 }
 
-fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, recovered_state: ?[:0]const u8, sessions_root: ?[]const u8) void {
+fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, recovered_state: ?[:0]const u8, sessions_root: ?[]const u8, sandbox_unused: bool) void {
     switch (configured_tui_mode) {
         .staticlib => {
             const environment = platform_paths.environment(allocator) catch platform_term.exitProcess(2);
@@ -529,6 +530,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
                 newline_state.text(),
                 if (recovered_state) |text| text else null,
                 sessions_root,
+                sandbox_unused,
             ) catch platform_term.exitProcess(2);
             platform_term.restoreConsoleCp();
             const code = entry(&opts);
@@ -547,8 +549,9 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
             const tui = tui_handoff.target(allocator);
             offerUpdate(init, allocator, state_root);
             const newline_state = offerTerminalSetup(init, allocator, state_root);
-            if (recovered_state) |text| platform_paths.setEnv(state_recovery.notice_env, text.ptr);
+            if (recovered_state) |text| state_recovery.handOverNotice(text);
             platform_paths.setEnvUtf8(tui_handoff.sessions_root_env_name, sessions_root) catch platform_paths.unsetEnv(tui_handoff.sessions_root_env_name);
+            if (sandbox_unused) platform_paths.setEnv(tui_handoff.sandbox_env_name, "1") else platform_paths.unsetEnv(tui_handoff.sandbox_env_name);
             tui_handoff.handOver(allocator, tui, invokedCommand(allocator), newline_state.text());
         },
     }
@@ -1788,7 +1791,22 @@ fn printMetaskLogout(account: AccountCommand, result: auth_sdk.AuthMetaskLogout,
     if (result.default_error) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
     if (remaining.shell_key) std.debug.print("warning: METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
     if (remaining.local_key_path != null) std.debug.print("warning: METASK_API_KEY is still set in .env; remove it there to stay signed out.\n", .{});
+    printLeftCredentials(account);
     return 0;
+}
+
+fn printLeftCredentials(account: AccountCommand) void {
+    var arena_state: std.heap.ArenaAllocator = .init(account.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const left = state_recovery.leftCredentials(arena, account.io, .{
+        .exe_path = platform_paths.selfExeRealPath(&exe_buf),
+        .home = platform_paths.homeDir(),
+        .state_root = account.state_dir,
+    }) orelse return;
+    const names = std.mem.join(arena, ", ", left.names) catch return;
+    std.debug.print("note: an older install left a copy of your sign-in and keys in {s} ({s}); delete them there if you no longer need them.\n", .{ left.legacy, names });
 }
 
 fn printAuthRevocation(revocation: auth_sdk.AuthRevocation, label: []const u8) void {

@@ -90,9 +90,10 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
         return Some(skills::lines(dialog, width, state.height));
     }
     if let Some(picker) = &state.resume_picker {
-        return Some(sessions::lines(
+        return Some(sessions::lines_for(
             picker,
             &state.share.list.seen,
+            &state.start,
             width,
             state.height,
         ));
@@ -1176,6 +1177,10 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     let room = (state.width as usize).saturating_sub(1);
     if let Some(text) = state.exit_hint() {
         let shown = truncate_to_width(text, room.saturating_sub(1));
+        return Line::styled(format!(" {shown}"), theme::dim());
+    }
+    if let Some(text) = crate::app::stopping::hint(state) {
+        let shown = truncate_to_width(&text, room.saturating_sub(1));
         return Line::styled(format!(" {shown}"), theme::dim());
     }
     if let Some(text) = readonly::footer(state) {

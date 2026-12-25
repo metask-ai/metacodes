@@ -4,7 +4,8 @@
 //! 而不是只有 {"success":true}。
 //!
 //! 算法：经典 LCS（最长公共子序列）按行对比 → 合并连续变更为 hunk（带 3 行上下文）。
-//! 复杂度 O(n*m)；对常见编辑（几百行）足够。超大文件由调用方的 size 上限挡住。
+//! 先按行去掉相同的头尾，只对中间不同的部分建 O(n*m) 的表；中间部分超过
+//! `MAX_DIFF_CELLS` 时退回粗略差异（中间旧行全删、新行全加）。
 //!
 //! 输出：
 //! - structuredPatch JSON：[{"oldStart":N,"oldLines":N,"newStart":N,"newLines":N,
@@ -172,26 +173,28 @@ pub const Patch = struct {
     }
 };
 
+const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
+
 /// 计算 old→new 的 diff。调用方负责 `patch.deinit(allocator)`。
 pub fn compute(allocator: std.mem.Allocator, old_text: []const u8, new_text: []const u8) !Patch {
-    const a = try splitLines(allocator, old_text);
-    defer allocator.free(a);
-    const b = try splitLines(allocator, new_text);
-    defer allocator.free(b);
-    const ops = try diffLines(allocator, a, b);
-    errdefer allocator.free(ops);
-    const hunks = try buildHunks(allocator, ops);
-    return .{ .ops = ops, .hunks = hunks };
+    return (try computeTrimmed(allocator, old_text, new_text, MAX_DIFF_CELLS, .coarse)).?;
 }
 
-/// `compute` for inputs whose size the caller does not control. The LCS table
-/// is O(n·m) cells, so a one-line change in a 3 000-line file costs 9 M cells
-/// (72 MiB) there. Here the common leading and trailing lines are matched
-/// directly and only the differing middle builds a table; null means that
-/// middle alone would still exceed `max_cells`. The result has the same shape
-/// and line numbering as `compute`'s; where several minimal diffs exist it may
-/// pick a different one.
+/// `compute` with the caller's own table bound: null where the differing
+/// middle alone would exceed `max_cells`, instead of `compute`'s coarse diff.
 pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_text: []const u8, max_cells: usize) !?Patch {
+    return computeTrimmed(allocator, old_text, new_text, max_cells, .refuse);
+}
+
+const OversizedMiddle = enum { coarse, refuse };
+
+fn computeTrimmed(
+    allocator: std.mem.Allocator,
+    old_text: []const u8,
+    new_text: []const u8,
+    max_cells: usize,
+    oversized: OversizedMiddle,
+) !?Patch {
     const a = try splitLines(allocator, old_text);
     defer allocator.free(a);
     const b = try splitLines(allocator, new_text);
@@ -204,9 +207,10 @@ pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_te
         std.mem.eql(u8, a[a.len - 1 - suffix], b[b.len - 1 - suffix])) suffix += 1;
     const mid_a = a[prefix .. a.len - suffix];
     const mid_b = b[prefix .. b.len - suffix];
-    if ((mid_a.len +| 1) *| (mid_b.len +| 1) > max_cells) return null;
+    const fits = (mid_a.len +| 1) *| (mid_b.len +| 1) <= max_cells;
+    if (!fits and oversized == .refuse) return null;
 
-    const middle = try diffLines(allocator, mid_a, mid_b);
+    const middle = if (fits) try diffLines(allocator, mid_a, mid_b) else try replaceAll(allocator, mid_a, mid_b);
     defer allocator.free(middle);
     const ops = try allocator.alloc(DiffLine, prefix + middle.len + suffix);
     errdefer allocator.free(ops);
@@ -215,6 +219,13 @@ pub fn computeBounded(allocator: std.mem.Allocator, old_text: []const u8, new_te
     for (a[a.len - suffix ..], ops[prefix + middle.len ..]) |line, *op| op.* = .{ .op = .keep, .text = line };
     const hunks = try buildHunks(allocator, ops);
     return .{ .ops = ops, .hunks = hunks };
+}
+
+fn replaceAll(allocator: std.mem.Allocator, a: [][]const u8, b: [][]const u8) ![]DiffLine {
+    const ops = try allocator.alloc(DiffLine, a.len + b.len);
+    for (a, ops[0..a.len]) |line, *op| op.* = .{ .op = .del, .text = line };
+    for (b, ops[a.len..]) |line, *op| op.* = .{ .op = .add, .text = line };
+    return ops;
 }
 
 /// 序列化为 structuredPatch JSON 数组。
@@ -334,7 +345,19 @@ test "computeBounded diffs a one-line change in a large file inside a small tabl
     );
 }
 
-test "computeBounded agrees with compute on small inputs and refuses an oversized middle" {
+fn wholeTableGitDiff(a: std.mem.Allocator, old_text: []const u8, new_text: []const u8) ![]u8 {
+    const old_lines = try splitLines(a, old_text);
+    defer a.free(old_lines);
+    const new_lines = try splitLines(a, new_text);
+    defer a.free(new_lines);
+    const ops = try diffLines(a, old_lines, new_lines);
+    defer a.free(ops);
+    const hunks = try buildHunks(a, ops);
+    defer a.free(hunks);
+    return toGitDiff(a, "f", hunks);
+}
+
+test "compute and computeBounded agree with the whole-file table on small inputs; computeBounded refuses an oversized middle" {
     const a = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "a\nb\nc\n", "a\nB\nc\n" },
@@ -342,22 +365,150 @@ test "computeBounded agrees with compute on small inputs and refuses an oversize
         .{ "", "x\ny\n" },
         .{ "x\ny\n", "" },
         .{ "same\n", "same\n" },
+        .{ "a\nb\nc\nd\ne\n", "a\nc\nd\nX\ne\n" },
     };
     for (cases) |case| {
+        const want = try wholeTableGitDiff(a, case[0], case[1]);
+        defer a.free(want);
         var full = try compute(a, case[0], case[1]);
         defer full.deinit(a);
+        const got_full = try toGitDiff(a, "f", full.hunks);
+        defer a.free(got_full);
+        try std.testing.expectEqualStrings(want, got_full);
         var bounded = (try computeBounded(a, case[0], case[1], 1 << 20)) orelse return error.TestUnexpectedResult;
         defer bounded.deinit(a);
-        const want = try toGitDiff(a, "f", full.hunks);
-        defer a.free(want);
         const got = try toGitDiff(a, "f", bounded.hunks);
         defer a.free(got);
         try std.testing.expectEqualStrings(want, got);
     }
+    const reference = try wholeTableGitDiff(a, "a\nb\nc\nd\ne\n", "a\nc\nd\nX\ne\n");
+    defer a.free(reference);
+    try std.testing.expectEqualStrings("--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n a\n-b\n c\n d\n+X\n e\n", reference);
     // Every line differs: trimming cannot help, so the bound decides.
     try std.testing.expect((try computeBounded(a, "a\nb\nc\n", "x\ny\nz\n", 15)) == null);
     var fits = (try computeBounded(a, "a\nb\nc\n", "x\ny\nz\n", 16)) orelse return error.TestUnexpectedResult;
     fits.deinit(a);
+}
+
+const CappedAllocator = struct {
+    child: std.mem.Allocator,
+    cap: usize,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *CappedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn admit(self: *CappedAllocator, grow: usize) bool {
+        if (self.live +| grow > self.cap) return false;
+        self.live += grow;
+        self.peak = @max(self.peak, self.live);
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.admit(len)) return null;
+        return self.child.rawAlloc(len, alignment, ret_addr) orelse {
+            self.live -= len;
+            return null;
+        };
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.admit(new_len - memory.len)) return false;
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) {
+            if (new_len > memory.len) self.live -= new_len - memory.len;
+            return false;
+        }
+        if (new_len < memory.len) self.live -= memory.len - new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len and !self.admit(new_len - memory.len)) return null;
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
+            if (new_len > memory.len) self.live -= new_len - memory.len;
+            return null;
+        };
+        if (new_len < memory.len) self.live -= memory.len - new_len;
+        return moved;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        self.live -= memory.len;
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn expectOpsRebuild(ops: []const DiffLine, old_text: []const u8, new_text: []const u8) !void {
+    const a = std.testing.allocator;
+    var old_out: std.Io.Writer.Allocating = .init(a);
+    defer old_out.deinit();
+    var new_out: std.Io.Writer.Allocating = .init(a);
+    defer new_out.deinit();
+    for (ops) |op| {
+        if (op.op != .add) try old_out.writer.print("{s}\n", .{op.text});
+        if (op.op != .del) try new_out.writer.print("{s}\n", .{op.text});
+    }
+    try std.testing.expectEqualStrings(old_text, old_out.written());
+    try std.testing.expectEqualStrings(new_text, new_out.written());
+}
+
+test "compute diffs a one-line change in a 20 000-line file with a bounded peak" {
+    const a = std.testing.allocator;
+    var old_text: std.Io.Writer.Allocating = .init(a);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(a);
+    defer new_text.deinit();
+    for (0..20_000) |i| {
+        try old_text.writer.print("line {d}\n", .{i});
+        try new_text.writer.print("line {d}{s}\n", .{ i, if (i == 10_000) " changed" else "" });
+    }
+    var capped: CappedAllocator = .{ .child = a, .cap = 16 * 1024 * 1024 };
+    const ca = capped.allocator();
+    var patch = try compute(ca, old_text.written(), new_text.written());
+    defer patch.deinit(ca);
+    const d = try toGitDiff(a, "big.txt", patch.hunks);
+    defer a.free(d);
+    try std.testing.expectEqualStrings(
+        "--- a/big.txt\n+++ b/big.txt\n@@ -9998,7 +9998,7 @@\n" ++
+            " line 9997\n line 9998\n line 9999\n-line 10000\n+line 10000 changed\n line 10001\n line 10002\n line 10003\n",
+        d,
+    );
+    try expectOpsRebuild(patch.ops, old_text.written(), new_text.written());
+    try std.testing.expect(capped.peak <= 4 * 1024 * 1024);
+}
+
+test "compute falls back to a coarse diff when the differing middle of a 20 000-line file is too large" {
+    const a = std.testing.allocator;
+    var old_text: std.Io.Writer.Allocating = .init(a);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(a);
+    defer new_text.deinit();
+    for (0..20_000) |i| {
+        try old_text.writer.print("line {d}\n", .{i});
+        const edge = i == 0 or i == 19_999;
+        try new_text.writer.print("line {d}{s}\n", .{ i, if (edge) " changed" else "" });
+    }
+    var capped: CappedAllocator = .{ .child = a, .cap = 16 * 1024 * 1024 };
+    const ca = capped.allocator();
+    var patch = try compute(ca, old_text.written(), new_text.written());
+    defer patch.deinit(ca);
+    try std.testing.expectEqual(@as(usize, 1), patch.hunks.len);
+    try std.testing.expectEqual(@as(usize, 1), patch.hunks[0].old_start);
+    try std.testing.expectEqual(@as(usize, 20_000), patch.hunks[0].old_lines);
+    try std.testing.expectEqual(@as(usize, 1), patch.hunks[0].new_start);
+    try std.testing.expectEqual(@as(usize, 20_000), patch.hunks[0].new_lines);
+    try expectOpsRebuild(patch.ops, old_text.written(), new_text.written());
+    const d = try toGitDiff(a, "big.txt", patch.hunks);
+    defer a.free(d);
+    try expectWellFormed(d);
+    try std.testing.expect(capped.peak <= 4 * 1024 * 1024);
 }
 
 /// Every hunk header's counts must equal its body, and hunks must not overlap:

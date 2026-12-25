@@ -252,8 +252,8 @@ const MAX_NOTEBOOK_SIZE: usize = 50 * 1024 * 1024;
 
 /// 走轴A统一入口 readAllFromFdCapped(消除各工具本地裸读绕过守卫)。
 fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     defer _ = pfs.close(fd);
@@ -261,17 +261,12 @@ fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const
 }
 
 fn writeFile(ctx: *const ToolContext, path: []const u8, content: []const u8) !void {
-    const fd = filesystem.openForWrite(ctx, "NotebookEdit", path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
+    const fd = filesystem.openForReplace(ctx, "NotebookEdit", path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
     defer _ = pfs.close(fd);
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const n = pfs.write(fd, content[pos..][0 .. content.len - pos]);
-        if (n <= 0) return error.WriteError;
-        pos += @intCast(n);
-    }
+    try filesystem.replaceContents(ctx, path, fd, content);
 }
 
 // ============================================================================
@@ -416,4 +411,21 @@ test "NotebookEdit: cell_id not found errors" {
 
     const ctx = ToolContext.simple(a);
     try testing.expectError(error.CellNotFound, execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"notebook_path\":\"{s}\",\"cell_id\":\"nope\",\"new_source\":\"y\"}}", .{p})));
+}
+
+test "NotebookEdit of a FIFO returns an error at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.ipynb" });
+    defer a.free(fifo);
+    try testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
+    try testing.expectError(error.NotRegularFile, execute(&ctx, "{\"notebook_path\":\"pipe.ipynb\",\"cell_id\":\"c1\",\"new_source\":\"y\"}"));
+    try testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
 }

@@ -19,6 +19,7 @@ mod permissions;
 mod release;
 mod resume;
 mod retry;
+mod rewind;
 mod skills_cmd;
 mod status;
 pub mod teamwork;
@@ -63,6 +64,10 @@ pub fn now_without_args(args: &str) -> DuringReply {
     }
 }
 
+pub fn asks_to_exit(line: &str) -> bool {
+    trim_line(line) == "exit" || slash(line).is_some_and(|s| s.name == "exit" && s.args.is_empty())
+}
+
 pub fn during_reply(line: &str, is_skill: impl FnOnce(&str) -> bool) -> Option<DuringReply> {
     let trimmed = trim_line(line);
     if trimmed == "exit" {
@@ -105,6 +110,7 @@ pub const REGISTRY: &[Command] = &[
     resume::COMMAND,
     retry::COMMAND,
     macros::REVIEW,
+    rewind::COMMAND,
     skills_cmd::COMMAND,
     status::COMMAND,
     teamwork::COMMAND,

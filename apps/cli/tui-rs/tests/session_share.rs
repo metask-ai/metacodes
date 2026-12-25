@@ -9,13 +9,18 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::attach;
+use metacodes_tui::app::oversize;
 use metacodes_tui::app::run::translate;
 use metacodes_tui::app::share_text;
 use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::GoalAction;
 use metacodes_tui::kernel::GoalCall;
+use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::OpenTarget;
+use metacodes_tui::kernel::RunEnd;
 use metacodes_tui::kernel::Slot;
+use metacodes_tui::kernel::StopReason;
 use metacodes_tui::kernel::event::SavedBlock;
 use metacodes_tui::kernel::event::SavedMessage;
 use metacodes_tui::kernel::fake_share::Bound;
@@ -43,7 +48,9 @@ use metacodes_tui::kernel::share::RequestId;
 use metacodes_tui::kernel::share::SeenReply;
 use metacodes_tui::kernel::share::SeenRequest;
 use metacodes_tui::kernel::share::Wrote;
+use metacodes_tui::kernel::share::mark_denied;
 use metacodes_tui::kernel::share::open_refusal;
+use metacodes_tui::kernel::share_steps::ExitClock;
 use metacodes_tui::term::title;
 
 const OWN: &str = "aaaa00000000000000000001";
@@ -320,6 +327,174 @@ fn a_rename_runs_as_a_job_and_updates_the_list() {
     shows(&d, "their work2");
 }
 
+fn rename_the_other_and_leave_the_box(d: &mut Driver) {
+    d.kernel.share.hold_jobs = true;
+    send(d, "/resume");
+    d.event(key_with(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    char(d, '2');
+    press(d, KeyCode::Enter);
+    press(d, KeyCode::Esc);
+}
+
+fn only_the_other_got(d: &mut Driver, line: &str) {
+    d.drain();
+    assert_eq!(d.kernel.inputs, vec![line.to_string()]);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    let mut asked = texts(&turn(1));
+    asked.push(line.to_string());
+    assert_eq!(texts(&d.kernel.history), asked);
+    assert_eq!(texts(&disk(d, OWN).messages), texts(&turn(7)));
+    unharmed(d);
+}
+
+fn texts(messages: &[SavedMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .flat_map(|m| m.blocks.iter().map(|b| b.text.clone()))
+        .collect()
+}
+
+#[test]
+fn a_session_opened_while_it_is_being_renamed_gets_the_next_message() {
+    let mut d = shared("");
+    rename_the_other_and_leave_the_box(&mut d);
+    press(&mut d, KeyCode::Enter);
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    shows(&d, "answer 1");
+    hides(&d, "answer 7");
+    send(&mut d, "for their work");
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    only_the_other_got(&mut d, "for their work");
+}
+
+#[test]
+fn a_session_that_cannot_be_opened_while_it_is_being_renamed_is_only_read_until_it_can() {
+    let mut d = shared("");
+    rename_the_other_and_leave_the_box(&mut d);
+    d.kernel.share.hold_jobs = false;
+    press(&mut d, KeyCode::Enter);
+    shows(&d, "answer 1");
+    assert!(!d.state.share.ready());
+    assert!(d.kernel.finish_held_job());
+    d.drain();
+    wait(&mut d, attach::VIEW_PROBE);
+    send(&mut d, "for their work");
+    assert!(writable(&d));
+    only_the_other_got(&mut d, "for their work");
+}
+
+fn in_a_new_session_beside_a_copy(d: &mut Driver) -> String {
+    let copy = copies(d)[0].clone();
+    press(d, KeyCode::Esc);
+    d.drain();
+    while !d.state.share.ready() {
+        press(d, KeyCode::Esc);
+        d.drain();
+    }
+    d.kernel.resume_id = Some("cccc00000000000000000003".into());
+    d.kernel.sessions_json = Some(
+        serde_json::json!({
+            "project_dir": "/p",
+            "sessions": [
+                {"session_id": copy, "title": "the copy", "auto_title": "the copy", "message_count": 2, "last_modified_ns": 9},
+            ]
+        })
+        .to_string(),
+    );
+    copy
+}
+
+#[test]
+fn a_copy_opened_while_its_title_is_written_is_not_taken_for_the_open_session() {
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.hold_jobs = true;
+    d.kernel.share.title_is_slow = true;
+    char(&mut d, 'f');
+    let copy = in_a_new_session_beside_a_copy(&mut d);
+    d.kernel.share.hold_jobs = false;
+    choose_other(&mut d);
+    shows(&d, "answer 1");
+    assert!(!d.state.share.ready(), "{}", screen(&d));
+    while d.kernel.finish_held_job() {
+        d.drain();
+    }
+    send(&mut d, "for the copy");
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    assert!(!d.kernel.share.disk.contains_key(&copy));
+    assert!(!d.state.share.ready());
+    unharmed(&d);
+}
+
+#[test]
+fn a_copy_opened_while_it_is_being_deleted_is_not_taken_for_the_open_session() {
+    for deleted in [true, false] {
+        let mut d = forked_with(1, 0);
+        d.kernel.share.hold_jobs = true;
+        let copy = in_a_new_session_beside_a_copy(&mut d);
+        assert_eq!(
+            d.kernel
+                .share
+                .starts(|job| matches!(job, Job::DeleteCopy(_))),
+            1
+        );
+        d.kernel.share.hold_jobs = false;
+        choose_other(&mut d);
+        shows(&d, "answer 1");
+        assert!(!d.state.share.ready(), "{}", screen(&d));
+        d.kernel.share.delete_error = (!deleted).then(|| "CORE_ERROR".into());
+        while d.kernel.finish_held_job() {
+            d.drain();
+        }
+        send(&mut d, "for the copy");
+        if deleted {
+            assert_eq!(d.kernel.inputs, Vec::<String>::new());
+            assert!(!d.kernel.share.disk.contains_key(&copy));
+        } else {
+            assert_eq!(d.kernel.inputs, vec!["for the copy".to_string()]);
+            assert_eq!(d.kernel.resume_id.as_deref(), Some(copy.as_str()));
+            let mut asked = texts(&turn(1));
+            asked.push("for the copy".into());
+            assert_eq!(texts(&d.kernel.history), asked);
+        }
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_message_is_not_sent_unless_the_session_shown_is_the_one_open() {
+    for open in [Some(OWN), None] {
+        let mut d = shared("");
+        choose_other(&mut d);
+        shows(&d, "answer 1");
+        assert!(writable(&d));
+        d.kernel.resume_id = open.map(str::to_string);
+        send(&mut d, "for their work");
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{open:?}");
+        assert_eq!(d.state.composer.text(), "for their work");
+        shows(&d, "Not sent:");
+        d.kernel.resume_id = Some(OTHER.into());
+        press(&mut d, KeyCode::Enter);
+        only_the_other_got(&mut d, "for their work");
+    }
+}
+
+#[test]
+fn the_first_message_of_a_new_session_is_sent_whatever_was_open_before() {
+    for open in [Some("cccc00000000000000000003"), None] {
+        let mut d = shared("");
+        choose_other(&mut d);
+        send(&mut d, "/clear");
+        d.kernel.resume_id = open.map(str::to_string);
+        send(&mut d, "a new one");
+        assert_eq!(d.kernel.inputs, vec!["a new one".to_string()], "{open:?}");
+        hides(&d, "Not sent:");
+    }
+}
+
 #[test]
 fn choosing_a_held_session_opens_it_read_only_with_its_history() {
     let d = viewing(holder("metawork", HolderPhase::Idle));
@@ -335,7 +510,7 @@ fn choosing_a_held_session_opens_it_read_only_with_its_history() {
         &d,
         "c continue here · f fork · r refresh · esc back · ⌃c exit",
     );
-    hides(&d, "load failed");
+    hides(&d, "Could not open");
     hides(&d, metacodes_tui::view::PLACEHOLDER);
     assert_eq!(opens(&d), 0);
     assert_eq!(
@@ -1084,6 +1259,108 @@ fn a_holder_that_crashed_gives_the_box_and_the_draft_back() {
     shows(&d, "MetaWork released this session. You can continue here.");
 }
 
+const NOT_FOUND: &str = "InvalidArgument: no saved session with this id in this directory";
+
+#[test]
+fn a_session_the_engine_cannot_find_is_not_called_deleted() {
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.unreachable = true;
+    char(&mut d, 'c');
+    for _ in 0..3 {
+        shows(&d, "○ Session unavailable");
+        shows(
+            &d,
+            "The session was not found, or it cannot be read; check permissions.",
+        );
+        hides(&d, "deleted");
+        hides(&d, "c continue here");
+        hides(&d, "f fork");
+        shows(&d, "Press r to check again, or esc to start a new session.");
+        shows(&d, "r refresh · esc back · ⌃c exit");
+        wait(&mut d, attach::VIEW_PROBE);
+    }
+    d.kernel.share.unreachable = false;
+    char(&mut d, 'r');
+    shows(&d, "○ In use in MetaWork");
+    hides(&d, "not found");
+
+    d.kernel.share.fork_error = Some(ForkFailure::Failed(NOT_FOUND.into()));
+    char(&mut d, 'f');
+    shows(
+        &d,
+        "Fork failed: session not found, or it cannot be read; check permissions.",
+    );
+    hides(&d, "no saved session");
+    assert_eq!(
+        share_text::load_failed(NOT_FOUND),
+        "The session was released. Press r to try again. (session not found, or it cannot be read; check permissions)"
+    );
+    unharmed(&d);
+}
+
+#[test]
+fn the_reason_a_request_failed_stays_while_the_session_is_still_seen_elsewhere() {
+    let dir = "/work/sessions/0001";
+    let refused = format!(
+        "CoreError: {}",
+        mark_denied("this process may not read them", dir)
+    );
+    for (answer, told) in [
+        (
+            HandoffAnswer::NotFound,
+            "session not found, or it cannot be read; check permissions".to_string(),
+        ),
+        (
+            HandoffAnswer::Failed(refused),
+            format!("no permission to read {dir}: CoreError: this process may not read them"),
+        ),
+    ] {
+        let mut d = viewing(holder("metawork", HolderPhase::Idle));
+        d.kernel.share.handoff_answer = Some(answer);
+        char(&mut d, 'c');
+        for _ in 0..3 {
+            shows(&d, "○ In use in MetaWork");
+            shows(&d, &told);
+            shows(
+                &d,
+                "c continue here · f fork · r refresh · esc back · ⌃c exit",
+            );
+            hides(&d, "deleted");
+            hides(&d, "session_access_denied");
+            wait(&mut d, attach::VIEW_PROBE);
+        }
+        char(&mut d, 'r');
+        hides(&d, &told);
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_long_directory_is_shown_whole_on_the_card() {
+    let dir = format!(
+        "/work/{}/{}",
+        "0123456789abcdef".repeat(4),
+        "long/".repeat(12)
+    );
+    let refused = format!("CoreError: {}", mark_denied("refused", &dir));
+    let whole = |d: &Driver| {
+        let shown: String = screen(d).split_whitespace().collect();
+        assert!(shown.contains(&dir), "{dir} not in\n{}", screen(d));
+    };
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.fork_error = Some(ForkFailure::Failed(refused.clone()));
+    char(&mut d, 'f');
+    whole(&d);
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.handoff_answer = Some(HandoffAnswer::Failed(refused.clone()));
+    char(&mut d, 'c');
+    whole(&d);
+    d.kernel.share.probe_error = Some(refused);
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "○ Session unavailable");
+    whole(&d);
+}
+
 #[test]
 fn a_deleted_session_can_only_be_left() {
     let mut d = viewing(holder("metawork", HolderPhase::Idle));
@@ -1120,16 +1397,70 @@ fn a_session_that_is_out_of_reach_is_checked_again_and_never_called_deleted() {
 }
 
 #[test]
-fn a_request_for_a_session_that_is_out_of_reach_goes_back_to_checking() {
+fn a_request_for_a_session_that_is_out_of_reach_says_so_and_keeps_checking() {
     let mut d = viewing(holder("metawork", HolderPhase::Idle));
     d.kernel.share.unreachable = true;
     char(&mut d, 'c');
     assert_eq!(count(&d, &Logged::Request(OTHER.into())), 1);
     hides(&d, "Session deleted");
-    shows(&d, "○ Checking…");
+    shows(&d, "○ Session unavailable");
     d.kernel.share.unreachable = false;
     wait(&mut d, attach::VIEW_PROBE);
     shows(&d, "c continue here");
+    unharmed(&d);
+}
+
+#[test]
+fn a_session_that_may_not_be_read_any_more_says_which_directory_and_comes_back() {
+    let refused = format!(
+        "CoreError: {}",
+        mark_denied("this process may not read them", "/work/sessions/0001")
+    );
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.handoff_answer = Some(HandoffAnswer::Failed(refused.clone()));
+    d.kernel.share.probe_error = Some(refused.clone());
+    char(&mut d, 'c');
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "○ Session unavailable");
+    shows(&d, "No permission to read /work/sessions/0001.");
+    shows(&d, "Press r to check again, or esc to start a new session.");
+    hides(&d, "session_access_denied");
+    hides(&d, "CoreError");
+    d.kernel.share.probe_error = None;
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "c continue here");
+
+    d.kernel.share.denied = true;
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "No permission to read its saved files.");
+    d.kernel.share.denied = false;
+    wait(&mut d, attach::VIEW_PROBE);
+    shows(&d, "c continue here");
+
+    d.kernel.share.fork_error = Some(ForkFailure::Failed(refused.clone()));
+    char(&mut d, 'f');
+    shows(
+        &d,
+        "Fork failed: no permission to read /work/sessions/0001: CoreError: this process may not read them.",
+    );
+    assert_eq!(
+        share_text::load_failed(&refused),
+        "The session was released. Press r to try again. (no permission to read /work/sessions/0001: CoreError: this process may not read them)"
+    );
+    unharmed(&d);
+}
+
+#[test]
+fn commands_waiting_behind_a_session_in_use_elsewhere_are_not_mixed_into_the_draft() {
+    let mut d = choosing_with_one_more_thing_queued();
+    send(&mut d, "/compact");
+    send(&mut d, "and this");
+    disk(&mut d, OTHER).holder = Some(holder("metawork", HolderPhase::Idle));
+    d.advance(4);
+    shows(&d, "In use in MetaWork");
+    shows(&d, "/compact was cancelled");
+    assert_eq!(d.state.share.draft(), Some("one more thing\n\nand this"));
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
     unharmed(&d);
 }
 
@@ -1508,12 +1839,12 @@ fn leaving_gives_up_at_once_when_told_and_at_the_limit_otherwise_without_an_anch
     assert!(started.elapsed() < attach::EXIT_WAIT / 2);
     assert_eq!(d.kernel.share.anchor, None);
 
-    let exit = d
-        .kernel
-        .settle_for_exit(Duration::from_millis(60), &mut |wait| {
-            std::thread::sleep(wait);
-            false
-        });
+    let exit =
+        d.kernel
+            .settle_for_exit(&ExitClock::fixed(Duration::from_millis(60)), &mut |wait| {
+                std::thread::sleep(wait);
+                false
+            });
     assert_eq!(exit, metacodes_tui::kernel::share::Exit::Unfinished);
     assert_eq!(d.kernel.share.anchor, None);
 }
@@ -1624,7 +1955,7 @@ fn status_codes_lead_to_reading_or_to_a_handover() {
         d.drain();
         shows(&d, expected);
         shows(&d, "answer 1");
-        hides(&d, "load failed");
+        hides(&d, "Could not open");
         assert_eq!(opens(&d), 1, "{status}");
     }
 }
@@ -1639,10 +1970,81 @@ fn an_open_that_fails_outright_keeps_the_current_session() {
     choose_other(&mut d);
     shows(
         &d,
-        "load failed: CoreError: broken (session state unchanged)",
+        "Could not open 'their work': CoreError: broken. You are still in the session you had open.",
     );
     assert!(writable(&d));
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+}
+
+const MOVING: &str =
+    "saved sessions are being moved to the shared directory; try again in a moment";
+
+#[test]
+fn a_session_chosen_while_sessions_move_leads_back_to_the_list_and_opens_later() {
+    let mut d = shared("");
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Busy(MOVING.into()));
+    choose_other(&mut d);
+    shows(&d, "Resume a session");
+    shows(&d, MOVING);
+    hides(&d, "Could not open");
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+
+    press(&mut d, KeyCode::Enter);
+    assert!(writable(&d));
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    shows(&d, "answer 1");
+    unharmed(&d);
+
+    send(&mut d, "/resume");
+    hides(&d, MOVING);
+}
+
+#[test]
+fn messages_queued_behind_a_session_that_is_being_moved_go_back_to_the_box() {
+    let mut d = choosing_with_one_more_thing_queued();
+    send(&mut d, "/compact");
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Busy(MOVING.into()));
+    d.advance(4);
+    shows(&d, "Resume a session");
+    shows(&d, MOVING);
+    press(&mut d, KeyCode::Esc);
+    assert_eq!(d.state.composer.text(), "one more thing");
+    shows(&d, "/compact was cancelled");
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    unharmed(&d);
+}
+
+#[test]
+fn a_session_named_at_startup_while_sessions_move_says_so_and_opens_from_the_list() {
+    let mut d = shared("");
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Busy(MOVING.into()));
+    d.kernel.share.bound = Bound::None {
+        viewing: OTHER.into(),
+    };
+    d.kernel.resume_id = Some(OTHER.into());
+    let fx = attach::start_up(&mut d.state, named_at_startup());
+    d.apply_effects(fx);
+    d.drain();
+    shows(&d, &format!("Could not open 'their work': {MOVING}."));
+    shows(&d, "Resume a session");
+    assert!(!writable(&d));
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+
+    press(&mut d, KeyCode::Enter);
+    assert!(writable(&d));
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    shows(&d, "answer 1");
+    unharmed(&d);
 }
 
 #[test]
@@ -2164,7 +2566,7 @@ fn a_job_that_dies_ends_every_waiting_state() {
     let mut d = shared("");
     d.kernel.share.job_failures.push_back(died());
     choose_other(&mut d);
-    shows(&d, "load failed: the job panicked");
+    shows(&d, "Could not open 'their work': the job panicked.");
     assert!(writable(&d));
 
     let mut d = shared("");
@@ -2314,7 +2716,7 @@ fn esc_while_taking_over_withdraws_the_request_and_lets_the_session_go() {
 }
 
 #[test]
-fn esc_while_the_startup_session_opens_starts_a_new_one() {
+fn esc_while_the_startup_session_opens_goes_to_the_list_where_esc_starts_a_new_one() {
     for held in [false, true] {
         let mut d = shared("");
         if held {
@@ -2337,7 +2739,12 @@ fn esc_while_the_startup_session_opens_starts_a_new_one() {
         d.apply_effects(fx);
         d.drain();
         press(&mut d, KeyCode::Esc);
+        assert!(d.state.resume_picker.is_some(), "{held}");
+        assert!(!writable(&d), "{held}");
+        press(&mut d, KeyCode::Esc);
+        assert!(d.state.resume_picker.is_none(), "{held}");
         assert!(writable(&d), "{held}");
+        shows(&d, "Started a new session.");
         assert_eq!(d.kernel.resume_id, None);
         late(&mut d);
         assert!(writable(&d), "{held}");
@@ -2687,6 +3094,8 @@ fn what_the_start_had_to_say_stays_visible_once_the_named_session_is_shown() {
         d.drain();
         if way == "left" {
             press(&mut d, KeyCode::Esc);
+            shows(&d, warning);
+            press(&mut d, KeyCode::Esc);
             hides(&d, "answer 1");
         } else {
             shows(&d, "answer 1");
@@ -2860,7 +3269,7 @@ fn a_session_that_cannot_be_opened_gives_the_queued_messages_back() {
         .push_back(OpenRefusal::Failed("CoreError: gone".into()));
     d.advance(4);
     d.advance(4);
-    shows(&d, "load failed:");
+    shows(&d, "Could not open 'their work': CoreError: gone.");
     assert_eq!(d.state.composer.text(), "one more thing");
     assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
@@ -3031,14 +3440,19 @@ fn a_session_that_is_not_let_go_says_so_until_a_later_try_works() {
 }
 
 #[test]
-fn how_long_an_exit_waits_depends_on_what_would_be_lost() {
-    let wait = attach::exit_wait;
-    for unsaved_turn in [false, true] {
-        assert_eq!(wait(true, true, unsaved_turn), attach::CLOSED_WINDOW_WAIT);
-    }
+fn every_exit_has_one_limit_that_only_progress_extends_up_to_the_ceiling() {
+    let clock = attach::exit_clock(true, true);
+    assert_eq!(
+        (clock.limit(), clock.ceiling()),
+        (attach::CLOSED_WINDOW_WAIT, attach::CLOSED_WINDOW_WAIT)
+    );
     for (ended, on_windows) in [(false, true), (true, false), (false, false)] {
-        assert_eq!(wait(ended, on_windows, false), attach::EXIT_WAIT);
-        assert_eq!(wait(ended, on_windows, true), attach::UNSAVED_TURN_WAIT);
+        let clock = attach::exit_clock(ended, on_windows);
+        assert_eq!(
+            (clock.limit(), clock.ceiling()),
+            (attach::EXIT_WAIT, attach::EXIT_CEILING)
+        );
+        assert!(clock.left() <= attach::EXIT_WAIT);
     }
 }
 
@@ -3060,4 +3474,609 @@ fn a_turn_still_unsaved_when_the_exit_gives_up_is_known_to_be_at_risk() {
         assert_eq!(warning, None);
         assert_eq!(d.state.share.turn_at_risk, replying);
     }
+}
+
+const RUN: &str = "await-input\nassistant done\nend\n";
+
+fn waking(runs: usize, due: &[&str]) -> Driver {
+    let mut d = shared(&RUN.repeat(runs));
+    d.state.cron_poll = true;
+    d.kernel.due = due.iter().map(|prompt| prompt.to_string()).collect();
+    d.kernel.share.hold_jobs = true;
+    d
+}
+
+#[track_caller]
+fn run_ends(d: &mut Driver) {
+    assert!(d.state.is_generating(), "{}", screen(d));
+    for _ in 0..8 {
+        d.advance(1);
+        if !d.state.is_generating() {
+            return;
+        }
+    }
+    panic!("the run goes on\n{}", screen(d));
+}
+
+fn declines(d: &Driver, reason: HostReason) -> usize {
+    count(d, &Logged::Decline(RequestId::new(THEIRS), reason))
+}
+
+fn being_handed_over() -> Driver {
+    being_handed_over_with("")
+}
+
+fn being_handed_over_with(script: &str) -> Driver {
+    let mut d = shared(script);
+    d.kernel.share.hold_jobs = true;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_some());
+    d
+}
+
+#[track_caller]
+fn goes_over(d: &mut Driver) {
+    late(d);
+    assert_eq!(count(d, &Logged::Release(OWN.into())), 1);
+    assert!(d.state.share.viewer().is_some());
+    assert!(!d.state.is_generating(), "{}", screen(d));
+    unharmed(d);
+}
+
+const CANCELLED_THERE: &str = "Scheduled wake-up cancelled: this session was continued in";
+
+#[test]
+fn a_wakeup_due_in_the_same_tick_as_a_request_runs_and_then_the_session_goes_over() {
+    let mut d = waking(1, &["check the build"]);
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(declines(&d, HostReason::Queue), 1);
+    assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
+    run_ends(&mut d);
+
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_some());
+    goes_over(&mut d);
+    hides(&d, "Scheduled wake-up cancelled");
+    assert_eq!(d.kernel.inputs.len(), 1);
+}
+
+#[test]
+fn wakeups_that_keep_coming_due_turn_a_request_away_only_once() {
+    let mut d = waking(8, &["one", "two", "three", "four", "five", "six"]);
+    d.kernel.share.engine_wakeups = 5;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(declines(&d, HostReason::Queue), 1);
+    run_ends(&mut d);
+    for _ in 0..50 {
+        wait(&mut d, Duration::from_secs(1));
+    }
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    goes_over(&mut d);
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    assert_eq!(declines(&d, HostReason::Queue), 1);
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+}
+
+#[test]
+fn the_next_wakeup_leaves_time_to_ask_and_then_runs() {
+    let mut d = waking(3, &["one", "two", "three"]);
+    wait(&mut d, attach::HANDOFF_POLL);
+    run_ends(&mut d);
+    wait(&mut d, attach::WAKEUP_REST - Duration::from_secs(1));
+    assert_eq!(d.kernel.inputs.len(), 1);
+    wait(&mut d, Duration::from_secs(1));
+    assert_eq!(d.kernel.inputs, vec!["one".to_string(), "two".to_string()]);
+    run_ends(&mut d);
+
+    wait(&mut d, Duration::from_secs(2));
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    goes_over(&mut d);
+    assert_eq!(declines(&d, HostReason::Queue), 0);
+    assert_eq!(d.kernel.inputs.len(), 2);
+}
+
+#[test]
+fn a_wakeup_that_arrives_during_the_handover_is_cancelled_by_it_or_runs_when_it_fails() {
+    let mut d = being_handed_over();
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    assert!(!d.state.is_generating());
+    goes_over(&mut d);
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    assert!(d.state.pending_cron.is_empty());
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+
+    let mut d = being_handed_over_with(RUN);
+    d.kernel.share.prepared.push_back(Prepared::RetryLater);
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    late(&mut d);
+    assert!(writable(&d));
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(d.kernel.inputs, vec!["check the build".to_string()]);
+    assert!(d.state.is_generating());
+    hides(&d, "Scheduled wake-up cancelled");
+    unharmed(&d);
+}
+
+#[test]
+fn a_wakeup_that_arrives_in_a_read_only_session_is_cancelled_with_a_line() {
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    assert!(!d.state.is_generating());
+    assert!(d.state.pending_cron.is_empty());
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    unharmed(&d);
+}
+
+const STARTS: [&str; 8] = [
+    "hello",
+    "/retry",
+    "/commit",
+    "/review",
+    "/init",
+    "/compact",
+    "/goal run 2",
+    "!ls",
+];
+
+#[test]
+fn nothing_typed_during_a_handover_starts_a_turn_or_gets_lost() {
+    for line in STARTS {
+        let mut d = being_handed_over();
+        for c in line.chars() {
+            char(&mut d, c);
+        }
+        press(&mut d, KeyCode::Enter);
+        wait(&mut d, Duration::from_millis(100));
+        assert!(!d.state.is_generating(), "{line}");
+        shows(&d, "Handing over to MetaWork…");
+        goes_over(&mut d);
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{line}");
+        shows(&d, &format!("Draft kept: \"{line}\""));
+    }
+}
+
+#[test]
+fn nothing_typed_in_a_read_only_session_starts_a_turn() {
+    for line in STARTS {
+        let mut d = viewing(holder("metawork", HolderPhase::Idle));
+        d.state.clock += Duration::from_secs(2);
+        d.event(Event::Tick);
+        for c in line.chars().filter(|c| !matches!(c, 'c' | 'f' | 'r')) {
+            char(&mut d, c);
+        }
+        press(&mut d, KeyCode::Enter);
+        wait(&mut d, Duration::from_millis(100));
+        assert!(!d.state.is_generating(), "{line}");
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{line}");
+        assert!(d.state.share.viewer().is_some(), "{line}");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_message_that_waits_in_the_queue_does_not_start_during_a_handover() {
+    let mut d = being_handed_over();
+    d.state.queued.push(metacodes_tui::app::Queued {
+        local: 99,
+        text: "third".into(),
+        sent: false,
+        input_id: None,
+    });
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.queued.len(), 1);
+    goes_over(&mut d);
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+}
+
+#[test]
+fn a_command_from_the_queue_starts_before_a_request_is_looked_at() {
+    let mut d = shared("");
+    d.kernel.compact_failure = Some("CoreError: summary refused".into());
+    d.kernel.compact_held = true;
+    d.kernel.share.hold_jobs = true;
+    d.state.queued.push(metacodes_tui::app::Queued {
+        local: 99,
+        text: "/compact".into(),
+        sent: false,
+        input_id: None,
+    });
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.is_compacting());
+    assert!(d.state.share.ready());
+    unharmed(&d);
+}
+
+#[test]
+fn a_turn_whose_start_was_held_back_goes_back_to_the_box() {
+    use metacodes_tui::app::Effect;
+    let commit = {
+        let mut d = shared("");
+        send(&mut d, "/commit");
+        d.kernel.inputs.remove(0)
+    };
+    for (effect, box_text, waiting) in [
+        (Effect::RunInput("hello".into()), "hello", 0),
+        (Effect::RunMacro(commit), "/commit", 0),
+        (Effect::RunMacro("check the build".into()), "", 1),
+    ] {
+        let mut d = being_handed_over();
+        d.state.start_generating();
+        d.apply_effects(vec![effect]);
+        assert!(!d.state.is_generating());
+        assert_eq!(d.state.composer.text(), box_text);
+        assert_eq!(d.state.pending_cron.len(), waiting);
+        assert_eq!(d.kernel.inputs, Vec::<String>::new());
+        goes_over(&mut d);
+    }
+
+    let mut d = shared("");
+    wait(&mut d, attach::HANDOFF_POLL);
+    d.state.start_generating();
+    wait(&mut d, Duration::from_secs(5));
+    assert!(d.state.is_generating());
+    d.apply_effects(vec![Effect::RunInput("hello".into())]);
+    assert!(d.state.is_generating());
+    assert_eq!(d.kernel.inputs, vec!["hello".to_string()]);
+    unharmed(&d);
+}
+
+fn is_too_large(d: &mut Driver) {
+    let event = serde_json::json!({
+        "model_error": {
+            "category": "context_window",
+            "code": oversize::MESSAGE_TOO_LARGE,
+            "message": "The message is too large.",
+        }
+    });
+    d.event(Event::Kernel(KernelMsg::Event(
+        CoreEvent::decode(&event.to_string()).unwrap(),
+    )));
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::stopped(
+        StopReason::ApiError,
+        0,
+        0,
+    ))));
+    assert!(!d.state.is_generating());
+    shows(d, "Not sent: The message is too large.");
+}
+
+#[test]
+fn a_message_that_never_started_does_not_come_back_again_with_a_later_turn_that_is_too_large() {
+    use metacodes_tui::app::Effect;
+    for (later, box_text) in [(None, ""), (Some("second"), "second")] {
+        let mut d = being_handed_over_with(RUN);
+        d.kernel.share.prepared.push_back(Prepared::RetryLater);
+        d.state.start_generating();
+        d.state.run_draft = Some("first".into());
+        d.apply_effects(vec![Effect::RunInput("first".into())]);
+        assert_eq!(d.state.composer.text(), "first");
+        assert_eq!(d.kernel.inputs, Vec::<String>::new());
+
+        late(&mut d);
+        assert!(d.state.share.accepts_work());
+        d.state.set_draft("");
+        match later {
+            Some(text) => send(&mut d, text),
+            None => {
+                d.state.start_generating();
+                d.apply_effects(vec![Effect::RunMacro("check the build".into())]);
+            }
+        }
+        assert_eq!(d.kernel.inputs.len(), 1);
+        is_too_large(&mut d);
+        assert_eq!(d.state.composer.text(), box_text);
+    }
+}
+
+fn not_opened_while_replying(due: &str) -> Driver {
+    let mut d = shared("assistant working\nend\nawait-input\nassistant done\nend\n");
+    d.state.cron_poll = true;
+    d.kernel
+        .share
+        .open_refusals
+        .push_back(OpenRefusal::Failed("CoreError: gone".into()));
+    send(&mut d, "go");
+    choose_other(&mut d);
+    send(&mut d, "one more thing");
+    d.kernel.due.push(due.into());
+    d.advance(4);
+    shows(&d, "Could not open 'their work': CoreError: gone.");
+    d
+}
+
+#[test]
+fn a_wakeup_after_a_failed_resume_runs_here_and_leaves_the_returned_message_in_the_box() {
+    let mut d = not_opened_while_replying("check the build");
+    assert_eq!(d.state.composer.text(), "one more thing");
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+    wait(&mut d, attach::WAKEUP_REST);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["go".to_string(), "check the build".to_string()]
+    );
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    assert_eq!(d.state.composer.text(), "one more thing");
+    run_ends(&mut d);
+    assert_eq!(d.state.composer.text(), "one more thing");
+    assert_eq!(d.kernel.inputs.len(), 2);
+    unharmed(&d);
+}
+
+#[test]
+fn a_request_after_a_failed_resume_takes_the_session_with_the_returned_message_as_the_draft() {
+    let mut d = not_opened_while_replying("check the build");
+    d.kernel.due.clear();
+    d.kernel.share.hold_jobs = true;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_some());
+    goes_over(&mut d);
+    shows(&d, "Draft kept: \"one more thing\"");
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+}
+
+#[test]
+fn a_wakeup_after_a_failed_takeover_is_cancelled_and_the_reason_stays() {
+    let mut d = viewing(holder("metawork", HolderPhase::Idle));
+    d.kernel.share.handoff_answer = Some(HandoffAnswer::NotFound);
+    char(&mut d, 'c');
+    let told = "session not found, or it cannot be read; check permissions";
+    shows(&d, told);
+    d.event(Event::CronDue(Ok(vec!["check the build".into()])));
+    wait(&mut d, attach::VIEW_PROBE);
+    assert!(!d.state.is_generating());
+    assert!(d.state.pending_cron.is_empty());
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    shows(&d, told);
+    unharmed(&d);
+}
+
+#[test]
+fn a_request_right_after_esc_takes_the_session_and_drops_the_one_being_opened() {
+    let mut d = choosing_with_one_more_thing_queued();
+    d.kernel.share.hold_jobs = true;
+    d.advance(4);
+    shows(&d, share_text::OPENING);
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_none());
+    press(&mut d, KeyCode::Esc);
+    assert_eq!(d.state.composer.text(), "one more thing");
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert!(d.state.share.yielding().is_some());
+    goes_over(&mut d);
+    assert_eq!(count(&d, &Logged::Discard), 1);
+    assert_eq!(d.kernel.still_open(), 0);
+    shows(&d, "Draft kept: \"one more thing\"");
+    assert_eq!(d.kernel.inputs, vec!["go".to_string()]);
+}
+
+fn wakeup_of_the_new_session() -> Result<metacodes_tui::kernel::Wakeup, String> {
+    Ok(metacodes_tui::kernel::Wakeup::Pending(
+        metacodes_tui::kernel::ScheduledWakeup {
+            id: "new-wakeup".into(),
+            next_fire_unix: 1_900_000_000,
+        },
+    ))
+}
+
+type Leave = fn(&mut Driver);
+
+const LEAVES: [(&str, bool, Leave); 5] = [
+    ("resume", true, choose_other),
+    ("read only", true, |d| {
+        disk(d, OTHER).holder = Some(holder("metawork", HolderPhase::Idle));
+        choose_other(d);
+        assert!(d.state.share.viewer().is_some());
+        disk(d, OTHER).holder = None;
+        wait(d, attach::VIEW_PROBE);
+        press(d, KeyCode::Enter);
+    }),
+    ("clear", true, |d| send(d, "/clear")),
+    ("clear alone", false, |d| send(d, "/clear")),
+    ("resume alone", false, |d| {
+        metacodes_tui::app::sessions::resumed(&mut d.state, "/resume x", &turn(1), false);
+    }),
+];
+
+#[test]
+fn a_wakeup_of_the_session_left_behind_does_not_run_in_the_next_one() {
+    for (how, sharing, leave) in LEAVES {
+        let mut d = shared("");
+        d.state.share.on = sharing;
+        d.kernel.share.on = sharing;
+        d.state.cron_poll = true;
+        d.state.pending_cron.push_back("old work".into());
+        leave(&mut d);
+        shows(&d, share_text::WAKEUP_LEFT_BEHIND);
+        for _ in 0..3 {
+            wait(&mut d, Duration::from_secs(2));
+        }
+        assert_eq!(d.kernel.inputs, Vec::<String>::new(), "{how}");
+        assert!(!d.state.is_generating(), "{how}");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_stop_owed_to_the_session_left_behind_does_not_cancel_a_wakeup_of_the_next_one() {
+    for (how, sharing, leave) in LEAVES {
+        let mut d = shared("");
+        d.state.share.on = sharing;
+        d.kernel.share.on = sharing;
+        d.kernel.wakeup = Ok(metacodes_tui::kernel::Wakeup::Unlisted);
+        d.state.wakeup_stop_owed = true;
+        leave(&mut d);
+        d.kernel.wakeup = wakeup_of_the_new_session();
+        for _ in 0..3 {
+            wait(&mut d, Duration::from_secs(2));
+        }
+        assert_eq!(d.kernel.cancelled_wakeups, Vec::<String>::new(), "{how}");
+        hides(&d, "Scheduled wake-up cancelled");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_stop_still_owed_ends_with_the_handover() {
+    let mut d = shared("");
+    d.kernel.wakeup = Ok(metacodes_tui::kernel::Wakeup::Unlisted);
+    d.kernel.share.engine_wakeups = 1;
+    d.state.wakeup_stop_owed = true;
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(count(&d, &Logged::Release(OWN.into())), 1);
+    assert!(!d.state.wakeup_stop_owed);
+    shows(&d, &format!("{CANCELLED_THERE} MetaWork."));
+    unharmed(&d);
+}
+
+fn list_open(sharing: bool) -> Driver {
+    let mut d = waking(2, &["one"]);
+    d.kernel.share.hold_jobs = false;
+    d.state.share.on = sharing;
+    d.kernel.share.on = sharing;
+    send(&mut d, "/resume");
+    assert!(d.state.resume_picker.is_some());
+    for _ in 0..3 {
+        wait(&mut d, Duration::from_secs(2));
+    }
+    d
+}
+
+#[test]
+fn a_wakeup_due_behind_the_session_list_runs_once_when_the_list_is_closed() {
+    for sharing in [true, false] {
+        let mut d = list_open(sharing);
+        assert_eq!(d.kernel.inputs, Vec::<String>::new());
+        assert!(!d.state.is_generating());
+        press(&mut d, KeyCode::Esc);
+        assert!(d.state.resume_picker.is_none());
+        wait(&mut d, Duration::from_secs(1));
+        assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+        run_ends(&mut d);
+        for _ in 0..3 {
+            wait(&mut d, attach::WAKEUP_REST);
+        }
+        assert_eq!(d.kernel.inputs.len(), 1);
+        hides(&d, "Scheduled wake-up cancelled");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn a_wakeup_due_behind_the_session_list_does_not_run_in_the_session_chosen_there() {
+    let mut d = list_open(true);
+    press(&mut d, KeyCode::Enter);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OTHER));
+    shows(&d, share_text::WAKEUP_LEFT_BEHIND);
+    for _ in 0..3 {
+        wait(&mut d, attach::WAKEUP_REST);
+    }
+    assert_eq!(d.kernel.inputs, Vec::<String>::new());
+    unharmed(&d);
+}
+
+#[test]
+fn a_request_is_answered_while_a_wakeup_waits_behind_the_session_list() {
+    let mut d = list_open(true);
+    for asked in 1..=2 {
+        their_request(&mut d);
+        wait(&mut d, attach::HANDOFF_POLL);
+        assert_eq!(declines(&d, HostReason::Queue), asked);
+        assert!(d.state.share.ready());
+    }
+    assert_eq!(count(&d, &Logged::Release(OWN.into())), 0);
+    press(&mut d, KeyCode::Esc);
+    wait(&mut d, attach::HANDOFF_POLL);
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+    run_ends(&mut d);
+    their_request(&mut d);
+    wait(&mut d, attach::HANDOFF_POLL);
+    goes_over(&mut d);
+}
+
+#[test]
+fn a_wakeup_waits_only_behind_a_box_that_takes_an_answer() {
+    use metacodes_tui::app::help::HelpDialog;
+    use metacodes_tui::app::model_picker::Picker;
+    use metacodes_tui::app::skills::SkillsDialog;
+    use metacodes_tui::app::viewer::Viewer;
+    type Open = fn(&mut Driver);
+    let boxes: [(&str, bool, Open); 6] = [
+        ("a proposed Teamwork task", false, |d| {
+            d.state.teamwork = Some(metacodes_tui::app::teamwork::Pending {
+                stage: metacodes_tui::app::teamwork::Stage::Deciding,
+                run_id: "run-1".into(),
+                request: "tidy the tree".into(),
+                terms: String::new(),
+                proposal: "Tidy the tree.".into(),
+                approved: None,
+                edit: String::new(),
+                cancelled: false,
+            });
+        }),
+        ("transcript", true, |d| {
+            d.state.viewer = Some(Viewer::build(&[], 90));
+        }),
+        ("help", true, |d| {
+            d.state.help_dialog = Some(HelpDialog::new(0));
+        }),
+        ("models", false, |d| {
+            d.state.picker = Some(Picker::open_with_remembered(
+                None,
+                &std::collections::BTreeMap::new(),
+            ));
+        }),
+        ("skills", false, |d| {
+            d.state.skills_dialog = Some(SkillsDialog::new(None, Vec::new()));
+        }),
+        ("feedback", false, |d| send(d, "/feedback it is slow")),
+    ];
+    for (name, runs, open) in boxes {
+        let mut d = waking(1, &["one"]);
+        d.kernel.share.hold_jobs = false;
+        open(&mut d);
+        assert!(!attach::surface_clear(&d.state), "{name}");
+        wait(&mut d, Duration::from_secs(2));
+        wait(&mut d, Duration::from_secs(2));
+        assert_eq!(d.kernel.inputs.len(), usize::from(runs), "{name}");
+        unharmed(&d);
+    }
+}
+
+#[test]
+fn choosing_the_session_that_is_already_open_keeps_its_wakeup() {
+    let mut d = list_open(true);
+    press(&mut d, KeyCode::Down);
+    press(&mut d, KeyCode::Enter);
+    assert!(d.state.resume_picker.is_none());
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    shows(&d, "Resumed");
+    hides(&d, "Scheduled wake-up cancelled");
+    wait(&mut d, Duration::from_secs(1));
+    assert_eq!(d.kernel.inputs, vec!["one".to_string()]);
+    run_ends(&mut d);
+
+    d.state.wakeup_stop_owed = true;
+    d.kernel.wakeup = Ok(metacodes_tui::kernel::Wakeup::Unlisted);
+    send(&mut d, "/resume");
+    press(&mut d, KeyCode::Down);
+    press(&mut d, KeyCode::Enter);
+    assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
+    assert!(d.state.wakeup_stop_owed);
+    unharmed(&d);
 }

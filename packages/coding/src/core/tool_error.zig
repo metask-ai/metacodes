@@ -139,6 +139,11 @@ const ERROR_MAP = [_]ErrorSpec{
     .{ .name = "PreviewFeatureDisabled", .code = .capability_unsupported, .category = .user_error, .recoverable = false },
     .{ .name = "CodeSuspendUnsupported", .code = .capability_unsupported, .category = .user_error, .recoverable = true },
     .{ .name = "NotRead", .code = .not_read, .category = .user_error, .recoverable = true },
+    .{ .name = "PartiallyRead", .code = .not_read, .category = .user_error, .recoverable = true },
+    .{ .name = "NotRegularFile", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "MoveTargetIsSource", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "MoveTargetExists", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "PatchSectionsConflict", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "ToolArgumentsTruncated", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "AddedCodeComment", .code = .invalid_args, .category = .user_error, .recoverable = true },
     .{ .name = "StaleFile", .code = .stale_file, .category = .user_error, .recoverable = true },
@@ -161,6 +166,7 @@ const ERROR_MAP = [_]ErrorSpec{
     // answered (#463): still a deny, but nobody refused, so asking again may
     // get an answer. A real deny stays PermissionDenied (recoverable: false).
     .{ .name = "PermissionPromptUnanswered", .code = .permission_denied, .category = .safety, .recoverable = true },
+    .{ .name = "SandboxSymbolsUnavailable", .code = .capability_unsupported, .category = .user_error, .recoverable = false },
     .{ .name = "ToolPolicyDenied", .code = .permission_denied, .category = .safety, .recoverable = false },
     .{ .name = "PreToolUseBlocked", .code = .permission_denied, .category = .safety, .recoverable = false },
     .{ .name = "ProjectRuleBlocked", .code = .project_rule_blocked, .category = .safety, .recoverable = false },
@@ -552,6 +558,19 @@ test "project rule exact edit recovery distinguishes denied action from task rec
         parsed.value.@"error".recovery.requirements[1],
         "ends with a newline",
     ) != null);
+}
+
+test "fromErrorName: a call the sandbox can never run is not worth a retry" {
+    const a = std.testing.allocator;
+    for ([_]struct { name: []const u8, code: Code, category: Category }{
+        .{ .name = "SandboxSymbolsUnavailable", .code = .capability_unsupported, .category = .user_error },
+    }) |case| {
+        const e = fromErrorName(case.name, try a.dupe(u8, "d"));
+        defer e.deinit(a);
+        try std.testing.expectEqual(case.code, e.code);
+        try std.testing.expectEqual(case.category, e.category);
+        try std.testing.expect(!e.recoverable);
+    }
 }
 
 test "no-recovery block detail names a non-regular target actionably" {

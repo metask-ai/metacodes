@@ -30,6 +30,7 @@ env:
   # Zig caches and saves them. Every other run, pull requests included,
   # restores what main saved and saves nothing (doc/CI_DESIGN.md §5).
   WARM_CACHE: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+  TUI_RUST_TOOLCHAIN: 1.98.0
 
 # Topology: GitHub-hosted runners (the repository is public, hosted standard
 # runners are free for public repositories, and organization policy keeps
@@ -203,6 +204,58 @@ jobs:
           AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: python3 scripts/ci_pool_plan.py plan --github-output "$GITHUB_OUTPUT"
+
+  release-tui:
+    name: Release interface (${{ matrix.os }})
+    needs: [release-fast-path, scope]
+    if: ${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' && needs.scope.outputs.suites != 'false' && needs.scope.outputs.release != 'false' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macOS
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+            cli_target: aarch64-macos.13.0
+          - os: Windows
+            runner: ubuntu-latest
+            rust_target: x86_64-pc-windows-gnu
+            cli_target: x86_64-windows-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: matrix.os == 'Windows'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: matrix.os == 'Windows'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Build the Rust terminal interface
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CLI_TARGET: ${{ matrix.cli_target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
+          export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
+          METACODES_TUI_WORK="$RUNNER_TEMP/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib "$RUST_TARGET" "$CLI_TARGET" "$RUNNER_TEMP/tui"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-tui-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/tui/libmetacodes_tui.a
+            ${{ runner.temp }}/tui/metacodes-tui-NOTICES.md
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
   # The POSIX gates, one leg per runner (doc/CI_DESIGN.md §4). The legs'
   # steps together are a superset of the AGENTS.md "Before submitting"
@@ -704,9 +757,48 @@ jobs:
             pins=$(python3 scripts/kernel_pins.py "$RELEASE_WORK_DIR/lean-prefix" --archive "$lean_arc")
             echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
           done
+      - name: Build the Rust terminal interface
+        if: runner.os == 'Linux' && matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-gnu
+          export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
+          tui="$RELEASE_WORK_DIR/tui"
+          METACODES_TUI_WORK="$RELEASE_WORK_DIR/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib x86_64-unknown-linux-gnu x86_64-linux-gnu.2.31 "$tui"
+          echo "TUI_OPTIONS=-Dtui-lib=$tui/libmetacodes_tui.a -Dtui-notices=$tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
+      - name: Fetch the Rust terminal interface
+        if: runner.os == 'macOS' && matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        timeout-minutes: 30
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TUI_JOB: Release interface (macOS)
+          TUI_ARTIFACT: release-tui-macOS
+        run: |
+          set -euo pipefail
+          while :; do
+            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == env.TUI_JOB) | .conclusion // .status') || state=unreadable
+            echo "$TUI_JOB: ${state:-not started}"
+            case "$state" in
+              success) break ;;
+              "" | unreadable | queued | in_progress | waiting | pending | requested) sleep 15 ;;
+              *) echo "::error::$TUI_JOB ended with $state; the release layout needs its interface"; exit 1 ;;
+            esac
+          done
+          tui="$RELEASE_WORK_DIR/tui"
+          for delay in 10 30 ""; do
+            rm -rf "$tui"
+            if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$TUI_ARTIFACT" -D "$tui"; then break; fi
+            if [ -z "$delay" ]; then echo "::error::could not download $TUI_ARTIFACT"; exit 1; fi
+            sleep "$delay"
+          done
+          test -s "$tui/libmetacodes_tui.a"
+          test -s "$tui/metacodes-tui-NOTICES.md"
+          echo "TUI_OPTIONS=-Dtui-lib=$tui/libmetacodes_tui.a -Dtui-notices=$tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
       - name: Release layout prefix
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
-        run: zig build release:verify -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS && python3 scripts/verify_install_prefix.py "$RELEASE_WORK_DIR/release-prefix" --release --doctor
+        run: zig build release:verify -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $TUI_OPTIONS $RELEASE_SYMBOLS && python3 scripts/verify_install_prefix.py "$RELEASE_WORK_DIR/release-prefix" --release --doctor
       # The installer, through the same script users run, on the verified
       # unit: every file re-verified at the new prefix, an install record and
       # state root of its own, and the installed executable's doctor --strict.
@@ -745,8 +837,8 @@ jobs:
       - name: Release archive is reproducible
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         run: |
-          zig build release:archive -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-1"
-          zig build release:archive -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-2"
+          zig build release:archive -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $TUI_OPTIONS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-1"
+          zig build release:archive -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $TUI_OPTIONS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-2"
           ls "$RELEASE_WORK_DIR"/dist-1
           same=true
           for archive in "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.gz "$RELEASE_WORK_DIR"/dist-1/metacodes-*.tar.xz; do cmp "$archive" "$RELEASE_WORK_DIR/dist-2/$(basename "$archive")" || same=false; done
@@ -759,7 +851,7 @@ jobs:
             cat "$RELEASE_WORK_DIR"/unpacked-*/*/libexec/metacodes/*.build-receipt.json || true
             exit 1
           fi
-          zig build release:sums -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-1"
+          zig build release:sums -Drelease-layout=true --prefix "$RELEASE_WORK_DIR/release-prefix" $KERNEL_PINS $TUI_OPTIONS $RELEASE_SYMBOLS -Drelease-archive-dir="$RELEASE_WORK_DIR/dist-1"
           cat "$RELEASE_WORK_DIR"/dist-1/metacodes-*-SHA256SUMS
       - name: Linux release symbol evidence
         if: matrix.release && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
@@ -784,7 +876,7 @@ jobs:
         run: |
           set -euo pipefail
           for target in aarch64-macos.13.0; do
-            zig build install -Drelease-layout=true -Doptimize=ReleaseSafe -Dtarget="$target" --prefix "$RELEASE_WORK_DIR/baseline-$target"
+            zig build install -Drelease-layout=true -Doptimize=ReleaseSafe -Dtarget="$target" --prefix "$RELEASE_WORK_DIR/baseline-$target" $TUI_OPTIONS
             python3 scripts/check_binary_baseline.py --target "$target" "$RELEASE_WORK_DIR/baseline-$target/bin/metacodes"
           done
       - name: Third-party notices check
@@ -1627,10 +1719,42 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: zig build --prefix "%RELEASE_WORK_DIR%\install-prefix" && python scripts\verify_install_prefix.py "%RELEASE_WORK_DIR%\install-prefix" --doctor
+      - name: Fetch the Rust terminal interface
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        timeout-minutes: 30
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TUI_JOB: Release interface (Windows)
+          TUI_ARTIFACT: release-tui-Windows
+        run: |
+          set -euo pipefail
+          while :; do
+            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == env.TUI_JOB) | .conclusion // .status') || state=unreadable
+            echo "$TUI_JOB: ${state:-not started}"
+            case "$state" in
+              success) break ;;
+              "" | unreadable | queued | in_progress | waiting | pending | requested) sleep 15 ;;
+              *) echo "::error::$TUI_JOB ended with $state; the release layout needs its interface"; exit 1 ;;
+            esac
+          done
+          tui="$RELEASE_WORK_DIR/tui"
+          for delay in 10 30 ""; do
+            rm -rf "$tui"
+            if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$TUI_ARTIFACT" -D "$tui"; then break; fi
+            if [ -z "$delay" ]; then echo "::error::could not download $TUI_ARTIFACT"; exit 1; fi
+            sleep "$delay"
+          done
+          test -s "$tui/libmetacodes_tui.a"
+          test -s "$tui/metacodes-tui-NOTICES.md"
+      - name: Pass the interface to the release build
+        if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
+        shell: cmd
+        run: echo TUI_OPTIONS=-Dtui-lib="%RELEASE_WORK_DIR%\tui\libmetacodes_tui.a" -Dtui-notices="%RELEASE_WORK_DIR%\tui\metacodes-tui-NOTICES.md">> "%GITHUB_ENV%"
       - name: Release layout prefix
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
-        run: zig build release:verify -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% && python scripts\verify_install_prefix.py "%RELEASE_WORK_DIR%\release-prefix" --release --doctor
+        run: zig build release:verify -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% %TUI_OPTIONS% && python scripts\verify_install_prefix.py "%RELEASE_WORK_DIR%\release-prefix" --release --doctor
       - name: Install the release unit with scripts/install.ps1
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
@@ -1684,7 +1808,7 @@ jobs:
       - name: Release archive is reproducible
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
-        run: zig build release:archive -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% -Drelease-archive-dir="%RELEASE_WORK_DIR%\dist-1" && zig build release:archive -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% -Drelease-archive-dir="%RELEASE_WORK_DIR%\dist-2" && python scripts\release_sums.py --self-test && for %%F in ("%RELEASE_WORK_DIR%\dist-1\metacodes-*.zip") do fc /b "%%F" "%RELEASE_WORK_DIR%\dist-2\%%~nxF" > nul && zig build release:sums -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% -Drelease-archive-dir="%RELEASE_WORK_DIR%\dist-1"
+        run: zig build release:archive -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% %TUI_OPTIONS% -Drelease-archive-dir="%RELEASE_WORK_DIR%\dist-1" && zig build release:archive -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% %TUI_OPTIONS% -Drelease-archive-dir="%RELEASE_WORK_DIR%\dist-2" && python scripts\release_sums.py --self-test && for %%F in ("%RELEASE_WORK_DIR%\dist-1\metacodes-*.zip") do fc /b "%%F" "%RELEASE_WORK_DIR%\dist-2\%%~nxF" > nul && zig build release:sums -Drelease-layout=true --prefix "%RELEASE_WORK_DIR%\release-prefix" %KERNEL_PINS% %TUI_OPTIONS% -Drelease-archive-dir="%RELEASE_WORK_DIR%\dist-1"
       - name: Verify install prefix unit tests
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd

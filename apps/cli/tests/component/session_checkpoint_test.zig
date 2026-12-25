@@ -7,6 +7,7 @@ const harness = @import("harness");
 const state_root = @import("metacodes-base").util.state_root;
 const files = @import("metacodes-base").util.fs;
 const native_goal = @import("metacodes-internal").core.goal;
+const transcript = @import("metacodes-internal").core.transcript;
 const checkpoint = cc.session_checkpoint;
 const Session = cc.abi_session.Session;
 const wire = sdk.types;
@@ -203,6 +204,15 @@ const Fixture = struct {
                 try std.testing.expectEqual(@as(usize, 1), matches);
             }
         }
+    }
+
+    fn deleteSaved(self: *Fixture) !void {
+        const request = try std.json.Stringify.valueAlloc(self.arena.allocator(), .{ .cwd = self.root, .session_id = id }, .{});
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.transcript().deleteSession()(self.runtime, sdk.bytesView(request), &out, &diagnostic));
     }
 
     fn event(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
@@ -1050,6 +1060,48 @@ test "L2 product checkpoint: reopened session appends only new records to the sa
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, obsolete, .{}));
     session = try fixture.open(server, true);
     try fixture.history(1, "replacement");
+}
+
+test "L2 product checkpoint: a session deleted by another application takes its checkpoint along and is not brought back by reopening it" {
+    const Checkpoint = enum { of_the_saved_version, without_a_content_id };
+    for (std.enums.values(Checkpoint)) |kind| {
+        errdefer std.debug.print("checkpoint {s}\n", .{@tagName(kind)});
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        var server = try harness.MockServer.startCassette(&.{answer}, 0);
+        defer server.stop();
+        var session: ?*Session = try fixture.open(server, false);
+        defer if (session) |live| live.close() catch unreachable;
+        _ = try charge(&fixture, session.?);
+        var file = try savedFile(session.?);
+        defer file.deinit();
+        try session.?.close();
+        session = null;
+        if (kind == .without_a_content_id) {
+            const written = try file.load();
+            defer a.free(written);
+            const detached = try fixture.restore(server, written, wire.PERMISSION_DEFAULT);
+            defer fixture.destroy(detached);
+            var saved = try file.open();
+            const digest = saved.digest;
+            saved.deinit();
+            _ = try file.save(fixture.api, detached, digest);
+        }
+        const directory = std.fs.path.dirname(file.path).?;
+        const sessions_root = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(directory).?).?).?;
+        try fixture.deleteSaved();
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, directory, .{}));
+
+        if (fixture.open(server, true)) |reopened| {
+            try reopened.close();
+            return error.DeletedSessionCameBack;
+        } else |err| try std.testing.expectEqual(error.Refused, err);
+        try std.testing.expect(!transcript.hasTranscriptFile(directory));
+        try std.testing.expect(transcript.isSessionDeleted(sessions_root, id));
+        try std.testing.expectError(error.NotFound, file.open());
+        try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    }
 }
 
 test "L2 product checkpoint: a conversation the checkpoint does not describe opens from disk with its goal paused, one notice and the old checkpoint kept" {
