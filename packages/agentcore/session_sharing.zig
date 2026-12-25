@@ -91,6 +91,16 @@ const Seen = struct {
         return .{ .occupant = occupant, .self = own_process and core_runtime.hasSessionId(id) };
     }
 
+    fn isYielding(self: *const Seen) bool {
+        return switch (self.occupant) {
+            .free => false,
+            .held => |holder| switch (holder) {
+                .process => |owner| if (owner.presence) |presence| presence.phase == .yielding else false,
+                .none, .unknown => false,
+            },
+        };
+    }
+
     fn write(self: *const Seen, out: *Writer) !void {
         const holder = switch (self.occupant) {
             .free => return out.raw("{\"state\":\"free\"}"),
@@ -237,10 +247,7 @@ pub fn requestHandoff(core_runtime: *AgentRuntime, outbox: *Outbox, request_json
             const sent = RequestId.fromSlice(request.request_id orelse "") orelse
                 return provider.invalid(failure, "invalid_request_id", &.{.{ .key = "request_id", .value = request.request_id }});
             const own_requests = outbox.snapshot();
-            if (sent.isAmong(own_requests.slice())) {
-                session_handoff.withdraw(dir, sent);
-                outbox.forget(sent);
-            }
+            if (sent.isAmong(own_requests.slice())) takeBack(outbox, dir, sent);
             return outcome("{\"outcome\":\"cancelled\"}", failure);
         },
         .request => if (request.request_id != null) return provider.invalid(failure, "unexpected_request_id", &.{}),
@@ -254,9 +261,8 @@ pub fn requestHandoff(core_runtime: *AgentRuntime, outbox: *Outbox, request_json
     if (seen.self) return provider.reject(failure, wire.STATUS_LOGICAL_SESSION_CONFLICT, "the session is currently open in this runtime", "session_open", &.{.{ .key = "session_id", .value = request.session_id }});
     if (session_handoff.readRequest(dir)) |pending| {
         const own_requests = outbox.snapshot();
-        if (!pending.id.isAmong(own_requests.slice())) return requestPending(failure, request.session_id);
-        session_handoff.withdraw(dir, pending.id);
-        outbox.forget(pending.id);
+        if (!pending.id.isAmong(own_requests.slice()) or seen.isYielding()) return requestPending(failure, request.session_id);
+        takeBack(outbox, dir, pending.id);
     }
     const holder = switch (seen.occupant) {
         .free => return outcome("{\"outcome\":\"free\"}", failure),
@@ -282,6 +288,12 @@ pub fn requestHandoff(core_runtime: *AgentRuntime, outbox: *Outbox, request_json
     defer out.deinit();
     writeRequested(&out, sent, &seen) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn takeBack(outbox: *Outbox, dir: []const u8, id: RequestId) void {
+    session_handoff.withdraw(dir, id);
+    if (session_handoff.readRequest(dir)) |left| if (left.id.eql(id)) return;
+    outbox.forget(id);
 }
 
 fn writeRequested(out: *Writer, sent: RequestId, seen: *const Seen) !void {

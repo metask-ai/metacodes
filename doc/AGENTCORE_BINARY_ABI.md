@@ -4760,6 +4760,12 @@ with `phase` and `busy_reason`), `INVALID_STATE` (`handoff_unsupported`),
 `TRANSCRIPT_FORMAT_UNSUPPORTED`. The requester cancels whenever it stops
 waiting without having opened the session.
 
+Asking again while the holder is `yielding` is `request_pending` and leaves the
+request, with its id, in place: the hand-over goes on. In any other phase the
+Runtime takes its earlier request back first, so `requested` names a new
+request, and after `free`, `holder_busy` or `handoff_unsupported` none of its
+requests waits any more.
+
 `session_control->handoff(session, request_json, out_result_json, out_error)`
 is the holder's side:
 
