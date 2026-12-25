@@ -10,6 +10,1536 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.19.0 — 2026-12-25
+
+### Security
+
+- **A PreToolUse hook that gives no complete verdict blocks the tool call:**
+  when the hook runs past its time limit, when the call's hooks use up their
+  shared time before it runs, when its shell cannot be started, when its
+  output passes 4 KB and is cut off, or when the run is stopped while it
+  runs, the call is refused as if the hook had blocked it. A line on screen
+  names the hook and the cause, such as
+  ``PreToolUse hook `./check.sh` timed out after 5 s; the tool call was
+  blocked``, so a slow hook can be given a larger `"timeout"`. Unlike Claude
+  Code, a timed-out hook blocks the tool call. An exit code other than 0 or 2
+  does not block it, apart from the cases listed in the Windows hook entries
+  ([doc/API.md](doc/API.md#pretooluse-hooks-that-give-no-complete-verdict)).
+- **The text Ctrl+G hands to `$VISUAL`/`$EDITOR` uses a private directory:**
+  `metacodes-tui` writes the draft to a new file in a new directory under
+  `TMPDIR` (or `/tmp`) that only you can open
+  (`metacodes-edit-buffer-<pid>-<n>/buffer.txt`), created without following
+  symbolic links, and removes the whole directory when the editor exits.
+
+- **`disableBypassPermissionsMode` turns `auto` off too, and so does a settings
+  file that cannot be read or parsed:** `auto` has no classifier and runs with
+  the same permissions as `bypassPermissions`. When
+  `disableBypassPermissionsMode` is set or the settings file cannot be read
+  or parsed, an `auto` start becomes `default` and `/mode auto` is refused,
+  in the Rust TUI and the Zig runtime alike
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **Background command output uses a private per-user directory:** output
+  goes to a private `metacodes-jobs-<uid>` directory directly under `TMPDIR`
+  (or `/tmp`), kept open while the session runs. A `metacodes-jobs-<uid>`
+  that is not your own private directory, such as one created by someone
+  else or a symbolic link, is left alone, and the session uses a new private
+  directory of its own instead. On Windows every session makes a new
+  directory that only you, SYSTEM and Administrators can open, also when
+  `TEMP` and `TMP` are unset, and removes it when the session ends. The old
+  `metacodes-jobs/<uid>` folder is no longer used and can be deleted.
+- **A command that reads a stored password runs in full access with its
+  output hidden, and one that writes a password to a file asks in every
+  mode:** a `Bash` or `Monitor` call such as `security find-generic-password
+  -w`, `secret-tool lookup` or `Get-StoredCredential` no longer asks in full
+  access, and in every mode its output reaches neither the model, the screen,
+  the transcript, the spans, the hooks nor the file-change report; the result
+  says `Output hidden: this command read a stored password.` with the exit
+  code. In `default`, `acceptEdits` and `auto` such a read still asks. A call
+  that writes the password to a file or exports a keychain asks even in full
+  access and cannot be allowed for the session. Sub-agents, `TaskBatch`
+  workers, teammates and the `!` shell command behave the same
+  ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **Saving settings, a secret or the install record replaces the target
+  without following symbolic links:** `config.json`, a session's `goal.json`,
+  sealed Skill credentials, `install.json`, and a project's
+  `.claude/settings.local.json` (Skill switches and "always allow" answers)
+  are written to a new temporary file that replaces them, and a symbolic link
+  at the file's path or at `<file>.tmp` is replaced, not followed.
+  `auth.json` still follows a link you made on purpose. `metacodes update`
+  refuses to start when `<prefix>/.update` or its `lock` is a link.
+- **Descriptors for sign-in and settings files are not inherited by child
+  programs:** descriptors `metacodes` holds while reading or writing
+  `auth.json`, a provider's OAuth token or API key, sealed Skill credentials
+  or `config.json` are closed in every program `metacodes` starts (commands,
+  hooks, MCP servers and tools), and on Windows they are not inheritable.
+- **Protected file checks cover folded spellings, symbolic links without a
+  target, and `ApplyPatch`:** on every platform, letters that a
+  case-insensitive disk treats as ASCII letters count as those ASCII
+  letters. A `Write`, `Edit` or `NotebookEdit` through a symbolic link whose
+  target does not exist is denied in every mode. `ApplyPatch` refuses a
+  patch that adds, updates or deletes a protected file through a symbolic
+  link or a folded spelling, or moves a protected file away, in every mode
+  ([doc/API.md](doc/API.md#permission-modes-at-startup)).
+
+- Permission path rules (`Read(...)`, `Edit(...)`, `Write(...)`) and the
+  `acceptEdits` working-directory boundary now resolve physical targets through
+  symbolic links and Windows junctions on every platform, including new files
+  under linked directories, and fail closed on dangling links or unresolvable
+  paths (#1567).
+
+- The model's file tools can no longer change any file MetaCodes keeps in a
+  saved session's directory, whatever the permission mode: besides
+  `meta.json` and `session.lock`, that is now the conversation itself
+  (`transcript.jsonl`), the tool journal, checkpoints, the goal, the other state
+  files beside them, their temporary and backup copies, and everything under
+  `tool-results/`. Reading them works as before. The earlier sessions directory
+  and the shared one have the same write protection, the records MetaCodes keeps
+  beside the sessions included.
+
+### Added
+
+- **`install.sh` shows a progress bar while it downloads a release:** curl's
+  progress bar (or `wget --show-progress` where wget has it) for the release
+  and SDK archives when stderr is a terminal. The `SHA256SUMS` download and
+  runs with stderr redirected stay quiet, and `--verbose` prints the same
+  lines as before. When a standard install takes over a `~/.metacodes` it did
+  not write, the installer says so in one line, `using the settings and
+  sign-in already in <root>`; `--verbose` adds the reused files and the
+  `--state-dir` alternative.
+
+- Added `metacodes lean status [--json]`, `metacodes lean install [--from <path>]`, and `metacodes lean remove` offline management commands reusing `lean_installer` with terminal control-byte sanitization and `project-rules/` preservation; `--from` accepts an unpacked directory or an archive matching the build's pin (with single-pin compatibility documented in help text and `doc/LOCAL_CONFIG.md`).
+- Added strict parsing and validation for `config.json` `lean_kernel.auto_download` (default `true`) and `METACODES_LEAN_KERNEL_AUTO_DOWNLOAD` for status/doctor reporting ahead of automatic trigger wiring.
+- Added Lean kernel `state` reporting in `metacodes doctor` and synchronized `judgeKernelOnlyDoctorJson` in `apps/cli/src/app/install.zig`; absent Lean (`not_installed`, `disabled_by_config`, `downloading`) now exits `0` under `doctor --strict`, while invalid env overrides, corrupt files/sidecars, and digest mismatches still exit `1`.
+
+- Added on-demand Lean trigger wiring (`packages/coding/src/formal/lean_trigger.zig`) for `project_rule_activation`, `headless`, `agent_session`, `self_evolution`, `task_audit`, `project_rule_bundle.promoteEnsuringKernel`, and `rule_evaluation` ensure wrappers: checks local rules, local installation, `lean_kernel.auto_download` config/env, and compile-time archive pin before downloading, with silent background prefetch when `active.json` exists and bounded fail-closed waits (60s default, cancellable).
+- Aligned active-rules lookup and prefetch with `project_rule_activation.resolveActiveRulesDirectory` and `require_state_root` fail-closed semantics so split `sessions_root` and `state_root` layouts find `<state_root>/projects/<cwd_hash>/project-rules/active.json` consistently.
+- Reordered `self_evolution.loadProvisionalGate` to check `collectEnvelopes()` before attempting Lean download so empty KG states perform zero network requests, and degrade gracefully on download failure without affecting the main Run.
+- Headless (`-p`) emits single-line Lean download progress and failure hints only to stderr, leaving stdout and `--json` clean.
+- TUI shows a transient single-line status (`Preparing the Lean component…`) only while a Run is actively waiting on Lean installation (never during silent idle prefetch), clears it on completion, and supports `Esc` cancellation without ABI changes.
+
+- **`/rewind` in the TUI:** removes your messages after the last answer that
+  got no answer and puts their text back in the input box. Answered turns are
+  not undone.
+
+- **macOS and Linux releases also ship a smaller `.tar.xz` archive** beside
+  the `.tar.gz`. `metacodes update` downloads the `.tar.xz` when the release's
+  `SHA256SUMS` lists it, and `install.sh` does when the sums list it and the
+  machine has an `xz` command or a `tar` that reads xz; otherwise both take
+  the `.tar.gz` as before. Windows keeps the `.zip`. A `.tar.xz` given to
+  `install.sh` on a machine that cannot unpack it is refused with a message
+  that says to use the `.tar.gz`, and an archive that `xz` or `tar` cannot
+  unpack stops `install.sh` with a message that the file is damaged or
+  incomplete instead of going on with a partial unpack.
+
+- `-p` says at every run when the settings turn on a sandbox this machine does
+  not have: commands are not sandboxed, or are refused with
+  `failIfUnavailable`; whether bubblewrap is missing or is installed and cannot
+  create a sandbox; and what to do. The refusal of a command names the same
+  cause.
+- The result line that `--json` prints, alone or with `--stream-json`, has a
+  `sandbox` field, `on` or `unavailable`, when the settings turn the sandbox on.
+
+- Add `METASK_HOME`: when it is set to an absolute path, saved sessions go to `$METASK_HOME/sessions`. It comes after `--sessions-dir` and `METACODES_SESSIONS_DIR` and before `--state-dir` and `METACODES_HOME`; with none of them set, sessions go to the default `~/.metask/sessions` (see Changed).
+- Protect shared `~/.metask` and `$METASK_HOME` directories during `metacodes uninstall`, and block direct model writes to session `meta.json` and `session.lock` files under `<sessions root>/projects/`.
+
+- Add the shared `session_query` engine (`packages/coding/src/core/session_query.zig`) for authoritative effective title precedence (`custom_title > auto_title > title_guess`), local-timezone adaptive `display_label` generation, exact non-interactive `--resume` resolution (including `latest`, silent full 24-hex ID matching, trailing timestamp separator normalization, and cross-source `[<source>]` disambiguation with zero user-facing session IDs or numeric indices), and all-sources interactive listing/filtering/sorting, pinned by `tests/fixtures/resume_resolve_vectors.json`.
+- Extend saved-session `meta.json` (`format_version = 1`) with `creator_product`, `custom_title`, reserved `auto_title`, `created_at_ms`, `archived`, and computed `byte_size` while preserving unknown extension fields across flushes and bundle restores, and add lock-safe `renameSession`, `setArchived`, and active `Writer` metadata mutation APIs (`Writer.rename`, `Writer.setArchived`, `Writer.writeAutoTitle`).
+
+- Add one-shot background LLM session auto-title engine (`session_autotitle` and `session_autotitle_runner`) with per-provider low-cost model gating, terminal escape-sequence sanitization (`tests/fixtures/terminal_title_sanitize_vectors.json`), Skill JSON excerpt expansion, root `config.json` `"auto_title"` / `METACODES_AUTO_TITLE` controls, pre-flight budget gating, once-only side-channel cost debiting, and atomic non-overwriting `meta.json` persistence.
+- Session auto-title keeps the first-prompt title when a title response stops on a refusal, a content filter, `max_tokens`, a context-window overflow, `pause_turn`, a malformed tool call, a cancellation, or a broken stream, while still recording the request's cost; an AgentCore Run decides once whether to request a title so a mid-run `config.json` change stays consistent with the Host's `request_gate`, and each title request uses the endpoint and credential prepared for the reply it titles so switching providers right after the reply (via a queued `/model` or a Host's `set_route`) never sends the new provider's credential to the old provider's endpoint.
+- A Metask session generates an automatic title on its session model when the gateway's model list confirms that model works on `/v1/messages` with toggleable thinking (as the default DeepSeek model does), or on a qualifying lightweight model of the same vendor, sending the request to the same gateway's `/v1/messages` with the session's credential, a 64-token cap, and thinking off (including for sessions on Chat Completions); models not vouched for by the list keep the first-prompt title.
+
+- Support value-less `--resume` (resuming the most recently updated unarchived session in headless runs), `--resume=<title>` (for titles starting with `-`), and combining `-p` / `--print` or stdin `-` with `--resume`.
+
+- Saved sessions can be used by several applications on one computer: the
+  session lock now says which application has a session and whether it is busy,
+  an application can ask the holder to pass a session on while it is idle, and
+  a session is never changed by an application that has not shown its newest
+  content. Older versions keep working next to this one; they still report the
+  process that has a session open.
+- `metacodes doctor` shows the directory saved sessions are kept in and where
+  that choice comes from, and names the directory really used when the shared
+  one cannot be written.
+
+- In the interactive interface a saved session that is open in another terminal
+  or application can be read while it is in use there: `/resume` marks it, and
+  opening it shows the history, follows new turns and says who has it. Only one
+  side can write at a time. Press `c` to continue here once the other side is
+  idle; it becomes read-only and keeps its unsent text. `f` opens a copy.
+- `/release` lets go of the open session without leaving, so another
+  application can continue it.
+
+- Preview feature `task_evidence` (`--preview=task_evidence`, off by default):
+  a task closes as completed only with a conclusion, its quoted basis and the
+  observed evidence; a closed task is reopened only with the evidence or rule
+  text that overturns the old basis; `TaskCreate` takes `objects` to create one
+  task per object; and the conclusions closed in a Run are listed once before
+  the final answer for comparison with the deliverables.
+
+- Preview feature `task_verification` (`--preview=task_verification`, off by
+  default): `TaskCreate` and `TaskUpdate` take a `verification`, the criteria
+  that count as passing and the command that checks them, and a task completes
+  only after exactly that command has run through Bash in this session, after
+  the last observed file change, and exited 0. `TaskUpdate` can replace the
+  verification while the task is open.
+
+- Add `staticlib` output, a `catch_unwind`-guarded `metacodes_tui_main` C entry point with struct-based launch handoff, and `METASK_AGENTCORE_LINK=external` support to `apps/cli/tui-rs` without changing release packaging or panic unwinding.
+
+### Changed
+
+- **An explicit OpenAI protocol on a route that speaks Anthropic Messages is
+  no longer ignored:** with `--openai-protocol` or `METACODES_OPENAI_PROTOCOL`,
+  a provider whose route would be Messages (or another wire that is not
+  OpenAI's) moves to its OpenAI route, and the start says so in one line
+  naming the endpoint (`note: the OpenAI protocol chat_completions moves …`).
+  A provider with no OpenAI route, or a `--channel` or `--offer` that names
+  its Messages route, stops with exit code 2 and the reason before any request
+  is sent. Metask keeps its own rule.
+- **An explicit OpenAI protocol with no `--provider` is no longer ignored
+  either:** a start that names no provider (the model name picks the wire,
+  `--base-url` is the full endpoint) has no OpenAI route to move to. With
+  `--openai-protocol` or `METACODES_OPENAI_PROTOCOL` and a model name that
+  does not pick OpenAI, it now stops with exit code 2 before any request,
+  with the same line, naming the endpoint (`error: the OpenAI protocol
+  chat_completions … needs an OpenAI route, and <endpoint> has none: its
+  route speaks Anthropic Messages. …`). It used to send the turn to the
+  Messages or Gemini endpoint.
+- **A Zig `SessionHost` refuses a `base_url` at another protocol's
+  endpoint, as AgentCore does:** a `base_url` that ends in the endpoint path
+  of another protocol than the route's `provider_kind` and `openai_protocol`
+  select (for example `/chat/completions` with `openai_protocol =
+  .responses`) is refused. `set_route` answers `command_result` with
+  `error_name` `invalid_base_url` and a message naming both protocols, and
+  the Session keeps its route; `open` is `error.InvalidBaseUrl`, fresh or
+  resumed, with no Session and no request. Both used to be accepted, and the
+  requests went to the wrong endpoint.
+- **`--response-format` on an Anthropic Messages or Bedrock Converse route
+  warns once instead of being dropped without a word:** neither has a
+  `response_format` field, so the request still goes without it, and the
+  session says so in one warning line that names the route (on stderr for
+  `-p`).
+- **A Metask sign-in with no chosen model starts on DeepSeek:** instead of
+  opening the model chooser, `metacodes-tui` starts on `deepseek-v4-pro` when
+  the Metask gateway lists it, otherwise on the first listed model whose id
+  starts with `deepseek` in any case (such as `DeepSeek-V3.2`). `-p`, `serve`
+  and the other runs without a terminal do the same instead of stopping with
+  `no chosen model`. The start says which model it took, once, in the TUI and
+  on stderr: `No model was chosen; started on <model>. /model chooses
+  another.` The model is not saved: `/model` or `--model` still choose
+  another, and a gateway that lists no DeepSeek model keeps the earlier
+  behavior (the chooser on a terminal, exit 2 without one).
+- **`/resume` without an argument opens a session picker in
+  `metacodes-tui`:** instead of printing a numbered list to retype, it shows
+  the saved sessions of the directory, newest first, each with its title or
+  first prompt, how long ago it was last used and its model. `↑`/`↓` and
+  `Enter` resume the selected session, `Esc` closes the picker, and an empty
+  directory says `No previous sessions in this project.` A session picked
+  during a reply is resumed when the reply ends. Piped input and `TERM=dumb`
+  still print the list, now with each session's age, and neither the picker
+  nor the list shows session IDs or numbers. `/resume <text>` opens the same
+  picker filtered by the text.
+
+- **`metacodes-tui` continues a line only on a typed `\` at its end:** Enter
+  right after a `\` you typed at the end of a line still starts a new line
+  and drops the `\`, but a `\` in the middle of a line, as in `C:\dir` with
+  the cursor after the `\`, now stays as typed and Enter sends the prompt.
+  Pasted text keeps a `\` at the end of its lines, whether or not the
+  terminal marks the paste.
+- **`--permission` and `permissions.defaultMode` accept `full_access` and
+  `full-access`** for `bypassPermissions`, the mode the Rust TUI shows as full
+  access. The other names are unchanged
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **The Rust TUI's permission dialog for an MCP tool names its server:** it
+  shows `mcp__<server>__<tool>`, the name the model calls, instead of the bare
+  tool name. AgentCore permission requests carry the server as
+  `tool.server` (ABI revision 39, [sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **`metacodes-tui` sends a `/` line that names no command or Skill to the
+  model:** a line such as `/你帮我查看一下这个电脑上有什么skill` or
+  `/modle hello` used to stop at `Unknown command`. It now goes to the model
+  exactly as typed, at the idle prompt and during a reply alike, and a note
+  under it, shown only in the transcript, says it is not a registered command
+  or skill and, when a command is close, names it (`Did you mean /model?`). Commands,
+  Skills (Chinese names included) and a lone `/` work as before, and without
+  a model the line is refused like any other prompt
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` takes `--openai-protocol`, `METACODES_OPENAI_PROTOCOL`
+  and `--auth-precedence` itself:** each used to hand the session to the
+  built-in interface with `note: metacodes-tui does not take ...` (or `does
+  not read METACODES_OPENAI_PROTOCOL`). The full-screen and line-mode TUI now
+  sends an OpenAI-wire route on the chosen protocol (`chat`,
+  `chat_completions` or `responses`), taking the provider's route on that
+  wire when it lists one and otherwise moving the route's endpoint to that
+  wire, and puts a Metask sign-in before a Metask key under `oauth-first`.
+  On a provider whose route speaks Anthropic Messages (or Gemini or Bedrock
+  Converse), the protocol moves the session to that provider's OpenAI route
+  and the start says so in one line (`the OpenAI protocol <p> moves
+  <provider> from its <wire> route to its OpenAI route: <endpoint>`); a
+  provider with no OpenAI route, or a `--channel` or `--offer` naming its
+  other route, exits 2 with the reason before any request, with the same
+  wording as `metacodes -p`.
+  A bad flag value or a `METACODES_OPENAI_PROTOCOL` that is not one of those
+  three words exits 2, Metask takes `chat_completions` only (`responses`
+  exits 2 with `Metask exposes the OpenAI chat/completions route, not
+  Responses API`), and a `/model` switch takes the protocol of the route it
+  switches to. Under `oauth-first` the OAuth token in `auth.json` also comes
+  before a Metask key from the shell, as it already did in `metacodes -p`
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`--openai-protocol` and `--auth-precedence` now win over
+  `METACODES_OPENAI_PROTOCOL` and `METACODES_AUTH_PRECEDENCE`, in
+  `metacodes -p`, the built-in interface and `metacodes-tui` alike.** The
+  variables used to override the flags; they now apply only when the flag
+  is not given. This changes only a start that sets both a flag and its
+  variable to different values; a start that sets only one is unchanged,
+  and so are the benchmark runs, which set only the variables. A
+  `METACODES_OPENAI_PROTOCOL` outside `chat`, `chat_completions` and
+  `responses` still exits 2 even when the flag is given.
+- **`serve` sends a `/` line that names no command or Skill to the model, as
+  `metacodes-tui` does:** `POST /command` (and the daemon's command op) with
+  `/vim`, `/theme`, `/kg`, `/cost` or any other name `metacodes-tui` does not
+  register used to be answered `CommandUnsupported` and run nothing. The line
+  now goes to the model exactly as typed, and its `command_result` has
+  `"ok":true` and the TUI's note as `message`: `/<name> is not a registered
+  command or skill, so it was sent as a message.` A line whose name is not a
+  command name, such as `/usr/local/bin/tool`, is plain text, answered like a
+  prompt. A command `metacodes-tui` registers that `serve` cannot run, such as
+  `/login`, `/status` or `/help`, and a Skill are still answered
+  `CommandUnsupported`
+  ([doc/WIRE_PROTOCOL.md](doc/WIRE_PROTOCOL.md#11-host-events)).
+- **A route whose base URL ends in another protocol's endpoint is refused:**
+  where a Session runs on AgentCore (the interactive CLI, `serve`,
+  `metacodes-tui`, `/model`), a `--base-url` or route that ends in
+  `/chat/completions`, `/responses` or `/messages` while the selected
+  protocol is another one, such as `--openai-protocol responses` with
+  `…/v1/chat/completions`, is refused with a message naming both protocols
+  instead of sending the request there. A base URL without an endpoint path
+  is used as before ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **`GET /` on `serve` answers with a page that lists the session's
+  endpoints:** the single-session `serve` (and `--web`) used to answer with the
+  bundled browser UI. It now answers `200` with a page that lists `/health`,
+  `/events`, `/message` and the other routes and links the trace view, as the
+  multi-session `serve` already did with its sessions. Every other route,
+  admission and the token rules are unchanged
+  ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
+
+- **Explicit `build.tui` manifest field, bidirectional TUI notice validation, archive symbol-hiding fixes, legacy binary upgrade cleanup, and single-binary docs:**
+  - `release/manifest.schema.json`, `release/manifest_contract.zig`, `scripts/release_manifest.zig`, `build.zig`, `build/release.zig`, `scripts/verify_release_bundle.py`, and `scripts/verify_install_prefix.py` now require an explicit `build.tui` value of `"embedded"` or `"off"` (passed from the build graph rather than inferred from disk), enforce `share/licenses/metacodes-tui-NOTICES.md` bidirectionally, and forbid `bin/metacodes-tui[.exe]` in both layouts.
+  - `apps/cli/src/app/install.zig` remains compatible with installed manifests from `0.18.2` and earlier that omit `build.tui` and removes any legacy `bin/metacodes-tui[.exe]` on upgrade (whether or not recorded in the previous manifest) without touching neighboring files; Windows lock rename-aside `.old` cleanup covers `metacodes-tui.exe.<pid>[.<attempt>].old`.
+  - `apps/cli/tui-rs/scripts/hide_archive_symbols.py` rejects negative/oversized archive member sizes and BSD `#1/` extended name lengths, hides ELF `STV_PROTECTED` defined global/weak symbols, and gains unit tests in `scripts/tests/test_hide_archive_symbols.py`.
+  - `scripts/install.sh --dev` now uses `release-build.sh --staticlib` with `-Dtui-lib`/`-Dtui-notices`, and `release/LAYOUT.md`, `doc/INSTALL_DESIGN.md`, `doc/GETTING_STARTED.md`, `doc/RELEASE_RUNNER.md`, `doc/UPDATE_DESIGN.md`, `doc/API.md`, and `doc/TERMINAL_SETUP.md` reflect the single-binary layout.
+
+- **Per-PR changelog fragments replace direct `## Unreleased` edits:**
+  contributors add `<pr-or-slug>.<category>.md` files under `changelog.d/`
+  (or `sdk/changelog.d/` for AgentCore) instead of editing `CHANGELOG.md` /
+  `sdk/CHANGELOG.md`, and `CHANGELOG.md merge=union` is removed from
+  `.gitattributes`. `scripts/release_cut.py` folds fragments with `Security`
+  first (followed by `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`,
+  and `Migration` for AgentCore), deletes the consumed fragments, and
+  refuses non-empty `## Unreleased` blocks, zero fragments, or invalid
+  fragment files. `scripts/check_changelog_fragments.py` validates new and
+  modified fragments and rejects direct additions to `## Unreleased` or
+  released sections while still allowing errata rewording of existing
+  released entries. Existing `## Unreleased` entries were moved verbatim into
+  `0000-legacy-*.md` fragments.
+
+- Split the Lean governance kernel out of the main CLI release archives into standalone verified `metacodes-lean-kernel-<version>-<target>.{tar.xz,tar.gz,zip}` archives, kept the CLI release manifest at `schema_version: 2` with optional `delivery: "on_demand"` and `archive` metadata so `0.18.x` `metacodes update` and `install.sh` stay compatible, wired compile-time Lean archive pins into `build.zig`, `lean_trigger` and `metacodes lean install` (online and `--from <archive>`), split `scripts/build-lean-kernel.sh` into build and finalize phases, and kept `latest.txt` at `format=1`.
+- `metacodes update --version 0.18.2 --allow-downgrade` works again: a unit of `0.18.2` or earlier may omit `build.tui`, while newer units still require it.
+- `sh scripts/install.sh --dev` builds the Lean kernel into its own `zig-out/dev-unit-lean` prefix, so `release:verify` no longer rejects the dev unit.
+
+- `metacodes update` and `metacodes install --upgrade` now carry the on-demand Lean kernel across versions: a downloaded kernel that matches the new pin is kept, and the new version's is downloaded when the install had a downloaded one or any project on the machine has active project rules, unless `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2 bundles are removed and do not count, so an upgrade from 0.18.2 without active project rules makes no Lean request. A failed download never fails the update; `install.sh` and the updater of this version on print a warning naming `metacodes lean install [--from <archive>]` (0.18.2's `update` shows the installer's output only when it fails, so after an offline upgrade from 0.18.2 run `metacodes lean install`). `metacodes lean status --json` reports `active_rules`. An installed kernel that no longer matches the pin is reinstalled the next time Lean is needed, a damaged kernel in the prefix no longer hides a valid one in the state directory, and `doctor` says so. `metacodes uninstall` removes the prefix's Lean kernel, sidecars, lock and download leftovers, keeps the `projects/<hash>/project-rules/` folders of a state root inside the prefix (and keeps, names and reports any state root or project it cannot check for them), and names a shared Lean cache instead of deleting it. `update` also removes Lean kernels moved aside as `.old` on every platform. A Lean kernel installed in the state directory (read-only install) is now used even with `lean_kernel.auto_download: false`, and `lean install` falls back to the state directory when only `libexec` cannot be written instead of failing with `MkdirFailed`; when neither place can be written it names both. `scripts/install.sh --dev` ends with the `metacodes lean install --from <checkout>/zig-out/dev-unit-lean` command for the kernel it built, and a development build that cannot download its unpublished Lean archive names that command instead of only reporting the failed download. `scripts/install.sh` and `scripts/install.ps1` stop with "the program in this package cannot run on this machine" and change nothing when the unit's `install --help` fails twice, is killed by a signal or prints nothing, instead of taking it for an older unit and putting a fresh install's state root inside the prefix.
+
+- **The CLI release unit now ships one `bin/metacodes[.exe]` executable instead
+  of both `bin/metacodes[.exe]` and `bin/metacodes-runner[.exe]`:** the kernel
+  subcommands (`doctor`, `feedback`, `import`, `kg`, `kgd`, `ledger`, `sealed`)
+  and strict headless mode (`metacodes runner ...`) now run inside
+  `bin/metacodes[.exe]`, eliminating the duplicate core binary from CLI
+  archives and speeding up upgrades. `feedback reproduce` restores the session
+  in-process without spawning a child runner or writing a temporary handoff
+  file. `metacodes runner --help` and its error messages now use the
+  `metacodes runner` prefix. The AgentCore SDK bundle continues to ship a
+  standalone `bin/metacodes-runner[.exe]`. On Windows, upgrading from an older
+  release whose `bin/metacodes-runner.exe` is still held open renames it to
+  `bin/metacodes-runner.exe.<pid>.old` instead of failing mid-upgrade, and
+  later updates remove it.
+
+- Merge `metacodes-formal-kernel` and `metacodes-project-kernel` into a single
+  `libexec/metacodes/metacodes-lean-kernel[.exe]` executable dispatched by
+  explicit `formal` and `project-harness` subcommands (missing or unknown
+  subcommands exit 64), retaining both axiom audits (`FormalAxiomAudit.lean`
+  and `ProjectHarnessAxiomAudit.lean`) and unifying provenance into
+  `metacodes-lean-kernel-artifact-v1` with a hash-bound build receipt.
+- Strip the merged Lean kernel on macOS (followed by ad-hoc re-signing with
+  stable identifier `metacodes-lean-kernel` and Mach-O `N_SECT` verification),
+  Linux, and Windows inside `scripts/build-lean-kernel.sh`, and add
+  `scripts/verify_lean_kernel_vectors.py` to check 22 protocol vectors.
+- Replace `-Dformal-kernel-sha256` / `-Dproject-kernel-sha256` with a single
+  `-Dlean-kernel-sha256` build option and `build/agentcore.zig`
+  `lean_kernel_sha256` field; migrate runtime and test env variables to
+  `METACODES_LEAN_KERNEL_{PATH,SHA256,TIMEOUT_MS}` and
+  `METACODES_TEST_LEAN_KERNEL_{PATH,SHA256}`. The legacy kernel env
+  variables never name the kernel any more: a legacy variable with a value is
+  ignored with a one-time warning that names it and points to
+  `METACODES_LEAN_KERNEL_*`. `doctor` keeps both `formal_kernel` and
+  `project_kernel` checks pointing at the single binary and digest.
+- Protect Windows upgrades in `install.zig` by running `removeDropped` before
+  overwriting `manifest.json` and renaming locked dropped files to
+  `<path>.<pid>.old` for cleanup by `update.zig`.
+
+- Require measured evidence before a task is completed: the requirement ledger, `TaskUpdate` and `TaskStop` texts say that a limit that was not measured, or could not be compared, stays open and is reported as unverified, and the closing verification reminders ask to re-run every check the task's requirements rest on, including the measurement of each stated time, memory, size or volume limit.
+
+- **`--max-tokens` and the run policy's `request_overrides.max_tokens` now
+  reach OpenAI-wire and Gemini routes that declare their vendor dialect:** the
+  request carries the vendor's documented field (`max_completion_tokens`,
+  `max_tokens`, `max_output_tokens` or `maxOutputTokens`), and request
+  budgets count the same number. Local compaction reserves it too, up to half
+  of a window that no Host declared, so a limit as large as an understated
+  window does not stop the session. They were silently
+  ignored there before. Without such a limit no request changes, and the
+  4096 / 8192 defaults and Host-declared limits are never sent. Routes that
+  declare no dialect, the Metask gateway's chat route and the ChatGPT sign-in
+  still send none
+  ([#1741](https://github.com/metask-ai/metacodes/issues/1741)).
+
+- The interactive interface and `metacodes serve` say once at their start, when
+  the settings turn the sandbox on, that they do not use it and that commands
+  run without one; `/status` shows it too. Only `metacodes -p` uses that
+  setting, on macOS and Linux.
+
+- While the sandbox is on, ApplyPatch, the files a Skill includes, the Git
+  commands behind worktrees, snapshots, checks and Teamwork, and the Git status
+  a child agent starts with run inside it. They start no hook, filter or
+  monitor the repository names, and leave out what `denyRead` covers.
+- CodeMap and FindSymbol are refused while the sandbox is on, because language
+  servers run outside it. Grep leaves out the definitions it otherwise adds,
+  and edits carry no diagnostics.
+- While the sandbox is on, `git` is not started from a directory sandboxed
+  commands may write, and the error names the file when no other is left.
+  Repositories with `--separate-git-dir` and submodules as the workspace are
+  not supported for worktrees and snapshots then.
+- While the sandbox is on, test integrity reports the tests it could not
+  compare as `unchecked`.
+- With and without the sandbox, the Git commands metacodes runs for worktrees,
+  snapshots and Teamwork look for `git` in the system directories first, then
+  on `PATH`, and none uses a `git` inside a workspace. Snapshots and Teamwork
+  start no configured hooks and fetch no missing objects. The Git status and
+  diff of checks, test integrity and a starting child agent run no file
+  monitor, and a child agent outside a repository gets no Git status.
+- While the sandbox is on, the file tools leave an existing file that `denyRead`
+  covers as it is.
+- When `denyRead`, `denyWrite` and `allowWrite` name more paths than macOS
+  accepts in one set of sandbox rules (about 60 KB), a command does not run and
+  the error says so.
+- Zig source API: `teamwork_reviewer.workspaceTree`, `workspaceTreeWithIndex`,
+  `confirmApproval` and `teamwork_merge_back.snapshot` take a `GitConfinement`;
+  `sandbox_exec.WrappedCommand` and `ShellWrap` have no `profile_path`. An
+  exhaustive `switch` over `TestIntegrityOutcome` needs `unchecked`.
+
+- Default saved-session storage now resolves to `~/.metask/sessions` (`%USERPROFILE%\.metask\sessions` on Windows) when `--sessions-dir`, `METACODES_SESSIONS_DIR`, `METASK_HOME`, `--state-dir`, and `METACODES_HOME` are not explicitly set; `METASK_HOME` migrates and merges sessions from the state root like the default shared root, while explicit `--state-dir` / `METACODES_HOME` keep sessions under that state root.
+- Unified all 12 saved-session CWD read/write paths on `canonicalSessionCwd` with legacy raw-CWD hash fallback lookup so pre-existing sessions under POSIX symlinks or Windows backslash paths remain readable, resumable (preserving `/goal` even before migration), and deletable.
+- Added idempotent, lock-aware, atomic-staging first-run session migration (`session_migrate`) with transitional dual-directory merged listing, on-demand single-session migration on resume, legacy rev `<= 33` tool-result blob migration, copy-on-write cloning where supported, `Moving saved sessions… n/m` stderr progress when migration takes longer than about a second, completion tracking to skip rescans until legacy sessions change, and Windows shared-read opening so active processes are not blocked from replacing or deleting files during migration.
+- Open sessions are skipped during migration without creating empty target directories; sessions that cannot be moved (symbolic links, hard-linked files, folders without session files) are summarized once with their count and reasons. Deleting a migrated session removes its original under `~/.metacodes/projects` as well (or records a deletion marker and reports the remaining path if it cannot be removed). Turns an older metacodes adds to a legacy copy are picked up on the next start when the shared copy is unchanged; when both copies changed, neither is modified and one note names the legacy copy's location.
+- When another MetaCodes process is moving saved sessions, `-p --resume` and `serve` wait up to 10 seconds and the terminal interface about 2 seconds; if migration is still running, they report that sessions are being moved and to try again, writing nothing.
+- When the shared sessions root cannot be written (read-only, owned by another user, unwritable `.migration.lock`, or unable to create files under `projects/`), both startup and the terminal interface fall back to `<state root>`, show `warning: shared sessions directory … is not writable; falling back to …`, and save and resume sessions under the state root.
+
+- Bumped AgentCore Binary ABI from revision 35 to revision 39 (`METASK_AGENTCORE_ABI_REVISION == 39`): extended `RuntimeApiV1` (40 -> 48 bytes: `describe_directories`), `TranscriptApiV1` (56 -> 104 bytes: `rename_session`, `set_archived`, `migrate_sessions`, `import_progress`, `session_occupancy`, `request_handoff`), `SessionControlApiV1` (176 -> 192 bytes: `rename_session` at offset 176, `handoff` at offset 184), and `SessionCreateConfigV1` (80 -> 88 bytes: `auto_title_code` at offset 80 + `sync_gate_code` at offset 84).
+- Added `METASK_AGENTCORE_EVENT_TAG_SESSION_TITLE_UPDATED` (`session_title_updated`) delivered via `session_control->poll_events` or Run from a non-nested single-slot buffer (gated on `CALLBACK_FLAG_EXTENDED_EVENTS`), wired opt-in background auto-title (`AUTO_TITLE_DEFAULT` 0 leaves auto-title off; `AUTO_TITLE_ON` 1 opts in subject to `config.json` `"auto_title"`, `METACODES_AUTO_TITLE`, `TTY_SKIP_MODEL=1`, budget, and the low-cost provider matrix; `AUTO_TITLE_OFF` 2 disables it), and synchronized Zig, Rust, Python, and Node SDKs, fixtures, and documentation.
+
+- Resolve `--resume` in headless CLI runs using two-tier exact matching (current effective title or full display label first, falling back to exact historical first-prompt or superseded auto-generated titles only when tier 1 finds no match, with cross-source `[<source>]` disambiguation and scenario-tailored same-second or mixed-reason guidance) instead of numeric indices or short ID prefixes, while keeping silent full 24-character hex session ID compatibility.
+- Replace user-facing 24-character session IDs in `--help`, `metacodes import`, `metacodes feedback reproduce`, and fallback resume hints with sanitized display labels (using a unified `(untitled session)` fallback, stripping terminal escape sequences and control characters before printing, quoting with single quotes on macOS/Linux and cmd.exe/PowerShell-safe double quotes on Windows, and falling back to bare `--resume` when a label cannot resolve uniquely or cannot be safely quoted across Windows shells).
+- Load persisted conversation history automatically when `-p` / `-` is invoked with `--session` naming an existing saved session.
+- `metacodes feedback reproduce` strips terminal escape sequences and control characters from the report fields it prints (kind, client details, diagnostics, description), not only from the session title.
+- Resume hints on Windows also fall back to bare `--resume` for titles containing the curly double quotes `“`, `”` or `„`, which PowerShell treats as quotes; on macOS and Linux a `--state-dir` or `--sessions-dir` that would have to be rewritten to print safely drops the hint instead of naming a different directory.
+
+- `metacodes-tui` `/resume` now opens a picker of every saved session of the directory (all sources by default, `Tab`/`Shift+Tab` for `metacodes` or `metawork`, `Ctrl+S` to sort by creation), with the engine doing the matching, and never shows session IDs or numbers there, in line mode or in the exit hint (`metacodes --resume '<title>'`). `--resume` without a title opens the picker on the most recent session in a terminal and resumes it directly otherwise, printing `Resuming: <title>`. `Ctrl+R` renames the highlighted session in place, with a one-line hint while a reply runs. New interactive sessions ask AgentCore for an automatic title (still off with `"auto_title": false` or `METACODES_AUTO_TITLE=0`), and the terminal tab title follows it and any rename.
+
+- Zig source API: `transcript.Writer.initWithHolder` and
+  `openExistingWithHolder` are now `initWithLock` and `openExistingAcquiring`,
+  which take `session_lock.AcquireOptions` instead of an optional `LockHolder`
+  pointer (set its `holder_out`). `session_lock.AcquireError`,
+  `transcript.MetaMutationError` and `transcript.DeleteError` gained
+  `HandoffInProgress`, and `DeleteError` also `ContentChanged` and `NoSpace`;
+  `transcript.Writer.init` and `initWithLock` can return `StillMarkedDeleted`.
+  An exhaustive `switch` over them needs the new cases.
+
+- `metacodes --resume <title>` in a terminal opens a session that is in use
+  elsewhere read-only instead of refusing. Without a terminal, and with `-p`,
+  it is still refused, and the message now names the application that has it.
+- A goal comes back paused when its session may have been continued elsewhere in
+  the meantime; `/goal resume` continues it.
+- A tool call saved without a result, for example after a crash, is shown as
+  `no result` when a session is reopened.
+
+- **Single-engine release builds now statically link `metacodes-tui` into
+  `bin/metacodes[.exe]` and lock release executables to `ReleaseSafe`:**
+  `-Dtui-lib` + `-Dtui-notices` links the Rust `staticlib` built with
+  `METASK_AGENTCORE_LINK=external` directly into the launcher, dispatches
+  interactive sessions in-process via `metacodes_tui_main` (with a private C
+  header contract and fail-closed option validation), keeps `-Dtui=off` for
+  headless builds, and hides `metacodes_tui_main` and
+  `metask_agentcore_get_api` from exported executable symbols across ELF,
+  Mach-O, and PE.
+
+- **Mid-run follow-up messages now queue on `Enter` for after the reply, with
+  `Ctrl+Enter` (`Tab` fallback) to send now:** pressing `Enter` while a reply is
+  streaming queues steerable follow-up prompts to run when the reply ends instead
+  of steering immediately. The first unsent steerable item ahead of any held
+  command barrier displays `Queued · ctrl+enter to send now` (or `Queued · tab to
+  send now` in terminals that do not distinguish `Ctrl+Enter` from `Enter`),
+  subsequent queued items display `Queued`, and steered items display
+  `Sending next turn…`. Pressing `Ctrl+Enter` at an empty prompt (or `Tab` when
+  `Ctrl+Enter` is not distinct) steers the next queued message into the running
+  turn at the next turn boundary, while `Ctrl+Enter` in a non-empty draft keeps
+  inserting a newline.
+
+- In the interactive interface, a session that cannot be opened with `--resume`
+  or from the list shown at startup brings that list back with the session's
+  name, the reason in plain words and what to press next. A new session starts
+  only after `Esc` in that list; `Esc` while the session is still being opened
+  goes to the list too. A `--resume` title that matches no session, or several,
+  opens the list the same way instead of ending the command, and so does a list
+  of saved sessions that cannot be read.
+- When `/resume` fails during a session, the message gives the reason in plain
+  words and says that the session you had open is still the current one.
+  Messages queued behind it go back to the prompt instead of being sent there.
+- Without a full-screen terminal, `--resume` says in plain words why a session
+  cannot be opened and exits 1 without reading its input.
+- When the engine reports `session_not_found`, the interactive interface says
+  that the session was not found or cannot be read, and to check permissions,
+  instead of saying that it does not exist or was deleted. The engine's own
+  words are left out for this reason only. When the engine says that a session
+  may not be read, the interface names the directory. The card of such a session
+  says `Session unavailable`, keeps checking, and shows how to check at once.
+- A message that was waiting when the chosen session turns out to be in use
+  elsewhere, or cannot be loaded, goes back to the prompt without the commands
+  queued beside it; those are cancelled, each with a line that says so.
+
+- Change the Rust TUI terminal title to `metacodes <dir>` before a session has a title (using `~` for the home directory, with case-insensitive separator-trimmed matching on Windows) and `<title> · metacodes` once it has one, reading the same session title source as `/resume` and preserving the ` · metacodes` suffix when truncated. Prefix working state with `✳ ` and waiting-for-input state with `● `, dropping the `— working` and `— needs input` text.
+
+### Removed
+
+- **The built-in terminal interface can no longer be reached: every
+  interactive session runs in `metacodes-tui`, the Rust terminal interface
+  that release builds link into `metacodes` itself.** `metacodes-tui` already
+  handles a pipe on stdin, `TERM=dumb` and a Windows console without VT
+  processing in its line mode; `-p`, `-`, `serve` and the subcommands are
+  unchanged ([doc/API.md](doc/API.md#cli-surface)).
+  - `--zig-tui` (in any mode) and, for an interactive start,
+    `METACODES_TUI=zig` exit 2 with an `error:` line and a `Fix:` line that
+    names the flag to drop or the variable to unset.
+  - A build without a terminal interface (`-Dtui=off`) exits 2 on an
+    interactive start with an `error:` line and a `Fix:` line that names
+    `-p/--print`, instead of falling back to another interface. A source
+    build that keeps the interface as a separate `metacodes-tui` (built
+    without `-Dtui-lib`, for development tests) exits 2 the same way when
+    that file is missing beside `metacodes` or cannot start.
+  - The flags that used to switch an interactive session to the built-in
+    interface now stop an interactive start with exit 2 and `error: <flag>
+    is not taken by an interactive session; pass -p/--print to run
+    headless`: `--prompt-cache-key`, `--parallel-tool-calls`,
+    `--response-format`, `--plugin-dir`, `--session`, `--record`,
+    `--agent-teams`, `--teammate-mode` and the evaluation and harness gates
+    (`--harnessmm`, `--rsi`, `--rsi-policy`, `--delivery-cadence*`,
+    `--no-progress-updates`, `--progress-updates-observe`, `--host-check`,
+    `--check-gate*`, `--learning-turn*`, `--verifier*`,
+    `--test-integrity*`). They work as before with `-p`, `serve`,
+    `--dump-prompt` and in teammate processes. `--openai-protocol` and
+    `--auth-precedence` are taken by `metacodes-tui` itself (above).
+  - `METACODES_API_KEY_FD`, `METACODES_RECORD_DIR` and
+    `METACODES_LONG_HORIZON_ARM` no longer switch interfaces: an interactive
+    start with one of them set (even to an empty value) exits 2 with
+    `error: an interactive session does not read <name>; unset it, or pass
+    -p/--print to run headless`. `metacodes -p` reads them as before.
+  - `--team-name`, `--parent-session-id`, `--teammate-lease-id` and
+    `--teammate-cwd` without `--agent-name` exit 2 in every mode instead of
+    being ignored.
+  - In such a source build, `metacodes-tui` started on its own exits 2 on
+    an argument it does not take, or one that is not UTF-8, instead of
+    starting the `metacodes` beside it. Releases ship no separate
+    `metacodes-tui` file.
+  - `scripts/install.sh --dev` needs `cargo`: without it the script stops
+    before it builds anything, and a Rust build that fails stops the
+    install, where both used to install without `metacodes-tui`. A stable
+    release unit without the terminal interface linked in
+    (`build.tui = "embedded"`) is refused when its manifest is written
+    ([release/LAYOUT.md](release/LAYOUT.md)).
+  - The built-in interface itself (`apps/cli/src/repl/`, about 48,000 lines
+    of Zig) is deleted, so `metacodes` no longer carries it. For
+    contributors: `zig build test:picker` and `zig build test:scrollback`
+    are gone with it, `zig build test:terminal-io` now checks only the
+    permission prompt (`packages/guard/src/permission/prompt.zig`), and
+    `doc/TUI_STATE_ARCHITECTURE.md` and `doc/TUI_VIEWPORT_OWNERSHIP.md` moved
+    to `doc/history/`.
+- **The bundled browser UI is gone:** `GET /` no longer serves the
+  single-page browser interface. Drive a session over the same HTTP routes
+  (`/events`, `/message`, `/respond`, `/command`) or the UDS transport of
+  `serve`, or use the terminal UI; the trace view at `GET /trace` stays.
+- **`--web [port]` is gone, and `Config.web_port` with it from the Zig source
+  API:** `metacodes --web` and `metacodes runner --web` (and `--web` given to
+  the standalone `metacodes-runner` of the AgentCore SDK bundle) exit 2, and the error
+  says to use `metacodes serve [port]`, which serves the same HTTP routes. `metacodes serve [port]` runs one
+  session on the same routes, admission and token rules. `--web-bind`,
+  `--web-token`, `--web-allow-unauth`, `METACODES_WEB_BIND` and
+  `METACODES_WEB_TOKEN` stay and now shape `serve` only; without `serve` they
+  are an argument error, as before without `--web` or `serve`
+  ([doc/API.md](doc/API.md#web-and-daemon-http-surface)).
+- **`config.json` has no `permission_mode`, and `FileConfig.permission_mode`
+  is removed from the Zig source API:** a `config.json` that still holds it
+  at the top level is ignored with one startup warning that names the file;
+  set the start mode with `--permission` or `permissions.defaultMode` in
+  `.claude/settings.json`
+  ([#1618](https://github.com/metask-ai/metacodes/issues/1618)).
+- **`metacodes-tui` has no `/theme` command, and a saved `theme` is ignored:**
+  the colors follow the terminal background, dark or light, as an `auto`
+  theme did. A `theme` key at the top level of `config.json` is ignored with
+  one startup notice that names the file; when it held `mono`, the notice
+  says to start with `--no-theme` or set `NO_COLOR=1`, which still turn the
+  colors off. A typed `/theme` goes to the model as typed, with the note for
+  a line that names no command. `serve` sends it to the model the same way
+  and saves nothing
+  ([doc/API.md](doc/API.md#cli-surface)).
+- **`metacodes-tui` has no `/kg` command:** a typed `/kg` goes to the model
+  as typed, with the same note. The KG tools the model uses and
+  `metacodes kg` are unchanged.
+- **`metacodes-tui` has no `/cost` command:** a typed `/cost` goes to the
+  model as typed, with the same note. The cost budget stop names the input
+  and output tokens of the session instead of a price the interface worked
+  out on its own; the runtime counts the budget.
+- **`metacodes-tui` has no `/edit` command:** a typed `/edit` goes to the
+  model as typed, with the same note. `/retry` still runs the last message
+  again.
+
+### Fixed
+
+- **Empty path environment variables are now treated as unset instead of
+  falling back to `/` or an invalid configuration:** `METACODES_LEDGER_DIR=""`
+  no longer resolves the billing or sealed ledger to `/metask.ndjson` or
+  `/sealed.ndjson` — it falls back to `<state_root>/ledger/`. Empty values for
+  `METACODES_LEAN_KERNEL_PATH`, `METACODES_FORMAL_TELEMETRY_PATH`, `RG_BIN`
+  and `PATH` are likewise treated as unset and read as UTF-16 on Windows
+  through `platform.paths`. On Windows, the Lean kernel SHA256 and timeout
+  variables are read from the same environment block as the path variables.
+  `METACODES_LEAN_KERNEL_PATH` replaces `METACODES_FORMAL_KERNEL_PATH` and
+  `METACODES_PROJECT_KERNEL_PATH` in this release, and the retired variables
+  are no longer read: one with a value is ignored with a one-time
+  `warning: ignoring legacy env <name>; use METACODES_LEAN_KERNEL_*`, and
+  `metacodes doctor` reports it (see Changed)
+  ([#1603](https://github.com/metask-ai/metacodes/issues/1603)).
+- **An escape character in a paste no longer reaches the draft or the
+  model in `metacodes-tui`:** a paste holding `ESC CR` showed two lines but
+  kept the escape in the text, so the draft read `first\x1b\nsecond` and
+  the model received the escape. `ESC CR` is now one line break, as in the
+  built-in Zig interface, for a bracketed paste, a paste that arrives as key
+  presses on Windows, and text typed or pasted while `metacodes-tui` starts.
+  In a bracketed paste and in startup text a complete colour code or title
+  sequence is dropped whole and any other escape character on its own. On
+  Windows, where an escape usually arrives as the Esc key, only the escape
+  itself is dropped, so the rest of such a sequence (`[31m`) stays in the
+  draft.
+- **`metacodes-tui` writes Windows paths with backslashes only in `/mcp`
+  and `/teamwork` messages:** on Windows `/mcp` showed a server's log as
+  `C:\Users\me\.metacodes\logs/mcp\files.log` and the file to approve a
+  project server in as `C:\Users\me\.metacodes/config.json`, and a
+  rejected or cancelled `/teamwork` named its spend record as
+  `...\.metacodes/teamwork/<run>/budget.jsonl`. These paths now use `\`
+  throughout, as do the Skill folders the TUI asks the kernel to read.
+- **The startup suggestion keeps the whole file name of a path git put in
+  quotes on Windows:** git writes a name with an unusual character in
+  quotes with escapes such as `\033`, and when the suggestion had to be
+  shortened `metacodes-tui` on Windows cut the name at the backslash of the
+  escape, so `"notes/a\033b.zig"` became `"033b.zig"`. It now cuts only at
+  the `/` git puts between folders, on every platform.
+- **A row of `metacodes-tui` that reaches the last column keeps its last
+  character:** a row holding CJK text, `⏎`, `⏺` or another non-ASCII
+  sign is rewritten whole and then had the rest of its line erased. When
+  the row reached the right edge, that erase took the character in the
+  last column on terminals that keep the cursor there, which includes
+  every Windows console (through ConPTY) and xterm-style terminals: the
+  setup notice `ctrl + j for newline · /terminal-setup makes shift + ⏎
+  work here` at 100 columns ended in `work her`, and a reply line ending in
+  a wide character lost that character. The erase is now left out when
+  the row already fills the line.
+- **A paste that ends in a line break no longer sends the draft on
+  Windows:** Windows delivers a paste to `metacodes-tui` as key presses,
+  so the line breaks arrive as Enter. When the paste reached the TUI with
+  a short pause inside it, the Enter after its last line sent the draft.
+  An Enter within a paste now always adds a line, and so does the Enter
+  after a paste too long to have been typed. An Enter you type still
+  sends the message, and so does an Enter right after a short one-line
+  burst such as an input-method commit.
+- **Large pastes fold into `[Pasted text #N +M lines]` on Windows too:**
+  a paste of more than three lines or 1600 bytes that arrives as key
+  presses, as every paste does on Windows, is now stored under the state
+  directory's `pastes/` and shown as one placeholder, as a bracketed paste
+  is on macOS and Linux, with the same limits; the model still receives
+  the whole text. Its last line break stays inside the paste, so the
+  placeholder is never split and nothing is sent.
+- **A hook's time limit starts when its command starts:** the time before the
+  shell starts the command (such as starting PowerShell on Windows) counts
+  only against the shared time of the call's hooks.
+- **A stored Metask sign-in without a cached model list fetches the gateway
+  listing instead of asking you to sign in again:** when `oauth/metask.json`
+  exists with no cached listing under `cache/models/` (for example after
+  upgrading from a release before 0.18.2), the stored-session model chooser now
+  fetches the model list from the gateway once in the background (renewing an
+  expired access token when needed), saves it to `cache/models/`, and proceeds,
+  instead of failing with `"no model list is kept for the stored Metask
+  sign-in; sign in again"`. The fetch can be cancelled with `Esc` and reports
+  the fetch error if it fails
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
+- **`metacodes-tui` no longer defaults `/login` to "Keep this sign-in" or
+  prints "Sign in to Metask: /login" when a Metask sign-in has no model chosen
+  yet:** in that state (`MetaskModelUnchosen`, when no default DeepSeek model
+  or model list is available at start), `/login` opens with "Choose a model"
+  selected instead of "Keep this sign-in", and Enter opens the stored-session
+  model chooser. The unbound reminder, banner/status line, and refusal text
+  direct the user to `/model` instead of asking them to sign in again. Once a
+  model is chosen, `/login` keeps "Keep this sign-in" selected as before
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620)).
+
+- **`install.sh` no longer installs into `/.local` when `HOME` is empty, and
+  no longer stops with `HOME: unbound variable` when it is unset:** an empty
+  `HOME` made the default prefix `/.local/opt/metacodes` and the launcher
+  directory `/.local/bin`, and an unset one ended the script before it read
+  its options. Without `HOME` it now says so and stops before installing,
+  unless `--prefix` and `--link` (or `--no-link`) name both directories, and
+  then installs or uninstalls there.
+- **`/resume` lists a session by the first line you typed, not by the
+  context the kernel added before it:** a session run through the kernel, a
+  chat or a Skill, was listed as `<system-reminder> The host application
+  provided the following context…`, because the date the kernel sends with
+  the first message is stored ahead of what you typed. The title now skips
+  that context and the notes the runtime adds itself, and a Skill call is
+  titled as you typed it, such as `/release-notes v1.2`. Sessions saved
+  before this fix are listed by the corrected title too: the list reads it
+  from the start of the saved conversation and leaves `meta.json` as it is.
+  This is not an ABI change: the `title` field keeps its place and type.
+
+- **`metacodes -p` exits 1 when an evaluation budget stops the run:** with an
+  evaluation host's metadata (`METACODES_EVAL_METADATA_FD`), a run whose
+  budget cannot cover another model request used to exit 0 with nothing on
+  stderr. It now exits 1 and says on stderr
+  `error: stopped (budget): the evaluation budget cannot cover another model request, so the run ended before it finished.`
+  A run without an evaluation budget exits as before.
+- **`metacodes-tui` on Windows no longer drops symbols such as ★ that are
+  typed or pasted:** the Windows console delivers a character that is not on
+  the keyboard layout as an Alt code, which the TUI took for a released key
+  and ignored, so pasting `a★b` gave `ab`.
+- **Ctrl+Backspace deletes a word in `metacodes-tui` on macOS and Linux:**
+  xterm, GNOME Terminal, kitty, Ghostty, WezTerm, Windows Terminal (in WSL or
+  over SSH) and tmux send Ctrl+Backspace as the byte Ctrl+H sends, and the
+  input box deleted one character for it. That byte now deletes a word, as
+  Alt+Backspace and Ctrl+W do, in the input box and in the `/model` filter.
+  In a terminal whose Backspace key itself sends that byte (`stty erase ^H`)
+  it stays a plain Backspace, and there it now also deletes in reverse
+  search (Ctrl+R), the sign-in fields, the skill and dialog filters, where it
+  did nothing before. Ctrl+H sent through the Kitty keyboard protocol still
+  deletes one character.
+- **Copying in `metacodes-tui` on a Linux desktop puts the text on the
+  clipboard even when the terminal ignores OSC 52:** after OSC 52 the TUI now
+  tries `wl-copy` (when `WAYLAND_DISPLAY` is set), then `xclip -selection
+  clipboard` and `xsel --clipboard --input` (when `DISPLAY` is set), and says
+  `✓ Copied <n> chars` when one of them took it. Over SSH it runs none of
+  them ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#the-default-interface)).
+- **Ctrl+Z gives the shell its window title back:** while `metacodes-tui` is
+  stopped the terminal shows the title it had before metacodes started, and
+  `fg` puts metacodes's own title back. A `kill -TSTP` from outside does the
+  same, and so does a crash. `METACODES_NO_TERMINAL_TITLE` still keeps every
+  title sequence off.
+- **Ctrl+G opens the editor on systems without `/bin/sh`:** `metacodes-tui`
+  runs `$VISUAL`/`$EDITOR` through `/bin/sh -c`, and now through the `sh`
+  found on `PATH` when `/bin/sh` does not exist (some minimal containers and
+  NixOS setups), instead of failing.
+- **A Messages address ending in `/v1` no longer sends requests to
+  `/v1/v1/messages`:** `--base-url` on an Anthropic Messages channel (a
+  built-in one such as `--provider deepseek --channel anthropic`, or Metask's),
+  and a `base_url` written by hand into `config.json` for an
+  `anthropic_messages` channel, drop the extra `/v1` before `/v1/messages`, as
+  `metacodes providers add` already stored it. This holds in `metacodes -p`,
+  the Rust TUI and AgentCore's offers alike.
+- **`metacodes-tui` takes Ctrl+I as Tab in terminals that report keys with
+  the Kitty keyboard protocol or xterm's modified-key form:** there Ctrl+I
+  arrives as `CSI 105;5u` or `CSI 27;5;105~` and did nothing, so `@R` with
+  the file menu open stayed `@R` where Tab completes it to `@README.md`. It
+  now does everything Tab does, as the built-in Zig interface did. Plain `i`
+  and `i` with Alt, Shift or a second modifier keep their current behavior.
+- **A Tab inside a paste that arrives without bracketed-paste markers stays
+  in the text in `metacodes-tui`:** pasting `col1<Tab>col2` into a terminal
+  that delivers a paste as keys sent `col1col2`, because the Tab was taken
+  for completion. It is now kept and sent as written, as with a bracketed
+  paste. A Tab typed on its own still completes.
+- **File links in `metacodes-tui` name the host in an SSH session on
+  Windows too:** over SSH a path in a reply became a `file://` link with no
+  host on Windows, so a terminal on another machine opened its own file of
+  that name; the link now carries the computer's DNS host name, as it does on
+  macOS and Linux.
+- **A Skill call reads as the line you typed when `metacodes-tui` shows the
+  conversation again:** after `/alpha-skill one two`, Ctrl+O and `/resume`
+  or `--resume` showed the call as its `metask.skill-invocation/v1` JSON
+  record followed by the Skill's body as a second message. They now show
+  `/alpha-skill one two`, as the built-in Zig interface did, and the Skill's
+  body stays hidden.
+- **`metacodes-tui` no longer runs another `/goal run` turn while a scheduled
+  wakeup is pending:** when a turn ended with a wakeup scheduled (the model
+  asked to be woken later), the loop started its next continuation at once
+  instead of waiting, as the built-in Zig interface did. The loop now says
+  `[loop continuation waits for the scheduled wakeup]`, keeps its remaining
+  count, and continues after the wakeup's own turn ends.
+- **`metacodes-tui` stays responsive while a fast reply streams:** when a
+  model sent its reply in chunks less than about 9 ms apart, keys typed
+  during the reply did not appear and the spinner stopped until the reply
+  paused, and on a long reply the screen could stop at one frame, with Esc
+  doing nothing, until the reply ended. Typed keys now show up, the screen
+  keeps drawing new lines and Esc stops the reply. A long reply printed in
+  line mode (piped input or `TERM=dumb`) no longer slows down as it grows.
+
+- **`metacodes-tui` keeps the order of an ASCII character followed at once by
+  Chinese or other non-ASCII text:** in a fast stream of key events, such as
+  an input method committing several characters or a terminal that delivers
+  a paste as keys, `/你好` used to land in the prompt as `你好/` and `a你好` as
+  `你好a`, and Enter sent the reordered text. The held first ASCII character
+  is now placed before the non-ASCII character that follows it. A fast
+  multi-line paste whose lines are Chinese no longer submits part of itself:
+  the Enter that ended a line could arrive after the paste had already been
+  flushed and send the lines before it to the model.
+- **`/init` asks for a CLAUDE.md written for metacodes:** the instructions
+  `/init` gives the model named another product as the reader of the file and
+  in the header it puts at the top of the file. They now name metacodes, in
+  `metacodes-tui`, the built-in interface, `metacodes --web` and
+  `metacodes serve`.
+- **`/memory` in `metacodes-tui` lists the instruction files the session
+  loads:** it used to list only `CLAUDE.md` and `CLAUDE.local.md` in the
+  working directory and `~/.claude/CLAUDE.md`, and marked `CLAUDE.md` as new
+  in a project that keeps its instructions in `AGENTS.md`. It now lists every
+  file the session reads, in the order it reads them: `~/.claude/CLAUDE.md`
+  and `AGENTS.md` in the state directory, then `CLAUDE.md`,
+  `.claude/CLAUDE.md`, `AGENTS.md` and `.metacodes/AGENTS.md` in each
+  directory from the root down to the working directory, then
+  `CLAUDE.local.md` in each of them. `/memory edit project` and
+  `/memory edit user` open the file that is there, such as `AGENTS.md`, and
+  create `CLAUDE.md` only when there is none.
+- **`metacodes-tui` takes Ctrl+[ as Esc in terminals that report keys
+  with the Kitty keyboard protocol or xterm's modified-key form:** in such a
+  terminal Ctrl+[ arrives as `CSI 91;5u` or `CSI 27;5;91~` and did nothing,
+  so it neither cleared the prompt, stopped a reply nor closed a menu or
+  dialog. It now does everything Esc does, as the built-in Zig interface
+  did. Plain `[` and `[` with Shift, Alt or a second modifier keep their
+  current behavior.
+- **A session resumed in `metacodes-tui` shows its shell commands and
+  thinking:** `--resume <id>` and `/resume <id>` replayed a recorded `!cmd`
+  as `[shell] $ <cmd>` followed by its raw `metacodes.bash-result.v2` JSON
+  and left out the model's thinking. A `!cmd` now shows as `❯ !<cmd>` with
+  its output under it, and thinking as a dim `✻ Thought`. `--resume` also
+  writes the conversation under the startup notices instead of above them
+  and ends it with `Resumed session (<n> messages). Continue by sending a
+  message.`, as `/resume` does.
+- **A slash command followed by a line break runs as that command in
+  `metacodes-tui`:** the command name ends at any space, tab or line break,
+  so `/status` with `extra` on the next line answers `/status takes no
+  arguments` and `/bug` with a description on the next line files it,
+  instead of going to the model as a message.
+- **`metacodes-tui` without the full screen (piped input or `TERM=dumb`)**
+  prints `Goodbye!` once on `/exit` instead of twice, and `/model` without a
+  model id or with a name that matches no model, `/login`, `/transcript` and
+  `/memory edit <slot>` say what to use instead (`/model use <model-id>` or
+  `--model`, `metacodes login`, the file's path) instead of printing nothing.
+  `/teamwork <request>` points to a full-screen terminal or `metacodes
+  --preview teamwork run --request-file <file> --approve` instead of
+  starting a run it cannot finish, and a `/teamwork` proposal waiting for
+  approval is rejected with a note.
+- **Shell output in `metacodes-tui` no longer carries terminal control
+  sequences:** the output of a `!cmd`, live or replayed from a resumed
+  session, shows escape sequences, `\r` and other control characters as `�`
+  as tool output does, so an OSC 52 sequence in it cannot reach the
+  terminal. A `!cmd` you interrupted shows `Interrupted`, and one moved to
+  the background after 15 seconds shows its output so far and the job it
+  still runs as, live and on resume. A message of yours that merely starts
+  with `[shell] $ ` replays as you typed it.
+- **On Windows, an install or update that drops the AgentCore SDK keeps it in place while a program has its DLL loaded.** A loaded `metask_agentcore.dll` or executable from `<prefix>\sdk\agentcore` now counts as in use, and the SDK is kept with the reason in the `--verbose` output. Previously the SDK was moved to `<prefix>\sdk\.agentcore-removing` and left there, so the program could no longer load files from the original folder. If removing the SDK fails part way on any platform, what is left now goes back to `<prefix>/sdk/agentcore` and the output names the file that could not be removed.
+- **Copying text in the Rust TUI on Windows and macOS no longer makes the terminal ask about its clipboard:** when the system clipboard takes the copy, the TUI no longer also sends the terminal an OSC 52 clipboard write, which a terminal can answer with a warning such as "A terminal program tried to write to your clipboard". Over SSH, or when the system clipboard refuses the copy, the TUI still sends the text through the terminal as before.
+- **Escape sequences in command output or Skill metadata no longer reach the terminal from the Rust TUI:** the conversation the full-screen TUI prints when it exits, line mode (piped input or `TERM=dumb`) with its `/help` and `/skills` reports, and the notes of `METACODES_ANSWERS` print control characters as `�`, the way tool cards already show them. Before, a command's output, an answer or a Skill description could write to the clipboard, retitle the window or recolor the terminal there; the full-screen view itself already dropped them.
+- **`--openai-protocol` and `METACODES_OPENAI_PROTOCOL` now choose the endpoint
+  as well as the request format in `metacodes -p` and the built-in
+  interface:** `--provider openai --model gpt-4o --openai-protocol chat` used
+  to send a Chat Completions request to `/v1/responses`, and a provider that
+  lists only Chat Completions got a Responses request on `/chat/completions`
+  under `--openai-protocol responses`. An OpenAI-wire route now moves between
+  `/chat/completions` and `/responses` with the chosen protocol, as
+  `metacodes-tui` does; Metask keeps its own Chat Completions rule.
+- **`metacodes-tui` no longer takes an arrow key split in transit for Esc:**
+  when the ESC of an arrow key reached the terminal reader apart from the rest
+  of the sequence, for example around a window resize or over a slow link,
+  Ctrl+R search ended and the transcript viewer closed, and `[A` was typed
+  into the prompt. On macOS and Linux a lone ESC now waits up to 100 ms for
+  the rest of its sequence: `[` or `O` arriving in that time continues the
+  sequence, and anything else, such as Enter, `y` or another Esc, is read
+  after a separate Esc key, so Esc then Enter in a permission box still
+  denies. A lone Esc acts after 100 ms.
+- **An in-process teammate runs on the session's current route, with its
+  request settings and `WebSearch`:** a teammate is built when it is spawned
+  from the route Task sub-agents use, so it sends `--temperature`, `--top-p`
+  and the other request settings, the model listing's `max_tokens`, and the
+  current endpoint, key and model. A teammate spawned after a `/model` route
+  switch goes to the new route (it went to the route the team was created
+  on), while one already running stays on its route and keeps renewing its
+  sign-in token. On an OpenAI-protocol route whose provider also serves the
+  model over Anthropic Messages, a teammate now has `WebSearch` and searches
+  through that endpoint, as the main session and sub-agents do (#1580,
+  #1582).
+- **The Rust TUI stops the startup `git` when it exits:** the `git log` that finds the file for the startup suggestion was not stopped when `metacodes` exited: a `git` that was still running then (a cold Xcode shim, a repository on a stalled network disk) went on running, with anything it had started. It now runs in its own process group (a job object on Windows), is left to finish while the TUI runs instead of being killed after 10 seconds, and the whole group is stopped when the TUI exits or is interrupted while it starts.
+- **The first key at the prompt after a reply is no longer lost when the agent list was open:** an agent list opened with `↓` during a reply, or an agent's output opened from it, stayed open after the reply ended and swallowed the first letter typed at the next prompt. The list or the output, and the `?` shortcuts panel opened during the reply, now close when the reply ends.
+- **A pasted text whose lines end in a carriage return is counted and stored by lines in the Rust TUI:** many terminals send a pasted line break as CR. An 80-line paste with CR line ends was put into the prompt line by line instead of as one `[Pasted text #1 +79 lines]` placeholder, and a long one became `[Pasted text #1 +0 lines]` and reached the model with CR in place of line breaks. CR LF and a lone CR in a bracketed paste are now line feeds before the paste is counted and stored, as for typed text.
+
+- **`metacodes-tui` follows a Metask model to Chat Completions and says
+  so:** every kernel notification is now shown in the transcript as it
+  arrives, the notice AgentCore gives when it moves a session refused with
+  `unsupported_endpoint` to Chat Completions (#1571) included. After a turn
+  that brought a notification, the TUI reads the offer list again; when it
+  offers the session's Metask model on Chat Completions only, the TUI binds
+  that route itself and adds its own line, `Switched <model> to Chat
+  Completions: the Metask gateway now offers it only there.`, once per
+  switch. `/status` shows the new endpoint, and a new session, a renewed
+  sign-in and the return from a model or effort chosen for one turn no
+  longer send the model back to `/v1/messages`. A switch that fails keeps
+  the current route, says so, and is tried again before the next turn. Line
+  mode (a pipe, `TERM=dumb`) prints the switch line at the end of the turn
+  too. A control character in a kernel notification or warning (a
+  `PushNotification` message, say) is shown as `U+FFFD` instead of reaching
+  the terminal.
+
+- **Absolutized relative `rg` paths during toolchain resolution:** in development
+  layout, when `PATH` has no `rg` and resolution falls back to the repository's
+  vendored binary (`./vendor/ripgrep/bin/rg-<os>-<arch>` or
+  `vendor\ripgrep\bin\rg-windows-<arch>.exe`), or when `RG_BIN` or a `PATH`
+  entry resolves to a relative path, `toolchain.ripgrepResolution()` now
+  converts the path to an absolute path before caching it. Subprocesses spawned
+  with a workspace `.cwd` (such as Bash `file_changes` observation snapshots)
+  and callers after a working-directory change no longer fail to execute `rg`
+  and report `lost: true` ([#1592](https://github.com/metask-ai/metacodes/issues/1592)).
+
+- **Foreground sub-agent, prefetch, and internal permission checks no longer stage receipts into the parent Run:** `PermissionContext.publishes_policy_decision` now restricts `staged_permission_provenance` strictly to authoritative root Run and projected fork Skill admissions whose `policy_decision` reaches the Run EventSink. Foreground sub-agents (`depth > 0`), nested `fork Skill -> foreground Task` grandchildren (with `child_permission.Adapter` now forwarding `decideCallFn`), speculative stream prefetches (including `[NoSuchTool, Read]` in the same assistant message and mid-stream abort windows before admission), and internal tool sub-checks never leave stale receipts behind; Host-answered foreground sub-agent prompts record directly to `permission_audit`; and `ownsPermissionStaging()` now returns `false` whenever `run_thread` is `null` ([#1598](https://github.com/metask-ai/metacodes/issues/1598)).
+
+- **Teamwork seats and the completion auditor no longer read the parent Session's live `match_ctx` without synchronization:** `AgentSession.permissionMatchContext()` now returns a tear-free path-matching context from the atomic `workingRoot()` with `additional_dirs` cleared (so callers outside an idle-exclusive Run cannot hold a slice that `set_additional_directories` frees or invert lock order with `LentPermissions.mutex`), and teamwork seats and the auditor decide through a seat-aware permission evaluator that resolves explicit path rules and file-target grants against each seat's own worktree `cwd` without staging root-Run receipts, inheriting a lead's `additional_dirs`, or prompting interactive Host UI ([#1622](https://github.com/metask-ai/metacodes/issues/1622)).
+
+- **Passing a full endpoint URL in `--base-url` together with `--provider` no
+  longer appends the route suffix twice:** for any provider, `endpointFor` now
+  strips the route's own trailing suffix (`/chat/completions`, `/responses`,
+  `/v1/messages`, or a custom route's `path_suffix`) once before building the
+  request URL, matching Metask's behavior from #1605 so both a base URL and a
+  full endpoint URL work. `--provider anthropic` (Metask's alias) now also
+  switches to `/v1/chat/completions` with `--openai-protocol chat_completions`
+  and exits 2 with the Responses API refusal under `--openai-protocol
+  responses` or `METACODES_OPENAI_PROTOCOL=responses`, matching `--provider
+  metask` ([#1629](https://github.com/metask-ai/metacodes/issues/1629)).
+
+- Project rules activated before the upgrade are enforced again: in a git
+  subdirectory under `-p`, in the interactive interface started in a
+  subdirectory (rules activated by `-p` for the repository root), with a
+  custom `--sessions-dir` or `METACODES_SESSIONS_DIR` (rules beside the
+  session), and after the sessions moved to `~/.metask/sessions` (rules left
+  in the old sessions root). When two locations hold different active rules,
+  the first is enforced and a one-line note names the other.
+- A project rules location that cannot be checked (permission or IO error)
+  refuses the Run with `ProjectRulesLookupUnavailable` and the path.
+- `SessionConfig.require_rules_state_root` now defaults to `true`: a Session
+  that enforces project rules without a rules state root fails closed with
+  `ProjectRulesStateRootUnavailable`.
+
+- Multi-turn tool calls now return the model's signed and redacted thinking on
+  Anthropic Messages (Claude, Kimi K3) and `reasoning_details` on OpenRouter.
+  They are left out once the system prompt, the tools or an earlier message
+  changed, since Claude refuses them then, and a refused signature is removed
+  from the session and the request sent once more; an endpoint that keeps
+  refusing them stops getting them for that model (#1740).
+
+- **A refused, filtered or otherwise abnormally stopped answer is no longer
+  shown as a finished one:** when the provider ends a response with a refusal, a
+  safety or content filter, a paused turn, a full context window, a malformed
+  tool call or a cancellation, the turn now ends with an error. The screen shows
+  `API request failed; the turn stopped.` and under it the provider's own
+  explanation, or `The model stopped before completing an answer (<code>).` with
+  the provider's stop code, such as `refusal` or `SAFETY`. It used to show an
+  empty or half answer and nothing else. Text already on the screen stays there
+  but is not kept in the conversation, and none of the answer's tool calls is
+  committed. This covers Anthropic Messages, OpenAI Chat Completions and
+  Responses, Gemini and Bedrock Converse
+  ([#1731](https://github.com/metask-ai/metacodes/issues/1731),
+  [#1742](https://github.com/metask-ai/metacodes/pull/1742)).
+- **Scripts that use `-p` see these stops as API errors:** the exit code is 1
+  instead of 0, and the `--json` result says `"stop_reason":"api_error"` instead
+  of `"end_turn"`. Text that arrived before the stop is still written to stdout,
+  with `"text_kind":"partial"` under `--json` (#1742).
+- The refusal text OpenAI sends in its dedicated refusal fields, which used to be
+  dropped, is shown as that explanation (#1742).
+- **Gemini usage now counts thinking tokens and tool-use prompt tokens**, so the
+  usage and cost shown for Gemini are higher than before. They used to be
+  under-counted (#1742).
+- **A stream chunk that carries reasoning, text and tool calls together no
+  longer loses any of them** on OpenAI-compatible endpoints and Gemini. Gemini's
+  thought parts are shown as thinking instead of as part of the answer, and an
+  argument called `name` no longer replaces the tool's name (#1742).
+- DeepSeek and Kimi no longer reject the next request after a tool call that came
+  without reasoning (#1742).
+- After compaction, requests start with a user message, which Anthropic and
+  Bedrock require (#1742).
+
+- **A provider endpoint with a query string, such as `?api-version=...`,
+  reaches the right path:** the route suffix (`/chat/completions`,
+  `/responses`, `/v1/messages`) now goes before the query and fragment instead
+  of after them, and `--openai-protocol` moves such an endpoint to the other
+  OpenAI path while keeping its query. Addresses without a query are built as
+  before.
+- **`--verbose` and the route log name the protocol the request uses:** after
+  `--openai-protocol` moves a route to the other OpenAI wire, they show that
+  wire instead of the offer's own.
+- **An empty `METACODES_CONFIG_FILE` is the same as not setting it:** the
+  `config.json` in the state root is used, as with the other path variables,
+  and the variable is read as UTF-16 on Windows.
+- **A Tab in the TUI input box is visible:** it is drawn four columns wide, the
+  cursor and line wrapping count those columns, and the draft and a mouse
+  selection over it still hold the Tab itself.
+- **The Rust TUI's terminal title drops U+FFFD,** as the session title
+  sanitizer already did; the shared sanitize vectors cover it.
+
+- **Saving `config.json` on Windows no longer fails while something reads the
+  file:** a provider change (`add_custom`, `remove_custom`, `set_default` and
+  the other `config.json` writes) answered a core error when another thread or
+  process was reading `config.json` at the moment the new file was renamed into
+  place.
+- **Other files that are saved by writing a temporary file and renaming it no
+  longer block, or get blocked by, a reader on Windows:** the stored credential
+  files (`auth.json`, API keys, OAuth and sign-in records), a session's
+  `meta.json` and `transcript.jsonl`, the install manifest, the Lean `current`
+  pointer, permission `settings.json` files and the MCP server configuration.
+  Their readers now share delete access, so the replace goes through and a
+  reader keeps the complete bytes it opened.
+
+- An install that the 0.17.0 or 0.18.0 installer moved to `~/.metacodes`, and
+  that left its earlier state in `<prefix>/state`, gets back once what
+  `~/.metacodes` lacks: settings (including `CLAUDE.md`), sessions, history,
+  the knowledge graph and the rest of that state. The first installer run
+  (`install.sh`, `install.ps1` or `metacodes update`) or the first start does
+  it and says what came back in one line; `metacodes update` shows that line
+  without `--verbose`. Nothing is copied again after that, so a deleted
+  `CLAUDE.md` or session stays deleted. The sign-in (`auth.json`, `oauth/`,
+  `mcp-oauth/`, `sealed-credentials.json`, `keys/`) and `.env` are not copied: such an
+  install has been signed out since 0.17 or 0.18. The line, and the first start
+  after the installer, name where they are, so you can sign in again or copy
+  them into `~/.metacodes`. `<prefix>/state` is left in place.
+- `metacodes logout` names the files of the sign-in and keys that an older
+  install left in `<prefix>/state`, so they can be deleted there; nothing there
+  is deleted automatically.
+
+- **`/compact` no longer drops older messages when the summary cannot be
+  made:** when the summary request fails (for example an HTTP 400), the model
+  refuses to write it, or the checkpoint budget does not allow it, the
+  conversation stays exactly as it was and `metacodes-tui` says why:
+  `Compaction failed: <reason>; history was not changed.`, followed by
+  `Run /compact to try again.` unless the budget is the reason. It used to
+  fall back to dropping the older messages from the model's context without
+  a summary and report success. Cancelling a compaction now reads
+  `Compaction cancelled; history was not changed.` `serve` answers the
+  `compact` command with `"ok":false` and the reason as `message`, and the
+  daemon with `"ok":false` and `error_name` `CompactSummaryFailed`.
+- **An automatic compaction that could not write its summary now says so:**
+  when the context is full and the summary request fails or is refused, the
+  session still drops the older messages from the model's context so it can
+  continue, and shows one line: `Older messages were dropped from the model's
+  context without a summary (<reason>). Their full text is still in the
+  session transcript.` The saved transcript keeps every message.
+
+- **Setting up a build environment no longer counts as reading a stored
+  password:** a `Bash` or `Monitor` command that runs `source`, `.` or
+  `eval` on a variable or a command substitution, or `bash -c`,
+  `python3 -c` and similar with a script that holds one, such as
+  `source "$HOME/.cargo/env" && cargo build`, `. "$NVM_DIR/nvm.sh"`,
+  `eval "$(brew shellenv)"` or `bash -c "cd $DIR && make"`, now shows its
+  output and runs like any other command in every permission mode,
+  also with `> build.log`, `| tee` or `gcc -o` in the same command. Before,
+  its output was hidden, and with a file write it asked in every mode and
+  was refused under `-p`. Such a command still counts as a read when its
+  text names a credential tool anywhere, for example
+  `X="security find-generic-password -s x -w"; eval "$X"`, and a direct
+  call of `security`, `secret-tool` or `Get-StoredCredential` with an
+  argument taken from a variable still does
+  ([doc/API.md](doc/API.md#stored-password-reads-and-writes)).
+- **Fewer ordinary commands count as reading a stored password:** a
+  program taken from a variable counts only when its first non-option
+  argument is `security`, `secret-tool`, `cmdkey` or `vaultcmd` (by name
+  or absolute path), so `"$VENV/bin/pytest" tests/security` runs with its
+  output. `.RetrievePassword(` and `.GetNetworkCredential(` count as calls,
+  and `PasswordVault` only as a type in brackets or after `New-Object`;
+  none of them counts in `rg`, `grep`, `git`, `ag`, `findstr` or
+  `Select-String`, so `rg PasswordVault src` or
+  `git commit -m "use PasswordVault"` runs with its output, while
+  `Write-Output $cred.GetNetworkCredential().Password` is still hidden. A
+  credential tool named in one part of a command counts for an interpreter
+  in another part only when the interpreter reads its script from standard
+  input (`echo '…' | sh`) or runs a script after that part wrote to a file
+  (`printf '…' > a.sh && bash a.sh`). Any command that names a keychain
+  read (`find-generic-password`, `find-internet-password`, `dump-keychain`,
+  `secret-tool`, or `security` with one of those subcommands or `export`)
+  counts as a keychain read, or as a write when it also writes a file.
+
+- A Bash command that names a keychain read, such as `find-generic-password`, `find-internet-password`, `dump-keychain` or `secret-tool`, is treated as a keychain read: it asks in `default`, `acceptEdits` and `auto`, runs without a prompt in full access, is denied in `dontAsk`, and has its output hidden in every mode. Looking up the attributes of a password item counts as well.
+
+- Edit, Write, ApplyPatch and NotebookEdit no longer use gigabytes of memory to show
+  the diff of a small change to a large file. The diff compares only the lines
+  between the unchanged start and end; when that part is still too large, the
+  shown diff replaces it as a whole. The file write and the tool result are
+  unchanged.
+- A model name with ten or more digits in a row, such as
+  `claude-opus-4-20261224001`, no longer crashes session auto-titling or a
+  Bedrock request. Auto-titling treats the name as an unknown Claude version;
+  a Bedrock request reads such a digit run as no version number.
+
+- **Aborting a run during a stalled DNS lookup or cancelable connection setup
+  now stops immediately across every provider transport:** `OpenAIClient`,
+  `GeminiClient`, and `BedrockClient` now wrap `platform.name_lookup.cancelable(io)`
+  alongside the Anthropic `Client`, and all four provider clients plus
+  `skills/sealed` open requests through `http_connection.openRequest`, which
+  races request setup against the active `AbortSignal` and cleans up any late
+  connection before returning `error.Aborted` without retrying or recording a
+  spurious model error. `kg/transport` also wraps `platform.name_lookup.cancelable(io)`
+  so its existing `postBeforeDeadline` abort/deadline race cancels stalled DNS
+  (#1285, metask-ai/metawork#458).
+
+- On Windows, the kernel now reads path and free-text environment variables
+  (`METACODES_TASK_HINT`, `METACODES_HOST_CHECK`, `METACODES_ANSWERS`,
+  `METACODES_CONTEXT_CAPS_FILE`, the compact template, self-evolution and
+  TinyKG paths, `SystemRoot`) and the `METASK_SITE_URL`, `METASK_GATEWAY_URL`
+  and `METACODES_OPENROUTER_URL` overrides as UTF-16, so a value set while the
+  process runs is seen and non-ASCII text arrives intact. The recovery notice
+  handed to the terminal interface keeps a non-ASCII path.
+
+- The fake kernel's automatic pace (`--demo`, `--fake-script`) no longer stops for good when its timer thread is paused at the moment the interface takes the pending step (#1695).
+
+- ApplyPatch no longer deletes a file when `Move to` names that same file: a
+  case-only rename (`readme.md` to `README.md`, also when only a directory
+  differs in case) renames it, a destination spelled as the source (`./a.txt`)
+  edits it in place, and a destination that is a symbolic link back to the
+  source is refused with nothing changed. Before deleting a moved file's old
+  name, ApplyPatch now checks that the new name holds the written contents and
+  is not the same file.
+- ApplyPatch refuses a `Move to` onto another existing file that has not been
+  read (or changed since it was read) instead of replacing it, and a moved file
+  keeps its permission bits, so an executable script stays executable.
+- ApplyPatch applies several `Update File` sections for one file in order, each
+  on the result of the one before. A patch whose sections cannot be applied in
+  order (a file used after it was deleted or moved away, a file added twice,
+  two moves onto one name) is refused whole instead of keeping only the last
+  section.
+- Read without a range that stops at the 2000-line default now ends with a line
+  that says which lines it showed, how many the file has and which `offset`
+  reads on. Output that reaches the end of the file is unchanged.
+- Write refuses to replace an existing file that was only partly read, and
+  names the lines not read yet. Reading the rest in further Reads lifts the
+  refusal; new files and Edit are unaffected.
+- Read, Write, Edit, ApplyPatch, NotebookEdit and `-p --image` refuse character
+  and block devices, FIFOs and sockets, judged on the opened handle (a
+  workspace link to `/dev/zero` included), and open files without waiting, so
+  a FIFO no longer hangs the tool and a device no longer fills memory.
+
+- When ApplyPatch matches context lines only after ignoring whitespace or
+  punctuation, it keeps those lines as they are in the file (tabs, trailing
+  spaces, curly quotes) instead of rewriting them with the patch's spelling.
+  The lines the patch adds are written as the patch gives them.
+- Read says when a file is not valid UTF-8, and Write refuses to write
+  U+FFFD over such a file (the result of writing Read's text of a GBK file
+  back), so the original bytes are kept. Edit keeps the bytes outside the
+  replaced text.
+- Edit's smart-quote fallback refuses several matches unless `replace_all` is
+  set, replaces each match with `replace_all`, and keeps the file's curly
+  quotes outside the part that changes.
+
+- A `context: fork` Skill you invoke in the interactive interface runs again
+  when the project has no active project rules. It was refused with
+  `ProjectRulesUnsupportedForIsolatedRun` on every saved session, whether or
+  not the project had rules; 0.18.2 refused it the same way. With active rules
+  it is still refused, and the message now names the rules directory; a
+  location the rules lookup cannot check refuses it with that path.
+- Teamwork (preview) refuses to prepare, interview or start while the project
+  has active project rules, since its seats run outside the rules; the
+  message names the rules directory, or the path the lookup could not check.
+  This covers `/teamwork` in the interactive interface, and
+  `metacodes teamwork run`, `resume` and `mcp`, which exit 1 before any model
+  request; `resume` checks the saved run's repository as well as the current
+  directory. `metacodes teamwork status` keeps working.
+
+- **A session with several large screenshots keeps working in the terminal
+  interface:** the images a request carries are now held to what is left of
+  its 16 MiB after the system prompt, the tool definitions and the
+  conversation text, with room to spare, instead of to 16 MiB of images on
+  their own. Before, reading one screenshot of about 3 MB per turn failed
+  from the fourth turn on with `CheckpointBudgetExhausted`, and every later
+  turn failed the same way. When the images no longer fit, the oldest ones
+  the model has already seen are replaced with a placeholder, so a session
+  that was stuck this way continues with its next message.
+  `metacodes -p` holds a request's images the same way, so a long run there
+  may replace an old image one turn sooner than before.
+
+- `TaskUpdate` on a persistent (`kg-*`) task now applies `subject`,
+  `description`, `activeForm`, `addBlocks` and `addBlockedBy`. They were
+  silently dropped when sent with a `status` and rejected without one. A bad,
+  missing, self or circular dependency is an error and leaves the task status
+  unchanged; a closed task refuses these fields; `owner` is reported as not
+  applied, because claiming the task sets it. On Windows
+  the TinyKG service cannot rewrite stored text, so changing `subject` or
+  `description` there fails with `KgUpdateFailed` and leaves the task as it
+  was.
+
+- A tool call written as text into reasoning (for any model, with no answer
+  text and no real tool call) no longer ends the run as an empty reply: a
+  complete call runs through the normal permission checks, and an incomplete
+  one is asked for again, stopping on the fourth in a row (up to three retries)
+  with a `malformed_tool_call` error. For DeepSeek models (the model name
+  contains `deepseek` in any letter case, or the endpoint is DeepSeek's), a
+  tool call written as text at the end of the answer (with no real tool call)
+  is handled the same way; examples, code blocks (including indented code lines
+  and longer code fences), list items, block quotes, answers that quote or
+  explain the syntax, and text that only ends a sentence with a closing `calls`
+  or `invoke` tag are left as ordinary text, and any other model's answer is
+  left untouched as ordinary text. The incomplete written-call count and the
+  output-limit truncation count do not reset each other; both reset only after
+  a reply that is neither, and a reply whose call was recovered from text
+  leaves both where they were.
+
+- **The interactive interface says when it does not enforce rules in
+  `config.json`:** `deny` and `ask` rules in the older `permission_rules` array
+  are enforced by `metacodes -p` and are not enforced by the interactive
+  interface. It warns at startup, on stderr when input is piped or
+  `TERM=dumb`, with the number of rules, the file and how to rewrite them as
+  `permissions` in `~/.claude/settings.json`, and `/permissions` marks each of
+  them `not enforced here`.
+
+- More of the stop codes that end an answer early are recognized: Bedrock's
+  `malformed_tool_use` and `malformed_model_output`, Mistral's `model_length`,
+  GLM's `sensitive`, and Gemini's `MALFORMED_RESPONSE`,
+  `MISSING_THOUGHT_SIGNATURE`, `ESCALATION`,
+  `PUP_LIMITED_DISABLED`, `IMAGE_PROHIBITED_CONTENT`, `IMAGE_RECITATION`,
+  `IMAGE_OTHER` and `NO_IMAGE`. They used to pass for a finished answer.
+- The explanation Anthropic (`stop_details.explanation`) or Gemini
+  (`finishMessage`, `blockReasonMessage`) sends with a refused or filtered
+  answer is shown with the failure.
+- **A tool call with broken arguments is no longer repaired and run after a stop
+  reason metacodes does not know:** the run stops instead. Calls the provider
+  finished normally are still repaired as before.
+- Chat endpoints that finish with `insufficient_system_resource`, `aborted`,
+  `error` or GLM's `network_error` now count as a provider failure inside the
+  stream instead of as a finished answer. The first is retried like an
+  overloaded service, the others where any failed stream is, as with `-p`.
+- The compaction summary is separated from the prompt that follows it, a restored
+  session sends it as a user message too, and a summary cut at the output token
+  limit is kept with a note instead of being dropped.
+- `WebSearch` reports a search the service refused or stopped early as
+  incomplete instead of "No search results found".
+- **Emoji and other characters split between two stream chunks arrive whole**
+  instead of as replacement characters, in answers, thinking and the arguments
+  of tool calls such as `Write`, on Anthropic Messages, OpenAI Chat Completions
+  and Responses, and Gemini (#1741).
+- Gemini responses with a single stream line over 8 KB, such as a large file
+  passed to `Write`, no longer fail with `StreamTooLong` (#1741).
+- Stream events written over several `data:` lines are read on all three
+  interfaces, and an event cut off at the end of the stream counts as an
+  interrupted answer (#1741).
+- A tool call still incomplete when the answer is refused or filtered is no
+  longer started, and such a refusal is no longer reported as an interrupted
+  stream (#1741).
+- A chat endpoint that streams `message` instead of `delta` shows its answer
+  again (#1741).
+- On Anthropic Messages, a `"stop_reason": null` sent in the middle of an answer
+  no longer counts as its end, so a stream that breaks off after it is an
+  interrupted answer (#1741).
+
+- **A message too large for the model's context window no longer makes the
+  conversation unusable:** a message that by itself does not fit in one
+  request is no longer sent, kept in the conversation or saved. The TUI puts
+  the text back in the input box and says how large it is and how much the
+  model takes; `-p` prints the same sizes on stderr and exits non-zero. A
+  follow-up typed while a reply runs that does not fit is refused the same
+  way and goes back to the input box. A saved session already stuck on such
+  a message says so and points to `/rewind` and `/clear` instead of `/retry`
+  and `/compact`, which could not help. A large history with a small new
+  message is still compacted as before.
+
+- Path rules, the built-in protected names and session metadata protection compare file names the way the file system does: Unicode case, canonical composed and decomposed forms, and ignorable code points such as zero-width joiners. Every other name keeps its own characters, and allow rules keep exact matching.
+- ApplyPatch builds its per-path permission payloads with the JSON serializer, so names with quotes or backslashes are judged by their exact spelling, and it also checks the source of a move.
+- Write, Edit, NotebookEdit and ApplyPatch write only to the files checked when the call was admitted: every target path, including the source of a move and a file to delete, is resolved when the call is checked, the check reads that resolved path for every file the call writes, and the write or deletion is refused when the path resolves differently when it runs or when a link appears on it while the file is opened. Links that point inside the workspace keep working. When an earlier call in the same batch enters or leaves a worktree, the write calls after it are checked again under the new working directory before they run. On Windows, when a volume reports no drive path, the volume GUID or device path is used instead.
+- When you choose always-allow or allow-for-the-session for an MCP tool in the TUI, the saved rule names the server and the tool (`mcp__<server>__<tool>`) instead of the bare tool name.
+
+- **A model request no longer waits for an unreachable address before it
+  starts:** when the provider's host name resolved to more than one
+  address and the first did not answer (most often an IPv6 address on a
+  machine without IPv6 access), a request on a machine with two to four
+  logical cores, or several requests at once on one provider, tried the
+  addresses one after another and waited for the system connect timeout
+  (about 75 seconds on macOS, about 2 minutes on Linux) before using the
+  next one. Across interactive sessions, child agents, `metacodes -p`,
+  `metacodes serve` and Teamwork hosts, the provider's request threads no
+  longer depend on the number of cores, so the addresses are tried at the
+  same time and the request starts on the first one that answers. Esc still
+  stops a request at once.
+
+- **`metacodes -p` says on standard error when it retries a model request:**
+  before each retry it writes one line with the attempt that failed, the
+  most attempts the request may make, why it failed and how long that
+  attempt waited, for example
+  `model request attempt 1/10 failed after 120.6s: TransientNetwork; retrying in 0.5s`.
+  A gateway that never answers no longer leaves a print-mode run silent for
+  many minutes. Standard output and `--json` are unchanged.
+
+- Commands with line continuations are checked like any other command and ask unless a rule or the mode allows them.
+
+- **A background subagent or in-process teammate no longer writes one checkout's
+  file into another after the main loop enters or leaves a worktree:** in
+  `metacodes -p`, a subagent started before `EnterWorktree` (or inside a
+  worktree before `ExitWorktree`) read a relative path from the new process
+  directory but wrote it in the directory it was started in, so `Edit` could
+  replace a file in the original checkout with the worktree's copy. `Read`,
+  `Edit`, `Write`, `NotebookEdit` and `ApplyPatch` now read and write a relative
+  path in the same directory, the one the agent was started in, and `Glob` and
+  `Grep` search there too (`-p` offers them only when the Bash tool is
+  PowerShell or cmd and ripgrep is available, that is, on Windows). Before it
+  writes, `Edit` also checks that the file is still the one it read, by file
+  ID or, on volumes without file IDs (exFAT, FAT32, some network shares), by
+  the file's physical path, and refuses when they differ or the file is gone.
+- **`CodeMap` and `FindSymbol` read and search the Session's working directory:**
+  when the host process runs in another directory (an embedding Host, or the
+  terminal interface after `EnterWorktree`), a relative path, a `CodeMap` glob
+  and `FindSymbol`'s default search were resolved against the host's directory,
+  so they missed the workspace's files or scanned files outside it.
+
+- Project rules now gate every Run the interactive interface starts, not only
+  typed prompts and Skills: `/goal` continuations, scheduled prompts, `/retry`,
+  `/init`, `/commit` and `/review` wait for Lean and are refused like a typed
+  prompt. A `/goal` loop now stops after any continuation that fails:
+  refused, unable to start, or ended by a model service error, a tool error,
+  a tool loop or the cost budget. It shows the reason and leaves the goal
+  active, instead of stopping quietly or starting the next continuation.
+- A `context: fork` Skill the model invokes now runs its tool calls under the
+  parent Run's project rules and records them in that Run's journal, in the
+  interactive interface, `serve`, AgentCore hosts and `-p`.
+- `-p` refuses a Run before any request when the project has active rules and
+  the session directory cannot be opened.
+- The interactive interface, `serve` and AgentCore hosts show the note
+  naming active project rules that are not enforced (once per session for the
+  same locations), and the path a refused rules lookup could not check.
+- A rules lookup that cannot tell whether a parent of the working directory
+  is the git repository root refuses the Run with that path.
+- Windows: reading a project's active rules pointer or a rule lifecycle head
+  no longer blocks another process (such as a second host sharing the
+  session) from replacing it; the reader keeps the version it opened.
+
+- Child agents started one right after the other get worktrees with names of
+  their own.
+- `metacodes install` writes the report of a failed self-check to a new file
+  only, and prints it when it cannot.
+
+- The credential guard treats macOS `security` in interactive mode (`-i`, or `-p` with a prompt) as a keychain read: it asks in `default`, `acceptEdits` and `auto`, runs without a prompt in full access, is denied in `dontAsk`, and has its output hidden in every mode.
+
+- On Windows, a program started while a conversation is being saved no longer
+  keeps the session's files open. Until that program ended, the conversation
+  could not be rewritten and later messages were not saved.
+
+- Opening, renaming, archiving or deleting a saved session waits up to 200 ms
+  for a lock another process holds only for a moment, instead of failing at
+  once.
+- A conversation that was rewound in another application no longer gets the
+  removed turns back when it is reopened from a checkpoint. `metacodes serve`
+  opens such a conversation from disk, keeps the old checkpoint beside it and
+  brings its goal back paused.
+- A copy of a saved session keeps the long tool outputs its conversation refers
+  to, so they can still be opened there.
+- A session deleted in one application no longer comes back from the copy an
+  older version left in another application's own directory. Deleting leaves a
+  small marker with the session's id and the time in the shared sessions
+  directory; listing, resuming and moving sessions respect it.
+
+- **Sessions with Bash start when the temp directory cannot hold a private
+  folder:** when `TEMP`/`TMP` or `TMPDIR` is on a file system that keeps no
+  owner or permission information (FAT32 or exFAT, some network shares), the
+  background job output folder now moves to the next place that passes the
+  same owner-only check: `/tmp` and then the state root on Linux and macOS,
+  `%LOCALAPPDATA%` on Windows. A warning in the log (shown with
+  `METACODES_LOG=warn`) names the folder used and why the temp directory was
+  refused. Where the temp directory works, nothing changes.
+
+- **A process teammate works from its worktree after it moves there:** with
+  `--teammate-mode process`, permission checks after the teammate enters its
+  worktree use the worktree as the working directory and project root, so
+  `acceptEdits` accepts edits inside the worktree and `permissions` rules
+  written relative to the working directory (`./path`) or the project root
+  (`/path`) apply to it. The teammate's system prompt names the worktree as
+  its working directory, and the directory strings it replaced stay valid
+  until the session ends instead of being freed while still in use.
+
+- An endpoint that refuses returned signed thinking, or OpenAI Responses'
+  encrypted reasoning, in words metacodes does not know no longer leaves the
+  session failing on every request, including after `/resume`. The request is
+  sent once more without them; they leave the session only when that succeeds,
+  otherwise they stay and the first error is reported.
+
+- **Gemini models now work through the Metask gateway.** Every request failed
+  on the first message with `400 invalid request body`, because three built-in
+  tool schemas declared arrays without an element type (`WebSearch`
+  `allowed_domains` and `blocked_domains`, `TaskBatch` `items`) and Gemini
+  rejects an array that has no `items`. Every array in a built-in tool schema
+  now declares its `items`.
+
+- **On Windows, a file tool given a network share or device path is
+  refused instead of writing to the wrong place:** a `Read`, `Write`,
+  `Edit`, `NotebookEdit`, `Glob`, `Grep`, `CodeMap`, `FindSymbol`,
+  `EnterWorktree` or `ApplyPatch` path that starts with `\\server\share`,
+  `//server/share`, `\\?\UNC\…` or `\\.\…` was folded into a path on the
+  current drive (`C:\server\share\…`), and a write created those folders
+  there. Such a call is now refused before any permission prompt, in every
+  mode, without creating anything, and the model is told to use the drive
+  letter the share is mapped to, or a path relative to the working
+  directory. `\\?\C:\…` is read as `C:\…`. A working directory on a network
+  share keeps working with relative paths.
+
+- **Sessions that hold large images open:** a transcript line may now be as
+  long as the 128 MiB transcript itself, and a string inside it as long as the
+  line. Four 3.75 MB images attached with `--image`, or several screenshots
+  the model reads in one turn, no longer make `--resume`, `--session`,
+  AgentCore restore and `read_messages` fail with `TranscriptLineTooLarge`,
+  and one image above about 3 MiB that the model read with `Read` no longer
+  fails them with `ValueTooLong`. Sessions that earlier versions could not
+  open this way open unchanged. Restoring an exported session takes messages up
+  to the same 128 MiB. `metacodes import` takes a message up to 128 MiB too,
+  but still refuses one whose single text, tool input or tool result passes
+  16 MiB, which the terminal interface could not open.
+
+- **A tool call the output token limit cut off no longer runs with the
+  arguments that happened to arrive** ([#1745](https://github.com/metask-ai/metacodes/issues/1745)).
+  The model is told that its call was cut off and did not run, so it can send a
+  shorter one; complete calls in the same turn still run. Before, a call cut
+  inside a text argument ran with no arguments at all and failed with a
+  misleading error, and one cut between arguments ran without the rest, such as
+  a command with a shortened timeout. After four such turns in a row the run
+  stops and says why.
+- **A context limit learned while `--max-tokens` was large no longer sticks
+  after the flag is lowered or removed**
+  ([#1749](https://github.com/metask-ai/metacodes/issues/1749)). What the
+  provider states about its whole window is now remembered as such, and
+  entries earlier versions wrote to `context_caps.json` are read but no longer
+  applied. When the output limit fills the window, the error says so and what
+  to change, and the conversation is not compacted for it.
+- An output limit larger than the model allows, or as large as its window, is
+  sent as given on every route, and the provider's own message is shown. On the
+  Messages and Bedrock routes such a limit used to block every message locally
+  without naming the cause.
+- `--max-tokens 0` is refused at startup.
+
+- A panic inside a kernel callback no longer leaves the interface running on a terminal already put back in normal mode, where the next Ctrl-C ended the process. The interface now stays in its terminal mode, ends the session cleanly with the transcript and the resume hint, and prints the panic message afterwards.
+
+- **TUI copy no longer freezes the interface when a clipboard helper hangs:**
+  copying text larger than a pipe buffer to a `pbcopy`, `wl-copy`, `xclip` or
+  `xsel` that neither reads its input nor exits used to block forever, because
+  the 2-second limit only started after the whole text was written. The text
+  is now fed on a separate thread, the limit covers the whole copy across
+  every helper, and a helper still running at the limit is stopped together
+  with the processes it started. The text still goes out over OSC 52, and the
+  prompt warns `! The system clipboard timed out; sent N chars to the
+  terminal's clipboard`; the same notice appears when another Windows program
+  keeps the clipboard open past the limit.
+
+- `/compact` in `metacodes-tui` no longer freezes the screen while the summary is made: the line above the prompt reads `Compacting conversation…`, the prompt keeps taking input and sends it once compaction ends, and Esc cancels it with the conversation left as it was.
+
+- **TUI prompt history recall no longer gets hijacked by autocomplete menus or
+  stuck on soft-wrapped lines, and persists prompts incrementally:** recalling a
+  slash command (such as `/model`) or `@path` prompt via `↑`/`↓` keeps the entry
+  in history while suppressing its autocomplete popup until the user edits the
+  draft, restoring any stashed draft dismissal on `↓`. Stepping through history
+  now moves one entry per `↑`/`↓` press across multi-line and soft-wrapped CJK
+  prompts until cursor movement or editing exits browsing mode. Queued mid-run
+  prompts are recorded in history once when submitted (without duplicates on
+  adoption or merged entries on run end), resumed sessions seed empty history
+  from replayed user prompts, and the interactive TUI persists history
+  incrementally via atomic rename.
+
+- In the terminal interface, a reply whose tool call does not stop no longer looks frozen and no longer holds the exit. After Esc the footer says `Stopping… <tool> has not responded yet` and typed text stays in the input box. When the reply has not stopped 3 s after the interrupt, a second `Ctrl+C`, `Ctrl+D` or `/exit` warns that the turn is not saved yet and a third one leaves at once. A `/exit` typed during a reply still waits for it, says so, and a second `/exit` interrupts the reply. A closed terminal, SIGTERM or SIGINT stops the reply and saves the session for 5 s, longer while saving makes progress but never more than 30 s, then restores the terminal and ends the process, so another window or application can take the session. Before, the exit waited up to 60 s or 75 s, and an outside SIGINT left the terminal in full-screen mode.
+
+- **The terminal interface starts on Windows when the first folder after the
+  drive letter has a name that starts with a non-ASCII character:** working
+  in a folder such as `D:\工作\repo`, installing metacodes under a folder
+  such as `D:\软件\`, or listing such a folder under `directory_presets` in
+  `config.json` made the interface stop with exit code 2 as soon as it
+  started. The check that removes the `\\?\` prefix Windows adds to resolved
+  paths, and the check for reserved names such as `COM1`, cut the path text
+  at a fixed byte count, which can fall inside a character. Both now compare
+  bytes, so names such as `工作`, `é`, `😀` or `COé1` are handled.
+
+- A scheduled prompt that comes due while a list or form such as `/resume`,
+  `/model` or `/login` is open no longer starts a turn behind it. It runs once
+  the list is closed; choosing another session there cancels it and says so.
+
+- When a turn does not fit on the disk, `-p` says so on stderr and the
+  interactive interface shows a line. The session files go back to what they
+  were before that turn, and the next save writes every turn that is missing.
+  `-p` keeps its exit code, because the answer was given.
+- A new `-p` session that cannot be saved because the disk is full says so.
+- A session that stopped because the disk was full says so, and says to open
+  it again once there is space.
+- A turn that is in the session stays there when only the session's `meta.json`
+  (title, counts) could not be written; `-p` and the interactive interface say
+  which of the two happened.
+
+- On Windows, hooks run in Git Bash when it is installed, otherwise in the
+  bundled BusyBox `sh`, and in PowerShell only when neither is there, like
+  Claude Code; they never run in cmd. A `PreToolUse` hook written for bash
+  (`echo … >&2; exit 2`) blocks the call. A hook can choose its shell with
+  `"shell": "bash"` or `"shell": "powershell"`, as in Claude Code.
+- Hooks written for Windows and without `shell` are handled so that a guard
+  never stops checking silently. One that clearly looks like PowerShell
+  (`$env:`, `$LASTEXITCODE`, `[Console]::`, a `Verb-Noun` cmdlet at the start
+  of a statement, a leading `& `) or starts `powershell`, `pwsh`, `cmd` or a
+  `.ps1` script runs in PowerShell. One with other Windows syntax (a
+  backslash path such as `C:\hooks\guard.exe` or
+  `.claude\hooks\guard.js`, or a `.bat` or `.cmd` file) runs in `sh`. For both, and for any hook that runs in
+  PowerShell because neither Git Bash nor the bundled `sh` was found, a
+  `PreToolUse` exit code other than 0 or 2 blocks the call, and `/hooks`
+  suggests adding `"shell": "powershell"` or `"shell": "bash"`. Any other
+  `PreToolUse` hook without `shell` that runs in `sh` and exits with 126 or
+  127 (its command was not found) blocks the call; other exit codes keep
+  Claude Code's rules.
+- A hook written as `command` plus `args` (exec form, for example `node` with
+  `["guard.js"]`) starts the program directly, on every platform, with `args`
+  as its arguments and no shell.
+- In PowerShell, a hook whose last command is a program that exits with 2
+  blocks. A `PreToolUse` hook that PowerShell cannot parse, or whose `shell` or
+  `args` value is invalid, blocks the call. `onFailure` is reported as
+  unsupported in `/hooks`: a `PreToolUse` hook that cannot run, times out or
+  gives no complete verdict blocks the call.
+
+- On Windows, a file of 10 MB or more that was read in a range can be edited or overwritten again. The read recorded its write time to the whole second while Edit and Write compared it with a 100 ns time, so such files always failed with `StaleFile`; for smaller files the mismatch made every Edit and Write hash the file again. macOS and Linux are unchanged.
+
+- **The Windows test suites no longer stall when a test cancels a request
+  that is waiting for the provider:** the test runners no longer print a
+  symbolized stack trace for each `error.Unexpected` network status on
+  Windows, so the cancelled read returns at once and a session's destroy stays
+  within its 5-second bound. Test readers on Windows retry a receive only after
+  a receive timeout, so a reader whose connection was shut down stops at once
+  instead of retrying until its deadline.
+
+- Write and Edit on a FIFO, with no Read before them, no longer hang a Run
+  that has the project rule gate or a tool observer (the default for `-p`):
+  the check that runs before the tool opened the target without
+  `O_NONBLOCK`. It now opens without waiting and leaves a non-regular target
+  unhashed, and the tool refuses it with the same message as Read. CodeMap,
+  FindSymbol and the check after a successful write open files the same way.
+
+- On Windows, creating missing directories under a UNC path (`\\server\share\...`, `\\?\UNC\server\share\...`) now starts inside the share instead of failing at the server name. When Write or ApplyPatch cannot create a missing parent directory, the error now says why.
+
+- **Write, Edit, ApplyPatch and NotebookEdit no longer empty a file when the
+  disk is full:** a write that made a file larger on a full HFS+, exFAT or
+  Linux file system used to cut the file to 0 bytes and answer only
+  `WriteError`. The file is now extended first, and cut back to its old length
+  with its content unchanged when there is no room. Only then are the existing
+  bytes overwritten; if that fails the original content is written back, and if
+  that fails too it is saved in the session directory and the error names the
+  copy. The file keeps its inode, permissions, owner, hard links and extended
+  attributes, and the error states the errno and what state the file is in.
+
 ## 0.18.2 — 2026-12-16
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.
