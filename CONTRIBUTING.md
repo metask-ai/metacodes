@@ -93,6 +93,13 @@ reviewer (human or agent) applies. The ideas behind it:
 - Run `zig build gate:pr` and paste the tail of its `Build Summary` into the
   pull request template. Judge a build by its exit code, not by the word
   `failed` in step output ([AGENTS.md](AGENTS.md) explains why).
+- A change that answers a benchmark failure fills in the template's
+  `Bench targets` section: the suite and tasks it is meant to fix, the failure
+  (the AutoFA code when there is one), the baseline job and analysis, whether
+  it is on by default or behind `--preview=<name>`, and the rerun of those
+  tasks with the change or `not yet rerun`. Keep the `- key: value` lines as
+  they are, so the targeted tasks can be rerun from the PR. Other PRs delete
+  the section or write `不涉及`.
 - No credentials, personal absolute paths, generated benchmark runs, local
   stores or compiled binaries. The manifest-pinned TinyKG and ripgrep assets
   under `vendor/` are the only binaries in the tree.
