@@ -3162,7 +3162,10 @@ impl Kernel for RealKernel {
     }
 
     fn open_session_id(&self) -> Option<String> {
-        described_session_id(self.api, self.session)
+        if self.session.is_null() {
+            return None;
+        }
+        described_session_id(self.api, self.session).or_else(|| self.session_id())
     }
 
     fn resume_hint_target(&mut self) -> Option<String> {

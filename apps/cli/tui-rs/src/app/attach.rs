@@ -3274,7 +3274,7 @@ pub fn admit<K: Kernel + ?Sized>(
             .share
             .on_screen
             .as_ref()
-            .is_some_and(|shown| kernel.open_session_id().is_some_and(|open| open != *shown));
+            .is_some_and(|shown| kernel.open_session_id().as_ref() != Some(shown));
         if !elsewhere {
             return Ok(effect);
         }

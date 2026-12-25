@@ -183,6 +183,9 @@ pub struct FakeShare {
     pub anchor: Option<ContentId>,
     pub engine_wakeups: u32,
     pub fork_error: Option<ForkFailure>,
+    pub title_is_slow: bool,
+    titling: HashMap<JobId, Result<Forked, ForkFailure>>,
+    kept: HashMap<JobId, String>,
     offered: bool,
     forks: usize,
     opened: HashMap<JobId, String>,
@@ -229,6 +232,9 @@ impl Default for FakeShare {
             anchor: None,
             engine_wakeups: 0,
             fork_error: None,
+            title_is_slow: false,
+            titling: HashMap::new(),
+            kept: HashMap::new(),
             offered: true,
             forks: 0,
             opened: HashMap::new(),
@@ -443,7 +449,7 @@ impl super::fake::FakeKernel {
     pub(super) fn fake_start(&mut self, id: JobId, job: &Job) {
         self.share.log.push(Logged::Start(job.clone()));
         if self.share.hold_jobs {
-            self.keep_while_renaming(job, true);
+            self.keep_what_it_writes(id, job);
             self.share.held.push_back((id, job.clone()));
             return;
         }
@@ -454,16 +460,37 @@ impl super::fake::FakeKernel {
         let Some((id, job)) = self.share.held.pop_front() else {
             return false;
         };
-        self.keep_while_renaming(&job, false);
+        self.let_go(id);
         self.finish_job(id, &job);
         true
     }
 
-    fn keep_while_renaming(&mut self, job: &Job, kept: bool) {
-        if let Job::Rename { session_id, .. } = job
-            && let Some(disk) = self.share.disk.get_mut(session_id)
+    fn keep_what_it_writes(&mut self, id: JobId, job: &Job) {
+        let kept = match job {
+            Job::Rename { session_id, .. } => session_id.clone(),
+            Job::DeleteCopy(copy) => copy.session_id.clone(),
+            Job::Fork { session_id, title } if self.share.title_is_slow => {
+                let forked = self.fake_fork(session_id, title);
+                let copied = forked.as_ref().ok().map(|f| f.copy.session_id.clone());
+                self.share.titling.insert(id, forked);
+                match copied {
+                    Some(copied) => copied,
+                    None => return,
+                }
+            }
+            _ => return,
+        };
+        if let Some(disk) = self.share.disk.get_mut(&kept) {
+            disk.kept_by_a_job = true;
+            self.share.kept.insert(id, kept);
+        }
+    }
+
+    fn let_go(&mut self, id: JobId) {
+        if let Some(kept) = self.share.kept.remove(&id)
+            && let Some(disk) = self.share.disk.get_mut(&kept)
         {
-            disk.kept_by_a_job = kept;
+            disk.kept_by_a_job = false;
         }
     }
 
@@ -492,7 +519,12 @@ impl super::fake::FakeKernel {
             }
             Job::PrepareYield { request } => JobResult::Prepared(give_way(self, request.as_ref())),
             Job::DeleteCopy(copy) => JobResult::CopyDeleted(self.fake_delete(copy)),
-            Job::Fork { session_id, title } => JobResult::Forked(self.fake_fork(session_id, title)),
+            Job::Fork { session_id, title } => JobResult::Forked(
+                self.share
+                    .titling
+                    .remove(&job_id)
+                    .unwrap_or_else(|| self.fake_fork(session_id, title)),
+            ),
             Job::Rename {
                 session_id,
                 custom_title,
