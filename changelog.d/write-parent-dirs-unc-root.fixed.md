@@ -1,1 +1,0 @@
-- On Windows, creating missing directories under a UNC path (`\\server\share\...`, `\\?\UNC\server\share\...`) now starts inside the share instead of failing at the server name. When Write or ApplyPatch cannot create a missing parent directory, the error now says why.

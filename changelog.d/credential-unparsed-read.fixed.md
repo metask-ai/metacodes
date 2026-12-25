@@ -1,1 +1,0 @@
-- A Bash command that names a keychain read, such as `find-generic-password`, `find-internet-password`, `dump-keychain` or `secret-tool`, is treated as a keychain read: it asks in `default`, `acceptEdits` and `auto`, runs without a prompt in full access, is denied in `dontAsk`, and has its output hidden in every mode. Looking up the attributes of a password item counts as well.
