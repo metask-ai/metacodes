@@ -1,0 +1,1 @@
+- The credential guard treats macOS `security` in interactive mode (`-i`, or `-p` with a prompt) as a keychain read: it asks in `default`, `acceptEdits` and `auto`, runs without a prompt in full access, is denied in `dontAsk`, and has its output hidden in every mode.
