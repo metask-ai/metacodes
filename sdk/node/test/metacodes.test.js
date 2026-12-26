@@ -2038,6 +2038,173 @@ test('logModules overrides logLevel for one module and stderr stays the default'
   assert.match(loud.stderr, /runtime settings applied/);
 });
 
+test('a session restored from a checkpoint goes on with its history, id and Run numbers', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [
+    ['text', 'first answer'], ['tool', 'where', {}], ['text', 'second answer'], ['text', 'third answer'],
+  ]);
+  const root = workspace(t);
+  const calls = [];
+  const where = metacodes.tool({ name: 'where', handler: (_, { sessionId, runId }) => { calls.push({ sessionId, runId }); return 'here'; } });
+  const options = { permissionMode: 'bypassPermissions' };
+  const { runtime, session } = open(t, { tools: ['Read'], hostTools: [where] }, provider, root, options);
+  assert.equal(session.restoreReport, null);
+  await session.run('remember the number 4827');
+  const id = session.describe().session_id;
+  const checkpoint = session.exportCheckpoint();
+  assert.ok(Buffer.isBuffer(checkpoint.data) && checkpoint.data.length > 0);
+  assert.equal(checkpoint.generation, 1);
+  assert.match(checkpoint.digest, /^[0-9a-f]{64}$/);
+  assert.equal(session.exportCheckpoint().generation, 2);
+
+  const restore = (extra = {}) => runtime.restoreSession({
+    checkpoint: checkpoint.data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, ...options, ...extra,
+  });
+  assert.throws(() => restore(), { code: 'LOGICAL_SESSION_CONFLICT' });
+  session.close();
+  assert.throws(() => session.exportCheckpoint());
+
+  const restored = restore({ onEvent: () => {} });
+  assert.equal(restored.model, 'mock-model');
+  assert.equal(restored.describe().session_id, id);
+  assert.equal(restored.describe().origin, 'restored');
+  assert.equal(restored.restoreReport.health, 'complete');
+  assert.equal(restored.restoreReport.session_id, id);
+  const result = await restored.run('where are you?');
+  assert.equal(result.text, 'second answer');
+  assert.equal(result.runId, 2);
+  assert.deepEqual(calls, [{ sessionId: id, runId: 2 }]);
+  const sent = provider.requests[1].messages;
+  assert.match(JSON.stringify(sent[0]), /remember the number 4827/);
+  assert.match(JSON.stringify(sent[1]), /first answer/);
+  restored.close();
+
+  const copy = restore({ checkpoint: new Uint8Array(checkpoint.data) });
+  assert.equal((await copy.run('again')).text, 'third answer');
+  assert.equal(provider.requests[3].messages.length, 3);
+});
+
+test('exportState keeps the messages a compaction folded, exportCheckpoint only their summary', { skip, timeout: TIMEOUT }, async (t) => {
+  const tooLong = { type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: 210000 tokens > 200000 maximum' } };
+  const provider = await withProvider(t, [
+    ...Array.from({ length: 10 }, (_, index) => ['text', `answer ${index}`]), ['status', 400, {}, tooLong],
+    ['text', '<summary>numbers were named</summary>'], ['text', 'four'],
+  ]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root);
+  for (let index = 0; index < 10; index++) await session.run(`question ${index} ${'word '.repeat(500)}`);
+  assert.equal((await session.run('one more')).text, 'four');
+  const compacted = session.describe().conversation;
+  assert.ok(compacted.compact_boundary > 0);
+  const projected = session.exportCheckpoint();
+  const full = session.exportState();
+  session.close();
+  const history = ({ data }) => {
+    const restored = runtime.restoreSession({ checkpoint: data, apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root });
+    const { conversation } = restored.describe();
+    restored.close();
+    return conversation;
+  };
+  assert.deepEqual(history(full), compacted);
+  const folded = history(projected);
+  assert.equal(folded.compact_boundary, 0);
+  assert.ok(folded.message_count < compacted.message_count);
+  const holds = (text) => [full, projected].map(({ data }) => data.includes(text));
+  assert.deepEqual(holds('question 0 '), [true, false]);
+  assert.deepEqual(holds('question 9 '), [true, true]);
+  assert.deepEqual(holds('numbers were named'), [true, true]);
+});
+
+test('a session restored from a saved one leaves the saved conversation as it is', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    (async () => {
+      const provider = await startMockProvider([['text', 'one'], ['text', 'two']]);
+      const runtime = new Runtime({ tools: [], sessionsDir: 'sessions' });
+      const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: '.' };
+      const session = runtime.session('mock-model', { ...options, persistTranscript: true });
+      await session.run('hello');
+      const { data } = session.exportState();
+      session.close();
+      const listed = () => runtime.listSessions({ cwd: process.cwd() }).sessions;
+      const before = listed();
+      const restored = runtime.restoreSession({ ...options, checkpoint: data });
+      const result = await restored.run('go on');
+      assert.equal(result.text, 'two');
+      assert.equal(result.transcriptOutcome, 'none');
+      restored.close();
+      assert.equal(before.length, 1);
+      assert.deepEqual(listed(), before);
+      runtime.close();
+      await provider.close();
+    })();`);
+});
+
+test('a restored session keeps its grants under the same permissions and reports the ones it lost', { skip, timeout: TIMEOUT }, async (t) => {
+  const root = workspace(t);
+  const note = path.join(root, 'note.txt');
+  const write = (content) => ['tool', 'Write', { file_path: note, content }];
+  const provider = await withProvider(t, [write('one'), ['text', 'ok'], ['tool', 'Read', { file_path: note }], write('two'), ['text', 'ok']]);
+  let asked = 0;
+  const host = { onUiRequest: (request) => { asked += 1; return request.allowSession(); } };
+  const { runtime, session } = open(t, { tools: ['Read', 'Write'] }, provider, root, host);
+  await session.run('write one');
+  const { data } = session.exportCheckpoint();
+  session.close();
+  const restore = (extra) => runtime.restoreSession({
+    checkpoint: data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, ...host, ...extra,
+  });
+  const narrowed = restore({ permissionMode: 'dontAsk' });
+  assert.equal(narrowed.restoreReport.health, 'degraded');
+  assert.deepEqual(narrowed.restoreReport.issues.map((issue) => issue.canonical_name), ['Write']);
+  narrowed.close();
+  const same = restore();
+  assert.equal(same.restoreReport.health, 'complete');
+  await same.run('write two');
+  assert.equal(fs.readFileSync(note, 'utf8'), 'two');
+  assert.equal(asked, 1);
+});
+
+test('a checkpoint that cannot be exported or restored leaves no session', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'probe', {}], ['text', 'done']]);
+  const root = workspace(t);
+  const refused = [];
+  const probe = metacodes.tool({
+    name: 'probe',
+    handler: () => {
+      for (const name of ['exportCheckpoint', 'exportState']) {
+        try { session[name](); } catch (error) { refused.push(error.code); }
+      }
+      return 'ok';
+    },
+  });
+  const { runtime, session } = open(t, { tools: [], hostTools: [probe] }, provider, root, { permissionMode: 'bypassPermissions' });
+  const run = session.run('call the probe');
+  assert.throws(() => session.exportCheckpoint(), { code: 'BUSY' });
+  assert.throws(() => session.exportState(), { code: 'BUSY' });
+  await run;
+  assert.deepEqual(refused, ['BUSY', 'BUSY']);
+  const { data } = session.exportState();
+  session.close();
+
+  const host = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root };
+  for (const checkpoint of [undefined, null, '', data.toString('base64'), new Uint8Array(0), data.buffer, new Uint16Array(8), [...data]]) {
+    assert.throws(() => runtime.restoreSession({ ...host, checkpoint }), /non-empty Uint8Array/);
+  }
+  assert.throws(() => runtime.restoreSession(), /non-empty Uint8Array/);
+  for (const extra of [{ model: 'other' }, { newSessionId: 'a'.repeat(24) }, { initialGoalJson: '' }, { persistTranscript: true }, { autoTitle: false }, { workspce: root }]) {
+    assert.throws(() => runtime.restoreSession({ ...host, checkpoint: data, ...extra }), new RegExp(`no option ${Object.keys(extra)[0]}`));
+  }
+  const broken = Buffer.from(data);
+  broken[broken.length >> 1] ^= 1;
+  for (const checkpoint of [broken, data.subarray(0, data.length - 1), Buffer.from('not a checkpoint')]) {
+    assert.throws(() => runtime.restoreSession({ ...host, checkpoint }), (error) => /^CHECKPOINT_/.test(error.code) && /session\.restore/.test(error.message));
+  }
+  assert.throws(() => runtime.restoreSession({ ...host, checkpoint: data, apiKey: '' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(runtime.sessions.size, 0);
+  const restored = runtime.restoreSession({ ...host, checkpoint: data, model: undefined });
+  assert.equal(restored.describe().conversation.message_count, 4);
+});
+
 test('refused settings change nothing', { skip, timeout: TIMEOUT }, (t) => {
   runtimeChild(t, `
     for (const bad of [{ stateDir: 1 }, { logFile: null }, { logModules: [] }, { logStderr: 'no' }]) {

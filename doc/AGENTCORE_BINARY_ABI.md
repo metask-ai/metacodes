@@ -4667,9 +4667,10 @@ Zig exposes `sessionControl().initialize()`, Rust `session_control().initialize(
 both return an absent function for the original table; `exportState()` /
 `export_state()` likewise probes the optional full-state exporter. Python declares the raw
 descriptor/slot and accepts creation `initial_goal_json`; Node's C binding and
-creation `initialGoalJson` use the same slot. Those two high-level SDKs retain
-their existing lack of a checkpoint convenience API; the opaque checkpoint
-control surface remains available to low-level hosts.
+creation `initialGoalJson` use the same slot. Node also wraps
+`export_checkpoint`, `export_state` and `restore`, without recording; Python
+has no checkpoint convenience API, and the opaque checkpoint control surface
+remains available to low-level hosts.
 
 ### Sharing saved sessions between applications
 

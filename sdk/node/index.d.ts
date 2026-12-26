@@ -191,6 +191,26 @@ export interface SessionOptions {
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
 }
 
+export interface Checkpoint {
+  data: Uint8Array;
+  generation: number;
+  /** SHA-256 of the checkpoint, in hex. */
+  digest: string;
+}
+
+/** What `runtime.session()` takes, without what the checkpoint itself holds. */
+export type RestoreOptions = Pick<SessionOptions,
+  | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
+  | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
+  | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
+> & { checkpoint: Uint8Array };
+
+export type RestoreReport = Record<string, unknown> & {
+  health: 'complete' | 'degraded';
+  session_id: string;
+  checkpoint_generation: number;
+};
+
 export interface RunConstraints {
   policy?: Record<string, unknown> | null;
   journal?: boolean | null;
@@ -223,6 +243,8 @@ export interface EventStream extends AsyncIterable<AgentEvent> {
 
 export class Session {
   readonly runtime: Runtime;
+  /** The library's report on a session `restoreSession()` made; null for any other. */
+  readonly restoreReport: RestoreReport | null;
   model: string;
   run(prompt: string | readonly InputPart[], options?: RunOptions): Promise<RunResult>;
   stream(prompt: string | readonly InputPart[], options?: RunOptions): EventStream;
@@ -244,6 +266,8 @@ export class Session {
   pollEvents(): void;
   appendInput(input: string | readonly InputPart[]): void;
   continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
+  exportCheckpoint(): Checkpoint;
+  exportState(): Checkpoint;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
@@ -267,6 +291,7 @@ export class Runtime {
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;
+  restoreSession(options: RestoreOptions): Session;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;

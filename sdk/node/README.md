@@ -223,6 +223,44 @@ const session = runtime.session('…', {
 });
 ```
 
+## Checkpoints
+
+A checkpoint is a session as bytes: the conversation, the model, the goal and
+the answers given for the session. Keep it wherever your program keeps its data
+and restore it later, also in another process:
+
+```js
+const { data, generation, digest } = session.exportState();
+session.close();
+
+const restored = runtime.restoreSession({ checkpoint: data, workspace: '.', onUiRequest });
+await restored.run('Where were we?');
+```
+
+`exportState()` keeps every message; `exportCheckpoint()` keeps what the model
+still sees, so messages a compaction folded are left with their summary only.
+`digest` is the SHA-256 the library computed, in hex, and `generation` counts the
+session's exports. Both throw `BUSY` during a run. The bytes are opaque, and only
+the library reads them. They hold the conversation as it is, a secret someone
+typed included, but not the session's API key.
+
+`restoreSession()` takes the options of `runtime.session()` except those the
+checkpoint answers itself, such as the model, the session id and the goal, and
+those about saving (`persistTranscript`, `autoTitle` and `syncGate`): a restored
+session does not save its conversation. It keeps its session id, so close the
+original first, or the same runtime answers `LOGICAL_SESSION_CONFLICT`. Tools and
+permissions are those of the new call.
+`restored.restoreReport` tells what became of the old session's grants: `health`
+is `'degraded'` when some no longer apply. Data that is not a whole checkpoint
+throws with a `CHECKPOINT_*` code.
+
+A checkpoint does not contain the large tool results the session moved to files.
+They stay in `agentcore/sessions/<session id>` under `stateDir` (else
+`METACODES_HOME`, else `.metacodes` in `workspaceHome` or `workspace`), so keep
+that directory with the checkpoint; without it the model can no longer read
+them. A session with `persistTranscript` keeps them beside its saved
+conversation, where a restored session does not look.
+
 ## State directory and logging
 
 The library keeps its state under `~/.metacodes` (or `METACODES_HOME`) unless
@@ -280,7 +318,7 @@ Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
 package. Skills,
-MCP, checkpoints, goals and teams exist in the ABI but are not wrapped yet;
+MCP, goals and teams exist in the ABI but are not wrapped yet;
 contributions welcome.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.
