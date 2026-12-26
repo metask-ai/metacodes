@@ -110,6 +110,11 @@ The kernel and the CLI accept `full_access` and `full-access` too, for
 `bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
+A Node tool handler throws `ToolError` to give the model its text without the
+`Name: ` prefix, and `onUiRequest` returns `UI_CANCELLED` or `UI_UNRENDERABLE`
+for a prompt nobody answered. A tool handler's `context.signal` and a prompt's
+`request.signal` abort when the call stops waiting for an answer.
+
 An AgentCore Session's `base_url` (Python `base_url=`, Node `baseUrl`,
 `SessionHostConfigV1.base_url`, `set_route`) is the full endpoint and is
 never used to pick the protocol. A `base_url` whose path ends in another

@@ -354,6 +354,19 @@ test('a throwing tool becomes a model-visible error', { skip }, async (t) => {
   assert.equal(result.stopReason, 'end_turn');
 });
 
+test('a ToolError reaches the model word for word', { skip }, async (t) => {
+  const { ToolError } = metacodes;
+  const receipt = JSON.stringify({ code: 'stale-version', retry: false });
+  const thrown = [new Error(receipt), new ToolError(receipt), Object.assign(new ToolError('x'), { message: 7 })];
+  const provider = await withProvider(t, [...thrown.map(() => ['tool', 'broken', {}]), ['text', 'done']]);
+  const broken = metacodes.tool({ name: 'broken', handler: async () => { throw thrown.shift(); } });
+  const { session } = open(t, { tools: [], hostTools: [broken] }, provider, workspace(t), { permissionMode: 'full_access' });
+  await session.run('try it');
+  const results = toolResults(provider.requests.at(-1));
+  assert.deepEqual(results.map((result) => result.is_error), [true, true, true]);
+  assert.deepEqual(results.map((result) => JSON.parse(result.content).error.detail), [`Error: ${receipt}`, receipt, 'ToolError: 7']);
+});
+
 test('the built-in Read tool reads the workspace', { skip }, async (t) => {
   const root = workspace(t);
   fs.writeFileSync(path.join(root, 'notes.txt'), 'the secret is 42\n');
@@ -1057,6 +1070,79 @@ test('abort ends a Run whose question never answers', { skip, timeout: TIMEOUT }
   assert.match(JSON.stringify(toolResults(provider.requests[1])), /InputAborted/);
 });
 
+test('a tool and a prompt learn from their signal that the Run was aborted', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['tool', 'ask', {}], ['tool', 'hold', {}], ['text', 'last']]);
+  const { hold, calls, called } = holdingTool();
+  const ask = metacodes.tool({ name: 'ask', handler: () => 'ran' });
+  const prompts = [];
+  let asked;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: [], hostTools: [hold, ask] }, provider, workspace(t), {
+    allow: ['hold'],
+    onUiRequest: (request) => heldPromise(() => { prompts.push(request); asked(); }),
+  });
+  const first = session.run('first');
+  await called();
+  const [{ context }] = calls;
+  assert.equal(context.signal.aborted, false);
+  let reentered = 0;
+  context.signal.addEventListener('abort', () => { reentered += 1; session.abort(); });
+  await abortedWithoutHandler(session, first);
+  assert.equal(context.signal.aborted, true);
+  assert.equal(context.signal.reason.name, 'AbortError');
+  assert.equal(reentered, 1);
+  const second = session.run('second');
+  await prompted;
+  assert.equal(prompts[0].signal.aborted, false);
+  await abortedWithoutHandler(session, second);
+  assert.equal(prompts[0].signal.aborted, true);
+  const third = session.run('third');
+  await called(2);
+  calls[1].resolve('answered');
+  await third;
+  session.close();
+  assert.equal(calls[1].context.signal.aborted, false);
+});
+
+test('a background call\'s signal ignores its Run and follows stopBackgroundWork and close', { skip, timeout: TIMEOUT }, async (t) => {
+  const ending = {
+    stopBackgroundWork: (session) => session.stopBackgroundWork(),
+    stopBackgroundWorkAsync: (session) => session.stopBackgroundWorkAsync(),
+    close: (session) => session.close(),
+    closeAsync: (session) => session.closeAsync(),
+  };
+  for (const [name, end] of Object.entries(ending)) {
+    const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}]]);
+    const { hold, calls, called } = holdingTool();
+    const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+    const run = session.run('PARENT delegate');
+    await called(2);
+    const background = calls.find((call) => call.context.jobId !== null);
+    const foreground = calls.find((call) => call.context.jobId === null);
+    await abortedWithoutHandler(session, run);
+    assert.equal(foreground.context.signal.aborted, true, name);
+    assert.equal(background.context.signal.aborted, false, name);
+    await end(session);
+    assert.equal(background.context.signal.aborted, true, name);
+    session.close();
+  }
+});
+
+test('a background call that ended before it was dispatched starts no handler', { skip, timeout: TIMEOUT }, async (t) => {
+  for (const end of ['stopBackgroundWork', 'close']) {
+    const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}]]);
+    const { hold, calls } = holdingTool();
+    const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+    await session.run('PARENT delegate', { maxTurns: 1 });
+    while (provider.requests.length < 2) await new Promise((resolve) => setImmediate(resolve));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    session[end]();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls.length, 0, end);
+    session.close();
+  }
+});
+
 test('abort answers every tool call of the turn and starts no further handler', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tools', Array.from({ length: 12 }, () => ['hold', {}])], ['text', 'second']]);
   const { hold, calls, called } = holdingTool();
@@ -1502,6 +1588,29 @@ test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, asy
   const result = await session.run('ask me');
   assert.deepEqual(kinds, ['ask_question']);
   assert.match(result.text, /Blue/);
+});
+
+test('a prompt can be answered cancelled or unrenderable', { skip, timeout: TIMEOUT }, async (t) => {
+  const question = { question: 'Which?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] };
+  const answers = [metacodes.UI_CANCELLED, metacodes.UI_UNRENDERABLE, null, metacodes.UI_CANCELLED, metacodes.UI_UNRENDERABLE, null];
+  const provider = await withProvider(t, [
+    ...[1, 2, 3].map(() => ['tool', 'AskUserQuestion', { questions: [question] }]),
+    ...[1, 2, 3].map(() => ['tool', 'ask', {}]),
+    ['text', 'done'],
+  ]);
+  const ask = metacodes.tool({ name: 'ask', handler: () => 'ran' });
+  const { session } = open(t, { tools: ['AskUserQuestion'], hostTools: [ask] }, provider, workspace(t), {
+    onUiRequest: async () => answers.shift(),
+  });
+  assert.equal((await session.run('ask me')).text, 'done');
+  assert.equal(answers.length, 0);
+  const said = toolResults(provider.requests.at(-1)).map((result) => JSON.stringify(result.content));
+  assert.match(said[0], /InputAborted/);
+  assert.match(said[1], /cannot render questions/);
+  assert.doesNotMatch(said[2], /InputAborted|cannot render/);
+  assert.match(said[3], /cancelled its permission request before anyone answered/);
+  assert.match(said[4], /cannot render permission prompts/);
+  assert.match(said[5], /no way to ask for permission/);
 });
 
 // -- providers -----------------------------------------------------------

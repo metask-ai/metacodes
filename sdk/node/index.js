@@ -71,6 +71,7 @@ const HOST_FAILED = 1;
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
 const UI_CANCELLED = 3;
+const UI_UNRENDERABLE = 4;
 const TOOL_NOT_STARTED = 'the Run was aborted before this tool started';
 const TOOL_OUTCOME_UNKNOWN = 'the Run was aborted while this tool was running; its outcome is unknown and its effects may have happened';
 
@@ -206,17 +207,33 @@ function wasAborted(run) {
   return run !== null && run.abortRequested;
 }
 
-function answeredByAbort(run, answer, status, text) {
-  if (!run) return answer;
-  const stop = () => answer(status, text);
-  run.waiting.add(stop);
-  return (...result) => {
-    run.waiting.delete(stop);
-    answer(...result);
+function waitingCall(calls, answer, status, text) {
+  const controller = new AbortController();
+  const call = { answer: () => answer(status, text), end: () => controller.abort() };
+  calls.add(call);
+  return {
+    signal: controller.signal,
+    finish: (...result) => {
+      calls.delete(call);
+      answer(...result);
+    },
   };
 }
 
-/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId }, jobId null unless a background sub-agent made the call. */
+function takeCalls(calls) {
+  const taken = [...calls];
+  calls.clear();
+  return taken;
+}
+
+class ToolError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'ToolError';
+  }
+}
+
+/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId, signal }, jobId null unless a background sub-agent made the call, and signal, aborted when the call stops waiting for an answer. */
 function tool({ name, description, inputSchema, handler }) {
   if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
   return {
@@ -228,9 +245,10 @@ function tool({ name, description, inputSchema, handler }) {
 }
 
 class UiRequest {
-  constructor(kind, data) {
+  constructor(kind, data, signal) {
     this.kind = kind;
     this.data = data;
+    this.signal = signal;
   }
 
   get reason() {
@@ -344,13 +362,15 @@ class Runtime {
 
   _dispatchTool(handle, index, args, context) {
     const answer = once(handle, HOST_FAILED);
-    const run = context.jobId === null ? this._activeRun(context) : null;
+    const session = this._sessionOf(context);
+    if (!session) return answer(HOST_FAILED, 'session closing');
+    const run = context.jobId === null && session._active && session._active.runId === context.runId ? session._active : null;
     if (wasAborted(run)) return answer(HOST_FAILED, TOOL_NOT_STARTED);
-    const finish = answeredByAbort(run, answer, HOST_FAILED, TOOL_OUTCOME_UNKNOWN);
+    const { signal, finish } = waitingCall(run ? run.waiting : session._waiting, answer, HOST_FAILED, TOOL_OUTCOME_UNKNOWN);
     const hostTool = this.hostTools[index];
     let started;
     try {
-      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, context));
+      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, { ...context, signal }));
     } catch (error) {
       started = Promise.reject(error);
     }
@@ -358,18 +378,15 @@ class Runtime {
       .then((value) => (typeof value === 'string' || wasAborted(run) ? value : toJson(value, `${hostTool.name} result`)))
       .then(
         (text) => finish(HOST_OK, text),
-        (error) => finish(HOST_FAILED, errorText(error)),
+        (error) => finish(HOST_FAILED, error instanceof ToolError && typeof error.message === 'string' ? error.message : errorText(error)),
       )
       // Last resort: the call is answered whatever went wrong above; once()
       // ignores a second answer.
       .catch(() => finish(HOST_FAILED, 'Error'));
   }
 
-  _activeRun({ sessionId, runId }) {
-    for (const session of this.sessions) {
-      const run = session._active;
-      if (run && run.runId === runId && session._sessionId === sessionId) return run;
-    }
+  _sessionOf({ sessionId }) {
+    for (const session of this.sessions) if (session._sessionId === sessionId) return session;
     return null;
   }
 
@@ -512,6 +529,7 @@ class Session {
     this._nextRunId = 1;
     this._nextInputId = 1;
     this._active = null;
+    this._waiting = new Set();
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
     this._handle = this._native.sessionCreate(
@@ -636,27 +654,27 @@ class Session {
     const run = this._active;
     if (wasAborted(run)) return answer(UI_CANCELLED, '');
     if (!this._onUiRequest) return answer(UI_UNAVAILABLE, '');
-    const finish = answeredByAbort(run, answer, UI_CANCELLED, '');
+    const { signal, finish } = waitingCall(run ? run.waiting : this._waiting, answer, UI_CANCELLED, '');
     let request;
     try {
       const data = JSON.parse(json);
       request = 'ask_question' in data
-        ? new UiRequest('ask_question', { questions: data.ask_question })
-        : new UiRequest('permission', data.permission || data);
+        ? new UiRequest('ask_question', { questions: data.ask_question }, signal)
+        : new UiRequest('permission', data.permission || data, signal);
     } catch (error) {
       return finish(UI_UNAVAILABLE, '');
     }
     Promise.resolve()
       .then(() => (wasAborted(run) ? null : this._onUiRequest(request)))
-      .then((response) => (response == null || wasAborted(run) ? null : toJson(response, 'onUiRequest answer')))
-      .then(
-        (text) => (text == null ? finish(UI_UNAVAILABLE, '') : finish(UI_ANSWERED, text)),
-        (error) => {
-          if (run && !wasAborted(run) && !run.error) run.error = error;
-          finish(UI_UNAVAILABLE, '');
-        },
-      )
-      .catch(() => finish(UI_UNAVAILABLE, ''));
+      .then((response) => {
+        if (response === UI_CANCELLED || response === UI_UNRENDERABLE) return finish(response, '');
+        if (response == null || wasAborted(run)) return finish(UI_UNAVAILABLE, '');
+        return finish(UI_ANSWERED, toJson(response, 'onUiRequest answer'));
+      })
+      .catch((error) => {
+        if (run && !wasAborted(run) && !run.error) run.error = error;
+        finish(UI_UNAVAILABLE, '');
+      });
   }
 
   _done(outcome) {
@@ -808,8 +826,9 @@ class Session {
     if (!run || run !== this._active || !this._handle) return;
     run.abortRequested = true;
     if (run.started) this._native.sessionAbort(this._handle, run.runId);
-    for (const stop of run.waiting) stop();
-    run.waiting.clear();
+    const calls = takeCalls(run.waiting);
+    for (const call of calls) call.answer();
+    for (const call of calls) call.end();
   }
 
   abortShell(operationId) {
@@ -866,6 +885,7 @@ class Session {
 
   stopBackgroundWork() {
     this._native.sessionStopBackground(this._handle);
+    this._endWaiting();
   }
 
   abortTeamworkInterview(runId) {
@@ -910,6 +930,7 @@ class Session {
     if (!this._handle) return;
     await this._native.sessionStopBackgroundAsync(this._handle);
     this._constraintCallbacks.clear();
+    this._endWaiting();
   }
 
   async closeAsync() {
@@ -919,6 +940,7 @@ class Session {
     this._handle = null;
     this._constraintCallbacks.clear();
     this.runtime.sessions.delete(this);
+    this._endWaiting();
   }
 
   close() {
@@ -928,6 +950,11 @@ class Session {
     this._constraintCallbacks.clear();
     this._handle = null;
     this.runtime.sessions.delete(this);
+    this._endWaiting();
+  }
+
+  _endWaiting() {
+    for (const call of takeCalls(this._waiting)) call.end();
   }
 }
 
@@ -938,6 +965,9 @@ module.exports = {
   DEFAULT_TOOLS,
   Runtime,
   Session,
+  ToolError,
+  UI_CANCELLED,
+  UI_UNRENDERABLE,
   UiRequest,
   candidateLibraryPaths,
   PERMISSION_MODE_NAMES,

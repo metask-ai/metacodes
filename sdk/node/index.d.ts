@@ -49,7 +49,15 @@ export interface ToolCallContext {
   sessionId: string;
   runId: number;
   jobId: string | null;
+  signal: AbortSignal;
 }
+
+export class ToolError extends Error {
+  constructor(message?: string, options?: { cause?: unknown });
+}
+
+export const UI_CANCELLED: 3;
+export const UI_UNRENDERABLE: 4;
 
 export interface Tool<Args = Record<string, unknown>> {
   name: string;
@@ -70,6 +78,7 @@ export class UiRequest {
   readonly data: Record<string, any>;
   readonly reason: string | undefined;
   readonly toolServer: string | undefined;
+  readonly signal: AbortSignal;
   allowOnce(): object;
   allowSession(): object;
   denyOnce(): object;
@@ -141,6 +150,8 @@ export interface WebSearchBackend {
   authScheme?: string;
 }
 
+export type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -167,7 +178,7 @@ export interface SessionOptions {
   modelCapabilities?: readonly ModelCapability[];
   webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
-  onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
+  onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
 }
 
 export interface RunConstraints {
