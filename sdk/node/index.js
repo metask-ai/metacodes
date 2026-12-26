@@ -54,6 +54,7 @@ const STOP_REASONS = {
   9: 'budget', 10: 'backgrounded',
 };
 const STOP_ABORTED = 3;
+const CHECKPOINT_OUTCOMES = { 0: 'none', 2: 'budget_exhausted', 3: 'resource_limit' };
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
@@ -66,6 +67,9 @@ const API_KEY_ENV = {
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   bedrock: ['AWS_BEARER_TOKEN_BEDROCK'],
 };
+const RUN_INPUT_TEXT = 1;
+const RUN_INPUT_MULTIMODAL = 3;
+const RUN_INPUT_CONTINUE_HISTORY = 5;
 const HOST_OK = 0;
 const HOST_FAILED = 1;
 const UI_ANSWERED = 0;
@@ -174,6 +178,24 @@ function webSearchBackend(value) {
     backend[field] = text;
   }
   return backend;
+}
+
+function inputParts(input) {
+  return Array.from(input, (part) => {
+    const { kind, text, mediaType, data } = part ?? {};
+    if (kind === 'text' && typeof text === 'string') return { kindCode: 1, text, mediaType: '', data: '' };
+    if (kind === 'image' && typeof mediaType === 'string' && typeof data === 'string') return { kindCode: 2, text: '', mediaType, data };
+    throw new TypeError("an input part is { kind: 'text', text } or { kind: 'image', mediaType, data }");
+  });
+}
+
+function copyContextBlocks(blocks) {
+  if (!Array.isArray(blocks)) throw new TypeError('contextBlocks must be an array');
+  return Array.from(blocks, (block) => {
+    const { label, text } = block ?? {};
+    if (typeof label !== 'string' || typeof text !== 'string') throw new TypeError('a context block needs a label and a text');
+    return { label, text };
+  });
 }
 
 function toJson(value, what) {
@@ -668,6 +690,7 @@ class Session {
       return active.reject(new AgentCoreError('session.run_input', outcome.status, outcome.statusName, outcome.diagnostic));
     }
     active.resolve({
+      runId: active.runId,
       text: active.state.finalText,
       stopReason: STOP_REASONS[outcome.stopReasonCode] || String(outcome.stopReasonCode),
       turns: outcome.turns,
@@ -681,6 +704,10 @@ class Session {
       transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, outcome.transcriptErrorCode)
         ? TRANSCRIPT_ERRORS[outcome.transcriptErrorCode]
         : String(outcome.transcriptErrorCode),
+      checkpointOutcome: CHECKPOINT_OUTCOMES[outcome.checkpointOutcomeCode] || String(outcome.checkpointOutcomeCode),
+      compactionRecommended: outcome.compactionRecommended,
+      durableUsageBytes: outcome.durableUsageBytes,
+      requiredCheckpointBytes: outcome.requiredCheckpointBytes,
     });
   }
 
@@ -691,18 +718,27 @@ class Session {
    * send a request again after that. Each retry of an attempt that showed
    * output ends its segment `discarded`, takes back its thinking with a
    * `thinking_discarded` event and is announced by `retry_notice`.
-   * @returns {Promise<{text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
+   * @returns {Promise<{runId: number, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {
-    return this._runInput(prompt, 1, options).result;
+    return this._runInput(prompt, RUN_INPUT_TEXT, options).result;
   }
 
   continueHistory(options = {}) {
-    return this._runInput('', 5, options).result;
+    return this._runInput('', RUN_INPUT_CONTINUE_HISTORY, options).result;
   }
 
-  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate } = {}) {
+  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [] } = {}) {
     const refuse = (error) => ({ run: null, result: Promise.reject(error) });
+    let input;
+    let blocks;
+    try {
+      input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
+      blocks = copyContextBlocks(contextBlocks);
+    } catch (error) {
+      return refuse(error);
+    }
+    if (Array.isArray(input)) kindCode = RUN_INPUT_MULTIMODAL;
     if (this._idleCallbackError) {
       const error = this._idleCallbackError; this._idleCallbackError = null;
       return refuse(error);
@@ -738,13 +774,12 @@ class Session {
       if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
       run = record;
       this._active = record;
-      const text = String(prompt);
-      queueMicrotask(() => this._startRun(record, [text, turns, budget, kindCode, json, token, requestGate ? 1 : 0]));
+      queueMicrotask(() => this._startRun(record, [input, turns, budget, kindCode, json, token, requestGate ? 1 : 0], blocks));
     });
     return { run, result };
   }
 
-  _startRun(record, args) {
+  _startRun(record, args, blocks) {
     const token = args[5];
     if (record.abortRequested || !this._handle) {
       if (token) this._constraintCallbacks.delete(token);
@@ -755,13 +790,14 @@ class Session {
       }
       this._done({
         status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, turns: 0, toolCalls: 0, inputAccepted: 0,
-        inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, diagnostic: '',
+        inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, checkpointOutcomeCode: 0,
+        compactionRecommended: false, durableUsageBytes: 0, requiredCheckpointBytes: 0, diagnostic: '',
       });
       return;
     }
     record.started = true;
     try {
-      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0);
+      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0, blocks);
     } catch (error) {
       if (token) this._constraintCallbacks.delete(token);
       this._active = null;
@@ -779,7 +815,7 @@ class Session {
       queue.push(event);
       if (wake) { wake(); wake = null; }
     };
-    const started = this._runInput(prompt, 1, { ...options, onEvent: push });
+    const started = this._runInput(prompt, RUN_INPUT_TEXT, { ...options, onEvent: push });
     const result = started.result.then(
       (value) => { finished = true; if (wake) wake(); return value; },
       (error) => { finished = true; failure = error; if (wake) wake(); throw error; },
@@ -856,12 +892,7 @@ class Session {
   }
 
   appendInput(input) {
-    const value = typeof input === 'string' ? input : input.map((part) => {
-      if (part.kind === 'text') return { kindCode: 1, text: part.text, mediaType: '', data: '' };
-      if (part.kind === 'image') return { kindCode: 2, text: '', mediaType: part.mediaType, data: part.data };
-      throw new TypeError('input part kind must be text or image');
-    });
-    this._native.sessionAppendInput(this._handle, value);
+    this._native.sessionAppendInput(this._handle, typeof input === 'string' ? input : inputParts(input));
   }
 
   stopBackgroundWork() {
