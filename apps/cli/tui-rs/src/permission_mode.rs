@@ -1,6 +1,8 @@
 use crate::composer::complete::Args;
+use crate::composer::complete::Desc;
 use crate::composer::complete::SlashCmd;
 use crate::composer::complete::fold;
+use crate::l10n;
 use crate::l10n::english;
 
 pub struct Mode {
@@ -14,6 +16,17 @@ impl Mode {
     pub const fn title(&self) -> &'static str {
         self.row.name.split_at(ROW_PREFIX.len()).1
     }
+
+    pub fn shown_title(&self) -> &'static str {
+        match self.canonical {
+            "default" => l10n::mode_default_title(),
+            "acceptEdits" => l10n::mode_accept_edits_title(),
+            "bypassPermissions" => l10n::mode_full_access_title(),
+            "auto" => l10n::mode_auto_title(),
+            "dontAsk" => l10n::mode_allow_rules_only_title(),
+            _ => self.title(),
+        }
+    }
 }
 
 const ROW_PREFIX: &str = "/mode ";
@@ -21,7 +34,7 @@ const ROW_PREFIX: &str = "/mode ";
 const fn row(name: &'static str, desc: &'static str) -> SlashCmd {
     SlashCmd {
         name,
-        desc,
+        desc: Desc::Key(desc),
         hint: "",
         args: Args::None,
         hidden: false,
@@ -94,6 +107,13 @@ pub fn find(mode: &str) -> Option<&'static Mode> {
 pub fn title(mode: &str) -> &str {
     match find(mode) {
         Some(found) => found.title(),
+        None => mode,
+    }
+}
+
+pub fn shown_title(mode: &str) -> &str {
+    match find(mode) {
+        Some(found) => found.shown_title(),
         None => mode,
     }
 }

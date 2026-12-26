@@ -236,3 +236,82 @@ fn the_model_reads_the_same_bytes_in_every_language() {
         return;
     }
 }
+
+#[test]
+fn switching_language_mid_run_sends_the_same_bytes() {
+    let fixed = Fixed::new();
+    for attempt in 0..2 {
+        let started = quarter_hour();
+        let baseline = converse(&fixed, "en");
+
+        let (state, dir) = fixed.fresh();
+        let work = fixed.path.join("work");
+        let provider = MockProvider::start(script(&work));
+        let mut s = Session::start_in(
+            Spawn {
+                program: BIN,
+                args: [
+                    "--provider",
+                    "anthropic",
+                    "--base-url",
+                    &provider.url,
+                    "--model",
+                    "mock-model",
+                    "--api-key",
+                    "test-key",
+                    "--state-dir",
+                    &state.display().to_string(),
+                    "--no-kitty",
+                    "--permission",
+                    "default",
+                ]
+                .map(str::to_string)
+                .to_vec(),
+                cols: 100,
+                rows: 30,
+                answers: Default::default(),
+                env: [(MARKS_ENV, "1"), ("METACODES_LANG", "en")]
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .into_iter()
+                    .chain(kernel_support::bundle_tools_env())
+                    .collect(),
+            },
+            dir,
+            &work,
+        );
+        s.wait_for("first frame", |s| s.status().contains("input"));
+        say(&mut s, "start");
+        s.wait_for("permission box", |s| s.status().contains("dialog"));
+        s.wait_to_show("english title", true, |s| has(s, "Permission required"));
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        s.send(b"y");
+        s.wait_for("the first turn", |s| has(s, "first turn finished"));
+        s.wait_for("the run ended", |s| s.status().contains("input"));
+
+        say(&mut s, "/language zh");
+        s.wait_to_show("switched to Chinese", true, |s| {
+            has(s, "中文") || s.footer().contains("快捷键")
+        });
+
+        say(&mut s, "again");
+        s.wait_for("the second turn", |s| has(s, "second turn finished"));
+        s.wait_for("the run ended", |s| s.status().contains("input"));
+        s.send(CTRL_C);
+        s.wait_for("exit hint", |s| s.footer().contains("Ctrl-C"));
+        s.send(CTRL_C);
+        assert_eq!(s.wait_exit(), 0);
+        let saved = saved_with_chinese(&state);
+        if quarter_hour() != started && attempt == 0 {
+            continue;
+        }
+        let bodies = provider.raw_bodies();
+        assert_eq!(bodies.len(), 6);
+        assert_eq!(
+            difference(&baseline.0, &bodies),
+            None,
+            "English vs mid-run switch to Chinese"
+        );
+        assert_eq!(saved, Vec::<String>::new());
+        return;
+    }
+}

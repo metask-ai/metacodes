@@ -23,9 +23,9 @@ pub fn lines(
     p.blank();
     match help.tab {
         Tab::General => {
-            p.paragraph(Style::default(), INTRO);
+            p.paragraph(Style::default(), crate::l10n::help_intro());
             p.blank();
-            p.title("Shortcuts");
+            p.title(crate::l10n::help_shortcuts());
             let grid_cols = (p.cols.saturating_sub(1)).min(u16::MAX as usize) as u16;
             for line in super::shortcut_lines(newline, grid_cols) {
                 if line.is_empty() {
@@ -34,18 +34,28 @@ pub fn lines(
                 p.text(line.trim_start_matches(' '));
             }
         }
-        Tab::Commands => list(&mut p, help, rows as usize, "Browse default commands"),
+        Tab::Commands => list(
+            &mut p,
+            help,
+            rows as usize,
+            crate::l10n::help_browse_commands(),
+        ),
     }
     p.blank();
-    p.footer(FOOTER);
+    p.footer(crate::l10n::help_footer());
     p.lines
 }
 
 fn tabs(p: &mut Pane, active: Tab) {
-    let names = [(Tab::General, "General"), (Tab::Commands, "Commands")];
+    let names = [
+        (Tab::General, crate::l10n::help_tab_general()),
+        (Tab::Commands, crate::l10n::help_tab_commands()),
+    ];
     let on = Style::default().add_modifier(Modifier::REVERSED);
-    let mut parts: Vec<(Style, &str)> =
-        vec![(Style::default().add_modifier(Modifier::BOLD), "Help")];
+    let mut parts: Vec<(Style, &str)> = vec![(
+        Style::default().add_modifier(Modifier::BOLD),
+        crate::l10n::help_title(),
+    )];
     for (tab, name) in names {
         parts.push((Style::default(), "  "));
         parts.push((if tab == active { on } else { theme::dim() }, name));
@@ -73,6 +83,6 @@ fn list(p: &mut Pane, help: &HelpDialog, rows: usize, heading: &str) {
         };
         let sep = if cmd.hint.is_empty() { "" } else { " " };
         p.text(&format!("{marker}{}{sep}{}", cmd.name, cmd.hint));
-        p.dim(&format!("    {}", crate::l10n::here(cmd.desc)));
+        p.dim(&format!("    {}", cmd.desc.shown()));
     }
 }

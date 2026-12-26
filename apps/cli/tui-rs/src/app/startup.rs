@@ -15,6 +15,14 @@ use crate::view::theme;
 
 pub const NOT_SET_LINE: &str = "not set — /login, or configure .env";
 pub const MODEL_UNCHOSEN_LINE: &str = "not set — /model chooses one";
+
+pub fn shown_not_set_line() -> &'static str {
+    crate::l10n::startup_not_set()
+}
+
+pub fn shown_model_unchosen_line() -> &'static str {
+    crate::l10n::startup_model_unchosen()
+}
 pub const GUIDE_URL: &str = "https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
 pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";

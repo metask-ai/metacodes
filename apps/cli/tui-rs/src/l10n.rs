@@ -49,6 +49,20 @@ impl Lang {
         }
     }
 
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::ZhCn => "zh-CN",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::ZhCn => "中文",
+        }
+    }
+
     fn texts(self) -> &'static Texts {
         match self {
             Lang::En => &EN,

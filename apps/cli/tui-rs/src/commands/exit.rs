@@ -11,6 +11,6 @@ pub const COMMAND: Command = Command {
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
-    state.push_result("Goodbye!");
+    state.push_result(crate::l10n::cmd_exit_goodbye());
     vec![Effect::Quit]
 }

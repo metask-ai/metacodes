@@ -385,28 +385,21 @@ pub fn approx_tokens(tokens: u64) -> String {
 
 pub fn compact_report(r: &CompactReport) -> String {
     match r.outcome {
-        CompactOutcome::Compacted => format!(
-            "Compacted the conversation: {} → {} context tokens.",
-            r.before_tokens, r.after_tokens
-        ),
-        CompactOutcome::NoChange if r.messages == 0 => "Nothing to compact: 0 messages.".into(),
-        CompactOutcome::NoChange if r.before_tokens > r.threshold => format!(
-            "Nothing to compact: {} messages, too few to compact.",
-            r.messages
-        ),
-        CompactOutcome::NoChange => format!(
-            "Nothing to compact: {} messages use about {} of {} tokens, and /compact acts past {}. Nearer the limit, metacodes compacts on its own and keeps a summary.",
-            r.messages,
-            approx_tokens(r.before_tokens),
-            approx_tokens(r.window_tokens),
-            approx_tokens(r.threshold)
-        ),
-        CompactOutcome::Degraded => {
-            "Compaction fell back to dropping older messages; the summary could not be made.".into()
+        CompactOutcome::Compacted => {
+            crate::l10n::compact_compacted(&r.before_tokens, &r.after_tokens)
         }
-        CompactOutcome::Aborted if r.reason.is_empty() => {
-            "Compaction cancelled; history was not changed.".into()
+        CompactOutcome::NoChange if r.messages == 0 => crate::l10n::compact_none_messages().into(),
+        CompactOutcome::NoChange if r.before_tokens > r.threshold => {
+            crate::l10n::compact_none_too_few(&r.messages)
         }
+        CompactOutcome::NoChange => crate::l10n::compact_none_threshold(
+            &r.messages,
+            &approx_tokens(r.before_tokens),
+            &approx_tokens(r.window_tokens),
+            &approx_tokens(r.threshold),
+        ),
+        CompactOutcome::Degraded => crate::l10n::compact_degraded().into(),
+        CompactOutcome::Aborted if r.reason.is_empty() => crate::l10n::compact_cancelled().into(),
         CompactOutcome::Aborted => compact_failure(&r.reason),
     }
 }
@@ -416,15 +409,12 @@ fn compact_failure(reason: &str) -> String {
     let reason = reason
         .strip_suffix("; the Conversation is unchanged")
         .unwrap_or(reason);
-    let retry = if reason.contains("checkpoint budget") {
-        ""
+    let inert = super::lines::inert(reason);
+    if reason.contains("checkpoint budget") {
+        crate::l10n::compact_failed(&inert)
     } else {
-        " Run /compact to try again."
-    };
-    format!(
-        "Compaction failed: {}; history was not changed.{retry}",
-        super::lines::inert(reason)
-    )
+        crate::l10n::compact_failed_retry(&inert)
+    }
 }
 
 fn result(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
@@ -487,7 +477,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             Err(err) => result(
                 state,
                 CellKind::ResultDanger,
-                &format!("/compact failed: {err}"),
+                &crate::l10n::compact_rpc_failed(&err),
             ),
         },
         Ask::SessionsQuery(q) => match outcome {
@@ -540,14 +530,14 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                     .unwrap_or_else(|| state.info.permission_mode.clone()),
                 _ => state.info.permission_mode.clone(),
             };
-            let text = format!("permission mode: {}", crate::permission_mode::title(&mode));
+            let text = crate::l10n::mode_current(&crate::permission_mode::shown_title(&mode));
             result(state, CellKind::CommandResult, &text)
         }
         Ask::Mode(Some(mode)) => match outcome {
             Ok(_) => {
                 state.info.permission_mode = super::reports::internal_mode(&mode).to_string();
                 state.pending_mode = None;
-                let text = format!("permission mode → {}", crate::permission_mode::title(&mode));
+                let text = crate::l10n::mode_changed(&crate::permission_mode::shown_title(&mode));
                 result(state, CellKind::CommandResult, &text)
             }
             Err(err) => result(state, CellKind::ResultDanger, &err),

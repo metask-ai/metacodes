@@ -853,7 +853,7 @@ fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions_shift_tab_thre
             "/mode allow rules only",
         ]
     );
-    assert!(menu.iter().all(|c| !c.desc.is_empty()));
+    assert!(menu.iter().all(|c| !c.desc.english().is_empty()));
 }
 
 #[test]
@@ -1058,7 +1058,7 @@ fn every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot() {
             panic!("{} is listed but not registered", cmd.name);
         };
         let mut probes = std::collections::BTreeSet::from([String::new()]);
-        probes.extend(words(cmd.desc));
+        probes.extend(words(cmd.desc.english()));
         probes.extend(words(cmd.hint));
         probes.extend(words(registered.description));
         for args in ["", "zz-unknown"] {

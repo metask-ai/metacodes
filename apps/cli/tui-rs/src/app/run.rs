@@ -1018,7 +1018,8 @@ pub fn resume_hint_for(
         ("", "")
     };
     let mut out = format!(
-        "\n{on}Resume this session with:{off}\n{on}{}{off}\n",
+        "\n{on}{}{off}\n{on}{}{off}\n",
+        crate::l10n::exit_resume_with(),
         resume.command
     );
     if resume.fallback {

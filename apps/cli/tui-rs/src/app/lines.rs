@@ -224,7 +224,7 @@ fn command_list<'a>(
         out.push_str(&format!(
             "  {h}{}{}\n",
             " ".repeat(width + 2 - h.width()),
-            c.desc
+            c.desc.english()
         ));
     }
     out.push('\n');

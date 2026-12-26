@@ -960,7 +960,7 @@ pub const FORGET_PARENT: &str = "/logout";
 fn row(name: String, desc: String, arg_of: &'static str) -> crate::composer::complete::SlashCmd {
     crate::composer::complete::SlashCmd {
         name: intern(name),
-        desc: intern(desc),
+        desc: crate::composer::complete::Desc::Raw(intern(desc)),
         hint: "",
         args: crate::composer::complete::Args::None,
         hidden: false,

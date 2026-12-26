@@ -908,34 +908,40 @@ pub fn short_tokens(tokens: u64) -> String {
     super::calls::approx_tokens(tokens)
 }
 
+fn credential_shown(label: &str) -> &str {
+    match label {
+        "from .env" => crate::l10n::cred_dotenv(),
+        "from shell" => crate::l10n::cred_shell(),
+        "saved key" => crate::l10n::cred_saved_key(),
+        "signed in" => crate::l10n::cred_signed_in(),
+        "unknown" => crate::l10n::cred_unknown(),
+        other => other,
+    }
+}
+
 fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value) {
-    out.plain(&format!("  Model:       {model}"));
+    out.plain(&crate::l10n::status_model(&model));
     if let Some(preset) = &state.info.preset {
-        out.plain(&format!("  Preset:      {preset}"));
+        out.plain(&crate::l10n::status_preset(&preset));
     }
     if let Some(offer) = state.current_offer.as_ref() {
-        out.plain(&format!(
-            "  Provider:    {}",
-            state.route_provider.as_deref().unwrap_or(&offer.provider)
+        out.plain(&crate::l10n::status_provider(
+            &state.route_provider.as_deref().unwrap_or(&offer.provider),
         ));
-        out.plain(&format!(
-            "  Route:       {} · {}",
-            offer.channel, offer.protocol
-        ));
+        out.plain(&crate::l10n::status_route(&offer.channel, &offer.protocol));
         if let Some(endpoint) = &state.route_endpoint {
-            out.plain(&format!("  Endpoint:    {endpoint}"));
+            out.plain(&crate::l10n::status_endpoint(&endpoint));
         }
     }
-    out.plain(&format!(
-        "  Credential:  {}",
-        state.credential_label.as_deref().unwrap_or("unknown")
-    ));
+    out.plain(&crate::l10n::status_credential(&credential_shown(
+        state.credential_label.as_deref().unwrap_or("unknown"),
+    )));
     if let Some(effort) = state
         .effort
         .as_deref()
         .filter(|e| super::metask::effort_active(e))
     {
-        out.plain(&format!("  Reasoning:   {}", effort_label(state, effort)));
+        out.plain(&crate::l10n::status_reasoning(&effort_label(state, effort)));
     }
     if let Some(offered) = state.current_offer.as_ref().and_then(|o| o.context_window) {
         let reading = &describe["context"];
@@ -946,11 +952,10 @@ fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value
             (Some(used), Some(window)) => (used, window),
             _ => (state.context_tokens, offered),
         };
-        out.plain(&format!(
-            "  Context:     about {} of {} tokens ({}%)",
-            short_tokens(used),
-            short_tokens(window),
-            (used * 100).checked_div(window).unwrap_or(0).min(100)
+        out.plain(&crate::l10n::status_context(
+            &short_tokens(used),
+            &short_tokens(window),
+            &(used * 100).checked_div(window).unwrap_or(0).min(100),
         ));
     }
 }
@@ -974,7 +979,7 @@ pub fn status_report(state: &UiState, describe: &str) -> Styled {
 }
 
 pub fn status_while_replying(state: &UiState) -> Styled {
-    status_lines(state, &Value::Null, MCP_COUNT_WHILE_REPLYING)
+    status_lines(state, &Value::Null, crate::l10n::status_mcp_replying())
 }
 
 fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
@@ -987,14 +992,14 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
             m.to_string()
         }
     };
-    out.plain("Status");
+    out.plain(crate::l10n::status_title());
     if state.info.unbound.is_some() {
         let line = if state.info.model_choice_pending {
-            super::startup::MODEL_UNCHOSEN_LINE
+            super::startup::shown_model_unchosen_line()
         } else {
-            super::startup::NOT_SET_LINE
+            super::startup::shown_not_set_line()
         };
-        out.plain(&format!("  Model:       {line}"));
+        out.plain(&crate::l10n::status_model(&line));
     } else {
         route_status(&mut out, state, &model, value);
     }
@@ -1006,9 +1011,8 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
             m.to_string()
         }
     };
-    out.plain(&format!(
-        "  Permissions: {}",
-        crate::permission_mode::title(&mode)
+    out.plain(&crate::l10n::status_permissions(
+        &crate::permission_mode::shown_title(&mode),
     ));
     if state
         .info
@@ -1016,27 +1020,21 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
         .iter()
         .any(|notice| notice == super::startup::SANDBOX_UNUSED)
     {
-        out.plain("  Sandbox:     on in your settings, not used here; only metacodes -p uses it, on macOS and Linux");
+        out.plain(crate::l10n::status_sandbox_unused());
     }
-    out.plain(&format!(
-        "  Skills:      {}",
-        state.skill_count.unwrap_or(0)
-    ));
-    out.plain(&format!("  MCP servers: {mcp}"));
+    out.plain(&crate::l10n::status_skills(&state.skill_count.unwrap_or(0)));
+    out.plain(&crate::l10n::status_mcp_servers(&mcp));
     match &state.state_root {
         Some(root) => {
             let path = root.join("config.json");
-            out.plain(&format!(
-                "  Config file: {}{}",
-                path.display(),
-                if path.exists() {
-                    ""
-                } else {
-                    " (not created yet)"
-                }
-            ));
+            let note = if path.exists() {
+                ""
+            } else {
+                crate::l10n::status_config_missing()
+            };
+            out.plain(&crate::l10n::status_config_file(&path.display(), &note));
         }
-        None => out.plain("  Config file: none, HOME is not set"),
+        None => out.plain(crate::l10n::status_config_no_home()),
     }
     out
 }

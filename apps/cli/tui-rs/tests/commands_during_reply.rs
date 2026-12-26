@@ -138,6 +138,7 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ("help", &[("", Now)]),
         ("hooks", &[("", Now)]),
         ("init", &[("", AfterReply)]),
+        ("language", &[("", Now), ("zh", Now), ("en", Now)]),
         ("login", &[("", AfterReply), ("openrouter", AfterReply)]),
         ("logout", &[("", AfterReply)]),
         (
