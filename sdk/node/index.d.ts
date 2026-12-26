@@ -241,7 +241,18 @@ export class Session {
 }
 
 export class Runtime {
-  constructor(options?: { tools?: string[]; hostTools?: Tool<any>[]; library?: string; preview?: boolean; sessionsDir?: string });
+  constructor(options?: {
+    tools?: string[];
+    hostTools?: Tool<any>[];
+    library?: string;
+    preview?: boolean;
+    stateDir?: string;
+    sessionsDir?: string;
+    logLevel?: 'debug' | 'info' | 'warn' | 'error';
+    logModules?: string;
+    logFile?: string;
+    logStderr?: boolean;
+  });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;

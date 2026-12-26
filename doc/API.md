@@ -103,6 +103,10 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 | Web/daemon HTTP surface | `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
 
+Node's `new Runtime()` takes the process-wide `RuntimeSettingsV1` fields
+`stateDir`, `sessionsDir`, `logLevel`, `logModules`, `logFile` and `logStderr`;
+the first Runtime that gives any of them decides them for the process.
+
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.

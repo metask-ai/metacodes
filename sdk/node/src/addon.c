@@ -577,7 +577,41 @@ static runtime_t *get_runtime(napi_env env, napi_value value) {
     return runtime;
 }
 
-/* runtimeCreate(tools: string[], hostTools: {name, description, schema}[], dispatch, preview, sessionsDir?) */
+typedef struct {
+    metask_agentcore_runtime_settings_v1 value;
+    owned_t state_dir;
+    owned_t sessions_dir;
+    owned_t log_modules;
+    owned_t log_file;
+} runtime_settings_t;
+
+static void free_runtime_settings(runtime_settings_t *settings) {
+    free(settings->state_dir.ptr);
+    free(settings->sessions_dir.ptr);
+    free(settings->log_modules.ptr);
+    free(settings->log_file.ptr);
+    memset(settings, 0, sizeof(*settings));
+}
+
+static int get_runtime_settings(napi_env env, napi_value object, runtime_settings_t *out) {
+    if (!get_property_string(env, object, "stateDir", &out->state_dir) ||
+        !get_property_string(env, object, "sessionsDir", &out->sessions_dir) ||
+        !get_property_string(env, object, "logModules", &out->log_modules) ||
+        !get_property_string(env, object, "logFile", &out->log_file) ||
+        !get_property_u32(env, object, "logLevelCode", &out->value.log_level_code) ||
+        !get_property_u32(env, object, "logStderrCode", &out->value.log_stderr_code)) {
+        free_runtime_settings(out);
+        return 0;
+    }
+    out->value.struct_size = (uint32_t)sizeof(out->value);
+    out->value.state_dir = view_of(&out->state_dir);
+    out->value.sessions_dir = view_of(&out->sessions_dir);
+    out->value.log_modules = view_of(&out->log_modules);
+    out->value.log_file = view_of(&out->log_file);
+    return 1;
+}
+
+/* runtimeCreate(tools: string[], hostTools: {name, description, schema}[], dispatch, preview, settings: object | null) */
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
     size_t argc = 5;
     napi_value argv[5];
@@ -587,16 +621,14 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         napi_throw_type_error(env, NULL, "preview must be a boolean");
         return NULL;
     }
-    owned_t sessions_dir = {0};
+    runtime_settings_t settings = {0};
     if (argc >= 5) {
-        napi_valuetype sessions_type;
-        if (napi_typeof(env, argv[4], &sessions_type) != napi_ok) return NULL;
-        if (sessions_type != napi_undefined && sessions_type != napi_null) {
-            if (!get_string(env, argv[4], &sessions_dir)) return NULL;
-        }
+        napi_valuetype settings_type;
+        if (napi_typeof(env, argv[4], &settings_type) != napi_ok) return NULL;
+        if (settings_type == napi_object && !get_runtime_settings(env, argv[4], &settings)) return NULL;
     }
     if (g_api == NULL) {
-        free(sessions_dir.ptr);
+        free_runtime_settings(&settings);
         napi_throw_error(env, "INVALID_STATE", "load() the AgentCore library first");
         return NULL;
     }
@@ -605,7 +637,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     napi_set_named_property(env, holder, "tools", argv[0]);
     string_list_t builtin;
     if (!get_string_list(env, holder, "tools", &builtin)) {
-        free(sessions_dir.ptr);
+        free_runtime_settings(&settings);
         return NULL;
     }
 
@@ -615,7 +647,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     metask_agentcore_host_tool_v1 *host_tools = NULL;
     if (runtime != NULL) mutex_init(&runtime->host_mutex);
     if (runtime == NULL) {
-        free(sessions_dir.ptr);
+        free_runtime_settings(&settings);
         free_list(&builtin);
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
@@ -665,17 +697,10 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.host_tools = host_tools;
     config.host_tool_count = host_count;
     config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
-    metask_agentcore_runtime_settings_v1 settings;
-    if (sessions_dir.len > 0) {
-        memset(&settings, 0, sizeof(settings));
-        settings.struct_size = (uint32_t)sizeof(settings);
-        settings.sessions_dir = view_of(&sessions_dir);
-        config.settings = &settings;
-    }
+    if (settings.value.struct_size != 0) config.settings = &settings.value;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
-    free(sessions_dir.ptr);
-    sessions_dir.ptr = NULL;
+    free_runtime_settings(&settings);
     free_list(&builtin);
     free(host_tools);
     host_tools = NULL;
@@ -691,7 +716,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     return external;
 
 fail:
-    free(sessions_dir.ptr);
+    free_runtime_settings(&settings);
     free_list(&builtin);
 fail_after_list:
     free(host_tools);

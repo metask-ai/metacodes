@@ -1890,6 +1890,62 @@ test('sessionsDir option overrides METACODES_SESSIONS_DIR and persists transcrip
   assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false);
 });
 
+function runtimeChild(t, script) {
+  const home = workspace(t);
+  const inherited = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !/^(METACODES_(HOME|SESSIONS_DIR|LOG|LOG_FILE)|METASK_HOME|HOMEDRIVE|HOMEPATH)$/i.test(name)));
+  const result = spawnSync(process.execPath, ['-e', `const assert = require('node:assert/strict');
+const { Runtime } = require(process.env.TEST_SDK);
+${script}`], {
+    env: {
+      ...inherited, HOME: home, USERPROFILE: home, TEST_SDK: path.resolve(__dirname, '..'),
+      METACODES_AGENTCORE_LIB: path.resolve(metacodes.candidateLibraryPaths().find((candidate) => fs.existsSync(candidate))),
+    },
+    cwd: home, encoding: 'utf8', timeout: TIMEOUT,
+  });
+  assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  return { home, stderr: result.stderr };
+}
+
+test('stateDir and the log settings of the first Runtime hold for the process', { skip, timeout: TIMEOUT }, (t) => {
+  const { home, stderr } = runtimeChild(t, `
+    const settings = { stateDir: 'state', logLevel: 'info', logFile: 'agent.log', logStderr: false };
+    new Runtime({ tools: [], ...settings }).close();
+    new Runtime({ tools: [], ...settings }).close();
+    new Runtime({ tools: [] }).close();
+    for (const change of [{ stateDir: 'other' }, { logLevel: 'debug' }, { logFile: 'other.log' }, { logStderr: true }]) {
+      assert.throws(() => new Runtime({ tools: [], ...settings, ...change }), (error) => error.code === 'INVALID_ARGUMENT');
+    }
+    assert.throws(() => new Runtime({ tools: [], logStderr: true }), (error) => error.code === 'INVALID_ARGUMENT');`);
+  assert.equal(stderr, '');
+  assert.match(fs.readFileSync(path.join(home, 'agent.log'), 'utf8'), /runtime settings applied/);
+  assert.ok(fs.readdirSync(path.join(home, 'state')).length > 0);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => /other|metacodes|metask/.test(name)), []);
+});
+
+test('logModules overrides logLevel for one module and stderr stays the default', { skip, timeout: TIMEOUT }, (t) => {
+  const quiet = runtimeChild(t, "new Runtime({ tools: [], stateDir: 'state', logLevel: 'error' }).close();");
+  assert.doesNotMatch(quiet.stderr, /runtime settings applied/);
+  const loud = runtimeChild(t, "new Runtime({ tools: [], stateDir: 'state', logLevel: 'error', logModules: 'agentcore:info' }).close();");
+  assert.match(loud.stderr, /runtime settings applied/);
+});
+
+test('refused settings change nothing', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    for (const bad of [{ stateDir: 1 }, { logFile: null }, { logModules: [] }, { logStderr: 'no' }]) {
+      assert.throws(() => new Runtime({ tools: [], ...bad }), TypeError);
+    }
+    assert.throws(() => new Runtime({ tools: [], logLevel: 'loud' }), /logLevel must be one of debug, info, warn, error/);
+    for (const refused of [{ logModules: 'agentcore:info' }, { logLevel: 'info', logModules: 'agentcore' }, { stateDir: 'state', logFile: 'missing/agent.log' }]) {
+      assert.throws(() => new Runtime({ tools: [], ...refused }), (error) => error.code === 'INVALID_ARGUMENT');
+    }
+    new Runtime({ tools: [], stateDir: 'state', logLevel: 'error' }).close();`);
+  const { home } = runtimeChild(t, `
+    new Runtime({ tools: [] }).close();
+    assert.throws(() => new Runtime({ tools: [], stateDir: 'state' }), (error) => error.code === 'INVALID_ARGUMENT');`);
+  assert.equal(fs.existsSync(path.join(home, 'state')), false);
+});
+
 test('rev 37 transcript APIs, active session renameSession, autoTitle, and session_title_updated roundtrip', { skip, timeout: TIMEOUT }, (t) => {
   const root = workspace(t);
   const stateDir = path.join(root, 'state');
