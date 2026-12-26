@@ -610,8 +610,10 @@ fn level_4_an_unresolved_default_with_no_selected_model_refreshes_once() {
     .expect("choose");
     assert_eq!(catalog.refreshed, 1, "must not fetch Metask's list twice");
     assert!(
-        chosen.notices.iter().any(|n| n.contains("offer-deadbeef")
-            && n.contains("no answer in time")),
+        chosen
+            .notices
+            .iter()
+            .any(|n| n.contains("offer-deadbeef") && n.contains("no answer in time")),
         "{:?}",
         chosen.notices
     );

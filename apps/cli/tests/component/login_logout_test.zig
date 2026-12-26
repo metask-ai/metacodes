@@ -1525,6 +1525,7 @@ test "/login <provider> leaves a session running elsewhere where it is, though t
 
 const Run = struct {
     exit_code: i32,
+    stdout: []const u8,
     stderr: []const u8,
 };
 
@@ -1795,7 +1796,7 @@ fn runCliWith(case: *Case, cli: []const u8, probes: Probes, env: []const []const
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
     const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
-    return .{ .exit_code = out.exit_code, .stderr = out.stderr };
+    return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
 }
 
 fn cliPath(case: *Case) !?[]const u8 {

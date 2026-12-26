@@ -42,12 +42,14 @@ impl ProviderEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StoredDefault {
-    pub provider: String,
-    pub model: String,
-    pub effort: Option<String>,
-    pub resolved: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredDefault {
+    Resolved {
+        provider: String,
+        model: String,
+        effort: Option<String>,
+    },
+    Unresolved,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,13 +145,19 @@ impl Providers {
                 })
             })
             .collect();
-        let default = v["default"].as_object().and_then(|d| {
-            Some(StoredDefault {
-                provider: d.get("provider")?.as_str()?.to_string(),
-                model: d.get("model")?.as_str()?.to_string(),
-                effort: d.get("effort").and_then(Value::as_str).map(str::to_string),
-                resolved: d.get("resolved").and_then(Value::as_bool).unwrap_or(false),
-            })
+        let default = v["default"].as_object().map(|d| {
+            let resolved = d.get("resolved").and_then(Value::as_bool) == Some(true);
+            match (
+                d.get("provider").and_then(Value::as_str),
+                d.get("model").and_then(Value::as_str),
+            ) {
+                (Some(provider), Some(model)) if resolved => StoredDefault::Resolved {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                    effort: d.get("effort").and_then(Value::as_str).map(str::to_string),
+                },
+                _ => StoredDefault::Unresolved,
+            }
         });
         Providers {
             list,
