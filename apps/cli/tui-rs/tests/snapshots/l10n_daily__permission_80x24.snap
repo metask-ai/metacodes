@@ -2,21 +2,21 @@
 source: tests/l10n_daily.rs
 expression: overlay(&permission)
 ---
-╭─ 需要你授权 ────────────────────────────╮
-│ Bash                                    │
-│ {"command":"line 1                      │
-│ line 2                                  │
-│ line 3                                  │
-│ line 4                                  │
-│ line 5                                  │
-│ line 6                                  │
-│ line 7                                  │
-│ line 8                                  │
-│ line 9                                  │
-│ line 10                                 │
-│ 按 tab 看全部 40 行                     │
-│                                         │
-│ → [y] 允许这一次                        │
-│   [n] 不允许                            │
-│   [d] 不允许，这次会话里都不再允许 Bash │
-╰─────────────────────────────────────────╯
+╭─ 需要你授权 ─────────────────────────────────────────────────────╮
+│ Bash                                                             │
+│ {"command":"echo exporting-monthly-department-summary-report-wit │
+│ h-extra-flags --output=/work/project/reports/summary.csv         │
+│ line 2                                                           │
+│ line 3                                                           │
+│ line 4                                                           │
+│ line 5                                                           │
+│ line 6                                                           │
+│ line 7                                                           │
+│ line 8                                                           │
+│ line 9                                                           │
+│ 按 tab 看全部 13 行                                              │
+│                                                                  │
+│ → [y] 允许这一次                                                 │
+│   [n] 不允许                                                     │
+│   [d] 不允许，这次会话里都不再允许 Bash                          │
+╰──────────────────────────────────────────────────────────────────╯

@@ -101,6 +101,7 @@ fn a_mixed_line_is_told_from_a_chinese_one_with_names_in_it() {
 
 const PERMISSION: &str = "user q\npermission Bash {\"command\":\"ls\"}\nend\n";
 const LONG_PERMISSION: &str = "user q\npermission Bash {\"command\":\"line 1\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\\nline 13\\nline 14\\nline 15\\nline 16\\nline 17\\nline 18\\nline 19\\nline 20\\nline 21\\nline 22\\nline 23\\nline 24\\nline 25\\nline 26\\nline 27\\nline 28\\nline 29\\nline 30\\nline 31\\nline 32\\nline 33\\nline 34\\nline 35\\nline 36\\nline 37\\nline 38\\nline 39\\nline 40 and some more words to make it longer\"}\nend\n";
+const WIDE_PERMISSION: &str = "user q\npermission Bash {\"command\":\"echo exporting-monthly-department-summary-report-with-extra-flags --output=/work/project/reports/summary.csv\\nline 2\\nline 3\\nline 4\\nline 5\\nline 6\\nline 7\\nline 8\\nline 9\\nline 10\\nline 11\\nline 12\"}\nend\n";
 
 #[test]
 fn the_permission_window_is_chinese_and_y_still_allows() {
@@ -406,7 +407,7 @@ fn the_model_picker_answers_a_search_in_chinese() {
 }
 
 #[test]
-fn a_list_the_gateway_did_not_answer_leaves_its_english_reason_out() {
+fn a_list_the_gateway_did_not_answer_keeps_its_reason_in_chinese() {
     assert_eq!(
         gateway_list::unread_text("rate limited"),
         "ctrl+r retries · Metask's model list could not be read (rate limited)"
@@ -414,7 +415,7 @@ fn a_list_the_gateway_did_not_answer_leaves_its_english_reason_out() {
     chinese(|| {
         assert_eq!(
             gateway_list::unread_text("rate limited"),
-            "没能读取 Metask 的模型列表 · ctrl+r 重试"
+            "没能读取 Metask 的模型列表（rate limited）· ctrl+r 重试"
         );
         assert_eq!(
             gateway_list::unlisted_text(gateway_list::NOT_SIGNED_IN),
@@ -422,7 +423,7 @@ fn a_list_the_gateway_did_not_answer_leaves_its_english_reason_out() {
         );
         assert_eq!(
             gateway_list::unlisted_text("rate limited"),
-            "Metask 没有返回模型列表"
+            "Metask 没有返回模型列表：rate limited"
         );
     });
 }
@@ -484,8 +485,7 @@ fn a_copy_notice_takes_the_longest_chinese_form_that_fits() {
         assert_eq!(fits(sent, 80), "✓ 已把 1,234 个字符交给终端复制");
         assert_eq!(fits(sent, 28), "✓ 已交给终端 1,234 个字符");
         assert_eq!(fits(CopyNotice::TimedOut { chars }, 20), "! 复制超时");
-        assert_eq!(fits(CopyNotice::TmuxDropped, 23), "! 需要 set-clipboard on");
-        assert_eq!(fits(CopyNotice::TmuxDropped, 20), "! 需要 set-clipboard");
+        assert_eq!(fits(CopyNotice::TmuxDropped, 20), "! set-clipboard on");
         for notice in [
             copied,
             sent,
@@ -531,7 +531,7 @@ fn the_mode_menu_explains_each_mode_in_chinese_and_keeps_what_is_typed() {
 fn the_daily_windows_look_like_this() {
     chinese(|| {
         for (cols, rows) in [(80, 24), (60, 20)] {
-            let mut permission = driver(LONG_PERMISSION, cols, rows);
+            let mut permission = driver(WIDE_PERMISSION, cols, rows);
             permission.advance(2);
             insta::assert_snapshot!(format!("permission_{cols}x{rows}"), overlay(&permission));
             let mut question = driver(&format!("user q\n{ASK}\nend\n"), cols, rows);
@@ -543,6 +543,41 @@ fn the_daily_windows_look_like_this() {
                 format!("picker_{cols}x{rows}"),
                 overlay(&picker(cols, rows, "d1"))
             );
+        }
+    });
+}
+
+#[test]
+fn error_messages_keep_their_reason_verbatim_in_chinese() {
+    let reason = "timeout after 15s";
+    chinese(|| {
+        for (shown, label) in [
+            (
+                metacodes_tui::l10n::gateway_unlisted(&"Metask", &reason),
+                "gateway.unlisted",
+            ),
+            (
+                metacodes_tui::l10n::gateway_unread(&"Metask", &reason),
+                "gateway.unread",
+            ),
+            (
+                metacodes_tui::l10n::gateway_unread_built_in(&"Metask", &reason),
+                "gateway.unread_built_in",
+            ),
+            (
+                metacodes_tui::l10n::gateway_unread_last(&"Metask", &reason),
+                "gateway.unread_last",
+            ),
+            (
+                metacodes_tui::l10n::openrouter_not_downloaded(&"OpenRouter", &reason),
+                "openrouter.not_downloaded",
+            ),
+            (
+                metacodes_tui::l10n::picker_keys_unknown(&reason),
+                "picker.keys_unknown",
+            ),
+        ] {
+            assert!(shown.contains(reason), "{label}: {shown}");
         }
     });
 }

@@ -23,14 +23,7 @@ LITERALS = {
     "view/model_picker.rs": 2,
     "view/panel.rs": 0,
 }
-UNSAID = {
-    "gateway.unlisted": {"reason"},
-    "gateway.unread": {"reason"},
-    "gateway.unread_built_in": {"reason"},
-    "gateway.unread_last": {"reason"},
-    "openrouter.not_downloaded": {"reason"},
-    "picker.keys_unknown": {"reason"},
-}
+UNSAID = {}
 MODEL_OR_LOG = ("kernel/", "commands/macros.rs", "term/console_log.rs")
 
 CJK = "\u3400-\u9fff"
