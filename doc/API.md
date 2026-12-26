@@ -1350,7 +1350,9 @@ removable by running uninstall again), and 2 means a usage error.
   one answer per non-empty line, in order: an
   answer that starts with `y` or `a` (either case) allows once and any other
   denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
-  (or `denied`) to stderr; a question takes an option number, comma-separated
+  (or `denied`) to stderr, followed by the reason in parentheses for a
+  request that writes a stored password to a file or exports a keychain
+  (`credential_to_file`); a question takes an option number, comma-separated
   numbers for one that allows several, or the line as its answer. Once the
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the

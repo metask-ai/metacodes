@@ -182,6 +182,7 @@ pub(crate) struct PasteBurst {
     held_enter: Option<Instant>,
     newline_confirmed: bool,
     pasted_newlines_until: Option<Instant>,
+    escape_at: Option<Instant>,
 }
 
 pub(crate) enum EnterDecision {
@@ -256,6 +257,11 @@ impl PasteBurst {
             self.active = true;
             // take() to clear pending; we already captured the held char above
             let _ = self.pending_first_char.take();
+            if self.escape_at.take().is_some_and(|at| {
+                held_at.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL
+            }) {
+                self.buffer.push('\x1b');
+            }
             self.buffer.push(held);
             self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
             return CharDecision::BeginBufferFromPending;
@@ -444,6 +450,30 @@ impl PasteBurst {
         }
         self.active = true;
         self.burst_window_until = Some(now + PASTE_ENTER_SUPPRESS_WINDOW);
+    }
+
+    pub fn note_escape(&mut self, now: Instant) {
+        self.escape_at = Some(now);
+    }
+
+    pub fn in_char_stream(&self, now: Instant) -> bool {
+        self.last_plain_char_time
+            .is_some_and(|at| now.saturating_duration_since(at) <= PASTE_BURST_CHAR_INTERVAL)
+    }
+
+    pub fn begin_buffer_for_escape(
+        &mut self,
+        now: Instant,
+        before: &str,
+        retro_chars: usize,
+    ) -> RetroGrab {
+        let start_byte = retro_start_index(before, retro_chars);
+        let grabbed = before[start_byte..].to_string();
+        self.begin_with_retro_grabbed(grabbed.clone(), now);
+        RetroGrab {
+            start_byte,
+            grabbed,
+        }
     }
 
     pub fn take_pending_first_char(&mut self) -> Option<char> {

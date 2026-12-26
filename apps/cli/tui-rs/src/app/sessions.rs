@@ -1015,7 +1015,7 @@ pub fn parse(json: &str) -> Result<Vec<SessionEntry>, String> {
 }
 
 fn say(state: &mut UiState, text: &str) -> Vec<Effect> {
-    state.push_result(text);
+    state.transcript.push(CellKind::ResultDanger, text);
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]
 }
