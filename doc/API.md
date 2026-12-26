@@ -107,6 +107,11 @@ Node's `new Runtime()` takes the process-wide `RuntimeSettingsV1` fields
 `stateDir`, `sessionsDir`, `logLevel`, `logModules`, `logFile` and `logStderr`;
 the first Runtime that gives any of them decides them for the process.
 
+Node's `runtime.session()` takes `savedSessionId`
+(`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
+with it, and `runtime.readMessages()` reads one
+(`transcript->read_messages`).
+
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
 underscore and hyphenated spellings, historical aliases and `full_access`.

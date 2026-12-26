@@ -458,6 +458,10 @@ class Runtime {
     return JSON.parse(this._native.runtimeTranscriptListSessions(this._handle, toJson(request, 'listSessions request')));
   }
 
+  readMessages(request) {
+    return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
+  }
+
   resolveSessionId(request) {
     return JSON.parse(this._native.runtimeTranscriptResolveSessionId(this._handle, toJson(request, 'resolveSessionId request')));
   }
@@ -500,8 +504,9 @@ class Session {
       workspace = '.',
       workspaceHome = '',
       newSessionId = '',
+      savedSessionId,
       initialGoalJson = '',
-      persistTranscript = false,
+      persistTranscript = savedSessionId !== undefined,
       autoTitle = undefined,
       syncGate = false,
       diagnosticEvents = false,
@@ -524,6 +529,11 @@ class Session {
     const backend = webSearchBackend(webSearch);
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
+    }
+    if (savedSessionId !== undefined) {
+      if (typeof savedSessionId !== 'string' || savedSessionId === '') throw new TypeError('savedSessionId must be a non-empty string');
+      if (newSessionId) throw new TypeError('savedSessionId and newSessionId cannot be used together');
+      if (!persistTranscript) throw new TypeError('savedSessionId needs persistTranscript');
     }
     if (autoTitle !== undefined && autoTitle !== null && typeof autoTitle !== 'boolean') {
       throw new TypeError('autoTitle must be a boolean');
@@ -588,6 +598,7 @@ class Session {
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
+        savedSessionId,
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
         autoTitleCode,

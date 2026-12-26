@@ -784,6 +784,10 @@ static napi_value runtime_transcript_list_sessions(napi_env env, napi_callback_i
     return runtime_transcript_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
 }
 
+static napi_value runtime_transcript_read_messages(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json(env, info, "transcript.read_messages", g_api->transcript->read_messages);
+}
+
 static napi_value runtime_transcript_resolve_session_id(napi_env env, napi_callback_info info) {
     return runtime_transcript_json(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
 }
@@ -1360,7 +1364,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     napi_value cfg = argv[1];
 
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
-    owned_t new_session_id = {0}, initial_goal = {0};
+    owned_t new_session_id = {0}, saved_session_id = {0}, initial_goal = {0};
     uint32_t persist_transcript = 0;
     uint32_t auto_title_code = METASK_AGENTCORE_AUTO_TITLE_DEFAULT;
     uint32_t sync_gate_code = METASK_AGENTCORE_SYNC_GATE_OFF;
@@ -1383,6 +1387,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "workspaceRoot", &workspace_root) ||
         !get_property_string(env, cfg, "workspaceHome", &workspace_home) ||
         !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
+        !get_property_string(env, cfg, "savedSessionId", &saved_session_id) ||
         !get_property_string(env, cfg, "initialGoalJson", &initial_goal) ||
         !get_property_u32(env, cfg, "persistTranscript", &persist_transcript) ||
         !get_property_u32(env, cfg, "autoTitleCode", &auto_title_code) ||
@@ -1423,6 +1428,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.host = &host;
     config.model = view_of(&model);
     config.new_session_id = view_of(&new_session_id);
+    config.saved_session_id = view_of(&saved_session_id);
     config.persist_transcript = persist_transcript;
     config.auto_title_code = auto_title_code;
     config.sync_gate_code = sync_gate_code;
@@ -1495,6 +1501,7 @@ done:
     free(workspace_home.ptr);
     free(model.ptr);
     free(new_session_id.ptr);
+    free(saved_session_id.ptr);
     free(initial_goal.ptr);
     free_list(&tools);
     free_list(&allow);
@@ -2255,6 +2262,7 @@ NAPI_MODULE_INIT() {
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
     EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
     EXPORT("runtimeTranscriptListSessions", runtime_transcript_list_sessions);
+    EXPORT("runtimeTranscriptReadMessages", runtime_transcript_read_messages);
     EXPORT("runtimeTranscriptResolveSessionId", runtime_transcript_resolve_session_id);
     EXPORT("runtimeTranscriptRenameSession", runtime_transcript_rename_session);
     EXPORT("runtimeTranscriptSetArchived", runtime_transcript_set_archived);
