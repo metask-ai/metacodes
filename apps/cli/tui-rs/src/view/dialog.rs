@@ -13,7 +13,6 @@ use crate::app::dialog::answer_rows;
 use crate::app::dialog::content_width;
 use crate::text::truncate_to_width;
 
-pub const PERMISSION_TITLE: &str = "Permission required";
 pub const OTHER_LABEL: &str = "Type something";
 pub const CHAT_LABEL: &str = "Chat about this";
 const MAX_DESC_PREVIEW: usize = 72;
@@ -76,7 +75,7 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
         } else if !d.expanded && shown.len() < total.min(MAX_FOLDED_ARG_LINES) {
             format!("… {hidden} more {} · tab to read", line_word(hidden))
         } else if !d.expanded {
-            format!("tab to show all {total} {}", line_word(total))
+            crate::l10n::permission_show_all(total as u64)
         } else {
             "tab to show less".to_string()
         };
@@ -103,7 +102,7 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
             }
         }
     }
-    draw_box(PERMISSION_TITLE, content)
+    draw_box(crate::l10n::permission_title(), content)
 }
 
 fn span_width(spans: &[Span<'_>]) -> usize {
