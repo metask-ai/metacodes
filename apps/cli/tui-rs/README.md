@@ -28,11 +28,27 @@ through its C ABI; without it, it only runs against a scripted fake kernel.
 | `src/view/` | Pure rendering of a `UiState` into a ratatui frame; dialogs; theme |
 | `src/term/` | Terminal setup and restore, keyboard protocol, input, clipboard, Windows console, the newline key the launcher handed over (`newline.rs`) |
 | `src/text/` | Display width, wrapping, Markdown |
+| `src/l10n.rs`, `l10n/*.json`, `build/l10n.rs` | The interface's texts by language and the language of this start |
 | `agentcore-sys/` | Build-time shim over an AgentCore bundle's `bindings/rust` sources; links the bundle's static library |
 
 State changes only in `dispatch`; rendering only reads `UiState`. Side effects
 (kernel calls, redraws, quitting) are returned as `Effect` values and executed
 by the run loop.
+
+## Texts
+
+`l10n/en.json` holds the English and `l10n/zh-CN.json` the Chinese. The build
+turns each key into a function: `"permission.allow_in_project"` with a `{tool}`
+in its text is `l10n::permission_allow_in_project(&tool)`. A text that counts
+is a pair of `one` and `other` in English and takes `n`; Chinese has one form.
+A key without Chinese is shown in English. `zig build test:tui-l10n` compares
+the two tables and counts the texts still written in the files it lists.
+
+Most texts are not in the tables yet, so the language stays out of the user
+documentation. The full screen takes it from `METACODES_LANG`, then from
+`language` in `config.json`; line mode, the logs and everything the model reads
+stay English. `tests/kernel_l10n.rs` holds one conversation in each language and
+compares every byte the model was sent.
 
 ## Arguments
 

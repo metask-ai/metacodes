@@ -1,0 +1,9 @@
+{
+  "language.unsupported": "{place}: language {value} is not supported; the interface stays in English. Use en or zh-CN.",
+  "permission.allow_in_project": "Yes, and allow {tool} in this project from now on",
+  "permission.show_all": {
+    "one": "tab to show all {n} line",
+    "other": "tab to show all {n} lines"
+  },
+  "permission.title": "Permission required"
+}
