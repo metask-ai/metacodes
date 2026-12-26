@@ -49,6 +49,31 @@ on the Harbor agent or `METACODES_HARBOR_EXECUTABLE=metacodes`. The adapter
 smoke takes the same choice,
 `python3 -m bench.harbor.smoke --bundle <prefix> --executable metacodes-runner`.
 
+## The separate runner archive
+
+Each `agentcore-v<version>` GitHub release also has
+`agentcore-runner-<version>-<target>.tar.gz` (`.zip` on Windows), a `ReleaseSafe`
+build of the same runner for testing and evaluation. The runner inside the
+bundle is a `ReleaseSmall` build. The archive holds `bin/metacodes-runner[.exe]`,
+two licenses and `runner-manifest.json`, whose `agentcore.manifest_sha256` is the
+SHA-256 of the `manifest.json` of the one bundle it was built with. Check it
+against the release's `SHA256SUMS`, compare that field with the bundle, and
+unpack it over the bundle, where it replaces the bundled runner:
+
+```sh
+tar -xzf agentcore-runner-<version>-<target>.tar.gz --strip-components=1 -C <bundle>
+```
+
+The runner finds ripgrep, TinyKG and the Lean kernel relative to its own
+location, so it works only in the bundle's `bin/`. From a checkout, with the
+target and Lean kernel options of `agentcore:bundle`:
+
+| Command | Result |
+|---|---|
+| `zig build agentcore:runner` | the bundle, and beside it `<prefix>/agentcore-runner/<resolved target>/` |
+| `zig build agentcore:runner-archive` | the archive and its `.sha256`, in `-Dagentcore-archive-dir` |
+| `python3 scripts/agentcore_release.py check-runner --bundle <bundle> --runner <archive or directory>` | `doctor --strict` of that runner in a copy of the bundle; exit code 1 and the findings when it does not belong to the bundle or fails |
+
 ## Command line
 
 ```text

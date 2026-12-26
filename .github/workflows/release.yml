@@ -412,7 +412,7 @@ jobs:
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
-        run: zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_BIN_PIN
+        run: zig build agentcore:archive agentcore:runner-archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_BIN_PIN
       - name: Language packages (Python wheel, Node package)
         if: env.RELEASE_PRODUCT != 'metacodes'
         run: python3 scripts/agentcore_release.py package-languages --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --node
@@ -656,7 +656,7 @@ jobs:
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
-        run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_BIN_PIN%
+        run: zig build agentcore:archive agentcore:runner-archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_BIN_PIN%
       - &install-node-api-headers
         name: Node-API headers
         if: env.RELEASE_PRODUCT != 'metacodes'
@@ -731,7 +731,7 @@ jobs:
       - *check-release-tree
       - name: Archive (AgentCore SDK)
         shell: cmd
-        run: zig build agentcore:archive -Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_BIN_PIN%
+        run: zig build agentcore:archive agentcore:runner-archive -Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_BIN_PIN%
       - *install-node-api-headers
       - *package-windows-languages
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

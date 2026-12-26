@@ -107,6 +107,9 @@ every shipped file is covered by the manifest and archive hash. The Lean
 governance checkers remain separate optional executables for AgentCore hosts.
 The runner reports the main-project version from that commit; `sdk/VERSION`
 continues to identify the AgentCore bundle.
+A release also has a separate `agentcore-runner-<version>-<target>` archive for
+testing and evaluation
+([doc/HEADLESS_RUNNER.md](../doc/HEADLESS_RUNNER.md#the-separate-runner-archive)).
 
 Validate the bundle's manifest, hashes, target, ABI version, exact 144-byte root, all
 fifteen mandatory typed tables, function slots, and reserved fields. Pin the bundle

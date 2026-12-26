@@ -110,12 +110,11 @@ fs.copyFileSync(path.join(repo, 'LICENSE'), path.join(out, 'metacodes-LICENSE'))
 if (bundle) {
   const library = path.join(bundle, manifest.shared_library.path);
   fs.copyFileSync(library, path.join(out, path.basename(library)));
-  const bin = path.join(bundle, 'bin');
-  if (fs.existsSync(bin)) {
-    for (const name of fs.readdirSync(bin)) {
-      fs.copyFileSync(path.join(bin, name), path.join(out, name));
-      if (name === 'rg') fs.chmodSync(path.join(out, name), 0o755);
-    }
+  for (const file of manifest.files) {
+    if (path.posix.dirname(file.path) !== 'bin') continue;
+    const name = path.posix.basename(file.path);
+    fs.copyFileSync(path.join(bundle, 'bin', name), path.join(out, name));
+    if (name === 'rg') fs.chmodSync(path.join(out, name), 0o755);
   }
 }
 console.log(out);
