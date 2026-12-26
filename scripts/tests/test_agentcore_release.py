@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -647,11 +649,30 @@ class PackageInputsTest(Tree):
         with self.assertRaisesRegex(SystemExit, "was built from"):
             self.build(self.dev_bundle(commit="f" * 40))
 
+    def test_the_wheel_carries_the_listed_bin_files_and_no_other(self) -> None:
+        bundle = self.dev_bundle(overrides={"bin/rg": "ripgrep", "bin/metacodes-fs-helper": "helper"})
+        (bundle / "bin" / "metacodes-runner").write_bytes(b"put beside the bundle's own files")
+        with zipfile.ZipFile(self.build(bundle)) as wheel:
+            carried = {info.filename: (wheel.read(info), info.external_attr >> 16) for info in wheel.infolist() if info.filename.startswith("metacodes/_lib/")}
+        library = (bundle / "lib" / "libmetask_agentcore.so").read_bytes()
+        self.assertEqual(carried, {
+            "metacodes/_lib/libmetask_agentcore.so": (library, 0o100755),
+            "metacodes/_lib/metacodes-fs-helper": (b"helper", 0o100644),
+            "metacodes/_lib/rg": (b"ripgrep", 0o100755),
+        })
+
     def test_a_tampered_library_is_refused(self) -> None:
         bundle = self.dev_bundle()
         (bundle / "lib" / "libmetask_agentcore.so").write_bytes(b"another library")
         with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
             self.build(bundle)
+
+    def test_a_replaced_bin_file_is_refused(self) -> None:
+        bundle = self.dev_bundle(overrides={"bin/metacodes-runner": "bundled runner"})
+        (bundle / "bin" / "metacodes-runner").write_bytes(b"another runner")
+        with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch: bin/metacodes-runner"):
+            self.build(bundle)
+        self.assertFalse(self.out.exists())
 
     def test_a_formal_package_refuses_a_development_bundle(self) -> None:
         with self.assertRaisesRegex(SystemExit, "cannot go into a formal release"):
@@ -734,6 +755,54 @@ class NodeBundleTest(unittest.TestCase):
         self.assertIn(f"the bundle is for {target}", proc.stderr)
         self.assertFalse(built.exists())
 
+    def host_build(self) -> tuple:
+        target_os = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
+        architecture = {"arm64": "aarch64", "aarch64": "aarch64"}.get(platform.machine().lower(), "x86_64")
+        version = contract.sdk_version(ROOT)
+        version = version.replace("-dev", "-dev+0123456789ab")
+        suffix = ".exe" if target_os == "windows" else ""
+        work = Path(tempfile.mkdtemp(dir=self._tmp.name))
+        bundle = release_archive._sdk_fixture(
+            work, target_os, f"{architecture}-{target_os}", version=version, revision=contract.abi_revision(ROOT), architecture=architecture,
+            overrides={f"bin/rg{suffix}": "ripgrep", "bin/ripgrep-LICENSE-MIT": "MIT"},
+        )
+        (work / "node_api.h").write_text("", encoding="utf-8")
+        (work / "cc").write_text("require('node:fs').writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'addon');\n", encoding="utf-8")
+        out = work / "out"
+
+        def run() -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["node", str(ROOT / "sdk" / "node" / "scripts" / "build.js"), "--bundle", str(bundle), "--out", str(out)],
+                cwd=str(work),
+                env={**os.environ, "ZIG": shutil.which("node"), "NODE_INCLUDE_DIR": str(work)},
+                capture_output=True,
+                text=True,
+            )
+
+        return bundle, suffix, out, run
+
+    def test_the_node_package_refuses_a_replaced_bin_file(self) -> None:
+        bundle, suffix, out, run = self.host_build()
+        (bundle / "bin" / f"rg{suffix}").write_bytes(b"another ripgrep")
+        proc = run()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(f"bin/rg{suffix} is not the file its manifest pins", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_the_node_package_carries_the_listed_bin_files_and_no_other(self) -> None:
+        bundle, suffix, out, run = self.host_build()
+        (bundle / "bin" / f"metacodes-runner{suffix}").write_bytes(b"put beside the bundle's own files")
+        proc = run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        library = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["shared_library"]["path"].rpartition("/")[2]
+        self.assertEqual(
+            sorted(path.name for path in out.iterdir()),
+            sorted(["metacodes.node", "metacodes-LICENSE", library, f"rg{suffix}", "ripgrep-LICENSE-MIT"]),
+        )
+        self.assertEqual((out / f"rg{suffix}").read_bytes(), b"ripgrep")
+        if os.name != "nt":
+            self.assertEqual((out / "rg").stat().st_mode & 0o777, 0o755)
+
     def test_a_matching_bundle_passes(self) -> None:
         self.assertEqual(self.verify(self.bundle(version="0.13.0-dev+0123456789ab")).returncode, 0)
         self.declare("0.13.0", 26)
@@ -780,6 +849,16 @@ def node_fixture(dist: Path, version: str, library: bytes, target: str = TARGET,
     return path
 
 
+def clear_executable_bits(archive: Path) -> None:
+    held = release.read_archive(archive)
+    with tarfile.open(archive, "w:gz") as out:
+        for key, data in held.items():
+            info = tarfile.TarInfo(key)
+            info.size = len(data)
+            info.mode = 0o644
+            out.addfile(info, io.BytesIO(data))
+
+
 class DoorTest(Tree):
     """verify_dist over a real release directory, then one defect at a time."""
 
@@ -802,12 +881,30 @@ class DoorTest(Tree):
         bundle = release_archive._sdk_fixture(where, "linux", target, version=version, **options)
         facts = release_archive.GitFacts(head_tag="agentcore-v0.13.0", head_commit=options["commit"], agentcore_tag="agentcore-v0.13.0")
         release_archive.write_archive(bundle, self.dist, "agentcore", facts)
+        release_archive.write_runner_archive(release_archive._runner_fixture(where, bundle), bundle, self.dist, facts)
         return (bundle / "lib" / "libmetask_agentcore.so").read_bytes()
 
     def replace_sdk(self, **fixture) -> None:
-        for path in self.dist.glob("metask-agentcore-*"):
-            path.unlink()
+        for pattern in ("metask-agentcore-*", "agentcore-runner-*"):
+            for path in self.dist.glob(pattern):
+                path.unlink()
         self.make_sdk(**fixture)
+
+    def rewrite_runner(self, change=lambda manifest: None, members=lambda members: None) -> None:
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        coordinate = archive.name[: -len(".tar.gz")]
+        held = release.read_archive(archive)
+        executable = release.executable_members(archive)
+        manifest = json.loads(held[f"{coordinate}/runner-manifest.json"])
+        change(manifest)
+        held[f"{coordinate}/runner-manifest.json"] = json.dumps(manifest).encode()
+        members(held)
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in held.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                info.mode = 0o755 if key in executable else 0o644
+                out.addfile(info, io.BytesIO(data))
 
     def findings(self, published=(), root=None) -> str:
         return "\n".join(
@@ -901,6 +998,108 @@ class DoorTest(Tree):
         found = self.findings()
         self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-lean-kernel", found)
         self.assertIn("missing Lean governance kernel asset licenses/lean4-LICENSE", found)
+
+    def test_a_missing_runner_archive_is_refused(self) -> None:
+        for path in self.dist.glob("agentcore-runner-*"):
+            path.unlink()
+        self.assertEqual(self.findings(), f"this release has no runner archive for {TARGET}")
+
+    def test_a_second_runner_archive_for_one_target_is_refused(self) -> None:
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        (self.dist / "again").mkdir()
+        shutil.copyfile(archive, self.dist / "again" / archive.name)
+        self.assertEqual(self.findings(), f"this release has 2 runner archives for {TARGET}")
+
+    def test_a_runner_archive_for_no_agentcore_archive_is_refused(self) -> None:
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        archive.rename(self.dist / "agentcore-runner-0.13.0-aarch64-macos.tar.gz")
+        found = self.findings()
+        self.assertIn("no AgentCore archive in this release for target aarch64-macos", found)
+        self.assertIn(f"no runner archive for {TARGET}", found)
+
+    def test_a_runner_archive_with_another_name_is_refused(self) -> None:
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        archive.rename(self.dist / f"agentcore-runner-0.12.0-{TARGET}.tar.gz")
+        self.assertIn("is not a runner archive of AgentCore 0.13.0", self.findings())
+        next(self.dist.glob("agentcore-runner-*.tar.gz")).rename(self.dist / f"agentcore-runner-0.13.0-{TARGET}.zip")
+        self.assertIn(f"a runner archive for {TARGET} is a .tar.gz", self.findings())
+
+    def test_a_runner_manifest_that_disagrees_is_refused(self) -> None:
+        cases = (
+            (lambda m: m.update(schema="other/v1"), "schema is 'other/v1'"),
+            (lambda m: m.update(version="0.13.1"), "version is '0.13.1'"),
+            (lambda m: m["agentcore"].update(version="0.13.1"), "AgentCore version is '0.13.1'"),
+            (lambda m: m.update(target="x86_64-linux-gnu"), "target is 'x86_64-linux-gnu'"),
+            (lambda m: m["source"].update(commit="f" * 40), f"source commit is '{'f' * 40}'"),
+            (lambda m: m["source"].update(dirty=True), "source dirty state is True"),
+            (lambda m: m["agentcore"].update(abi_revision=25), "ABI revision is 25"),
+            (lambda m: m["agentcore"].update(manifest_sha256="0" * 64), f"AgentCore manifest SHA-256 is '{'0' * 64}'"),
+            (lambda m: m["build"].update(optimize="ReleaseSmall"), "holds a ReleaseSmall runner, not a ReleaseSafe one"),
+            (lambda m: m["files"].pop(), "runner-manifest.json lists"),
+            (lambda m: m["files"][0].update(sha256="0" * 64), "is not the file runner-manifest.json pins"),
+            (lambda m: m.pop("agentcore"), "invalid runner-manifest.json"),
+        )
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        original = archive.read_bytes()
+        for change, message in cases:
+            with self.subTest(message):
+                archive.write_bytes(original)
+                self.rewrite_runner(change)
+                self.assertIn(message, self.findings())
+        archive.write_bytes(original)
+        self.assertEqual(self.findings(), "")
+
+    def test_a_runner_of_another_build_of_the_same_commit_is_refused(self) -> None:
+        kept = {path.name: path.read_bytes() for path in self.dist.glob("agentcore-runner-*")}
+        self.replace_sdk(overrides={"bin/rg": "another build"})
+        for name, data in kept.items():
+            (self.dist / name).write_bytes(data)
+        self.assertIn("AgentCore manifest SHA-256 is", self.findings())
+
+    def test_a_runner_archive_with_other_members_is_refused(self) -> None:
+        coordinate = f"agentcore-runner-0.13.0-{TARGET}"
+        cases = (
+            (lambda held: held.update({f"{coordinate}/manifest.json": b"{}"}), "unexpected member manifest.json"),
+            (lambda held: held.update({"elsewhere/x": b"x"}), "'elsewhere/x' is outside"),
+            (lambda held: held.update({f"{coordinate}/../x": b"x"}), "non-canonical member path"),
+            (lambda held: held.pop(f"{coordinate}/bin/metacodes-runner"), "missing member bin/metacodes-runner"),
+            (lambda held: held.pop(f"{coordinate}/runner-manifest.json"), "has no runner-manifest.json"),
+        )
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        original = archive.read_bytes()
+        for change, message in cases:
+            with self.subTest(message):
+                archive.write_bytes(original)
+                self.rewrite_runner(members=change)
+                self.assertIn(message, self.findings())
+
+    def test_a_runner_archive_whose_runner_is_not_executable_is_refused(self) -> None:
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        self.rewrite_runner()
+        self.assertEqual(self.findings(), "")
+        clear_executable_bits(archive)
+        self.assertEqual(self.findings(), f"{archive.name}: bin/metacodes-runner is not executable")
+
+    def test_a_runner_archive_is_held_to_the_tag_and_the_ledger_on_its_own(self) -> None:
+        entry = contract.load_ledger(self.root).by_version("0.13.0")
+        for commit, dirty, revision, message in (
+            (self.head, False, 26, None),
+            ("f" * 40, False, 26, f"was built from {'f' * 40}, but AgentCore 0.13.0 is built by agentcore-v0.13.0 at {self.head}"),
+            (self.head, True, 26, "was built from a dirty tree"),
+            (self.head, False, 25, "speaks ABI revision 25, but the ledger maps AgentCore 0.13.0 to revision 26"),
+        ):
+            with self.subTest(message):
+                where = Path(tempfile.mkdtemp(dir=self._tmp.name))
+                bundle = release_archive._sdk_fixture(where, "linux", TARGET, version="0.13.0", commit=commit, revision=revision)
+                manifest_path = bundle / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["source"]["dirty"] = dirty
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                runner = release_archive._runner_fixture(where, bundle)
+                members = [(runner / name, name) for name in ("runner-manifest.json", *release_archive.runner_files("linux"))]
+                archive, _ = release_archive.write_immutable(where / "dist", f"agentcore-runner-0.13.0-{TARGET}", members, as_zip=False)
+                target, findings = release._check_runner_archive(archive, entry, self.head, {TARGET: manifest_path.read_bytes()})
+                self.assertEqual((target, findings), (TARGET, [] if message is None else [f"{archive.name} {message}"]))
 
     def test_a_missing_base_archive_is_refused(self) -> None:
         for path in self.dist.glob("metacodes_base-*"):
@@ -1450,6 +1649,192 @@ class SumsTest(unittest.TestCase):
             )
 
 
+RUNNER_STAND_IN = """#!{python}
+import json, pathlib, sys
+me = pathlib.Path(__file__).resolve()
+prefix = me.parent.parent
+with open({log!r}, "a", encoding="utf-8") as log:
+    log.write({label!r} + " " + sys.argv[1] + chr(10))
+if sys.argv[1:] == ["--version", "--json"]:
+    print(json.dumps({identity!r}))
+    sys.exit(0)
+def check(name, path):
+    found = prefix / path
+    return dict(name=name, resolved_path=str(found) if found.is_file() else None, expected_sha256="a" * 64,
+                source="adjacent", match={match!r} if name == "tinykg" else True, provenance=True)
+print(json.dumps(dict(checks=[
+    check("ripgrep", "bin/rg"),
+    check("tinykg", "vendor/tinykg/tinykg"),
+    check("tinykgd", "vendor/tinykg/tinykgd"),
+    check("formal_kernel", "libexec/metacodes/metacodes-lean-kernel"),
+    check("project_kernel", "libexec/metacodes/metacodes-lean-kernel"),
+])))
+"""
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in runners are scripts")
+class RunnerCheckTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.log = self.root / "ran.log"
+        self.bundle = release_archive._sdk_fixture(self.root, "linux", TARGET, version="0.13.0", overrides={
+            "bin/metacodes-runner": self.stand_in("bundled", optimize="ReleaseSmall"),
+            "bin/rg": "ripgrep", "vendor/tinykg/tinykg": "client", "vendor/tinykg/tinykgd": "daemon",
+        })
+        (self.bundle / "bin" / "metacodes-runner").chmod(0o755)
+
+    def stand_in(self, label: str, match: bool = True, optimize: str = "ReleaseSafe", **identity) -> str:
+        document = {"commit": release_archive.COMMIT, "dirty": False, "optimize": optimize, "contract": {"binary_abi_revision": 26}}
+        document.update(identity)
+        return RUNNER_STAND_IN.format(python=sys.executable, log=str(self.log), label=label, identity=document, match=match)
+
+    def runner(self, bundle=None, **stand_in) -> Path:
+        where = Path(tempfile.mkdtemp(dir=self.root))
+        return release_archive._runner_fixture(where, bundle or self.bundle, executable=self.stand_in("separate", **stand_in).encode())
+
+    def check(self, runner: Path, bundle=None) -> list:
+        return release.check_runner(bundle or self.bundle, runner, Path(tempfile.mkdtemp(dir=self.root)))
+
+    def ran(self) -> list:
+        lines = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+        self.log.unlink(missing_ok=True)
+        return lines
+
+    def test_the_separate_runner_is_the_one_checked(self) -> None:
+        before = {path: path.read_bytes() for path in self.bundle.rglob("*") if path.is_file()}
+        self.assertEqual(release.verify_install_prefix.run_doctor(self.bundle, release=True, executable="metacodes-runner"), [])
+        self.assertEqual(self.ran(), ["bundled doctor"])
+        runner = self.runner()
+        self.assertEqual(self.check(runner), [])
+        self.assertEqual(self.ran(), ["separate --version", "separate doctor"])
+        archive, _ = release_archive.write_runner_archive(
+            runner, self.bundle, self.root / "dist",
+            release_archive.GitFacts(head_tag="agentcore-v0.13.0", head_commit=release_archive.COMMIT, agentcore_tag="agentcore-v0.13.0"),
+        )
+        self.assertEqual(self.check(archive), [])
+        self.assertEqual(self.ran(), ["separate --version", "separate doctor"])
+        self.assertEqual({path: path.read_bytes() for path in self.bundle.rglob("*") if path.is_file()}, before)
+
+    def test_a_runner_archive_whose_runner_is_not_executable_never_runs(self) -> None:
+        archive, _ = release_archive.write_runner_archive(
+            self.runner(), self.bundle, self.root / "dist",
+            release_archive.GitFacts(head_tag="agentcore-v0.13.0", head_commit=release_archive.COMMIT, agentcore_tag="agentcore-v0.13.0"),
+        )
+        clear_executable_bits(archive)
+        self.assertEqual(self.check(archive), [f"{archive.name}: bin/metacodes-runner is not executable"])
+        self.assertEqual(self.ran(), [])
+
+    def test_a_windows_runner_archive_needs_no_executable_bit(self) -> None:
+        where = Path(tempfile.mkdtemp(dir=self.root))
+        bundle = release_archive._sdk_fixture(where, "windows", "x86_64-windows-msvc")
+        archive, _ = release_archive.write_runner_archive(release_archive._runner_fixture(where, bundle), bundle, where / "dist", None)
+        self.assertEqual(release.executable_members(archive), set())
+        self.assertEqual(release.runner_mode_findings(archive, "windows"), [])
+
+    def test_a_runner_doctor_refuses_is_reported_although_the_bundled_one_passes(self) -> None:
+        self.assertEqual(self.check(self.runner(match=False)), ["doctor: tinykg match is False, expected true"])
+
+    def test_the_bundled_runner_is_gone_before_the_separate_one_is_installed(self) -> None:
+        installed = self.root / "installed"
+        with self.assertRaises(FileNotFoundError):
+            release.install_runner(self.bundle, {"licenses/metacodes-LICENSE": b"license"}, installed)
+        self.assertFalse((installed / "bin" / "metacodes-runner").exists())
+        self.assertTrue((self.bundle / "bin" / "metacodes-runner").is_file())
+
+    def test_a_bundle_without_a_runner_is_checked_the_same_way(self) -> None:
+        where = Path(tempfile.mkdtemp(dir=self.root))
+        bundle = release_archive._sdk_fixture(where, "linux", TARGET, version="0.13.0", overrides={
+            "bin/rg": "ripgrep", "vendor/tinykg/tinykg": "client", "vendor/tinykg/tinykgd": "daemon",
+        })
+        self.assertEqual(self.check(self.runner(bundle), bundle), [])
+        self.assertEqual(self.ran(), ["separate --version", "separate doctor"])
+
+    def test_a_runner_that_reports_another_build_is_refused(self) -> None:
+        for changed, message in (
+            ({"optimize": "ReleaseSmall"}, "optimize mode 'ReleaseSmall', its manifest says 'ReleaseSafe'"),
+            ({"commit": "f" * 40}, f"source commit '{'f' * 40}'"),
+            ({"dirty": True}, "source dirty state True"),
+            ({"contract": {"binary_abi_revision": 25}}, "ABI revision 25, its manifest says 26"),
+        ):
+            with self.subTest(message):
+                finding, = self.check(self.runner(**changed))
+                self.assertIn(message, finding)
+        with self.assertRaisesRegex(common.CutError, "printed no build identity"):
+            self.check(self.runner(contract={}))
+
+    def test_a_runner_for_another_bundle_never_runs(self) -> None:
+        runner = self.runner()
+        (runner / "bin" / "metacodes-runner").write_bytes(b"replaced")
+        self.assertIn("is not the file runner-manifest.json pins", "\n".join(self.check(runner)))
+        where = Path(tempfile.mkdtemp(dir=self.root))
+        other = release_archive._sdk_fixture(where, "linux", TARGET, version="0.13.0")
+        self.assertIn("AgentCore manifest SHA-256 is", "\n".join(self.check(self.runner(), other)))
+        self.assertEqual(self.ran(), [])
+
+    def test_the_command_exits_nonzero_on_a_finding(self) -> None:
+        argv = [sys.executable, str(ROOT / "scripts" / "agentcore_release.py"), "check-runner", "--bundle", str(self.bundle), "--runner"]
+        passed = subprocess.run([*argv, str(self.runner())], capture_output=True, text=True)
+        self.assertEqual((passed.returncode, passed.stderr), (0, ""))
+        refused = subprocess.run([*argv, str(self.runner(match=False))], capture_output=True, text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("doctor: tinykg match is False", refused.stderr)
+
+
+WINDOWS_PYTHON_STAND_IN = """#!{python}
+import pathlib, sys, zipfile
+if sys.argv[1:4] == ["-m", "zipfile", "-e"]:
+    zipfile.ZipFile(sys.argv[4]).extractall(sys.argv[5])
+    for path in pathlib.Path(sys.argv[5]).rglob("*.exe"):
+        path.chmod(0o755)
+elif sys.argv[1] == "scripts/agentcore_release.py":
+    with open({log!r}, "a", encoding="utf-8") as log:
+        print(sys.argv[2], sys.argv[4], sys.argv[6], sep=chr(10), file=log)
+    sys.exit(1)
+"""
+
+
+class RunnerCheckWiringTest(unittest.TestCase):
+    def test_the_gate_and_the_consumer_step_run_both_runner_checks(self) -> None:
+        build = (ROOT / "build" / "agentcore.zig").read_text(encoding="utf-8")
+        for step in ("agentcore_consumer_step", "agentcore_gate_step"):
+            for command in ("runner_doctor_cmd", "separate_runner_check_cmd"):
+                with self.subTest(step=step, command=command):
+                    self.assertEqual(build.count(f"        if ({command}) |cmd| {step}.dependOn(&cmd.step);\n"), 1)
+        self.assertEqual(build.count("        agentcore_gate_step.dependOn(separate_runner_step);\n"), 1)
+        self.assertIn('"check-runner",\n            "--bundle",\n            agentcore_install_root,\n            "--runner",\n            separate_runner_root,\n', build)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in tools are scripts")
+    def test_the_windows_arm64_script_checks_both_runners_and_stops_at_the_first_failure(self) -> None:
+        for bundled_exit, expected in ((0, ["bundled doctor --strict", "check-runner"]), (3, ["bundled doctor --strict"])):
+            with self.subTest(bundled_exit=bundled_exit), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                tools, dist, log = root / "tools", root / "dist", root / "ran.log"
+                tools.mkdir()
+                dist.mkdir()
+                (tools / "cygpath").write_text('#!/bin/sh\necho "$2"\n', encoding="utf-8")
+                (tools / "python").write_text(WINDOWS_PYTHON_STAND_IN.format(python=sys.executable, log=str(log)), encoding="utf-8")
+                for tool in tools.iterdir():
+                    tool.chmod(0o755)
+                bundle = "metask-agentcore-0.13.0-aarch64-windows-msvc"
+                with zipfile.ZipFile(dist / f"{bundle}.zip", "w") as archive:
+                    archive.writestr(f"{bundle}/bin/metacodes-runner.exe", f'#!/bin/sh\necho "bundled $*" >> "{log}"\nexit {bundled_exit}\n')
+                addon = dist / "agentcore-runner-0.13.0-aarch64-windows-msvc.zip"
+                addon.write_bytes(b"runner archive")
+                completed = subprocess.run(
+                    ["bash", str(ROOT / "scripts" / "ci_windows_sdk_archives.sh"), str(dist)],
+                    env={"PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(root / "temp")},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                ran = log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(ran[:2], expected, completed.stderr)
+                if bundled_exit == 0:
+                    self.assertEqual([Path(path) for path in ran[2:]], [root / "temp" / "sdk-archives" / "sdk" / bundle, addon])
+
+
 class RehearseTest(Tree):
     def run_rehearse(self, zig_calls: list[list[str]] | None = None) -> str:
         work = Path(self._tmp.name) / "work"
@@ -1484,6 +1869,7 @@ class RehearseTest(Tree):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][:4], ["zig", "build", "kernels:stage", "-Dlean-kernels=on"])
         self.assertEqual(calls[1][:3], ["zig", "build", "agentcore:archive"])
+        self.assertEqual(calls[1][3], "agentcore:runner-archive")
         self.assertIn(f"-Dlean-kernel-sha256={'a' * 64}", calls[1])
 
     def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
@@ -1517,6 +1903,45 @@ class RehearseTest(Tree):
                 release.rehearse(self.root, TARGET, work)
             lock_mock.assert_called_once_with(archive_stub, release.REPOSITORY)
             doctor_mock.assert_called_once_with(unpacked_stub, release=True, executable="metacodes-runner")
+
+    def test_rehearse_checks_the_runner_archive_after_the_bundled_runner(self) -> None:
+        self.release_built()
+        rc.apply_version(self.root, "0.10.1-dev")
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("fix: internal change")
+        work = Path(self._tmp.name) / "work-runner"
+        work.mkdir(exist_ok=True)
+        real_run = subprocess.run
+
+        def fake_run(argv, *args, **kwargs):
+            if argv and argv[0] == "zig":
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+
+        archive_stub = work / "dist" / f"metask-agentcore-0.13.1-{TARGET}.tar.gz"
+        runner_stub = work / "dist" / f"agentcore-runner-0.13.1-{TARGET}.tar.gz"
+        unpacked_stub = work / "unpacked" / f"metask-agentcore-0.13.1-{TARGET}"
+        assets = [archive_stub]
+        with (
+            mock.patch.object(release.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(release.kernel_pins, "pins", return_value=[]),
+            mock.patch.object(release, "package_languages", return_value=[]),
+            mock.patch.object(release, "verify_dist", return_value=[]),
+            mock.patch.object(release, "assets_in", side_effect=lambda dist: list(assets)),
+            mock.patch.object(release, "lock_of", return_value=mock.sentinel.lock),
+            mock.patch.object(release, "unpack_locked", return_value=unpacked_stub),
+            mock.patch.object(release.verify_install_prefix, "run_doctor", return_value=[]) as doctor_mock,
+            mock.patch.object(release, "check_runner", return_value=["doctor: tinykg match is False"]) as check_mock,
+        ):
+            with self.assertRaisesRegex(common.CutError, "has 0 runner archives, not one"):
+                release.rehearse(self.root, TARGET, work)
+            check_mock.assert_not_called()
+            assets.append(runner_stub)
+            doctor_mock.reset_mock()
+            with self.assertRaisesRegex(common.CutError, "runner archive failed its check:\n  doctor: tinykg match is False"):
+                release.rehearse(self.root, TARGET, work)
+            doctor_mock.assert_called_once_with(unpacked_stub, release=True, executable="metacodes-runner")
+            check_mock.assert_called_once_with(unpacked_stub, runner_stub, work / "runner-check")
 
     def test_rehearse_packages_and_verifies_base_consumer(self) -> None:
         self.release_built()
@@ -1698,14 +2123,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count("agentcore_release.py package-base"), 1)
         self.assertIn('agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer', self.text)
         self.assertIn('base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"', self.text)
-        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 3)
+        self.assertEqual(self.text.count("zig build agentcore:archive agentcore:runner-archive -Dtarget"), 3)
+        self.assertEqual(self.text.count("agentcore:archive"), 3)
         self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 0)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
         self.assertIn("zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_BIN_PIN", self.text)
-        self.assertIn('zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_BIN_PIN', self.text)
+        self.assertIn('zig build agentcore:archive agentcore:runner-archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_BIN_PIN', self.text)
         self.assertIn("zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_BIN_PIN%", self.text)
-        self.assertIn('zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\\dist" %KERNEL_BIN_PIN%', self.text)
+        self.assertIn('zig build agentcore:archive agentcore:runner-archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\\dist" %KERNEL_BIN_PIN%', self.text)
         self.assertIn('npm_publish.py stage --product "$RELEASE_PRODUCT"', self.text)
 
     def test_an_agentcore_draft_never_becomes_the_latest_release(self) -> None:
@@ -2074,7 +2500,7 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         targets = [row["target"] for row in self.job["strategy"]["matrix"]["include"]]
         self.assertEqual(targets, ["x86_64-linux-gnu", "aarch64-macos", "x86_64-windows-msvc"])
         release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertIn("agentcore:archive -Dtarget=x86_64-windows-msvc", release_yml)
+        self.assertIn("agentcore:archive agentcore:runner-archive -Dtarget=x86_64-windows-msvc", release_yml)
 
     def test_the_published_bundle_is_fetched_back_and_linked(self) -> None:
         steps = self.job["steps"]
@@ -2275,7 +2701,7 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(test["runs-on"], "windows-11-arm")
         self.assertIn("build-windows-arm", test["needs"])
         archive, = [s for s in build["steps"] if "agentcore:archive" in s.get("run", "")]
-        self.assertIn("-Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe", archive["run"])
+        self.assertIn("agentcore:archive agentcore:runner-archive -Dtarget=aarch64-windows-msvc -Doptimize=ReleaseSafe", archive["run"])
         self.assertIn("%KERNEL_BIN_PIN%", archive["run"])
         self.assertFalse([s for s in build["steps"] if "release_archive.py" in s.get("run", "")])
         upload, = [s for s in build["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]

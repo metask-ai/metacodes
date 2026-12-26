@@ -562,11 +562,20 @@ fn buildInfoOptions(
 
 const GitIdentity = struct { commit: []const u8, dirty: bool };
 
-fn addRunnerExecutable(b: *std.Build, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options) *std.Build.Step.Compile {
+const RunnerMode = enum { bundled, separate };
+
+fn addRunnerExecutable(b: *std.Build, target: std.Build.ResolvedTarget, build_info: *std.Build.Step.Options, mode: RunnerMode) *std.Build.Step.Compile {
     const module = b.createModule(.{
         .root_source_file = b.path("packages/runner/src/runner_main.zig"),
         .target = target,
-        .optimize = .ReleaseSmall,
+        .optimize = switch (mode) {
+            .bundled => .ReleaseSmall,
+            .separate => .ReleaseSafe,
+        },
+        .strip = switch (mode) {
+            .bundled => null,
+            .separate => true,
+        },
         .link_libc = true,
         .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
     });
@@ -2145,6 +2154,13 @@ pub fn build(b: *std.Build) void {
             b,
             target,
             buildInfoOptions(b, target.result, .ReleaseSmall, true, tinykg_input, build_identity, "external"),
+            .bundled,
+        ),
+        .separate_runner_exe = addRunnerExecutable(
+            b,
+            target,
+            buildInfoOptions(b, target.result, .ReleaseSafe, true, tinykg_input, build_identity, "external"),
+            .separate,
         ),
         .http_status_gate_step = http_status_gate_step,
         .tinykg = staged_tinykg,

@@ -2,7 +2,7 @@
 // A prebuilt addon pairs this package's sources and version with a bundle's
 // library, so the two must be one AgentCore release: the same version (a
 // development build of it, or the release itself), the ABI revision the sources
-// speak, and a library that is the file its manifest pins.
+// speak, and a library and bin/ files that are the ones its manifest pins.
 
 const { createHash } = require('node:crypto');
 const fs = require('node:fs');
@@ -33,10 +33,12 @@ function verifyBundle(bundle, { release = false, packageRoot = path.resolve(__di
   if (Number(speaks[1]) !== manifest.contract.binary_abi_revision) {
     throw new Error(`the bundle implements ABI revision ${manifest.contract.binary_abi_revision}, but index.js speaks ${speaks[1]}`);
   }
-  const pinned = manifest.files.find((file) => file.path === manifest.shared_library.path);
-  if (!pinned) throw new Error(`the manifest does not pin ${manifest.shared_library.path}`);
-  const digest = createHash('sha256').update(fs.readFileSync(path.join(bundle, manifest.shared_library.path))).digest('hex');
-  if (digest !== pinned.sha256) throw new Error(`${manifest.shared_library.path} is not the file its manifest pins`);
+  const library = manifest.files.find((file) => file.path === manifest.shared_library.path);
+  if (!library) throw new Error(`the manifest does not pin ${manifest.shared_library.path}`);
+  for (const pinned of [library, ...manifest.files.filter((file) => path.posix.dirname(file.path) === 'bin')]) {
+    const digest = createHash('sha256').update(fs.readFileSync(path.join(bundle, pinned.path))).digest('hex');
+    if (digest !== pinned.sha256) throw new Error(`${pinned.path} is not the file its manifest pins`);
+  }
   return manifest;
 }
 

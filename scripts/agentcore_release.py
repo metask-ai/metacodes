@@ -12,6 +12,8 @@ drives the subcommands:
   package-languages       wheel and Node package from a built bundle
   fetch-published-sums    every published release's SHA256SUMS
   verify-dist             the door: nothing is drafted unless this passes
+  check-runner            doctor of the separate runner archive's runner, put in
+                          place of the one a copy of the bundle carries
 
 `agentcore-dev.yml` and AgentCore's consumers use the locked-bundle commands
 (§2b): `lock` prints the lock entry of an archive or a published bundle, and
@@ -116,6 +118,7 @@ VERSION_LINES = {
     common.ZON: common.ZON_VERSION_RE,
 }
 MIGRATION_HEADING = "### Migration"
+RUNNER_OPTIMIZE = "ReleaseSafe"
 PRODUCTS = ("agentcore", "metacodes")
 
 CHECKSUM_SUFFIX = ".sha256"
@@ -1183,6 +1186,153 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
     return manifest, members, findings
 
 
+def runner_findings(name: str, members: Dict[str, bytes], bundle_manifest: bytes) -> List[str]:
+    stated_bytes = members.get(release_archive.RUNNER_MANIFEST)
+    if stated_bytes is None:
+        return [f"{name} has no {release_archive.RUNNER_MANIFEST}"]
+    bundle = json.loads(bundle_manifest.decode("utf-8"))
+    try:
+        stated = json.loads(stated_bytes.decode("utf-8"))
+        facts = (
+            ("schema", stated["schema"], release_archive.RUNNER_SCHEMA),
+            ("version", stated["version"], bundle["version"]),
+            ("AgentCore version", stated["agentcore"]["version"], bundle["version"]),
+            ("target", stated["target"], bundle["target"]["id"]),
+            ("source commit", stated["source"]["commit"], bundle["source"]["commit"]),
+            ("source dirty state", stated["source"]["dirty"], bundle["source"]["dirty"]),
+            ("ABI revision", stated["agentcore"]["abi_revision"], bundle["contract"]["binary_abi_revision"]),
+            ("AgentCore manifest SHA-256", stated["agentcore"]["manifest_sha256"], sha256_bytes(bundle_manifest)),
+        )
+        optimize = stated["build"]["optimize"]
+        listed = {item["path"]: item["sha256"] for item in stated["files"]}
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"{name}: invalid {release_archive.RUNNER_MANIFEST} ({exc!r})"]
+    findings = [f"{name}: {what} is {actual!r}, the AgentCore bundle needs {wanted!r}" for what, actual, wanted in facts if actual != wanted]
+    if not isinstance(optimize, str):
+        findings.append(f"{name}: build.optimize is {optimize!r}")
+    expected = set(release_archive.runner_files(bundle["target"]["os"]))
+    if set(listed) != expected or len(stated["files"]) != len(expected):
+        findings.append(f"{name}: {release_archive.RUNNER_MANIFEST} lists {sorted(listed)}, not {sorted(expected)}")
+    actual_members = set(members) - {release_archive.RUNNER_MANIFEST}
+    findings.extend(f"{name}: unexpected member {rel}" for rel in sorted(actual_members - expected))
+    findings.extend(f"{name}: missing member {rel}" for rel in sorted(expected - actual_members))
+    for rel in sorted(expected & actual_members & set(listed)):
+        if sha256_bytes(members[rel]) != listed[rel]:
+            findings.append(f"{name}: {rel} is not the file {release_archive.RUNNER_MANIFEST} pins")
+    return findings
+
+
+def runner_mode_findings(archive: Path, target_os: str) -> List[str]:
+    if not archive.name.endswith(".tar.gz"):
+        return []
+    executable = release_archive.runner_executable(target_os)
+    if f"{archive.name[: -len('.tar.gz')]}/{executable}" in executable_members(archive):
+        return []
+    return [f"{archive.name}: {executable} is not executable"]
+
+
+def _check_runner_archive(path: Path, entry: contract.Release, expected_commit: Optional[str], bundle_manifests: Dict[str, bytes]) -> Tuple[Optional[str], List[str]]:
+    suffix = ".zip" if path.name.endswith(".zip") else ".tar.gz"
+    prefix = f"{release_archive.RUNNER_PREFIX}{entry.version}-"
+    if not path.name.startswith(prefix) or not path.name.endswith(suffix):
+        return None, [f"{path.name} is not a runner archive of AgentCore {entry.version}"]
+    coordinate = path.name[: -len(suffix)]
+    target = coordinate[len(prefix) :]
+    if suffix != archive_suffix(target):
+        return None, [f"{path.name}: a runner archive for {target} is a {archive_suffix(target)}"]
+    bundle_manifest = bundle_manifests.get(target)
+    if bundle_manifest is None:
+        return target, [f"{path.name}: no AgentCore archive in this release for target {target}"]
+    archived, findings = _inspect_archive(path, allow_dirs=False)
+    if findings:
+        return target, findings
+    outside = [name for name in sorted(archived) if not name.startswith(f"{coordinate}/")]
+    findings.extend(f"{path.name}: member {name!r} is outside {coordinate}/" for name in outside)
+    members = {name[len(coordinate) + 1 :]: data for name, data in archived.items() if name not in outside}
+    findings.extend(runner_findings(path.name, members, bundle_manifest))
+    if findings:
+        return target, findings
+    findings.extend(runner_mode_findings(path, json.loads(bundle_manifest.decode("utf-8"))["target"]["os"]))
+    stated = json.loads(members[release_archive.RUNNER_MANIFEST].decode("utf-8"))
+    if expected_commit is not None and stated["source"]["commit"] != expected_commit:
+        findings.append(f"{path.name} was built from {stated['source']['commit']}, but AgentCore {entry.version} is built by {entry.tag} at {expected_commit}")
+    if stated["source"]["dirty"] is not False:
+        findings.append(f"{path.name} was built from a dirty tree")
+    if stated["agentcore"]["abi_revision"] != entry.abi_revision:
+        findings.append(f"{path.name} speaks ABI revision {stated['agentcore']['abi_revision']}, but the ledger maps AgentCore {entry.version} to revision {entry.abi_revision}")
+    if stated["build"]["optimize"] != RUNNER_OPTIMIZE:
+        findings.append(f"{path.name} holds a {stated['build']['optimize']} runner, not a {RUNNER_OPTIMIZE} one")
+    return target, findings
+
+
+def runner_members(source: Path) -> Dict[str, bytes]:
+    if source.is_dir():
+        names = {path.relative_to(source).as_posix(): path for path in source.rglob("*") if not path.is_dir() or path.is_symlink()}
+        irregular = sorted(name for name, path in names.items() if path.is_symlink() or not path.is_file())
+        if irregular:
+            raise CutError(f"{source}: not regular files: {', '.join(irregular)}")
+        return {name: path.read_bytes() for name, path in names.items()}
+    suffix = ".zip" if source.name.endswith(".zip") else ".tar.gz"
+    coordinate = source.name[: -len(suffix)]
+    archived, problems = _inspect_archive(source, allow_dirs=False)
+    problems.extend(f"{source.name}: member {name!r} is outside {coordinate}/" for name in sorted(archived) if not name.startswith(f"{coordinate}/"))
+    if problems:
+        raise CutError("; ".join(problems))
+    return {name[len(coordinate) + 1 :]: data for name, data in archived.items()}
+
+
+def install_runner(bundle_root: Path, members: Dict[str, bytes], installed: Path) -> Path:
+    shutil.copytree(bundle_root, installed)
+    target_os = json.loads((installed / "manifest.json").read_text(encoding="utf-8"))["target"]["os"]
+    executable = installed.joinpath(*PurePosixPath(release_archive.runner_executable(target_os)).parts)
+    executable.unlink(missing_ok=True)
+    for rel, data in sorted(members.items()):
+        path = installed.joinpath(*safe_member_path(rel).parts)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    executable.chmod(0o755)
+    return executable
+
+
+def runner_identity(executable: Path) -> dict:
+    env = {key: value for key, value in os.environ.items() if key not in verify_install_prefix.DOCTOR_ENV_OVERRIDES}
+    completed = subprocess.run([str(executable), "--version", "--json"], cwd=str(executable.parent), env=env, capture_output=True, timeout=120)
+    if completed.returncode != 0:
+        raise CutError(f"{executable.name} --version --json exited {completed.returncode}: {completed.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    try:
+        document = json.loads(completed.stdout.decode("utf-8"))
+        return {
+            "source commit": document["commit"],
+            "source dirty state": document["dirty"],
+            "optimize mode": document["optimize"],
+            "ABI revision": document["contract"]["binary_abi_revision"],
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CutError(f"{executable.name} --version --json printed no build identity ({exc!r})") from None
+
+
+def check_runner(bundle_root: Path, runner: Path, work: Path) -> List[str]:
+    bundle = release_archive.load_bundle(bundle_root, "agentcore")
+    members = runner_members(runner)
+    findings = runner_findings(runner.name, members, (bundle_root / "manifest.json").read_bytes())
+    if not findings and runner.is_file():
+        findings = runner_mode_findings(runner, bundle.target_os)
+    if findings:
+        return findings
+    stated = json.loads(members[release_archive.RUNNER_MANIFEST].decode("utf-8"))
+    installed = work / "with-runner"
+    executable = install_runner(bundle_root, members, installed)
+    expected = {
+        "source commit": stated["source"]["commit"],
+        "source dirty state": stated["source"]["dirty"],
+        "optimize mode": stated["build"]["optimize"],
+        "ABI revision": stated["agentcore"]["abi_revision"],
+    }
+    reported = runner_identity(executable)
+    findings = [f"{runner.name}: the runner reports {what} {reported[what]!r}, its manifest says {wanted!r}" for what, wanted in expected.items() if reported[what] != wanted]
+    return findings + verify_install_prefix.run_doctor(installed, release=True, executable="metacodes-runner")
+
+
 def _library_digest(manifest: dict) -> str:
     shared = manifest["shared_library"]["path"]
     return next(item["sha256"] for item in manifest["files"] if item["path"] == shared)
@@ -1282,7 +1432,7 @@ def _check_base_archive(path: Path, root: Path, entry: contract.Release) -> List
 
 
 def is_agentcore_asset(path: Path) -> bool:
-    return path.name.startswith(("metask-agentcore-", "metacodes-node-", BASE_ARCHIVE_PREFIX)) or path.name.endswith(".whl")
+    return path.name.startswith(("metask-agentcore-", "metacodes-node-", BASE_ARCHIVE_PREFIX, release_archive.RUNNER_PREFIX)) or path.name.endswith(".whl")
 
 
 def verify_dist(
@@ -1326,12 +1476,14 @@ def verify_dist(
     wheel_libraries: Dict[str, str] = {}
     node_libraries: Dict[str, str] = {}
     sdk_targets = set()
+    bundle_manifests: Dict[str, bytes] = {}
     for path in sdk_archives:
-        manifest, _, problems = _check_agentcore_archive(path, entry, expected_commit)
+        manifest, archived, problems = _check_agentcore_archive(path, entry, expected_commit)
         findings.extend(problems)
         if not manifest or problems:
             continue
         sdk_targets.add(manifest["target"]["id"])
+        bundle_manifests[manifest["target"]["id"]] = archived[f"metask-agentcore-{manifest['version']}-{manifest['target']['id']}/manifest.json"]
         wheel_libraries[tag_of(manifest["target"])] = _library_digest(manifest)
         node_libraries[manifest["target"]["id"]] = _library_digest(manifest)
     wheels = [p for p in assets if p.name.endswith(".whl")]
@@ -1346,6 +1498,17 @@ def verify_dist(
     node_targets = {p.name[len(f"metacodes-node-{entry.version}-") : -len(".tgz")] for p in nodes}
     for target in sorted(sdk_targets - node_targets):
         findings.append(f"this release has no Node package for {target}")
+    runner_targets = []
+    for path in assets:
+        if path.name.startswith(release_archive.RUNNER_PREFIX):
+            runner_target, problems = _check_runner_archive(path, entry, expected_commit, bundle_manifests)
+            findings.extend(problems)
+            if runner_target is not None:
+                runner_targets.append(runner_target)
+    for target in sorted(sdk_targets - set(runner_targets)):
+        findings.append(f"this release has no runner archive for {target}")
+    for target in sorted({t for t in runner_targets if runner_targets.count(t) > 1}):
+        findings.append(f"this release has {runner_targets.count(target)} runner archives for {target}")
     base_archives = [p for p in assets if p.name.startswith(BASE_ARCHIVE_PREFIX)]
     if len(base_archives) != 1:
         findings.append(f"this release must carry exactly one {BASE_ARCHIVE_PREFIX}<version>.tar.gz archive, found {len(base_archives)}")
@@ -1482,7 +1645,7 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         )
         pins = kernel_pins.pins(kernels_prefix)
         subprocess.run(
-            [zig, "build", "agentcore:archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}", *pins],
+            [zig, "build", "agentcore:archive", "agentcore:runner-archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}", *pins],
             cwd=str(tree),
             check=True,
         )
@@ -1502,6 +1665,14 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
             doctor_findings = verify_install_prefix.run_doctor(bundle_root, release=True, executable="metacodes-runner")
             if doctor_findings:
                 raise CutError("the rehearsed AgentCore runner failed doctor:\n  " + "\n  ".join(doctor_findings))
+            runner_archives = [p for p in assets_in(dist) if p.name.startswith(release_archive.RUNNER_PREFIX)]
+            if len(runner_archives) != 1:
+                raise CutError(f"the rehearsed release has {len(runner_archives)} runner archives, not one")
+            checked = work / "runner-check"
+            checked.mkdir()
+            runner_problems = check_runner(bundle_root, runner_archives[0], checked)
+            if runner_problems:
+                raise CutError("the rehearsed runner archive failed its check:\n  " + "\n  ".join(runner_problems))
         base_archives = [p for p in assets_in(dist) if p.name.startswith(BASE_ARCHIVE_PREFIX)]
         if len(base_archives) == 1:
             verify_base_consumer(tree, base_archives[0], work / "base-consumer", zig=zig)
@@ -1543,6 +1714,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     door.add_argument("--product", choices=PRODUCTS, required=True)
     door.add_argument("--dist", type=Path, required=True)
     door.add_argument("--published-sums", type=Path)
+    runner_check = commands.add_parser("check-runner", help="run doctor with a separate runner in place of the one a copy of the bundle carries")
+    runner_check.add_argument("--bundle", type=Path, required=True, help="unpacked AgentCore bundle; it is copied, never changed")
+    runner_check.add_argument("--runner", type=Path, required=True, help="agentcore-runner archive, or the directory agentcore:runner stages")
     run_it = commands.add_parser("rehearse")
     run_it.add_argument("--target", required=True)
     run_it.add_argument("--work", type=Path, required=True)
@@ -1608,6 +1782,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"agentcore_release: {finding}", file=sys.stderr)
                 return 1
             print(f"{len(assets_in(args.dist))} deliverables are one consistent release")
+        elif args.command == "check-runner":
+            with tempfile.TemporaryDirectory() as scratch:
+                findings = check_runner(args.bundle.resolve(), args.runner.resolve(), Path(scratch))
+            if findings:
+                for finding in findings:
+                    print(f"agentcore_release: {finding}", file=sys.stderr)
+                return 1
+            print(f"{args.runner.name} passes doctor in {args.bundle.resolve().name}")
         elif args.command == "rehearse":
             args.work.mkdir(parents=True, exist_ok=True)
             print(rehearse(root, args.target, args.work))

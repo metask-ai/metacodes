@@ -15,6 +15,10 @@ manifest identity:
              the same GNU build ID, and a `.gnu_debuglink` whose file name
              and CRC-32 match. The symbols are never part of the unit itself.
 
+`package_agentcore.py --runner` also packs `agentcore-runner-<version>-<target-id>`
+here: the runner built for one AgentCore bundle, with a `runner-manifest.json`
+that names that bundle by the SHA-256 of its `manifest.json`.
+
 Channels gate what may be archived (#47 Q1/Q3): a pre-release version
 (`X.Y.Z-<pre>+<commit12>`) archives from any commit that is not itself a release;
 a stable version requires a clean source tree and a tag. For the CLI that is the
@@ -56,6 +60,10 @@ ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ZIP_COMPRESSION_LEVEL = 9
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
 KINDS = ("agentcore", "cli")
+RUNNER_PREFIX = "agentcore-runner-"
+RUNNER_SCHEMA = "metacodes.agentcore-runner/v1"
+RUNNER_MANIFEST = "runner-manifest.json"
+RUNNER_LICENSES = ("licenses/metacodes-LICENSE", "licenses/quickjs-LICENSE")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract  # noqa: E402  (same directory, stdlib only)
@@ -438,6 +446,66 @@ def write_lean_kernel_archive(
     return write_immutable(output_dir, coordinate, members, as_zip=target_os == "windows", also_xz=True)
 
 
+def runner_executable(target_os: str) -> str:
+    return f"bin/metacodes-runner{'.exe' if target_os == 'windows' else ''}"
+
+
+def runner_files(target_os: str) -> tuple[str, ...]:
+    return (runner_executable(target_os), *RUNNER_LICENSES)
+
+
+def runner_manifest(runner_root: Path, bundle_root: Path, optimize: str) -> dict:
+    bundle = load_bundle(bundle_root, "agentcore")
+    source = bundle.manifest["source"]
+    files = []
+    for relative in runner_files(bundle.target_os):
+        payload = runner_root.joinpath(*PurePosixPath(relative).parts)
+        if payload.is_symlink() or not payload.is_file():
+            raise ValueError(f"runner payload is not a regular file: {payload}")
+        files.append({"path": relative, "sha256": sha256_file(payload)})
+    return {
+        "schema": RUNNER_SCHEMA,
+        "version": bundle.version,
+        "target": bundle.manifest["target"]["id"],
+        "source": {"commit": source["commit"], "dirty": source["dirty"]},
+        "build": {"optimize": optimize},
+        "agentcore": {
+            "version": bundle.version,
+            "abi_revision": bundle.manifest["contract"]["binary_abi_revision"],
+            "manifest_sha256": sha256_file(bundle_root / "manifest.json"),
+        },
+        "files": files,
+    }
+
+
+def write_runner_manifest(runner_root: Path, bundle_root: Path, optimize: str) -> Path:
+    path = runner_root / RUNNER_MANIFEST
+    text = json.dumps(runner_manifest(runner_root, bundle_root, optimize), indent=2) + "\n"
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def write_runner_archive(runner_root: Path, bundle_root: Path, output_dir: Path, git_facts: GitFacts | None) -> tuple[Path, Path]:
+    runner_root = runner_root.resolve()
+    output_dir = output_dir.resolve()
+    for root in (runner_root, bundle_root.resolve()):
+        if output_dir == root or root in output_dir.parents:
+            raise ValueError("archive output directory must not be inside the runner or bundle root")
+    bundle = load_bundle(bundle_root, "agentcore")
+    enforce_channel(bundle, git_facts)
+    try:
+        stated = json.loads((runner_root / RUNNER_MANIFEST).read_text(encoding="utf-8"))
+        optimize = stated["build"]["optimize"]
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid {RUNNER_MANIFEST}: {error}") from error
+    if stated != runner_manifest(runner_root, bundle_root, optimize):
+        raise ValueError(f"{RUNNER_MANIFEST} does not describe this runner and this AgentCore bundle")
+    names = sorted((RUNNER_MANIFEST, *runner_files(bundle.target_os)))
+    members = [(runner_root.joinpath(*PurePosixPath(name).parts), name) for name in names]
+    coordinate = f"{RUNNER_PREFIX}{bundle.version}-{bundle.manifest['target']['id']}"
+    return write_immutable(output_dir, coordinate, members, as_zip=bundle.target_os == "windows")
+
+
 def write_immutable(output_dir: Path, coordinate: str, members: list[tuple[Path, str]], as_zip: bool,
                     file_mode: int | None = None, also_xz: bool = False) -> tuple[Path, Path]:
     """`<coordinate>.zip|.tar.gz` holding each (file, path) under
@@ -566,6 +634,17 @@ def _sdk_fixture(root: Path, target_os: str, target_id: str, version: str = "0.1
     }
     (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return bundle
+
+
+def _runner_fixture(root: Path, bundle: Path, optimize: str = "ReleaseSafe", executable: bytes | None = None) -> Path:
+    target_os = load_bundle(bundle, "agentcore").target_os
+    runner = root / "runner"
+    for relative in runner_files(target_os):
+        payload = runner.joinpath(*PurePosixPath(relative).parts)
+        payload.parent.mkdir(parents=True, exist_ok=True)
+        payload.write_bytes((executable or _program_fixture(target_os)) if relative.startswith("bin/") else b"license\n")
+    write_runner_manifest(runner, bundle, optimize)
+    return runner
 
 
 def _cli_fixture(root: Path, target_os: str, target_id: str, version: str, channel: str, dirty: bool = False,
@@ -759,6 +838,77 @@ class ArchiveTests(unittest.TestCase):
                 runner.unlink()
                 with self.assertRaisesRegex(ValueError, "not a regular file"):
                     write_archive(bundle, root / "other", "agentcore", None)
+
+    def test_the_runner_archive_names_the_bundle_it_was_built_with(self) -> None:
+        for target_os, target in (("windows", "x86_64-windows-msvc"), ("linux", "x86_64-linux-gnu"), ("macos", "aarch64-macos")):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                bundle = _sdk_fixture(root, target_os, target)
+                runner = _runner_fixture(root, bundle)
+                archive, checksum = write_runner_archive(runner, bundle, root / "dist", None)
+                version = "0.1.0-dev+0123456789ab"
+                coordinate = f"agentcore-runner-{version}-{target}"
+                self.assertEqual(archive.name, coordinate + (".zip" if target_os == "windows" else ".tar.gz"))
+                self.assertEqual(checksum.read_text(encoding="ascii"), f"{sha256_file(archive)}  {archive.name}\n")
+                executable = runner_executable(target_os)
+                if target_os == "windows":
+                    with zipfile.ZipFile(archive) as opened:
+                        members = {name: opened.read(name) for name in opened.namelist()}
+                else:
+                    with tarfile.open(archive, "r:gz") as opened:
+                        members = {member.name: opened.extractfile(member).read() for member in opened.getmembers()}
+                        modes = {member.name: member.mode for member in opened.getmembers()}
+                    self.assertEqual({name for name, mode in modes.items() if mode == 0o755}, {f"{coordinate}/{executable}"})
+                    self.assertEqual(set(modes.values()), {0o755, 0o644})
+                self.assertEqual(set(members), {f"{coordinate}/{name}" for name in (RUNNER_MANIFEST, *runner_files(target_os))})
+                manifest = json.loads(members[f"{coordinate}/{RUNNER_MANIFEST}"])
+                self.assertEqual((manifest["schema"], manifest["version"], manifest["target"]), (RUNNER_SCHEMA, version, target))
+                self.assertEqual(manifest["source"], {"commit": COMMIT, "dirty": False})
+                self.assertEqual(manifest["build"], {"optimize": "ReleaseSafe"})
+                self.assertEqual(manifest["agentcore"], {
+                    "version": version, "abi_revision": 26, "manifest_sha256": sha256_file(bundle / "manifest.json"),
+                })
+                self.assertEqual(
+                    {item["path"]: item["sha256"] for item in manifest["files"]},
+                    {name: hashlib.sha256(members[f"{coordinate}/{name}"]).hexdigest() for name in runner_files(target_os)},
+                )
+                again, _ = write_runner_archive(runner, bundle, root / "again", None)
+                self.assertEqual(again.read_bytes(), archive.read_bytes())
+
+    def test_a_runner_that_left_its_manifest_or_its_bundle_is_not_archived(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = _sdk_fixture(root, "linux", "x86_64-linux-gnu")
+            runner = _runner_fixture(root, bundle)
+            executable = runner / runner_executable("linux")
+            built = executable.read_bytes()
+            executable.write_bytes(built + b"tampered")
+            with self.assertRaisesRegex(ValueError, "does not describe this runner"):
+                write_runner_archive(runner, bundle, root / "dist", None)
+            executable.write_bytes(built)
+            other = _sdk_fixture(root / "other", "linux", "x86_64-linux-gnu", overrides={"bin/rg": "another build"})
+            with self.assertRaisesRegex(ValueError, "does not describe this runner"):
+                write_runner_archive(runner, other, root / "dist", None)
+            with self.assertRaisesRegex(ValueError, "must not be inside"):
+                write_runner_archive(runner, bundle, runner / "dist", None)
+            executable.unlink()
+            with self.assertRaisesRegex(ValueError, "not a regular file"):
+                write_runner_archive(runner, bundle, root / "dist", None)
+            (runner / RUNNER_MANIFEST).unlink()
+            with self.assertRaisesRegex(ValueError, "invalid runner-manifest.json"):
+                write_runner_archive(runner, bundle, root / "dist", None)
+            self.assertFalse((root / "dist").exists())
+
+    def test_a_stable_runner_follows_the_sdk_channel_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = _sdk_fixture(root, "linux", "x86_64-linux-gnu", version="0.13.0")
+            runner = _runner_fixture(root, bundle)
+            with self.assertRaisesRegex(ValueError, "archives only at its tag"):
+                write_runner_archive(runner, bundle, root / "dist", GitFacts(head_tag="0.10.0", head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0"))
+            facts = GitFacts(head_tag="agentcore-v0.13.0", head_commit=COMMIT, agentcore_tag="agentcore-v0.13.0")
+            archive, _ = write_runner_archive(runner, bundle, root / "dist", facts)
+            self.assertEqual(archive.name, "agentcore-runner-0.13.0-x86_64-linux-gnu.tar.gz")
 
     def test_symbols_archive_holds_the_linked_debug_file_reproducibly(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
