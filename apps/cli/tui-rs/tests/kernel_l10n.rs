@@ -290,7 +290,7 @@ fn switching_language_mid_run_sends_the_same_bytes() {
 
         say(&mut s, "/language zh");
         s.wait_to_show("switched to Chinese", true, |s| {
-            has(s, "中文") || s.footer().contains("快捷键")
+            s.footer().contains("快捷键")
         });
 
         say(&mut s, "again");
