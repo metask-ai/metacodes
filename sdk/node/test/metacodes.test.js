@@ -958,6 +958,287 @@ test('abort stops the active Run', { skip, timeout: TIMEOUT }, async (t) => {
   assert.equal(provider.requests.length, 1);
 });
 
+const HANDLER_CAP = 15_000;
+const ABORT_CAP = 10_000;
+
+function heldPromise(entered) {
+  return new Promise((resolve, reject) => {
+    setTimeout(resolve, HANDLER_CAP, null).unref();
+    entered(resolve, reject);
+  });
+}
+
+function holdingTool() {
+  const calls = [];
+  const waiting = [];
+  const hold = metacodes.tool({
+    name: 'hold',
+    description: 'Answers only when the test does.',
+    handler: (args, context) => heldPromise((resolve) => {
+      calls.push({ context, resolve });
+      for (const waiter of waiting.splice(0)) waiter();
+    }),
+  });
+  const called = async (count = 1) => {
+    while (calls.length < count) await new Promise((resolve) => { waiting.push(resolve); });
+  };
+  return { hold, calls, called };
+}
+
+async function abortedWithoutHandler(session, run) {
+  let cap;
+  const waited = new Promise((_, reject) => {
+    cap = setTimeout(reject, ABORT_CAP, new Error('the Run waited for a handler that never answers'));
+  });
+  session.abort();
+  try {
+    assert.equal((await Promise.race([run, waited])).stopReason, 'aborted');
+  } finally {
+    clearTimeout(cap);
+  }
+}
+
+function toolResults(request) {
+  return request.messages
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+    .filter((block) => block.type === 'tool_result');
+}
+
+test('abort ends a Run whose tool never answers, and the Session stays usable', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['text', 'second']]);
+  const { hold, called } = holdingTool();
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('first');
+  await called();
+  await abortedWithoutHandler(session, run);
+  assert.equal(provider.requests.length, 1);
+  assert.equal((await session.run('second')).text, 'second');
+  const [result] = toolResults(provider.requests[1]);
+  assert.equal(result.is_error, true);
+  assert.match(JSON.stringify(result.content), /outcome is unknown/);
+  session.close();
+  assert.equal(session._handle, null);
+});
+
+test('abort ends a Run whose permission prompt never answers and shows no further prompt', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tools', [['hold', {}], ['hold', {}]]], ['text', 'second']]);
+  const { hold, calls } = holdingTool();
+  let prompts = 0;
+  let asked;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), {
+    onUiRequest: () => heldPromise(() => { prompts += 1; asked(); }),
+  });
+  const run = session.run('first');
+  await prompted;
+  await abortedWithoutHandler(session, run);
+  assert.equal((await session.run('second')).stopReason, 'end_turn');
+  assert.equal(prompts, 1);
+  assert.equal(calls.length, 0);
+  const results = toolResults(provider.requests[1]);
+  assert.equal(results.length, 2);
+  for (const result of results) assert.match(JSON.stringify(result.content), /cancelled its permission request before anyone answered/);
+  session.close();
+});
+
+test('abort ends a Run whose question never answers', { skip, timeout: TIMEOUT }, async (t) => {
+  const question = { question: 'Which?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] };
+  const provider = await withProvider(t, [['tool', 'AskUserQuestion', { questions: [question] }], ['text', 'second']]);
+  let asked;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: ['AskUserQuestion'] }, provider, workspace(t), {
+    permissionMode: 'full_access',
+    onUiRequest: (request) => heldPromise(() => asked(request.kind)),
+  });
+  const run = session.run('first');
+  assert.equal(await prompted, 'ask_question');
+  await abortedWithoutHandler(session, run);
+  assert.equal((await session.run('second')).stopReason, 'end_turn');
+  assert.match(JSON.stringify(toolResults(provider.requests[1])), /InputAborted/);
+});
+
+test('abort answers every tool call of the turn and starts no further handler', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tools', Array.from({ length: 12 }, () => ['hold', {}])], ['text', 'second']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('first');
+  await called(2);
+  const started = calls.length;
+  await abortedWithoutHandler(session, run);
+  assert.equal(calls.length, started);
+  assert.equal((await session.run('second')).stopReason, 'end_turn');
+  const results = toolResults(provider.requests[1]);
+  assert.equal(new Set(results.map((result) => result.tool_use_id)).size, 12);
+  const saying = (text) => results.filter((result) => JSON.stringify(result.content).includes(text)).length;
+  assert.equal(saying('outcome is unknown'), started);
+  assert.equal(saying('aborted before this tool started'), 12 - started);
+});
+
+test('a tool answer after the abort changes nothing', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['tool', 'hold', {}], ['echo']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const aborted = session.run('first');
+  await called();
+  await abortedWithoutHandler(session, aborted);
+  const next = session.run('second');
+  await called(2);
+  let serialized = false;
+  calls[0].resolve({ toJSON: () => { serialized = true; } });
+  await new Promise((resolve) => setImmediate(resolve));
+  calls[1].resolve('from the second Run');
+  assert.equal((await next).text, 'saw: from the second Run');
+  assert.equal(serialized, false);
+});
+
+test('a prompt that rejects after the abort fails neither its own Run nor the next', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'ask', {}], ['tool', 'hold', {}], ['text', 'second']]);
+  const ask = metacodes.tool({ name: 'ask', description: 'Needs permission.', handler: () => 'ran' });
+  const { hold, calls, called } = holdingTool();
+  let asked;
+  let reject;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: [], hostTools: [ask, hold] }, provider, workspace(t), {
+    allow: ['hold'],
+    onUiRequest: () => heldPromise((_, fail) => { reject = fail; asked(); }),
+  });
+  const aborted = session.run('first');
+  await prompted;
+  await abortedWithoutHandler(session, aborted);
+  const next = session.run('second');
+  await called();
+  reject(new Error('late'));
+  await new Promise((resolve) => setImmediate(resolve));
+  calls[0].resolve('ran');
+  assert.equal((await next).text, 'second');
+});
+
+test('abort from inside a tool handler or a permission handler ends the Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'stop', {}], ['tool', 'stop', {}]]);
+  let session;
+  const stop = metacodes.tool({ name: 'stop', description: 'Aborts its Run.', handler: () => { session.abort(); return 'answered'; } });
+  const { runtime, session: first } = open(t, { tools: [], hostTools: [stop] }, provider, workspace(t), { permissionMode: 'full_access' });
+  session = first;
+  assert.equal((await session.run('tool')).stopReason, 'aborted');
+  session = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: workspace(t),
+    onUiRequest: (request) => { session.abort(); return request.allowOnce(); },
+  });
+  assert.equal((await session.run('prompt')).stopReason, 'aborted');
+  assert.equal(provider.requests.length, 2);
+});
+
+test('abort leaves another Session\'s Run with the same id waiting', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['tool', 'hold', {}], ['text', 'finished']]);
+  const { hold, calls, called } = holdingTool();
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [], hostTools: [hold] }, provider, root, { permissionMode: 'full_access' });
+  const other = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access' });
+  const otherId = other.describe().session_id;
+  const aborted = session.run('first');
+  const kept = other.run('first');
+  await called(2);
+  assert.deepEqual(calls.map((call) => call.context.runId), [1, 1]);
+  await abortedWithoutHandler(session, aborted);
+  calls.find((call) => call.context.sessionId === otherId).resolve('answered');
+  const result = await kept;
+  assert.equal(result.text, 'finished');
+  assert.match(JSON.stringify(toolResults(provider.requests[2])), /answered/);
+});
+
+test('abort ends a Run whose foreground sub-agent waits for a tool', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', { description: 'child', prompt: 'CHILD', subagent_type: 'general-purpose' }], ['tool', 'hold', {}]]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('delegate');
+  await called();
+  assert.equal(calls[0].context.jobId, null);
+  await abortedWithoutHandler(session, run);
+  assert.equal(provider.requests.length, 2);
+});
+
+test('abort of a Run leaves a background sub-agent\'s tool call waiting', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}], ['echo']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('PARENT delegate');
+  await called(2);
+  const background = calls.find((call) => call.context.jobId !== null);
+  assert.ok(background);
+  await abortedWithoutHandler(session, run);
+  background.resolve('background answer');
+  assert.equal((await waitForAgentJob(session)).status, 'done');
+  assert.match(JSON.stringify(toolResults(provider.requests.at(-1))), /background answer/);
+});
+
+test('abort ends a waiting tool after a background request gate failure poisoned the Session', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}]]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  let gateCalls = 0;
+  const run = session.run('PARENT delegate', {
+    requestGate: () => {
+      gateCalls += 1;
+      if (gateCalls <= 3) return true;
+      throw new Error('gate failed');
+    },
+  });
+  await called(2);
+  calls.find((call) => call.context.jobId !== null).resolve('ask again');
+  const poisoned = () => {
+    try {
+      session.updateCredential('test-key');
+      return false;
+    } catch (error) {
+      assert.equal(error.code, 'INVALID_STATE');
+      return true;
+    }
+  };
+  while (!poisoned()) await new Promise((resolve) => setTimeout(resolve, 5));
+  await assert.rejects(abortedWithoutHandler(session, run), /gate failed/);
+  await session.closeAsync();
+  assert.equal(session._handle, null);
+});
+
+test('abort ends a Run of a Session made with the exported class', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}]]);
+  const { hold, called } = holdingTool();
+  const runtime = new metacodes.Runtime({ tools: [], hostTools: [hold] });
+  t.after(() => runtime.close());
+  const session = new metacodes.Session(runtime, 'mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: workspace(t), permissionMode: 'full_access',
+  });
+  const run = session.run('first');
+  await called();
+  await abortedWithoutHandler(session, run);
+});
+
+test('an aborted tool call is saved once with its unknown outcome', { skip, timeout: TIMEOUT }, (t) => {
+  const root = workspace(t);
+  const sessionsDir = path.join(root, 'sessions');
+  const child = spawnSync(process.execPath, ['-e', `
+    const [sdk, mock, sessionsDir, workspace] = process.argv.slice(1);
+    const metacodes = require(sdk);
+    require(mock).startMockProvider([['tool', 'hold', {}]]).then(async (provider) => {
+      let session;
+      const hold = metacodes.tool({ name: 'hold', description: 'Never answers.', handler: () => { setImmediate(() => session.abort()); return new Promise(() => {}); } });
+      const runtime = new metacodes.Runtime({ tools: [], hostTools: [hold], sessionsDir });
+      session = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace, permissionMode: 'full_access', persistTranscript: true });
+      const result = await session.run('first');
+      runtime.close();
+      await provider.close();
+      process.stdout.write(result.stopReason + ' ' + result.transcriptOutcome);
+    });
+  `, path.join(__dirname, '..'), path.join(__dirname, 'mock_provider.js'), sessionsDir, root], { encoding: 'utf8', timeout: TIMEOUT });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, 'aborted written');
+  const saved = fs.readdirSync(sessionsDir, { recursive: true }).filter((name) => path.basename(name) === 'transcript.jsonl');
+  assert.equal(saved.length, 1);
+  const transcript = fs.readFileSync(path.join(sessionsDir, saved[0]), 'utf8');
+  assert.equal(transcript.match(/"tool_result"/g).length, 1);
+  assert.match(transcript, /outcome is unknown/);
+});
+
 test('a finished stream handle does not abort a later Run', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['text', 'earlier'], ['tool', 'wait', {}], ['text', 'active run finished']]);
   const { wait, started, release } = blockingTool();

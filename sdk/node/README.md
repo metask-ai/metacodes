@@ -123,7 +123,12 @@ event loop, so an abort in the same synchronous code as `run()` or `stream()`
 ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
 is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
 the run's first request still ends it `aborted` without a request, after its
-`run_state` `starting` event. `session.submit(text)` adds
+`run_state` `starting` event. An abort does not wait for the run's tool handlers
+or for `onUiRequest`: a tool call without an answer fails with a text that says
+its outcome is unknown, a prompt is cancelled, and a handler that has not been
+called yet is not called. The handler itself keeps running, and what it returns
+or throws after the abort is ignored. A background sub-agent's tool calls are
+not part of the run and keep waiting. `session.submit(text)` adds
 user input to the active run. `session.updateCredential(apiKey)` replaces the provider key in place,
 also during a run and from inside a tool or handler: every request sent
 afterwards (the run's next turn, a retry) carries it, and a request already

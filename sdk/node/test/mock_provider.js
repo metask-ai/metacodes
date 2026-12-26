@@ -3,6 +3,7 @@
 // Each request takes the next script step:
 //   ['text', '...']            one text block, end_turn
 //   ['tool', name, inputObject] one tool_use block
+//   ['tools', [[name, inputObject], ...]] one tool_use block per entry
 //   ['echo']                   "saw: " + the last tool_result text it received
 //   ['status', code, headers, bodyObject]  that non-2xx JSON
 //   ['thinking_cut', '...']    one thinking delta, then the body ends with no
@@ -41,12 +42,14 @@ function textResponse(index, text) {
   ]);
 }
 
-function toolResponse(index, name, input) {
+function toolsResponse(index, calls) {
   return sse([
     start(index),
-    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `toolu_${index}`, name, input: {} } }],
-    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }],
-    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ...calls.flatMap(([name, input], block) => [
+      ['content_block_start', { type: 'content_block_start', index: block, content_block: { type: 'tool_use', id: block ? `toolu_${index}_${block}` : `toolu_${index}`, name, input: {} } }],
+      ['content_block_delta', { type: 'content_block_delta', index: block, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } }],
+      ['content_block_stop', { type: 'content_block_stop', index: block }],
+    ]),
     ...finish('tool_use'),
   ]);
 }
@@ -122,7 +125,8 @@ async function startMockProvider(script) {
       if (request.url.endsWith('/chat/completions')) {
         payload = step[0] === 'tool' ? openaiToolResponse(step[1], step[2]) : openaiTextResponse(step[0] === 'text' ? step[1] : 'unsupported step');
       } else if (request.url.endsWith('/responses')) payload = responsesTextResponse(step[0] === 'text' ? step[1] : 'unsupported step');
-      else if (step[0] === 'tool') payload = toolResponse(index, step[1], step[2]);
+      else if (step[0] === 'tool') payload = toolsResponse(index, [[step[1], step[2]]]);
+      else if (step[0] === 'tools') payload = toolsResponse(index, step[1]);
       else if (step[0] === 'echo') payload = textResponse(index, `saw: ${lastToolResult(body)}`);
       else if (step[0] === 'thinking_cut') payload = thinkingCutResponse(index, step[1]);
       else payload = textResponse(index, step[1]);
