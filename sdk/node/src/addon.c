@@ -272,6 +272,69 @@ static int get_model_capabilities(napi_env env, napi_value object, const char *n
     return 1;
 }
 
+typedef struct {
+    metask_agentcore_prompt_profile_v1 value;
+    metask_agentcore_prompt_section_v1 *sections;
+    owned_t *strings;
+    uint32_t count;
+} prompt_profile_t;
+
+static void free_prompt_profile(prompt_profile_t *profile) {
+    if (profile->strings != NULL) for (uint32_t i = 0; i < profile->count * 2; ++i) free(profile->strings[i].ptr);
+    free(profile->strings);
+    free(profile->sections);
+    memset(profile, 0, sizeof(*profile));
+}
+
+static int get_prompt_profile(napi_env env, napi_value array, prompt_profile_t *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t count = 0;
+    if (napi_get_array_length(env, array, &count) != napi_ok) {
+        napi_throw_type_error(env, NULL, "promptProfile must be an array");
+        return 0;
+    }
+    if (count > 0) {
+        out->sections = (metask_agentcore_prompt_section_v1 *)calloc(count, sizeof(*out->sections));
+        out->strings = (owned_t *)calloc((size_t)count * 2, sizeof(*out->strings));
+        if (out->sections == NULL || out->strings == NULL) {
+            free_prompt_profile(out);
+            napi_throw_error(env, NULL, "out of memory");
+            return 0;
+        }
+        out->count = count;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        napi_value section, order;
+        metask_agentcore_prompt_section_v1 *entry = &out->sections[i];
+        if (napi_get_element(env, array, i, &section) != napi_ok ||
+            !get_property_u32(env, section, "opCode", &entry->op_code) ||
+            !get_property_string(env, section, "id", &out->strings[i * 2]) ||
+            napi_get_named_property(env, section, "order", &order) != napi_ok ||
+            napi_get_value_int64(env, order, &entry->order) != napi_ok ||
+            !get_property_string(env, section, "text", &out->strings[i * 2 + 1]) ||
+            !get_property_u32(env, section, "interpolate", &entry->interpolate)) {
+            free_prompt_profile(out);
+            return 0;
+        }
+        entry->struct_size = (uint32_t)sizeof(*entry);
+        entry->id = view_of(&out->strings[i * 2]);
+        entry->text = view_of(&out->strings[i * 2 + 1]);
+    }
+    out->value.struct_size = (uint32_t)sizeof(out->value);
+    out->value.sections = out->sections;
+    out->value.section_count = count;
+    return 1;
+}
+
+static int get_property_prompt_profile(napi_env env, napi_value object, const char *name, prompt_profile_t *out) {
+    napi_value value;
+    napi_valuetype type;
+    if (napi_get_named_property(env, object, name, &value) != napi_ok) return 0;
+    if (napi_typeof(env, value, &type) != napi_ok) return 0;
+    if (type == napi_undefined || type == napi_null) return 1;
+    return get_prompt_profile(env, value, out);
+}
+
 /* ---------- blocking calls into JavaScript (tool calls, UI requests) ---------- */
 
 typedef struct {
@@ -1368,6 +1431,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
     model_capabilities_t model_capabilities = {0};
+    prompt_profile_t prompt_profile = {0};
     metask_agentcore_session_host_config_v1 host;
     memset(&host, 0, sizeof(host));
     host.struct_size = (uint32_t)sizeof(host);
@@ -1394,7 +1458,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_string_list(env, cfg, "allow", &allow) ||
         !get_string_list(env, cfg, "ask", &ask) ||
         !get_string_list(env, cfg, "deny", &deny) ||
-        !get_model_capabilities(env, cfg, "modelCapabilities", &model_capabilities))
+        !get_model_capabilities(env, cfg, "modelCapabilities", &model_capabilities) ||
+        !get_property_prompt_profile(env, cfg, "promptProfile", &prompt_profile))
         goto done;
 
     host.api_key = view_of(&api_key);
@@ -1422,6 +1487,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.struct_size = (uint32_t)sizeof(config);
     config.host = &host;
     config.model = view_of(&model);
+    if (prompt_profile.value.struct_size != 0) config.prompt_profile = &prompt_profile.value;
     config.new_session_id = view_of(&new_session_id);
     config.persist_transcript = persist_transcript;
     config.auto_title_code = auto_title_code;
@@ -1501,6 +1567,7 @@ done:
     free_list(&ask);
     free_list(&deny);
     free_model_capabilities(&model_capabilities);
+    free_prompt_profile(&prompt_profile);
     return external;
 }
 
@@ -2032,6 +2099,28 @@ static napi_value session_set_model(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+static napi_value session_set_prompt_profile(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    napi_valuetype type;
+    prompt_profile_t profile = {0};
+    if (napi_typeof(env, argv[1], &type) != napi_ok) return NULL;
+    if (type != napi_null && !get_prompt_profile(env, argv[1], &profile)) return NULL;
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = g_api->session_control->set_prompt_profile(
+        session->handle, type == napi_null ? NULL : &profile.value, &diagnostic);
+    free_prompt_profile(&profile);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        throw_status(env, "session.set_prompt_profile", status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    return NULL;
+}
+
 static napi_value session_set_permission_mode(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2];
@@ -2284,6 +2373,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionAppendInput", session_append_input);
     EXPORT("sessionSetModel", session_set_model);
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
+    EXPORT("sessionSetPromptProfile", session_set_prompt_profile);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);
     EXPORT("sessionDestroy", session_destroy);
     napi_value lifecycle;

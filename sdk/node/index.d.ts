@@ -160,6 +160,11 @@ export interface WebSearchBackend {
   authScheme?: string;
 }
 
+export type PromptProfileEntry =
+  | { op: 'add'; id: string; text: string; order?: number; interpolate?: boolean }
+  | { op: 'replace'; id: string; text: string; order?: 0; interpolate?: boolean }
+  | { op: 'remove'; id: string; text?: ''; order?: 0; interpolate?: false };
+
 export type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
 
 export interface SessionOptions {
@@ -186,6 +191,8 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   modelCapabilities?: readonly ModelCapability[];
+  /** Edits to the named sections of the system prompt, in order. */
+  promptProfile?: readonly PromptProfileEntry[] | null;
   webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
@@ -245,6 +252,8 @@ export class Session {
   appendInput(input: string | readonly InputPart[]): void;
   continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
   setModel(model: string): void;
+  /** Replaces the prompt profile while no Run is active; null clears it. */
+  setPromptProfile(profile: readonly PromptProfileEntry[] | null): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
   rewindToUserMessage(position: number): void;

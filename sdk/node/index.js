@@ -44,6 +44,7 @@ function permissionModeCode(name) {
   return Object.hasOwn(PERMISSION_MODES, snake) ? PERMISSION_MODES[snake] : null;
 }
 const LOG_LEVELS = { debug: 1, info: 2, warn: 3, error: 4 };
+const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const CAPABILITY_SUPPORTED = 1;
@@ -221,6 +222,21 @@ function copyContextBlocks(blocks) {
   });
 }
 
+function copyPromptProfile(profile) {
+  if (!Array.isArray(profile)) throw new TypeError('promptProfile must be an array');
+  return Array.from(profile, (section) => {
+    if (section === null || typeof section !== 'object') throw new TypeError('a promptProfile entry must be an object');
+    const { op, id, order = 0, text = '', interpolate = false, ...rest } = section;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`a promptProfile entry has no field ${unknown}`);
+    if (typeof op !== 'string' || !Object.hasOwn(PROMPT_OPS, op)) throw new TypeError(`promptProfile op must be one of ${Object.keys(PROMPT_OPS).join(', ')}`);
+    if (typeof id !== 'string' || typeof text !== 'string') throw new TypeError('promptProfile id and text must be strings');
+    if (!Number.isSafeInteger(order)) throw new TypeError('promptProfile order must be a safe integer');
+    if (typeof interpolate !== 'boolean') throw new TypeError('promptProfile interpolate must be a boolean');
+    return { opCode: PROMPT_OPS[op], id, order, text, interpolate: interpolate ? 1 : 0 };
+  });
+}
+
 function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
@@ -245,6 +261,10 @@ function once(handle, fallbackStatus) {
     done = true;
     native.completeCall(handle, status ?? fallbackStatus, text ?? '');
   };
+}
+
+function busyError() {
+  return Object.assign(new Error('a Run is active on this session'), { code: 'BUSY' });
 }
 
 function wasAborted(run) {
@@ -516,12 +536,14 @@ class Session {
       ask = [],
       deny = [],
       modelCapabilities = [],
+      promptProfile,
       webSearch,
       onEvent,
       onUiRequest,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
     const backend = webSearchBackend(webSearch);
+    const profile = promptProfile == null ? null : copyPromptProfile(promptProfile);
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
     }
@@ -600,6 +622,7 @@ class Session {
         ask,
         deny,
         modelCapabilities: capabilities,
+        promptProfile: profile,
       },
       (kind, a, b) => this._dispatch(kind, a, b),
     );
@@ -956,6 +979,11 @@ class Session {
   setModel(model) {
     this._native.sessionSetModel(this._handle, model);
     this.model = model;
+  }
+
+  setPromptProfile(profile) {
+    if (this._active) throw busyError();
+    this._native.sessionSetPromptProfile(this._handle, profile === null ? null : copyPromptProfile(profile));
   }
 
   setPermissionMode(mode) {

@@ -114,6 +114,10 @@ The kernel and the CLI accept `full_access` and `full-access` too, for
 `bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
 
+Node's `runtime.session()` takes `promptProfile`
+(`SessionCreateConfigV1.prompt_profile`), and `session.setPromptProfile()`
+replaces or clears it while idle (`session_control->set_prompt_profile`).
+
 A Node tool handler throws `ToolError` to give the model its text without the
 `Name: ` prefix, and `onUiRequest` returns `UI_CANCELLED` or `UI_UNRENDERABLE`
 for a prompt nobody answered. A tool handler's `context.signal` and a prompt's
