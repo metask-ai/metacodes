@@ -43,6 +43,7 @@ function permissionModeCode(name) {
   const snake = name.replaceAll('-', '_');
   return Object.hasOwn(PERMISSION_MODES, snake) ? PERMISSION_MODES[snake] : null;
 }
+const LOG_LEVELS = { debug: 1, info: 2, warn: 3, error: 4 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const CAPABILITY_SUPPORTED = 1;
@@ -157,6 +158,27 @@ function copyCapabilities(entries) {
     const imageCode = imageInput === undefined ? 0 : imageInput ? CAPABILITY_SUPPORTED : CAPABILITY_UNSUPPORTED;
     return { model, imageInput: imageCode, maxInputTokens, maxTokens };
   });
+}
+
+function runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile, logStderr }) {
+  const strings = { stateDir, sessionsDir, logModules, logFile };
+  for (const [name, value] of Object.entries(strings)) {
+    if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  }
+  if (logLevel !== undefined && !Object.hasOwn(LOG_LEVELS, logLevel)) {
+    throw new Error(`logLevel must be one of ${Object.keys(LOG_LEVELS).join(', ')}`);
+  }
+  if (logStderr !== undefined && typeof logStderr !== 'boolean') throw new TypeError('logStderr must be a boolean');
+  if (!Object.values(strings).some(Boolean) && logLevel === undefined && logStderr === undefined) return null;
+  const resolved = (value) => (value ? path.resolve(value) : '');
+  return {
+    stateDir: resolved(stateDir),
+    sessionsDir: resolved(sessionsDir),
+    logModules: logModules ?? '',
+    logFile: resolved(logFile),
+    logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
+    logStderrCode: logStderr === false ? 1 : 0,
+  };
 }
 
 function webSearchBackend(value) {
@@ -317,14 +339,14 @@ class AgentCoreError extends Error {
 
 class Runtime {
   /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, sessionsDir?: string}} [options]
+   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, stateDir?: string, sessionsDir?: string, logLevel?: string, logModules?: string, logFile?: string, logStderr?: boolean}} [options]
    */
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, sessionsDir } = {}) {
+  constructor({
+    tools = DEFAULT_TOOLS, hostTools = [], library, preview = false,
+    stateDir, sessionsDir, logLevel, logModules, logFile, logStderr,
+  } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
-    if (sessionsDir !== undefined && typeof sessionsDir !== 'string') {
-      throw new TypeError('sessionsDir must be a string');
-    }
-    const resolvedSessionsDir = sessionsDir ? path.resolve(sessionsDir) : '';
+    const processSettings = runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile, logStderr });
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -339,7 +361,7 @@ class Runtime {
     }));
     this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
       this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
-    }, preview, resolvedSessionsDir);
+    }, preview, processSettings);
   }
 
   _dispatchTool(handle, index, args, context) {

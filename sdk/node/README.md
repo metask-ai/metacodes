@@ -183,6 +183,27 @@ const session = runtime.session('…', {
 });
 ```
 
+## State directory and logging
+
+The library keeps its state under `~/.metacodes` (or `METACODES_HOME`) unless
+the Runtime names another place, and logs to stderr:
+
+```js
+const runtime = new metacodes.Runtime({
+  stateDir: path.join(app.getPath('userData'), 'agent'),
+  logLevel: 'info',                // else METACODES_LOG decides
+  logModules: 'provider:debug',    // per-module levels, needs logLevel
+  logFile: path.join(app.getPath('logs'), 'agent.log'),
+  logStderr: false,
+});
+```
+
+`sessionsDir` moves only the saved sessions; without it they go where
+`METACODES_SESSIONS_DIR` or `METASK_HOME` says, else under `stateDir`. These settings belong to the process: pass them
+to the first Runtime. A later Runtime may repeat them or leave them all out;
+different ones throw an `Error` with `code` `INVALID_ARGUMENT`, and so does a
+`stateDir` given after an earlier Runtime has already settled on another one.
+
 ## Where the native pieces come from
 
 With `npm install @metask-labs/agentcore`, the platform package holds the
