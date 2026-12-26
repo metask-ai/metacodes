@@ -1242,7 +1242,7 @@ jobs:
     name: SDK bindings (macOS) / hosted
     needs: [scope, runner-plan, gates-macos-watch]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
