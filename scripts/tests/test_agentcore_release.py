@@ -667,6 +667,13 @@ class PackageInputsTest(Tree):
         with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
             self.build(bundle)
 
+    def test_a_replaced_bin_file_is_refused(self) -> None:
+        bundle = self.dev_bundle(overrides={"bin/metacodes-runner": "bundled runner"})
+        (bundle / "bin" / "metacodes-runner").write_bytes(b"another runner")
+        with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch: bin/metacodes-runner"):
+            self.build(bundle)
+        self.assertFalse(self.out.exists())
+
     def test_a_formal_package_refuses_a_development_bundle(self) -> None:
         with self.assertRaisesRegex(SystemExit, "cannot go into a formal release"):
             self.build(self.dev_bundle(), formal=True)
@@ -748,7 +755,7 @@ class NodeBundleTest(unittest.TestCase):
         self.assertIn(f"the bundle is for {target}", proc.stderr)
         self.assertFalse(built.exists())
 
-    def test_the_node_package_carries_the_listed_bin_files_and_no_other(self) -> None:
+    def host_build(self) -> tuple:
         target_os = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
         architecture = {"arm64": "aarch64", "aarch64": "aarch64"}.get(platform.machine().lower(), "x86_64")
         version = contract.sdk_version(ROOT)
@@ -759,17 +766,33 @@ class NodeBundleTest(unittest.TestCase):
             work, target_os, f"{architecture}-{target_os}", version=version, revision=contract.abi_revision(ROOT), architecture=architecture,
             overrides={f"bin/rg{suffix}": "ripgrep", "bin/ripgrep-LICENSE-MIT": "MIT"},
         )
-        (bundle / "bin" / f"metacodes-runner{suffix}").write_bytes(b"put beside the bundle's own files")
         (work / "node_api.h").write_text("", encoding="utf-8")
         (work / "cc").write_text("require('node:fs').writeFileSync(process.argv[process.argv.indexOf('-o') + 1], 'addon');\n", encoding="utf-8")
         out = work / "out"
-        proc = subprocess.run(
-            ["node", str(ROOT / "sdk" / "node" / "scripts" / "build.js"), "--bundle", str(bundle), "--out", str(out)],
-            cwd=str(work),
-            env={**os.environ, "ZIG": shutil.which("node"), "NODE_INCLUDE_DIR": str(work)},
-            capture_output=True,
-            text=True,
-        )
+
+        def run() -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["node", str(ROOT / "sdk" / "node" / "scripts" / "build.js"), "--bundle", str(bundle), "--out", str(out)],
+                cwd=str(work),
+                env={**os.environ, "ZIG": shutil.which("node"), "NODE_INCLUDE_DIR": str(work)},
+                capture_output=True,
+                text=True,
+            )
+
+        return bundle, suffix, out, run
+
+    def test_the_node_package_refuses_a_replaced_bin_file(self) -> None:
+        bundle, suffix, out, run = self.host_build()
+        (bundle / "bin" / f"rg{suffix}").write_bytes(b"another ripgrep")
+        proc = run()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn(f"bin/rg{suffix} is not the file its manifest pins", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_the_node_package_carries_the_listed_bin_files_and_no_other(self) -> None:
+        bundle, suffix, out, run = self.host_build()
+        (bundle / "bin" / f"metacodes-runner{suffix}").write_bytes(b"put beside the bundle's own files")
+        proc = run()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         library = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["shared_library"]["path"].rpartition("/")[2]
         self.assertEqual(
@@ -826,6 +849,16 @@ def node_fixture(dist: Path, version: str, library: bytes, target: str = TARGET,
     return path
 
 
+def clear_executable_bits(archive: Path) -> None:
+    held = release.read_archive(archive)
+    with tarfile.open(archive, "w:gz") as out:
+        for key, data in held.items():
+            info = tarfile.TarInfo(key)
+            info.size = len(data)
+            info.mode = 0o644
+            out.addfile(info, io.BytesIO(data))
+
+
 class DoorTest(Tree):
     """verify_dist over a real release directory, then one defect at a time."""
 
@@ -861,6 +894,7 @@ class DoorTest(Tree):
         archive, = self.dist.glob("agentcore-runner-*.tar.gz")
         coordinate = archive.name[: -len(".tar.gz")]
         held = release.read_archive(archive)
+        executable = release.executable_members(archive)
         manifest = json.loads(held[f"{coordinate}/runner-manifest.json"])
         change(manifest)
         held[f"{coordinate}/runner-manifest.json"] = json.dumps(manifest).encode()
@@ -869,6 +903,7 @@ class DoorTest(Tree):
             for key, data in held.items():
                 info = tarfile.TarInfo(key)
                 info.size = len(data)
+                info.mode = 0o755 if key in executable else 0o644
                 out.addfile(info, io.BytesIO(data))
 
     def findings(self, published=(), root=None) -> str:
@@ -1037,6 +1072,34 @@ class DoorTest(Tree):
                 archive.write_bytes(original)
                 self.rewrite_runner(members=change)
                 self.assertIn(message, self.findings())
+
+    def test_a_runner_archive_whose_runner_is_not_executable_is_refused(self) -> None:
+        archive, = self.dist.glob("agentcore-runner-*.tar.gz")
+        self.rewrite_runner()
+        self.assertEqual(self.findings(), "")
+        clear_executable_bits(archive)
+        self.assertEqual(self.findings(), f"{archive.name}: bin/metacodes-runner is not executable")
+
+    def test_a_runner_archive_is_held_to_the_tag_and_the_ledger_on_its_own(self) -> None:
+        entry = contract.load_ledger(self.root).by_version("0.13.0")
+        for commit, dirty, revision, message in (
+            (self.head, False, 26, None),
+            ("f" * 40, False, 26, f"was built from {'f' * 40}, but AgentCore 0.13.0 is built by agentcore-v0.13.0 at {self.head}"),
+            (self.head, True, 26, "was built from a dirty tree"),
+            (self.head, False, 25, "speaks ABI revision 25, but the ledger maps AgentCore 0.13.0 to revision 26"),
+        ):
+            with self.subTest(message):
+                where = Path(tempfile.mkdtemp(dir=self._tmp.name))
+                bundle = release_archive._sdk_fixture(where, "linux", TARGET, version="0.13.0", commit=commit, revision=revision)
+                manifest_path = bundle / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest["source"]["dirty"] = dirty
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                runner = release_archive._runner_fixture(where, bundle)
+                members = [(runner / name, name) for name in ("runner-manifest.json", *release_archive.runner_files("linux"))]
+                archive, _ = release_archive.write_immutable(where / "dist", f"agentcore-runner-0.13.0-{TARGET}", members, as_zip=False)
+                target, findings = release._check_runner_archive(archive, entry, self.head, {TARGET: manifest_path.read_bytes()})
+                self.assertEqual((target, findings), (TARGET, [] if message is None else [f"{archive.name} {message}"]))
 
     def test_a_missing_base_archive_is_refused(self) -> None:
         for path in self.dist.glob("metacodes_base-*"):
@@ -1653,6 +1716,22 @@ class RunnerCheckTest(unittest.TestCase):
         self.assertEqual(self.check(archive), [])
         self.assertEqual(self.ran(), ["separate --version", "separate doctor"])
         self.assertEqual({path: path.read_bytes() for path in self.bundle.rglob("*") if path.is_file()}, before)
+
+    def test_a_runner_archive_whose_runner_is_not_executable_never_runs(self) -> None:
+        archive, _ = release_archive.write_runner_archive(
+            self.runner(), self.bundle, self.root / "dist",
+            release_archive.GitFacts(head_tag="agentcore-v0.13.0", head_commit=release_archive.COMMIT, agentcore_tag="agentcore-v0.13.0"),
+        )
+        clear_executable_bits(archive)
+        self.assertEqual(self.check(archive), [f"{archive.name}: bin/metacodes-runner is not executable"])
+        self.assertEqual(self.ran(), [])
+
+    def test_a_windows_runner_archive_needs_no_executable_bit(self) -> None:
+        where = Path(tempfile.mkdtemp(dir=self.root))
+        bundle = release_archive._sdk_fixture(where, "windows", "x86_64-windows-msvc")
+        archive, _ = release_archive.write_runner_archive(release_archive._runner_fixture(where, bundle), bundle, where / "dist", None)
+        self.assertEqual(release.executable_members(archive), set())
+        self.assertEqual(release.runner_mode_findings(archive, "windows"), [])
 
     def test_a_runner_doctor_refuses_is_reported_although_the_bundled_one_passes(self) -> None:
         self.assertEqual(self.check(self.runner(match=False)), ["doctor: tinykg match is False, expected true"])

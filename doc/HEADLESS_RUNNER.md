@@ -58,14 +58,19 @@ bundle is a `ReleaseSmall` build. The archive holds `bin/metacodes-runner[.exe]`
 two licenses and `runner-manifest.json`, whose `agentcore.manifest_sha256` is the
 SHA-256 of the `manifest.json` of the one bundle it was built with. Check it
 against the release's `SHA256SUMS`, compare that field with the bundle, and
-unpack it over the bundle, where it replaces the bundled runner:
+unpack it over a copy of the bundle, where it replaces the bundled runner:
 
 ```sh
-tar -xzf agentcore-runner-<version>-<target>.tar.gz --strip-components=1 -C <bundle>
+cp -R <bundle> <copy>
+tar -xzf agentcore-runner-<version>-<target>.tar.gz --strip-components=1 -C <copy>
 ```
 
+The copy no longer matches its own `manifest.json`, which pins the bundled
+runner. Use it only to run the runner: `check-runner` and the archive, wheel and
+Node package scripts refuse it, so package from the original bundle.
+
 The runner finds ripgrep, TinyKG and the Lean kernel relative to its own
-location, so it works only in the bundle's `bin/`. From a checkout, with the
+location, so it works only in the `bin/` of that copy. From a checkout, with the
 target and Lean kernel options of `agentcore:bundle`:
 
 | Command | Result |

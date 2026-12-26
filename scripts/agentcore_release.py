@@ -1222,6 +1222,15 @@ def runner_findings(name: str, members: Dict[str, bytes], bundle_manifest: bytes
     return findings
 
 
+def runner_mode_findings(archive: Path, target_os: str) -> List[str]:
+    if not archive.name.endswith(".tar.gz"):
+        return []
+    executable = release_archive.runner_executable(target_os)
+    if f"{archive.name[: -len('.tar.gz')]}/{executable}" in executable_members(archive):
+        return []
+    return [f"{archive.name}: {executable} is not executable"]
+
+
 def _check_runner_archive(path: Path, entry: contract.Release, expected_commit: Optional[str], bundle_manifests: Dict[str, bytes]) -> Tuple[Optional[str], List[str]]:
     suffix = ".zip" if path.name.endswith(".zip") else ".tar.gz"
     prefix = f"{release_archive.RUNNER_PREFIX}{entry.version}-"
@@ -1243,6 +1252,7 @@ def _check_runner_archive(path: Path, entry: contract.Release, expected_commit: 
     findings.extend(runner_findings(path.name, members, bundle_manifest))
     if findings:
         return target, findings
+    findings.extend(runner_mode_findings(path, json.loads(bundle_manifest.decode("utf-8"))["target"]["os"]))
     stated = json.loads(members[release_archive.RUNNER_MANIFEST].decode("utf-8"))
     if expected_commit is not None and stated["source"]["commit"] != expected_commit:
         findings.append(f"{path.name} was built from {stated['source']['commit']}, but AgentCore {entry.version} is built by {entry.tag} at {expected_commit}")
@@ -1302,9 +1312,11 @@ def runner_identity(executable: Path) -> dict:
 
 
 def check_runner(bundle_root: Path, runner: Path, work: Path) -> List[str]:
-    release_archive.load_bundle(bundle_root, "agentcore")
+    bundle = release_archive.load_bundle(bundle_root, "agentcore")
     members = runner_members(runner)
     findings = runner_findings(runner.name, members, (bundle_root / "manifest.json").read_bytes())
+    if not findings and runner.is_file():
+        findings = runner_mode_findings(runner, bundle.target_os)
     if findings:
         return findings
     stated = json.loads(members[release_archive.RUNNER_MANIFEST].decode("utf-8"))
