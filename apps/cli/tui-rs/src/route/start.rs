@@ -331,8 +331,26 @@ pub struct Binder<'a> {
 
 impl Binder<'_> {
     pub fn metask_session_key(&self, catalog: &mut dyn Catalog) -> Option<(Found, Option<String>)> {
+        self.metask_session_key_checked(catalog, true, false)
+    }
+
+    pub fn metask_session_key_checked(
+        &self,
+        catalog: &mut dyn Catalog,
+        allow_refresh: bool,
+        renewal_in_flight: bool,
+    ) -> Option<(Found, Option<String>)> {
         let mut session = self.credentials.metask_session()?;
         if !session.fresh(self.now) {
+            if !allow_refresh {
+                return renewal_in_flight.then_some((
+                    Found {
+                        key: session.access,
+                        origin: Origin::MetaskSignIn,
+                    },
+                    session.gateway,
+                ));
+            }
             let _ = catalog.offers(&json!({ "provider": METASK, "refresh": true }).to_string());
             session = self.credentials.metask_session()?;
             if !session.fresh(now_seconds().max(self.now)) {
@@ -519,16 +537,14 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     let consults_default = !above_default && config.global_default && config.unreadable.is_none();
     let mut default_lookup = None;
     if consults_default && providers.default == Some(ListedDefault::Unresolved) {
-        default_lookup = Some(look_up_stored_default(
-            catalog,
-            &credentials,
-            metask_key_requested,
-        ));
-        if let Ok(json) = catalog.providers()
+        let lookup = look_up_stored_default(catalog, &credentials, metask_key_requested);
+        if !lookup.timed_out
+            && let Ok(json) = catalog.providers()
             && Providers::well_formed(&json)
         {
             providers = Providers::parse(&json);
         }
+        default_lookup = Some(lookup);
     }
     let binder = Binder {
         credentials: &credentials,
@@ -787,7 +803,13 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                     .metask_key(file_key_counts)
                     .map(|found| (found, None))
             } else {
-                binder.metask_session_key(catalog)
+                let allow_refresh = !default_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| lookup.fetched_session);
+                let renewal_in_flight = default_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| lookup.timed_out);
+                binder.metask_session_key_checked(catalog, allow_refresh, renewal_in_flight)
             };
             match found {
                 Some((found, gateway)) => {
@@ -953,11 +975,13 @@ fn listed_default_notice(model: &str) -> String {
 }
 
 const NO_LIST_HAS_IT: &str = "no model list on this machine has it";
+const DEFAULT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct DefaultLookup {
     why: String,
     session_offers: Option<String>,
     fetched_session: bool,
+    timed_out: bool,
 }
 
 fn look_up_stored_default(
@@ -970,16 +994,26 @@ fn look_up_stored_default(
             why: NO_LIST_HAS_IT.to_string(),
             session_offers: None,
             fetched_session: false,
+            timed_out: false,
         };
     }
     let request = json!({ "provider": METASK, "refresh": true, "metask": { "via": "session" } });
-    let listed = match catalog.offers(&request.to_string()) {
-        Ok(listed) => listed,
+    let listed = match catalog.offers_within(&request.to_string(), DEFAULT_LOOKUP_TIMEOUT) {
+        Ok(Some(listed)) => listed,
+        Ok(None) => {
+            return DefaultLookup {
+                why: "Metask's model list could not be fetched (no answer in time)".to_string(),
+                session_offers: None,
+                fetched_session: true,
+                timed_out: true,
+            };
+        }
         Err(why) => {
             return DefaultLookup {
                 why: format!("Metask's model list could not be fetched ({why})"),
                 session_offers: None,
                 fetched_session: true,
+                timed_out: false,
             };
         }
     };
@@ -1002,6 +1036,7 @@ fn look_up_stored_default(
         why,
         session_offers,
         fetched_session: true,
+        timed_out: false,
     }
 }
 

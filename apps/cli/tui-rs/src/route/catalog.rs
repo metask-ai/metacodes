@@ -10,6 +10,13 @@ use super::credentials::dotenv::Allowlist;
 pub trait Catalog {
     fn providers(&mut self) -> Result<String, String>;
     fn offers(&mut self, request: &str) -> Result<String, String>;
+    fn offers_within(
+        &mut self,
+        request: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        self.offers(request).map(Some)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

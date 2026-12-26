@@ -620,6 +620,67 @@ fn level_4_an_unresolved_default_with_no_selected_model_refreshes_once() {
 }
 
 #[test]
+fn level_4_an_unresolved_default_with_expired_session_and_selected_model_refreshes_once() {
+    let mut case = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_selection": {
+                    "target": {"kind": "pinned_offer", "offer_id": "offer-deadbeef", "offer_revision": 1},
+                    "controls": {}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(
+            "oauth/metask.json",
+            &json!({
+                "access_token": "tok-unit-stale",
+                "refresh_token": "ref-unit",
+                "expires_at": 500_i64,
+                "gateway_url": "https://gw.example"
+            })
+            .to_string(),
+        )
+        .state_file(
+            "auth.json",
+            &json!({"selected_model": "glm-5.3"}).to_string(),
+        );
+    case.default = json!({"provider": null, "model": null, "effort": null, "resolved": false});
+    let mut catalog = FakeCatalog {
+        default: case.default.clone(),
+        renewal: None,
+        refreshed: 0,
+        gateway: None,
+        session_listed: false,
+        refresh_outcome: Some(json!({"outcome": "failed", "reason": "server error"})),
+    };
+    let chosen = choose(
+        StartInput {
+            state_root: case.state(),
+            cwd: case.work(),
+            flags: Flags::default(),
+            env: Env::default(),
+            now: 1_000,
+        },
+        &mut catalog,
+    )
+    .expect("choose");
+    assert_eq!(
+        catalog.refreshed, 1,
+        "must not refresh an expired session twice"
+    );
+    assert!(
+        chosen
+            .notices
+            .iter()
+            .any(|n| n.contains("offer-deadbeef") && n.contains("server error")),
+        "{:?}",
+        chosen.notices
+    );
+}
+
+#[test]
 fn level_4_a_stored_default_without_a_key_is_passed_over_and_said_once() {
     let case = Case::new()
         .env("METASK_API_KEY", "sk-unit-metask")
