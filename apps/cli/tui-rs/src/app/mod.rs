@@ -3577,22 +3577,32 @@ fn selected_agent(state: &UiState) -> Option<&AgentJob> {
 }
 
 fn view_agent(state: &mut UiState) -> Vec<Effect> {
+    if state.share.on && !state.share.accepts_work() {
+        return attach::refuse_action(state);
+    }
     let Some(id) = selected_agent(state).map(|a| a.id.clone()) else {
+        state.switcher.view = agents::AgentView::Viewing;
         return vec![Effect::Redraw];
     };
+    state.switcher.view = agents::AgentView::Viewing;
     state.switcher.commit_viewing(id.clone());
     vec![Effect::FetchAgentOutput(id), Effect::Redraw]
 }
 
-fn stop_agent(state: &UiState) -> Vec<Effect> {
+fn stop_agent(state: &mut UiState) -> Vec<Effect> {
     match selected_agent(state).filter(|a| a.running()) {
-        Some(a) => vec![
-            Effect::StopAgent {
-                id: a.id.clone(),
-                desc: a.desc.clone(),
-            },
-            Effect::Redraw,
-        ],
+        Some(a) => {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
+            vec![
+                Effect::StopAgent {
+                    id: a.id.clone(),
+                    desc: a.desc.clone(),
+                },
+                Effect::Redraw,
+            ]
+        }
         None => Vec::new(),
     }
 }
@@ -3623,7 +3633,6 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                         state.switcher.close();
                         vec![Effect::Redraw]
                     } else {
-                        state.switcher.view = AgentView::Viewing;
                         view_agent(state)
                     }
                 }
@@ -3965,6 +3974,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if state.ctrl_x {
         state.ctrl_x = false;
         if ctrl && key.code == KeyCode::Char('k') {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
             return vec![Effect::KillBackground];
         }
         return vec![Effect::Redraw];
@@ -4349,6 +4361,22 @@ impl UiState {
         self.composer.set_text(text);
         self.composer.set_shell_raw(false);
         self.normalize_shell();
+    }
+
+    pub fn set_draft_restored(&mut self, text: &str) {
+        self.shell_mode = false;
+        if let Some(body) = text.strip_prefix('!')
+            && self.dialog.is_none()
+        {
+            self.composer
+                .set_text_with_pastes(body, &self.session_pastes);
+            self.composer.set_shell_raw(true);
+            self.shell_mode = true;
+            return;
+        }
+        self.composer
+            .set_text_with_pastes(text, &self.session_pastes);
+        self.composer.set_shell_raw(false);
     }
 
     fn normalize_shell(&mut self) {

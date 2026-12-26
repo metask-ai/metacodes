@@ -397,7 +397,7 @@ pub fn notice_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         .filter(|viewer| viewer.read_failed() && !state.share.shows_card())
         .map(|_| text::READ_FAILED);
     let note = if state.share.opening() {
-        Some(text::OPENING)
+        state.share.notice.as_deref().or(Some(text::OPENING))
     } else {
         state
             .share

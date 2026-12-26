@@ -194,6 +194,17 @@ impl Composer {
         self.clear_undo();
     }
 
+    pub fn set_text_with_pastes(&mut self, text: &str, session_pastes: &[usize]) {
+        let elements: Vec<text_element::TextElement> =
+            paste::placeholder_ranges(text, session_pastes)
+                .into_iter()
+                .map(|range| text_element::TextElement::new(range.into(), None))
+                .collect();
+        self.textarea.set_text_with_elements(text, &elements);
+        self.textarea.set_cursor(text.len());
+        self.clear_undo();
+    }
+
     pub fn set_cursor(&mut self, pos: usize) {
         self.textarea.set_cursor(pos);
     }

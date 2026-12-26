@@ -42,6 +42,8 @@ pub const HANDOFF_IN_PROGRESS: &str =
     "session is being handed over to another app; try again in a few seconds";
 pub const TITLE_PREFIX: &str = "[read-only] ";
 pub const PENDING_MODEL_PREFIX: &str = "Model queued: ";
+pub const OPENING_WAIT_NOTICE: &str = "Session is still opening. Try again once it opens.";
+pub const TAKEOVER_WAIT_NOTICE: &str = "Continue this session first, then try again.";
 pub const DRAFT_MAX: usize = 60;
 pub const NAME_MAX: usize = 32;
 

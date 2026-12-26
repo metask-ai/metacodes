@@ -1,2 +1,3 @@
 - Remember a model chosen while a session is read-only or still opening (keeping the last choice, showing a notice that it will apply once you continue or open that session, and discarding it if you switch away or start a new session).
 - Queue `/mode <name>` while the engine is busy (for example during `/compact`) instead of showing an error, applying it after the current action finishes.
+- Show a single short notice instead of staying silent when submitting input, pressing `ctrl+x ctrl+k`, or interacting with the agent panel while a session is opening or waiting to be continued, flash the read-only card on plain or `/` keys while a takeover request is pending, and preserve atomic Backspace deletion for restored large-paste placeholders.
