@@ -869,6 +869,113 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
 
 /* ---------- Session ---------- */
 
+typedef struct {
+    metask_agentcore_run_input_part_v1 *parts;
+    owned_t *payloads;
+    uint32_t count;
+} input_parts_t;
+
+static void free_input_parts(input_parts_t *input) {
+    if (input->payloads != NULL) for (uint32_t i = 0; i < input->count * 3; ++i) free(input->payloads[i].ptr);
+    free(input->payloads);
+    free(input->parts);
+    memset(input, 0, sizeof(*input));
+}
+
+static int get_input_parts(napi_env env, napi_value value, input_parts_t *out) {
+    memset(out, 0, sizeof(*out));
+    bool is_array = false;
+    uint32_t count = 0;
+    if (napi_is_array(env, value, &is_array) != napi_ok || !is_array ||
+        napi_get_array_length(env, value, &count) != napi_ok || count == 0 ||
+        count > METASK_AGENTCORE_MAX_RUN_INPUT_PARTS_V1) {
+        napi_throw_type_error(env, NULL, "input must be text or 1..64 ordered parts");
+        return 0;
+    }
+    out->parts = (metask_agentcore_run_input_part_v1 *)calloc(count, sizeof(*out->parts));
+    out->payloads = (owned_t *)calloc(count * 3, sizeof(*out->payloads));
+    out->count = count;
+    if (out->parts == NULL || out->payloads == NULL) {
+        napi_throw_error(env, NULL, "out of memory");
+        free_input_parts(out);
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        napi_value part;
+        if (napi_get_element(env, value, i, &part) != napi_ok ||
+            !get_property_u32(env, part, "kindCode", &out->parts[i].kind_code) ||
+            !get_property_string(env, part, "text", &out->payloads[i * 3]) ||
+            !get_property_string(env, part, "mediaType", &out->payloads[i * 3 + 1]) ||
+            !get_property_string(env, part, "data", &out->payloads[i * 3 + 2])) {
+            free_input_parts(out);
+            return 0;
+        }
+        out->parts[i].struct_size = (uint32_t)sizeof(*out->parts);
+        out->parts[i].text = view_of(&out->payloads[i * 3]);
+        out->parts[i].media_type = view_of(&out->payloads[i * 3 + 1]);
+        out->parts[i].data = view_of(&out->payloads[i * 3 + 2]);
+    }
+    return 1;
+}
+
+typedef struct {
+    metask_agentcore_context_block_v1 *blocks;
+    owned_t *strings;
+    uint32_t count;
+} context_blocks_t;
+
+static void free_context_blocks(context_blocks_t *context) {
+    if (context->strings != NULL) for (uint32_t i = 0; i < context->count * 2; ++i) free(context->strings[i].ptr);
+    free(context->strings);
+    free(context->blocks);
+    memset(context, 0, sizeof(*context));
+}
+
+static int get_context_blocks(napi_env env, napi_value value, context_blocks_t *out) {
+    memset(out, 0, sizeof(*out));
+    uint32_t count = 0;
+    if (napi_get_array_length(env, value, &count) != napi_ok || count > METASK_AGENTCORE_MAX_CONTEXT_BLOCKS_V1) {
+        napi_throw_range_error(env, NULL, "contextBlocks must be an array of at most 32 blocks");
+        return 0;
+    }
+    if (count == 0) return 1;
+    out->blocks = (metask_agentcore_context_block_v1 *)calloc(count, sizeof(*out->blocks));
+    out->strings = (owned_t *)calloc(count * 2, sizeof(*out->strings));
+    out->count = count;
+    if (out->blocks == NULL || out->strings == NULL) {
+        napi_throw_error(env, NULL, "out of memory");
+        free_context_blocks(out);
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        napi_value block;
+        if (napi_get_element(env, value, i, &block) != napi_ok ||
+            !get_property_string(env, block, "label", &out->strings[i * 2]) ||
+            !get_property_string(env, block, "text", &out->strings[i * 2 + 1])) {
+            free_context_blocks(out);
+            return 0;
+        }
+        out->blocks[i].struct_size = (uint32_t)sizeof(*out->blocks);
+        out->blocks[i].label = view_of(&out->strings[i * 2]);
+        out->blocks[i].text = view_of(&out->strings[i * 2 + 1]);
+    }
+    return 1;
+}
+
+typedef struct {
+    owned_t text;
+    input_parts_t parts;
+    context_blocks_t context;
+} run_payload_t;
+
+static void free_run_payload(run_payload_t *payload) {
+    free(payload->text.ptr);
+    payload->text.ptr = NULL;
+    payload->text.len = 0;
+    free_input_parts(&payload->parts);
+    free_context_blocks(&payload->context);
+}
+
 typedef struct session_s {
     metask_agentcore_session *handle;
     struct runtime_s *runtime;
@@ -876,7 +983,7 @@ typedef struct session_s {
     int destroyed;
     int running;
     uint64_t run_id;
-    owned_t text;
+    run_payload_t payload;
     uint32_t max_turns;
     uint32_t stream_retry_budget;
     uint32_t input_kind;
@@ -1162,9 +1269,6 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
     } else {
         session->running = 0;
         napi_unref_threadsafe_function(env, session->tsfn);
-        free(session->text.ptr);
-        session->text.ptr = NULL;
-        session->text.len = 0;
         napi_value result, value;
         napi_create_object(env, &result);
         napi_create_uint32(env, message->status, &value);
@@ -1185,6 +1289,14 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_set_named_property(env, result, "transcriptOutcomeCode", value);
         napi_create_uint32(env, message->result.transcript_error_code, &value);
         napi_set_named_property(env, result, "transcriptErrorCode", value);
+        napi_create_uint32(env, message->result.checkpoint_outcome_code, &value);
+        napi_set_named_property(env, result, "checkpointOutcomeCode", value);
+        napi_get_boolean(env, (message->result.result_flags & METASK_AGENTCORE_RUN_RESULT_COMPACTION_RECOMMENDED) != 0, &value);
+        napi_set_named_property(env, result, "compactionRecommended", value);
+        napi_create_double(env, (double)message->result.durable_usage_bytes, &value);
+        napi_set_named_property(env, result, "durableUsageBytes", value);
+        napi_create_double(env, (double)message->result.required_checkpoint_bytes, &value);
+        napi_set_named_property(env, result, "requiredCheckpointBytes", value);
         napi_set_named_property(env, result, "diagnostic", make_string(env, &message->data));
         napi_create_string_utf8(env, "done", NAPI_AUTO_LENGTH, &argv[0]);
         argv[1] = result;
@@ -1398,12 +1510,16 @@ static THREAD_RESULT run_thread(void *arg) {
     memset(&input, 0, sizeof(input));
     input.struct_size = (uint32_t)sizeof(input);
     input.kind_code = session->input_kind;
-    if (input.kind_code == METASK_AGENTCORE_RUN_INPUT_TEXT) input.text = view_of(&session->text);
+    if (input.kind_code == METASK_AGENTCORE_RUN_INPUT_TEXT) input.text = view_of(&session->payload.text);
+    input.parts = session->payload.parts.parts;
+    input.part_count = session->payload.parts.count;
     metask_agentcore_run_options_v1 options;
     memset(&options, 0, sizeof(options));
     options.struct_size = (uint32_t)sizeof(options);
     options.max_turns = session->max_turns;
     options.stream_retry_budget = session->stream_retry_budget;
+    options.context_blocks = session->payload.context.blocks;
+    options.context_block_count = session->payload.context.count;
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     metask_agentcore_run_result_v1 local_result;
     metask_agentcore_run_result_v1 *result = message ? &message->result : &local_result;
@@ -1426,6 +1542,7 @@ static THREAD_RESULT run_thread(void *arg) {
         free(session->constraints);
         session->constraints = NULL;
     }
+    free_run_payload(&session->payload);
     if (message == NULL) {
         g_api->buffer_release(&diagnostic);
         return THREAD_DONE; /* out of memory: the Promise cannot be settled */
@@ -1444,8 +1561,8 @@ static THREAD_RESULT run_thread(void *arg) {
 /* sessionRun(session, runId, text, maxTurns, streamRetryBudget): starts the Run;
  * completion is a "done" dispatch. */
 static napi_value session_run(napi_env env, napi_callback_info info) {
-    size_t argc = 10;
-    napi_value argv[10];
+    size_t argc = 11;
+    napi_value argv[11];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
@@ -1457,10 +1574,13 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     uint32_t max_turns = 0;
     uint32_t stream_retry_budget = 0;
     uint32_t input_kind = METASK_AGENTCORE_RUN_INPUT_TEXT;
-    owned_t text;
+    run_payload_t payload = {0};
+    bool parts = false;
     if (argc < 5 || napi_get_value_int64(env, argv[1], &run_id) != napi_ok || run_id <= 0 ||
         napi_get_value_uint32(env, argv[3], &max_turns) != napi_ok ||
-        napi_get_value_uint32(env, argv[4], &stream_retry_budget) != napi_ok || !get_string(env, argv[2], &text)) {
+        napi_get_value_uint32(env, argv[4], &stream_retry_budget) != napi_ok ||
+        napi_is_array(env, argv[2], &parts) != napi_ok ||
+        !(parts ? get_input_parts(env, argv[2], &payload.parts) : get_string(env, argv[2], &payload.text))) {
         bool pending = false;
         napi_is_exception_pending(env, &pending);
         if (!pending) napi_throw_type_error(env, NULL, "invalid Run arguments");
@@ -1468,8 +1588,12 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     }
     session->run_id = (uint64_t)run_id;
     if (argc >= 6 && napi_get_value_uint32(env, argv[5], &input_kind) != napi_ok) {
-        free(text.ptr);
+        free_run_payload(&payload);
         napi_throw_type_error(env, NULL, "invalid input kind");
+        return NULL;
+    }
+    if (argc >= 11 && !get_context_blocks(env, argv[10], &payload.context)) {
+        free_run_payload(&payload);
         return NULL;
     }
     if (argc >= 7) {
@@ -1477,23 +1601,23 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
         napi_typeof(env, argv[6], &type);
         if (type == napi_string) {
             if (!session_has_run_input_constrained(g_api->session)) {
-                free(text.ptr); napi_throw_error(env, "UNSUPPORTED", "the library has no per-Run constraints extension"); return NULL;
+                free_run_payload(&payload); napi_throw_error(env, "UNSUPPORTED", "the library has no per-Run constraints extension"); return NULL;
             }
             owned_t json;
-            if (!get_string(env, argv[6], &json)) { free(text.ptr); return NULL; }
+            if (!get_string(env, argv[6], &json)) { free_run_payload(&payload); return NULL; }
             metask_agentcore_run_constraints_v1 *descriptor = calloc(1, sizeof(*descriptor));
-            if (!descriptor) { free(text.ptr); free(json.ptr); napi_throw_error(env, NULL, "out of memory"); return NULL; }
+            if (!descriptor) { free_run_payload(&payload); free(json.ptr); napi_throw_error(env, NULL, "out of memory"); return NULL; }
             descriptor->struct_size = sizeof(*descriptor);
             descriptor->policy_json = view_of(&json);
             uint32_t enabled = 0;
             if (argc >= 9) napi_get_value_uint32(env, argv[8], &enabled);
             if (enabled) {
                 constraint_context_t *ctx = calloc(1, sizeof(*ctx));
-                if (!ctx) { free(text.ptr); free(json.ptr); free(descriptor); napi_throw_error(env,NULL,"out of memory"); return NULL; }
+                if (!ctx) { free_run_payload(&payload); free(json.ptr); free(descriptor); napi_throw_error(env,NULL,"out of memory"); return NULL; }
                 int64_t token = 0;
                 napi_get_value_int64(env, argv[7], &token);
                 ctx->release_message = calloc(1, sizeof(message_t));
-                if (!ctx->release_message) { free(ctx); free(descriptor); free(json.ptr); free(text.ptr); napi_throw_error(env, NULL, "out of memory"); return NULL; }
+                if (!ctx->release_message) { free(ctx); free(descriptor); free(json.ptr); free_run_payload(&payload); napi_throw_error(env, NULL, "out of memory"); return NULL; }
                 ctx->session = session; ctx->id = (uint64_t)token; atomic_init(&ctx->refs, 1);
                 descriptor->ctx = ctx; descriptor->on_request = constraint_request;
                 descriptor->retain = constraint_retain; descriptor->release = constraint_release;
@@ -1505,7 +1629,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     if (argc >= 10) napi_get_value_uint32(env, argv[9], &hold);
     session->hold_run_thread = hold != 0;
     session->input_kind = input_kind;
-    session->text = text;
+    session->payload = payload;
     session->max_turns = max_turns;
     session->stream_retry_budget = stream_retry_budget;
     session->running = 1;
@@ -1514,8 +1638,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     if (failed) {
         session->running = 0;
         napi_unref_threadsafe_function(env, session->tsfn);
-        free(session->text.ptr);
-        session->text.ptr = NULL;
+        free_run_payload(&session->payload);
         if (session->constraints) {
             if (session->constraints->ctx) constraint_drop((constraint_context_t *)session->constraints->ctx);
             free((void *)session->constraints->policy_json.ptr); free(session->constraints); session->constraints = NULL;
@@ -1784,55 +1907,24 @@ static napi_value session_append_input(napi_env env, napi_callback_info info) {
     metask_agentcore_run_input_v1 input;
     memset(&input, 0, sizeof(input));
     input.struct_size = (uint32_t)sizeof(input);
-    owned_t text = {NULL, 0};
-    owned_t *payloads = NULL;
-    metask_agentcore_run_input_part_v1 *parts = NULL;
-    uint32_t count = 0;
+    run_payload_t payload = {0};
     napi_valuetype type;
     if (argc < 2 || napi_typeof(env, argv[1], &type) != napi_ok) return NULL;
     if (type == napi_string) {
-        if (!get_string(env, argv[1], &text)) return NULL;
+        if (!get_string(env, argv[1], &payload.text)) return NULL;
         input.kind_code = METASK_AGENTCORE_RUN_INPUT_TEXT;
-        input.text = view_of(&text);
+        input.text = view_of(&payload.text);
     } else {
-        bool is_array = false;
-        if (napi_is_array(env, argv[1], &is_array) != napi_ok || !is_array ||
-            napi_get_array_length(env, argv[1], &count) != napi_ok || count == 0 ||
-            count > METASK_AGENTCORE_MAX_RUN_INPUT_PARTS_V1) {
-            napi_throw_type_error(env, NULL, "input must be text or 1..64 ordered parts");
-            return NULL;
-        }
-        parts = (metask_agentcore_run_input_part_v1 *)calloc(count, sizeof(*parts));
-        payloads = (owned_t *)calloc(count * 3, sizeof(*payloads));
-        if (parts == NULL || payloads == NULL) {
-            napi_throw_error(env, NULL, "out of memory");
-            goto done;
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-            napi_value part;
-            if (napi_get_element(env, argv[1], i, &part) != napi_ok ||
-                !get_property_u32(env, part, "kindCode", &parts[i].kind_code) ||
-                !get_property_string(env, part, "text", &payloads[i * 3]) ||
-                !get_property_string(env, part, "mediaType", &payloads[i * 3 + 1]) ||
-                !get_property_string(env, part, "data", &payloads[i * 3 + 2])) goto done;
-            parts[i].struct_size = (uint32_t)sizeof(*parts);
-            parts[i].text = view_of(&payloads[i * 3]);
-            parts[i].media_type = view_of(&payloads[i * 3 + 1]);
-            parts[i].data = view_of(&payloads[i * 3 + 2]);
-        }
+        if (!get_input_parts(env, argv[1], &payload.parts)) return NULL;
         input.kind_code = METASK_AGENTCORE_RUN_INPUT_MULTIMODAL;
-        input.parts = parts;
-        input.part_count = count;
+        input.parts = payload.parts.parts;
+        input.part_count = payload.parts.count;
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->session_control->append_input(session->handle, &input, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "session.append_input", status, &diagnostic);
     else g_api->buffer_release(&diagnostic);
-done:
-    free(text.ptr);
-    if (payloads != NULL) for (uint32_t i = 0; i < count * 3; ++i) free(payloads[i].ptr);
-    free(payloads);
-    free(parts);
+    free_run_payload(&payload);
     return NULL;
 }
 

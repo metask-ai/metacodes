@@ -108,7 +108,13 @@ export interface ModelError {
   truncated: boolean;
 }
 
+export interface ContextBlock {
+  label: string;
+  text: string;
+}
+
 export interface RunResult {
+  runId: number;
   text: string;
   stopReason: string;
   turns: number;
@@ -128,6 +134,10 @@ export interface RunResult {
   transcriptError:
     | 'permission_denied' | 'no_space' | 'path_not_found'
     | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
+  checkpointOutcome: 'none' | 'budget_exhausted' | 'resource_limit';
+  compactionRecommended: boolean;
+  durableUsageBytes: number;
+  requiredCheckpointBytes: number;
 }
 
 export class AgentCoreError extends Error {
@@ -199,6 +209,7 @@ export interface RequestBound {
 export interface RunOptions {
   constraints?: RunConstraints | null;
   requestGate?: ((bound: RequestBound) => boolean) | null;
+  contextBlocks?: readonly ContextBlock[];
   maxTurns?: number;
   /** Revision 28: re-issues after a broken-off stream, beyond each request's own one (#461), 0 to 8 (default 0). */
   streamRetryBudget?: number;
@@ -213,8 +224,8 @@ export interface EventStream extends AsyncIterable<AgentEvent> {
 export class Session {
   readonly runtime: Runtime;
   model: string;
-  run(prompt: string, options?: RunOptions): Promise<RunResult>;
-  stream(prompt: string, options?: RunOptions): EventStream;
+  run(prompt: string | readonly InputPart[], options?: RunOptions): Promise<RunResult>;
+  stream(prompt: string | readonly InputPart[], options?: RunOptions): EventStream;
   abort(): void;
   abortShell(operationId: number): void;
   submit(text: string): number;
@@ -231,8 +242,8 @@ export class Session {
   stopBackgroundWorkAsync(): Promise<void>;
   closeAsync(): Promise<void>;
   pollEvents(): void;
-  appendInput(input: string | InputPart[]): void;
-  continueHistory(options?: RunOptions): Promise<RunResult>;
+  appendInput(input: string | readonly InputPart[]): void;
+  continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
   setModel(model: string): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */

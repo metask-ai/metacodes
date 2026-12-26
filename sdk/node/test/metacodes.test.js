@@ -581,6 +581,114 @@ test('idle inputs continue existing history without an extra user message', { sk
   assert.ok(message.indexOf('input-beta') < message.indexOf('input-gamma'));
 });
 
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const lastUserBlocks = (request) => request.messages.findLast((message) => message.role === 'user').content;
+
+test('run and stream send text and image parts in order as one user message', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t), {
+    modelCapabilities: [{ model: 'mock-model', imageInput: true }],
+  });
+  const parts = [
+    { kind: 'text', text: 'before' },
+    { kind: 'image', mediaType: 'image/png', data: PNG },
+    { kind: 'text', text: 'after' },
+  ];
+  const running = session.run(parts);
+  parts[0].text = 'changed';
+  parts.length = 1;
+  assert.equal((await running).text, 'one');
+  const sent = lastUserBlocks(provider.requests[0]).slice(-3);
+  assert.deepEqual(sent.map((block) => block.type), ['text', 'image', 'text']);
+  assert.equal(sent[0].text, 'before');
+  assert.deepEqual(sent[1].source, { type: 'base64', media_type: 'image/png', data: PNG });
+  assert.equal(sent[2].text, 'after');
+  assert.equal((await session.stream([{ kind: 'text', text: 'streamed' }]).result).text, 'two');
+  assert.equal(lastUserBlocks(provider.requests[1]).at(-1).text, 'streamed');
+});
+
+test('a malformed or refused part ends the Run before any request and the session survives', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'still works']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  for (const parts of [[], [undefined], [{ type: 'text', text: 'x' }], [{ kind: 'text' }], [{ kind: 'image', mediaType: 'image/png' }], new Array(1)]) {
+    await assert.rejects(session.run(parts), TypeError);
+  }
+  await assert.rejects(session.run(Object.create(null)), TypeError);
+  assert.throws(() => session.appendInput([{ kind: 'image', data: PNG }]), TypeError);
+  await assert.rejects(session.run([{ kind: 'image', mediaType: 'image/png', data: PNG }]),
+    (error) => error.code === 'IMAGE_INPUT_CAPABILITY_UNKNOWN');
+  await assert.rejects(session.run([{ kind: 'image', mediaType: 'image/png', data: 'AAAA' }]),
+    (error) => error.code === 'INVALID_ARGUMENT');
+  assert.equal(provider.requests.length, 0);
+  assert.equal((await session.run('hello')).text, 'still works');
+});
+
+test('context blocks lead the user message of the Run they are given to', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  await session.run('question', { contextBlocks: [{ label: 'page', text: 'first fact' }, { label: 'cursor', text: 'second fact' }] });
+  const blocks = lastUserBlocks(provider.requests[0]).map((block) => block.text);
+  const context = blocks.findIndex((text) => text.includes('# page\nfirst fact') && text.includes('# cursor\nsecond fact'));
+  assert.ok(context >= 0 && context < blocks.lastIndexOf('question'));
+  assert.ok(blocks[context].indexOf('first fact') < blocks[context].indexOf('second fact'));
+  for (const contextBlocks of [{}, [null], [{ label: 'page' }], [{ label: 1, text: 'x' }]]) {
+    await assert.rejects(session.run('x', { contextBlocks }), TypeError);
+  }
+  await assert.rejects(session.run('x', { contextBlocks: new Array(33).fill({ label: 'a', text: 'b' }) }), RangeError);
+  await assert.rejects(session.run('x', { contextBlocks: [{ label: '!', text: 'b' }] }), (error) => error.code === 'INVALID_ARGUMENT');
+  await assert.rejects(session.continueHistory({ contextBlocks: [{ label: 'a', text: 'b' }] }), (error) => error.code === 'INVALID_ARGUMENT');
+  assert.equal(provider.requests.length, 1);
+  await session.run('next');
+  assert.ok(!JSON.stringify(lastUserBlocks(provider.requests[1])).includes('first fact'));
+});
+
+test('a part that starts a Run while it is read does not lose that Run', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'inner'], ['text', 'later']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  let inner;
+  const part = { kind: 'text', get text() { inner = session.run('inner'); return 'outer'; } };
+  await assert.rejects(session.run([part]), /already active/);
+  assert.equal((await inner).text, 'inner');
+  assert.equal((await session.run('later')).text, 'later');
+});
+
+test('a Run whose request exceeds the durable budget says how much it needed', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t), {
+    modelCapabilities: [{ model: 'mock-model', maxInputTokens: 4_000_000_000, maxTokens: 1000 }],
+  });
+  for (let index = 0; index < 3; index += 1) session.appendInput('x'.repeat(5.5 * 1024 * 1024));
+  const result = await session.run('go');
+  assert.equal(result.stopReason, 'checkpoint_budget_exhausted');
+  assert.equal(result.checkpointOutcome, 'budget_exhausted');
+  assert.ok(result.requiredCheckpointBytes > 16 * 1024 * 1024);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('a result names its Run and reports the checkpoint budget', { skip }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'which_run', {}], ['text', 'done'], ['text', 'again']]);
+  let seen = 0;
+  const which = metacodes.tool({ name: 'which_run', handler: (args, context) => { seen = context.runId; return 'ok'; } });
+  const { session } = open(t, { tools: [], hostTools: [which] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const first = await session.run('go');
+  assert.equal(first.runId, seen);
+  assert.equal(first.checkpointOutcome, 'none');
+  assert.equal(first.compactionRecommended, false);
+  assert.ok(first.durableUsageBytes > 0);
+  assert.equal(first.requiredCheckpointBytes, 0);
+  const second = await session.run('go on');
+  assert.ok(second.runId > first.runId);
+  assert.ok(second.durableUsageBytes > first.durableUsageBytes);
+  const stopped = session.run('never sent');
+  session.abort();
+  const aborted = await stopped;
+  assert.ok(aborted.runId > second.runId);
+  assert.deepEqual(
+    [aborted.stopReason, aborted.checkpointOutcome, aborted.compactionRecommended, aborted.durableUsageBytes, aborted.requiredCheckpointBytes],
+    ['aborted', 'none', false, 0, 0],
+  );
+});
+
 test('pending input probes end the job wait normally and validate their result', { skip }, async (t) => {
   for (const invalid of [false, true]) {
     const provider = await withProvider(t, [

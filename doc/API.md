@@ -128,6 +128,12 @@ such as OpenAI Responses with `…/v1/chat/completions`, is refused as
 such as `…/v1`, is used as given
 ([Provider protocol selection](AGENTCORE_BINARY_ABI.md#provider-protocol-selection)).
 
+Node's `session.run()` and `session.stream()` take text or an array of text and
+image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
+(`RunOptionsV1.context_blocks`). Their result carries `runId` and the
+`RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
+`durableUsageBytes` and `requiredCheckpointBytes`.
+
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
 general HTTP service API promise yet. The Web and daemon hosts are product

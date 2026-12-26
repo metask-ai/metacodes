@@ -22,6 +22,15 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 `attempts`. It is `null` on any other stop. The SDK attaches no meaning to
 `code`; whether it means "add funds" is yours to decide.
 
+`result.runId` is the number tool handlers see as `context.runId`.
+`result.durableUsageBytes` is the size of the session's durable state after the
+Run (0 when an abort ended the Run before it started), and
+`result.compactionRecommended` says that it reached the soft limit.
+When `stopReason` is `'checkpoint_budget_exhausted'` or
+`'checkpoint_resource_limit'`, `result.checkpointOutcome` (`'budget_exhausted'`
+or `'resource_limit'`, otherwise `'none'`) and `result.requiredCheckpointBytes`
+say what did not fit.
+
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
@@ -71,6 +80,29 @@ const session = runtime.session('gpt-5', {
   provider: 'openai',
   apiKey: process.env.OPENAI_API_KEY,
   webSearch: { baseUrl: 'https://search.example.com/v1/messages', model: 'search-model', apiKey: process.env.SEARCH_API_KEY },
+});
+```
+
+## Images and context
+
+`run()` and `stream()` take a string, or 1 to 64 ordered parts that become one
+user message, the same parts `appendInput()` takes. `data` is standard base64;
+an image needs a model that accepts it (see `modelCapabilities`):
+
+```js
+await session.run([
+  { kind: 'text', text: 'What is wrong in this screenshot?' },
+  { kind: 'image', mediaType: 'image/png', data: fs.readFileSync('screen.png').toString('base64') },
+]);
+```
+
+`contextBlocks` gives one Run facts about the host's own state, up to 32 blocks
+of 64 KiB and 256 KiB together. They lead the Run's user message, so they stay
+in the conversation, and `continueHistory()` takes none:
+
+```js
+await session.run('Shorten this paragraph.', {
+  contextBlocks: [{ label: 'current page', text: 'Page 3 of 12, paragraph 2 selected' }],
 });
 ```
 
