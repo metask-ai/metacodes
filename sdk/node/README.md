@@ -86,13 +86,16 @@ const lookupOrder = metacodes.tool({
 const runtime = new metacodes.Runtime({ tools: ['Read'], hostTools: [lookupOrder] });
 ```
 
-A handler gets a second argument, the call's context `{ sessionId, runId, jobId }`:
+A handler gets a second argument, the call's context `{ sessionId, runId, jobId, signal }`:
 `jobId` is the background sub-agent job that made the call, and `null` on the
-Run's own path. A background sub-agent's call needs the Session's
+Run's own path. `signal` is an `AbortSignal` to hand to `fetch` and the like; it
+aborts when the call stops waiting for an answer. A background sub-agent's call needs the Session's
 `backgroundHostTools: true` (the default).
 
 Handlers may be async. A thrown error or rejected promise is returned to the
-model as an ordinary tool error, and the run goes on. So is a result
+model as an ordinary tool error, `Name: message`, and the run goes on. Throw
+`new metacodes.ToolError(text)` with a non-empty `text` to give the model that
+text alone, for example a JSON receipt. So is a result
 `JSON.stringify` cannot encode, such as a BigInt, a cycle or a function. An
 `onUiRequest` answer that cannot be encoded is not answered: the run's promise
 rejects with that error.
@@ -126,9 +129,11 @@ the run's first request still ends it `aborted` without a request, after its
 `run_state` `starting` event. An abort does not wait for the run's tool handlers
 or for `onUiRequest`: a tool call without an answer fails with a text that says
 its outcome is unknown, a prompt is cancelled, and a handler that has not been
-called yet is not called. The handler itself keeps running, and what it returns
-or throws after the abort is ignored. A background sub-agent's tool calls are
-not part of the run and keep waiting. `session.submit(text)` adds
+called yet is not called. The handler itself keeps running until it acts on its
+`signal` (`context.signal` in a tool, `request.signal` in `onUiRequest`), and
+what it returns or throws after the abort is ignored. A background sub-agent's
+tool calls are not part of the run and keep waiting; their signals abort with
+`stopBackgroundWork()` and `close()`. `session.submit(text)` adds
 user input to the active run. `session.updateCredential(apiKey)` replaces the provider key in place,
 also during a run and from inside a tool or handler: every request sent
 afterwards (the run's next turn, a retry) carries it, and a request already
@@ -172,7 +177,10 @@ changes. Event tags this package does not know reach `onEvent` unchanged.
 
 Sessions start in `permissionMode: 'default'` with the shell disabled. A tool
 call that needs approval reaches `onUiRequest`, which may be async; return an
-answer or `null` (no answer means the call is not allowed):
+answer, `UI_CANCELLED` when the person closed the prompt without answering,
+`UI_UNRENDERABLE` when the frontend cannot show this kind of request, or `null`
+when nobody can be asked. The model is told which of them it was, and without an
+answer the call is not allowed:
 
 ```js
 const session = runtime.session('…', {

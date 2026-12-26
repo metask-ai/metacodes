@@ -304,6 +304,13 @@ static void pending_finish(pending_t *pending, uint32_t status, owned_t result) 
     free(result.ptr);
 }
 
+static int pending_finished(pending_t *pending) {
+    mutex_lock(&pending->mutex);
+    int done = pending->done;
+    mutex_unlock(&pending->mutex);
+    return done;
+}
+
 static void pending_wait(pending_t *pending) {
     mutex_lock(&pending->mutex);
     while (!pending->done) cond_wait(&pending->cond, &pending->mutex);
@@ -504,6 +511,12 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
     if (env == NULL) {
         if (message->pending) pending_finish(message->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes("runtime closed", 14));
         if (call) host_call_release(call);
+        free(message->data.ptr);
+        free(message);
+        return;
+    }
+    if (pending_finished(message->pending)) {
+        host_call_release(call);
         free(message->data.ptr);
         free(message);
         return;
