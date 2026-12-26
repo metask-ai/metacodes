@@ -10,6 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::l10n;
+
 pub const PBCOPY: &str = "/usr/bin/pbcopy";
 pub const NATIVE_TIMEOUT: Duration = Duration::from_secs(2);
 const FEED_STACK: usize = 64 * 1024;
@@ -38,29 +40,29 @@ impl CopyNotice {
         match self {
             CopyNotice::SystemClipboard { chars } => {
                 let count = char_count(chars);
-                vec![format!("✓ Copied {count}"), format!("✓ {count}")]
+                vec![l10n::copy_copied(&count), format!("✓ {count}")]
             }
             CopyNotice::TerminalClipboard { chars } => {
                 let count = char_count(chars);
                 vec![
-                    format!("✓ Sent {count} to the terminal's clipboard"),
-                    format!("✓ Sent {count}"),
+                    l10n::copy_sent(&count),
+                    l10n::copy_sent_short(&count),
                     format!("✓ {count}"),
                 ]
             }
-            CopyNotice::TmuxDropped => vec![
-                "! tmux did not pass it on: set-clipboard on".to_string(),
-                "! tmux: set-clipboard on".to_string(),
-                "! set-clipboard on".to_string(),
-            ],
+            CopyNotice::TmuxDropped => [
+                l10n::copy_tmux(),
+                l10n::copy_tmux_short(),
+                l10n::copy_tmux_shortest(),
+            ]
+            .map(str::to_string)
+            .to_vec(),
             CopyNotice::TimedOut { chars } => {
                 let count = char_count(chars);
                 vec![
-                    format!(
-                        "! The system clipboard timed out; sent {count} to the terminal's clipboard"
-                    ),
-                    format!("! Copy timed out; sent {count}"),
-                    "! Copy timed out".to_string(),
+                    l10n::copy_timed_out(&count),
+                    l10n::copy_timed_out_short(&count),
+                    l10n::copy_timed_out_shortest().to_string(),
                 ]
             }
         }
@@ -73,8 +75,7 @@ impl CopyNotice {
 
 pub fn char_count(chars: NonZeroUsize) -> String {
     let n = chars.get();
-    let unit = if n == 1 { "char" } else { "chars" };
-    format!("{} {unit}", thousands(n))
+    l10n::copy_chars(n as u64, &thousands(n))
 }
 
 pub fn thousands(n: usize) -> String {

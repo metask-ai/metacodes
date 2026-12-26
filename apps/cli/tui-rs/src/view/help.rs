@@ -73,6 +73,6 @@ fn list(p: &mut Pane, help: &HelpDialog, rows: usize, heading: &str) {
         };
         let sep = if cmd.hint.is_empty() { "" } else { " " };
         p.text(&format!("{marker}{}{sep}{}", cmd.name, cmd.hint));
-        p.dim(&format!("    {}", cmd.desc));
+        p.dim(&format!("    {}", crate::l10n::here(cmd.desc)));
     }
 }

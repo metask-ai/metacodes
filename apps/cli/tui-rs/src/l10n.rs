@@ -30,6 +30,15 @@ thread_local! {
     static HERE: Cell<Option<Lang>> = const { Cell::new(None) };
 }
 
+impl Texts {
+    fn get(&self, index: usize) -> &'static str {
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |before| self.ends[before] as usize);
+        &self.text[start..self.ends[index] as usize]
+    }
+}
+
 impl Lang {
     pub fn parse(tag: &str) -> Option<Self> {
         let tag = tag.trim().to_ascii_lowercase();
@@ -132,12 +141,17 @@ pub fn chosen(state_root: Option<&Path>) -> Choice {
     )
 }
 
+pub fn here(english: &'static str) -> &'static str {
+    if current() == Lang::En {
+        return english;
+    }
+    (0..EN.ends.len())
+        .find(|index| EN.get(*index) == english)
+        .map_or(english, pick)
+}
+
 fn pick(index: usize) -> &'static str {
-    let texts = current().texts();
-    let start = index
-        .checked_sub(1)
-        .map_or(0, |before| texts.ends[before] as usize);
-    &texts.text[start..texts.ends[index] as usize]
+    current().texts().get(index)
 }
 
 fn fill(template: &str, values: &[(&str, &dyn std::fmt::Display)]) -> String {
@@ -253,6 +267,16 @@ mod tests {
         with(Lang::ZhCn, || {
             assert_eq!(permission_show_all(1), "按 tab 看全部 1 行");
             assert_eq!(permission_show_all(14), "按 tab 看全部 14 行");
+        });
+    }
+
+    #[test]
+    fn an_english_constant_is_shown_in_the_language_of_the_moment() {
+        assert_eq!(english::PERMISSION_TITLE, "Permission required");
+        assert_eq!(here(english::PERMISSION_TITLE), "Permission required");
+        with(Lang::ZhCn, || {
+            assert_eq!(here(english::PERMISSION_TITLE), "需要你授权");
+            assert_eq!(here("a text of no table"), "a text of no table");
         });
     }
 

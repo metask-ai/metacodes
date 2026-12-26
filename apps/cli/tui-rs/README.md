@@ -41,7 +41,9 @@ by the run loop.
 turns each key into a function: `"permission.allow_in_project"` with a `{tool}`
 in its text is `l10n::permission_allow_in_project(&tool)`. A text that counts
 is a pair of `one` and `other` in English and takes `n`; Chinese has one form.
-A key without Chinese is shown in English. `zig build test:tui-l10n` compares
+A key without Chinese is shown in English. A constant table names
+`l10n::english::MODE_AUTO_RULES` and the screen shows `l10n::here(text)`.
+`zig build test:tui-l10n` compares
 the two tables and counts the texts still written in the files it lists.
 
 Most texts are not in the tables yet, so the language stays out of the user

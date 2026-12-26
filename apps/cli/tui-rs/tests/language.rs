@@ -87,9 +87,7 @@ fn an_unknown_language_is_named_once_and_english_stays() {
     let mut s = start(Some(r#"{"language":"fr"}"#), None);
     let config = s.dir.path().join("state").join("config.json");
     let notice = format!("{}: language \"fr\" {REFUSED}", config.display());
-    s.wait_to_show("the notice", 1, |s| {
-        joined_text(s).matches(REFUSED).count()
-    });
+    s.wait_to_show("the notice", 1, |s| joined_text(s).matches(REFUSED).count());
     assert!(joined_text(&s).contains(&notice), "{notice}\n{}", s.dump());
     ask_permission(&mut s);
     s.wait_to_show("the English title", true, |s| has(s, TITLE));

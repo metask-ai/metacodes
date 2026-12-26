@@ -686,7 +686,10 @@ fn slash_menu_lines(
             used = desc_col;
         }
         if cols > used + 4 {
-            spans.push(Span::styled(clip(cmd.desc, cols - used - 2), theme::dim()));
+            spans.push(Span::styled(
+                clip(crate::l10n::here(cmd.desc), cols - used - 2),
+                theme::dim(),
+            ));
         }
         out.push(Line::from(spans));
     }

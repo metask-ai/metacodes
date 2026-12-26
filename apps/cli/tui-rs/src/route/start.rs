@@ -901,10 +901,7 @@ pub fn metask_default_model<'a>(listed: impl IntoIterator<Item = &'a str>) -> Op
 }
 
 fn listed_default_notice(model: &str) -> String {
-    format!(
-        "No model was chosen; started on {}. /model chooses another.",
-        crate::transcript::tool_card::printable_text(model)
-    )
+    crate::l10n::start_model_not_chosen(&crate::transcript::tool_card::printable_text(model))
 }
 
 fn listed_metask_default(catalog: &mut dyn Catalog) -> Option<String> {
