@@ -2148,3 +2148,59 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
   });
   assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
 });
+
+test('a saved session opens again with its history and keeps its id', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    (async () => {
+      const provider = await startMockProvider([['text', 'first answer'], ['text', 'second answer']]);
+      const runtime = new Runtime({ tools: [], sessionsDir: 'sessions' });
+      const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: '.' };
+      const session = runtime.session('mock-model', { ...options, persistTranscript: true });
+      await session.run('remember the number 4827');
+      const id = session.describe().session_id;
+      const cwd = process.cwd();
+      assert.throws(() => runtime.session('mock-model', { ...options, savedSessionId: id }), { code: 'LOGICAL_SESSION_CONFLICT' });
+      assert.equal(runtime.readMessages({ cwd, session_id: id }).total, 2);
+      session.close();
+
+      const page = runtime.readMessages({ cwd, session_id: id, offset: 0, limit: 1 });
+      assert.equal(page.session_id, id);
+      assert.equal(page.total, 2);
+      assert.equal(page.messages.length, 1);
+      assert.equal(page.messages[0].role, 'user');
+      assert.match(JSON.stringify(page.messages[0].blocks), /remember the number 4827/);
+      assert.equal(runtime.readMessages({ cwd, session_id: id, offset: page.next_offset }).messages[0].role, 'assistant');
+      assert.throws(() => runtime.readMessages({ cwd, session_id: 'f'.repeat(24) }), (error) => error.code === 'INVALID_ARGUMENT');
+
+      const reopened = runtime.session('mock-model', { ...options, savedSessionId: id });
+      assert.equal(reopened.describe().session_id, id);
+      const result = await reopened.run('which number was it?');
+      assert.equal(result.text, 'second answer');
+      assert.equal(result.transcriptOutcome, 'written');
+      const sent = provider.requests[1].messages;
+      assert.deepEqual(sent.map((message) => message.role), ['user', 'assistant', 'user']);
+      assert.match(JSON.stringify(sent[0]), /remember the number 4827/);
+      assert.match(JSON.stringify(sent[1]), /first answer/);
+      reopened.close();
+      assert.equal(runtime.readMessages({ cwd, session_id: id }).total, 4);
+      assert.equal(runtime.listSessions({ cwd }).sessions.length, 1);
+      runtime.close();
+      await provider.close();
+    })();`);
+});
+
+test('a savedSessionId that cannot be opened creates no session', { skip, timeout: TIMEOUT }, (t) => {
+  const { home } = runtimeChild(t, `
+    const runtime = new Runtime({ tools: [], sessionsDir: 'sessions' });
+    const id = '0123456789abcdef01234567';
+    const open = (options) => () => runtime.session('mock-model', { apiKey: 'test-key', workspace: '.', ...options });
+    for (const savedSessionId of ['', null, 7]) assert.throws(open({ savedSessionId }), /savedSessionId must be a non-empty string/);
+    assert.throws(open({ savedSessionId: id, newSessionId: id }), /cannot be used together/);
+    assert.throws(open({ savedSessionId: id, persistTranscript: false }), /needs persistTranscript/);
+    for (const savedSessionId of [id, '../escape']) assert.throws(open({ savedSessionId }), { code: 'INVALID_ARGUMENT' });
+    assert.equal(runtime.sessions.size, 0);
+    assert.deepEqual(runtime.listSessions({ cwd: process.cwd() }).sessions, []);
+    runtime.close();`);
+  assert.equal(fs.existsSync(path.join(home, 'escape')), false);
+});
