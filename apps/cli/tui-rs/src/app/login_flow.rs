@@ -37,10 +37,7 @@ pub fn open(state: &mut UiState, args: &LoginArgs, json: &str) -> Vec<Effect> {
                 return say(
                     state,
                     CellKind::ResultDanger,
-                    &format!(
-                        "Cannot sign in to {}: that provider offers no sign-in here",
-                        provider.label
-                    ),
+                    &crate::l10n::login_cannot_sign_in(&provider.label),
                 );
             }
             continue;
@@ -54,7 +51,7 @@ pub fn open(state: &mut UiState, args: &LoginArgs, json: &str) -> Vec<Effect> {
         return say(
             state,
             CellKind::ResultDanger,
-            &format!("Unknown provider '{name}'"),
+            &crate::l10n::login_unknown_provider(&name),
         );
     }
     let mut dialog = LoginDialog::new(choices, args.open_browser, args.client_id.clone());
@@ -145,12 +142,16 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
         ];
     }
     match dialog.outcome {
-        Outcome::Interrupted => say(state, CellKind::CommandResult, "Login interrupted"),
+        Outcome::Interrupted => say(
+            state,
+            CellKind::CommandResult,
+            crate::l10n::login_interrupted(),
+        ),
         Outcome::SignedIn(label) => {
             let mut fx = say(
                 state,
                 CellKind::CommandResult,
-                &format!("Signed in to {label} · /model to choose a model"),
+                &crate::l10n::login_signed_in(&label),
             );
             fx.push(adopt);
             fx.push(Effect::LoadOffers);
@@ -161,7 +162,7 @@ fn finish(state: &mut UiState) -> Vec<Effect> {
             let mut fx = say(
                 state,
                 CellKind::CommandResult,
-                &format!("Stored the key for {label} · /model to choose a model"),
+                &crate::l10n::login_key_stored(&label),
             );
             fx.push(ask(
                 Purpose::KeyShadow(shadow_id),

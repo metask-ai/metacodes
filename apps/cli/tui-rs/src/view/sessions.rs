@@ -13,8 +13,6 @@ use super::readonly::wrapped;
 use super::theme;
 use crate::app::load_failure::NEXT_STEP;
 use crate::app::load_failure::Start;
-use crate::app::sessions::EMPTY;
-use crate::app::sessions::NO_MATCH;
 use crate::app::sessions::Picker;
 use crate::app::sessions::SourceTab;
 use crate::app::sessions::format_size;
@@ -77,13 +75,16 @@ pub fn lines_for(
     let visible = list_rows((rows as usize).saturating_sub(failure.len()));
     d.scroll_into_view(visible);
     let (hint, empty_hint) = if start.choosing() {
-        (START_HINT, EMPTY_START_HINT)
+        (
+            crate::l10n::resume_start_hint(),
+            crate::l10n::resume_empty_start_hint(),
+        )
     } else {
-        (HINT, EMPTY_HINT)
+        (crate::l10n::resume_hint(), crate::l10n::resume_empty_hint())
     };
     let mut p = Pane::new(cols as usize);
     p.rule();
-    p.title(TITLE);
+    p.title(crate::l10n::resume_title());
     p.lines.extend(failure);
     let mut tabs: Vec<(Style, String)> = Vec::new();
     for (idx, tab) in [SourceTab::All, SourceTab::Metacodes, SourceTab::Metawork]
@@ -99,20 +100,23 @@ pub fn lines_for(
             tabs.push((theme::dim(), tab.label().to_string()));
         }
     }
-    tabs.push((theme::dim(), format!("   sort: {}", d.sort.label())));
+    tabs.push((
+        theme::dim(),
+        crate::l10n::resume_sort_label(&d.sort.label()),
+    ));
     let tab_refs: Vec<(Style, &str)> = tabs.iter().map(|(s, t)| (*s, t.as_str())).collect();
     p.spans(&tab_refs);
-    p.search(&d.query, "Type to filter sessions...");
+    p.search(&d.query, crate::l10n::resume_filter_placeholder());
 
     if let Some(draft) = &d.renaming {
         p.spans(&[
-            (theme::accent(), "Rename: "),
+            (theme::accent(), crate::l10n::resume_rename_label()),
             (Style::default(), &draft.input),
         ]);
         if let Some(hint) = &draft.hint {
             p.line(theme::warn(), hint);
         } else {
-            p.dim(RENAME_HINT);
+            p.dim(crate::l10n::resume_rename_hint());
         }
     } else if let Some(notice) = &d.notice {
         p.line(theme::warn(), notice);
@@ -121,16 +125,9 @@ pub fn lines_for(
         if total == 0 {
             p.dim(empty_hint);
         } else if !d.query.is_empty() {
-            p.dim(&format!(
-                "{total} match{} — keep typing, press enter, or Ctrl+R to rename",
-                if total == 1 { "" } else { "es" }
-            ));
+            p.dim(&crate::l10n::resume_matches(total as u64));
         } else {
-            p.dim(&format!(
-                "{total} session{} · {}",
-                if total == 1 { "" } else { "s" },
-                hint
-            ));
+            p.dim(&crate::l10n::resume_sessions(total as u64, &hint));
         }
     }
 
@@ -138,14 +135,14 @@ pub fn lines_for(
     let total = d.sessions.len();
     if let Some(unlisted) = &d.unlisted {
         told(&mut p, theme::warn(), unlisted);
-        told(&mut p, theme::dim(), LIST_AGAIN);
+        told(&mut p, theme::dim(), crate::l10n::resume_list_again());
         return p.lines;
     }
     if total == 0 {
         if !d.query.is_empty() || d.source != SourceTab::All {
-            p.text(NO_MATCH);
+            p.text(crate::l10n::resume_no_match());
         } else {
-            p.text(EMPTY);
+            p.text(crate::l10n::resume_empty());
         }
         return p.lines;
     }
@@ -167,9 +164,9 @@ pub fn lines_for(
         .map(|(i, e)| {
             let size = format_size(e.byte_size);
             let count = if size.is_empty() {
-                format!("{} msgs", e.message_count)
+                crate::l10n::resume_msgs(&e.message_count)
             } else {
-                format!("{} msgs · {size}", e.message_count)
+                crate::l10n::resume_msgs_size(&e.message_count, &size)
             };
             RowMeta {
                 index: i,
@@ -190,7 +187,7 @@ pub fn lines_for(
             let entry = &d.sessions[m.index];
             let mut label = title(entry);
             if entry.is_read_only_future() {
-                label.push_str(&format!(" [v{} read-only]", entry.format_version));
+                label.push_str(&crate::l10n::resume_read_only_future(&entry.format_version));
             }
             let mark = marks
                 .get(&entry.session_id)
@@ -223,7 +220,7 @@ pub fn lines_for(
         p.row(row, &columns);
     }
     if d.top + visible < total {
-        p.dim(&format!("  ↓ {} more", total - d.top - visible));
+        p.dim(&crate::l10n::resume_more(&(total - d.top - visible)));
     }
     p.lines
 }

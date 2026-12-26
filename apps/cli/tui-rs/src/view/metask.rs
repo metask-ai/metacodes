@@ -13,35 +13,27 @@ use crate::app::metask::Standing;
 pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     let mut p = Pane::new(cols as usize);
     p.rule();
-    p.title("Sign in to Metask");
+    p.title(crate::l10n::metask_title());
     p.blank();
     match &k.standing {
-        Standing::Refused => p.line(
-            theme::warn(),
-            "Metask no longer accepts the stored sign-in.",
-        ),
-        Standing::ModelUnchosen => {
-            p.line(theme::warn(), "Signed in to Metask · no model chosen yet.")
-        }
-        Standing::SignedIn => p.text("Signed in to Metask"),
+        Standing::Refused => p.line(theme::warn(), crate::l10n::metask_kept_refused()),
+        Standing::ModelUnchosen => p.line(theme::warn(), crate::l10n::metask_kept_unchosen()),
+        Standing::SignedIn => p.text(crate::l10n::metask_kept_signed_in()),
         Standing::OnModel(model_and_level) => {
-            p.text(&format!("Signed in to Metask · {model_and_level}"))
+            p.text(&crate::l10n::metask_kept_on_model(&model_and_level))
         }
     }
     p.blank();
-    for (i, label) in k.labels().iter().enumerate() {
+    for (i, label) in k.shown_labels().iter().enumerate() {
         p.option(Some(i + 1), k.sel == i, label, "");
     }
     p.blank();
-    p.paragraph(
-        theme::dim(),
-        "Signing in again ends this sign-in at Metask, moves other metacodes windows on this machine to the new one, and forgets the /model default.",
-    );
+    p.paragraph(theme::dim(), crate::l10n::metask_relogin_consequence());
     p.blank();
     p.footer(if k.standing == Standing::ModelUnchosen {
-        "↑/↓ to select · Enter to choose · Esc to close"
+        crate::l10n::metask_footer_close()
     } else {
-        "↑/↓ to select · Enter to choose · Esc to keep"
+        crate::l10n::metask_footer_keep()
     });
     p.lines
 }
@@ -62,37 +54,34 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
     }
     let mut p = Pane::new(cols as usize);
     p.rule();
-    p.title(TITLE);
+    p.title(crate::l10n::metask_title());
     p.blank();
     match d.stage {
         Stage::ChooseWay => {
             p.option(
                 Some(1),
                 d.way_sel == 0,
-                "Sign in with the browser on this computer",
+                crate::l10n::metask_choose_browser(),
                 "",
             );
             p.option(
                 Some(2),
                 d.way_sel == 1,
-                "Sign in with a code on another device (SSH, no browser here)",
+                crate::l10n::metask_choose_device(),
                 "",
             );
             p.blank();
-            p.paragraph(
-                theme::dim(),
-                "This looks like an SSH session: sign in on another device instead.",
-            );
+            p.paragraph(theme::dim(), crate::l10n::login_ssh_hint());
             p.blank();
-            p.footer("↑/↓ to select · Enter to continue · Esc to cancel");
+            p.footer(crate::l10n::login_footer_continue());
         }
         Stage::SigningIn => {
             p.paragraph(
                 Style::default(),
                 if d.device_code {
-                    "Confirm the code below in a browser on any device; then choose a model and a reasoning level here."
+                    crate::l10n::metask_device_hint()
                 } else {
-                    "Sign in in your browser; you come back here to choose a model and a reasoning level."
+                    crate::l10n::metask_browser_hint()
                 },
             );
             p.blank();
@@ -102,28 +91,22 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
                 pasted(&mut p, &d.address, &d.refusal);
             }
             if !d.device_code {
-                p.paragraph(
-                    theme::dim(),
-                    "No browser on this machine? /login metask signs in with a short code instead.",
-                );
+                p.paragraph(theme::dim(), crate::l10n::metask_no_browser_hint());
                 p.blank();
             }
             if !d.others.is_empty() {
-                p.paragraph(
-                    theme::dim(),
-                    &format!("Another provider instead: /login <provider> ({})", d.others),
-                );
+                p.paragraph(theme::dim(), &crate::l10n::metask_other_provider(&d.others));
                 p.blank();
             }
-            p.footer("Esc to cancel");
+            p.footer(crate::l10n::login_footer_cancel());
         }
         Stage::ChooseModel => {}
         Stage::Failed => {
-            p.line(theme::danger(), &format!("Sign-in failed: {}", d.failure));
+            p.line(theme::danger(), &crate::l10n::metask_failed(&d.failure));
             p.blank();
-            p.paragraph(Style::default(), "Nothing was stored.");
+            p.paragraph(Style::default(), crate::l10n::metask_nothing_stored());
             p.blank();
-            p.footer("Enter to retry · Esc to close");
+            p.footer(crate::l10n::metask_footer_retry());
         }
     }
     p.lines
@@ -138,7 +121,7 @@ pub fn cursor_pos_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Option<(u16
 
 fn transcript(p: &mut Pane, text: &str) {
     if text.trim_matches([' ', '\r', '\n']).is_empty() {
-        p.dim("Starting the sign-in…");
+        p.dim(crate::l10n::metask_starting());
         return;
     }
     for raw in text.split('\n') {

@@ -1341,7 +1341,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
-                &format!("The provider registry is unavailable: {err}"),
+                &crate::l10n::logout_registry_unavailable(&err),
             ),
         },
         Purpose::Logout => match json {
@@ -1365,9 +1365,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 if provider == "metask"
                     && let Some(path) = local_variable_path(state, &["METASK_API_KEY".to_string()])
                 {
-                    out.line(vec![warn(format!(
-                        "METASK_API_KEY is still set in {path}; remove it there to stay signed out."
-                    ))]);
+                    out.line(vec![warn(crate::l10n::logout_metask_local_warn(&path))]);
                 }
                 let mut fx = if out.text().is_empty() {
                     vec![Effect::Redraw]
@@ -1401,7 +1399,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
-                &format!("Logout failed: {err}"),
+                &crate::l10n::logout_failed(&err),
             ),
         },
         Purpose::LoginProviders(args) => match json {
@@ -1409,7 +1407,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             Err(err) => say(
                 state,
                 CellKind::ResultDanger,
-                &format!("The provider registry is unavailable: {err}"),
+                &crate::l10n::logout_registry_unavailable(&err),
             ),
         },
         Purpose::LoginBegun(then_submit) => super::login_flow::begun(state, then_submit, json),
@@ -1442,14 +1440,10 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
             let (local, shell) = logout_variables(state, &names);
             let mut out = Styled::default();
             if let Some((name, path)) = local {
-                out.line(vec![dim(format!(
-                    "{name} is set in {path}; remove it there to stop using that key."
-                ))]);
+                out.line(vec![dim(crate::l10n::logout_local_still_set(&name, &path))]);
             }
             if let Some(name) = shell {
-                out.line(vec![dim(format!(
-                    "{name} is set in your shell; unset it to stop using that key."
-                ))]);
+                out.line(vec![dim(crate::l10n::logout_env_still_set(&name))]);
             }
             if out.text().is_empty() {
                 return Vec::new();
@@ -1637,59 +1631,54 @@ pub fn logout_report(v: &Value) -> Styled {
     let flag = |key: &str| removed[key].as_bool().unwrap_or(false);
     if v["provider"].as_str() == Some("metask") {
         if flag("session") {
-            out.plain("Signed out of Metask: removed the sign-in.");
+            out.plain(crate::l10n::logout_metask_session());
         } else if flag("auth_file") {
-            out.plain("Signed out of Metask: removed the browser sign-in.");
+            out.plain(crate::l10n::logout_metask_browser());
         } else if !flag("key") {
-            out.plain("No Metask sign-in was stored.");
+            out.plain(crate::l10n::logout_metask_none());
         }
         revocation_lines(&mut out, "Metask", str_of(v, "revocation"));
         if flag("key") {
-            out.plain("Removed the stored key for Metask.");
+            out.plain(crate::l10n::logout_metask_key_removed());
         }
         if v["default_cleared"].as_bool().unwrap_or(false) {
-            out.plain("Forgot the default model, which was a Metask one.");
+            out.plain(crate::l10n::logout_default_cleared());
         }
         if v["api_key_env"].as_bool().unwrap_or(false) {
-            out.line(vec![warn(
-                "METASK_API_KEY is still set in your shell: the next start signs in with it.",
-            )]);
+            out.line(vec![warn(crate::l10n::logout_metask_env_warn())]);
         }
         return out;
     }
     if v["known"].as_bool() == Some(false) {
         out.line(vec![(
-            format!("Unknown provider '{}'", str_of(v, "provider")),
+            crate::l10n::logout_unknown_provider(&str_of(v, "provider")),
             theme::danger(),
         )]);
         return out;
     }
     let label = str_of(v, "label");
     if flag("sign_in") {
-        out.plain(&format!("Signed out of {label}: removed the sign-in."));
+        out.plain(&crate::l10n::logout_provider_signed_out(&label));
         revocation_lines(&mut out, label, str_of(v, "revocation"));
     }
     if flag("key") && v["key_grant"].as_bool().unwrap_or(false) {
-        out.plain(&format!("Removed the {label} key stored on this machine."));
+        out.plain(&crate::l10n::logout_provider_key_grant_removed(&label));
         if let Some(url) = v["key_manage_url"].as_str() {
-            out.plain(&format!(
-                "It still works on {label} until you delete it there: {url}"
-            ));
+            out.plain(&crate::l10n::logout_provider_key_grant_url(&label, &url));
         }
     } else if flag("key") {
-        out.plain(&format!("Removed the stored key for {label}."));
+        out.plain(&crate::l10n::logout_provider_key_removed(&label));
     } else if !flag("sign_in") {
         let accepts = &v["accepts"];
         let key = accepts["key"].as_bool().unwrap_or(false);
         let sign_in = accepts["sign_in"].as_bool().unwrap_or(false);
-        let what = if sign_in && !key {
-            "No sign-in"
+        if sign_in && !key {
+            out.plain(&crate::l10n::logout_none_sign_in(&label));
         } else if sign_in && key {
-            "No key or sign-in"
+            out.plain(&crate::l10n::logout_none_key_or_sign_in(&label));
         } else {
-            "No key"
-        };
-        out.plain(&format!("{what} is stored for {label}."));
+            out.plain(&crate::l10n::logout_none_key(&label));
+        }
     }
     out
 }

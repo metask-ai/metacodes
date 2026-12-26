@@ -130,7 +130,7 @@ impl SourceTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::All => crate::l10n::resume_tab_all(),
             Self::Metacodes => "metacodes",
             Self::Metawork => "metawork",
         }
@@ -170,8 +170,8 @@ impl SortOrder {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Updated => "updated",
-            Self::Created => "created",
+            Self::Updated => crate::l10n::resume_sort_updated(),
+            Self::Created => crate::l10n::resume_sort_created(),
         }
     }
 
@@ -625,14 +625,14 @@ pub fn now_ns() -> i128 {
 
 pub fn ago(now_ns: i128, then_ns: i128) -> String {
     if then_ns <= 0 {
-        return "unknown time".to_string();
+        return crate::l10n::resume_age_unknown().to_string();
     }
     let secs = (now_ns - then_ns).max(0) / 1_000_000_000;
     match secs {
-        0..60 => "just now".to_string(),
-        60..3600 => format!("{}m ago", secs / 60),
-        3600..86_400 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86_400),
+        0..60 => crate::l10n::resume_age_just_now().to_string(),
+        60..3600 => crate::l10n::resume_age_minutes(&(secs / 60)),
+        3600..86_400 => crate::l10n::resume_age_hours(&(secs / 3600)),
+        _ => crate::l10n::resume_age_days(&(secs / 86_400)),
     }
 }
 
@@ -666,7 +666,7 @@ pub fn tab_title(title: &str) -> Option<String> {
 pub fn title(entry: &SessionEntry) -> String {
     let label = crate::term::title::sanitize(entry.display_label.trim());
     if label.is_empty() {
-        session_title(entry).unwrap_or_else(|| NO_TITLE.to_string())
+        session_title(entry).unwrap_or_else(|| crate::l10n::resume_untitled().to_string())
     } else {
         label
     }
