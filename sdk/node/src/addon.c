@@ -1350,10 +1350,58 @@ static session_t *get_session(napi_env env, napi_value value) {
     return session;
 }
 
-/* sessionCreate(runtime, config, dispatch) */
+static metask_agentcore_checkpoint_limits_v1 checkpoint_limits(void) {
+    metask_agentcore_checkpoint_limits_v1 limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.struct_size = (uint32_t)sizeof(limits);
+    limits.hard_bytes = METASK_AGENTCORE_MAX_CHECKPOINT_BYTES_V1;
+    limits.max_section_bytes = 256u * 1024 * 1024;
+    limits.max_string_bytes = 16u * 1024 * 1024;
+    limits.max_messages = 1000000;
+    limits.max_blocks_per_message = 4096;
+    limits.chunk_bytes = METASK_AGENTCORE_MAX_CHECKPOINT_CHUNK_BYTES_V1;
+    return limits;
+}
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+    size_t offset;
+} checkpoint_input_t;
+
+static uint32_t checkpoint_read(void *ctx, uint8_t *destination, uint64_t capacity, uint64_t *read_len) {
+    checkpoint_input_t *input = (checkpoint_input_t *)ctx;
+    size_t take = input->len - input->offset;
+    if (take > capacity) take = (size_t)capacity;
+    if (take != 0) memcpy(destination, input->ptr + input->offset, take);
+    input->offset += take;
+    *read_len = take;
+    return METASK_AGENTCORE_CHECKPOINT_IO_OK;
+}
+
+static int get_property_checkpoint(napi_env env, napi_value object, const char *name, checkpoint_input_t *out) {
+    napi_value value;
+    napi_valuetype type;
+    napi_typedarray_type element;
+    void *data = NULL;
+    size_t len = 0;
+    if (napi_get_named_property(env, object, name, &value) != napi_ok) return 0;
+    if (napi_typeof(env, value, &type) != napi_ok) return 0;
+    if (type == napi_undefined || type == napi_null) return 1;
+    if (napi_get_typedarray_info(env, value, &element, &len, &data, NULL, NULL) != napi_ok ||
+        element != napi_uint8_array || data == NULL || len == 0) {
+        napi_throw_type_error(env, NULL, "checkpoint must be a non-empty Uint8Array");
+        return 0;
+    }
+    out->ptr = (const uint8_t *)data;
+    out->len = len;
+    return 1;
+}
+
+/* sessionCreate(runtime, config, dispatch, output: { restoreReport }) */
 static napi_value session_create(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
+    size_t argc = 4;
+    napi_value argv[4];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     runtime_t *runtime = get_runtime(env, argv[0]);
     if (runtime == NULL) return NULL;
@@ -1373,6 +1421,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     host.struct_size = (uint32_t)sizeof(host);
     session_t *session = NULL;
     napi_value external = NULL;
+    checkpoint_input_t checkpoint = {0};
 
     if (!get_property_u32(env, cfg, "provider", &host.provider_kind_code) ||
         !get_property_u32(env, cfg, "protocol", &host.protocol_kind_code) ||
@@ -1396,6 +1445,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_string_list(env, cfg, "deny", &deny) ||
         !get_model_capabilities(env, cfg, "modelCapabilities", &model_capabilities))
         goto done;
+    if (!get_property_checkpoint(env, cfg, "checkpoint", &checkpoint)) goto done;
 
     host.api_key = view_of(&api_key);
     host.base_url = view_of(&base_url);
@@ -1456,9 +1506,23 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     callbacks.release_response = session_release_response;
     callbacks.flags = callback_flags;
     callbacks.on_pending_input = pending_input_enabled ? session_pending_input : NULL;
-    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0}, report = {NULL, 0};
     uint32_t status;
-    if (initial_goal.len != 0) {
+    if (checkpoint.ptr != NULL) {
+        metask_agentcore_checkpoint_limits_v1 limits = checkpoint_limits();
+        metask_agentcore_checkpoint_source_v1 source;
+        memset(&source, 0, sizeof(source));
+        source.struct_size = (uint32_t)sizeof(source);
+        source.ctx = &checkpoint;
+        source.read = checkpoint_read;
+        metask_agentcore_session_restore_config_v1 restore;
+        memset(&restore, 0, sizeof(restore));
+        restore.struct_size = (uint32_t)sizeof(restore);
+        restore.host = &host;
+        restore.source = &source;
+        restore.limits = &limits;
+        status = g_api->session_control->restore(runtime->handle, &restore, &callbacks, &session->handle, &report, &diagnostic);
+    } else if (initial_goal.len != 0) {
         const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
         if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, initialize)) ||
         control->initialize == NULL) {
@@ -1481,12 +1545,18 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         napi_release_threadsafe_function(session->tsfn, napi_tsfn_abort);
         free(session);
         session = NULL;
-        throw_status(env, "session.create", status, &diagnostic);
+        throw_status(env, checkpoint.ptr != NULL ? "session.restore" : "session.create", status, &diagnostic);
         goto done;
     }
     g_api->buffer_release(&diagnostic);
     session_register(runtime, session);
     napi_create_external(env, session, session_finalize, NULL, &external);
+    if (report.len != 0) {
+        napi_value text;
+        napi_create_string_utf8(env, (const char *)report.ptr, (size_t)report.len, &text);
+        napi_set_named_property(env, argv[3], "restoreReport", text);
+    }
+    g_api->buffer_release(&report);
 
 done:
     free(api_key.ptr);
@@ -1928,6 +1998,86 @@ static napi_value session_append_input(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+typedef struct {
+    uint8_t *ptr;
+    size_t len;
+    size_t capacity;
+} checkpoint_output_t;
+
+static uint32_t checkpoint_write(void *ctx, metask_agentcore_bytes_view_v1 bytes) {
+    checkpoint_output_t *output = (checkpoint_output_t *)ctx;
+    size_t len = (size_t)bytes.len;
+    if (len > output->capacity - output->len) {
+        size_t capacity = output->capacity == 0 ? 65536 : output->capacity;
+        while (capacity - output->len < len) capacity *= 2;
+        uint8_t *grown = (uint8_t *)realloc(output->ptr, capacity);
+        if (grown == NULL) return METASK_AGENTCORE_CHECKPOINT_IO_FAILED;
+        output->ptr = grown;
+        output->capacity = capacity;
+    }
+    if (len != 0) memcpy(output->ptr + output->len, bytes.ptr, len);
+    output->len += len;
+    return METASK_AGENTCORE_CHECKPOINT_IO_OK;
+}
+
+static napi_value session_export(napi_env env, napi_callback_info info, const char *operation,
+                                 metask_agentcore_session_export_checkpoint_fn_v1 fn) {
+    size_t argc = 1;
+    napi_value argv[1];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    checkpoint_output_t output = {0};
+    metask_agentcore_checkpoint_limits_v1 limits = checkpoint_limits();
+    metask_agentcore_checkpoint_sink_v1 sink;
+    memset(&sink, 0, sizeof(sink));
+    sink.struct_size = (uint32_t)sizeof(sink);
+    sink.ctx = &output;
+    sink.write = checkpoint_write;
+    metask_agentcore_checkpoint_export_config_v1 config;
+    memset(&config, 0, sizeof(config));
+    config.struct_size = (uint32_t)sizeof(config);
+    config.limits = &limits;
+    config.sink = &sink;
+    metask_agentcore_checkpoint_export_result_v1 exported;
+    memset(&exported, 0, sizeof(exported));
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = fn(session->handle, &config, &exported, &diagnostic);
+    if (status != METASK_AGENTCORE_STATUS_OK) {
+        free(output.ptr);
+        throw_status(env, operation, status, &diagnostic);
+        return NULL;
+    }
+    g_api->buffer_release(&diagnostic);
+    char digest[sizeof(exported.digest) * 2 + 1];
+    for (size_t i = 0; i < sizeof(exported.digest); ++i) snprintf(digest + i * 2, 3, "%02x", exported.digest[i]);
+    napi_value result = NULL, data, value;
+    if (napi_create_buffer_copy(env, output.len, output.ptr, NULL, &data) == napi_ok) {
+        napi_create_object(env, &result);
+        napi_set_named_property(env, result, "data", data);
+        napi_create_int64(env, (int64_t)exported.checkpoint_generation, &value);
+        napi_set_named_property(env, result, "generation", value);
+        napi_create_string_utf8(env, digest, NAPI_AUTO_LENGTH, &value);
+        napi_set_named_property(env, result, "digest", value);
+    }
+    free(output.ptr);
+    return result;
+}
+
+static napi_value session_export_checkpoint(napi_env env, napi_callback_info info) {
+    return session_export(env, info, "session.export_checkpoint", g_api->session_control->export_checkpoint);
+}
+
+static napi_value session_export_state(napi_env env, napi_callback_info info) {
+    const metask_agentcore_session_control_api_v1 *control = g_api->session_control;
+    if (!metask_agentcore_table_covers(control->struct_size, offsetof(metask_agentcore_session_control_api_v1, export_state)) ||
+        control->export_state == NULL) {
+        napi_throw_error(env, NULL, "full-state export is unavailable in this library");
+        return NULL;
+    }
+    return session_export(env, info, "session.export_state", control->export_state);
+}
+
 static napi_value session_poll_events(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
@@ -2282,6 +2432,8 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionStopBackground", session_stop_background);
     EXPORT("sessionPollEvents", session_poll_events);
     EXPORT("sessionAppendInput", session_append_input);
+    EXPORT("sessionExportCheckpoint", session_export_checkpoint);
+    EXPORT("sessionExportState", session_export_state);
     EXPORT("sessionSetModel", session_set_model);
     EXPORT("sessionSetPermissionMode", session_set_permission_mode);
     EXPORT("sessionRewindToUserMessage", session_rewind_to_user_message);

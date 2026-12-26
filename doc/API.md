@@ -134,6 +134,13 @@ image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
 `RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
 `durableUsageBytes` and `requiredCheckpointBytes`.
 
+Node's `session.exportCheckpoint()` and `session.exportState()` return a
+checkpoint's bytes with its `generation` and `digest`
+(`session_control->export_checkpoint`, `export_state`), and
+`runtime.restoreSession()` opens a session from them
+(`session_control->restore`) with the restore report as
+`session.restoreReport`.
+
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
 general HTTP service API promise yet. The Web and daemon hosts are product

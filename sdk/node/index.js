@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isUint8Array } = require('node:util/types');
 
 const ABI_REVISION = 39;
 const AUTO_TITLE_DEFAULT = 0;
@@ -46,6 +47,11 @@ function permissionModeCode(name) {
 const LOG_LEVELS = { debug: 1, info: 2, warn: 3, error: 4 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
+const RESTORE_OPTIONS = [
+  'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
+  'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
+  'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
+];
 const CAPABILITY_SUPPORTED = 1;
 const CAPABILITY_UNSUPPORTED = 2;
 const MAX_MODEL_CAPABILITIES = 256;
@@ -247,6 +253,10 @@ function once(handle, fallbackStatus) {
   };
 }
 
+function busyError() {
+  return Object.assign(new Error('a Run is active on this session'), { code: 'BUSY' });
+}
+
 function wasAborted(run) {
   return run !== null && run.abortRequested;
 }
@@ -439,6 +449,13 @@ class Runtime {
     return new Session(this, model, options);
   }
 
+  restoreSession({ checkpoint, ...options } = {}) {
+    if (!isUint8Array(checkpoint) || checkpoint.length === 0) throw new TypeError('checkpoint must be a non-empty Uint8Array');
+    const unknown = Object.keys(options).find((name) => options[name] !== undefined && !RESTORE_OPTIONS.includes(name));
+    if (unknown !== undefined) throw new TypeError(`restoreSession has no option ${unknown}`);
+    return new Session(this, undefined, options, new Uint8Array(checkpoint));
+  }
+
   close() {
     if (!this._handle) return;
     for (const session of [...this.sessions]) session.close();
@@ -492,7 +509,7 @@ class Runtime {
 }
 
 class Session {
-  constructor(runtime, model, options = {}) {
+  constructor(runtime, model, options = {}, checkpoint = null) {
     const {
       provider = 'anthropic',
       apiKey,
@@ -576,6 +593,7 @@ class Session {
     this._waiting = new Set();
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
+    const output = { restoreReport: null };
     this._handle = this._native.sessionCreate(
       runtime._handle,
       {
@@ -595,6 +613,7 @@ class Session {
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
+        checkpoint,
         tools: selected,
         allow,
         ask,
@@ -602,8 +621,16 @@ class Session {
         modelCapabilities: capabilities,
       },
       (kind, a, b) => this._dispatch(kind, a, b),
+      output,
     );
     try {
+      this.restoreReport = output.restoreReport === null ? null : JSON.parse(output.restoreReport);
+      if (checkpoint) {
+        const restored = this.describe();
+        this.model = restored.model;
+        this._nextRunId = restored.last_run_id + 1;
+        if (!Number.isSafeInteger(this._nextRunId)) throw new RangeError('the checkpoint holds a Run id too large for a JavaScript number');
+      }
       if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
       if (backend) {
         this._native.sessionSetRoute(this._handle, JSON.stringify({
@@ -611,7 +638,7 @@ class Session {
           protocol_kind_code: protocol,
           base_url: baseUrl,
           api_key: key,
-          model,
+          model: this.model,
           web_search: backend,
         }));
       }
@@ -951,6 +978,16 @@ class Session {
 
   listTasks() {
     return JSON.parse(this._native.sessionListTasks(this._handle));
+  }
+
+  exportCheckpoint() {
+    if (this._active) throw busyError();
+    return this._native.sessionExportCheckpoint(this._handle);
+  }
+
+  exportState() {
+    if (this._active) throw busyError();
+    return this._native.sessionExportState(this._handle);
   }
 
   setModel(model) {
