@@ -2,6 +2,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
@@ -923,6 +926,87 @@ fn a_right_click_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() 
     send(&mut state, Event::Paste("one\r\ntwo\r\n".into()));
     assert_eq!(state.composer.text(), "one\ntwo\n");
     assert_eq!(state.transcript.cells().len(), cells);
+}
+
+#[test]
+fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
+    let key =
+        |c, modifiers, kind| Event::Key(KeyEvent::new_with_kind(KeyCode::Char(c), modifiers, kind));
+
+    let mut remote_or_unix = long_conversation(false);
+    remote_or_unix.right_click_pastes = false;
+    remote_or_unix.local_windows_clipboard = false;
+    assert!(
+        !send(
+            &mut remote_or_unix,
+            key('v', KeyModifiers::CONTROL, KeyEventKind::Press)
+        )
+        .contains(&Effect::PasteClipboard)
+    );
+
+    let mut local = long_conversation(false);
+    local.mouse = false;
+    local.right_click_pastes = false;
+    local.local_windows_clipboard = true;
+    assert_eq!(
+        send(
+            &mut local,
+            key('v', KeyModifiers::CONTROL, KeyEventKind::Press)
+        ),
+        vec![Effect::PasteClipboard]
+    );
+    assert_eq!(
+        send(
+            &mut local,
+            key('V', KeyModifiers::CONTROL, KeyEventKind::Press)
+        ),
+        vec![Effect::PasteClipboard]
+    );
+    assert!(
+        !send(
+            &mut local,
+            key('v', KeyModifiers::CONTROL, KeyEventKind::Release)
+        )
+        .contains(&Effect::PasteClipboard)
+    );
+    assert!(
+        !send(
+            &mut local,
+            key(
+                'V',
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyEventKind::Press
+            )
+        )
+        .contains(&Effect::PasteClipboard)
+    );
+    assert!(
+        !send(
+            &mut local,
+            key(
+                'v',
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                KeyEventKind::Press
+            )
+        )
+        .contains(&Effect::PasteClipboard)
+    );
+    assert!(
+        !send(
+            &mut local,
+            key(
+                'v',
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                KeyEventKind::Press
+            )
+        )
+        .contains(&Effect::PasteClipboard)
+    );
+
+    let cells = local.transcript.cells().len();
+    send(&mut local, Event::Paste("a\r\nb".into()));
+    assert_eq!(local.composer.text(), "a\nb");
+    assert_eq!(local.transcript.cells().len(), cells);
 }
 
 #[test]

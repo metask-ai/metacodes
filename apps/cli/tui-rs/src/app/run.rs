@@ -200,6 +200,7 @@ where
     state.ctrl_enter_works = term_env.ctrl_enter_distinct(guard.kitty_enabled());
     state.mouse = guard.mouse_enabled();
     state.right_click_pastes = guard.mouse_enabled() && term_env.pastes_natively();
+    state.local_windows_clipboard = term_env.pastes_natively();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = term_env.inside_tmux();
