@@ -3390,8 +3390,8 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => {
-            if attach::refuses_commit(state) {
-                return vec![Effect::Redraw];
+            if !state.share.accepts_work() {
+                state.picker = None;
             }
             vec![Effect::SelectOffer(commit), Effect::Redraw]
         }
