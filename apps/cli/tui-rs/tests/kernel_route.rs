@@ -1396,6 +1396,192 @@ fn refresh_offers(screen: &mut Screen, s: &mut Started) {
     screen.event(s, metacodes_tui::app::Event::Kernel(msg));
 }
 
+const PIN_LACKING_MODELS: &str = r#"{"data":[{"id":"qwen4-max","max_tokens":8192,"max_input_tokens":128000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}]}"#;
+const UNAVAILABLE_DEFAULT: &str = "The default model stored with /model (offer ";
+
+fn pinned_on_the_gateway(gateway: &MockProvider) -> (String, String) {
+    let mut s = Boot::new()
+        .aimed_at_mock()
+        .env("METACODES_PROVIDER", "deepseek")
+        .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+        .file("oauth/metask.json", &signed_in_to(gateway).to_string())
+        .start();
+    let listed = refresh(&mut s);
+    let offer = listed["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| {
+            o["provider"] == "metask"
+                && o["model"] == "glm-5.3"
+                && o["protocol"] == "anthropic_messages"
+        })
+        .cloned()
+        .expect("the gateway's glm-5.3 Messages offer");
+    let commit = Commit {
+        offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+        revision: offer["revision"].as_u64().unwrap_or(0),
+        display_name: "glm-5.3".into(),
+        controls: Vec::new(),
+        effort_label: None,
+        scope: Scope::Global,
+    };
+    s.kernel().select_offer(&commit).expect("select");
+    let state = s.boot.sandbox.state.clone();
+    let stored = std::fs::read_to_string(state.join("config.json")).expect("config written");
+    assert!(stored.contains("pinned_offer"), "{stored}");
+    drop(s);
+    forget_the_gateway_list_this_process_holds();
+    let _ = std::fs::remove_dir_all(state.join("cache"));
+    (commit.offer_id, stored)
+}
+
+fn upgraded_start(gateway: &MockProvider, stored: &str) -> Started {
+    Boot::new()
+        .file("config.json", stored)
+        .file("oauth/metask.json", &signed_in_to(gateway).to_string())
+        .file(
+            "auth.json",
+            &json!({"selected_model": "qwen4-max"}).to_string(),
+        )
+        .start()
+}
+
+fn unavailable_default_notices(s: &mut Started) -> Vec<String> {
+    s.kernel()
+        .session_info()
+        .notices
+        .into_iter()
+        .filter(|n| n.starts_with(UNAVAILABLE_DEFAULT))
+        .collect()
+}
+
+#[test]
+fn a_stored_default_no_kept_list_has_is_found_in_the_fetched_list_and_used() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Json(GATEWAY_MODELS.into()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut s = upgraded_start(&gateway, &stored);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "glm-5.3");
+        assert_eq!(route.offer_id.as_deref(), Some(offer_id.as_str()));
+        assert_eq!(model_list_requests(&gateway), 2);
+        assert!(
+            unavailable_default_notices(&mut s).is_empty(),
+            "{:?}",
+            s.kernel().session_info().notices
+        );
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_stored_default_whose_list_cannot_be_fetched_is_reported_and_stays_stored() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Status(503, json!({"error": "unavailable"}).to_string()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut s = upgraded_start(&gateway, &stored);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        assert_eq!(model_list_requests(&gateway), 2);
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        let notice = &notices[0];
+        assert!(notice.contains(&offer_id), "{notice}");
+        assert!(
+            notice.contains(") is unavailable for now: Metask's model list could not be fetched ("),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("; this session uses qwen4-max · "),
+            "{notice}"
+        );
+        assert!(notice.contains("It stays the default in "), "{notice}");
+        no_secret_in(notice);
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_stored_default_the_fetched_list_lacks_is_reported_and_stays_stored() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Json(PIN_LACKING_MODELS.into()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut s = upgraded_start(&gateway, &stored);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        assert_eq!(model_list_requests(&gateway), 2);
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        let notice = &notices[0];
+        assert!(notice.contains(&offer_id), "{notice}");
+        assert!(
+            notice.contains(") is unavailable for now: Metask's model list does not have it; "),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("; this session uses qwen4-max · "),
+            "{notice}"
+        );
+        no_secret_in(notice);
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_stored_default_whose_gateway_is_slow_gives_up_within_the_listing_deadline() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::LateJson(std::time::Duration::from_secs(12), GATEWAY_MODELS.into()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let started = Instant::now();
+        let mut s = upgraded_start(&gateway, &stored);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(9),
+            "startup waited {elapsed:?} for a slow model list"
+        );
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        assert_eq!(model_list_requests(&gateway), 2);
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        let notice = &notices[0];
+        assert!(notice.contains(&offer_id), "{notice}");
+        assert!(notice.contains("no answer in time"), "{notice}");
+        assert!(
+            notice.contains("; this session uses qwen4-max · "),
+            "{notice}"
+        );
+        assert!(notice.contains("It stays the default in "), "{notice}");
+        no_secret_in(notice);
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
 #[test]
 fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
     locked(|| {

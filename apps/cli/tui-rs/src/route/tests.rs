@@ -34,6 +34,7 @@ struct FakeCatalog {
     refreshed: usize,
     gateway: Option<Vec<String>>,
     session_listed: bool,
+    refresh_outcome: Option<Value>,
 }
 
 fn providers_json(default: &Value) -> String {
@@ -271,7 +272,11 @@ impl Catalog for FakeCatalog {
                     .is_none_or(|p| o["provider"] == p)
             })
             .collect();
-        Ok(json!({ "offers": offers }).to_string())
+        let mut out = json!({ "offers": offers });
+        if let Some(refresh) = &self.refresh_outcome {
+            out["refresh"] = refresh.clone();
+        }
+        Ok(out.to_string())
     }
 }
 
@@ -363,6 +368,7 @@ impl Case {
             refreshed: 0,
             gateway: self.gateway.clone(),
             session_listed: false,
+            refresh_outcome: None,
         };
         let chosen = choose(input, &mut catalog);
         (chosen, catalog.refreshed)
@@ -556,6 +562,58 @@ fn level_4_the_stored_default_comes_before_metask_and_dotenv() {
             "sk-unit-deepseek-file",
             Origin::LocalConfig
         )
+    );
+}
+
+#[test]
+fn level_4_an_unresolved_default_with_no_selected_model_refreshes_once() {
+    let mut case = Case::new()
+        .state_file(
+            "config.json",
+            &json!({
+                "global_selection": {
+                    "target": {"kind": "pinned_offer", "offer_id": "offer-deadbeef", "offer_revision": 1},
+                    "controls": {}
+                }
+            })
+            .to_string(),
+        )
+        .state_file(
+            "oauth/metask.json",
+            &json!({
+                "access_token": "tok-unit",
+                "refresh_token": "ref-unit",
+                "expires_at": 9_999_999_999_i64,
+                "gateway_url": "https://gw.example"
+            })
+            .to_string(),
+        );
+    case.default = json!({"provider": null, "model": null, "effort": null, "resolved": false});
+    let mut catalog = FakeCatalog {
+        default: case.default.clone(),
+        renewal: None,
+        refreshed: 0,
+        gateway: None,
+        session_listed: false,
+        refresh_outcome: Some(json!({"outcome": "failed", "reason": "no answer in time"})),
+    };
+    let chosen = choose(
+        StartInput {
+            state_root: case.state(),
+            cwd: case.work(),
+            flags: Flags::default(),
+            env: Env::default(),
+            now: 1_000,
+        },
+        &mut catalog,
+    )
+    .expect("choose");
+    assert_eq!(catalog.refreshed, 1, "must not fetch Metask's list twice");
+    assert!(
+        chosen.notices.iter().any(|n| n.contains("offer-deadbeef")
+            && n.contains("no answer in time")),
+        "{:?}",
+        chosen.notices
     );
 }
 
