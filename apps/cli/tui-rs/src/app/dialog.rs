@@ -225,9 +225,9 @@ fn write_location(request: &PermissionRequest, workspace: &str) -> Option<WriteL
     }
     Some(WriteLocation {
         text: if outside {
-            format!("Actual file (outside the workspace): {shown}")
+            crate::l10n::permission_actual_file_outside(&shown)
         } else {
-            format!("Actual file: {shown}")
+            crate::l10n::permission_actual_file(&shown)
         },
         outside,
     })
