@@ -137,3 +137,29 @@ fn the_budget_stop_names_the_tokens_this_session_used_not_a_price_of_its_own() {
         "Cost budget reached after 1200 input and 340 output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET."
     );
 }
+
+#[test]
+fn the_budget_stop_counts_the_cache_tokens_this_session_used() {
+    let mut d = Driver::new(
+        "user q\nusage 1200 340\nend budget 1 0\n",
+        100,
+        30,
+        Path::new("/work/project"),
+    );
+    d.state.info.model = "claude-sonnet-4-5".into();
+    d.state.usage.cache_read_input_tokens = 5000;
+    d.state.usage.cache_creation_input_tokens = 800;
+    d.advance(3);
+    let warning = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .rfind(|c| c.kind == CellKind::Warning)
+        .map(|c| c.text.clone())
+        .expect("a budget warning");
+    assert_eq!(
+        warning,
+        "Cost budget reached after 1200 input, 340 output, 5000 cache-read and 800 cache-write tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET."
+    );
+}

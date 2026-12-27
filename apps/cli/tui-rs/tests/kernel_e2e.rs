@@ -138,6 +138,7 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         "{}",
         s.dump()
     );
+    assert!(!boxed_text(&s.lines()).contains("Actual"), "{}", s.dump());
     assert!(!target.exists());
     std::thread::sleep(std::time::Duration::from_millis(450));
     s.send(b"y");
@@ -184,6 +185,81 @@ fn real_kernel_conversation_with_permission_through_the_ui() {
         "resume hint must not expose 24-hex session id: {hint_line}"
     );
     assert_eq!(provider.bodies().len(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_permission_box_names_the_file_a_write_through_a_link_really_reaches() {
+    if kernel_support::skip_below_abi_revision(37) {
+        return;
+    }
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let outside_dir = tempfile::tempdir().expect("outside");
+    let workspace = dir.path().canonicalize().expect("canonical");
+    let outside = outside_dir.path().canonicalize().expect("canonical");
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, "outside the workspace\n").expect("victim");
+    let real_in = workspace.join("real-in.txt");
+    std::fs::write(&real_in, "inside\n").expect("real-in");
+    let link_out = workspace.join("link-out.txt");
+    let link_in = workspace.join("link-in.txt");
+    std::os::unix::fs::symlink(&victim, &link_out).expect("link out");
+    std::os::unix::fs::symlink(&real_in, &link_in).expect("link in");
+    let plain = workspace.join("plain.txt");
+    let write = |path: &std::path::Path| {
+        Step::Tool(
+            "Write".into(),
+            json!({"file_path": path.display().to_string(), "content": "new\n"}),
+        )
+    };
+    let provider = MockProvider::start(vec![
+        write(&link_out),
+        write(&link_in),
+        write(&plain),
+        Step::Text("三次都问过了。".into()),
+    ]);
+    let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.send_slowly(&[b"g", b"o"]);
+    s.wait_for("draft", |s| s.draft_lines().concat() == "go");
+    s.send(ENTER);
+
+    let mut boxes = Vec::new();
+    for name in ["link-out.txt", "link-in.txt", "plain.txt"] {
+        s.wait_for(name, |s| {
+            s.status().contains("dialog") && squeeze(&boxed_text(&s.lines())).contains(name)
+        });
+        boxes.push(squeeze(&boxed_text(&s.lines())));
+        s.send(b"\x1b");
+        s.wait_for("box closed", |s| !s.status().contains("dialog"));
+    }
+    s.wait_for("final answer", |s| screen_has(s, "⏺ 三次都问过了。"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+
+    let outside_line = squeeze(&format!(
+        "Actual file (outside the workspace): {}",
+        victim.display()
+    ));
+    assert!(boxes[0].contains(&outside_line), "{}", boxes[0]);
+    assert!(
+        boxes[1].contains(&squeeze(&format!("Actual file: {}", real_in.display()))),
+        "{}",
+        boxes[1]
+    );
+    assert!(!boxes[1].contains("outsidetheworkspace"), "{}", boxes[1]);
+    assert!(!boxes[2].contains("Actualfile"), "{}", boxes[2]);
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("victim"),
+        "outside the workspace\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&real_in).expect("real-in"),
+        "inside\n"
+    );
+    assert!(!plain.exists());
+    quit(&mut s);
 }
 
 #[test]
