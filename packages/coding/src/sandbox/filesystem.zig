@@ -775,6 +775,27 @@ pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) an
     return error.WriteError;
 }
 
+pub fn renameFreshBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    const allocator = ctx.allocator;
+    const abs_from = try absolutePath(ctx, allocator, from);
+    defer allocator.free(abs_from);
+    const abs_to = try absolutePath(ctx, allocator, to);
+    defer allocator.free(abs_to);
+    const from_entry = try resolvePhysical(allocator, abs_from, false);
+    defer if (from_entry) |entry| allocator.free(entry);
+    try expectBound(ctx, from, abs_from, false, from_entry);
+    const to_target = try resolvePhysical(allocator, abs_to, true);
+    defer if (to_target) |target| allocator.free(target);
+    try expectBound(ctx, to, abs_to, true, to_target);
+    const to_entry = try resolvePhysical(allocator, abs_to, false);
+    defer if (to_entry) |entry| allocator.free(entry);
+    const old_z = try allocator.dupeZ(u8, from_entry orelse return error.WriteError);
+    defer allocator.free(old_z);
+    const new_z = try allocator.dupeZ(u8, to_entry orelse return error.WriteError);
+    defer allocator.free(new_z);
+    if (!try renameEntry(ctx, old_z, new_z, .fresh)) return error.WriteError;
+}
+
 fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: enum { replacing, fresh }) error{OutOfMemory}!bool {
     if (enabled(ctx)) {
         _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing } }) catch |err|

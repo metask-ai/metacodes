@@ -448,10 +448,38 @@ const Original = struct {
     contents: ?[]const u8,
     mode: ?u32,
     link: bool,
+    link_identity: ?pfs.PathStat = null,
+    backup: ?[]const u8 = null,
+    recovery_temp: ?[]const u8 = null,
+    stashed: bool = false,
+    landed: ?Landed = null,
+    original_identity: ?pfs.FileIdentity = null,
 };
+
+const Landed = struct {
+    identity: pfs.FileIdentity,
+    size: u64,
+    modified_ns: i128,
+
+    fn eql(a: Landed, b: Landed) bool {
+        return sameIdentity(a.identity, b.identity) and a.size == b.size and a.modified_ns == b.modified_ns;
+    }
+};
+
+fn sameIdentity(a: pfs.FileIdentity, b: pfs.FileIdentity) bool {
+    return a.volume == b.volume and std.mem.eql(u8, &a.id, &b.id);
+}
 
 var fail_landing_index_for_test: ?usize = null;
 var fail_recovery_index_for_test: ?usize = null;
+var replace_created_for_test: ?struct { from: [:0]const u8, to: [:0]const u8 } = null;
+var replacement_done_for_test = false;
+var landing_failure_hook_for_test: ?*const fn () void = null;
+
+fn testReplaceCreated() void {
+    const replacement = replace_created_for_test orelse return;
+    replacement_done_for_test = pfs.renameReplace(replacement.from.ptr, replacement.to.ptr) == 0;
+}
 
 fn setDetail(ctx: *const ToolContext, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
     if (ctx.error_detail) |slot| {
@@ -606,18 +634,32 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
     const originals = try arena.alloc([2]?Original, plans.items.len);
     for (plans.items, 0..) |pl, i| {
-        originals[i] = .{ if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path), if (pl.move_from) |from| try captureOriginal(ctx, arena, from) else null };
+        var target: Original = if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path);
+        if (pl.kind == .delete and target.link) target.backup = try linkBackupPath(arena, pl.path);
+        if (target.contents == null and pl.kind != .delete) target.recovery_temp = try linkBackupPath(arena, pl.path);
+        originals[i] = .{ target, if (pl.move_from) |from| try captureOriginal(ctx, arena, from) else null };
     }
     const restored = try arena.alloc(bool, plans.items.len);
+    var recovery_ctx = ctx.*;
+    recovery_ctx.write_binding = .none;
+    recovery_ctx.error_detail = null;
     phase2_started = true;
     for (plans.items, 0..) |*pl, plan_index| {
-        const landed: anyerror!void = if (@import("builtin").is_test and fail_landing_index_for_test == plan_index) error.WriteError else applyOnePlan(&bound_ctx, pl);
+        const landed: anyerror!void = if (@import("builtin").is_test and fail_landing_index_for_test == plan_index) blk: {
+            if (landing_failure_hook_for_test) |hook| hook();
+            break :blk error.WriteError;
+        } else if (originals[plan_index][0].?.backup) |backup| blk: {
+            if (filesystem.renameFreshBound(&recovery_ctx, pl.path, backup)) |_| {
+                originals[plan_index][0].?.stashed = true;
+                break :blk {};
+            } else |err| break :blk err;
+        } else applyOnePlan(&bound_ctx, pl);
         if (landed) |_| {
+            if (originals[plan_index][0].?.contents == null and pl.kind != .delete) {
+                originals[plan_index][0].?.landed = observeLanded(&recovery_ctx, pl.path);
+            }
             continue;
         } else |err| {
-            var recovery_ctx = ctx.*;
-            recovery_ctx.write_binding = .none;
-            recovery_ctx.error_detail = null;
             for (0..plan_index + 1) |offset| {
                 const index = plan_index - offset;
                 restored[index] = restorePlan(&recovery_ctx, originals[index], index) catch false;
@@ -626,7 +668,22 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
             }
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
-            describeStop(ctx, arena, plans.items, plan_index, err, restored);
+            describeStop(ctx, arena, plans.items, originals, plan_index, pl.path, err, restored);
+            return err;
+        }
+    }
+
+    for (originals) |pair| {
+        const target = pair[0] orelse continue;
+        if (!target.stashed) continue;
+        const cleaned: anyerror!void = if (sameLink(ctx.allocator, target, target.backup.?)) deleteFile(&recovery_ctx, target.backup.?) else error.WriteError;
+        if (cleaned) |_| {} else |err| {
+            for (0..plans.items.len) |offset| {
+                const index = plans.items.len - 1 - offset;
+                restored[index] = restorePlan(&recovery_ctx, originals[index], index) catch false;
+            }
+            for (plans.items, 0..) |*attempted, i| publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
+            describeStop(ctx, arena, plans.items, originals, plans.items.len - 1, target.backup.?, err, restored);
             return err;
         }
     }
@@ -859,7 +916,22 @@ fn captureOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, path: []co
         else => return err,
     };
     const path_z = try arena.dupeZ(u8, path);
-    return .{ .path = path, .contents = contents, .mode = if (contents != null) filesystem.permissionBits(ctx, path) else null, .link = pfs.isSymlink(path_z.ptr) };
+    const link = pfs.isSymlink(path_z.ptr);
+    return .{ .path = path, .contents = contents, .mode = if (contents != null) filesystem.permissionBits(ctx, path) else null, .link = link, .link_identity = if (link) try pfs.statNoFollowByHandle(path_z.ptr) else null, .original_identity = if (link) null else if (observeLanded(ctx, path)) |landed| landed.identity else null };
+}
+
+fn linkBackupPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var random: [16]u8 = undefined;
+    if (!@import("platform").rng.randomBytes(&random)) return error.WriteError;
+    return std.fmt.allocPrint(arena, "{s}.metacodes-rollback-{x}", .{ path, random[0..] });
+}
+
+fn observeLanded(ctx: *const ToolContext, path: []const u8) ?Landed {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0, false) catch return null;
+    defer _ = pfs.close(fd);
+    const info = pfs.fileInfo(fd) catch return null;
+    const identity = (pfs.regularFileIdentity(fd) catch return null) orelse return null;
+    return .{ .identity = identity, .size = info.size, .modified_ns = info.modified_wall_ns };
 }
 
 fn restorePlan(ctx: *const ToolContext, originals: [2]?Original, index: usize) !bool {
@@ -879,15 +951,41 @@ fn restorePlan(ctx: *const ToolContext, originals: [2]?Original, index: usize) !
 
 fn restoreOne(ctx: *const ToolContext, original: Original) !void {
     if (matchesOriginal(ctx, original)) return;
+    if (original.stashed) {
+        const path_z = try ctx.allocator.dupeZ(u8, original.path);
+        defer ctx.allocator.free(path_z);
+        if (!sameLink(ctx.allocator, original, original.backup.?) or pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
+        try filesystem.renameFreshBound(ctx, original.backup.?, original.path);
+        if (!matchesOriginal(ctx, original)) return error.WriteError;
+        return;
+    }
     if (original.contents) |bytes| {
         if (original.link) {
             const path_z = try ctx.allocator.dupeZ(u8, original.path);
             defer ctx.allocator.free(path_z);
             if (!pfs.isSymlink(path_z.ptr)) return error.WriteError;
+        } else if (observeLanded(ctx, original.path)) |current| {
+            const identity = original.original_identity orelse return error.WriteError;
+            if (!sameIdentity(identity, current.identity)) return error.WriteError;
+        } else {
+            const path_z = try ctx.allocator.dupeZ(u8, original.path);
+            defer ctx.allocator.free(path_z);
+            if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
         }
         try writeFileMkParents(ctx, bytes, original.path, original.mode);
     } else {
-        if (try targetExists(ctx, original.path)) try deleteFile(ctx, original.path);
+        const landed = original.landed orelse return error.WriteError;
+        const parked = original.recovery_temp orelse return error.WriteError;
+        try filesystem.renameFreshBound(ctx, original.path, parked);
+        const current = observeLanded(ctx, parked) orelse {
+            filesystem.renameFreshBound(ctx, parked, original.path) catch {};
+            return error.WriteError;
+        };
+        if (!landed.eql(current)) {
+            filesystem.renameFreshBound(ctx, parked, original.path) catch {};
+            return error.WriteError;
+        }
+        try deleteFile(ctx, parked);
     }
     if (!matchesOriginal(ctx, original)) return error.WriteError;
     if (ctx.read_state) |rs| if (original.contents) |bytes| {
@@ -900,7 +998,15 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
 fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
     const path_z = ctx.allocator.dupeZ(u8, original.path) catch return false;
     defer ctx.allocator.free(path_z);
+    if (original.stashed) {
+        const backup_z = ctx.allocator.dupeZ(u8, original.backup.?) catch return false;
+        defer ctx.allocator.free(backup_z);
+        if (pfs.pathKindNoFollow(backup_z.ptr) != .missing) return false;
+    }
     if (original.link != pfs.isSymlink(path_z.ptr)) return false;
+    if (original.link) {
+        return sameLink(ctx.allocator, original, original.path);
+    }
     if (original.contents) |bytes| {
         const current = readFileArena(ctx, ctx.allocator, original.path) catch return false;
         defer ctx.allocator.free(current);
@@ -908,19 +1014,32 @@ fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
         if (original.mode) |bits| return filesystem.permissionBits(ctx, original.path) == bits;
         return true;
     }
+    if (original.recovery_temp) |parked| {
+        const parked_z = ctx.allocator.dupeZ(u8, parked) catch return false;
+        defer ctx.allocator.free(parked_z);
+        if (pfs.pathKindNoFollow(parked_z.ptr) != .missing) return false;
+    }
     return !(targetExists(ctx, original.path) catch return false);
 }
 
-fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []const PlannedWrite, stopped: usize, err: anyerror, restored: []const bool) void {
+fn sameLink(gpa: std.mem.Allocator, original: Original, path: []const u8) bool {
+    const before = original.link_identity orelse return false;
+    const path_z = gpa.dupeZ(u8, path) catch return false;
+    defer gpa.free(path_z);
+    const now = pfs.statNoFollowByHandle(path_z.ptr) catch return false;
+    return now.kind == .symlink and before.device == now.device and before.inode == now.inode and before.created_ns == now.created_ns;
+}
+
+fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []const PlannedWrite, originals: []const [2]?Original, stopped: usize, failed_path: []const u8, err: anyerror, restored: []const bool) void {
     const slot = ctx.error_detail orelse return;
     var out: std.Io.Writer.Allocating = .init(arena);
-    writeStop(&out.writer, plans, stopped, err, restored) catch return;
+    writeStop(&out.writer, plans, originals, stopped, failed_path, err, restored) catch return;
     if (slot.*) |old| ctx.allocator.free(old);
     setDetail(ctx, ctx.allocator, "{s}", .{out.written()});
 }
 
-fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, stopped: usize, err: anyerror, restored: []const bool) std.Io.Writer.Error!void {
-    try w.print("apply_patch stopped ({s}) at '{s}'.", .{ @errorName(err), plans[stopped].path });
+fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, originals: []const [2]?Original, stopped: usize, failed_path: []const u8, err: anyerror, restored: []const bool) std.Io.Writer.Error!void {
+    try w.print("apply_patch stopped ({s}) at '{s}'.", .{ @errorName(err), failed_path });
     try w.writeAll(" Restored original bytes and available permission bits:");
     var any_restored = false;
     for (plans[0 .. stopped + 1], 0..) |pl, i| {
@@ -931,7 +1050,7 @@ fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, stopped: usize, err
     if (!any_restored) try w.writeAll(" none");
     try w.writeByte('.');
     var uncertain = false;
-    for (restored) |ok| if (!ok) {
+    for (restored[0 .. stopped + 1]) |ok| if (!ok) {
         uncertain = true;
         break;
     };
@@ -942,6 +1061,8 @@ fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, stopped: usize, err
             if (restored[i]) continue;
             try w.print("{s} '{s}'", .{ if (first) "" else ",", pl.path });
             if (pl.move_from) |from| try w.print(", '{s}'", .{from});
+            if (originals[i][0]) |target| if (target.stashed) try w.print(", '{s}'", .{target.backup.?});
+            if (originals[i][0]) |target| if (target.recovery_temp) |parked| try w.print(", '{s}'", .{parked});
             first = false;
         }
         try w.writeByte('.');
@@ -1514,6 +1635,77 @@ test "landing failure removes an earlier created file" {
     try expectLandingFailureRestores("*** Begin Patch\n*** Add File: first.txt\n+created\n", "first.txt", null);
 }
 
+test "landing failure restores an earlier deleted symlink" {
+    try testLandingDeletedLink(null);
+}
+
+test "landing failure restores an earlier deleted symlink in the sandbox" {
+    const guard = @import("metacodes-guard").sandbox;
+    if (comptime !guard.filesystem_helper.supported) return error.SkipZigTest;
+    if (!guard.exec.hostSupported()) return error.SkipZigTest;
+    const sandbox: SandboxSettings = .{ .enabled = true, .fail_if_unavailable = true };
+    try testLandingDeletedLink(&sandbox);
+}
+
+fn testLandingDeletedLink(sandbox: ?*const SandboxSettings) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, applyIn(a, root, sandbox, "*** Begin Patch\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n"));
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, "link.txt", &link_buf)]);
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("later.txt link.txt target.txt", names);
+}
+
+test "landing failure keeps a concurrent replacement of an earlier creation" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "replacement.txt", .data = "actor\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const replacement = try std.fs.path.joinZ(a, &.{ root, "replacement.txt" });
+    defer a.free(replacement);
+    const created = try std.fs.path.joinZ(a, &.{ root, "created.txt" });
+    defer a.free(created);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const patch = "*** Begin Patch\n*** Add File: created.txt\n+patch\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    replace_created_for_test = .{ .from = replacement, .to = created };
+    defer replace_created_for_test = null;
+    landing_failure_hook_for_test = testReplaceCreated;
+    defer landing_failure_hook_for_test = null;
+    replacement_done_for_test = false;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(replacement_done_for_test);
+    try expectFileHolds(tmp.dir, "created.txt", "actor\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "created.txt") != null);
+}
+
 test "landing failure restores modified and deleted files and removes a creation" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1550,7 +1742,7 @@ test "failed recovery names every path that may remain changed" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
-    const patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed\n*** Update File: later.txt\n@@\n-later\n+changed\n*** Add File: untouched.txt\n+new\n*** End Patch\n";
     const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
     defer a.free(args);
     var detail: ?[]const u8 = null;
@@ -1566,9 +1758,12 @@ test "failed recovery names every path that may remain changed" {
     try testing.expectError(error.WriteError, execute(&ctx, args));
     try expectFileHolds(tmp.dir, "first.txt", "changed\n");
     try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "untouched.txt", .{}));
     try testing.expect(detail != null);
     try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
     try testing.expect(std.mem.indexOf(u8, detail.?, "first.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Not attempted:") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "untouched.txt") != null);
     try testing.expect(std.mem.indexOf(u8, detail.?, "success") == null);
 }
 
