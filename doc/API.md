@@ -7,7 +7,9 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, a Host that loads the AgentCore shared library from its bundle, the Python wheel
+or the Node package uses the `metacodes-fs-helper` shipped with it. Otherwise deploy the bundled
+`bin/metacodes-fs-helper` beside the library or the embedded Host, or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
@@ -143,7 +145,9 @@ Node's `session.run()` and `session.stream()` take text or an array of text and
 image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
 (`RunOptionsV1.context_blocks`). Their result carries `runId` and the
 `RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
-`durableUsageBytes` and `requiredCheckpointBytes`. `session.abort()` and a
+`durableUsageBytes` and `requiredCheckpointBytes`. The Run id, there and in tool,
+`hasPendingInput` and `requestGate` callbacks, and the two sizes are `bigint`,
+the ABI's `uint64_t`. `session.abort()` and a
 stream's `abort()` take `ABORT_USER_REQUEST` or `ABORT_TIMEOUT` and return the
 status of `session->abort`.
 

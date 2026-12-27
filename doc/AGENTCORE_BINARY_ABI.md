@@ -1066,6 +1066,16 @@ it is destroyed, as the CLI's App does, and its Sessions record spans only
 when they persist a transcript (`persist_transcript = 1`); an ephemeral
 Session has no directory to record into.
 
+On POSIX Hosts, when the process starts with `SIGIO` set to its default or
+ignored disposition, the library keeps a no-op `SIGIO` handler installed so
+internal I/O cancellation stays active across overlapping Runtime lifetimes.
+That handler remains installed after all Runtime instances are destroyed
+(it is not restored to default or ignored), so Hosts must not unload the
+dynamic library while the process continues running. A custom `SIGIO` handler
+installed by the Host (including one with `SA_RESTART`) is preserved as-is;
+do not set `SA_RESTART` on a Host-installed `SIGIO` handler, or cancellation
+and connect timeouts will fail to wake blocking I/O reads and writes.
+
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,
 `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) and the spellings a
@@ -1729,9 +1739,16 @@ returns `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` without publishing a handle.
 The diagnostic says whether bubblewrap is missing or is installed and cannot
 create a sandbox, and what the user can do; show it as it is. On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
 and hashed in `files`. Native file operations under an enabled sandbox use
-that helper; deploy it beside the Host executable or set the trusted Host
-environment variable `METACODES_SANDBOX_HELPER` to its absolute path. There is
-no PATH/project-config lookup and no unsandboxed file-operation fallback. The
+that helper. The trusted Host environment variable `METACODES_SANDBOX_HELPER`
+names it by absolute path; a relative value refuses the operation. Without the
+variable the library takes the first `metacodes-fs-helper` that exists in the
+directory of the loaded AgentCore shared library, the directory of the Host
+executable, and `<library dir>/../bin`, each resolved through symbolic links.
+The bundle, the Python wheel and the Node package ship it in one of those
+places, so a Host that loads the library from them deploys nothing more. A Host
+that links the static library has no library directory and keeps the helper
+beside its executable. There is
+no PATH/project-config/working-directory lookup and no unsandboxed file-operation fallback. The
 helper is an implementation dependency; its private fd-passing protocol adds
 no ABI table, struct field or negotiated capability. Windows currently cannot
 admit a sandboxed shell Session. See [sandbox execution](SANDBOX_DESIGN.md).
