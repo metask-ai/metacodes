@@ -7470,6 +7470,9 @@ metacodes-core.kg_client.KgClient.StartReason.not_running
 metacodes-core.kg_client.KgClient.StartReason.key_refused
 metacodes-core.kg_client.KgClient.StartReason.stale_pin
 metacodes-core.kg_client.KgClient.AUTOSTART_RETRY_MS: const i64 = 30_000
+metacodes-core.kg_client.KgClient.RECONNECT_PROBE_TIMEOUT_MS: const u64 = 2_000
+metacodes-core.kg_client.KgClient.loopbackAccepting: fn loopbackAccepting(port: u16) bool
+metacodes-core.kg_client.KgClient.reconnectIfListening: fn reconnectIfListening(self: *KgClient, abort: ?*const AbortSignal) bool
 metacodes-core.kg_client.KgClient.setAbort: fn setAbort(self: *KgClient, abort: ?*const AbortSignal) void
 metacodes-core.kg_client.KgClient.deinit: fn deinit(self: *KgClient) void
 metacodes-core.kg_client.KgClient.ResolveOptions: struct
