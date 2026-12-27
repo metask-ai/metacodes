@@ -446,6 +446,8 @@ const PlannedWrite = struct {
     written: bool = false,
 };
 
+pub var fail_landing_index_for_test: ?usize = null;
+
 fn setDetail(ctx: *const ToolContext, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
     if (ctx.error_detail) |slot| {
         slot.* = std.fmt.allocPrint(allocator, fmt, args) catch null;
@@ -603,7 +605,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
     phase2_started = true;
     for (plans.items, 0..) |*pl, plan_index| {
-        const landed = applyOnePlan(&bound_ctx, pl);
+        const landed: anyerror!void = if (@import("builtin").is_test and fail_landing_index_for_test == plan_index) error.WriteError else applyOnePlan(&bound_ctx, pl);
         if (landed) |_| {
             publishPlanChange(ctx, arena, pl, .applied);
             continue;
@@ -1378,6 +1380,47 @@ fn expectFileHolds(dir: std.Io.Dir, sub_path: []const u8, expected: []const u8) 
     var buf: [256]u8 = undefined;
     const got = try dir.readFile(testing.io, sub_path, &buf);
     try testing.expectEqualStrings(expected, got);
+}
+
+fn expectLandingFailureRestores(comptime first_patch: []const u8, first_path: []const u8, expected: ?[]const u8) !void {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    if (expected) |bytes| try tmp.dir.writeFile(testing.io, .{ .sub_path = first_path, .data = bytes });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const patch = first_patch ++ "*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    if (expected) |bytes| {
+        try expectFileHolds(tmp.dir, first_path, bytes);
+    } else {
+        try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, first_path, .{}));
+    }
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+}
+
+test "landing failure restores an earlier modified file" {
+    try expectLandingFailureRestores("*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed\n", "first.txt", "original\n");
+}
+
+test "landing failure restores an earlier deleted file" {
+    try expectLandingFailureRestores("*** Begin Patch\n*** Delete File: first.txt\n", "first.txt", "original\n");
+}
+
+test "landing failure removes an earlier created file" {
+    try expectLandingFailureRestores("*** Begin Patch\n*** Add File: first.txt\n+created\n", "first.txt", null);
 }
 
 test "execute: ApplyPatch refuses a protected file reached through a link, a folded spelling or a move" {
