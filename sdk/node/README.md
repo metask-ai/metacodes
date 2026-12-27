@@ -22,14 +22,24 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 `attempts`. It is `null` on any other stop. The SDK attaches no meaning to
 `code`; whether it means "add funds" is yours to decide.
 
-`result.runId` is the number tool handlers see as `context.runId`.
+`result.runId` is the id tool handlers see as `context.runId`.
 `result.durableUsageBytes` is the size of the session's durable state after the
-Run (0 when an abort ended the Run before it started), and
+Run (`0n` when an abort ended the Run before it started), and
 `result.compactionRecommended` says that it reached the soft limit.
 When `stopReason` is `'checkpoint_budget_exhausted'` or
 `'checkpoint_resource_limit'`, `result.checkpointOutcome` (`'budget_exhausted'`
 or `'resource_limit'`, otherwise `'none'`) and `result.requiredCheckpointBytes`
 say what did not fit.
+
+Run ids and these two sizes are `bigint`, as they are `uint64_t` in the C ABI.
+`JSON.stringify` throws on a `bigint`, so give it a replacer to store a result:
+
+```js
+JSON.stringify(result, (key, value) => (typeof value === 'bigint' ? String(value) : value));
+```
+
+Events and `result.modelError` are JSON from the library, so the Run id in them
+is a number: `BigInt(result.modelError.run_id) === result.runId`.
 
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
@@ -143,7 +153,7 @@ const runtime = new metacodes.Runtime({ tools: ['Read'], hostTools: [lookupOrder
 ```
 
 A handler gets a second argument, the call's context `{ sessionId, runId, jobId, signal }`:
-`jobId` is the background sub-agent job that made the call, and `null` on the
+`runId` is a `bigint`, `jobId` is the background sub-agent job that made the call, and `null` on the
 Run's own path. `signal` is an `AbortSignal` to hand to `fetch` and the like; it
 aborts when the call stops waiting for an answer. A background sub-agent's call needs the Session's
 `backgroundHostTools: true` (the default).

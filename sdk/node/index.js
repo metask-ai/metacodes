@@ -619,7 +619,7 @@ class Session {
     this._native = runtime._native;
     this._onEvent = onEvent;
     this._onUiRequest = onUiRequest;
-    this._nextRunId = 1;
+    this._nextRunId = 1n;
     this._nextInputId = 1;
     this._active = null;
     this._waiting = new Set();
@@ -660,10 +660,9 @@ class Session {
     try {
       this.restoreReport = output.restoreReport === null ? null : JSON.parse(output.restoreReport);
       if (checkpoint) {
-        const restored = this.describe();
-        this.model = restored.model;
-        this._nextRunId = restored.last_run_id + 1;
-        if (!Number.isSafeInteger(this._nextRunId)) throw new RangeError('the checkpoint holds a Run id too large for a JavaScript number');
+        const restored = this._native.sessionDescribe(this._handle);
+        this.model = JSON.parse(restored).model;
+        this._nextRunId = BigInt(/"last_run_id":\s*(\d+)/.exec(restored)[1]) + 1n;
       }
       if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
       if (backend) {
@@ -819,7 +818,7 @@ class Session {
    * send a request again after that. Each retry of an attempt that showed
    * output ends its segment `discarded`, takes back its thinking with a
    * `thinking_discarded` event and is announced by `retry_notice`.
-   * @returns {Promise<{runId: number, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
+   * @returns {Promise<{runId: bigint, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {
     return this._runInput(prompt, RUN_INPUT_TEXT, options).result;
@@ -846,6 +845,7 @@ class Session {
     }
     if (!this._handle) return refuse(new Error('session is closed'));
     if (this._active) return refuse(new Error('a Run is already active on this session'));
+    if (this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
       return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
@@ -892,7 +892,7 @@ class Session {
       this._done({
         status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, turns: 0, toolCalls: 0, inputAccepted: 0,
         inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, checkpointOutcomeCode: 0,
-        compactionRecommended: false, durableUsageBytes: 0, requiredCheckpointBytes: 0, diagnostic: '',
+        compactionRecommended: false, durableUsageBytes: 0n, requiredCheckpointBytes: 0n, diagnostic: '',
       });
       return;
     }
@@ -938,8 +938,8 @@ class Session {
 
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
   abort(reason) {
-    const latest = this._nextRunId - 1;
-    return this._abortRun(this._active ?? (latest > 0 ? { runId: latest } : null), reason);
+    const latest = this._nextRunId - 1n;
+    return this._abortRun(this._active ?? (latest > 0n ? { runId: latest } : null), reason);
   }
 
   _abortRun(run, reason) {
