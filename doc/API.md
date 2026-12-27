@@ -143,7 +143,9 @@ Node's `session.run()` and `session.stream()` take text or an array of text and
 image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
 (`RunOptionsV1.context_blocks`). Their result carries `runId` and the
 `RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
-`durableUsageBytes` and `requiredCheckpointBytes`. `session.abort()` and a
+`durableUsageBytes` and `requiredCheckpointBytes`. The Run id, there and in tool,
+`hasPendingInput` and `requestGate` callbacks, and the two sizes are `bigint`,
+the ABI's `uint64_t`. `session.abort()` and a
 stream's `abort()` take `ABORT_USER_REQUEST` or `ABORT_TIMEOUT` and return the
 status of `session->abort`.
 
