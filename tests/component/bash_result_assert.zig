@@ -10,7 +10,7 @@ pub fn expectResult(result: ?[]const u8, is_error: bool, expected: []const []con
 
     std.debug.print("Bash tool result: is_error={}; result={s}\n", .{ is_error, bytes });
     if (std.mem.indexOf(u8, bytes, "\"shell_crash\":") != null) {
-        std.debug.print("The shell itself crashed; this is not an assertion failure.\n", .{});
+        std.debug.print("The result carries shell_crash: the shell process ended with a Windows error status, see exit_code.\n", .{});
     }
     try std.testing.expect(result != null);
     try std.testing.expect(!is_error);
