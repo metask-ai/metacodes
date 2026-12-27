@@ -944,34 +944,48 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         .contains(&Effect::PasteClipboard)
     );
 
-    let mut local = long_conversation(false);
-    local.mouse = false;
-    local.right_click_pastes = false;
-    local.local_windows_clipboard = true;
+    let local = || {
+        let mut state = long_conversation(false);
+        state.mouse = false;
+        state.right_click_pastes = false;
+        state.local_windows_clipboard = true;
+        state
+    };
+
+    let mut ctrl_lower = local();
     assert_eq!(
         send(
-            &mut local,
+            &mut ctrl_lower,
             key('v', KeyModifiers::CONTROL, KeyEventKind::Press)
         ),
         vec![Effect::PasteClipboard]
     );
+    assert_eq!(ctrl_lower.composer.text(), "");
+
+    let mut ctrl_upper = local();
     assert_eq!(
         send(
-            &mut local,
+            &mut ctrl_upper,
             key('V', KeyModifiers::CONTROL, KeyEventKind::Press)
         ),
         vec![Effect::PasteClipboard]
     );
+    assert_eq!(ctrl_upper.composer.text(), "");
+
+    let mut release = local();
     assert!(
         !send(
-            &mut local,
+            &mut release,
             key('v', KeyModifiers::CONTROL, KeyEventKind::Release)
         )
         .contains(&Effect::PasteClipboard)
     );
+    assert_eq!(release.composer.text(), "");
+
+    let mut ctrl_shift_upper = local();
     assert!(
         !send(
-            &mut local,
+            &mut ctrl_shift_upper,
             key(
                 'V',
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
@@ -980,9 +994,12 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    assert_eq!(ctrl_shift_upper.composer.text(), "");
+
+    let mut ctrl_shift_lower = local();
     assert!(
         !send(
-            &mut local,
+            &mut ctrl_shift_lower,
             key(
                 'v',
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
@@ -991,9 +1008,12 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    assert_eq!(ctrl_shift_lower.composer.text(), "");
+
+    let mut ctrl_alt = local();
     assert!(
         !send(
-            &mut local,
+            &mut ctrl_alt,
             key(
                 'v',
                 KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -1002,11 +1022,16 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    #[cfg(windows)]
+    assert_eq!(ctrl_alt.composer.text(), "v");
+    #[cfg(not(windows))]
+    assert_eq!(ctrl_alt.composer.text(), "");
 
-    let cells = local.transcript.cells().len();
-    send(&mut local, Event::Paste("a\r\nb".into()));
-    assert_eq!(local.composer.text(), "a\nb");
-    assert_eq!(local.transcript.cells().len(), cells);
+    let mut pasted = local();
+    let cells = pasted.transcript.cells().len();
+    send(&mut pasted, Event::Paste("a\r\nb".into()));
+    assert_eq!(pasted.composer.text(), "a\nb");
+    assert_eq!(pasted.transcript.cells().len(), cells);
 }
 
 #[test]
