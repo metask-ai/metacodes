@@ -106,6 +106,30 @@ await session.run('Shorten this paragraph.', {
 });
 ```
 
+## The system prompt
+
+`promptProfile` edits the named sections the system prompt is made of, in
+order: `add` puts a section of yours (`host:<name>`) at `order`, `replace` gives
+a section new text, and `remove` drops one:
+
+```js
+const session = runtime.session('claude-sonnet-4-5', {
+  promptProfile: [
+    { op: 'replace', id: 'metacodes:identity', text: 'You are the assistant of the Paper editor.' },
+    { op: 'add', id: 'host:rules', order: 1500, text: 'The documents are in {{workspace_root}}.', interpolate: true },
+    { op: 'remove', id: 'metacodes:tone' },
+  ],
+});
+session.setPromptProfile([{ op: 'add', id: 'host:rules', order: 1500, text: 'Answer in French.' }]);
+```
+
+`setPromptProfile()` replaces the whole profile for the next runs, `null` clears
+it, and it throws `BUSY` during a run. Each change starts a new prompt cache.
+The safety policy and the system rules cannot be changed; a profile the library
+refuses throws with `code` `INVALID_ARGUMENT` or `RESOURCE_LIMIT` and changes
+nothing. The sections, the variables of `interpolate` and the limits are in
+[doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#system-prompt-profiles-and-context-blocks).
+
 ## Tools written in JavaScript
 
 ```js

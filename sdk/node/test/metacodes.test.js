@@ -642,6 +642,82 @@ test('context blocks lead the user message of the Run they are given to', { skip
   assert.ok(!JSON.stringify(lastUserBlocks(provider.requests[1])).includes('first fact'));
 });
 
+test('a prompt profile edits the system prompt of every Run', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two'], ['text', 'three'], ['text', 'four']]);
+  const root = workspace(t);
+  const promptProfile = [
+    { op: 'replace', id: 'metacodes:identity', text: 'You are the Paper assistant.' },
+    { op: 'add', id: 'host:rules', order: 150, text: 'Work in {{workspace_root}} with {{model}}.', interpolate: true },
+    { op: 'remove', id: 'metacodes:tone' },
+  ];
+  const { runtime, session } = open(t, { tools: [] }, provider, root, { promptProfile });
+  const events = [];
+  await session.run('hello', { onEvent: (event) => events.push(event) });
+  const { system } = provider.requests[0];
+  assert.match(system, /You are the Paper assistant\./);
+  assert.ok(system.includes(`Work in ${root} with mock-model.`), system);
+  const plain = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root });
+  await plain.run('hello');
+  assert.doesNotMatch(provider.requests[1].system, /Paper assistant|Work in /);
+  const ids = events.find((event) => event.prompt_manifest).prompt_manifest.sections.map((section) => section.id);
+  assert.ok(ids.includes('host:rules') && !ids.includes('metacodes:tone'), ids.join());
+  assert.deepEqual(session.describe().prompt.profile, [
+    { ...promptProfile[0], order: 0, interpolate: false },
+    promptProfile[1],
+    { ...promptProfile[2], order: 0, text: '', interpolate: false },
+  ]);
+
+  session.setPromptProfile([{ op: 'add', id: 'host:rules', order: -5, text: 'Answer in French.' }]);
+  await session.run('again');
+  assert.match(provider.requests[2].system, /Answer in French\./);
+  assert.doesNotMatch(provider.requests[2].system, /Paper assistant/);
+  session.setPromptProfile(null);
+  await session.run('and again');
+  assert.equal(provider.requests[3].system, provider.requests[1].system);
+  assert.deepEqual(session.describe().prompt.profile, []);
+});
+
+test('a refused prompt profile changes nothing', { skip }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'probe', {}], ['text', 'done']]);
+  const kept = [{ op: 'add', id: 'host:kept', order: 1, text: 'kept', interpolate: false }];
+  let busy;
+  const probe = metacodes.tool({
+    name: 'probe',
+    handler: () => {
+      try { session.setPromptProfile(null); } catch (error) { busy = error; }
+      return 'ok';
+    },
+  });
+  const { runtime, session } = open(t, { tools: [], hostTools: [probe] }, provider, workspace(t), {
+    promptProfile: kept, permissionMode: 'bypassPermissions',
+  });
+  const add = { op: 'add', id: 'host:a', text: 'a' };
+  const refusals = [
+    ['add', TypeError], [{ sections: [] }, TypeError], [[null], TypeError], [['add'], TypeError],
+    [[{ ...add, op: 'append' }], TypeError], [[{ ...add, op: undefined }], TypeError], [[{ ...add, op: 'toString' }], TypeError],
+    [[{ ...add, id: 7 }], TypeError], [[{ ...add, text: null }], TypeError], [[{ ...add, order: 1.5 }], TypeError],
+    [[{ ...add, interpolate: 1 }], TypeError], [[{ ...add, title: 'x' }], /no field title/],
+    [[{ op: 'replace', id: 'metacodes:safety-policy', text: 'x' }], { code: 'INVALID_ARGUMENT' }],
+    [[{ op: 'remove', id: 'metacodes:identity' }], { code: 'INVALID_ARGUMENT' }],
+    [[add, add], { code: 'INVALID_ARGUMENT' }],
+    [[{ ...add, text: '{{user}}', interpolate: true }], { code: 'INVALID_ARGUMENT' }],
+    [[{ ...add, text: 'x'.repeat(64 * 1024 + 1) }], { code: 'RESOURCE_LIMIT' }],
+  ];
+  const sessions = runtime.sessions.size;
+  for (const [profile, expected] of refusals) {
+    assert.throws(() => session.setPromptProfile(profile), expected, JSON.stringify(profile).slice(0, 80));
+    assert.throws(() => runtime.session('mock-model', { apiKey: 'test-key', promptProfile: profile }), expected);
+  }
+  assert.throws(() => session.setPromptProfile(undefined), TypeError);
+  assert.equal(runtime.sessions.size, sessions);
+  const run = session.run('call the probe');
+  assert.throws(() => session.setPromptProfile(null), { code: 'BUSY' });
+  assert.equal((await run).text, 'done');
+  assert.equal(busy.code, 'BUSY');
+  assert.deepEqual(session.describe().prompt.profile, kept);
+  assert.match(provider.requests[1].system, /kept/);
+});
+
 test('a part that starts a Run while it is read does not lose that Run', { skip }, async (t) => {
   const provider = await withProvider(t, [['text', 'inner'], ['text', 'later']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
