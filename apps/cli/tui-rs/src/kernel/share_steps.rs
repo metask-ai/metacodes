@@ -147,7 +147,10 @@ pub fn settle_exit<S: SessionSteps + ?Sized>(steps: &mut S, leaving: &Leaving) -
         leaving.anchor(|| steps.write_anchor(content_id));
     }
     Settlement {
-        turn_unsaved: prepared == Ok(Prepared::NotReady(Refusal::ShareCopyUnsaved)),
+        turn_unsaved: matches!(
+            prepared,
+            Ok(Prepared::NotReady(Refusal::ShareCopyUnsaved) | Prepared::NotReadyUnsaved(_))
+        ),
         goal_unsaved: saved.err(),
     }
 }
@@ -305,6 +308,19 @@ mod tests {
             }
         );
         assert_eq!(steps.did, ["quiesce", "save", "prepare"]);
+        let mut bg = Steps {
+            prepared: Some(Ok(Prepared::NotReadyUnsaved(Refusal::Busy(
+                crate::kernel::share::BusyReason::BackgroundJob,
+            )))),
+            ..Steps::default()
+        };
+        assert_eq!(
+            settle_exit(&mut bg, &Leaving::default()),
+            Settlement {
+                turn_unsaved: true,
+                goal_unsaved: None,
+            }
+        );
     }
 
     #[test]
