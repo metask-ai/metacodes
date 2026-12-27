@@ -210,6 +210,14 @@ impl Composer {
         self.paste_burst.continues_at(now)
     }
 
+    pub fn note_escape(&mut self, now: Instant) {
+        self.paste_burst.note_escape(now);
+    }
+
+    pub fn escape_is_pasted_at(&self, now: Instant) -> bool {
+        self.paste_burst.continues_at(now) || self.paste_burst.in_char_stream(now)
+    }
+
     pub fn flush_delay() -> Duration {
         PasteBurst::recommended_flush_delay()
     }
@@ -284,6 +292,7 @@ impl Composer {
                 self.insert_burst(pasted);
                 Flushed::Changed
             }
+            FlushResult::Typed('\x1b') => Flushed::Idle,
             FlushResult::Typed(ch) => {
                 let before = self.snapshot();
                 self.textarea.insert_str(ch.to_string().as_str());
@@ -408,7 +417,7 @@ impl Composer {
         if let KeyCode::Char(ch) = key.code
             && !has_ctrl_or_alt(key.modifiers)
         {
-            if self.handle_plain_char(ch, now) {
+            if self.handle_plain_char(ch, now) || ch == '\x1b' {
                 return ComposerAction::None;
             }
         } else if let Some(pasted) = self.paste_burst.flush_before_modified_input() {
@@ -462,7 +471,11 @@ impl Composer {
             if self.paste_burst.try_append_char_if_active(ch, now) {
                 return true;
             }
-            if let Some(held) = self.paste_burst.take_pending_first_char() {
+            if let Some(held) = self
+                .paste_burst
+                .take_pending_first_char()
+                .filter(|&held| held != '\x1b')
+            {
                 self.textarea.insert_str(held.encode_utf8(&mut [0; 4]));
             }
             if let Some(decision) = self.paste_burst.on_plain_char_no_hold(now) {
@@ -500,10 +513,16 @@ impl Composer {
             cur -= 1;
         }
         let before = &text[..cur];
-        if let Some(grab) = self
-            .paste_burst
-            .decide_begin_buffer(now, before, retro_chars)
-        {
+        let grab = if ch == '\x1b' {
+            Some(
+                self.paste_burst
+                    .begin_buffer_for_escape(now, before, retro_chars),
+            )
+        } else {
+            self.paste_burst
+                .decide_begin_buffer(now, before, retro_chars)
+        };
+        if let Some(grab) = grab {
             if !grab.grabbed.is_empty() {
                 self.textarea.replace_range(grab.start_byte..cur, "");
             }

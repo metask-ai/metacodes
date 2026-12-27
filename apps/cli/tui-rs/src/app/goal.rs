@@ -409,13 +409,7 @@ pub fn next_continuation(state: &mut UiState) -> Vec<Effect> {
         state.loop_remaining = None;
         return crate::app::refuse_unbound(state, "").unwrap_or_default();
     }
-    let left = n - 1;
-    state.loop_remaining = Some(left);
-    state.transcript.push(
-        CellKind::ResultDim,
-        &format!("[loop continuation: {left} remaining]"),
-    );
-    state.transcript.scroll_to_bottom();
+    state.loop_remaining = Some(n - 1);
     vec![Effect::Kernel(Ask::GoalContinue)]
 }
 

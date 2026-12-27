@@ -391,12 +391,14 @@ test "KgState: only the root client re-reads configuration; clones keep the fenc
     try std.testing.expectEqual(DegradedKind.unconfigured, early_clone.degradedKind().?);
     try std.testing.expectEqualStrings("unconfigured", early_clone.transportName());
     // The root re-reads, binds to the daemon, and later clones inherit that binding.
+    root.autostart_last_ms = 12_345;
     try std.testing.expect(!root.retryReadyNow());
     try std.testing.expectEqualStrings("daemon", root.transportName());
     try std.testing.expectEqual(DegradedKind.daemon_unreachable, root.degradedKind().?);
     var late_clone = try root.cloneForThread(a, home.root());
     defer late_clone.deinit();
     try std.testing.expectEqualStrings("daemon", late_clone.transportName());
+    try std.testing.expectEqual(@as(i64, 12_345), late_clone.autostart_last_ms);
 }
 
 test "KgState: retryReadyNow probes inside the backoff window, retryReadyIfDue does not" {

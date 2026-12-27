@@ -49,7 +49,7 @@ export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaT
 
 export interface ToolCallContext {
   sessionId: string;
-  runId: number;
+  runId: bigint;
   jobId: string | null;
   signal: AbortSignal;
 }
@@ -116,7 +116,7 @@ export interface ContextBlock {
 }
 
 export interface RunResult {
-  runId: number;
+  runId: bigint;
   text: string;
   stopReason: string;
   turns: number;
@@ -138,8 +138,8 @@ export interface RunResult {
     | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
   checkpointOutcome: 'none' | 'budget_exhausted' | 'resource_limit';
   compactionRecommended: boolean;
-  durableUsageBytes: number;
-  requiredCheckpointBytes: number;
+  durableUsageBytes: bigint;
+  requiredCheckpointBytes: bigint;
 }
 
 export class AgentCoreError extends Error {
@@ -186,7 +186,7 @@ export interface SessionOptions {
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
-  hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
+  hasPendingInput?: (run: { sessionId: string; runId: bigint }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
@@ -232,7 +232,7 @@ export interface RunConstraints {
 
 export interface RequestBound {
   sessionId: string;
-  runId: number;
+  runId: bigint;
   maxInputTokens: bigint;
   maxOutputTokens: bigint;
 }

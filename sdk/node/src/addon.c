@@ -158,6 +158,11 @@ static int get_property_u32(napi_env env, napi_value object, const char *name, u
     return napi_get_value_uint32(env, value, out) == napi_ok;
 }
 
+static bool get_run_id(napi_env env, napi_value value, uint64_t *out) {
+    bool lossless = false;
+    return napi_get_value_bigint_uint64(env, value, out, &lossless) == napi_ok && lossless && *out != 0;
+}
+
 /* A list of strings kept alive together with the views that borrow them. */
 typedef struct {
     owned_t *items;
@@ -600,7 +605,7 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
     napi_create_uint32(env, message->tool_index, &argv[2]);
     argv[3] = make_string(env, &message->data);
     argv[4] = make_string(env, &call->session_id);
-    napi_create_double(env, (double)call->run_id, &argv[5]);
+    napi_create_bigint_uint64(env, call->run_id, &argv[5]);
     argv[6] = make_string(env, &call->job_id);
     metask_agentcore_session *outer = handler_session;
     handler_session = call->session;
@@ -1307,7 +1312,7 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_value value;
         napi_create_double(env, (double)message->constraint_id, &value);
         napi_set_named_property(env, argv[2], "constraintId", value);
-        napi_create_double(env, (double)message->run_id, &value);
+        napi_create_bigint_uint64(env, message->run_id, &value);
         napi_set_named_property(env, argv[2], "runId", value);
         napi_set_named_property(env, argv[2], "sessionId", make_string(env, &message->data));
         napi_create_bigint_uint64(env, message->max_input_tokens, &value);
@@ -1321,7 +1326,7 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_create_object(env, &argv[2]);
         napi_value value;
         napi_set_named_property(env, argv[2], "sessionId", make_string(env, &message->data));
-        napi_create_double(env, (double)message->run_id, &value);
+        napi_create_bigint_uint64(env, message->run_id, &value);
         napi_set_named_property(env, argv[2], "runId", value);
         argc = 3;
     } else if (message->kind == MSG_RUN_THREAD_HOLD) {
@@ -1361,9 +1366,9 @@ static void session_call_js(napi_env env, napi_value callback, void *context, vo
         napi_set_named_property(env, result, "checkpointOutcomeCode", value);
         napi_get_boolean(env, (message->result.result_flags & METASK_AGENTCORE_RUN_RESULT_COMPACTION_RECOMMENDED) != 0, &value);
         napi_set_named_property(env, result, "compactionRecommended", value);
-        napi_create_double(env, (double)message->result.durable_usage_bytes, &value);
+        napi_create_bigint_uint64(env, message->result.durable_usage_bytes, &value);
         napi_set_named_property(env, result, "durableUsageBytes", value);
-        napi_create_double(env, (double)message->result.required_checkpoint_bytes, &value);
+        napi_create_bigint_uint64(env, message->result.required_checkpoint_bytes, &value);
         napi_set_named_property(env, result, "requiredCheckpointBytes", value);
         napi_set_named_property(env, result, "diagnostic", make_string(env, &message->data));
         napi_create_string_utf8(env, "done", NAPI_AUTO_LENGTH, &argv[0]);
@@ -1716,13 +1721,13 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
         napi_throw_error(env, "BUSY", "a Run is already active on this session");
         return NULL;
     }
-    int64_t run_id = 0;
+    uint64_t run_id = 0;
     uint32_t max_turns = 0;
     uint32_t stream_retry_budget = 0;
     uint32_t input_kind = METASK_AGENTCORE_RUN_INPUT_TEXT;
     run_payload_t payload = {0};
     bool parts = false;
-    if (argc < 5 || napi_get_value_int64(env, argv[1], &run_id) != napi_ok || run_id <= 0 ||
+    if (argc < 5 || !get_run_id(env, argv[1], &run_id) ||
         napi_get_value_uint32(env, argv[3], &max_turns) != napi_ok ||
         napi_get_value_uint32(env, argv[4], &stream_retry_budget) != napi_ok ||
         napi_is_array(env, argv[2], &parts) != napi_ok ||
@@ -1732,7 +1737,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
         if (!pending) napi_throw_type_error(env, NULL, "invalid Run arguments");
         return NULL;
     }
-    session->run_id = (uint64_t)run_id;
+    session->run_id = run_id;
     if (argc >= 6 && napi_get_value_uint32(env, argv[5], &input_kind) != napi_ok) {
         free_run_payload(&payload);
         napi_throw_type_error(env, NULL, "invalid input kind");
@@ -1800,26 +1805,26 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
-    int64_t run_id = 0;
+    uint64_t run_id = 0;
     uint32_t reason = 0;
-    if (argc < 3 || napi_get_value_int64(env, argv[1], &run_id) != napi_ok || run_id <= 0 ||
+    if (argc < 3 || !get_run_id(env, argv[1], &run_id) ||
         napi_get_value_uint32(env, argv[2], &reason) != napi_ok) {
         napi_throw_type_error(env, NULL, "expected (session, runId, reason)");
         return NULL;
     }
-    bool latest = (uint64_t)run_id == session->run_id;
+    bool latest = run_id == session->run_id;
     if (latest) {
-        if (atomic_load(&session->abort_run_id) != (unsigned long long)run_id) {
+        if (atomic_load(&session->abort_run_id) != run_id) {
             atomic_store(&session->abort_reason, reason);
-            atomic_store(&session->abort_run_id, (unsigned long long)run_id);
+            atomic_store(&session->abort_run_id, run_id);
         }
         reason = atomic_load(&session->abort_reason);
     }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->session->abort(session->handle, (uint64_t)run_id, reason, &diagnostic);
+    uint32_t status = g_api->session->abort(session->handle, run_id, reason, &diagnostic);
     g_api->buffer_release(&diagnostic);
     if (latest && (status == METASK_AGENTCORE_STATUS_OK || status == METASK_AGENTCORE_STATUS_TOO_LATE))
-        atomic_store(&session->abort_sent_run_id, (unsigned long long)run_id);
+        atomic_store(&session->abort_sent_run_id, run_id);
     napi_value value;
     napi_create_string_utf8(env, status_name(status), NAPI_AUTO_LENGTH, &value);
     return value;
@@ -1904,10 +1909,13 @@ static napi_value session_submit(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
-    int64_t run_id = 0, input_id = 0;
+    uint64_t run_id = 0;
+    int64_t input_id = 0;
     owned_t text;
-    napi_get_value_int64(env, argv[1], &run_id);
-    napi_get_value_int64(env, argv[2], &input_id);
+    if (argc < 4 || !get_run_id(env, argv[1], &run_id) || napi_get_value_int64(env, argv[2], &input_id) != napi_ok) {
+        napi_throw_type_error(env, NULL, "expected (session, runId, inputId, text)");
+        return NULL;
+    }
     if (!get_string(env, argv[3], &text)) return NULL;
     metask_agentcore_submitted_input_v1 input;
     memset(&input, 0, sizeof(input));
@@ -1918,7 +1926,7 @@ static napi_value session_submit(napi_env env, napi_callback_info info) {
     memset(&receipt, 0, sizeof(receipt));
     receipt.struct_size = (uint32_t)sizeof(receipt);
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->session->submit_input(session->handle, (uint64_t)run_id, &input, &receipt, &diagnostic);
+    uint32_t status = g_api->session->submit_input(session->handle, run_id, &input, &receipt, &diagnostic);
     free(text.ptr);
     if (status != METASK_AGENTCORE_STATUS_OK) {
         throw_status(env, "session.submit_input", status, &diagnostic);

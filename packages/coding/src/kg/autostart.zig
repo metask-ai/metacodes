@@ -77,6 +77,7 @@ pub const Autostart = struct {
     /// background process. Component tests run the same service in-process so
     /// that nothing outlives them.
     launcher: ?Launcher = null,
+    ready_wait_ms: u64 = READY_WAIT_MS,
 
     pub const StartReason = KgClient.StartReason;
 
@@ -205,7 +206,7 @@ pub const Autostart = struct {
                 defer outcome.deinit(a);
                 log.warn("kg", "TinyKG port {d} is held by a service that refuses this install's key (another state root's, or one started with an older key); moved this install to {s} with a new key ({s})", .{ port, outcome.url, outcome.config_path });
                 port = kgd_install.portOfUrl(outcome.url) orelse return false;
-                if (accepting(port)) return false; // taken between the choice and now
+                if (KgClient.loopbackAccepting(port)) return false; // taken between the choice and now
             },
         }
 
@@ -230,7 +231,9 @@ pub const Autostart = struct {
             try platform.process.spawnService(argv, log_fd);
         }
         log.info("kg", "TinyKG service started on port {d} (log {s})", .{ port, log_path });
-        return waitAccepting(port);
+        if (waitAccepting(port, self.ready_wait_ms)) return true;
+        log.warn("kg", "the TinyKG service did not listen on port {d} within {d} ms: this session goes on without the knowledge graph until a later run finds it listening", .{ port, self.ready_wait_ms });
+        return false;
     }
 
     /// `stale_pin` with this install's service answering: pin the installed
@@ -361,7 +364,7 @@ const Occupant = enum {
 fn occupant(port: u16, api_key: []const u8) Occupant {
     for (api_key) |byte| if (byte < 0x21 or byte == 0x7f) return .unknown; // never a header injection
     // Windows answers from the listener table: no ~2 s refused connect.
-    if (builtin.os.tag == .windows and !accepting(port)) return .none;
+    if (builtin.os.tag == .windows and !KgClient.loopbackAccepting(port)) return .none;
     const sock = connectProbe(port) orelse return .none;
     defer net.closeSocket(sock);
     net.setSendTimeoutMs(sock, PROBE_TIMEOUT_MS);
@@ -432,28 +435,13 @@ fn waitUnlocked(a: std.mem.Allocator, dir: []const u8) bool {
     return false;
 }
 
-/// Whether the service listens on `port`. Where the listener table answers
-/// (Windows) nothing connects: a refused loopback connect costs ~2 s there,
-/// and a connect-and-close probe hands the single-threaded service an empty
-/// connection to retire.
-fn accepting(port: u16) bool {
-    switch (net.loopbackListenState(port)) {
-        .listening => return true,
-        .not_listening => return false,
-        .unknown => {},
-    }
-    const sock = net.connectLoopback(port) catch return false;
-    net.closeSocket(sock);
-    return true;
-}
-
-fn waitAccepting(port: u16) bool {
+fn waitAccepting(port: u16, limit_ms: u64) bool {
     var waited: u64 = 0;
-    while (waited < READY_WAIT_MS) : (waited += 100) {
-        if (accepting(port)) return true;
+    while (waited < limit_ms) : (waited += 100) {
+        if (KgClient.loopbackAccepting(port)) return true;
         time.sleepMs(100);
     }
-    return accepting(port);
+    return KgClient.loopbackAccepting(port);
 }
 
 /// One start per state root at a time, across processes: an exclusive file
@@ -572,7 +560,7 @@ test "kg autostart: readiness costs no refused connect and hands the service no 
     const listener = try net.listenLoopback(0, 4);
     var open = true;
     defer if (open) net.closeSocket(listener.sock);
-    try testing.expect(accepting(listener.port));
+    try testing.expect(KgClient.loopbackAccepting(listener.port));
     // Windows reads the listener table; POSIX still connects (and a refused
     // connect costs nothing there).
     if (builtin.os.tag == .windows) try testing.expect(!net.pollReadable(listener.sock, 0));
@@ -580,7 +568,7 @@ test "kg autostart: readiness costs no refused connect and hands the service no 
     net.closeSocket(listener.sock);
     open = false;
     const started_ms = time.nowMs();
-    try testing.expect(!accepting(listener.port));
+    try testing.expect(!KgClient.loopbackAccepting(listener.port));
     // One refused loopback connect alone takes ~2 s on Windows.
     try testing.expect(time.nowMs() - started_ms < 1_000);
 }

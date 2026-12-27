@@ -737,31 +737,33 @@ test('a Run whose request exceeds the durable budget says how much it needed', {
   const result = await session.run('go');
   assert.equal(result.stopReason, 'checkpoint_budget_exhausted');
   assert.equal(result.checkpointOutcome, 'budget_exhausted');
-  assert.ok(result.requiredCheckpointBytes > 16 * 1024 * 1024);
+  assert.ok(result.requiredCheckpointBytes > 16n * 1024n * 1024n);
   assert.equal(provider.requests.length, 0);
 });
 
 test('a result names its Run and reports the checkpoint budget', { skip }, async (t) => {
   const provider = await withProvider(t, [['tool', 'which_run', {}], ['text', 'done'], ['text', 'again']]);
-  let seen = 0;
+  let seen = 0n;
   const which = metacodes.tool({ name: 'which_run', handler: (args, context) => { seen = context.runId; return 'ok'; } });
   const { session } = open(t, { tools: [], hostTools: [which] }, provider, workspace(t), { permissionMode: 'full_access' });
   const first = await session.run('go');
+  assert.equal(first.runId, 1n);
   assert.equal(first.runId, seen);
   assert.equal(first.checkpointOutcome, 'none');
   assert.equal(first.compactionRecommended, false);
-  assert.ok(first.durableUsageBytes > 0);
-  assert.equal(first.requiredCheckpointBytes, 0);
+  assert.equal(first.durableUsageBytes, BigInt(session.describe().budget.durable_usage_bytes));
+  assert.ok(first.durableUsageBytes > 0n);
+  assert.equal(first.requiredCheckpointBytes, 0n);
   const second = await session.run('go on');
-  assert.ok(second.runId > first.runId);
+  assert.equal(second.runId, 2n);
   assert.ok(second.durableUsageBytes > first.durableUsageBytes);
   const stopped = session.run('never sent');
   session.abort();
   const aborted = await stopped;
-  assert.ok(aborted.runId > second.runId);
+  assert.equal(aborted.runId, 3n);
   assert.deepEqual(
     [aborted.stopReason, aborted.checkpointOutcome, aborted.compactionRecommended, aborted.durableUsageBytes, aborted.requiredCheckpointBytes],
-    ['aborted', 'none', false, 0, 0],
+    ['aborted', 'none', false, 0n, 0n],
   );
 });
 
@@ -775,7 +777,7 @@ test('pending input probes end the job wait normally and validate their result',
       permissionMode: 'full_access', shell: 'unrestricted',
       hasPendingInput: (run) => {
         calls += 1;
-        assert.equal(run.runId, 1);
+        assert.equal(run.runId, 1n);
         assert.match(run.sessionId, /^[0-9a-f]{24}$/);
         return invalid ? Promise.resolve(true) : true;
       },
@@ -1003,7 +1005,7 @@ test('a background sub-agent calls a Host tool after its Run returned, with the 
   await session.run('PARENT delegate', { maxTurns: 1 });
   const job = await waitForAgentJob(session);
   assert.equal(seen.length, 1);
-  assert.equal(seen[0].runId, 1);
+  assert.equal(seen[0].runId, 1n);
   assert.equal(seen[0].jobId, job.id);
   assert.ok(seen[0].sessionId.length > 0);
   assert.equal(job.status, 'done');
@@ -1408,7 +1410,7 @@ test('abort leaves another Session\'s Run with the same id waiting', { skip, tim
   const aborted = session.run('first');
   const kept = other.run('first');
   await called(2);
-  assert.deepEqual(calls.map((call) => call.context.runId), [1, 1]);
+  assert.deepEqual(calls.map((call) => call.context.runId), [1n, 1n]);
   await abortedWithoutHandler(session, aborted);
   calls.find((call) => call.context.sessionId === otherId).resolve('answered');
   const result = await kept;
@@ -1602,7 +1604,7 @@ test('a Run does not start before the caller that started it returns', { skip, t
   assert.deepEqual(calls, []);
   assert.equal(provider.requests.length, 0);
   assert.equal((await session.run('next')).stopReason, 'end_turn');
-  assert.deepEqual(calls, [2]);
+  assert.deepEqual(calls, [2n]);
 });
 
 test('an abort before the Run thread checks for one ends the Run without AgentCore', { skip, timeout: TIMEOUT }, async (t) => {
@@ -2012,7 +2014,7 @@ test('run constraints gate rejects before network and restores defaults', { skip
   const denied = await session.run('budget', { requestGate: (bound) => { bounds.push(bound); return false; } });
   assert.equal(denied.stopReason, 'budget');
   assert.equal(provider.requests.length, 0);
-  assert.equal(bounds[0].runId, 1);
+  assert.equal(bounds[0].runId, 1n);
   assert.ok(bounds[0].maxInputTokens > 0n);
   assert.ok(bounds[0].maxOutputTokens > 0n);
   assert.equal((await session.run('ordinary', { constraints: {} })).text, 'allowed');
@@ -2064,7 +2066,7 @@ test('run constraints background callbacks drain through asynchronous lifecycle'
   const asked = new Promise((resolve) => { childAsked = resolve; });
   await session.run('delegate', {
     maxTurns: 1,
-    requestGate: (bound) => { assert.equal(bound.runId, 1); if (++calls === 2) childAsked(); return calls === 1; },
+    requestGate: (bound) => { assert.equal(bound.runId, 1n); if (++calls === 2) childAsked(); return calls === 1; },
   });
   await asked;
   await session.stopBackgroundWorkAsync();
@@ -2224,8 +2226,8 @@ test('a session restored from a checkpoint goes on with its history, id and Run 
   assert.equal(restored.restoreReport.session_id, id);
   const result = await restored.run('where are you?');
   assert.equal(result.text, 'second answer');
-  assert.equal(result.runId, 2);
-  assert.deepEqual(calls, [{ sessionId: id, runId: 2 }]);
+  assert.equal(result.runId, 2n);
+  assert.deepEqual(calls, [{ sessionId: id, runId: 2n }]);
   const sent = provider.requests[1].messages;
   assert.match(JSON.stringify(sent[0]), /remember the number 4827/);
   assert.match(JSON.stringify(sent[1]), /first answer/);
@@ -2234,6 +2236,32 @@ test('a session restored from a checkpoint goes on with its history, id and Run 
   const copy = restore({ checkpoint: new Uint8Array(checkpoint.data) });
   assert.equal((await copy.run('again')).text, 'third answer');
   assert.equal(provider.requests[3].messages.length, 3);
+});
+
+test('Run ids stay exact up to the largest uint64, also through a checkpoint', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'where', {}], ['text', 'one'], ['tool', 'where', {}], ['text', 'two']]);
+  const root = workspace(t);
+  const seen = [];
+  const where = metacodes.tool({ name: 'where', handler: (_, { runId }) => { seen.push(runId); return 'here'; } });
+  const { runtime, session } = open(t, { tools: [], hostTools: [where] }, provider, root, { permissionMode: 'bypassPermissions' });
+  const last = 2n ** 64n - 1n;
+  const requestGate = ({ runId }) => { seen.push(runId); return true; };
+  session._nextRunId = last - 1n;
+  const first = await session.run('go', { requestGate });
+  assert.deepEqual([first.text, first.runId, ...seen.splice(0)], ['one', ...Array(4).fill(last - 1n)]);
+  const { data } = session.exportCheckpoint();
+  session.close();
+
+  const restored = runtime.restoreSession({
+    checkpoint: data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'bypassPermissions',
+  });
+  assert.equal(restored.abort(), 'TOO_LATE');
+  const second = await restored.run('go on', { requestGate });
+  assert.deepEqual([second.text, second.runId, ...seen.splice(0)], ['two', ...Array(4).fill(last)]);
+  assert.equal(restored.abort(), 'TOO_LATE');
+  await assert.rejects(restored.run('one too many'), /used its last Run id/);
+  assert.equal(restored.abort(), 'TOO_LATE');
+  assert.equal(provider.requests.length, 4);
 });
 
 test('exportState keeps the messages a compaction folded, exportCheckpoint only their summary', { skip, timeout: TIMEOUT }, async (t) => {

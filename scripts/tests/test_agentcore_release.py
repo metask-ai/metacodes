@@ -19,6 +19,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from typing import Dict, Optional
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -633,6 +634,17 @@ class PackageInputsTest(Tree):
         members = release.read_archive(wheel)
         self.assertIn("\nVersion: 0.13.0.dev0\n", members["metacodes-0.13.0.dev0.dist-info/METADATA"].decode("utf-8"))
 
+    def test_the_wheel_installs_the_sandbox_helper_executable(self) -> None:
+        bundle = self.dev_bundle(overrides={"bin/rg": "ripgrep", "bin/metacodes-fs-helper": "helper", "bin/ripgrep-LICENSE-MIT": "MIT\n"})
+        with zipfile.ZipFile(self.build(bundle)) as wheel:
+            modes = {info.filename: info.external_attr >> 16 & 0o777 for info in wheel.infolist() if "/_lib/" in info.filename}
+        self.assertEqual(modes, {
+            "metacodes/_lib/libmetask_agentcore.so": 0o755,
+            "metacodes/_lib/metacodes-fs-helper": 0o755,
+            "metacodes/_lib/rg": 0o755,
+            "metacodes/_lib/ripgrep-LICENSE-MIT": 0o644,
+        })
+
     def test_a_bundle_of_another_version_is_refused(self) -> None:
         with self.assertRaisesRegex(SystemExit, "the bundle is AgentCore 0.12.0"):
             self.build(self.dev_bundle("0.12.0"))
@@ -657,7 +669,7 @@ class PackageInputsTest(Tree):
         library = (bundle / "lib" / "libmetask_agentcore.so").read_bytes()
         self.assertEqual(carried, {
             "metacodes/_lib/libmetask_agentcore.so": (library, 0o100755),
-            "metacodes/_lib/metacodes-fs-helper": (b"helper", 0o100644),
+            "metacodes/_lib/metacodes-fs-helper": (b"helper", 0o100755),
             "metacodes/_lib/rg": (b"ripgrep", 0o100755),
         })
 
@@ -821,15 +833,31 @@ class NodeBundleTest(unittest.TestCase):
         self.assertIn("not the file its manifest pins", self.verify(tampered).stderr)
 
 
-def wheel_fixture(dist: Path, version: str, library: bytes, tag: str = TAG, revision: int = 26, metadata_version: str = "", init_version: str = "", wheel_tag: str = "") -> Path:
+def wheel_fixture(
+    dist: Path,
+    version: str,
+    library: bytes,
+    tag: str = TAG,
+    revision: int = 26,
+    metadata_version: str = "",
+    init_version: str = "",
+    wheel_tag: str = "",
+    programs: Optional[Dict[str, int]] = None,
+) -> Path:
     py = contract.python_version(version)
     path = dist / f"metacodes-{py}-py3-none-{tag}.whl"
     import zipfile
 
+    if programs is None:
+        programs = {"rg.exe": 0o644} if tag.startswith("win_") else {"rg": 0o755, "metacodes-fs-helper": 0o755}
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("metacodes/__init__.py", f'__version__ = "{init_version or py}"\n')
         archive.writestr("metacodes/_native.py", f"ABI_REVISION = {revision}\n")
         archive.writestr("metacodes/_lib/libmetask_agentcore.so", library)
+        for name, mode in programs.items():
+            info = zipfile.ZipInfo(f"metacodes/_lib/{name}")
+            info.external_attr = (0o100000 | mode) << 16
+            archive.writestr(info, b"program")
         archive.writestr(f"metacodes-{py}.dist-info/METADATA", f"Name: metacodes\nVersion: {metadata_version or py}\n\nreadme\n")
         archive.writestr(f"metacodes-{py}.dist-info/WHEEL", f"Wheel-Version: 1.0\nTag: py3-none-{wheel_tag or tag}\n")
     return path
@@ -931,6 +959,33 @@ class DoorTest(Tree):
         found = self.findings()
         self.assertIn("carries a development version or a commit hash", found)
         self.assertIn("the ledger says AgentCore 0.13.0", found)
+
+    def test_a_wheel_whose_programs_are_not_executable_is_refused(self) -> None:
+        for name in ("rg", "metacodes-fs-helper"):
+            for mode in (0o644, 0o755):
+                programs = {"rg": 0o755, "metacodes-fs-helper": 0o755}
+                programs[name] = mode
+                wheel = wheel_fixture(self.dist, "0.13.0", self.library, programs=programs)
+                finding = "" if mode == 0o755 else f"{wheel.name}: metacodes/_lib/{name} is not executable"
+                with self.subTest(name=name, mode=oct(mode)):
+                    self.assertEqual(self.findings(), finding)
+
+    def test_a_wheel_missing_a_required_program_is_refused(self) -> None:
+        for name in ("rg", "metacodes-fs-helper"):
+            programs = {"rg": 0o755, "metacodes-fs-helper": 0o755}
+            del programs[name]
+            wheel = wheel_fixture(self.dist, "0.13.0", self.library, programs=programs)
+            with self.subTest(platform="posix", missing=name):
+                self.assertEqual(self.findings(), f"{wheel.name}: missing metacodes/_lib/{name}")
+        entry = contract.load_ledger(self.root).by_version("0.13.0")
+        assert entry is not None
+        digest = release.sha256_bytes(self.library)
+        win_ok = wheel_fixture(self.dist, "0.13.0", self.library, tag="win_amd64", programs={"rg.exe": 0o644})
+        with self.subTest(platform="windows", present="rg.exe"):
+            self.assertEqual(release._check_wheel(win_ok, entry, {"win_amd64": digest}), [])
+        win_missing = wheel_fixture(self.dist, "0.13.0", self.library, tag="win_amd64", programs={})
+        with self.subTest(platform="windows", missing="rg.exe"):
+            self.assertEqual(release._check_wheel(win_missing, entry, {"win_amd64": digest}), [f"{win_missing.name}: missing metacodes/_lib/rg.exe"])
 
     def test_a_development_wheel_is_refused(self) -> None:
         wheel_fixture(self.dist, "0.13.0-dev", self.library)

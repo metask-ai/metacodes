@@ -424,17 +424,24 @@ behind ConPTY, then reports the pointer moving with no button held as well;
 metacodes ignores that. A right-click then reaches metacodes
 instead of the console, so in a local session metacodes pastes for it: a
 right-click outside a drag puts the text on the Windows clipboard into the
-prompt as one paste, line breaks included, as Ctrl+V does. Meanwhile:
+prompt as one paste, line breaks included. When Windows Terminal keeps its
+default `Ctrl+V` binding, the terminal itself pastes and does not forward
+`Ctrl+V` to metacodes, so it never pastes twice. When a local Windows
+terminal passes `Ctrl+V` through instead (such as the classic console window
+`conhost` or Windows Terminal without a `Ctrl+V` paste binding), metacodes
+reads the Windows clipboard text and pastes it once, line breaks included.
+`Ctrl+Shift+V` and `Ctrl+Alt+V` (`AltGr+V`) are not intercepted. Meanwhile:
 
 | Console | Select and paste while metacodes runs |
 | --- | --- |
-| Windows Terminal | hold Shift while dragging to select with the terminal; a right-click goes to metacodes, which pastes, instead of doing what the terminal does with a right-click; Ctrl+V and Ctrl+Shift+V paste too |
-| The classic console window (`conhost`) | QuickEdit selection is off: select with Edit › Mark in the window menu (Alt+Space); right-click pastes |
+| Windows Terminal | hold Shift while dragging to select with the terminal; a right-click goes to metacodes, which pastes, instead of doing what the terminal does with a right-click; default `Ctrl+V` and `Ctrl+Shift+V` are handled by the terminal, and if `Ctrl+V` is passed through metacodes pastes clipboard text once |
+| The classic console window (`conhost`) | QuickEdit selection is off: select with Edit › Mark in the window menu (Alt+Space); right-click and `Ctrl+V` paste |
 
 With `"mouse": false` or `METACODES_NO_MOUSE` the console keeps its input
-mode: the terminal selects and pastes as it does at the shell, and the
-wheel does not scroll the conversation. Over SSH a right-click pastes
-nothing: the clipboard metacodes could read is the remote machine's.
+mode: the terminal selects and pastes as it does at the shell, the wheel does
+not scroll the conversation, and a local `Ctrl+V` forwarded to metacodes
+still pastes clipboard text once. Over SSH neither a right-click nor `Ctrl+V`
+pastes: the clipboard metacodes could read is the remote machine's.
 
 ## Multiplexers and remote sessions
 

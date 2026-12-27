@@ -1525,6 +1525,7 @@ test "/login <provider> leaves a session running elsewhere where it is, though t
 
 const Run = struct {
     exit_code: i32,
+    stdout: []const u8,
     stderr: []const u8,
 };
 
@@ -1795,7 +1796,7 @@ fn runCliWith(case: *Case, cli: []const u8, probes: Probes, env: []const []const
     for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
     try argv.append(a, null);
     const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, case.work);
-    return .{ .exit_code = out.exit_code, .stderr = out.stderr };
+    return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
 }
 
 fn cliPath(case: *Case) !?[]const u8 {
@@ -2398,11 +2399,14 @@ test "a stored default Metask's list does not have, or that no list on this mach
     const origin = try originOf(a, gateway);
     const pin = try pinGatewayModel(&case, origin, "glm-6-gone");
     const config_path = try std.fs.path.join(a, &.{ case.state, "config.json" });
+    const stored = try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20));
     try case.storeSession(origin, SESSION_TOKEN);
 
     var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try testing.expectEqualStrings("", out.stdout);
+    try testing.expectEqualStrings(stored, try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)));
     const ways_out = try std.fmt.allocPrint(a, "`, or remove \"global_selection\" from {s}\n", .{config_path});
     try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list does not have it.\nPass --provider/--model to choose another route (`", .{pin}));
     try expectContains(out.stderr, " --provider metask` starts on your Metask sign-in without it), choose another default with /model in `");
@@ -2413,8 +2417,10 @@ test "a stored default Metask's list does not have, or that no list on this mach
     try case.storeSession("http://127.0.0.1:9", NEW_SESSION_TOKEN);
     out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try testing.expectEqualStrings("", out.stdout);
     try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: Metask's model list could not be fetched (no connection), and none is kept on this machine.\nPass --provider/--model to choose another route (`", .{pin}));
     try expectContains(out.stderr, ways_out);
+    try testing.expectEqualStrings(stored, try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)));
 
     try case.tmp.dir.deleteFile(testing.io, "state/oauth/metask.json");
     out = try runCli(&case, cli, &.{}, &.{ "login", "status" });
@@ -2423,9 +2429,11 @@ test "a stored default Metask's list does not have, or that no list on this mach
     try expectContains(out.stderr, try std.fmt.allocPrint(a, "  4 stored default: {s}: no model list on this machine has it; the TUI passes it over and says why in red, -p and the rest stop\n", .{pin}));
     out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
     try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try testing.expectEqualStrings("", out.stdout);
     try expectContains(out.stderr, try std.fmt.allocPrint(a, "error: the default model stored with /model ({s}) cannot be used: no model list on this machine has it.\nPass --provider/--model to choose another route, choose another default with /model in `", .{pin}));
     try expectContains(out.stderr, ways_out);
     try expectAbsent(out.stderr, "which the current catalog does not offer");
+    try testing.expectEqualStrings(stored, try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20)));
 }
 
 test "a gateway that refuses the session for its list gets the session renewed once, as a request would, and the start goes on" {

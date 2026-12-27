@@ -379,6 +379,54 @@ fn a_long_list_scrolls_to_keep_the_selection_on_screen() {
 }
 
 #[test]
+fn the_wheel_over_the_picker_moves_the_selection_and_leaves_the_transcript_alone() {
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    let mouse = |kind, row| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut d = driver("");
+    d.state.mouse = true;
+    for i in 0..120 {
+        d.state
+            .transcript
+            .push(CellKind::CommandResult, &format!("line {i}"));
+    }
+    d.state.transcript.scroll_to_bottom();
+    let sessions: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": format!("cccc{i:020}"),
+                "title": format!("session number {i:02}"),
+                "model": "m",
+                "last_modified_ns": ns_ago(60 * (i + 1)),
+                "message_count": 2,
+            })
+        })
+        .collect();
+    d.kernel.sessions_json =
+        Some(serde_json::json!({"project_dir": "/p", "sessions": sessions}).to_string());
+    send(&mut d, "/resume");
+    let sel = |d: &Driver| d.state.resume_picker.as_ref().expect("picker").sel;
+    let areas = metacodes_tui::view::layout(&d.state);
+    let row = areas.dialog.y + 1;
+    for _ in 0..3 {
+        d.event(mouse(MouseEventKind::ScrollDown, row));
+    }
+    assert_eq!(sel(&d), 3);
+    d.event(mouse(MouseEventKind::ScrollUp, row));
+    assert_eq!(sel(&d), 2);
+    assert!(d.state.transcript.is_following());
+    d.event(key(KeyCode::Enter));
+    assert_eq!(resumed(&d), vec![format!("cccc{:020}", 2)]);
+}
+
+#[test]
 fn enter_during_a_reply_holds_the_resume_until_the_reply_ends() {
     let mut d = with_two_sessions("assistant working\nend\n");
     send(&mut d, "go");
@@ -1502,6 +1550,39 @@ fn a_bare_resume_at_startup_whose_listing_fails_says_why_and_waits_for_a_choice(
     assert!(d.state.resume_picker.is_none());
     assert!(
         screen(&d).contains("Started a new session."),
+        "{}",
+        screen(&d)
+    );
+}
+
+#[test]
+fn a_slash_resume_whose_listing_fails_says_why_without_the_engine_call_name() {
+    let mut d = driver("");
+    send(&mut d, "/resume");
+    assert!(d.state.resume_picker.is_none());
+    let mut unreadable = driver("");
+    unreadable.kernel.sessions_json = Some("not a listing".into());
+    send(&mut unreadable, "/resume");
+    assert!(unreadable.state.resume_picker.is_none());
+    for d in [&d, &unreadable] {
+        let cells = d.state.transcript.cells();
+        let failure = cells
+            .iter()
+            .find(|c| c.text.starts_with("Could not list saved sessions: "))
+            .unwrap_or_else(|| panic!("{}", screen(d)));
+        assert_eq!(failure.kind, CellKind::ResultDanger, "{}", screen(d));
+        assert!(
+            !cells.iter().any(|c| c.text.contains("listSessions")),
+            "{}",
+            screen(d)
+        );
+    }
+    assert!(
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text == "Could not list saved sessions: Unsupported."),
         "{}",
         screen(&d)
     );
