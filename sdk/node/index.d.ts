@@ -170,6 +170,8 @@ export interface SessionOptions {
   workspace?: string;
   workspaceHome?: string;
   newSessionId?: string;
+  /** Opens this saved session of `workspace` instead of a fresh one; implies `persistTranscript`. */
+  savedSessionId?: string;
   initialGoalJson?: string;
   persistTranscript?: boolean;
   autoTitle?: boolean;
@@ -270,6 +272,7 @@ export class Runtime {
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;
+  readMessages(request: Record<string, unknown>): Record<string, unknown>;
   resolveSessionId(request: Record<string, unknown>): Record<string, unknown>;
   renameSession(request: Record<string, unknown>): Record<string, unknown>;
   setArchived(request: Record<string, unknown>): Record<string, unknown>;

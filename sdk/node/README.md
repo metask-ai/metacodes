@@ -244,6 +244,30 @@ to the first Runtime. A later Runtime may repeat them or leave them all out;
 different ones throw an `Error` with `code` `INVALID_ARGUMENT`, and so does a
 `stateDir` given after an earlier Runtime has already settled on another one.
 
+## Saved sessions
+
+With `persistTranscript: true` a session saves its conversation as it goes, by
+default where the metacodes CLI saves its own, so either can list and continue
+the other's:
+
+```js
+const cwd = path.resolve('.');
+const { sessions } = runtime.listSessions({ cwd });
+const { messages, next_offset } = runtime.readMessages({ cwd, session_id: sessions[0].session_id, limit: 50 });
+
+const session = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: sessions[0].session_id });
+await session.run('Where were we?');
+```
+
+`savedSessionId` opens that session under its own id, with its history, and
+saves later runs to it; it implies `persistTranscript`. The model and every
+other option come from the new `session()` call, not from the saved session. An
+id with no saved session for `workspace` throws with `code` `INVALID_ARGUMENT`,
+and one that is open anywhere, in this process or another, with
+`LOGICAL_SESSION_CONFLICT`. `readMessages()` also reads a session that is open.
+The requests and results are those of the `transcript` table in
+[doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#saved-sessions).
+
 ## Where the native pieces come from
 
 With `npm install @metask-labs/agentcore`, the platform package holds the
