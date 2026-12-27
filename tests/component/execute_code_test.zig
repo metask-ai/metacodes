@@ -258,7 +258,7 @@ test "ExecuteCode L2 calls a deferred tool by its exact name, through its hooks,
     try expectContains(evidence.request, "mcp__s__echo");
 
     const pre = [_]cc.permission_hooks.HookEntry{
-        .{ .matcher = "mcp__s__echo", .commands = &.{"echo '{\"decision\":\"block\"}'"} },
+        .{ .matcher = "mcp__s__echo", .commands = &.{.{ .command = "echo '{\"decision\":\"block\"}'" }} },
     };
     const hooks = cc.permission_hooks.HookSet{ .allocator = gpa, .pre_tool_use = &pre };
     var asking = cc.permission.createContext(.bypass_permissions, gpa);
@@ -275,11 +275,11 @@ test "ExecuteCode L2 calls a deferred tool by its exact name, through its hooks,
 test "ExecuteCode L2 PreToolUse rewrites, blocks, and PostToolUse reaches provider" {
     const gpa = std.testing.allocator;
     const pre = [_]cc.permission_hooks.HookEntry{
-        .{ .matcher = "Read", .commands = &.{"echo '{\"updatedInput\":{\"file_path\":42}}'"} },
-        .{ .matcher = "Write", .commands = &.{"echo '{\"decision\":\"block\"}'"} },
+        .{ .matcher = "Read", .commands = &.{.{ .command = "echo '{\"updatedInput\":{\"file_path\":42}}'" }} },
+        .{ .matcher = "Write", .commands = &.{.{ .command = "echo '{\"decision\":\"block\"}'" }} },
     };
     const post = [_]cc.permission_hooks.HookEntry{
-        .{ .matcher = "Read", .commands = &.{"echo '{\"additionalContext\":\"INNER_POST_CONTEXT\"}'"} },
+        .{ .matcher = "Read", .commands = &.{.{ .command = "echo '{\"additionalContext\":\"INNER_POST_CONTEXT\"}'" }} },
     };
     const hooks = cc.permission_hooks.HookSet{ .allocator = gpa, .pre_tool_use = &pre, .post_tool_use = &post };
     var permission = cc.permission.createContext(.bypass_permissions, gpa);
@@ -321,7 +321,7 @@ test "ExecuteCode L2 hook arguments are canonical at the Host callback" {
     defer selected.deinit();
     const pre = [_]cc.permission_hooks.HookEntry{.{
         .matcher = "HostProbe",
-        .commands = &.{"echo '{\"updatedInput\":{\"value\" : 42}}'"},
+        .commands = &.{.{ .command = "echo '{\"updatedInput\":{\"value\" : 42}}'" }},
     }};
     const hooks = cc.permission_hooks.HookSet{ .allocator = gpa, .pre_tool_use = &pre };
     var permission = cc.permission.createContext(.bypass_permissions, gpa);
@@ -340,7 +340,7 @@ test "ExecuteCode L2 hook arguments are canonical at the Host callback" {
 
     const invalid_pre = [_]cc.permission_hooks.HookEntry{.{
         .matcher = "HostProbe",
-        .commands = &.{"echo '{\"updatedInput\":{\"value\":1,\"value\":2}}'"},
+        .commands = &.{.{ .command = "echo '{\"updatedInput\":{\"value\":1,\"value\":2}}'" }},
     }};
     const invalid_hooks = cc.permission_hooks.HookSet{ .allocator = gpa, .pre_tool_use = &invalid_pre };
     permission.hooks = &invalid_hooks;

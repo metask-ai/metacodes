@@ -13,6 +13,7 @@ const volatile_number_suffixes = [_][]const u8{ "_ms", "_ns", "_at", "_unix", "N
 const volatile_number_keys = [_][]const u8{"content_bytes"};
 const volatile_string_keys = [_][]const u8{"trace_id"};
 const log_request_id_prefix = " req=";
+const retry_duration_prefixes = [_][]const u8{ " failed after ", "; retrying in " };
 
 pub fn apply(gpa: std.mem.Allocator, input: []const u8, rules: Rules) ![]u8 {
     var current = try gpa.dupe(u8, input);
@@ -31,6 +32,7 @@ pub fn apply(gpa: std.mem.Allocator, input: []const u8, rules: Rules) ![]u8 {
         replaceVolatileNumbers,
         replaceVolatileStrings,
         replaceLogRequestIds,
+        replaceRetryDurations,
         replaceUuids,
         replaceHexRuns,
     };
@@ -184,6 +186,34 @@ fn replaceLogRequestIds(gpa: std.mem.Allocator, s: []const u8) anyerror![]u8 {
     }
     try out.appendSlice(gpa, rest);
     return out.toOwnedSlice(gpa);
+}
+
+fn replaceRetryDurations(gpa: std.mem.Allocator, s: []const u8) anyerror![]u8 {
+    var current = try gpa.dupe(u8, s);
+    errdefer gpa.free(current);
+    for (retry_duration_prefixes) |prefix| {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var rest: []const u8 = current;
+        while (std.mem.indexOf(u8, rest, prefix)) |at| {
+            const start = at + prefix.len;
+            var end = start;
+            while (end < rest.len and isDigit(rest[end])) end += 1;
+            const whole = end > start;
+            if (whole and end + 1 < rest.len and rest[end] == '.' and isDigit(rest[end + 1])) {
+                end += 1;
+                while (end < rest.len and isDigit(rest[end])) end += 1;
+            }
+            const is_seconds = whole and end < rest.len and rest[end] == 's';
+            try out.appendSlice(gpa, rest[0..start]);
+            if (is_seconds) try out.appendSlice(gpa, "<SECONDS>") else try out.appendSlice(gpa, rest[start..end]);
+            rest = rest[end..];
+        }
+        try out.appendSlice(gpa, rest);
+        gpa.free(current);
+        current = try out.toOwnedSlice(gpa);
+    }
+    return current;
 }
 
 fn uuidLen(s: []const u8, at: usize) usize {

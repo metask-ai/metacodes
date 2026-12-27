@@ -14,11 +14,13 @@ use crate::transcript::Wrap;
 use crate::view::theme;
 
 pub const NOT_SET_LINE: &str = "not set — /login, or configure .env";
-pub const MODEL_UNCHOSEN_LINE: &str = "no model chosen — /model";
+pub const MODEL_UNCHOSEN_LINE: &str = "not set — /model chooses one";
 pub const GUIDE_URL: &str = "https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
 pub const SUGGESTION_WAIT: Duration = Duration::from_millis(250);
 pub const RECOVERED_ENV: &str = "METACODES_RECOVERED_STATE";
 pub const SESSIONS_ROOT_ENV: &str = "METACODES_TUI_SESSIONS_ROOT";
+pub const SANDBOX_UNUSED_ENV: &str = "METACODES_TUI_SANDBOX_UNUSED";
+pub const SANDBOX_UNUSED: &str = "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it, on macOS and Linux.";
 
 pub fn normalize_recovered(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.to_string())
@@ -34,6 +36,12 @@ pub fn take_sessions_root_from_process() -> Option<String> {
     let handed = std::env::var(SESSIONS_ROOT_ENV).ok();
     unsafe { std::env::remove_var(SESSIONS_ROOT_ENV) };
     handed.filter(|root| !root.is_empty())
+}
+
+pub fn take_sandbox_unused_from_process() -> bool {
+    let handed = std::env::var(SANDBOX_UNUSED_ENV).ok();
+    unsafe { std::env::remove_var(SANDBOX_UNUSED_ENV) };
+    handed.as_deref() == Some("1")
 }
 
 pub fn push_recovered_notice(state: &mut UiState, text: &str) {

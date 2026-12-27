@@ -18,6 +18,8 @@ const check_gate = @import("check_gate.zig");
 const learning_turn = @import("learning_turn.zig");
 const isolated_verifier = @import("isolated_verifier.zig");
 const log = @import("metacodes-base").util.log;
+const platform_paths = @import("platform").paths;
+const GitConfinement = @import("../sandbox/git_confinement.zig").GitConfinement;
 
 pub const CHECK_ENV = "METACODES_HOST_CHECK";
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -30,11 +32,11 @@ pub const Pin = struct {
     sha256: [32]u8 = undefined,
 
     pub fn fromEnv() ?Pin {
-        const raw = std.c.getenv(CHECK_ENV) orelse return null;
-        const cmd = std.mem.span(raw);
-        if (cmd.len == 0 or cmd.len > 512) return null;
         var pin = Pin{};
-        @memcpy(pin.command[0..cmd.len], cmd);
+        const cmd = switch (platform_paths.envRaw(CHECK_ENV, &pin.command)) {
+            .value => |value| value,
+            .unset, .empty, .too_long => return null,
+        };
         pin.command_len = cmd.len;
         std.crypto.hash.sha2.Sha256.hash(cmd, &pin.sha256, .{});
         return pin;
@@ -46,8 +48,12 @@ pub const Pin = struct {
 
     /// 收尾校验:环境里的命令仍与钉住哈希一致。不一致 → 拒跑(fail-closed)。
     pub fn stillIntact(self: *const Pin) bool {
-        const raw = std.c.getenv(CHECK_ENV) orelse return false;
-        const cmd = std.mem.span(raw);
+        var buf: [512]u8 = undefined;
+        const cmd: []const u8 = switch (platform_paths.envRaw(CHECK_ENV, &buf)) {
+            .value => |value| value,
+            .empty => "",
+            .unset, .too_long => return false,
+        };
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(cmd, &digest, .{});
         return std.mem.eql(u8, &digest, &self.sha256);
@@ -61,8 +67,8 @@ pub const Pin = struct {
 pub fn endOfRunArmedFromEnv() bool {
     if (!self_evolution.enabledFromEnv()) return false;
     if (Pin.fromEnv() == null) return false;
-    const hint = learning_turn.taskHintFromEnv();
-    return hint.len > 0 and hint.len <= 200;
+    var hint: [200]u8 = undefined;
+    return platform_paths.envRaw(learning_turn.TASK_HINT_ENV, &hint) == .value;
 }
 
 /// What the end-of-run check established, for the end-of-run learning turn
@@ -87,6 +93,12 @@ pub const Summary = struct {
     tainted: bool,
     ingested: usize,
 };
+
+fn workspaceGit(allocator: std.mem.Allocator, args: []const []const u8, confinement: GitConfinement) ?[]u8 {
+    const out = confinement.walk(allocator, ".", args, .whole_repository, .{ .timeout_ms = TIMEOUT_MS, .max_bytes = MAX_OUTPUT_BYTES, .lookup = .session_path }, null) catch return null;
+    allocator.free(out.stderr);
+    return out.stdout;
+}
 
 fn runShell(allocator: std.mem.Allocator, command: []const u8) ?struct { output: []u8, exit_code: i64 } {
     const common = @import("metacodes-guard").tools.common;
@@ -137,7 +149,7 @@ pub fn runAndIngestWithEvidence(
     attempt_seed_ns: u64,
     evidence: ?*Evidence,
 ) ?Summary {
-    return runAndIngestVerified(allocator, kg, pin, task_hint, final_note, attempt_seed_ns, evidence, null);
+    return runAndIngestVerified(allocator, kg, pin, task_hint, final_note, attempt_seed_ns, evidence, null, .{});
 }
 
 /// The end-of-run isolated verifier (doc/ISOLATED_VERIFIER_DESIGN.md §3.4):
@@ -187,6 +199,7 @@ pub fn runAndIngestVerified(
     attempt_seed_ns: u64,
     evidence: ?*Evidence,
     verifier: ?*const EndOfRunVerifier,
+    confinement: GitConfinement,
 ) ?Summary {
     if (task_hint.len == 0 or task_hint.len > 200) return null;
     if (evidence) |e| e.grounding = .unavailable;
@@ -201,16 +214,26 @@ pub fn runAndIngestVerified(
 
     // 污染检测 + 工件(best-effort;git 不在或非仓库 → 空)。
     var tainted = false;
-    if (runShell(allocator, "git status --porcelain")) |st| {
-        defer allocator.free(st.output);
-        tainted = verdict.taintedByWorkspaceEdits(&parsed, st.output);
+    if (workspaceGit(allocator, &.{ "status", "--porcelain" }, confinement)) |status| {
+        defer allocator.free(status);
+        tainted = verdict.taintedByWorkspaceEdits(&parsed, status);
     }
+    if (confinement.changedHidden(allocator, ".", null)) |changed| {
+        if (changed) |paths| {
+            defer allocator.free(paths);
+            tainted = true;
+            if (@import("check_gate.zig").hiddenChangeText(allocator, paths)) |text| {
+                defer allocator.free(text);
+                log.warn("verdict", "{s}", .{text});
+            } else |_| {}
+        }
+    } else |_| tainted = true;
     if (evidence) |e| captureEvidence(allocator, e, pin.commandSlice(), run.output, run.exit_code, &parsed, tainted);
     var artifact: []u8 = &.{};
     defer if (artifact.len > 0) allocator.free(artifact);
-    if (runShell(allocator, "git diff HEAD")) |df| {
-        defer allocator.free(df.output);
-        artifact = verdict.extractNewFileArtifact(allocator, df.output) catch &.{};
+    if (workspaceGit(allocator, &.{ "diff", "HEAD" }, confinement)) |diff| {
+        defer allocator.free(diff);
+        artifact = verdict.extractNewFileArtifact(allocator, diff) catch &.{};
     }
 
     var attempt_buffer: [32]u8 = undefined;

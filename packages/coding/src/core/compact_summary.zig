@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const types = @import("metacodes-ai").types;
 const msg = @import("metacodes-kernel").message;
 const log = @import("metacodes-base").util.log;
@@ -356,7 +357,7 @@ fn accumulateUsage(total: *UsageDelta, delta: UsageDelta) void {
 pub fn isCompactedHistory(allocator: std.mem.Allocator, text: []const u8) bool {
     if (std.mem.startsWith(u8, text, trimRightAscii(DEFAULT_SUMMARY_PREFIX, " \t\r\n"))) return true;
     if (std.mem.startsWith(u8, text, PROMPTS_ONLY_PREAMBLE)) return true;
-    if (std.c.getenv(COMPACT_SUMMARY_PREFIX_FILE_ENV) == null) return false;
+    if (!platform_paths.envIsPresent(COMPACT_SUMMARY_PREFIX_FILE_ENV)) return false;
     const template = loadTemplateOrDefault(allocator, COMPACT_SUMMARY_PREFIX_FILE_ENV, DEFAULT_SUMMARY_PREFIX) catch return false;
     defer allocator.free(template);
     const prefix = trimRightAscii(template, " \t\r\n");
@@ -597,8 +598,8 @@ fn renderUserPrompts(allocator: std.mem.Allocator, dropped: []const msg.Message,
 }
 
 fn loadTemplateOrDefault(allocator: std.mem.Allocator, env_name: [:0]const u8, default_text: []const u8) ![]u8 {
-    if (std.c.getenv(env_name.ptr)) |path_c| {
-        const path = std.mem.span(path_c);
+    if (try platform_paths.envUtf8(allocator, env_name)) |path| {
+        defer allocator.free(path);
         if (path.len > 0) {
             return readFileAllocLimited(allocator, path, 128 * 1024) catch |err| {
                 log.warn("compact", "failed to read {s}={s}: {s}; using embedded template", .{ env_name, path, @errorName(err) });

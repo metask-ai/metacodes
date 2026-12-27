@@ -9,6 +9,7 @@ use crate::app::skills::SkillState;
 use crate::app::skills::SkillsDialog;
 use crate::app::skills::list_rows;
 use crate::app::skills::token_estimate;
+use crate::app::skills::unbound_notice;
 
 pub const PLACEHOLDER: &str = "Search skills…";
 pub const NOT_LOADED: &str =
@@ -40,6 +41,10 @@ pub fn lines(dialog: &SkillsDialog, cols: u16, rows: u16) -> Vec<Line<'static>> 
     p.dim(&format!("{count} · {hint}"));
     p.blank();
     p.search(&d.query, PLACEHOLDER);
+    if let Some(why) = &d.unbound {
+        p.line(theme::warn(), &unbound_notice(why));
+        p.blank();
+    }
     let Some(catalog) = &d.catalog else {
         p.text(NOT_LOADED);
         return p.lines;

@@ -19,6 +19,10 @@ struct Ran {
 }
 
 fn run_touch(config: Option<&str>, settings: Option<&str>) -> Ran {
+    run_touch_told(config, settings, None)
+}
+
+fn run_touch_told(config: Option<&str>, settings: Option<&str>, sandbox: Option<&str>) -> Ran {
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("workspace");
@@ -52,6 +56,7 @@ fn run_touch(config: Option<&str>, settings: Option<&str>) -> Ran {
         .env("METACODES_HOME", state.path())
         .env("TERM", "dumb")
         .envs(kernel_support::bundle_tools_env())
+        .envs(sandbox.map(|told| (metacodes_tui::app::startup::SANDBOX_UNUSED_ENV, told)))
         .current_dir(work.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -90,4 +95,15 @@ fn a_config_json_deny_rule_is_reported_as_not_enforced_and_its_rewrite_is_enforc
     let ran = run_touch(None, Some(new));
     assert!(!ran.made, "{}{}", ran.stdout, ran.stderr);
     assert_eq!(warned(&ran.stderr), 0, "{}", ran.stderr);
+}
+
+#[test]
+fn a_sandbox_the_settings_turn_on_is_said_once_not_to_be_used_and_commands_run() {
+    let notice = metacodes_tui::app::startup::SANDBOX_UNUSED;
+    for (told, times) in [(Some("1"), 1), (None, 0)] {
+        let ran = run_touch_told(None, None, told);
+        assert!(ran.made, "{}{}", ran.stdout, ran.stderr);
+        assert_eq!(ran.stderr.matches(notice).count(), times, "{}", ran.stderr);
+        assert_eq!(ran.stdout.matches(notice).count(), 0, "{}", ran.stdout);
+    }
 }

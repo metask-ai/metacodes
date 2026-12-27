@@ -26,6 +26,8 @@
   "preview_features": [
     "comment_guard",
     "execute_code",
+    "task_evidence",
+    "task_verification",
     "teamwork"
   ],
   "reasoning_efforts": [

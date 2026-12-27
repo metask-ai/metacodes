@@ -87,7 +87,7 @@ pub const LearningDecision = enum { none_unfinished, none_unchecked, none_unavai
 /// Why the stall gate decided (`none`: it never did).
 pub const StallCause = enum { none, repeating, stale };
 pub const TestIntegrityCoverage = enum { git, no_git, git_failed };
-pub const TestIntegrityOutcome = enum { clean, restored, kept_cited, kept_silent, observed };
+pub const TestIntegrityOutcome = enum { clean, restored, kept_cited, kept_silent, observed, unchecked };
 
 pub const Origin = enum {
     authoritative,

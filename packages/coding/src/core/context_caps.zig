@@ -31,6 +31,7 @@ const Provider = @import("metacodes-ai").api.provider.Provider;
 const builtin = @import("builtin");
 const sync = @import("platform").sync;
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const util_json = @import("metacodes-base").util.json;
 const util_time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
@@ -327,6 +328,16 @@ fn allocateLocked(endpoint: []const u8, model: []const u8) ?*Entry {
     return slot;
 }
 
+const EnvPersistPath = union(enum) { unset, disabled, path: []const u8 };
+
+fn envPersistPath(out: []u8) EnvPersistPath {
+    return switch (platform_paths.envRaw(ENV_FILE, out[0 .. out.len - 1])) {
+        .unset => .unset,
+        .empty, .too_long => .disabled,
+        .value => |p| .{ .path = p },
+    };
+}
+
 fn resolvePersistPathLocked() void {
     persist_enabled = false;
     persist_path_len = 0;
@@ -338,13 +349,14 @@ fn resolvePersistPathLocked() void {
         return;
     }
     if (builtin.is_test) return;
-    if (std.c.getenv(ENV_FILE)) |raw| {
-        const p = std.mem.span(raw);
-        if (p.len == 0 or p.len >= persist_path_buf.len) return; // empty = explicitly disabled
-        @memcpy(persist_path_buf[0..p.len], p);
-        persist_path_len = p.len;
-        persist_enabled = true;
-        return;
+    switch (envPersistPath(&persist_path_buf)) {
+        .unset => {},
+        .disabled => return,
+        .path => |p| {
+            persist_path_len = p.len;
+            persist_enabled = true;
+            return;
+        },
     }
     if (state_root_len == 0) return;
     const written = std.fmt.bufPrint(&persist_path_buf, "{s}/context_caps.json", .{state_root_buf[0..state_root_len]}) catch return;
@@ -643,4 +655,20 @@ test "context caps: a file from an earlier version is read without applying limi
     try std.testing.expectEqual(@as(?u64, 40_000), inputCapAt("e", "seen", 32_000));
     try std.testing.expectEqual(@as(?u64, null), inputCapAt("e", "seen", 31_999));
     try std.testing.expectEqual(@as(?u64, 150_000), inputCapAt("e", "stated", 1));
+}
+
+test "context caps: the persist path comes from the environment as UTF-8; empty or too long disables it" {
+    defer platform_paths.setEnvUtf8(ENV_FILE, null) catch {};
+    var buf: [64]u8 = undefined;
+    try platform_paths.setEnvUtf8(ENV_FILE, null);
+    try std.testing.expectEqual(EnvPersistPath.unset, envPersistPath(&buf));
+    try platform_paths.setEnvUtf8(ENV_FILE, "");
+    try std.testing.expectEqual(EnvPersistPath.disabled, envPersistPath(&buf));
+    const sample = if (builtin.os.tag == .windows) "C:\\Users\\张三\\caps.json" else "/home/张三/caps.json";
+    try platform_paths.setEnvUtf8(ENV_FILE, sample);
+    try std.testing.expectEqualStrings(sample, envPersistPath(&buf).path);
+    try platform_paths.setEnvUtf8(ENV_FILE, "/" ++ "x" ** 63);
+    try std.testing.expectEqual(EnvPersistPath.disabled, envPersistPath(&buf));
+    try platform_paths.setEnvUtf8(ENV_FILE, "/" ++ "x" ** 62);
+    try std.testing.expectEqual(@as(usize, 63), envPersistPath(&buf).path.len);
 }

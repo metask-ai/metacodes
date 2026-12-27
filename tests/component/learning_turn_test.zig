@@ -154,6 +154,8 @@ const Config = struct {
     gate: ?cc.check_gate.Options = .{ .command = FAILING_CHECK, .mode = .observe },
     learning: ?learning.Options = .{ .mode = .enforce, .task_hint = TASK, .run_label = RUN },
     kg: ?*KgClient = null,
+    abort: ?*const cc.abort.AbortSignal = null,
+    execution_boundary: ?cc.execution_effect.Boundary = null,
 };
 
 fn runLoop(allocator: std.mem.Allocator, root: []const u8, config: Config, responses: []const []const u8) !Run {
@@ -191,6 +193,8 @@ fn runLoop(allocator: std.mem.Allocator, root: []const u8, config: Config, respo
             .check_gate = config.gate,
             .learning_turn = config.learning,
             .kg = config.kg,
+            .abort = config.abort,
+            .execution_boundary = config.execution_boundary,
             .tool_observer = record.sink(),
             .output_ledger = &ledger,
             .cwd_abs = root,
@@ -533,4 +537,526 @@ test "L2 same-task lessons note: newest unsuperseded lessons for the hinted task
     try std.testing.expect(std.mem.indexOf(u8, note, lesson.NOTE_HEADING) != null);
     try std.testing.expect(std.mem.indexOf(u8, note, "the corrected reading") != null);
     try std.testing.expect(std.mem.indexOf(u8, note, "the first reading") == null);
+}
+
+const EnvGuard = struct {
+    name: [*:0]const u8,
+    old: ?[]u8,
+
+    fn set(allocator: std.mem.Allocator, name: [*:0]const u8, value: ?[*:0]const u8) !EnvGuard {
+        const paths = @import("platform").paths;
+        const old = if (std.c.getenv(name)) |raw| try allocator.dupe(u8, std.mem.span(raw)) else null;
+        if (value) |v| paths.setEnv(name, v) else paths.unsetEnv(name);
+        return .{ .name = name, .old = old };
+    }
+
+    fn restore(self: *EnvGuard, allocator: std.mem.Allocator) void {
+        const paths = @import("platform").paths;
+        if (self.old) |old| {
+            defer allocator.free(old);
+            const z = allocator.dupeZ(u8, old) catch return;
+            defer allocator.free(z);
+            paths.setEnv(self.name, z.ptr);
+        } else paths.unsetEnv(self.name);
+    }
+};
+
+const HeldService = struct {
+    allocator: std.mem.Allocator,
+    state_root: ?[]u8 = null,
+    released: std.atomic.Value(bool) = .init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    settled: std.atomic.Value(bool) = .init(false),
+    launches: u32 = 0,
+    thread: ?std.Thread = null,
+    config: ?cc.kgd_runtime_exports.Config = null,
+    staging: ?[]u8 = null,
+    supervisor: ?*cc.kgd_server.Supervisor = null,
+    start_error: ?anyerror = null,
+
+    fn launcher(self: *HeldService) cc.kg_autostart.Autostart.Launcher {
+        return .{ .ctx = self, .launch = launch };
+    }
+
+    fn launch(ctx: *anyopaque, state_root: []const u8, config_path: ?[]const u8) anyerror!void {
+        const self: *HeldService = @ptrCast(@alignCast(ctx));
+        if (config_path != null) return error.UnexpectedConfigPath;
+        self.launches += 1;
+        if (self.thread != null) return;
+        self.state_root = try self.allocator.dupe(u8, state_root);
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    fn serve(self: *HeldService) void {
+        while (!self.released.load(.acquire)) {
+            if (self.cancelled.load(.acquire)) {
+                self.settled.store(true, .release);
+                return;
+            }
+            @import("platform").sync.sleepMs(5);
+        }
+        self.start() catch |err| {
+            self.start_error = err;
+            self.settled.store(true, .release);
+            return;
+        };
+        self.settled.store(true, .release);
+        self.supervisor.?.serveForever();
+    }
+
+    fn start(self: *HeldService) !void {
+        const root = self.state_root.?;
+        var config = try cc.kgd_runtime_exports.loadConfig(self.allocator, root, .{});
+        errdefer config.deinit(self.allocator);
+        const staging = try cc.kgd_runtime_exports.stagingDir(self.allocator, root);
+        errdefer self.allocator.free(staging);
+        self.supervisor = try cc.kgd_server.Supervisor.start(self.allocator, .{
+            .store_path = config.store_path,
+            .cli_path = config.cli_path,
+            .daemon_path = config.daemon_path,
+            .api_key = config.api_key,
+            .port = config.port,
+            .staging_dir = staging,
+        });
+        self.config = config;
+        self.staging = staging;
+    }
+
+    fn release(self: *HeldService) void {
+        self.released.store(true, .release);
+    }
+
+    fn awaitSettled(self: *HeldService) void {
+        while (!self.settled.load(.acquire)) @import("platform").sync.sleepMs(5);
+    }
+
+    fn deinit(self: *HeldService) void {
+        self.cancelled.store(true, .release);
+        if (self.thread) |thread| {
+            self.awaitSettled();
+            if (self.supervisor) |supervisor| supervisor.stop();
+            thread.join();
+        }
+        if (self.supervisor) |supervisor| supervisor.deinit();
+        if (self.config) |*config| config.deinit(self.allocator);
+        if (self.staging) |staging| self.allocator.free(staging);
+        if (self.state_root) |root| self.allocator.free(root);
+    }
+};
+
+const LateService = struct {
+    allocator: std.mem.Allocator,
+    env: [7]EnvGuard,
+    service: HeldService,
+    autostart: *cc.kg_autostart.Autostart,
+    io_runtime: std.Io.Threaded,
+    client: KgClient = undefined,
+
+    fn open(allocator: std.mem.Allocator, root: []const u8, out: *LateService) !bool {
+        const cli = tinykg_binary.find(allocator) orelse return false;
+        defer allocator.free(cli);
+        const daemon_raw = std.c.getenv("METACODES_TEST_TINYKGD_BIN") orelse return false;
+        if (std.mem.span(daemon_raw).len == 0) return false;
+        const cli_z = try allocator.dupeZ(u8, cli);
+        defer allocator.free(cli_z);
+        out.allocator = allocator;
+        out.env = .{
+            try EnvGuard.set(allocator, "METACODES_KG_BIN", cli_z.ptr),
+            try EnvGuard.set(allocator, "METACODES_KGD_BIN", daemon_raw),
+            try EnvGuard.set(allocator, "METACODES_KG_AUTOSTART", null),
+            try EnvGuard.set(allocator, "METACODES_KG_CONFIG", null),
+            try EnvGuard.set(allocator, "METACODES_KG_URL", null),
+            try EnvGuard.set(allocator, "METACODES_KG_API_KEY", null),
+            try EnvGuard.set(allocator, "METACODES_KG_EXPECTED_BUILD_ID", null),
+        };
+        errdefer for (&out.env) |*entry| entry.restore(allocator);
+        out.service = .{ .allocator = allocator };
+        out.autostart = cc.kg_autostart.Autostart.createWithExecutable(allocator, root, "unused") orelse return error.OutOfMemory;
+        errdefer out.autostart.destroy();
+        out.autostart.launcher = out.service.launcher();
+        out.autostart.ready_wait_ms = 300;
+        out.io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+        errdefer out.io_runtime.deinit();
+        out.client = try KgClient.init(allocator, .{
+            .state_root = root,
+            .domain = "proj-learning-turn-late",
+            .io = out.io_runtime.io(),
+            .autostart = out.autostart.hook(),
+        });
+        return true;
+    }
+
+    fn close(self: *LateService) void {
+        self.client.deinit();
+        self.service.deinit();
+        self.autostart.destroy();
+        self.io_runtime.deinit();
+        for (&self.env) |*entry| entry.restore(self.allocator);
+    }
+};
+
+test "L2 learning turn: a TinyKG service that binds after the session gave up on it is taken up at the next run, which learns" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+    var late: LateService = undefined;
+    if (!try LateService.open(a, root, &late)) return error.SkipZigTest;
+    defer late.close();
+
+    late.client.ensureReady();
+    try std.testing.expect(!late.client.ready);
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+
+    const write = try writeSse(a, "write_1", root, "result.txt", "TOTAL=41\n");
+    defer a.free(write);
+    const done = try endTurn(a, "done_1", "done");
+    defer a.free(done);
+    var first = try runLoop(a, root, .{ .kg = &late.client }, &.{ write, done });
+    defer first.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), first.requests);
+    try std.testing.expectEqual(learning.Decision.none_unstorable, first.result.learning.?.decision);
+    try std.testing.expect(!late.client.ready);
+
+    try tmp.dir.deleteFile(std.testing.io, "result.txt");
+    late.service.release();
+    late.service.awaitSettled();
+    if (late.service.start_error) |err| return err;
+
+    const text = try envelope(a, "failed", RUN, "compute TOTAL from the input instead of guessing it", null);
+    defer a.free(text);
+    const remember = try rememberSse(a, "remember_1", "lesson", text);
+    defer a.free(remember);
+    const recorded = try endTurn(a, "recorded", "recorded one lesson");
+    defer a.free(recorded);
+    var second = try runLoop(a, root, .{ .kg = &late.client }, &.{ write, done, remember, recorded });
+    defer second.deinit(a);
+
+    try std.testing.expect(late.client.ready);
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+    try std.testing.expectEqualStrings(first.body(0), second.body(0));
+    try std.testing.expectEqualStrings(first.body(1), second.body(1));
+    try std.testing.expectEqual(@as(usize, 4), second.requests);
+    const report = second.result.learning.?;
+    try std.testing.expectEqual(learning.Decision.distill, report.decision);
+    try std.testing.expectEqual(@as(u8, 1), report.lessons_accepted);
+    const stored = try lesson.collectForTask(a, &late.client, TASK, 4);
+    defer lesson.freeStored(a, stored);
+    try std.testing.expectEqual(@as(usize, 1), stored.len);
+}
+
+test "L2 learning turn: a TinyKG service that never binds leaves every run without the store and costs no further start" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+    var late: LateService = undefined;
+    if (!try LateService.open(a, root, &late)) return error.SkipZigTest;
+    defer late.close();
+
+    late.client.ensureReady();
+    try std.testing.expect(!late.client.ready);
+
+    const write = try writeSse(a, "write_1", root, "result.txt", "TOTAL=41\n");
+    defer a.free(write);
+    const done = try endTurn(a, "done_1", "done");
+    defer a.free(done);
+    for (0..3) |_| {
+        late.client.autostart_last_ms = 0;
+        var run = try runLoop(a, root, .{ .kg = &late.client }, &.{ write, done });
+        defer run.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), run.requests);
+        try std.testing.expectEqual(learning.Decision.none_unstorable, run.result.learning.?.decision);
+        try std.testing.expect(!late.client.ready);
+        try tmp.dir.deleteFile(std.testing.io, "result.txt");
+    }
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+}
+
+const MidRunRelease = struct {
+    service: *HeldService,
+    released: bool = false,
+
+    fn emit(raw: *anyopaque, event: cc.execution_effect.BoundaryEvent) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (!self.released) switch (event) {
+            .after => |result| switch (result) {
+                .provider_request => {
+                    self.released = true;
+                    self.service.release();
+                    self.service.awaitSettled();
+                },
+                else => {},
+            },
+            else => {},
+        };
+        return true;
+    }
+
+    fn boundary(self: *@This()) cc.execution_effect.Boundary {
+        return .{ .ctx = @ptrCast(self), .emitFn = emit };
+    }
+};
+
+const CountingAutostart = struct {
+    calls: u32 = 0,
+
+    fn start(ctx: *anyopaque, _: KgClient.StartReason) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return false;
+    }
+
+    fn hook(self: *@This()) KgClient.Autostart {
+        return .{ .ctx = @ptrCast(self), .start = start };
+    }
+};
+
+const SilentListener = struct {
+    listener: @import("platform").net.Listener,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    accepted: std.atomic.Value(u32) = .init(0),
+    thread: ?std.Thread = null,
+
+    fn start() !SilentListener {
+        return .{ .listener = try @import("platform").net.listenLoopback(0, 8) };
+    }
+
+    fn spawn(self: *SilentListener) !void {
+        self.thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+    }
+
+    fn acceptLoop(self: *SilentListener) void {
+        const net = @import("platform").net;
+        var held: [8]net.Socket = undefined;
+        var count: usize = 0;
+        defer for (held[0..count]) |sock| net.closeSocket(sock);
+        while (!self.stop_flag.load(.acquire)) {
+            const conn = net.acceptConn(self.listener.sock) orelse return;
+            _ = self.accepted.fetchAdd(1, .release);
+            if (count < held.len) {
+                held[count] = conn;
+                count += 1;
+            } else {
+                net.closeSocket(conn);
+            }
+        }
+    }
+
+    fn stop(self: *SilentListener) void {
+        const net = @import("platform").net;
+        self.stop_flag.store(true, .release);
+        if (self.thread) |thread| {
+            if (net.connectLoopback(self.listener.port)) |sock| {
+                net.closeSocket(sock);
+            } else |_| {}
+            thread.join();
+        }
+        net.closeSocket(self.listener.sock);
+    }
+};
+
+fn writeDaemonConfig(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, root: []const u8, port: u16) !void {
+    try tmp.dir.createDirPath(std.testing.io, "kg");
+    const json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"{s}\",\"expected_build_id\":\"sha256:{s}\"}}\n",
+        .{ port, "k" ** 64, "0" ** 64 },
+    );
+    defer allocator.free(json);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kg/daemon.json", .data = json });
+    const config_z = try std.fs.path.joinZ(allocator, &.{ root, "kg", "daemon.json" });
+    defer allocator.free(config_z);
+    _ = @import("platform").fs.chmod(config_z.ptr, 0o600);
+}
+
+test "L2 learning turn: a listening port that never answers is bounded, abortable, backs off, and never autostarts" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var silent = try SilentListener.start();
+    try silent.spawn();
+    defer silent.stop();
+    try writeDaemonConfig(a, &tmp, root, silent.listener.port);
+
+    var env = [_]EnvGuard{
+        try EnvGuard.set(a, "METACODES_KG_AUTOSTART", null),
+        try EnvGuard.set(a, "METACODES_KG_CONFIG", null),
+        try EnvGuard.set(a, "METACODES_KG_URL", null),
+        try EnvGuard.set(a, "METACODES_KG_API_KEY", null),
+        try EnvGuard.set(a, "METACODES_KG_EXPECTED_BUILD_ID", null),
+    };
+    defer for (&env) |*entry| entry.restore(a);
+
+    var counter = CountingAutostart{};
+    var client = try KgClient.init(a, .{
+        .state_root = root,
+        .domain = "proj-learning-turn-silent",
+        .io = io_runtime.io(),
+        .autostart = counter.hook(),
+    });
+    defer client.deinit();
+    client.degraded_kind = .daemon_unreachable;
+    client.autostart_last_ms = 0;
+
+    const write = try writeSse(a, "write_1", root, "result.txt", "TOTAL=41\n");
+    defer a.free(write);
+    const done = try endTurn(a, "done_1", "done");
+    defer a.free(done);
+
+    const started_first = cc.util_time.nowMs();
+    var first = try runLoop(a, root, .{ .kg = &client }, &.{ write, done });
+    defer first.deinit(a);
+    const elapsed_first = cc.util_time.nowMs() - started_first;
+    try std.testing.expect(!client.ready);
+    try std.testing.expectEqual(@as(u32, 0), counter.calls);
+    try std.testing.expect(client.probe_backoff_ms >= 5_000);
+    try std.testing.expect(elapsed_first < 8_000);
+    try std.testing.expectEqual(learning.Decision.none_unstorable, first.result.learning.?.decision);
+
+    try tmp.dir.deleteFile(std.testing.io, "result.txt");
+    @import("platform").sync.sleepMs(50);
+    const accepted_before_second = silent.accepted.load(.acquire);
+    var second = try runLoop(a, root, .{ .kg = &client }, &.{ write, done });
+    defer second.deinit(a);
+    @import("platform").sync.sleepMs(50);
+    try std.testing.expect(!client.ready);
+    try std.testing.expectEqual(@as(u32, 0), counter.calls);
+    try std.testing.expectEqual(accepted_before_second, silent.accepted.load(.acquire));
+
+    client.last_probe_ms = 0;
+    client.probe_backoff_ms = 0;
+    var abort_signal = cc.abort.AbortSignal.init();
+    const Aborter = struct {
+        sig: *cc.abort.AbortSignal,
+        fn fire(s: *@This()) void {
+            @import("platform").sync.sleepMs(150);
+            s.sig.abort(.user_interrupt);
+        }
+    };
+    var aborter = Aborter{ .sig = &abort_signal };
+    const t = try std.Thread.spawn(.{}, Aborter.fire, .{&aborter});
+    const started_abort = cc.util_time.nowMs();
+    const reconnected = client.reconnectIfListening(&abort_signal);
+    const elapsed_abort = cc.util_time.nowMs() - started_abort;
+    t.join();
+    try std.testing.expect(!reconnected);
+    try std.testing.expect(!client.ready);
+    try std.testing.expectEqual(@as(u32, 0), counter.calls);
+    try std.testing.expect(client.abort == null);
+    try std.testing.expect(elapsed_abort < 1_500);
+}
+
+test "L2 learning turn: a TinyKG service that binds mid-run is taken up before the learning decision and that run learns" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+    var late: LateService = undefined;
+    if (!try LateService.open(a, root, &late)) return error.SkipZigTest;
+    defer late.close();
+
+    late.client.ensureReady();
+    try std.testing.expect(!late.client.ready);
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+
+    var mid_release = MidRunRelease{ .service = &late.service };
+    const write = try writeSse(a, "write_1", root, "result.txt", "TOTAL=41\n");
+    defer a.free(write);
+    const done = try endTurn(a, "done_1", "done");
+    defer a.free(done);
+    const text = try envelope(a, "failed", RUN, "compute TOTAL from the input instead of guessing it", null);
+    defer a.free(text);
+    const remember = try rememberSse(a, "remember_1", "lesson", text);
+    defer a.free(remember);
+    const recorded = try endTurn(a, "recorded", "recorded one lesson");
+    defer a.free(recorded);
+    var run = try runLoop(a, root, .{
+        .kg = &late.client,
+        .execution_boundary = mid_release.boundary(),
+    }, &.{ write, done, remember, recorded });
+    defer run.deinit(a);
+    if (late.service.start_error) |err| return err;
+
+    try std.testing.expect(mid_release.released);
+    try std.testing.expect(late.client.ready);
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+    try std.testing.expectEqual(@as(usize, 4), run.requests);
+    const report = run.result.learning.?;
+    try std.testing.expectEqual(learning.Decision.distill, report.decision);
+    try std.testing.expectEqual(@as(u8, 1), report.lessons_accepted);
+    const stored = try lesson.collectForTask(a, &late.client, TASK, 4);
+    defer lesson.freeStored(a, stored);
+    try std.testing.expectEqual(@as(usize, 1), stored.len);
+}
+
+test "L2 learning turn: a pre-configured daemon_unreachable session takes up the service when it binds later" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &buf);
+
+    var late: LateService = undefined;
+    if (!try LateService.open(a, root, &late)) return error.SkipZigTest;
+    defer late.close();
+
+    const config_path = try std.fs.path.join(a, &.{ root, "kg", "daemon.json" });
+    defer a.free(config_path);
+    var provisioned = try cc.kgd_install.run(a, root, .{ .port = cc.kgd_install.choosePort(config_path, null) });
+    defer provisioned.deinit(a);
+
+    late.client.deinit();
+    late.client = try KgClient.init(a, .{
+        .state_root = root,
+        .domain = "proj-learning-turn-late",
+        .io = late.io_runtime.io(),
+        .autostart = late.autostart.hook(),
+    });
+
+    late.client.ensureReady();
+    try std.testing.expect(!late.client.ready);
+    try std.testing.expectEqual(cc.kg_client.DegradedKind.daemon_unreachable, late.client.degradedKind().?);
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+
+    const write = try writeSse(a, "write_1", root, "result.txt", "TOTAL=41\n");
+    defer a.free(write);
+    const done = try endTurn(a, "done_1", "done");
+    defer a.free(done);
+    var first = try runLoop(a, root, .{ .kg = &late.client }, &.{ write, done });
+    defer first.deinit(a);
+    try std.testing.expectEqual(learning.Decision.none_unstorable, first.result.learning.?.decision);
+    try std.testing.expect(!late.client.ready);
+
+    try tmp.dir.deleteFile(std.testing.io, "result.txt");
+    late.service.release();
+    late.service.awaitSettled();
+    if (late.service.start_error) |err| return err;
+
+    const text = try envelope(a, "failed", RUN, "compute TOTAL from the input instead of guessing it", null);
+    defer a.free(text);
+    const remember = try rememberSse(a, "remember_1", "lesson", text);
+    defer a.free(remember);
+    const recorded = try endTurn(a, "recorded", "recorded one lesson");
+    defer a.free(recorded);
+    var second = try runLoop(a, root, .{ .kg = &late.client }, &.{ write, done, remember, recorded });
+    defer second.deinit(a);
+
+    try std.testing.expect(late.client.ready);
+    try std.testing.expectEqual(@as(u32, 1), late.service.launches);
+    const report = second.result.learning.?;
+    try std.testing.expectEqual(learning.Decision.distill, report.decision);
+    try std.testing.expectEqual(@as(u8, 1), report.lessons_accepted);
+    const stored = try lesson.collectForTask(a, &late.client, TASK, 4);
+    defer lesson.freeStored(a, stored);
+    try std.testing.expectEqual(@as(usize, 1), stored.len);
 }

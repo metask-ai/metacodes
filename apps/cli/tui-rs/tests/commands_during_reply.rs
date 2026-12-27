@@ -164,6 +164,7 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ("resume", &[("", Now), ("fix the build", Now)]),
         ("retry", &[("", AfterReply)]),
         ("review", &[("", AfterReply)]),
+        ("rewind", &[("", AfterReply)]),
         ("skills", &[("", Now)]),
         ("status", &[("", Now)]),
         (
@@ -939,4 +940,25 @@ fn unregistered_slash_lines_queued_behind_an_unsent_line_each_get_a_hint() {
             (CellKind::WarnMark, MODLE_HINT.to_string()),
         ]
     );
+}
+
+#[test]
+fn status_says_that_a_sandbox_in_the_settings_is_not_used_here() {
+    for on in [true, false] {
+        let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+        if on {
+            d.state
+                .info
+                .notices
+                .push(metacodes_tui::app::startup::SANDBOX_UNUSED.to_string());
+        }
+        send(&mut d, "/status");
+        let status = d.state.transcript.cells().last().unwrap().text.clone();
+        assert!(status.starts_with("Status\n"), "{status}");
+        assert_eq!(
+            status.contains("\n  Sandbox:     on in your settings, not used here; only metacodes -p uses it, on macOS and Linux"),
+            on,
+            "{status}"
+        );
+    }
 }

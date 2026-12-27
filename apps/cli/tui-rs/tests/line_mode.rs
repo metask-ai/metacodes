@@ -218,6 +218,22 @@ fn queued_answers_settle_permission_requests_in_order_and_deny_once_used_up() {
 }
 
 #[test]
+fn queued_answers_to_a_credential_to_file_request_name_the_reason() {
+    let script = "await-input\npermission-credential Bash {\"command\":\"security find-generic-password -s x -w > pw.txt\"}\npermission-credential Bash {\"command\":\"security export -o kc.p12\"}\nassistant after the answers\nend\n";
+    let (out, notes, kernel) = line_mode_answering(script, "go\n", "y\n");
+    assert!(out.contains("after the answers"), "{out}");
+    assert_eq!(
+        permission_choices(&kernel),
+        [PermissionChoice::AllowOnce, PermissionChoice::DenyOnce]
+    );
+    assert_eq!(
+        notes,
+        "[Permission] Bash: queued answer 'y' -> allowed (Writes a stored password to a file or exports a keychain, so it asks in every mode.)\n\
+         [Permission] Bash: answer queue used up -> denied (Writes a stored password to a file or exports a keychain, so it asks in every mode.)\n"
+    );
+}
+
+#[test]
 fn queued_answers_pick_options_by_number_or_take_the_text() {
     let ask = r#"ask [{"question":"Color?","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Sizes?","multi":true,"options":[{"label":"S"},{"label":"M"},{"label":"L"}]},{"question":"Name?","options":[{"label":"Ann"}]},{"question":"Pets?","multi":true,"options":[{"label":"Cat"},{"label":"Dog"}]},{"question":"Last?","options":[{"label":"First"},{"label":"Second"}]}]"#;
     let script = format!("await-input\n{ask}\nassistant done\nend\n");

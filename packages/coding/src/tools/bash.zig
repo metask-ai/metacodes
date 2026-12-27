@@ -294,6 +294,32 @@ fn formatChannels(
     metrics: ?*ResultMetrics,
     attachments: *tool_result.SealedHandles,
 ) ![]u8 {
+    return formatChannelsForOs(
+        allocator,
+        stdout,
+        stderr,
+        exit_code,
+        artifact_root,
+        capture_complete,
+        budget,
+        metrics,
+        attachments,
+        @import("builtin").os.tag,
+    );
+}
+
+fn formatChannelsForOs(
+    allocator: std.mem.Allocator,
+    stdout: Channel,
+    stderr: Channel,
+    exit_code: i32,
+    artifact_root: []const u8,
+    capture_complete: bool,
+    budget: result_budget.Budget,
+    metrics: ?*ResultMetrics,
+    attachments: *tool_result.SealedHandles,
+    os_tag: std.Target.Os.Tag,
+) ![]u8 {
     // The split needs real demand: giving each channel a fixed half would
     // forfeit half the allowance to the empty stderr that most commands
     // produce, and overstating a small channel takes the difference straight
@@ -306,7 +332,9 @@ fn formatChannels(
     try stdout.append(&aw.writer, allocator, "stdout", artifact_root, capture_complete, allowance.first, metrics, attachments);
     try aw.writer.writeByte(',');
     try stderr.append(&aw.writer, allocator, "stderr", artifact_root, capture_complete, allowance.second, metrics, attachments);
-    try aw.writer.print(",\"exit_code\":{d}}}", .{exit_code});
+    try aw.writer.print(",\"exit_code\":{d}", .{exit_code});
+    try process.writeWindowsCrashField(&aw.writer, os_tag, exit_code);
+    try aw.writer.writeByte('}');
     return try aw.toOwnedSlice();
 }
 
@@ -808,7 +836,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     // Sandbox 包裹(macOS Seatbelt / Linux bubblewrap):若 ctx.sandbox 启用,把 command 改写成
     // `sandbox-exec -f <profile> /bin/bash -c <cmd>` 或 `bwrap ... -- /bin/bash -c <cmd>`。dangerouslyDisableSandbox=true 仅在
     // allowUnsandboxedCommands 允许时跳过(sandbox_exec.escapeHatchHonored,权限链同一判定)。
-    // sandbox_wrap 非 null 时持有临时 profile 文件,函数返回前 deinit 清理。
+    // sandbox_wrap 非 null 时持有包裹后的命令串,函数返回前释放。
     const hidden = hidden_output.hides(credential_store.classify(allocator, raw_command));
     const aliased_command = try withAliasExports(allocator, ctx.path_aliases, raw_command);
     defer allocator.free(aliased_command);
@@ -833,11 +861,18 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
             .additional_dirs = ctx.additional_dirs,
             .disable_for_this_command = sandbox_exec.escapeHatchHonored(sb, args),
         }) catch |e| {
-            // failIfUnavailable=true 时沙箱不可用 → 拒绝执行(不降级裸跑)
-            if (e == error.SandboxUnavailable or e == error.OutOfMemory) return e;
+            if (e == error.OutOfMemory) return e;
             // 沙箱本该包裹(权限链可能正因此 autoAllowBashIfSandboxed 放行)却没备好 profile:
             // 拒跑,绝不降级为裸命令(与 skills/render.zig 注入 shell 同一规则)。
-            common.setErrorDetail(ctx.error_detail, allocator, "the sandbox profile for this command could not be prepared ({s}); the command did not run. Retrying will fail the same way until the sandbox can write its profile to TMPDIR.", .{@errorName(e)});
+            var why_arena = std.heap.ArenaAllocator.init(allocator);
+            defer why_arena.deinit();
+            if (sandbox_exec.describeFailure(why_arena.allocator(), ctx.sandbox.?, e)) |why| {
+                common.setErrorDetail(ctx.error_detail, allocator, "{s}", .{why});
+                return error.SandboxUnavailable;
+            }
+            // failIfUnavailable=true 时沙箱不可用 → 拒绝执行(不降级裸跑)
+            if (e == error.SandboxUnavailable) return e;
+            common.setErrorDetail(ctx.error_detail, allocator, "the sandbox profile for this command could not be prepared ({s}); the command did not run.", .{@errorName(e)});
             return error.SandboxUnavailable;
         };
         if (maybe) |sw| {
@@ -851,8 +886,6 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     if (common.extractJsonArg(args, "run_in_background")) |v| {
         if (std.mem.eql(u8, v, "true")) {
             if (ctx.jobs) |registry| {
-                // 后台:profile 文件不能删(进程还在跑),detach
-                if (sandbox_wrap) |*sw| sw.detached = true;
                 const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
                 const spawned = if (watchdogLimitMs(ctx, args, .background)) |limit_ms|
                     registry.spawnBackgroundWatched(command, cwd_opt, ctx.session, limit_ms)
@@ -934,7 +967,6 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         // Start spooling at byte zero even for governed synchronous runs. A
         // project-rule gate disables only auto-backgrounding; the process is
         // still awaited before PostToolUse/formal re-observation.
-        if (sandbox_wrap) |*sw| sw.detached = true;
         const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
         return runAutoBackgroundable(
             allocator,
@@ -2434,4 +2466,65 @@ test "a Bash result is read from the original spool even when the command swaps 
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 200000), parsed.value.object.get("stdout_captured_bytes").?.integer);
     try std.testing.expect(std.mem.startsWith(u8, parsed.value.object.get("stdout").?.string, "OOOOOOOOOOOOOOOO"));
+}
+
+test "formatChannelsForOs reports Windows NTSTATUS crash without dropping channels or exit_code" {
+    const allocator = std.testing.allocator;
+    const budget = result_budget.Budget.floor;
+    var attachments = tool_result.SealedHandles{};
+    defer attachments.discard();
+
+    const crashed = try formatChannelsForOs(
+        allocator,
+        .{ .memory = "hello" },
+        .{ .memory = "boom" },
+        -1073741819,
+        "",
+        true,
+        budget,
+        null,
+        &attachments,
+        .windows,
+    );
+    defer allocator.free(crashed);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, crashed, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, -1073741819), parsed.value.object.get("exit_code").?.integer);
+    try std.testing.expectEqualStrings("hello", parsed.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("boom", parsed.value.object.get("stderr").?.string);
+    const crash_msg = parsed.value.object.get("shell_crash").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, crash_msg, "0xC0000005") != null);
+    try std.testing.expect(std.mem.indexOf(u8, crash_msg, "shell crash") != null);
+
+    inline for (.{ 0, 1, 127 }) |code| {
+        const normal = try formatChannelsForOs(
+            allocator,
+            .{ .memory = "" },
+            .{ .memory = "" },
+            code,
+            "",
+            true,
+            budget,
+            null,
+            &attachments,
+            .windows,
+        );
+        defer allocator.free(normal);
+        try std.testing.expect(std.mem.indexOf(u8, normal, "shell_crash") == null);
+    }
+
+    const non_win = try formatChannelsForOs(
+        allocator,
+        .{ .memory = "" },
+        .{ .memory = "" },
+        -1073741819,
+        "",
+        true,
+        budget,
+        null,
+        &attachments,
+        .macos,
+    );
+    defer allocator.free(non_win);
+    try std.testing.expect(std.mem.indexOf(u8, non_win, "shell_crash") == null);
 }

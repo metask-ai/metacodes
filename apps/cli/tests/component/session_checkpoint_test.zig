@@ -7,6 +7,7 @@ const harness = @import("harness");
 const state_root = @import("metacodes-base").util.state_root;
 const files = @import("metacodes-base").util.fs;
 const native_goal = @import("metacodes-internal").core.goal;
+const transcript = @import("metacodes-internal").core.transcript;
 const checkpoint = cc.session_checkpoint;
 const Session = cc.abi_session.Session;
 const wire = sdk.types;
@@ -203,6 +204,15 @@ const Fixture = struct {
                 try std.testing.expectEqual(@as(usize, 1), matches);
             }
         }
+    }
+
+    fn deleteSaved(self: *Fixture) !void {
+        const request = try std.json.Stringify.valueAlloc(self.arena.allocator(), .{ .cwd = self.root, .session_id = id }, .{});
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&out);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.transcript().deleteSession()(self.runtime, sdk.bytesView(request), &out, &diagnostic));
     }
 
     fn event(_: ?*anyopaque, _: ?*const wire.RunContextV1, _: wire.BytesViewV1) callconv(.c) u32 {
@@ -1052,6 +1062,48 @@ test "L2 product checkpoint: reopened session appends only new records to the sa
     try fixture.history(1, "replacement");
 }
 
+test "L2 product checkpoint: a session deleted by another application takes its checkpoint along and is not brought back by reopening it" {
+    const Checkpoint = enum { of_the_saved_version, without_a_content_id };
+    for (std.enums.values(Checkpoint)) |kind| {
+        errdefer std.debug.print("checkpoint {s}\n", .{@tagName(kind)});
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        var server = try harness.MockServer.startCassette(&.{answer}, 0);
+        defer server.stop();
+        var session: ?*Session = try fixture.open(server, false);
+        defer if (session) |live| live.close() catch unreachable;
+        _ = try charge(&fixture, session.?);
+        var file = try savedFile(session.?);
+        defer file.deinit();
+        try session.?.close();
+        session = null;
+        if (kind == .without_a_content_id) {
+            const written = try file.load();
+            defer a.free(written);
+            const detached = try fixture.restore(server, written, wire.PERMISSION_DEFAULT);
+            defer fixture.destroy(detached);
+            var saved = try file.open();
+            const digest = saved.digest;
+            saved.deinit();
+            _ = try file.save(fixture.api, detached, digest);
+        }
+        const directory = std.fs.path.dirname(file.path).?;
+        const sessions_root = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(directory).?).?).?;
+        try fixture.deleteSaved();
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, directory, .{}));
+
+        if (fixture.open(server, true)) |reopened| {
+            try reopened.close();
+            return error.DeletedSessionCameBack;
+        } else |err| try std.testing.expectEqual(error.Refused, err);
+        try std.testing.expect(!transcript.hasTranscriptFile(directory));
+        try std.testing.expect(transcript.isSessionDeleted(sessions_root, id));
+        try std.testing.expectError(error.NotFound, file.open());
+        try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    }
+}
+
 test "L2 product checkpoint: a conversation the checkpoint does not describe opens from disk with its goal paused, one notice and the old checkpoint kept" {
     const Case = enum { saved_by_revision_37, continued_elsewhere };
     for (std.enums.values(Case)) |case| {
@@ -1124,4 +1176,157 @@ test "L2 product checkpoint: a conversation the checkpoint does not describe ope
         try fixture.history(messages, "do the work");
         try std.testing.expectEqual(requests, server.requestCount());
     }
+}
+
+test "L2 product checkpoint: sessionDirectory falls back to legacy root when session stays outside shared canonical directory" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const legacy_state = try std.fs.path.join(scratch, &.{ fixture.root, "legacy-state" });
+    const shared_state = try std.fs.path.join(scratch, &.{ fixture.root, "state" });
+    try files.mkdirParents(legacy_state);
+    try state_root.setLegacySessionsRoot(legacy_state);
+
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    _ = try charge(&fixture, session.?);
+    const shared_dir = try session.?.sessionDirectory();
+    defer a.free(shared_dir);
+    try session.?.close();
+    session = null;
+
+    const sid = transcript.SessionId.fromSlice(id).?;
+    const legacy_dir = try transcript.sessionDir(scratch, .{ .path = legacy_state }, fixture.root, sid);
+    try files.mkdirParents(legacy_dir);
+    var src_dir = try std.Io.Dir.cwd().openDir(std.testing.io, shared_dir, .{ .iterate = true });
+    defer src_dir.close(std.testing.io);
+    var iter = src_dir.iterate();
+    while (try iter.next(std.testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const src = try std.fs.path.join(scratch, &.{ shared_dir, entry.name });
+        const dst = try std.fs.path.join(scratch, &.{ legacy_dir, entry.name });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, src, scratch, .limited(checkpoint.max_bytes));
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dst, .data = bytes });
+    }
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, shared_dir);
+
+    const shared_projects = try std.fs.path.join(scratch, &.{ shared_state, "projects" });
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, shared_projects);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = shared_projects, .data = "blocked" });
+
+    session = try fixture.open(server, true);
+    const resolved = try session.?.sessionDirectory();
+    defer a.free(resolved);
+    try std.testing.expectEqualStrings(legacy_dir, resolved);
+    const goal = try fixture.goal(session.?.handle.?);
+    try std.testing.expectEqualStrings("final objective", goal.objective);
+}
+
+test "L2 product checkpoint: saveCheckpoint writes to legacy dir before migration and only to shared dir after migration" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const legacy_state = try std.fs.path.join(scratch, &.{ fixture.root, "legacy-state" });
+    const shared_state = try std.fs.path.join(scratch, &.{ fixture.root, "state" });
+    try files.mkdirParents(legacy_state);
+    try state_root.setLegacySessionsRoot(legacy_state);
+
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    _ = try charge(&fixture, session.?);
+    const shared_dir = try session.?.sessionDirectory();
+    defer a.free(shared_dir);
+    try session.?.close();
+    session = null;
+
+    const sid = transcript.SessionId.fromSlice(id).?;
+    const legacy_dir = try transcript.sessionDir(scratch, .{ .path = legacy_state }, fixture.root, sid);
+    try files.mkdirParents(legacy_dir);
+    {
+        var src_dir = try std.Io.Dir.cwd().openDir(std.testing.io, shared_dir, .{ .iterate = true });
+        defer src_dir.close(std.testing.io);
+        var iter = src_dir.iterate();
+        while (try iter.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const src = try std.fs.path.join(scratch, &.{ shared_dir, entry.name });
+            const dst = try std.fs.path.join(scratch, &.{ legacy_dir, entry.name });
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, src, scratch, .limited(checkpoint.max_bytes));
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dst, .data = bytes });
+        }
+    }
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, shared_dir);
+    const shared_projects = try std.fs.path.join(scratch, &.{ shared_state, "projects" });
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, shared_projects);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = shared_projects, .data = "blocked" });
+
+    session = try fixture.open(server, true);
+    var req_before = std.mem.zeroes(wire.GoalUpdateV1);
+    req_before.struct_size = @sizeOf(wire.GoalUpdateV1);
+    req_before.fields = wire.GOAL_FIELD_OBJECTIVE;
+    req_before.objective = sdk.bytesView("before migration");
+    try fixture.updateGoal(session.?.handle.?, &req_before);
+    try session.?.saveCheckpoint();
+    const dir_before = try session.?.sessionDirectory();
+    defer a.free(dir_before);
+    try std.testing.expectEqualStrings(legacy_dir, dir_before);
+    try session.?.close();
+    session = null;
+
+    session = try fixture.open(server, true);
+    try std.testing.expectEqualStrings("before migration", (try fixture.goal(session.?.handle.?)).objective);
+
+    try std.Io.Dir.cwd().deleteFile(std.testing.io, shared_projects);
+    try files.mkdirParents(shared_dir);
+    var legacy_snapshot = std.StringHashMap([]u8).init(scratch);
+    {
+        var leg_dir = try std.Io.Dir.cwd().openDir(std.testing.io, legacy_dir, .{ .iterate = true });
+        defer leg_dir.close(std.testing.io);
+        var iter = leg_dir.iterate();
+        while (try iter.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const name_copy = try scratch.dupe(u8, entry.name);
+            const src = try std.fs.path.join(scratch, &.{ legacy_dir, entry.name });
+            const dst = try std.fs.path.join(scratch, &.{ shared_dir, entry.name });
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, src, scratch, .limited(checkpoint.max_bytes));
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dst, .data = bytes });
+            try legacy_snapshot.put(name_copy, bytes);
+        }
+    }
+
+    var req_after = std.mem.zeroes(wire.GoalUpdateV1);
+    req_after.struct_size = @sizeOf(wire.GoalUpdateV1);
+    req_after.fields = wire.GOAL_FIELD_OBJECTIVE;
+    req_after.objective = sdk.bytesView("after migration");
+    try fixture.updateGoal(session.?.handle.?, &req_after);
+    try session.?.saveCheckpoint();
+    const dir_after = try session.?.sessionDirectory();
+    defer a.free(dir_after);
+    try std.testing.expectEqualStrings(shared_dir, dir_after);
+    try session.?.close();
+    session = null;
+
+    var seen_count: usize = 0;
+    {
+        var leg_dir = try std.Io.Dir.cwd().openDir(std.testing.io, legacy_dir, .{ .iterate = true });
+        defer leg_dir.close(std.testing.io);
+        var iter = leg_dir.iterate();
+        while (try iter.next(std.testing.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const expected = legacy_snapshot.get(entry.name) orelse return error.UnexpectedFileInLegacyDir;
+            const path = try std.fs.path.join(scratch, &.{ legacy_dir, entry.name });
+            const actual = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, scratch, .limited(checkpoint.max_bytes));
+            try std.testing.expectEqualSlices(u8, expected, actual);
+            seen_count += 1;
+        }
+    }
+    try std.testing.expectEqual(legacy_snapshot.count(), seen_count);
+
+    session = try fixture.open(server, true);
+    try std.testing.expectEqualStrings("after migration", (try fixture.goal(session.?.handle.?)).objective);
 }

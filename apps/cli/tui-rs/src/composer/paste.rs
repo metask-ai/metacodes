@@ -163,6 +163,18 @@ pub fn expand(state_root: Option<&Path>, input: &str, session: &[usize]) -> Stri
     out
 }
 
+pub fn lost(state_root: Option<&Path>, input: &str, session: &[usize]) -> usize {
+    let Some(root) = state_root else {
+        return 0;
+    };
+    input
+        .match_indices(MARKER)
+        .map(|(at, _)| &input[at..])
+        .filter(|tail| placeholder_id(tail).is_some_and(|id| session.contains(&id)))
+        .filter(|tail| block(root, tail, session).is_none())
+        .count()
+}
+
 fn block(root: &Path, tail: &str, session: &[usize]) -> Option<(String, usize)> {
     let body = tail.strip_prefix(MARKER)?;
     let (id, after_id) = leading_number(body)?;
@@ -179,6 +191,29 @@ fn block(root: &Path, tail: &str, session: &[usize]) -> Option<(String, usize)> 
 pub fn placeholder_id(text: &str) -> Option<usize> {
     let body = text.strip_prefix(MARKER)?;
     leading_number(body).map(|(id, _)| id)
+}
+
+pub fn placeholder_ranges(text: &str, session: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(MARKER) {
+        let start = offset + rel;
+        let tail = &text[start..];
+        let body = &tail[MARKER.len()..];
+        let matched = leading_number(body)
+            .filter(|(id, _)| session.contains(id))
+            .and_then(|(_, rest)| leading_number(rest.strip_prefix(" +")?))
+            .and_then(|(_, rest)| rest.strip_prefix(" lines]"))
+            .map(|after| tail.len() - after.len());
+        if let Some(len) = matched {
+            let end = start + len;
+            ranges.push(start..end);
+            offset = end;
+        } else {
+            offset = start + MARKER.len();
+        }
+    }
+    ranges
 }
 
 fn leading_number(s: &str) -> Option<(usize, &str)> {

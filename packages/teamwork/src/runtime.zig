@@ -115,7 +115,7 @@ pub const Deps = struct {
     /// the Bash tool when the host has a sandbox).
     check_runner: reviewer.CheckRunner = .{},
     cli_approval: ?CliApproval = null,
-    recheck_audited_tree: *const fn (std.mem.Allocator, []const u8, []const u8, ?*const types.AbortSignal) reviewer.TreeError!TreeId = reviewer.workspaceTree,
+    recheck_audited_tree: *const fn (std.mem.Allocator, []const u8, []const u8, reviewer.GitConfinement, ?*const types.AbortSignal) reviewer.TreeError!TreeId = reviewer.workspaceTree,
     observer: ?progress.Observer = null,
     pitfalls: ?PitfallSink = null,
     manager_outside_ledger: bool = false,
@@ -510,7 +510,7 @@ pub const Run = struct {
             if (pfs.exists((try dir.path(&buf, .state)).ptr) or pfs.exists((try dir.path(&buf, .worktree)).ptr)) return error.RunExists;
             try checkCandidateBudget(gpa, &dir, cfg);
             try dir.initialize();
-            const base = try merge_back.snapshot(gpa, repo, dir.root, null);
+            const base = try merge_back.snapshot(gpa, repo, dir.root, deps.check_runner.gitConfinement(), null);
             const worktree = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir.root, run_dir.worktree_dir });
             errdefer gpa.free(worktree);
             // On success `open` owns `repo`, `dir` and `worktree`.
@@ -1159,7 +1159,7 @@ pub const Run = struct {
             .review_approved => |tree| tree,
             else => return error.NotApproved,
         };
-        const current = reviewer.workspaceTree(self.gpa, self.worktree, self.dir.root, &self.abort) catch |err| switch (err) {
+        const current = reviewer.workspaceTree(self.gpa, self.worktree, self.dir.root, self.deps.check_runner.gitConfinement(), &self.abort) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Aborted => return self.settleAbort(),
             else => return self.failWith(.approval_unconfirmable),
@@ -1210,7 +1210,7 @@ pub const Run = struct {
             .unavailable => return self.failWith(.audit_unavailable),
         }
 
-        const after = self.deps.recheck_audited_tree(self.gpa, self.worktree, self.dir.root, &self.abort) catch |err| switch (err) {
+        const after = self.deps.recheck_audited_tree(self.gpa, self.worktree, self.dir.root, self.deps.check_runner.gitConfinement(), &self.abort) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Aborted => return self.settleAbort(),
             else => return self.failWith(.approval_unconfirmable),
@@ -1347,7 +1347,7 @@ pub const Run = struct {
     fn runReviewer(self: *Run, id: SeatId, spec: *const types.SeatSpec, workspace: []const u8, ledger: ReviewLedger) Error!SeatResult {
         var files: SeatFiles = .{};
         try files.init(&self.dir, id);
-        const before = reviewer.workspaceTree(self.gpa, workspace, self.dir.root, &self.abort) catch |err| switch (err) {
+        const before = reviewer.workspaceTree(self.gpa, workspace, self.dir.root, self.deps.check_runner.gitConfinement(), &self.abort) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Aborted => return .aborted,
             else => return .{ .review = .unjudgeable },
@@ -1376,7 +1376,7 @@ pub const Run = struct {
             .budget_exhausted => return .budget_exhausted,
             .aborted => return .aborted,
         }
-        const after = reviewer.workspaceTree(self.gpa, workspace, self.dir.root, &self.abort) catch |err| switch (err) {
+        const after = reviewer.workspaceTree(self.gpa, workspace, self.dir.root, self.deps.check_runner.gitConfinement(), &self.abort) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Aborted => return .aborted,
             else => return .{ .review = .unjudgeable },
@@ -1563,6 +1563,7 @@ pub const Run = struct {
             .base = self.base,
             .approved = approved,
             .scratch_dir = self.dir.root,
+            .confinement = self.deps.check_runner.gitConfinement(),
             .patch_path = try self.dir.path(&patch_buf, .merge_patch),
             .conflicts_path = try self.dir.path(&conflicts_buf, .merge_conflicts),
         }) catch |err| switch (err) {

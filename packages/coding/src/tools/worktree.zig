@@ -4,6 +4,29 @@ const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const ToolContext = @import("context.zig").ToolContext;
 const util_json = @import("metacodes-base").util.json;
+const controller_git = @import("metacodes-base").util.controller_git;
+const filesystem = @import("../sandbox/filesystem.zig");
+const git_confinement = @import("../sandbox/git_confinement.zig");
+const sandbox_exec = @import("metacodes-guard").sandbox.exec;
+
+const FILTERS_NOTE = "This repository's Git attributes send some files through a filter. Filters do not run while the sandbox is on, so those files may hold a pointer or their stored form. If it uses Git LFS, run `git lfs pull` in the worktree.";
+
+fn hasCheckoutFilters(ctx: *const ToolContext, worktree: []const u8) bool {
+    const a = ctx.allocator;
+    const committed = runGit(ctx, worktree, &.{}, &.{ "grep", "--cached", "-l", "-e", "filter=", "--", ":(top,glob)**/.gitattributes" }) catch return false;
+    defer a.free(committed.stdout);
+    defer a.free(committed.stderr);
+    if (committed.exit_code == 0) return true;
+    const git_dir = sandbox_exec.repositoryGitDir(a, worktree) orelse return false;
+    defer a.free(git_dir);
+    const path = std.fs.path.join(a, &.{ git_dir, "info", "attributes" }) catch return false;
+    defer a.free(path);
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch return false;
+    defer pfs.close(fd);
+    const text = common.readAllFromFdCapped(fd, a, 1 << 20) catch return false;
+    defer a.free(text);
+    return std.mem.indexOf(u8, text, "filter=") != null;
+}
 
 pub const WorktreeEntry = struct {
     worktree_path: []u8,
@@ -53,33 +76,26 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     defer a.free(cwd);
     const wt_dir = try std.fmt.allocPrint(a, "{s}/.metacodes/worktrees", .{cwd});
     defer a.free(wt_dir);
-    try mkdirP(wt_dir);
+    if (!filesystem.enabled(ctx)) try mkdirP(wt_dir);
     const wt_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ wt_dir, name });
     defer a.free(wt_path);
 
-    // git worktree add <wt_path> [-b <name>] <base>
-    const wt_z = try a.dupeZ(u8, wt_path);
-    defer a.free(wt_z);
-    const name_z = try a.dupeZ(u8, name);
-    defer a.free(name_z);
-    const base_z = try a.dupeZ(u8, base);
-    defer a.free(base_z);
-    const argv_args = [_]?[*:0]const u8{
-        "/usr/bin/env",
-        "git",
-        "worktree",
-        "add",
-        "-b",
-        name_z.ptr,
-        wt_z.ptr,
-        base_z.ptr,
-        null,
-    };
-    const out = common.spawnCaptureWithStderrTimed(argv_args[0..], a, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd) catch |err| {
+    const out = addWorktree(ctx, cwd, name, wt_path, base) catch |err| {
         var reply: std.Io.Writer.Allocating = .init(a);
         defer reply.deinit();
         try reply.writer.writeAll("{\"error\":\"git_failed\",\"message\":");
         try util_json.writeJsonString(&reply.writer, @errorName(err));
+        if (err == error.SandboxUnavailable and !@import("metacodes-guard").sandbox.exec.hostSupported()) {
+            try reply.writer.writeAll(",\"note\":");
+            try util_json.writeJsonString(&reply.writer, @import("metacodes-guard").sandbox.exec.refusalReason());
+        } else if (err == error.GitFailed and filesystem.enabled(ctx)) {
+            var why_arena = std.heap.ArenaAllocator.init(a);
+            defer why_arena.deinit();
+            if (try controller_git.whyNone(why_arena.allocator(), cwd)) |why| {
+                try reply.writer.writeAll(",\"note\":");
+                try util_json.writeJsonString(&reply.writer, why);
+            }
+        }
         try reply.writer.writeByte('}');
         return reply.toOwnedSlice();
     };
@@ -90,6 +106,10 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         defer reply.deinit();
         try reply.writer.print("{{\"error\":\"git_worktree_add_failed\",\"exit_code\":{d},\"stderr\":", .{out.exit_code});
         try util_json.writeJsonString(&reply.writer, out.stderr);
+        if (filesystem.enabled(ctx)) if (git_confinement.refusalNote(a, cwd, out.stderr)) |note| {
+            try reply.writer.writeAll(",\"note\":");
+            try util_json.writeJsonString(&reply.writer, note);
+        };
         try reply.writer.writeByte('}');
         return reply.toOwnedSlice();
     }
@@ -103,7 +123,12 @@ pub fn enterExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     try util_json.writeJsonString(&reply.writer, entered);
     try reply.writer.writeAll(",\"branch\":");
     try util_json.writeJsonString(&reply.writer, name);
-    try reply.writer.writeAll(",\"entered\":true,\"created\":true}");
+    try reply.writer.writeAll(",\"entered\":true,\"created\":true");
+    if (filesystem.enabled(ctx) and hasCheckoutFilters(ctx, entered)) {
+        try reply.writer.writeAll(",\"note\":");
+        try util_json.writeJsonString(&reply.writer, FILTERS_NOTE);
+    }
+    try reply.writer.writeByte('}');
     return reply.toOwnedSlice();
 }
 
@@ -135,19 +160,11 @@ pub fn exitExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
     var removed = false;
     if (std.mem.eql(u8, action, "remove")) {
-        const wt_z = try a.dupeZ(u8, entry.worktree_path);
-        defer a.free(wt_z);
-        var argv_list = std.ArrayList(?[*:0]const u8).empty;
-        defer argv_list.deinit(a);
-        try argv_list.append(a, "/usr/bin/env");
-        try argv_list.append(a, "git");
-        try argv_list.append(a, "worktree");
-        try argv_list.append(a, "remove");
-        if (discard) try argv_list.append(a, "--force");
-        try argv_list.append(a, wt_z.ptr);
-        try argv_list.append(a, null);
-
-        const out = common.spawnCaptureWithStderrTimed(argv_list.items, a, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, entry.original_cwd) catch null;
+        const git_args: []const []const u8 = if (discard)
+            &.{ "worktree", "remove", "--force", entry.worktree_path }
+        else
+            &.{ "worktree", "remove", entry.worktree_path };
+        const out = runGit(ctx, entry.original_cwd, &.{std.fs.path.dirname(entry.worktree_path) orelse entry.worktree_path}, git_args) catch null;
         if (out) |o| {
             defer a.free(o.stdout);
             defer a.free(o.stderr);
@@ -163,6 +180,35 @@ pub fn exitExecute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     try util_json.writeJsonString(&reply.writer, entry.original_cwd);
     try reply.writer.writeByte('}');
     return reply.toOwnedSlice();
+}
+
+fn addWorktree(ctx: *const ToolContext, cwd: []const u8, name: []const u8, path: []const u8, base: []const u8) !common.SpawnOut {
+    if (!filesystem.enabled(ctx)) return runGit(ctx, cwd, &.{}, &.{ "worktree", "add", "-b", name, path, base });
+    const added = try runGit(ctx, cwd, &.{}, &.{ "worktree", "add", "--no-checkout", "-b", name, path, base });
+    if (added.exit_code != 0) return added;
+    ctx.allocator.free(added.stdout);
+    ctx.allocator.free(added.stderr);
+    const filled = runGit(ctx, path, &.{}, &.{ "read-tree", "-u", "--reset", "HEAD" });
+    if (filled) |out| {
+        if (out.exit_code == 0) return out;
+    } else |_| {}
+    for ([_][]const []const u8{ &.{ "worktree", "remove", "--force", path }, &.{ "branch", "-D", name } }) |args| {
+        const undone = runGit(ctx, cwd, &.{}, args) catch continue;
+        ctx.allocator.free(undone.stdout);
+        ctx.allocator.free(undone.stderr);
+    }
+    return filled;
+}
+
+fn runGit(ctx: *const ToolContext, cwd: []const u8, writable: []const []const u8, args: []const []const u8) !common.SpawnOut {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_state.deinit();
+    const argv = try controller_git.argv(arena_state.allocator(), cwd, args, try filesystem.repositoryPrograms(ctx), ctx.abort);
+    var confined = try filesystem.wrapGit(ctx, cwd, writable, argv);
+    defer if (confined) |*command| command.deinit();
+    var out = try common.spawnCaptureWithStderrTimed(if (confined) |command| command.argv else argv, ctx.allocator, ctx.abort, 30_000, ctx.spawn_tick_fn, common.MAX_SPAWN_CAPTURE_BYTES, cwd);
+    if (confined) |command| out.exit_code = command.wrapped.childExitCode(out.exit_code);
+    return out;
 }
 
 // ============================================================================

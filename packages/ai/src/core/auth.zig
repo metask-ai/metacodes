@@ -28,6 +28,7 @@ const no_redirects = @import("../api/http_status.zig").no_redirects;
 const http_connection = @import("../api/http_connection.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const util_json = @import("metacodes-base").util.json;
+const log = @import("metacodes-base").util.log;
 
 pub const METASK_API_KEY_ENV = "METASK_API_KEY";
 pub const RUNTIME_API_KEY_FD_ENV = "METACODES_API_KEY_FD";
@@ -40,6 +41,17 @@ pub const OAUTH_SCOPE_ENV = "METACODE_OAUTH_SCOPE";
 /// `/.well-known/oauth-authorization-server` names these endpoints, and the
 /// gateway its tokens are for is on the same host.
 pub const METASK_SITE_URL = "https://www.metask-ai.com";
+
+pub fn overrideFromEnv(name: []const u8) ?[]const u8 {
+    return switch (platform_paths.envInterned(name)) {
+        .unset => null,
+        .value => |value| value,
+        .table_full => |last| kept: {
+            log.warn("auth", "{s} has taken more values than this process keeps; using the last value kept", .{name});
+            break :kept last orelse "";
+        },
+    };
+}
 pub const METASK_OAUTH_TOKEN_URL = METASK_SITE_URL ++ "/api/oauth/token";
 pub const METASK_OAUTH_AUTHORIZE_URL = METASK_SITE_URL ++ "/oauth/authorize";
 /// The public client registered for metacodes there, used by the browser and

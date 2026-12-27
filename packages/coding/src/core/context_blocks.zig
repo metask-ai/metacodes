@@ -9,6 +9,7 @@
 //! the CLI's channel A context so the model reads both the same way.
 
 const std = @import("std");
+const message = @import("metacodes-kernel").message;
 
 pub const Block = struct {
     /// Where the fact comes from, shown as the block heading.
@@ -76,14 +77,17 @@ pub fn validate(blocks: []const Block, limits: Limits) ?Diagnostic {
             total += block.label.len + block.text.len;
             if (total > limits.max_total_bytes) break :blk .total_too_large;
             if (!std.unicode.utf8ValidateSlice(block.text)) break :blk .invalid_utf8;
-            if (std.ascii.indexOfIgnoreCase(block.text, "<system-reminder") != null or
-                std.ascii.indexOfIgnoreCase(block.text, "</system-reminder") != null)
-                break :blk .reserved_text;
+            if (hasEnvelopeTag(block.text)) break :blk .reserved_text;
             break :blk null;
         };
         if (issue) |value| return .{ .index = index, .issue = value };
     }
     return null;
+}
+
+fn hasEnvelopeTag(text: []const u8) bool {
+    return std.ascii.indexOfIgnoreCase(text, "<system-reminder") != null or
+        std.ascii.indexOfIgnoreCase(text, "</system-reminder") != null;
 }
 
 const header =
@@ -98,11 +102,18 @@ const footer =
 ;
 
 const head = header ++ "\n";
+const label_lead = "# ";
 
 pub fn isRendered(text: []const u8) bool {
-    return text.len >= head.len + footer.len and
-        std.mem.startsWith(u8, text, head) and
-        std.mem.endsWith(u8, text, footer);
+    if (text.len < head.len + footer.len or !std.mem.startsWith(u8, text, head) or !std.mem.endsWith(u8, text, footer)) return false;
+    const body = std.mem.cutPrefix(u8, text[head.len .. text.len - footer.len], label_lead) orelse return false;
+    const label, const facts = std.mem.cutScalar(u8, body, '\n') orelse return false;
+    return validLabel(label, .{}) and std.mem.endsWith(u8, facts, "\n") and !hasEnvelopeTag(facts);
+}
+
+pub fn leadsRun(m: message.Message, block_index: usize) bool {
+    return block_index == 0 and m.blocks.len > 1 and m.role == .user and m.origin == .participant and
+        m.blocks[0] == .text and isRendered(m.blocks[0].text);
 }
 
 pub fn isRenderedPrefix(text: []const u8) bool {
@@ -118,7 +129,7 @@ pub fn render(allocator: std.mem.Allocator, blocks: []const Block) !?[]u8 {
     try out.appendSlice(allocator, header);
     try out.append(allocator, '\n');
     for (blocks) |block| {
-        try out.appendSlice(allocator, "# ");
+        try out.appendSlice(allocator, label_lead);
         try out.appendSlice(allocator, block.label);
         try out.append(allocator, '\n');
         try out.appendSlice(allocator, block.text);
@@ -165,11 +176,40 @@ test "isRendered takes only the whole envelope render writes, not the tags anywh
         text[0 .. text.len - 1],
         text[1..],
         header ++ "\n</system-reminder>",
+        head ++ footer,
+        head ++ "no label\n" ++ footer,
+        head ++ "# \nx\n" ++ footer,
+        head ++ "# not, a label\nx\n" ++ footer,
+        head ++ "# page" ++ footer,
+        head ++ "# page\nx" ++ footer,
+        head ++ "# page\nx\n" ++ footer ++ "\n" ++ head ++ "# page\nx\n" ++ footer,
     };
     for (typed) |value| try testing.expect(!isRendered(value));
     try testing.expect(!isRenderedPrefix(""));
     try testing.expect(!isRenderedPrefix("<system-reminder> is a tag I saw"));
     try testing.expect(!isRenderedPrefix("fix the bug"));
+}
+
+test "leadsRun takes the rendered block in front of a user record, not the same text typed as input" {
+    const context = (try render(testing.allocator, &.{.{ .label = "currentDate", .text = "Today's date is 2026/12/24." }})).?;
+    defer testing.allocator.free(context);
+    const typed = "what day is it?";
+    const Case = struct { blocks: []const message.Block, role: message.Role = .user, origin: message.Message.Origin = .participant, index: usize = 0, leads: bool };
+    for ([_]Case{
+        .{ .blocks = &.{ .{ .text = context }, .{ .text = typed } }, .leads = true },
+        .{ .blocks = &.{ .{ .text = context }, .{ .text = context } }, .leads = true },
+        .{ .blocks = &.{ .{ .text = context }, .{ .text = context } }, .index = 1, .leads = false },
+        .{ .blocks = &.{.{ .text = context }}, .leads = false },
+        .{ .blocks = &.{ .{ .text = typed }, .{ .text = context } }, .index = 1, .leads = false },
+        .{ .blocks = &.{ .{ .text = typed }, .{ .text = typed } }, .leads = false },
+        .{ .blocks = &.{ .{ .text = context }, .{ .text = typed } }, .role = .assistant, .leads = false },
+        .{ .blocks = &.{ .{ .text = context }, .{ .text = typed } }, .origin = .host, .leads = false },
+    }, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const blocks = try testing.allocator.dupe(message.Block, case.blocks);
+        defer testing.allocator.free(blocks);
+        try testing.expectEqual(case.leads, leadsRun(.{ .role = case.role, .origin = case.origin, .blocks = blocks }, case.index));
+    }
 }
 
 test "validate names the first broken rule" {

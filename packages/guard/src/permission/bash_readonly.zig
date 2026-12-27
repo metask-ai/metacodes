@@ -94,11 +94,16 @@ pub fn isReadonlyInput(args_json: []const u8) bool {
 /// Whether `command` (already unescaped) only reads when run by `dialect`.
 pub fn isReadonly(dialect: Dialect, command: []const u8) bool {
     if (command.len == 0 or command.len > MAX_COMMAND_BYTES) return false;
+    if (hasLineContinuation(command)) return false;
     return switch (dialect) {
         .posix_sh => posixIsReadonly(command),
         .powershell => powershell_readonly.isReadonly(command),
         .cmd => false,
     };
+}
+
+fn hasLineContinuation(command: []const u8) bool {
+    return std.mem.indexOf(u8, command, "\\\n") != null or std.mem.indexOf(u8, command, "\\\r\n") != null;
 }
 
 fn posixIsReadonly(command: []const u8) bool {
@@ -1400,7 +1405,14 @@ test "reads that stay prompt-free: roster commands, pipes, /dev/null and fd dups
     try testing.expect(readonly("ls *.zig ~/src"));
     try testing.expect(readonly("command -v rg"));
     try testing.expect(readonly("ls\ncat f\n"));
-    try testing.expect(readonly("ls -la \\\n  src"));
+}
+
+test "a command with a line continuation is not read-only" {
+    try testing.expect(!readonly("ls -la \\\n  src"));
+    try testing.expect(!readonly("ls -la \\\r\n  src"));
+    try testing.expect(!readonly("echo \"$\\\n(id)\""));
+    try testing.expect(!isReadonly(.powershell, "Get-ChildItem \\\n src"));
+    try testing.expect(readonly("ls -la src"));
 }
 
 test "compound commands: every simple command must be read-only" {

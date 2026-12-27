@@ -23,7 +23,8 @@ lean_kernel.auto_download is false; when that download fails the update
 still succeeds and warns how to repair it. Otherwise nothing is downloaded.
 --check reports and changes nothing: exit 0 when there is nothing to do,
 3 when there is. --json prints the result as one JSON document.
-A release update prints the new version and how to run it, and the
-installer's output only when it fails.
+A release update prints the new version and how to run it, the installer's
+warnings and the line naming what it recovered from an earlier install, and
+the rest of the installer's output only when it fails.
 --verbose shows the downloads, the installer's doctor report and the TinyKG repin.
 --- stderr

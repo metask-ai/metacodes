@@ -2,3 +2,4 @@ exit: 0
 requests: 2
 --- stderr
 [31m[ERROR client req=<ID>][0m HTTP 529 unknown: body={"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+model request attempt 1/10 failed after <SECONDS>s: ServiceUnavailable; retrying in <SECONDS>s

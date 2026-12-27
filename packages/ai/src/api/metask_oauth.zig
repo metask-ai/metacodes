@@ -48,13 +48,20 @@ pub const Error = error{
     TimedOut,
 };
 
+const SITE_URL_ENV = "METASK_SITE_URL";
+const GATEWAY_URL_ENV = "METASK_GATEWAY_URL";
+
 pub fn siteUrl() []const u8 {
-    if (std.c.getenv("METASK_SITE_URL")) |raw| return std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    if (auth.overrideFromEnv(SITE_URL_ENV)) |raw| return std.mem.trimEnd(u8, raw, "/");
     return DEFAULT_SITE_URL;
 }
 
+pub fn gatewayOverride() ?[]const u8 {
+    return auth.overrideFromEnv(GATEWAY_URL_ENV);
+}
+
 pub fn modelGateway(stored: ?[]const u8) Error!?[]const u8 {
-    const selected = if (std.c.getenv("METASK_GATEWAY_URL")) |raw| std.mem.span(raw) else stored orelse return null;
+    const selected = gatewayOverride() orelse stored orelse return null;
     const origin = std.mem.trimEnd(u8, selected, "/");
     if (!isGatewayOrigin(origin)) return error.InvalidUrl;
     return origin;
@@ -894,4 +901,23 @@ test "the device poll wait ends early on abort" {
     try std.testing.expectError(error.Aborted, waitPollInterval(5, &signal));
     try std.testing.expect(util_time.nowMs() - started < 1000);
     try waitPollInterval(0, null);
+}
+
+test "siteUrl and the gateway override follow values set while the process runs, read as UTF-8" {
+    const paths = @import("platform").paths;
+    defer paths.setEnvUtf8(SITE_URL_ENV, null) catch {};
+    defer paths.setEnvUtf8(GATEWAY_URL_ENV, null) catch {};
+    try paths.setEnvUtf8(SITE_URL_ENV, null);
+    try paths.setEnvUtf8(GATEWAY_URL_ENV, null);
+    try std.testing.expectEqualStrings(DEFAULT_SITE_URL, siteUrl());
+    try std.testing.expect(gatewayOverride() == null);
+    try paths.setEnvUtf8(SITE_URL_ENV, "http://127.0.0.1:41001/");
+    try paths.setEnvUtf8(GATEWAY_URL_ENV, "http://127.0.0.1:41002");
+    const site = siteUrl();
+    try std.testing.expectEqualStrings("http://127.0.0.1:41001", site);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41002", gatewayOverride().?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:41002", (try modelGateway("https://stored.example")).?);
+    try paths.setEnvUtf8(SITE_URL_ENV, "http://127.0.0.1:41003/站点");
+    try std.testing.expectEqualStrings("http://127.0.0.1:41003/站点", siteUrl());
+    try std.testing.expectEqualStrings("http://127.0.0.1:41001", site);
 }

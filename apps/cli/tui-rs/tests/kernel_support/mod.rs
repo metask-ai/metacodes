@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod session_files;
+
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::io::BufReader;
@@ -19,8 +21,12 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::KernelSink;
+use metacodes_tui::kernel::Reply;
+use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::real::RealConfig;
 use serde_json::Value;
 use serde_json::json;
@@ -847,4 +853,79 @@ pub fn macro_constraints() -> serde_json::Value {
         "project_rules": true,
         "policy": { "stall_gate": null },
     })
+}
+
+pub const LOOPBACK_ORIGIN_PREFIX: &str = "http://127.0.0.1:";
+
+pub fn closed_loopback_origin() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+    let port = listener.local_addr().expect("loopback address").port();
+    drop(listener);
+    format!("{LOOPBACK_ORIGIN_PREFIX}{port}")
+}
+
+pub struct SiteEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl SiteEnv {
+    pub fn loopback(site: &str, gateway: &str, openrouter: &str) -> Self {
+        let wanted = [
+            ("METASK_SITE_URL", site),
+            ("METASK_GATEWAY_URL", gateway),
+            ("METACODES_OPENROUTER_URL", openrouter),
+        ];
+        for (name, value) in wanted {
+            assert!(
+                value.starts_with(LOOPBACK_ORIGIN_PREFIX),
+                "{name} must name 127.0.0.1 in a test, not {value}"
+            );
+        }
+        let mut saved = Vec::new();
+        for (name, value) in wanted {
+            saved.push((name, std::env::var_os(name)));
+            unsafe { std::env::set_var(name, value) };
+        }
+        SiteEnv { saved }
+    }
+}
+
+impl Drop for SiteEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+    }
+}
+
+pub fn assert_kernel_sites_are_loopback(kernel: &mut impl Kernel) {
+    if skip_below_kernel_version((0, 23, 1), "the Metask site and gateway in auth status") {
+        return;
+    }
+    let reply = kernel
+        .call(&Call::Json(Slot::AuthStatus, String::new()))
+        .expect("auth status");
+    let Reply::Json(json) = reply else {
+        panic!("auth status reply")
+    };
+    let status: Value = serde_json::from_str(&json).expect("auth status json");
+    let loopback = |what: &str, value: &Value| {
+        let address = value
+            .as_str()
+            .unwrap_or_else(|| panic!("the kernel reports no {what}: {json}"));
+        assert!(
+            address.starts_with(LOOPBACK_ORIGIN_PREFIX),
+            "the kernel would reach {address} for the {what}; this test must stay on 127.0.0.1"
+        );
+    };
+    loopback("Metask site", &status["metask"]["site"]);
+    loopback("Metask gateway", &status["metask"]["gateway_override"]);
+    let openrouter = status["providers"]
+        .as_array()
+        .and_then(|providers| providers.iter().find(|p| p["id"] == "openrouter"))
+        .unwrap_or_else(|| panic!("the kernel lists no OpenRouter provider: {json}"));
+    loopback("OpenRouter origin", &openrouter["key_grant"]["origin"]);
 }

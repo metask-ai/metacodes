@@ -356,6 +356,7 @@ pub const KgClient = struct {
     /// One host start per client per window: a service that cannot come up
     /// must not cost a start attempt on every KG call.
     pub const AUTOSTART_RETRY_MS: i64 = 30_000;
+    pub const RECONNECT_PROBE_TIMEOUT_MS: u64 = 2_000;
 
     fn tryAutostart(self: *KgClient, reason: StartReason) bool {
         const hook = self.autostart orelse return false;
@@ -365,6 +366,60 @@ pub const KgClient = struct {
         const started = hook.start(hook.ctx, reason);
         log.info("kg", "local TinyKG service autostart: {s}", .{if (started) "up" else "not started"});
         return started;
+    }
+
+    pub fn loopbackAccepting(port: u16) bool {
+        switch (net.loopbackListenState(port)) {
+            .listening => return true,
+            .not_listening => return false,
+            .unknown => {},
+        }
+        const sock = net.connectLoopback(port) catch return false;
+        net.closeSocket(sock);
+        return true;
+    }
+
+    pub fn reconnectIfListening(self: *KgClient, abort: ?*const AbortSignal) bool {
+        if (self.ready) return true;
+        if (abort) |signal| if (signal.isAborted()) return false;
+        switch (self.degraded_kind orelse return false) {
+            .unconfigured => self.reloadDaemonConfig(),
+            .daemon_unreachable => {},
+            else => return false,
+        }
+        const port = switch (self.transport) {
+            .daemon => |*daemon| daemon.loopbackPort() orelse return false,
+            else => return false,
+        };
+        const now = time.nowMs();
+        if (now <= 0 or !probeDue(now, self.last_probe_ms, self.probe_backoff_ms)) return false;
+        if (!loopbackAccepting(port)) return false;
+        const hook = self.autostart;
+        self.autostart = null;
+        defer self.autostart = hook;
+        const prev_abort = self.abort;
+        self.abort = abort;
+        defer self.abort = prev_abort;
+        const prev_timeout = self.transport.daemon.timeout_ms;
+        self.transport.daemon.timeout_ms = @min(prev_timeout, RECONNECT_PROBE_TIMEOUT_MS);
+        defer if (self.transport == .daemon) {
+            self.transport.daemon.timeout_ms = prev_timeout;
+        };
+        if (self.degraded_reason) |old| {
+            self.allocator.free(old);
+            self.degraded_reason = null;
+        }
+        self.degraded_kind = null;
+        self.ensureReady();
+        if (!self.ready) {
+            self.last_probe_ms = now;
+            self.probe_backoff_ms = nextBackoff(self.probe_backoff_ms);
+            return false;
+        }
+        self.last_probe_ms = 0;
+        self.probe_backoff_ms = 0;
+        log.info("kg", "the TinyKG service on port {d} is listening now: this session uses it from this run on (earlier runs are not backfilled)", .{port});
+        return true;
     }
 
     /// A connection the service never accepted: nothing is listening.
@@ -435,7 +490,9 @@ pub const KgClient = struct {
     pub fn init(allocator: std.mem.Allocator, opts: ResolveOptions) !KgClient {
         const injected_cli = opts.exclusive_cli or opts.config_bin != null or opts.config_store != null or
             opts.env_bin != null or opts.env_store != null;
-        const env_cli = if (envGet("METACODES_KG_TRANSPORT")) |mode|
+        const transport_env = try platform_paths.envUtf8(allocator, "METACODES_KG_TRANSPORT");
+        defer if (transport_env) |mode| allocator.free(mode);
+        const env_cli = if (transport_env) |mode|
             std.mem.eql(u8, mode, "cli-exclusive")
         else
             false;
@@ -523,6 +580,7 @@ pub const KgClient = struct {
                 .unconfigured_kind = self.unconfigured_kind,
                 // A clone's first probe may find the service not started yet.
                 .autostart = self.autostart,
+                .autostart_last_ms = self.autostart_last_ms,
             };
         }
         // issue #30:此前这里只判 `.daemon`,于是 `.unconfigured` 客户端落到下面的
@@ -634,7 +692,9 @@ pub const KgClient = struct {
     /// project_rule_bundle 等处都强制 isAbsolute,这里补齐同一条纪律。
     /// 注:末尾的默认值由 `opts.state_root` 拼出,state_root 本身为相对时同样拒绝。
     fn resolveStorePath(allocator: std.mem.Allocator, opts: ResolveOptions) ![]u8 {
-        if (opts.env_store orelse envGet("METACODES_KG_STORE")) |v| {
+        const store_env = try envUnlessGiven(allocator, opts.env_store, "METACODES_KG_STORE");
+        defer if (store_env) |v| allocator.free(v);
+        if (opts.env_store orelse store_env) |v| {
             if (v.len > 0) return absoluteStorePath(allocator, v, opts.state_root);
         }
         if (opts.config_store) |v| {
@@ -688,7 +748,9 @@ pub const KgClient = struct {
 
     /// Pure: stats candidate paths only; never creates a Store, never contacts a daemon (#30 lesson).
     pub fn resolveTinykgBinary(allocator: std.mem.Allocator, opts: ResolveOptions) !?ResolvedBinary {
-        if (opts.env_bin orelse envGet("METACODES_KG_BIN")) |v| {
+        const bin_env = try envUnlessGiven(allocator, opts.env_bin, "METACODES_KG_BIN");
+        defer if (bin_env) |v| allocator.free(v);
+        if (opts.env_bin orelse bin_env) |v| {
             if (v.len > 0 and isExecutable(v)) return .{ .path = try allocator.dupe(u8, v), .source = .env };
             if (v.len > 0) return null; // 显式指定但不可用 → 不静默回落,degraded 明示
         }
@@ -710,7 +772,9 @@ pub const KgClient = struct {
     /// the CLI. An explicit but unusable METACODES_KGD_BIN is terminal and
     /// never falls through to a staged daemon.
     pub fn resolveTinykgdBinary(allocator: std.mem.Allocator, opts: ResolveOptions) !?ResolvedBinary {
-        if (opts.env_daemon_bin orelse envGet("METACODES_KGD_BIN")) |v| {
+        const daemon_bin_env = try envUnlessGiven(allocator, opts.env_daemon_bin, "METACODES_KGD_BIN");
+        defer if (daemon_bin_env) |v| allocator.free(v);
+        if (opts.env_daemon_bin orelse daemon_bin_env) |v| {
             if (v.len > 0 and isExecutable(v)) return .{ .path = try allocator.dupe(u8, v), .source = .env };
             if (v.len > 0) return null;
         }
@@ -772,9 +836,9 @@ pub const KgClient = struct {
         return null;
     }
 
-    fn envGet(name: [:0]const u8) ?[]const u8 {
-        const v = std.c.getenv(name.ptr) orelse return null;
-        return std.mem.span(v);
+    fn envUnlessGiven(allocator: std.mem.Allocator, given: ?[]const u8, name: []const u8) !?[:0]u8 {
+        if (given != null) return null;
+        return platform_paths.envUtf8(allocator, name);
     }
 
     pub const DaemonFile = struct {
@@ -805,10 +869,21 @@ pub const KgClient = struct {
         io: std.Io,
         opts: ResolveOptions,
     ) !DaemonInit {
-        const explicit_url = opts.daemon_url orelse envGet("METACODES_KG_URL");
-        const explicit_key = opts.daemon_api_key orelse envGet("METACODES_KG_API_KEY");
-        const explicit_build = opts.daemon_expected_build_id orelse envGet("METACODES_KG_EXPECTED_BUILD_ID");
-        const explicit_schema = opts.daemon_expected_schema_digest orelse envGet("METACODES_KG_EXPECTED_SCHEMA_DIGEST") orelse "";
+        const url_env = try envUnlessGiven(allocator, opts.daemon_url, "METACODES_KG_URL");
+        defer if (url_env) |v| allocator.free(v);
+        const key_env = try envUnlessGiven(allocator, opts.daemon_api_key, "METACODES_KG_API_KEY");
+        defer if (key_env) |v| {
+            std.crypto.secureZero(u8, v);
+            allocator.free(v);
+        };
+        const build_env = try envUnlessGiven(allocator, opts.daemon_expected_build_id, "METACODES_KG_EXPECTED_BUILD_ID");
+        defer if (build_env) |v| allocator.free(v);
+        const schema_env = try envUnlessGiven(allocator, opts.daemon_expected_schema_digest, "METACODES_KG_EXPECTED_SCHEMA_DIGEST");
+        defer if (schema_env) |v| allocator.free(v);
+        const explicit_url: ?[]const u8 = opts.daemon_url orelse url_env;
+        const explicit_key: ?[]const u8 = opts.daemon_api_key orelse key_env;
+        const explicit_build: ?[]const u8 = opts.daemon_expected_build_id orelse build_env;
+        const explicit_schema: []const u8 = opts.daemon_expected_schema_digest orelse schema_env orelse "";
         if (explicit_url != null or explicit_key != null or explicit_build != null or explicit_schema.len != 0) {
             return .{ .transport = transport_mod.WebTransport.init(allocator, .{
                 .io = io,

@@ -3618,6 +3618,34 @@ test "spawnService: the service writes to the log, has no terminal, outlives the
     try std.testing.expectEqual(SpawnStep.exec, (takeLastSpawnFailure() orelse return error.TestExpectedSpawnFailure).step);
 }
 
+test "a file handed to a child as its output is written each time, also when the same one is handed on again" {
+    if (!procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/output.log", .{dir}, 0);
+    defer a.free(path);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600);
+    try std.testing.expect(fd >= 0);
+    defer pfs.close(fd);
+    const as_output: []const ?[*:0]const u8 = if (is_windows) &.{ "cmd.exe", "/c", "echo standard output", null } else &.{ "/bin/sh", "-c", "echo standard output", null };
+    const as_errors: []const ?[*:0]const u8 = if (is_windows) &.{ "cmd.exe", "/c", "echo standard error 1>&2", null } else &.{ "/bin/sh", "-c", "echo standard error 1>&2", null };
+    for (0..2) |_| {
+        const writer = try spawnToFiles(as_output, fd, fd, null);
+        while (reapNonblock(writer) == .running) psync.sleepMs(5);
+        if (is_windows) reapBlocking(writer);
+        var child = try spawnPipesWith(as_errors, .{ .inherit_env = true, .stderr_fd = fd });
+        child.closeStdin();
+        while (child.tryWait() == .running) psync.sleepMs(5);
+        child.closeStdout();
+    }
+    const written = try tmp.dir.readFileAlloc(std.testing.io, "output.log", a, .limited(4096));
+    defer a.free(written);
+    for ([_][]const u8{ "standard output", "standard error" }) |line| try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, line));
+}
+
 test "spawnService Windows allow-list does not retain caller pipe handles" {
     if (!is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
 
@@ -3778,4 +3806,69 @@ test "spawnToFiles: 子进程 stdin 是 /dev/null,不继承父进程的 fd 0(读
     var st: c_int = 0;
     _ = std.c.waitpid(helper, &st, 0);
     try std.testing.expectEqualStrings("stdin-is-devnull\n", got);
+}
+
+pub fn ntStatusCrashCode(os_tag: std.Target.Os.Tag, exit_code: i32) ?u32 {
+    if (os_tag != .windows) return null;
+    const raw: u32 = @bitCast(exit_code);
+    const ntstatus_severity_and_reserved_n_mask: u32 = 0xD0000000;
+    const ntstatus_error_severity_with_reserved_n_clear: u32 = 0xC0000000;
+    if (raw & ntstatus_severity_and_reserved_n_mask == ntstatus_error_severity_with_reserved_n_clear) return raw;
+    return null;
+}
+
+const windows_crash_field_prefix = ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0x";
+const windows_crash_field_suffix = "; shell crash, not command exit.\"";
+pub const WINDOWS_CRASH_FIELD_BYTES: usize = windows_crash_field_prefix.len + 8 + windows_crash_field_suffix.len;
+
+pub fn writeWindowsCrashField(writer: *std.Io.Writer, os_tag: std.Target.Os.Tag, exit_code: i32) !void {
+    const raw = ntStatusCrashCode(os_tag, exit_code) orelse return;
+    try writer.print(
+        windows_crash_field_prefix ++ "{X:0>8}" ++ windows_crash_field_suffix,
+        .{raw},
+    );
+}
+
+test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows" {
+    try std.testing.expectEqual(@as(?u32, 0xC0000005), ntStatusCrashCode(.windows, -1073741819));
+    try std.testing.expectEqual(@as(?u32, 0xC0000000), ntStatusCrashCode(.windows, -1073741824));
+    try std.testing.expectEqual(@as(?u32, 0xC0000409), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xC0000409))));
+    try std.testing.expectEqual(@as(?u32, 0xC000013A), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xC000013A))));
+    try std.testing.expectEqual(@as(?u32, 0xE06D7363), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xE06D7363))));
+    try std.testing.expectEqual(@as(?u32, 0xE0434352), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xE0434352))));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -2));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -196608));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xD0000005))));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 255));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 256));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 259));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 0));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 127));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, std.math.maxInt(i32)));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.linux, -1073741819));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.macos, -1073741819));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.linux, -1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.macos, -196608));
+    try std.testing.expectEqual(@as(usize, 94), WINDOWS_CRASH_FIELD_BYTES);
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeWindowsCrashField(&aw.writer, .windows, -1073741819);
+    try std.testing.expectEqualStrings(
+        ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit.\"",
+        aw.written(),
+    );
+    try std.testing.expectEqual(WINDOWS_CRASH_FIELD_BYTES, aw.written().len);
+
+    aw.clearRetainingCapacity();
+    try writeWindowsCrashField(&aw.writer, .macos, -1073741819);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    try writeWindowsCrashField(&aw.writer, .windows, 1);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    try writeWindowsCrashField(&aw.writer, .windows, -1);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    try writeWindowsCrashField(&aw.writer, .windows, -196608);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
 }

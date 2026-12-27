@@ -17,6 +17,7 @@ const session_import = @import("metacodes-coding").core.session_import;
 const session_bundle = @import("metacodes-coding").core.session_bundle;
 const skill_catalog_handles = @import("skill_catalog_handles.zig");
 const host_injection_meter = @import("metacodes-coding").core.host_injection_meter;
+const context_blocks = @import("metacodes-coding").core.context_blocks;
 const message = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
@@ -1096,7 +1097,7 @@ fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block:
             try out.raw("{\"type\":\"text\",\"text\":");
             try out.string(text);
             try out.raw(",\"host_injected\":");
-            try out.boolean(host_injection_meter.isHostText(m, text));
+            try out.boolean(host_injection_meter.isHostText(m, text) or context_blocks.leadsRun(m, block_index));
         },
         .tool_use => |use| {
             try out.raw("{\"type\":\"tool_use\",\"id\":");

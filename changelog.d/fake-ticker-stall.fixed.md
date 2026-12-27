@@ -1,1 +1,0 @@
-- The fake kernel's automatic pace (`--demo`, `--fake-script`) no longer stops for good when its timer thread is paused at the moment the interface takes the pending step (#1695).

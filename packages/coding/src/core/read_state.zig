@@ -33,6 +33,101 @@ pub const Entry = struct {
     /// 本 session 是否已对该文件展示过 CodeMap/FindSymbol 提示(Read 弱提示去重频控用)。
     /// record 覆盖时保留(不因再次 Read 重置),确保同一文件一个 session 只提一次。
     hinted: bool = false,
+    seen: Seen = .whole,
+
+    fn sameContent(self: Entry, mtime_ns: i128, byte_size: u64, content_hash: u64) bool {
+        if (self.byte_size != byte_size) return false;
+        if (content_hash != 0 and self.content_hash != 0) return self.content_hash == content_hash;
+        return content_hash == self.content_hash and self.mtime_ns == mtime_ns;
+    }
+};
+
+pub const LineSpan = struct {
+    first: u64,
+    end: u64,
+};
+
+pub const Seen = union(enum) {
+    whole,
+    lines: LineSet,
+};
+
+pub const LineSet = struct {
+    pub const capacity = 8;
+
+    total: ?u64,
+    spans: [capacity]LineSpan = undefined,
+    len: u8 = 0,
+
+    pub fn items(self: *const LineSet) []const LineSpan {
+        return self.spans[0..self.len];
+    }
+
+    fn add(self: *LineSet, span: LineSpan) void {
+        if (span.end <= span.first) return;
+        var merged = span;
+        var kept: [capacity + 1]LineSpan = undefined;
+        var count: usize = 0;
+        for (self.items()) |existing| {
+            if (existing.end < merged.first or merged.end < existing.first) {
+                kept[count] = existing;
+                count += 1;
+            } else {
+                merged = .{ .first = @min(existing.first, merged.first), .end = @max(existing.end, merged.end) };
+            }
+        }
+        kept[count] = merged;
+        count += 1;
+        std.mem.sort(LineSpan, kept[0..count], {}, struct {
+            fn lt(_: void, a: LineSpan, b: LineSpan) bool {
+                return a.first < b.first;
+            }
+        }.lt);
+        if (count > capacity) {
+            var smallest: usize = 0;
+            for (kept[0..count], 0..) |candidate, i| {
+                if (candidate.end - candidate.first < kept[smallest].end - kept[smallest].first) smallest = i;
+            }
+            std.mem.copyForwards(LineSpan, kept[smallest .. count - 1], kept[smallest + 1 .. count]);
+            count -= 1;
+        }
+        @memcpy(self.spans[0..count], kept[0..count]);
+        self.len = @intCast(count);
+    }
+
+    fn coversAll(self: *const LineSet) bool {
+        const total = self.total orelse return false;
+        if (total == 0) return true;
+        return self.len == 1 and self.spans[0].first <= 1 and self.spans[0].end > total;
+    }
+
+    pub fn firstUnread(self: *const LineSet) u64 {
+        if (self.len == 0 or self.spans[0].first > 1) return 1;
+        return self.spans[0].end;
+    }
+
+    pub fn writeUnread(self: *const LineSet, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var next: u64 = 1;
+        var listed: usize = 0;
+        for (self.items()) |span| {
+            if (span.first > next) {
+                try writeGap(writer, &listed, next, span.first - 1);
+            }
+            next = @max(next, span.end);
+        }
+        if (self.total) |total| {
+            if (next <= total) try writeGap(writer, &listed, next, total);
+        } else {
+            if (listed > 0) try writer.writeAll(", ");
+            try writer.print("lines {d} and after", .{next});
+        }
+    }
+
+    fn writeGap(writer: *std.Io.Writer, listed: *usize, first: u64, last: u64) std.Io.Writer.Error!void {
+        if (listed.* > 0) try writer.writeAll(", ");
+        if (first == last) try writer.print("line {d}", .{first}) else try writer.print("lines {d}-{d}", .{ first, last });
+        listed.* += 1;
+    }
 };
 
 pub const ReadState = struct {
@@ -89,6 +184,49 @@ pub const ReadState = struct {
         };
     }
 
+    pub fn recordLines(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, span: LineSpan, total: ?u64) !void {
+        self.lock();
+        defer self.unlock();
+        const previous = self.map.get(path);
+        var set: LineSet = .{ .total = total };
+        if (previous) |prev| if (prev.sameContent(mtime_ns, byte_size, content_hash)) switch (prev.seen) {
+            .whole => return self.put(path, mtime_ns, byte_size, content_hash, .whole),
+            .lines => |lines| {
+                set = lines;
+                if (total != null) set.total = total;
+            },
+        };
+        set.add(span);
+        try self.put(path, mtime_ns, byte_size, content_hash, if (set.coversAll()) .whole else .{ .lines = set });
+    }
+
+    pub fn recordEdited(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void {
+        self.lock();
+        defer self.unlock();
+        const partly = if (self.map.get(path)) |prev| prev.seen == .lines else false;
+        try self.put(path, mtime_ns, byte_size, content_hash, if (partly) .{ .lines = .{ .total = null } } else .whole);
+    }
+
+    fn put(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, seen: Seen) !void {
+        const gop = try self.map.getOrPut(path);
+        const prev_hinted = if (gop.found_existing) gop.value_ptr.hinted else false;
+        if (!gop.found_existing) {
+            const owned = self.allocator.dupe(u8, path) catch |err| {
+                self.map.removeByPtr(gop.key_ptr);
+                return err;
+            };
+            gop.key_ptr.* = owned;
+        }
+        gop.value_ptr.* = .{
+            .mtime_ns = mtime_ns,
+            .byte_size = byte_size,
+            .read_at_ns = util_time.nowNs(),
+            .content_hash = content_hash,
+            .hinted = prev_hinted,
+            .seen = seen,
+        };
+    }
+
     /// 标记该文件本 session 已展示过提示。文件必须已 record(Read 成功后才提示)。
     /// 未找到条目时静默忽略(理论不会发生:提示总在 record 之后)。线程安全。
     pub fn markHinted(self: *ReadState, path: []const u8) void {
@@ -124,12 +262,10 @@ pub const ReadState = struct {
 
 /// 计算文件内容的 Wyhash(staleness 双判用)。读失败返回 0。
 pub fn hashFileContent(path: []const u8) u64 {
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    if (path.len >= pbuf.len) return 0;
-    @memcpy(pbuf[0..path.len], path);
-    pbuf[path.len] = 0;
-    const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return 0;
+    const fd = switch (pfs.openForReading(path) catch return 0) {
+        .file => |fd| fd,
+        .special => return 0,
+    };
     defer _ = pfs.close(fd);
     var h = std.hash.Wyhash.init(0);
     var buf: [16 * 1024]u8 = undefined;
@@ -221,4 +357,42 @@ test "hinted 标记:markHinted/wasHinted + record 覆盖时保留" {
     try std.testing.expect(rs.wasHinted("/x/foo.zig"));
     // 未读过的文件 → false
     try std.testing.expect(!rs.wasHinted("/x/never.zig"));
+}
+
+test "recordLines joins Reads of one content and becomes whole once they cover every line" {
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+    try rs.recordLines("/w/f.txt", 10, 100, 7, .{ .first = 2001, .end = 3001 }, 3000);
+    try rs.recordLines("/w/f.txt", 10, 100, 7, .{ .first = 1, .end = 1001 }, 3000);
+    const partial = rs.get("/w/f.txt").?.seen.lines;
+    try std.testing.expectEqual(@as(u64, 1001), partial.firstUnread());
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try partial.writeUnread(&w);
+    try std.testing.expectEqualStrings("lines 1001-2000", w.buffered());
+    try rs.recordLines("/w/f.txt", 10, 100, 7, .{ .first = 900, .end = 2100 }, 3000);
+    try std.testing.expect(rs.get("/w/f.txt").?.seen == .whole);
+
+    try rs.recordLines("/w/f.txt", 11, 120, 8, .{ .first = 1, .end = 5 }, 3000);
+    try std.testing.expect(rs.get("/w/f.txt").?.seen == .lines);
+    try rs.recordEdited("/w/f.txt", 12, 130, 9);
+    const edited = rs.get("/w/f.txt").?.seen.lines;
+    try std.testing.expectEqual(@as(u8, 0), edited.len);
+    try rs.recordHashed("/w/f.txt", 13, 130, 10);
+    try std.testing.expect(rs.get("/w/f.txt").?.seen == .whole);
+    try rs.recordLines("/w/f.txt", 13, 130, 10, .{ .first = 1, .end = 5 }, 3000);
+    try std.testing.expect(rs.get("/w/f.txt").?.seen == .whole);
+    try rs.recordEdited("/w/g.txt", 1, 1, 1);
+    try std.testing.expect(rs.get("/w/g.txt").?.seen == .whole);
+}
+
+test "a line set that runs out of room forgets its smallest span, so it never claims a line it did not see" {
+    var set: LineSet = .{ .total = 100 };
+    var first: u64 = 1;
+    while (first < 40) : (first += 4) set.add(.{ .first = first, .end = first + 2 });
+    try std.testing.expectEqual(@as(u8, LineSet.capacity), set.len);
+    for (set.items()) |span| try std.testing.expectEqual(@as(u64, 2), span.end - span.first);
+    set.add(.{ .first = 50, .end = 60 });
+    try std.testing.expectEqual(@as(u8, LineSet.capacity), set.len);
+    try std.testing.expectEqual(@as(u64, 50), set.items()[set.len - 1].first);
 }

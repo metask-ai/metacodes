@@ -2,3 +2,4 @@ exit: 0
 requests: 2
 --- stderr
 [31m[ERROR agent req=<ID>][0m stream returned error RequestFailed at turn 1
+model request attempt 1/4 failed after <SECONDS>s: RequestFailed; retrying in <SECONDS>s

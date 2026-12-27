@@ -2,8 +2,10 @@
 """Loopback stand-in for the Anthropic Messages API, for the daemon e2e scripts.
 
 Every POST is answered with one `end_turn` stream whose text is DAEMON_OK. A
-request body containing SLOWGEN is held for 2 s first, so a script can
-interrupt a run while it is generating. Requests are served concurrently (one
+request whose newest user text block contains SLOWGEN is held until the client
+disconnects, so a script can interrupt a run while it is generating; after
+60 s it is answered with HTTP 400 instead, so a lost interrupt never looks
+like a finished run. Requests are served concurrently (one
 daemon may drive several sessions at once). Listens on 127.0.0.1 only, on a
 port the kernel picks, and writes the base URL to <url-file> once listening.
 
@@ -19,6 +21,8 @@ from __future__ import annotations
 import http.server
 import json
 import re
+import select
+import socket
 import sys
 import time
 from pathlib import Path
@@ -48,6 +52,8 @@ ASK_INPUT = {
 }
 
 WRITE_MARKER = re.compile(r"CAPS_WRITE:(\S+)")
+SLOWGEN_HOLD_S = 60.0
+SLOWGEN_EXPIRED = b'{"type":"error","error":{"type":"invalid_request_error","message":"SLOWGEN hold expired"}}'
 
 
 def tool_use_sse(name: str, tool_input: dict) -> bytes:
@@ -82,6 +88,22 @@ def newest_user_text(body: bytes) -> str:
     return " ".join(block.get("text", "") for block in content if block.get("type") == "text")
 
 
+def newest_user_block(body: bytes) -> str:
+    try:
+        messages = json.loads(body).get("messages") or []
+    except ValueError:
+        return ""
+    if not messages or messages[-1].get("role") != "user":
+        return ""
+    content = messages[-1].get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list) or any(block.get("type") == "tool_result" for block in content):
+        return ""
+    texts = [block.get("text", "") for block in content if block.get("type") == "text"]
+    return texts[-1] if texts else ""
+
+
 def answer(body: bytes) -> bytes:
     text = newest_user_text(body)
     if "CAPS_ASK" in text:
@@ -95,14 +117,35 @@ def answer(body: bytes) -> bytes:
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - stdlib callback name
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if b"SLOWGEN" in body:
-            time.sleep(2.0)
+        if "SLOWGEN" in newest_user_block(body):
+            self.hold_until_disconnect()
+            return
         stream = answer(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(stream)))
         self.end_headers()
         self.wfile.write(stream)
+
+    def hold_until_disconnect(self) -> None:
+        deadline = time.monotonic() + SLOWGEN_HOLD_S
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([self.connection], [], [], 0.1)
+            if not readable:
+                continue
+            try:
+                if not self.connection.recv(1, socket.MSG_PEEK):
+                    self.close_connection = True
+                    return
+            except OSError:
+                self.close_connection = True
+                return
+            time.sleep(0.1)
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(SLOWGEN_EXPIRED)))
+        self.end_headers()
+        self.wfile.write(SLOWGEN_EXPIRED)
 
     def log_message(self, _format: str, *args: object) -> None:
         del args

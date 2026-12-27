@@ -136,6 +136,11 @@ fn card_of(state: &UiState, viewer: &Viewer) -> Card {
         Remote::Gone => {
             return Card::new(Dot::Quiet, text::DELETED_TITLE).dim(text::DELETED);
         }
+        Remote::Unavailable(why) => {
+            return Card::new(Dot::Quiet, text::UNAVAILABLE_TITLE)
+                .warn(why)
+                .dim(text::CHECK_AGAIN);
+        }
         Remote::HandingOver(to) if viewer.came() == Came::HandedOver => {
             return Card::new(Dot::Quiet, text::handing_over(to));
         }
@@ -219,7 +224,7 @@ fn held_card(state: &UiState, viewer: &Viewer, holder: &Holder) -> Card {
     card = match viewer.takeover() {
         Takeover::Failed(Fail::Refused(refusal)) => card.warn(text::refused(app, *refusal)),
         Takeover::Failed(Fail::NoResponse) => card.warn(text::no_response(app, holder)),
-        Takeover::Failed(Fail::Other(why)) => card.warn(crate::app::sessions::shown(why)),
+        Takeover::Failed(Fail::Other(why)) => card.warn(crate::app::load_failure::in_words(why)),
         _ => match viewer.came() {
             Came::Opened => card.dim(text::takeover_note(app)),
             Came::HandedOver => card.dim(text::continued_note(state.share.draft().is_some())),
@@ -254,7 +259,7 @@ fn key_lines(keys: &[(&'static str, &'static str)], cols: usize) -> Vec<Line<'st
     rows
 }
 
-fn wrapped(value: &str, width: usize) -> Vec<String> {
+pub(super) fn wrapped(value: &str, width: usize) -> Vec<String> {
     let mut rest = value.trim();
     let mut out = Vec::new();
     while !rest.is_empty() {
@@ -287,7 +292,11 @@ fn draw(
         if viewer.read_failed() {
             out.push(body_line(theme::warn(), text::READ_FAILED, room));
         } else if let Some(note) = viewer.note() {
-            out.push(body_line(theme::dim(), note, room));
+            out.extend(
+                wrapped(note, room)
+                    .iter()
+                    .map(|line| body_line(theme::dim(), line, room)),
+            );
         }
     }
     out.push(Line::styled(
@@ -388,7 +397,7 @@ pub fn notice_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         .filter(|viewer| viewer.read_failed() && !state.share.shows_card())
         .map(|_| text::READ_FAILED);
     let note = if state.share.opening() {
-        Some(text::OPENING)
+        state.share.notice.as_deref().or(Some(text::OPENING))
     } else {
         state
             .share

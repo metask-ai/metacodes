@@ -173,6 +173,39 @@ pub const StalledNameLookup = struct {
     }
 };
 
+pub const InheritingChild = struct {
+    const win = std.os.windows;
+    extern "kernel32" fn TerminateProcess(process: win.HANDLE, exit_code: win.UINT) callconv(.winapi) win.BOOL;
+    extern "kernel32" fn WaitForSingleObject(handle: win.HANDLE, milliseconds: win.DWORD) callconv(.winapi) win.DWORD;
+
+    process: win.HANDLE,
+    thread: win.HANDLE,
+
+    pub fn start() !InheritingChild {
+        if (builtin.os.tag != .windows) return error.SkipZigTest;
+        var startup = std.mem.zeroes(win.STARTUPINFOW);
+        startup.cb = @sizeOf(win.STARTUPINFOW);
+        var cmdline = std.unicode.utf8ToUtf16LeStringLiteral("ping.exe -n 120 127.0.0.1").*;
+        var started: win.PROCESS.INFORMATION = undefined;
+        if (win.kernel32.CreateProcessW(null, &cmdline, null, null, @enumFromInt(1), .{ .create_no_window = true }, null, null, &startup, &started) == .FALSE) return error.ChildNotStarted;
+        return .{ .process = started.hProcess, .thread = started.hThread };
+    }
+
+    pub fn isRunning(self: *const InheritingChild) bool {
+        if (builtin.os.tag != .windows) return false;
+        const wait_timeout = 258;
+        return WaitForSingleObject(self.process, 0) == wait_timeout;
+    }
+
+    pub fn stop(self: *const InheritingChild) void {
+        if (builtin.os.tag != .windows) return;
+        _ = TerminateProcess(self.process, 0);
+        _ = WaitForSingleObject(self.process, 5000);
+        win.CloseHandle(self.process);
+        win.CloseHandle(self.thread);
+    }
+};
+
 /// Windows:测试自己的控制台——没有窗口,也没有别的进程在读它的输入——`begin` 到 `end` 之间是本进程的
 /// 标准输入。`send` 写进去的键盘记录走真实的 `terminal.readInput` / `waitReadable`,和 conhost 排进
 /// 队列的人的按键一样,却不经过 ConPTY 管道那一层的时序:同批、分两次、只剩抬键,测试想造哪种就是哪种。

@@ -5,8 +5,9 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isUint8Array } = require('node:util/types');
 
-const ABI_REVISION = 38;
+const ABI_REVISION = 39;
 const AUTO_TITLE_DEFAULT = 0;
 const AUTO_TITLE_ON = 1;
 const AUTO_TITLE_OFF = 2;
@@ -43,8 +44,16 @@ function permissionModeCode(name) {
   const snake = name.replaceAll('-', '_');
   return Object.hasOwn(PERMISSION_MODES, snake) ? PERMISSION_MODES[snake] : null;
 }
+const LOG_LEVELS = { from_environment: 0, debug: 1, info: 2, warn: 3, error: 4 };
+const LOG_STDERR = { allowed: 0, suppressed: 1 };
+const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
+const RESTORE_OPTIONS = [
+  'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
+  'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
+  'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
+];
 const CAPABILITY_SUPPORTED = 1;
 const CAPABILITY_UNSUPPORTED = 2;
 const MAX_MODEL_CAPABILITIES = 256;
@@ -54,6 +63,9 @@ const STOP_REASONS = {
   9: 'budget', 10: 'backgrounded',
 };
 const STOP_ABORTED = 3;
+const ABORT_USER_REQUEST = 1;
+const ABORT_TIMEOUT = 2;
+const CHECKPOINT_OUTCOMES = { 0: 'none', 2: 'budget_exhausted', 3: 'resource_limit' };
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
@@ -66,10 +78,17 @@ const API_KEY_ENV = {
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
   bedrock: ['AWS_BEARER_TOKEN_BEDROCK'],
 };
+const RUN_INPUT_TEXT = 1;
+const RUN_INPUT_MULTIMODAL = 3;
+const RUN_INPUT_CONTINUE_HISTORY = 5;
 const HOST_OK = 0;
 const HOST_FAILED = 1;
 const UI_ANSWERED = 0;
 const UI_UNAVAILABLE = 1;
+const UI_CANCELLED = 3;
+const UI_UNRENDERABLE = 4;
+const TOOL_NOT_STARTED = 'the Run was aborted before this tool started';
+const TOOL_OUTCOME_UNKNOWN = 'the Run was aborted while this tool was running; its outcome is unknown and its effects may have happened';
 
 const { nativePaths } = require('./location');
 
@@ -156,6 +175,31 @@ function copyCapabilities(entries) {
   });
 }
 
+function runtimeSettings(settings, runtimeSessionsDir) {
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
+  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr, ...rest } = settings;
+  const [unknown] = Object.keys(rest);
+  if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
+  if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
+  const strings = { stateDir, sessionsDir, logModules, logFile };
+  for (const [name, value] of Object.entries(strings)) {
+    if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  }
+  for (const [name, value, codes] of [['logLevel', logLevel, LOG_LEVELS], ['logStderr', logStderr, LOG_STDERR]]) {
+    if (value !== undefined && !Object.hasOwn(codes, value)) throw new Error(`${name} must be one of ${Object.keys(codes).join(', ')}`);
+  }
+  if (!Object.values(strings).some(Boolean) && logLevel === undefined && logStderr === undefined) return null;
+  const resolved = (value) => (value ? path.resolve(value) : '');
+  return {
+    stateDir: resolved(stateDir),
+    sessionsDir: resolved(sessionsDir),
+    logModules: logModules ?? '',
+    logFile: resolved(logFile),
+    logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
+    logStderrCode: logStderr === undefined ? 0 : LOG_STDERR[logStderr],
+  };
+}
+
 function webSearchBackend(value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError('webSearch must be an object');
@@ -171,6 +215,39 @@ function webSearchBackend(value) {
     backend[field] = text;
   }
   return backend;
+}
+
+function inputParts(input) {
+  return Array.from(input, (part) => {
+    const { kind, text, mediaType, data } = part ?? {};
+    if (kind === 'text' && typeof text === 'string') return { kindCode: 1, text, mediaType: '', data: '' };
+    if (kind === 'image' && typeof mediaType === 'string' && typeof data === 'string') return { kindCode: 2, text: '', mediaType, data };
+    throw new TypeError("an input part is { kind: 'text', text } or { kind: 'image', mediaType, data }");
+  });
+}
+
+function copyContextBlocks(blocks) {
+  if (!Array.isArray(blocks)) throw new TypeError('contextBlocks must be an array');
+  return Array.from(blocks, (block) => {
+    const { label, text } = block ?? {};
+    if (typeof label !== 'string' || typeof text !== 'string') throw new TypeError('a context block needs a label and a text');
+    return { label, text };
+  });
+}
+
+function copyPromptProfile(profile) {
+  if (!Array.isArray(profile)) throw new TypeError('promptProfile must be an array');
+  return Array.from(profile, (section) => {
+    if (section === null || typeof section !== 'object') throw new TypeError('a promptProfile entry must be an object');
+    const { op, id, order = 0, text = '', interpolate = false, ...rest } = section;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`a promptProfile entry has no field ${unknown}`);
+    if (typeof op !== 'string' || !Object.hasOwn(PROMPT_OPS, op)) throw new TypeError(`promptProfile op must be one of ${Object.keys(PROMPT_OPS).join(', ')}`);
+    if (typeof id !== 'string' || typeof text !== 'string') throw new TypeError('promptProfile id and text must be strings');
+    if (!Number.isSafeInteger(order)) throw new TypeError('promptProfile order must be a safe integer');
+    if (typeof interpolate !== 'boolean') throw new TypeError('promptProfile interpolate must be a boolean');
+    return { opCode: PROMPT_OPS[op], id, order, text, interpolate: interpolate ? 1 : 0 };
+  });
 }
 
 function toJson(value, what) {
@@ -199,7 +276,41 @@ function once(handle, fallbackStatus) {
   };
 }
 
-/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId }, jobId null unless a background sub-agent made the call. */
+function busyError() {
+  return Object.assign(new Error('a Run is active on this session'), { code: 'BUSY' });
+}
+
+function wasAborted(run) {
+  return run !== null && run.abortRequested;
+}
+
+function waitingCall(calls, answer, status, text) {
+  const controller = new AbortController();
+  const call = { answer: () => answer(status, text), end: () => controller.abort() };
+  calls.add(call);
+  return {
+    signal: controller.signal,
+    finish: (...result) => {
+      calls.delete(call);
+      answer(...result);
+    },
+  };
+}
+
+function takeCalls(calls) {
+  const taken = [...calls];
+  calls.clear();
+  return taken;
+}
+
+class ToolError extends Error {
+  constructor(message, options) {
+    super(message, options);
+    this.name = 'ToolError';
+  }
+}
+
+/** Define a tool implemented in JavaScript. `handler(args, context)` may be async; context is { sessionId, runId, jobId, signal }, jobId null unless a background sub-agent made the call, and signal, aborted when the call stops waiting for an answer. */
 function tool({ name, description, inputSchema, handler }) {
   if (!name || typeof handler !== 'function') throw new TypeError('tool needs a name and a handler');
   return {
@@ -211,9 +322,10 @@ function tool({ name, description, inputSchema, handler }) {
 }
 
 class UiRequest {
-  constructor(kind, data) {
+  constructor(kind, data, signal) {
     this.kind = kind;
     this.data = data;
+    this.signal = signal;
   }
 
   get reason() {
@@ -300,14 +412,11 @@ class AgentCoreError extends Error {
 
 class Runtime {
   /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, sessionsDir?: string}} [options]
+   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, settings?: object, sessionsDir?: string}} [options]
    */
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, sessionsDir } = {}) {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
-    if (sessionsDir !== undefined && typeof sessionsDir !== 'string') {
-      throw new TypeError('sessionsDir must be a string');
-    }
-    const resolvedSessionsDir = sessionsDir ? path.resolve(sessionsDir) : '';
+    const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -322,34 +431,49 @@ class Runtime {
     }));
     this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
       this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
-    }, preview, resolvedSessionsDir);
+    }, preview, processSettings);
   }
 
   _dispatchTool(handle, index, args, context) {
-    const finish = once(handle, HOST_FAILED);
+    const answer = once(handle, HOST_FAILED);
+    const session = this._sessionOf(context);
+    if (!session) return answer(HOST_FAILED, 'session closing');
+    const run = context.jobId === null && session._active && session._active.runId === context.runId ? session._active : null;
+    if (wasAborted(run)) return answer(HOST_FAILED, TOOL_NOT_STARTED);
+    const { signal, finish } = waitingCall(run ? run.waiting : session._waiting, answer, HOST_FAILED, TOOL_OUTCOME_UNKNOWN);
     const hostTool = this.hostTools[index];
     let started;
     try {
-      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, context));
+      started = Promise.resolve(hostTool.handler(args ? JSON.parse(args) : {}, { ...context, signal }));
     } catch (error) {
       started = Promise.reject(error);
     }
     started
-      .then((value) => (typeof value === 'string' ? value : toJson(value, `${hostTool.name} result`)))
+      .then((value) => (typeof value === 'string' || wasAborted(run) ? value : toJson(value, `${hostTool.name} result`)))
       .then(
         (text) => finish(HOST_OK, text),
-        (error) => finish(HOST_FAILED, errorText(error)),
+        (error) => finish(HOST_FAILED, error instanceof ToolError && typeof error.message === 'string' ? error.message : errorText(error)),
       )
       // Last resort: the call is answered whatever went wrong above; once()
       // ignores a second answer.
       .catch(() => finish(HOST_FAILED, 'Error'));
   }
 
+  _sessionOf({ sessionId }) {
+    for (const session of this.sessions) if (session._sessionId === sessionId) return session;
+    return null;
+  }
+
   /** Create a Session; see README.md for the options. */
   session(model, options = {}) {
-    const session = new Session(this, model, options);
-    this.sessions.add(session);
-    return session;
+    return new Session(this, model, options);
+  }
+
+  restoreSession({ checkpoint, ...options } = {}) {
+    if (!isUint8Array(checkpoint) || checkpoint.length === 0) throw new TypeError('checkpoint must be a non-empty Uint8Array');
+    const unknown = Object.keys(options).find((name) => options[name] !== undefined && !RESTORE_OPTIONS.includes(name));
+    if (unknown !== undefined) throw new TypeError(`restoreSession has no option ${unknown}`);
+    return new Session(this, undefined, options, new Uint8Array(checkpoint));
   }
 
   close() {
@@ -369,6 +493,10 @@ class Runtime {
 
   listSessions(request) {
     return JSON.parse(this._native.runtimeTranscriptListSessions(this._handle, toJson(request, 'listSessions request')));
+  }
+
+  readMessages(request) {
+    return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
   }
 
   resolveSessionId(request) {
@@ -405,7 +533,7 @@ class Runtime {
 }
 
 class Session {
-  constructor(runtime, model, options = {}) {
+  constructor(runtime, model, options = {}, checkpoint = null) {
     const {
       provider = 'anthropic',
       apiKey,
@@ -413,8 +541,9 @@ class Session {
       workspace = '.',
       workspaceHome = '',
       newSessionId = '',
+      savedSessionId,
       initialGoalJson = '',
-      persistTranscript = false,
+      persistTranscript = savedSessionId !== undefined,
       autoTitle = undefined,
       syncGate = false,
       diagnosticEvents = false,
@@ -429,14 +558,21 @@ class Session {
       ask = [],
       deny = [],
       modelCapabilities = [],
+      promptProfile,
       webSearch,
       onEvent,
       onUiRequest,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
     const backend = webSearchBackend(webSearch);
+    const profile = promptProfile == null ? null : copyPromptProfile(promptProfile);
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
+    }
+    if (savedSessionId !== undefined) {
+      if (typeof savedSessionId !== 'string' || savedSessionId === '') throw new TypeError('savedSessionId must be a non-empty string');
+      if (newSessionId) throw new TypeError('savedSessionId and newSessionId cannot be used together');
+      if (!persistTranscript) throw new TypeError('savedSessionId needs persistTranscript');
     }
     if (autoTitle !== undefined && autoTitle !== null && typeof autoTitle !== 'boolean') {
       throw new TypeError('autoTitle must be a boolean');
@@ -483,11 +619,13 @@ class Session {
     this._native = runtime._native;
     this._onEvent = onEvent;
     this._onUiRequest = onUiRequest;
-    this._nextRunId = 1;
+    this._nextRunId = 1n;
     this._nextInputId = 1;
     this._active = null;
+    this._waiting = new Set();
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
+    const output = { restoreReport: null };
     this._handle = this._native.sessionCreate(
       runtime._handle,
       {
@@ -500,6 +638,7 @@ class Session {
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
+        savedSessionId,
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
         autoTitleCode,
@@ -507,30 +646,41 @@ class Session {
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
+        checkpoint,
         tools: selected,
         allow,
         ask,
         deny,
         modelCapabilities: capabilities,
+        promptProfile: profile,
       },
       (kind, a, b) => this._dispatch(kind, a, b),
+      output,
     );
-    if (backend) {
-      try {
+    try {
+      this.restoreReport = output.restoreReport === null ? null : JSON.parse(output.restoreReport);
+      if (checkpoint) {
+        const restored = this._native.sessionDescribe(this._handle);
+        this.model = JSON.parse(restored).model;
+        this._nextRunId = BigInt(/"last_run_id":\s*(\d+)/.exec(restored)[1]) + 1n;
+      }
+      if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
+      if (backend) {
         this._native.sessionSetRoute(this._handle, JSON.stringify({
           provider_kind_code: PROVIDERS[provider],
           protocol_kind_code: protocol,
           base_url: baseUrl,
           api_key: key,
-          model,
+          model: this.model,
           web_search: backend,
         }));
-      } catch (error) {
-        this._native.sessionDestroy(this._handle);
-        this._handle = null;
-        throw error;
       }
+    } catch (error) {
+      this._native.sessionDestroy(this._handle);
+      this._handle = null;
+      throw error;
     }
+    runtime.sessions.add(this);
   }
 
   _dispatch(kind, a, b) {
@@ -604,28 +754,31 @@ class Session {
   }
 
   _uiRequest(handle, json) {
-    const finish = once(handle, UI_UNAVAILABLE);
-    if (!this._onUiRequest) return finish(UI_UNAVAILABLE, '');
+    const answer = once(handle, UI_UNAVAILABLE);
+    const run = this._active;
+    if (wasAborted(run)) return answer(UI_CANCELLED, '');
+    if (!this._onUiRequest) return answer(UI_UNAVAILABLE, '');
+    const { signal, finish } = waitingCall(run ? run.waiting : this._waiting, answer, UI_CANCELLED, '');
     let request;
     try {
       const data = JSON.parse(json);
       request = 'ask_question' in data
-        ? new UiRequest('ask_question', { questions: data.ask_question })
-        : new UiRequest('permission', data.permission || data);
+        ? new UiRequest('ask_question', { questions: data.ask_question }, signal)
+        : new UiRequest('permission', data.permission || data, signal);
     } catch (error) {
       return finish(UI_UNAVAILABLE, '');
     }
     Promise.resolve()
-      .then(() => this._onUiRequest(request))
-      .then((answer) => (answer == null ? null : toJson(answer, 'onUiRequest answer')))
-      .then(
-        (text) => (text == null ? finish(UI_UNAVAILABLE, '') : finish(UI_ANSWERED, text)),
-        (error) => {
-          if (this._active && !this._active.error) this._active.error = error;
-          finish(UI_UNAVAILABLE, '');
-        },
-      )
-      .catch(() => finish(UI_UNAVAILABLE, ''));
+      .then(() => (wasAborted(run) ? null : this._onUiRequest(request)))
+      .then((response) => {
+        if (response === UI_CANCELLED || response === UI_UNRENDERABLE) return finish(response, '');
+        if (response == null || wasAborted(run)) return finish(UI_UNAVAILABLE, '');
+        return finish(UI_ANSWERED, toJson(response, 'onUiRequest answer'));
+      })
+      .catch((error) => {
+        if (run && !wasAborted(run) && !run.error) run.error = error;
+        finish(UI_UNAVAILABLE, '');
+      });
   }
 
   _done(outcome) {
@@ -637,6 +790,7 @@ class Session {
       return active.reject(new AgentCoreError('session.run_input', outcome.status, outcome.statusName, outcome.diagnostic));
     }
     active.resolve({
+      runId: active.runId,
       text: active.state.finalText,
       stopReason: STOP_REASONS[outcome.stopReasonCode] || String(outcome.stopReasonCode),
       turns: outcome.turns,
@@ -650,6 +804,10 @@ class Session {
       transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, outcome.transcriptErrorCode)
         ? TRANSCRIPT_ERRORS[outcome.transcriptErrorCode]
         : String(outcome.transcriptErrorCode),
+      checkpointOutcome: CHECKPOINT_OUTCOMES[outcome.checkpointOutcomeCode] || String(outcome.checkpointOutcomeCode),
+      compactionRecommended: outcome.compactionRecommended,
+      durableUsageBytes: outcome.durableUsageBytes,
+      requiredCheckpointBytes: outcome.requiredCheckpointBytes,
     });
   }
 
@@ -660,24 +818,34 @@ class Session {
    * send a request again after that. Each retry of an attempt that showed
    * output ends its segment `discarded`, takes back its thinking with a
    * `thinking_discarded` event and is announced by `retry_notice`.
-   * @returns {Promise<{text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
+   * @returns {Promise<{runId: bigint, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {
-    return this._runInput(prompt, 1, options).result;
+    return this._runInput(prompt, RUN_INPUT_TEXT, options).result;
   }
 
   continueHistory(options = {}) {
-    return this._runInput('', 5, options).result;
+    return this._runInput('', RUN_INPUT_CONTINUE_HISTORY, options).result;
   }
 
-  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate } = {}) {
+  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [] } = {}) {
     const refuse = (error) => ({ run: null, result: Promise.reject(error) });
+    let input;
+    let blocks;
+    try {
+      input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
+      blocks = copyContextBlocks(contextBlocks);
+    } catch (error) {
+      return refuse(error);
+    }
+    if (Array.isArray(input)) kindCode = RUN_INPUT_MULTIMODAL;
     if (this._idleCallbackError) {
       const error = this._idleCallbackError; this._idleCallbackError = null;
       return refuse(error);
     }
     if (!this._handle) return refuse(new Error('session is closed'));
     if (this._active) return refuse(new Error('a Run is already active on this session'));
+    if (this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
       return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
@@ -690,7 +858,7 @@ class Session {
     const result = new Promise((resolve, reject) => {
       const record = {
         runId: this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
-        abortRequested: false, started: false,
+        abortRequested: false, started: false, waiting: new Set(),
       };
       let json;
       let token = 0;
@@ -707,13 +875,12 @@ class Session {
       if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
       run = record;
       this._active = record;
-      const text = String(prompt);
-      queueMicrotask(() => this._startRun(record, [text, turns, budget, kindCode, json, token, requestGate ? 1 : 0]));
+      queueMicrotask(() => this._startRun(record, [input, turns, budget, kindCode, json, token, requestGate ? 1 : 0], blocks));
     });
     return { run, result };
   }
 
-  _startRun(record, args) {
+  _startRun(record, args, blocks) {
     const token = args[5];
     if (record.abortRequested || !this._handle) {
       if (token) this._constraintCallbacks.delete(token);
@@ -724,13 +891,14 @@ class Session {
       }
       this._done({
         status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, turns: 0, toolCalls: 0, inputAccepted: 0,
-        inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, diagnostic: '',
+        inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, checkpointOutcomeCode: 0,
+        compactionRecommended: false, durableUsageBytes: 0n, requiredCheckpointBytes: 0n, diagnostic: '',
       });
       return;
     }
     record.started = true;
     try {
-      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0);
+      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0, blocks);
     } catch (error) {
       if (token) this._constraintCallbacks.delete(token);
       this._active = null;
@@ -748,7 +916,7 @@ class Session {
       queue.push(event);
       if (wake) { wake(); wake = null; }
     };
-    const started = this._runInput(prompt, 1, { ...options, onEvent: push });
+    const started = this._runInput(prompt, RUN_INPUT_TEXT, { ...options, onEvent: push });
     const result = started.result.then(
       (value) => { finished = true; if (wake) wake(); return value; },
       (error) => { finished = true; failure = error; if (wake) wake(); throw error; },
@@ -756,7 +924,7 @@ class Session {
     result.catch(() => {});
     return {
       result,
-      abort: () => this._abortRun(started.run),
+      abort: (reason) => this._abortRun(started.run, reason),
       async *[Symbol.asyncIterator]() {
         while (true) {
           if (queue.length) { yield queue.shift(); continue; }
@@ -769,14 +937,30 @@ class Session {
   }
 
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
-  abort() {
-    this._abortRun(this._active);
+  abort(reason) {
+    const latest = this._nextRunId - 1n;
+    return this._abortRun(this._active ?? (latest > 0n ? { runId: latest } : null), reason);
   }
 
-  _abortRun(run) {
-    if (!run || run !== this._active || !this._handle) return;
+  _abortRun(run, reason) {
+    const code = typeof reason === 'number' ? reason : ABORT_USER_REQUEST;
+    if (code !== ABORT_USER_REQUEST && code !== ABORT_TIMEOUT) throw new RangeError('reason must be ABORT_USER_REQUEST or ABORT_TIMEOUT');
+    if (!this._handle) return 'INVALID_STATE';
+    if (!run) return 'STALE_RUN';
+    if (run !== this._active) {
+      try {
+        return this._native.sessionAbort(this._handle, run.runId, code);
+      } catch (error) {
+        return error.code;
+      }
+    }
     run.abortRequested = true;
-    if (run.started) this._native.sessionAbort(this._handle, run.runId);
+    const status = run.started ? this._native.sessionAbort(this._handle, run.runId, code) : 'OK';
+    const sentAgainOnAdmission = status === 'STALE_RUN';
+    const calls = takeCalls(run.waiting);
+    for (const call of calls) call.answer();
+    for (const call of calls) call.end();
+    return sentAgainOnAdmission ? 'OK' : status;
   }
 
   abortShell(operationId) {
@@ -823,16 +1007,12 @@ class Session {
   }
 
   appendInput(input) {
-    const value = typeof input === 'string' ? input : input.map((part) => {
-      if (part.kind === 'text') return { kindCode: 1, text: part.text, mediaType: '', data: '' };
-      if (part.kind === 'image') return { kindCode: 2, text: '', mediaType: part.mediaType, data: part.data };
-      throw new TypeError('input part kind must be text or image');
-    });
-    this._native.sessionAppendInput(this._handle, value);
+    this._native.sessionAppendInput(this._handle, typeof input === 'string' ? input : inputParts(input));
   }
 
   stopBackgroundWork() {
     this._native.sessionStopBackground(this._handle);
+    this._endWaiting();
   }
 
   abortTeamworkInterview(runId) {
@@ -847,9 +1027,24 @@ class Session {
     return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
+  exportCheckpoint() {
+    if (this._active) throw busyError();
+    return this._native.sessionExportCheckpoint(this._handle);
+  }
+
+  exportState() {
+    if (this._active) throw busyError();
+    return this._native.sessionExportState(this._handle);
+  }
+
   setModel(model) {
     this._native.sessionSetModel(this._handle, model);
     this.model = model;
+  }
+
+  setPromptProfile(profile) {
+    if (this._active) throw busyError();
+    this._native.sessionSetPromptProfile(this._handle, profile === null ? null : copyPromptProfile(profile));
   }
 
   setPermissionMode(mode) {
@@ -877,6 +1072,7 @@ class Session {
     if (!this._handle) return;
     await this._native.sessionStopBackgroundAsync(this._handle);
     this._constraintCallbacks.clear();
+    this._endWaiting();
   }
 
   async closeAsync() {
@@ -886,6 +1082,7 @@ class Session {
     this._handle = null;
     this._constraintCallbacks.clear();
     this.runtime.sessions.delete(this);
+    this._endWaiting();
   }
 
   close() {
@@ -895,16 +1092,26 @@ class Session {
     this._constraintCallbacks.clear();
     this._handle = null;
     this.runtime.sessions.delete(this);
+    this._endWaiting();
+  }
+
+  _endWaiting() {
+    for (const call of takeCalls(this._waiting)) call.end();
   }
 }
 
 module.exports = {
   ABI_REVISION,
+  ABORT_TIMEOUT,
+  ABORT_USER_REQUEST,
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,
   Runtime,
   Session,
+  ToolError,
+  UI_CANCELLED,
+  UI_UNRENDERABLE,
   UiRequest,
   candidateLibraryPaths,
   PERMISSION_MODE_NAMES,

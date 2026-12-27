@@ -91,8 +91,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const new_stripped = try stripLineNumberPrefix(new_unesc, allocator);
     defer allocator.free(new_stripped);
 
-    const fd = filesystem.open(ctx, file_path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
-        if (filesystem.enabled(ctx)) return err;
+    const fd = filesystem.openRead(ctx, file_path) catch |err| {
+        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
     };
     var read_file = filesystem.describeOpened(ctx, fd) catch |err| {
@@ -112,16 +112,26 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
 
     // 先尝试原样（unescaped）匹配；没匹配到再用 stripped 版本。
     // 这样：1) 真实文件里本来就有类似 "    5\t" 这种前缀的行不被误改；2) 模型带前缀复制过来也能工作。
+    const replace_all_str = common.extractJsonArg(args, "replace_all");
+    const replace_all = replace_all_str != null and std.mem.eql(u8, replace_all_str.?, "true");
+
     const use_stripped = std.mem.indexOf(u8, original, old_unesc) == null;
     if (use_stripped and std.mem.indexOf(u8, original, old_stripped) == null) {
         // 第三次尝试：smart-quote 归一化（文件里是弯引号 “ ” ‘ ’，模型 old_string 打了直引号）。
         // 在归一化空间里定位，再映射回 original 的真实字节范围做替换。
-        if (findSmartQuote(original, old_unesc)) |range| {
+        if (findSmartQuote(original, old_unesc)) |first| {
+            if (!replace_all and findSmartQuoteFrom(original, first.end, old_unesc) != null) return error.MultipleMatches;
             var nc = std.ArrayList(u8).empty;
             defer nc.deinit(allocator);
-            try nc.appendSlice(allocator, original[0..range.start]);
-            try nc.appendSlice(allocator, new_unesc);
-            try nc.appendSlice(allocator, original[range.end..]);
+            var cursor: usize = 0;
+            var next: ?Range = first;
+            while (next) |range| {
+                try nc.appendSlice(allocator, original[cursor..range.start]);
+                try appendKeepingQuotes(allocator, &nc, original[range.start..range.end], old_unesc, new_unesc);
+                cursor = range.end;
+                next = if (replace_all) findSmartQuoteFrom(original, range.end, old_unesc) else null;
+            }
+            try nc.appendSlice(allocator, original[cursor..]);
             return try finalizeWrite(ctx, allocator, file_path, read_file, original, nc.items);
         }
         setDetail(ctx, allocator, "{s}", .{notFoundDetail(original, old_unesc)});
@@ -129,9 +139,6 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
     const old_string = if (use_stripped) old_stripped else old_unesc;
     const new_string = if (use_stripped) new_stripped else new_unesc;
-
-    const replace_all_str = common.extractJsonArg(args, "replace_all");
-    const replace_all = replace_all_str != null and std.mem.eql(u8, replace_all_str.?, "true");
 
     if (!replace_all) {
         const first = std.mem.indexOf(u8, original, old_string).?;
@@ -174,18 +181,13 @@ fn finalizeWrite(
 ) ![]u8 {
     try @import("comment_check.zig").checkFile(ctx, file_path, old_content, content);
     try filesystem.expectSameFile(ctx, file_path, read_file);
-    const write_fd = filesystem.openForWrite(ctx, "Edit", file_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false) catch |err| {
+    const write_fd = filesystem.openForReplace(ctx, "Edit", file_path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false) catch |err| {
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
         return error.WriteError;
     };
     defer _ = pfs.close(write_fd);
 
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const written = pfs.write(write_fd, content[pos..]);
-        if (written <= 0) return error.WriteError;
-        pos += @intCast(written);
-    }
+    try filesystem.replaceContents(ctx, file_path, write_fd, content);
 
     return finalizeCommittedWrite(
         ctx,
@@ -257,7 +259,7 @@ fn executeWholeFileExact(
     }
 
     try @import("comment_check.zig").checkFile(ctx, file_path, observed, new_content);
-    replaceWholeFileFd(fd, observed, new_content) catch |err| {
+    replaceWholeFileFd(ctx, file_path, fd, observed, new_content) catch |err| {
         // A short write may already have changed the inode. Publish the
         // intended mutation so executeOne's mandatory re-observation records
         // the mismatch instead of accepting an invisible partial effect. The
@@ -290,29 +292,19 @@ fn executeWholeFileExact(
     );
 }
 
-fn writeWholeFileFd(fd: pfs.Fd, content: []const u8) error{WriteError}!void {
-    if (pfs.lseek(fd, 0, .set) != 0) return error.WriteError;
-    var pos: usize = 0;
-    while (pos < content.len) {
-        const written = pfs.write(fd, content[pos..]);
-        if (written <= 0) return error.WriteError;
-        pos += @intCast(written);
-    }
-    pfs.setSize(fd, @intCast(content.len)) catch return error.WriteError;
-}
-
 fn replaceWholeFileFd(
+    ctx: *const ToolContext,
+    file_path: []const u8,
     fd: pfs.Fd,
     original: []const u8,
     replacement: []const u8,
-) error{WriteError}!void {
-    writeWholeFileFd(fd, replacement) catch {
-        writeWholeFileFd(fd, original) catch {};
+) error{ OutOfMemory, WriteError }!void {
+    filesystem.replaceContents(ctx, file_path, fd, replacement) catch |err| {
         pfs.fsyncChecked(fd) catch {};
-        return error.WriteError;
+        return err;
     };
     pfs.fsyncChecked(fd) catch {
-        writeWholeFileFd(fd, original) catch {};
+        filesystem.replaceContents(ctx, file_path, fd, original) catch {};
         pfs.fsyncChecked(fd) catch {};
         return error.WriteError;
     };
@@ -362,7 +354,7 @@ fn finalizeCommittedWrite(
     // 写完后刷新 ReadState 的 mtime + content_hash，避免紧接着再次 Edit 报 stale
     if (ctx.read_state) |rs| {
         const st = read_state.statFd(write_fd) catch null;
-        if (st) |s| rs.recordHashed(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
+        if (st) |s| rs.recordEdited(file_path, s.mtime_ns, s.size, std.hash.Wyhash.hash(0, content)) catch {};
     }
 
     // M2:LSP baseline snapshot 移到**盘写之后**——LSP 用 in-memory old_content 分析(不读盘),故语义
@@ -530,8 +522,12 @@ const Range = struct { start: usize, end: usize };
 /// 归一化规则：左右弯双引号 “ ” (U+201C/201D) ↔ 直双引号 "；左右弯单引号 ‘ ’ (U+2018/2019) ↔ 直单引号 '。
 /// 比较在归一化字符层面进行，但返回的是 haystack 中的原始字节偏移（可直接切片替换）。
 fn findSmartQuote(haystack: []const u8, needle: []const u8) ?Range {
+    return findSmartQuoteFrom(haystack, 0, needle);
+}
+
+fn findSmartQuoteFrom(haystack: []const u8, from: usize, needle: []const u8) ?Range {
     if (needle.len == 0) return null;
-    var i: usize = 0;
+    var i: usize = from;
     while (i < haystack.len) : (i += 1) {
         if (matchAt(haystack, i, needle)) |end| return .{ .start = i, .end = end };
     }
@@ -571,6 +567,52 @@ fn nextNormChar(s: []const u8, idx: *usize) u8 {
     }
     idx.* = i + 1;
     return s[i];
+}
+
+fn normOffsets(allocator: std.mem.Allocator, s: []const u8) ![]usize {
+    var offsets = std.ArrayList(usize).empty;
+    errdefer offsets.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        try offsets.append(allocator, i);
+        _ = nextNormChar(s, &i);
+    }
+    try offsets.append(allocator, s.len);
+    return offsets.toOwnedSlice(allocator);
+}
+
+fn normCharAt(s: []const u8, at: usize) u8 {
+    var i = at;
+    return nextNormChar(s, &i);
+}
+
+fn appendKeepingQuotes(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    matched: []const u8,
+    old: []const u8,
+    new: []const u8,
+) !void {
+    const matched_at = try normOffsets(allocator, matched);
+    defer allocator.free(matched_at);
+    const old_at = try normOffsets(allocator, old);
+    defer allocator.free(old_at);
+    const new_at = try normOffsets(allocator, new);
+    defer allocator.free(new_at);
+    const old_len = old_at.len - 1;
+    const new_len = new_at.len - 1;
+    std.debug.assert(matched_at.len == old_at.len);
+
+    var prefix: usize = 0;
+    while (prefix < old_len and prefix < new_len and
+        normCharAt(old, old_at[prefix]) == normCharAt(new, new_at[prefix])) prefix += 1;
+    var suffix: usize = 0;
+    while (suffix < old_len - prefix and suffix < new_len - prefix and
+        normCharAt(old, old_at[old_len - 1 - suffix]) == normCharAt(new, new_at[new_len - 1 - suffix])) suffix += 1;
+
+    try out.appendSlice(allocator, matched[0..matched_at[prefix]]);
+    try out.appendSlice(allocator, new[new_at[prefix]..new_at[new_len - suffix]]);
+    try out.appendSlice(allocator, matched[matched_at[old_len - suffix]..]);
 }
 
 /// 按行扫描；若行首匹配 `^[ ]{0,5}\d+\t` 则去掉该前缀。返回新分配的切片。
@@ -969,6 +1011,81 @@ test "EditTool smart-quote fallback replaces curly with straight" {
     try std.testing.expect(std.mem.indexOf(u8, rbuf[0..@intCast(n)], "world") != null);
 }
 
+fn editCurlyFixture(a: std.mem.Allocator, tmp: *std.testing.TmpDir, rs: *read_state.ReadState, root: []const u8, data: []const u8) !ToolContext {
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "curly.txt", .data = data });
+    const ctx = ToolContext{ .allocator = a, .read_state = rs };
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\"}}", .{root});
+    defer a.free(read_args);
+    a.free(try @import("read.zig").execute(&ctx, read_args));
+    return ctx;
+}
+
+test "EditTool smart-quote fallback refuses several matches and keeps the file's quotes outside the change" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const original = "say(\u{201C}hello\u{201D})\nsay(\u{201C}hello\u{201D})\nother \u{201C}x\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{4f60}\u{597d}\u{201D}\u{7136}\u{540e}\n";
+
+    var ctx = try editCurlyFixture(a, &tmp, &rs, root, original);
+    const twice = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"say(\\\"hello\\\")\",\"new_string\":\"say(\\\"bye\\\")\"}}", .{root});
+    defer a.free(twice);
+    try std.testing.expectError(error.MultipleMatches, execute(&ctx, twice));
+    const unchanged = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(unchanged);
+    try std.testing.expectEqualStrings(original, unchanged);
+
+    const twice_all = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"say(\\\"hello\\\")\",\"new_string\":\"say(\\\"bye\\\")\",\"replace_all\":true}}", .{root});
+    defer a.free(twice_all);
+    a.free(try execute(&ctx, twice_all));
+    const all = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(all);
+    try std.testing.expectEqualStrings("say(\u{201C}bye\u{201D})\nsay(\u{201C}bye\u{201D})\nother \u{201C}x\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{4f60}\u{597d}\u{201D}\u{7136}\u{540e}\n", all);
+
+    ctx = try editCurlyFixture(a, &tmp, &rs, root, original);
+    const one_line = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"other \\\"x\\\" and 'y'\",\"new_string\":\"other \\\"z\\\" and 'y'\"}}", .{root});
+    defer a.free(one_line);
+    a.free(try execute(&ctx, one_line));
+    const kept = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings("say(\u{201C}hello\u{201D})\nsay(\u{201C}hello\u{201D})\nother \u{201C}z\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{4f60}\u{597d}\u{201D}\u{7136}\u{540e}\n", kept);
+
+    ctx = try editCurlyFixture(a, &tmp, &rs, root, original);
+    const chinese = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"\u{8bf4}\\\"\u{4f60}\u{597d}\\\"\",\"new_string\":\"\u{8bf4}\\\"\u{518d}\u{89c1}\\\"\"}}", .{root});
+    defer a.free(chinese);
+    a.free(try execute(&ctx, chinese));
+    const cn = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(512));
+    defer a.free(cn);
+    try std.testing.expectEqualStrings("say(\u{201C}hello\u{201D})\nsay(\u{201C}hello\u{201D})\nother \u{201C}x\u{201D} and \u{2018}y\u{2019}\n\u{4ed6}\u{8bf4}\u{201C}\u{518d}\u{89c1}\u{201D}\u{7136}\u{540e}\n", cn);
+}
+
+test "EditTool on the ASCII part of a file that is not valid UTF-8 keeps its other bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gbk = "# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 1\ncity = \xb1\xb1\xbe\xa9\n";
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = tt.normalizeSlashes(root_buf[0..try tmp.dir.realPath(io, &root_buf)]);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "curly.txt", .data = gbk });
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\"}}", .{root});
+    defer a.free(read_args);
+    a.free(try @import("read.zig").execute(&ctx, read_args));
+    const edit_args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}/curly.txt\",\"old_string\":\"value = 1\",\"new_string\":\"value = 2\"}}", .{root});
+    defer a.free(edit_args);
+    a.free(try execute(&ctx, edit_args));
+    const after = try tmp.dir.readFileAlloc(io, "curly.txt", a, .limited(256));
+    defer a.free(after);
+    try std.testing.expectEqualStrings("# \xc5\xe4\xd6\xc3\xce\xc4\xbc\xfe\nname = \"\xd5\xc5\xc8\xfd\"\nvalue = 2\ncity = \xb1\xb1\xbe\xa9\n", after);
+}
+
 test "Edit result reports final_newlines fact" {
     const a = std.testing.allocator;
     const ctx = ToolContext.simple(a);
@@ -984,4 +1101,21 @@ test "Edit result reports final_newlines fact" {
     const result = try execute(&ctx, try std.fmt.bufPrint(&b2, "{{\"file_path\":\"{s}\",\"old_string\":\"gen-old\",\"new_string\":\"gen-new\\n\"}}", .{path}));
     defer a.free(result);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"final_newlines\":2") != null);
+}
+
+test "Edit of a FIFO returns an error at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const fifo = try std.fs.path.joinZ(a, &.{ root, "pipe.txt" });
+    defer a.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.makeFifo(fifo.ptr, 0o600));
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
+    try std.testing.expectError(error.NotRegularFile, execute(&ctx, "{\"file_path\":\"pipe.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
 }

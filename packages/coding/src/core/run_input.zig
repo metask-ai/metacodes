@@ -27,6 +27,13 @@
 
 const std = @import("std");
 const sync = @import("platform").sync;
+const Conversation = @import("metacodes-kernel").conversation.Conversation;
+
+const RECORD_ENVELOPE_TOKENS: usize = 20;
+
+pub fn recordTokens(text: []const u8) usize {
+    return RECORD_ENVELOPE_TOKENS + Conversation.estimateTokens(text);
+}
 
 /// Per-Run limits. Defaults serve source-level hosts; AgentCore passes its
 /// published ABI limits.
@@ -59,6 +66,7 @@ pub const SubmitError = error{
     InputLimitExceeded,
     /// The durable budget cannot hold the input.
     BudgetRequired,
+    InputExceedsContextWindow,
     /// The Run's input window has closed (the Run ended).
     InputClosed,
     /// The Run is active but never adopts Host input (an isolated Run).
@@ -86,6 +94,7 @@ const Entry = struct {
     /// Owned; freed (and replaced by an empty slice) once adopted or closed.
     text: []u8,
     reserved_bytes: u64,
+    tokens: usize,
 };
 
 pub const Queue = struct {
@@ -99,6 +108,7 @@ pub const Queue = struct {
     adopted: u32 = 0,
     total_bytes: u64 = 0,
     admission: ?Admission = null,
+    token_room: ?usize = null,
 
     pub fn init(allocator: std.mem.Allocator, limits: Limits) Queue {
         return .{ .allocator = allocator, .limits = limits };
@@ -126,6 +136,31 @@ pub const Queue = struct {
         self.adopted = 0;
         self.total_bytes = 0;
         self.admission = admission;
+        self.token_room = null;
+    }
+
+    pub fn limitTokens(self: *Queue, room: usize) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.token_room = room;
+    }
+
+    pub fn tokenRoom(self: *Queue) ?usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.token_room;
+    }
+
+    pub fn waitingTokens(self: *Queue) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.waitingTokensLocked();
+    }
+
+    fn waitingTokensLocked(self: *const Queue) usize {
+        var waiting: usize = 0;
+        for (self.entries.items[self.adopted..]) |entry| waiting +|= entry.tokens;
+        return waiting;
     }
 
     /// The Run continues but will never adopt Host input: later submissions
@@ -154,6 +189,10 @@ pub const Queue = struct {
         if (self.entries.items.len >= self.limits.max_inputs) return error.InputLimitExceeded;
         const total = std.math.add(u64, self.total_bytes, text.len) catch return error.InputLimitExceeded;
         if (total > self.limits.max_total_bytes) return error.InputLimitExceeded;
+        const tokens = recordTokens(text);
+        if (self.token_room) |room| {
+            if (self.waitingTokensLocked() +| tokens >= room) return error.InputExceedsContextWindow;
+        }
 
         const owned = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(owned);
@@ -163,7 +202,7 @@ pub const Queue = struct {
         else
             0;
         // Infallible from here: capacity was reserved above.
-        self.entries.appendAssumeCapacity(.{ .input_id = input_id, .text = owned, .reserved_bytes = reserved });
+        self.entries.appendAssumeCapacity(.{ .input_id = input_id, .text = owned, .reserved_bytes = reserved, .tokens = tokens });
         self.total_bytes = total;
         return @intCast(self.entries.items.len);
     }
@@ -372,4 +411,28 @@ test "run input: submissions from many threads get distinct sequences" {
         hit[sequence] = true;
     };
     try std.testing.expectEqual(Reconciliation{ .accepted = 64, .adopted = 0 }, q.close());
+}
+
+test "run input: an input that does not fit the token room, alone or with the inputs waiting before it, is refused and changes nothing" {
+    var q = Queue.init(std.testing.allocator, .{});
+    defer q.deinit();
+    q.open(9, null);
+    q.limitTokens(100);
+    const big = "x" ** 400;
+    try std.testing.expectError(error.InputExceedsContextWindow, q.submit(1, big));
+    const half = "y" ** 160;
+    try std.testing.expectEqual(@as(u32, 1), try q.submit(2, half));
+    try std.testing.expectError(error.InputExceedsContextWindow, q.submit(3, half));
+    try std.testing.expectEqual(@as(usize, recordTokens(half)), q.waitingTokens());
+    try std.testing.expectEqual(@as(u32, 2), try q.submit(4, "short"));
+    const first = q.next().?;
+    q.adopt(first.sequence);
+    try std.testing.expectEqual(@as(u32, 3), try q.submit(5, half));
+    const counts = q.close();
+    try std.testing.expectEqual(@as(u32, 3), counts.accepted);
+    try std.testing.expectEqual(@as(?usize, null), blk: {
+        q.open(10, null);
+        break :blk q.tokenRoom();
+    });
+    _ = q.close();
 }

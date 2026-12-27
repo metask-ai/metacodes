@@ -27,6 +27,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import ci_scope  # noqa: E402
 
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 AGENTCORE_WORKFLOW = ROOT / ".github" / "workflows" / "agentcore-windows.yml"
 TUI_KERNEL_SCRIPT = ROOT / "scripts" / "ci_tui_kernel.sh"
 TUI_RS_SCRIPT = ROOT / "scripts" / "ci_tui_rs.sh"
@@ -259,7 +260,7 @@ jobs:
       - run: python3 scripts/ci_scope.py merged
 """
 NO_CI_REQUIREMENT_JOBS = {"release-fast-path", "scope", "runner-plan", "migration-baseline", "migration-replay",
-                          "test-ids", "full-pr-evidence"}
+                          "test-ids", "full-pr-evidence", "release-tui"}
 
 
 def edited(old: str, new: str, text: str = CI_FIXTURE) -> str:
@@ -1365,12 +1366,16 @@ class PackageScopeMainTest(unittest.TestCase):
         self.assertEqual(live["scope"], "full")
 
 
-def load_workflow():
+def yaml_load(path: Path):
     try:
         import yaml
     except ImportError:  # requirements-dev.txt
         raise unittest.SkipTest("PyYAML is not installed")
-    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def load_workflow():
+    return yaml_load(WORKFLOW)
 
 
 def step_label(step: dict) -> str:
@@ -1547,6 +1552,123 @@ class WorkflowTest(unittest.TestCase):
                                                       capture_output=True, text=True)
                                 self.assertEqual(proc.returncode, 0, proc.stderr)
                                 self.assertEqual(proc.stdout.strip(), "scripts/check_version_state.py")
+
+    def release_layout_builds(self, jobs: dict) -> list:
+        found = []
+        for job, spec in jobs.items():
+            for step in spec.get("steps", []):
+                for command in re.split(r"&&|\|\||\n", step.get("run", "")):
+                    if re.search(r"\bzig build release:(?:verify|archive|sums) ", command) and "-Drelease-layout=true" in command:
+                        found.append((job, step_label(step), command.strip()))
+        return found
+
+    def without_interface(self, jobs: dict) -> list:
+        return [build for build in self.release_layout_builds(jobs)
+                if not {"$TUI_OPTIONS", "%TUI_OPTIONS%"} & set(build[2].split())]
+
+    def test_every_release_layout_build_embeds_the_interface(self) -> None:
+        release = yaml_load(RELEASE_WORKFLOW)["jobs"]
+        for name, jobs, owners in (("ci.yml", self.jobs, {job for job, _, _ in GATE_JOBS}),
+                                   ("release.yml", release, {"build-posix", "build-windows"})):
+            with self.subTest(workflow=name):
+                self.assertEqual({job for job, _, _ in self.release_layout_builds(jobs)}, owners)
+                self.assertEqual(self.without_interface(jobs), [])
+                bare = json.loads(json.dumps(jobs).replace("$TUI_OPTIONS ", "").replace("%TUI_OPTIONS% ", ""))
+                self.assertEqual(len(self.without_interface(bare)), len(self.release_layout_builds(jobs)))
+
+    def test_a_stable_version_takes_every_release_step_with_the_interface(self) -> None:
+        for job, os_name, _ in GATE_JOBS:
+            spec = self.jobs[job]
+            for leg in spec["strategy"]["matrix"]["include"]:
+                if not leg.get("release"):
+                    continue
+                with self.subTest(job=job, leg=leg["leg"]):
+                    steps = [s for s in spec["steps"] if gate_step_selected(
+                        s, leg, os_name, FAST_PATH="false", SUITES="true", RELEASE="true")]
+                    labels = [step_label(s) for s in steps]
+                    layout = labels.index("Release layout prefix")
+                    self.assertIn("scripts/check_version_state.py --rehearse",
+                                  steps[labels.index("Version state gate and release rehearsal")]["run"])
+                    self.assertLess(labels.index("Version state gate and release rehearsal"), layout)
+                    exports = [i for i, s in enumerate(steps) if "TUI_OPTIONS=-Dtui-lib=" in s.get("run", "")]
+                    self.assertEqual(len(exports), 1)
+                    self.assertIn("-Dtui-notices=", steps[exports[0]]["run"])
+                    self.assertLess(labels.index("Create a private temporary directory for release verification"), exports[0])
+                    self.assertLess(exports[0], layout)
+                    uses = [i for i, s in enumerate(steps) if "-Drelease-layout=true" in s.get("run", "")]
+                    self.assertEqual(uses[0], layout)
+                    for i in uses:
+                        self.assertRegex(steps[i]["run"], r"[$%]TUI_OPTIONS\b")
+                    source = "Build the Rust terminal interface" if os_name == "Linux" else "Fetch the Rust terminal interface"
+                    for i in {labels.index(source), exports[0], layout}:
+                        self.assertNotIn("continue-on-error", steps[i])
+                        self.assertEqual(steps[i]["if"].removeprefix(f"runner.os == '{os_name}' && "), steps[layout]["if"])
+                    if os_name != "Linux":
+                        self.assertEqual(steps[labels.index(source)]["env"], {
+                            "GH_TOKEN": "${{ github.token }}", "TUI_JOB": f"Release interface ({os_name})",
+                            "TUI_ARTIFACT": f"release-tui-{os_name}"})
+
+    def test_the_gates_build_the_interface_the_release_ships(self) -> None:
+        release = yaml_load(RELEASE_WORKFLOW)
+        self.assertEqual(self.workflow["env"]["TUI_RUST_TOOLCHAIN"], release["env"]["TUI_RUST_TOOLCHAIN"])
+        script = "apps/cli/tui-rs/scripts/release-build.sh --staticlib "
+        shipped = {(row["rust_target"], row["cli_target"]) for row in release["jobs"]["build-posix"]["strategy"]["matrix"]["include"]}
+        windows = next(s["run"] for s in release["jobs"]["tui-windows"]["steps"] if script in s.get("run", ""))
+        shipped.add(tuple(windows.split(script)[1].split()[:2]))
+        job = self.jobs["release-tui"]
+        rows = {row["os"]: row for row in job["strategy"]["matrix"]["include"]}
+        built = {(row["rust_target"], row["cli_target"]) for row in rows.values()}
+        linux = next(s["run"] for s in self.jobs["gates-linux"]["steps"] if script in s.get("run", ""))
+        built.add(tuple(linux.split(script)[1].split()[:2]))
+        self.assertEqual(built, {("x86_64-unknown-linux-gnu", "x86_64-linux-gnu.2.31"),
+                                 ("aarch64-apple-darwin", "aarch64-macos.13.0"),
+                                 ("x86_64-pc-windows-gnu", "x86_64-windows-gnu")})
+        self.assertLessEqual(built, shipped)
+        self.assertEqual(set(rows), {"macOS", "Windows"})
+        self.assertEqual(job["name"], "Release interface (${{ matrix.os }})")
+        self.assertEqual(job["needs"], ["release-fast-path", "scope"])
+        self.assertEqual(job["if"], "${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' "
+                                    "&& needs.scope.outputs.suites != 'false' && needs.scope.outputs.release != 'false' }}")
+        self.assertIn(script + '"$RUST_TARGET" "$CLI_TARGET"', job["steps"][-2]["run"])
+        upload = job["steps"][-1]["with"]
+        self.assertEqual((upload["name"], upload["if-no-files-found"], upload["overwrite"]),
+                         ("release-tui-${{ matrix.os }}", "error", True))
+
+    @unittest.skipIf(os.name == "nt", "a shell function stands in for gh")
+    def test_a_release_leg_fails_when_its_interface_was_not_built_or_fetched(self) -> None:
+        stub = ('sleep() { :; }\n'
+                'gh() {\n'
+                '  if [ "$1" = api ]; then\n'
+                '    state=$(head -n 1 "$STATES"); sed 1d "$STATES" > "$STATES.next"; mv "$STATES.next" "$STATES"\n'
+                '    if [ "$state" = error ]; then return 1; fi\n'
+                '    printf "%s\\n" "$state"; return 0\n'
+                '  fi\n'
+                '  echo download >> "$STATES.downloads"\n'
+                '  mkdir -p "$RELEASE_WORK_DIR/tui"\n'
+                '  for file in $FILES; do echo built > "$RELEASE_WORK_DIR/tui/$file"; done\n'
+                '  [ -n "$FILES" ]\n'
+                '}\n')
+        both = "libmetacodes_tui.a metacodes-tui-NOTICES.md"
+        for job in ("gates-macos", "windows-gates"):
+            step = next(s for s in self.jobs[job]["steps"] if s.get("name") == "Fetch the Rust terminal interface")
+            for states, files, passes, downloads in (
+                    (["success"], both, True, 1),
+                    (["", "queued", "error", "in_progress", "success"], both, True, 1),
+                    (["failure"], both, False, 0), (["cancelled"], both, False, 0), (["skipped"], both, False, 0),
+                    (["in_progress", "timed_out"], both, False, 0),
+                    (["success"], "", False, 3), (["success"], "libmetacodes_tui.a", False, 1)):
+                with self.subTest(job=job, states=states, files=files), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "states").write_text("\n".join(states) + "\n", encoding="utf-8")
+                    env = dict(os.environ, STATES=str(root / "states"), FILES=files, RELEASE_WORK_DIR=str(root / "work"),
+                               GITHUB_ENV=str(root / "env"), GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1",
+                               TUI_JOB=step["env"]["TUI_JOB"], TUI_ARTIFACT=step["env"]["TUI_ARTIFACT"])
+                    proc = subprocess.run([*BASH, stub + step["run"]], env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(proc.returncode == 0, passes, proc.stdout + proc.stderr)
+                    log = root / "states.downloads"
+                    self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0, downloads)
+                    exported = (root / "env").read_text(encoding="utf-8") if (root / "env").exists() else ""
+                    self.assertEqual("TUI_OPTIONS=-Dtui-lib=" in exported, passes and job == "gates-macos")
 
     def test_document_switches_do_not_enable_product_builds(self) -> None:
         def selected(step, references, release_docs, os_name="Linux", checks=True):
@@ -2111,7 +2233,7 @@ class CacheTest(unittest.TestCase):
                         if uses.startswith("actions/cache/save@"):
                             self.assertEqual(step["if"].split(" && ")[0], "env.WARM_CACHE == 'true'")
 
-    READ_ONLY_ZIG_CACHE_LINES = {("ci.yml", "tui-kernel"): "sdk"}
+    READ_ONLY_ZIG_CACHE_LINES = {("ci.yml", "tui-kernel"): "sdk", ("ci.yml", "release-tui"): "sdk"}
 
     def test_every_zig_job_restores_exactly_what_main_saves(self) -> None:
         for name, workflow in self.workflows.items():

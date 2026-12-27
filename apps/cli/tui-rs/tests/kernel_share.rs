@@ -26,6 +26,12 @@ use common::Spawn;
 use kernel_support::Gate;
 use kernel_support::MockProvider;
 use kernel_support::Step;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::attach;
+use metacodes_tui::app::attach::Act;
+use metacodes_tui::app::attach::Answer;
+use metacodes_tui::app::attach::HandedOver;
+use metacodes_tui::app::share_text::COPY_KEPT;
 use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::GoalCall;
 use metacodes_tui::kernel::Kernel;
@@ -38,12 +44,17 @@ use metacodes_tui::kernel::share::Exit;
 use metacodes_tui::kernel::share::Job;
 use metacodes_tui::kernel::share::JobId;
 use metacodes_tui::kernel::share::JobResult;
+use metacodes_tui::kernel::share::Prepared;
+use metacodes_tui::kernel::share_steps::ExitClock;
+use metacodes_tui::term::console_log;
 use serde_json::Value;
 use serde_json::json;
 
 const PEER_ENV: &str = "METACODES_SESSION_PEER";
 const LONG: Duration = Duration::from_secs(90);
 const PEER_REPLY: Duration = Duration::from_secs(20);
+const BUSY: u64 = 3;
+const HANDING_OVER: u64 = 37;
 
 fn skipped() -> bool {
     kernel_support::skip_below_abi_revision(38)
@@ -92,6 +103,10 @@ impl World {
     }
 
     fn tui(&self, extra: &[&str]) -> Session {
+        self.tui_with(extra, &[])
+    }
+
+    fn tui_with(&self, extra: &[&str], env: &[(&str, &str)]) -> Session {
         let mut args = self.args();
         args.extend(["--no-kitty", "--permission", "bypass"].map(str::to_string));
         args.extend(extra.iter().map(|a| a.to_string()));
@@ -107,6 +122,7 @@ impl World {
             ]
             .into_iter()
             .chain(kernel_support::bundle_tools_env())
+            .chain(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
             .collect(),
         };
         let home = tempfile::tempdir().expect("home");
@@ -155,6 +171,14 @@ impl World {
         let dirs = self.session_dirs();
         assert_eq!(dirs.len(), 1, "{dirs:?}");
         dirs[0].clone()
+    }
+
+    fn session_once_saved(&self) -> PathBuf {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while self.session_dirs().len() != 1 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.only_session()
     }
 
     fn peer(&self, product: &str) -> Peer {
@@ -418,18 +442,14 @@ fn quit(s: &mut Session) {
 }
 
 fn stop_the_reply_and_quit(s: &mut Session) {
+    s.wait_for("the reply runs", |s| s.status().contains("generating"));
+    s.send(if cfg!(windows) { b"\x1b" } else { CTRL_C });
+    s.wait_for("the run ended", |s| s.status().contains("input"));
     if cfg!(windows) {
-        s.send(b"\x1b");
-        s.wait_for("the run ended", |s| s.status().contains("input"));
         return quit(s);
     }
     s.send(CTRL_C);
-    s.settle(Duration::from_millis(100));
     s.send(CTRL_C);
-    s.settle(Duration::from_millis(100));
-    if s.is_running() {
-        s.send(CTRL_C);
-    }
     assert_eq!(s.wait_exit(), 0, "{}", s.dump());
 }
 
@@ -670,7 +690,7 @@ fn a_goal_is_paused_after_another_application_continued_the_session() {
     ]);
     let mut a = world.tui(&[]);
     turn(&mut a, "first question", "first answer");
-    let session = world.only_session();
+    let session = world.session_once_saved();
     let id = id_of(&session);
     let mut peer = world.peer("metawork");
     peer.look();
@@ -708,7 +728,7 @@ fn a_goal_that_cannot_be_written_keeps_the_session_and_the_request_is_declined()
     turn(&mut a, "first question", "first answer");
     say(&mut a, "/goal set ship it");
     until(&mut a, "Goal set.");
-    let session = world.only_session();
+    let session = world.session_once_saved();
     let id = id_of(&session);
     std::fs::remove_file(session.join("goal.json")).expect("remove");
     std::fs::create_dir(session.join("goal.json")).expect("block the file");
@@ -727,6 +747,62 @@ fn a_goal_that_cannot_be_written_keeps_the_session_and_the_request_is_declined()
 }
 
 #[test]
+fn a_session_opened_while_it_is_being_renamed_gets_the_next_message() {
+    if skipped() {
+        return;
+    }
+    let world = World::new(vec![
+        text("first answer"),
+        text("second answer"),
+        text("third answer"),
+    ]);
+    let mut s = world.tui(&[]);
+    turn(&mut s, "first question", "first answer");
+    let first = world.session_once_saved();
+    say(&mut s, "/clear");
+    s.wait_for("a new session", |s| !has(s, "first answer"));
+    turn(&mut s, "second question", "second answer");
+    let second = world
+        .session_dirs()
+        .into_iter()
+        .find(|dir| *dir != first)
+        .expect("a second session");
+    let untouched = transcript_of(&second);
+    say(&mut s, "/resume first");
+    until(&mut s, "enter");
+    s.settle(Duration::from_millis(300));
+    s.send(b"\x12");
+    until(&mut s, "Rename:");
+    s.send(b"2");
+    s.settle(Duration::from_millis(300));
+    let kept = first.join("transcript.jsonl.lock");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    std::fs::write(&kept, format!("{} {now}", std::process::id())).expect("lock");
+    s.send(ENTER);
+    s.settle(Duration::from_millis(150));
+    s.send(b"\x1b");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.settle(Duration::from_millis(600));
+    std::fs::remove_file(&kept).expect("unlock");
+    until(&mut s, "⏺ first answer");
+    s.settle(Duration::from_millis(1500));
+    turn(&mut s, "for the first", "third answer");
+    let asked: Vec<String> = world
+        .asked()
+        .into_iter()
+        .filter(|text| !text.starts_with("<system-reminder>"))
+        .collect();
+    assert_eq!(asked, ["first question", "first answer", "for the first"]);
+    assert!(transcript_of(&first).contains("for the first"));
+    assert_eq!(transcript_of(&second), untouched);
+    quit(&mut s);
+}
+
+#[test]
 fn a_message_sent_onto_unseen_content_comes_back_and_the_content_is_shown() {
     if skipped() {
         return;
@@ -742,7 +818,7 @@ fn sent_onto_unseen_content() -> bool {
     let world = World::new(vec![text("first answer"), text("peer answer")]);
     let mut a = world.tui(&[]);
     turn(&mut a, "first question", "first answer");
-    let id = id_of(&world.only_session());
+    let id = id_of(&world.session_once_saved());
     let mut peer = world.peer("metawork");
     say(&mut a, "/release");
     until(&mut a, "Released.");
@@ -851,7 +927,7 @@ fn quitting_after_a_reply_was_stopped_does_not_make_the_session_look_continued_e
         turn(&mut a, "first question", "first answer");
         say(&mut a, "/goal set ship it");
         until(&mut a, "Goal set.");
-        let session = world.only_session();
+        let session = world.session_once_saved();
         let id = id_of(&session);
         say(&mut a, "second question");
         gate.wait_arrived();
@@ -895,6 +971,22 @@ fn stored_results(session: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn why_a_copy_stays(world: &World, copy: &Path, log: &str, s: &Session) -> String {
+    let told = std::fs::read_to_string(log).unwrap_or_default();
+    let refusals: Vec<&str> = told.lines().filter(|l| l.contains("not deleted")).collect();
+    let marker = world
+        .path("sessions")
+        .join(".deleted-sessions")
+        .join(id_of(copy));
+    format!(
+        "the copy is still there; the refusals to delete it: {refusals:?}; its deletion marker is there: {}\n{}its tool outputs: {:?}\n{}",
+        marker.exists(),
+        kernel_support::session_files::describe(copy),
+        stored_results(copy),
+        s.dump()
+    )
+}
+
 #[test]
 fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
     if skipped() {
@@ -919,7 +1011,8 @@ fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
                 std::fs::remove_file(file).expect("remove");
             }
         }
-        let mut b = world.tui(&["--resume", "first question"]);
+        let log = world.path("tui.log").display().to_string();
+        let mut b = world.tui_with(&["--resume", "first question"], &[(console_log::ENV, &log)]);
         until(&mut b, "In use in MetaWork");
         card_key(&mut b, b"f");
         let copy = |world: &World| {
@@ -935,8 +1028,15 @@ fn a_fork_brings_the_stored_tool_outputs_and_says_when_some_are_gone() {
             );
             card_key(&mut b, b"\x1b");
             until(&mut b, "In use in MetaWork");
+            let refused = |s: &Session| has(s, COPY_KEPT);
+            b.try_wait_for(Duration::from_secs(10), |s| {
+                copy(&world).is_none() || refused(s)
+            });
+            if let Some(left) = copy(&world) {
+                panic!("{}", why_a_copy_stays(&world, &left, &log, &b));
+            }
             b.settle(Duration::from_millis(500));
-            assert_eq!(copy(&world), None);
+            assert_eq!(copy(&world), None, "{}", b.dump());
             assert!(!has(&b, "session list"), "{}", b.dump());
             card_key(&mut b, b"f");
             until(
@@ -998,7 +1098,7 @@ fn a_new_session_can_be_handed_over_from_its_first_turn_on() {
         a.wait_for("the run ended", |s| s.status().contains("input"));
         known.push(fresh);
         say(&mut a, "/clear");
-        a.settle(Duration::from_millis(300));
+        a.wait_for("a new session", |s| !has(s, answer) && has(s, PLACEHOLDER));
     }
 }
 
@@ -1104,6 +1204,33 @@ fn a_compaction_still_running_at_the_exit_moves_the_anchor_with_the_content() {
     compact_then_leave(false);
 }
 
+fn what_was_left(
+    kernel: &mut RealKernel,
+    inbox: &mut kernel_support::Inbox,
+    exit: &Exit,
+    session: &str,
+) -> String {
+    let reported = |m: &KernelMsg| matches!(m, KernelMsg::Compacted(_));
+    let compaction = match inbox.seen.iter().find(|m| reported(m)) {
+        Some(seen) => seen.clone(),
+        None => inbox.wait_for(reported),
+    };
+    let project = match kernel.call(&Call::ListSessions) {
+        Ok(Reply::Json(json)) => serde_json::from_str::<Value>(&json)
+            .ok()
+            .and_then(|listed| listed["project_dir"].as_str().map(PathBuf::from)),
+        _ => None,
+    };
+    let files = match project {
+        Some(project) => kernel_support::session_files::describe(&project.join(session)),
+        None => "the project directory is unknown".to_string(),
+    };
+    format!(
+        "the compaction reported: {compaction:?}\nthe exit: {exit:?}\nthe goal anchor: {:?}\n{files}",
+        kernel.goal_anchor()
+    )
+}
+
 fn compact_then_leave(finished_first: bool) {
     if skipped() {
         return;
@@ -1173,13 +1300,19 @@ fn compact_then_leave(finished_first: bool) {
                 gate.open();
             });
         }
-        let exit = kernel.settle_for_exit(Duration::from_secs(20), &mut |wait| {
-            std::thread::sleep(wait);
-            false
-        });
+        let exit =
+            kernel.settle_for_exit(&ExitClock::fixed(Duration::from_secs(20)), &mut |wait| {
+                std::thread::sleep(wait);
+                false
+            });
         assert!(matches!(exit, Exit::Settled(_)), "{exit:?}");
         let after = content_of(&mut kernel, &mut inbox, 4, SESSION);
-        assert_ne!(after, before, "the compaction left the content as it was");
+        assert_ne!(
+            after,
+            before,
+            "the compaction left the content as it was\n{}",
+            what_was_left(&mut kernel, &mut inbox, &exit, SESSION)
+        );
         assert_eq!(kernel.goal_anchor(), Some(after));
     });
 }
@@ -1310,7 +1443,7 @@ fn closing_the_window_during_a_reply_saves_the_turn_and_leaves_the_goal_running(
     turn(&mut a, "first question", "first answer");
     say(&mut a, "/goal set ship it");
     until(&mut a, "Goal set.");
-    let session = world.only_session();
+    let session = world.session_once_saved();
     let before = anchor_of(&session);
     say(&mut a, "second question");
     until(&mut a, "counting");
@@ -1419,7 +1552,7 @@ fn a_terminal_closed_during_a_reply_still_saves_the_turn() {
     let world = World::new(vec![text("first answer"), Step::Stall("counting".into())]);
     let mut a = world.tui(&[]);
     turn(&mut a, "first question", "first answer");
-    let session = world.only_session();
+    let session = world.session_once_saved();
     let saved = || transcript_of(&session);
     say(&mut a, "second question");
     until(&mut a, "counting");
@@ -1484,10 +1617,11 @@ fn an_exit_that_gives_up_on_a_reply_writes_no_anchor_and_stops_the_background_co
                 KernelMsg::Event(metacodes_tui::kernel::CoreEvent::TextChunk(_))
             )
         });
-        let exit = kernel.settle_for_exit(Duration::from_millis(500), &mut |wait| {
-            std::thread::sleep(wait);
-            false
-        });
+        let exit =
+            kernel.settle_for_exit(&ExitClock::fixed(Duration::from_millis(500)), &mut |wait| {
+                std::thread::sleep(wait);
+                false
+            });
         assert_eq!(exit, Exit::Unfinished);
         assert!(
             cfg!(windows) || background.stopped(),
@@ -1549,4 +1683,390 @@ fn a_goal_that_was_not_saved_moves_no_anchor_until_it_is() {
         assert_eq!(goal_of(&session)["objective"], "write the docs");
         assert_ne!(kernel.goal_anchor(), anchor);
     });
+}
+
+#[test]
+fn a_session_asked_for_again_while_it_is_handed_over_is_let_go_without_another_ask() {
+    if skipped() {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        const SESSION: &str = "0123456789abcdef01234567";
+        let world = World::new(vec![text("first answer"), text("second answer")]);
+        let mut sandbox = kernel_support::sandbox();
+        sandbox.workspace = world.path("work");
+        let mut peer = world.peer("metawork");
+        peer.roots["state_dir"] = json!(sandbox.state);
+        peer.roots["sessions_dir"] = json!(sandbox.state);
+        peer.look();
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &world.provider);
+        cfg.new_session_id = Some(SESSION.into());
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        assert!(kernel.begin_sharing());
+        kernel.run_input("first question").expect("run");
+        inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        kernel.run_finished();
+        assert_eq!(kernel.poll_handoff(0), Ok(None));
+
+        let (status, answer) = peer.ask(SESSION);
+        assert_eq!((status, &answer["outcome"]), (0, &json!("requested")));
+        let request = kernel
+            .poll_handoff(0)
+            .expect("poll")
+            .expect("the request")
+            .request_id;
+        let prepare = Job::PrepareYield {
+            request: Some(request.clone()),
+        };
+        let JobResult::Prepared(Ok(Prepared::Ready {
+            wakeups,
+            content_id,
+        })) = job(&mut kernel, &mut inbox, 1, prepare)
+        else {
+            panic!("not ready: {:#?}", inbox.seen);
+        };
+        assert_eq!(peer.seen(SESSION)["occupancy"]["phase"], "yielding");
+        let (status, answer) = peer.ask(SESSION);
+        assert_eq!(
+            (status, &answer["error"]),
+            (HANDING_OVER, &json!("request_pending"))
+        );
+
+        let hand_over = Act::HandOver {
+            request: Some(request),
+            content_id,
+            wakeups,
+        };
+        let done = attach::perform(&mut kernel, hand_over);
+        assert!(
+            matches!(
+                done,
+                Some(Event::Share(Answer::HandedOver(
+                    HandedOver::Released { .. }
+                )))
+            ),
+            "{done:?}"
+        );
+        assert_eq!(peer.seen(SESSION)["occupancy"]["state"], "free");
+        peer.open(SESSION);
+        peer.runs("second question");
+        let asked = world.asked();
+        for question in ["first question", "second question"] {
+            assert!(asked.iter().any(|t| t.contains(question)), "{asked:#?}");
+        }
+        peer.close();
+    });
+}
+
+#[test]
+fn wakeups_that_keep_coming_due_do_not_keep_the_session_from_the_other_application() {
+    if skipped() {
+        return;
+    }
+    let create = |n: usize| {
+        (
+            "CronCreate".to_string(),
+            json!({ "prompt": format!("WAKE-{n}"), "delaySeconds": 0 }),
+        )
+    };
+    let mut script = vec![Step::Tools((0..6).map(create).collect()), text("scheduled")];
+    script.extend((0..8).map(|n| text(&format!("woke {n}"))));
+    let world = World::new(script);
+    let mut a = world.tui(&[]);
+    let mut peer = world.peer("metawork");
+    peer.look();
+    say(&mut a, "first question");
+    until(&mut a, "⏺ scheduled");
+    let id = id_of(&world.session_once_saved());
+
+    let limit = Instant::now() + Duration::from_secs(12);
+    let mut requested = false;
+    while peer.seen(&id)["occupancy"]["state"] != "free" {
+        assert!(Instant::now() < limit, "still held\n{}", a.dump());
+        a.pump();
+        let mark = b"\x1b]7717;";
+        let last_mark = a.raw.windows(mark.len()).rposition(|w| w == mark);
+        let (status, answer) = peer.ask(&id);
+        if status == BUSY {
+            assert_eq!(answer["error"], "holder_busy", "{answer}");
+            assert_eq!(answer["busy_reason"], "run", "{answer}");
+            a.wait_for("the run that keeps it busy", |s| {
+                String::from_utf8_lossy(&s.raw[last_mark.unwrap_or(0)..])
+                    .contains(";generating\x07")
+            });
+        } else if status == HANDING_OVER && requested {
+            assert_eq!(answer["error"], "request_pending", "{answer}");
+        } else {
+            assert_eq!(status, 0, "{answer}");
+            requested |= answer["outcome"] == "requested";
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    peer.open(&id);
+    peer.becomes_ready_to_hand_over();
+    until(
+        &mut a,
+        "Scheduled wake-up cancelled: this session was continued in MetaWork.",
+    );
+    a.wait_for("nothing is running", |s| s.status().contains("input"));
+    peer.runs("the next question");
+    let fired = world
+        .asked()
+        .iter()
+        .filter(|text| text.contains("WAKE-"))
+        .count();
+    assert!(fired < 6, "{:?}", world.asked());
+    peer.close();
+}
+
+mod stuck_tool {
+    use super::*;
+    #[cfg(unix)]
+    use metacodes_tui::app::attach::EXIT_WAIT;
+    use metacodes_tui::kernel::real::STUCK_TOOL_ENV;
+
+    const MARGIN: Duration = Duration::from_millis(2500);
+
+    fn world() -> World {
+        World::new(vec![
+            text("first answer"),
+            Step::Tool("Glob".into(), json!({ "pattern": "*.md" })),
+            text("second answer"),
+        ])
+    }
+
+    fn stuck_holder(world: &World) -> Session {
+        let mut a = world.tui_with(&[], &[(STUCK_TOOL_ENV, "Glob")]);
+        turn(&mut a, "first question", "first answer");
+        say(&mut a, "look around");
+        until(&mut a, "Glob");
+        a.wait_for("the run", |s| s.status().contains("generating"));
+        a.send(b"\x1b");
+        within(
+            &mut a,
+            Duration::from_secs(1),
+            "Stopping… Glob has not responded yet",
+        );
+        a
+    }
+
+    fn watcher(world: &World) -> Session {
+        let mut b = world.tui(&[]);
+        resume_first(&mut b);
+        until(&mut b, "Running in another MetaCodes window");
+        b
+    }
+
+    fn left_the_screen(s: &Session) {
+        assert!(!s.screen().alternate_screen(), "{}", s.dump());
+        #[cfg(unix)]
+        if let Some(lflag) = s.termios_lflag() {
+            assert_ne!(lflag & libc::ICANON, 0, "{}", s.dump());
+            assert_ne!(lflag & libc::ECHO, 0, "{}", s.dump());
+        }
+    }
+
+    #[cfg(unix)]
+    fn nothing_left_of(pid: u32) {
+        let group = -(pid as libc::pid_t);
+        let alive = unsafe { libc::kill(group, 0) } == 0;
+        assert!(!alive, "a process of the window's group is still alive");
+    }
+
+    fn continued_elsewhere(world: &World, b: &mut Session) {
+        within(b, Duration::from_secs(5), "You can continue here.");
+        turn(b, "second question", "second answer");
+        assert!(world.asked().iter().any(|t| t.contains("second question")));
+    }
+
+    #[cfg(unix)]
+    fn ended_while_stuck(signal: libc::c_int, name: &str) {
+        let world = world();
+        let mut a = stuck_holder(&world);
+        let mut b = watcher(&world);
+        let pid = a.pid().expect("pid");
+        let sent = Instant::now();
+        a.signal(signal);
+        let (_, died_of) = a.wait_end();
+        let took = sent.elapsed();
+        assert!(
+            took < EXIT_WAIT + MARGIN,
+            "left after {took:?}\n{}",
+            a.dump()
+        );
+        assert!(died_of.unwrap_or_default().contains(name), "{}", a.dump());
+        left_the_screen(&a);
+        nothing_left_of(pid);
+        continued_elsewhere(&world, &mut b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminated_window_stuck_in_a_tool_ends_in_time_and_lets_the_session_go() {
+        if skipped() {
+            return;
+        }
+        ended_while_stuck(libc::SIGTERM, "Terminated");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_window_stuck_in_a_tool_ends_in_time_and_lets_the_session_go() {
+        if skipped() {
+            return;
+        }
+        ended_while_stuck(libc::SIGHUP, "Hangup");
+    }
+
+    #[test]
+    fn a_window_stuck_in_a_tool_is_forced_out_by_exit_and_lets_the_session_go() {
+        if skipped() {
+            return;
+        }
+        let world = world();
+        let mut a = stuck_holder(&world);
+        let mut b = watcher(&world);
+        let exit = |s: &mut Session| say(s, "/exit");
+        exit(&mut a);
+        within(&mut a, Duration::from_secs(6), "ctrl+c to quit");
+        exit(&mut a);
+        until(
+            &mut a,
+            "This turn is not saved yet. Run /exit again to force quit",
+        );
+        let forced = Instant::now();
+        exit(&mut a);
+        assert_eq!(a.wait_exit(), 0, "{}", a.dump());
+        assert!(forced.elapsed() < MARGIN, "{:?}", forced.elapsed());
+        left_the_screen(&a);
+        continued_elsewhere(&world, &mut b);
+    }
+}
+
+fn add_skill(world: &World, name: &str, description: &str, body: &str) {
+    let dir = world.path("work").join(".claude/skills").join(name);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+    )
+    .expect("skill");
+}
+
+#[track_caller]
+fn skill_works(world: &World, s: &mut Session, skill: &str, answer: &str, sent: &str) {
+    turn(s, &format!("/{skill}"), answer);
+    let body = world
+        .provider
+        .bodies()
+        .last()
+        .expect("a request")
+        .to_string();
+    assert!(body.contains(sent), "{sent:?} not in {body}\n{}", s.dump());
+}
+
+#[test]
+fn skills_work_after_a_start_that_names_the_session_and_after_clear() {
+    if skipped() {
+        return;
+    }
+    for by_title in [false, true] {
+        let world = World::new(vec![
+            text("first answer"),
+            text("hello there"),
+            text("second answer"),
+            text("hello again"),
+        ]);
+        add_skill(
+            &world,
+            "greet",
+            "Greets people warmly",
+            "Say hello politely.",
+        );
+        let mut a = world.tui(&[]);
+        turn(&mut a, "first question", "first answer");
+        quit(&mut a);
+        let id = id_of(&world.only_session());
+        let named = if by_title { "first question" } else { &id };
+        let mut b = world.tui(&["--resume", named]);
+        until(&mut b, "⏺ first answer");
+        b.wait_for("the session is writable", |s| has(s, PLACEHOLDER));
+        skill_works(
+            &world,
+            &mut b,
+            "greet",
+            "hello there",
+            "Say hello politely.",
+        );
+        turn(&mut b, "second question", "second answer");
+        let body = world
+            .provider
+            .bodies()
+            .last()
+            .expect("a request")
+            .to_string();
+        assert!(body.contains("Greets people warmly"), "{body}");
+        say(&mut b, "/clear");
+        b.wait_for("a new session", |s| !has(s, "second answer"));
+        skill_works(
+            &world,
+            &mut b,
+            "greet",
+            "hello again",
+            "Say hello politely.",
+        );
+        quit(&mut b);
+    }
+}
+
+#[test]
+fn skills_work_after_a_session_named_at_the_start_is_taken_over() {
+    if skipped() {
+        return;
+    }
+    for let_go in [false, true] {
+        let world = World::new(vec![
+            text("first answer"),
+            text("hello there"),
+            text("a wave back"),
+        ]);
+        add_skill(
+            &world,
+            "greet",
+            "Greets people warmly",
+            "Say hello politely.",
+        );
+        let mut a = world.tui(&[]);
+        turn(&mut a, "first question", "first answer");
+        let id = id_of(&world.only_session());
+        let mut b = world.tui(&["--resume", &id]);
+        until(&mut b, OTHER_WINDOW);
+        add_skill(&world, "wave", "Waves back", "Wave with both hands.");
+        if let_go {
+            quit(&mut a);
+            until(&mut b, "You can continue here.");
+            b.wait_for("the box", |s| has(s, PLACEHOLDER));
+        } else {
+            until(&mut b, "Press c to continue here");
+            card_key(&mut b, b"c");
+            until(&mut b, "Continued here.");
+        }
+        skill_works(
+            &world,
+            &mut b,
+            "greet",
+            "hello there",
+            "Say hello politely.",
+        );
+        skill_works(
+            &world,
+            &mut b,
+            "wave",
+            "a wave back",
+            "Wave with both hands.",
+        );
+        quit(&mut b);
+    }
 }

@@ -34,6 +34,7 @@ const activation_mod = @import("project_rule_activation.zig");
 const transcript_mod = @import("transcript.zig");
 const lean_trigger = @import("../formal/lean_trigger.zig");
 const platform_signal = @import("platform").signal;
+const platform_paths = @import("platform").paths;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const log = @import("metacodes-base").util.log;
 
@@ -542,6 +543,7 @@ comptime {
 }
 pub const OUTCOMES_ENV = "METACODES_TASK_OUTCOMES";
 pub const REPORT_ENV = "METACODES_SELF_EVOLUTION_REPORT";
+const TASK_HINT_ENV = "METACODES_TASK_HINT";
 /// 上限受 tinykg search --limit 约束:KgClient 超采 = 2L+4,tinykg HEAD
 /// 上限 100 → L ≤ 48。40 留余量;静态测试钉死这笔账(2026-08-18 审查 B1:
 /// 128→超采 260→InvalidLimit→去重全灭→重复节点毒化召回槽)。
@@ -605,9 +607,10 @@ pub fn ingestOutcomes(
     allocator: std.mem.Allocator,
     kg: *kg_client_mod.KgClient,
 ) usize {
-    const raw_path = std.c.getenv(OUTCOMES_ENV) orelse return 0;
+    const raw_path = (platform_paths.envUtf8(allocator, OUTCOMES_ENV) catch return 0) orelse return 0;
+    defer allocator.free(raw_path);
     const pfs = @import("platform").fs;
-    const fd = pfs.open(raw_path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+    const fd = pfs.open(raw_path.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
     if (fd < 0) return 0;
     defer _ = pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return 0;
@@ -812,7 +815,8 @@ pub fn writeReport(
     ingested: usize,
     provisional_loaded: usize,
 ) void {
-    const raw_path = std.c.getenv(REPORT_ENV) orelse return;
+    const raw_path = (platform_paths.envUtf8(allocator, REPORT_ENV) catch return) orelse return;
+    defer allocator.free(raw_path);
     const text = std.fmt.allocPrint(
         allocator,
         "{{\"schema_version\":\"self-evolution-report-v1\",\"outcome\":\"{s}\"," ++
@@ -821,7 +825,7 @@ pub fn writeReport(
     ) catch return;
     defer allocator.free(text);
     const pfs = @import("platform").fs;
-    const fd = pfs.open(raw_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    const fd = pfs.open(raw_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (fd < 0) return;
     defer _ = pfs.close(fd);
     var offset: usize = 0;
@@ -1012,8 +1016,9 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     var task_context: ?rule_author.TaskContext = null;
     var task_outcome_row: ?[]u8 = null;
     defer if (task_outcome_row) |row| allocator.free(row);
-    if (std.c.getenv("METACODES_TASK_HINT")) |hint_c| {
-        const hint = std.mem.span(hint_c);
+    const task_hint_env = platform_paths.envUtf8(allocator, TASK_HINT_ENV) catch null;
+    defer if (task_hint_env) |hint| allocator.free(hint);
+    if (task_hint_env) |hint| {
         if (hint.len > 0 and hint.len <= rule_author.MAX_TASK_HINT_BYTES) {
             if (scoped_recall_mod.sameTaskOutcomeRow(allocator, deps.kg, hint)) |row| {
                 task_outcome_row = row;
@@ -1092,9 +1097,8 @@ pub fn endOfRun(allocator: std.mem.Allocator, deps: EndOfRunDeps) Outcome {
     if (outcome.decision == .propose_obligation) {
         // 义务提案:绑定当前任务(hint 由 host 声明),不经 rule_candidate/
         // kernel——执行面只是下一轮的有界 nudge。
-        const hint_c = std.c.getenv("METACODES_TASK_HINT") orelse
+        const hint = task_hint_env orelse
             return finish(allocator, deps, .degraded, "ObligationWithoutTaskHint");
-        const hint = std.mem.span(hint_c);
         if (hint.len == 0 or hint.len > 200)
             return finish(allocator, deps, .degraded, "ObligationWithoutTaskHint");
         const needle = outcome.obligationNeedle() orelse

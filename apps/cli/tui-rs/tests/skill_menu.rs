@@ -209,3 +209,49 @@ fn a_skill_with_a_chinese_name_still_runs_as_a_skill() {
             .all(|c| c.kind != CellKind::WarnMark)
     );
 }
+
+#[test]
+fn skills_bound_to_another_session_replace_the_rows_and_keep_what_is_turned_off() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    let earlier = catalog().replace("\"tidy\"", "\"sweep\"");
+    adopt_bound(&mut d.state, &earlier);
+    d.kernel.json.insert(
+        Slot::SkillOverrides,
+        Ok(r#"{"states":[{"name":"deploy","state":"off"}]}"#.into()),
+    );
+    d.kernel.rebound_skills = Some(Ok(catalog()));
+    d.apply_effects(vec![metacodes_tui::app::Effect::Redraw]);
+    let names: Vec<&str> = d.state.skill_rows.iter().map(|r| r.name).collect();
+    assert!(names.contains(&"/tidy"), "{names:?}");
+    assert!(!names.contains(&"/sweep"), "{names:?}");
+    assert!(!names.contains(&"/deploy"), "{names:?}");
+    assert_eq!(d.state.skills_unbound, None);
+}
+
+#[test]
+fn skills_that_could_not_be_bound_say_so_in_skills_and_keep_their_rows() {
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    adopt_bound(&mut d.state, &catalog());
+    d.kernel.json.insert(Slot::SkillCatalog, Ok(catalog()));
+    d.kernel
+        .json
+        .insert(Slot::SkillOverrides, Ok(r#"{"states":[]}"#.into()));
+    d.kernel.rebound_skills = Some(Err("InvalidState: no session".into()));
+    d.apply_effects(vec![metacodes_tui::app::Effect::Redraw]);
+    assert!(d.state.skill_rows.iter().any(|r| r.name == "/deploy"));
+    send(&mut d, "/skills");
+    let screen = d.rows().join("\n");
+    let notice = "Skills do not work in this session: InvalidState: no session.";
+    assert!(screen.contains(notice), "{screen}");
+    let report = metacodes_tui::app::lines::skills_report(
+        d.state.skills_dialog.as_ref().expect("dialog"),
+        None,
+    );
+    assert!(report.starts_with(notice), "{report}");
+    key(&mut d, KeyCode::Esc);
+
+    d.kernel.rebound_skills = Some(Ok(catalog()));
+    d.apply_effects(vec![metacodes_tui::app::Effect::Redraw]);
+    send(&mut d, "/skills");
+    assert!(!d.rows().join("\n").contains("Skills do not work"));
+}

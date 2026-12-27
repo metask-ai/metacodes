@@ -23,7 +23,8 @@ pub const LaunchOptions = extern struct {
     has_newline: u8 = 0,
     has_recovered_state: u8 = 0,
     has_sessions_root: u8 = 0,
-    _reserved: [4]u8 = .{ 0, 0, 0, 0 },
+    sandbox_unused: u8 = 0,
+    _reserved: [3]u8 = .{ 0, 0, 0 },
     sessions_root: Slice = .empty,
 };
 
@@ -47,6 +48,7 @@ pub fn buildOptions(
     newline: ?[]const u8,
     recovered_state: ?[]const u8,
     sessions_root: ?[]const u8,
+    sandbox_unused: bool,
 ) error{OutOfMemory}!LaunchOptions {
     var opts: LaunchOptions = .{};
     if (args.len > 0) {
@@ -79,6 +81,7 @@ pub fn buildOptions(
             opts.sessions_root = Slice.fromBytes(root);
         }
     }
+    opts.sandbox_unused = @intFromBool(sandbox_unused);
     return opts;
 }
 
@@ -98,7 +101,8 @@ comptime {
     if (@offsetOf(LaunchOptions, "has_newline") != 9 * @sizeOf(usize) + 1) @compileError("has_newline offset mismatch");
     if (@offsetOf(LaunchOptions, "has_recovered_state") != 9 * @sizeOf(usize) + 2) @compileError("has_recovered_state offset mismatch");
     if (@offsetOf(LaunchOptions, "has_sessions_root") != 9 * @sizeOf(usize) + 3) @compileError("has_sessions_root offset mismatch");
-    if (@offsetOf(LaunchOptions, "_reserved") != 9 * @sizeOf(usize) + 4) @compileError("_reserved offset mismatch");
+    if (@offsetOf(LaunchOptions, "sandbox_unused") != 9 * @sizeOf(usize) + 4) @compileError("sandbox_unused offset mismatch");
+    if (@offsetOf(LaunchOptions, "_reserved") != 9 * @sizeOf(usize) + 5) @compileError("_reserved offset mismatch");
     if (@offsetOf(LaunchOptions, "sessions_root") != 9 * @sizeOf(usize) + 8) @compileError("sessions_root offset mismatch");
     const expected_size = if (@sizeOf(usize) == 8) 96 else 52;
     if (@sizeOf(LaunchOptions) != expected_size) @compileError("LaunchOptions size mismatch");
@@ -108,7 +112,7 @@ comptime {
 test "buildOptions leaves disabled slices zeroed and sets active slices" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const opts = try buildOptions(arena_state.allocator(), &.{ "--model", "x" }, "metacodes", "shift-enter", null, null);
+    const opts = try buildOptions(arena_state.allocator(), &.{ "--model", "x" }, "metacodes", "shift-enter", null, null, false);
     try std.testing.expectEqual(@sizeOf(LaunchOptions), opts.struct_size);
     try std.testing.expectEqual(@as(usize, 2), opts.args_len);
     try std.testing.expectEqual(@as(u8, 1), opts.has_invoked_command);
@@ -125,10 +129,12 @@ test "buildOptions hands over the sessions root the runner decided" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const decided = "/home/u/.metacodes";
-    const opts = try buildOptions(arena_state.allocator(), &.{}, null, null, null, decided);
+    const opts = try buildOptions(arena_state.allocator(), &.{}, null, null, null, decided, true);
+    try std.testing.expectEqual(@as(u8, 1), opts.sandbox_unused);
     try std.testing.expectEqual(@as(u8, 1), opts.has_sessions_root);
     try std.testing.expectEqualStrings(decided, opts.sessions_root.ptr.?[0..opts.sessions_root.len]);
-    const empty = try buildOptions(arena_state.allocator(), &.{}, null, null, null, "");
+    const empty = try buildOptions(arena_state.allocator(), &.{}, null, null, null, "", false);
+    try std.testing.expectEqual(@as(u8, 0), empty.sandbox_unused);
     try std.testing.expectEqual(@as(u8, 0), empty.has_sessions_root);
     try std.testing.expect(empty.sessions_root.ptr == null);
 }

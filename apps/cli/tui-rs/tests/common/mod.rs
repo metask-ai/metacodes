@@ -811,6 +811,14 @@ impl Driver {
         use metacodes_tui::app::Effect;
         use metacodes_tui::kernel::Kernel;
         for effect in effects {
+            let effect =
+                match metacodes_tui::app::attach::admit(&mut self.state, &self.kernel, effect) {
+                    Ok(effect) => effect,
+                    Err(fx) => {
+                        self.apply(fx);
+                        continue;
+                    }
+                };
             match effect {
                 Effect::RunInput(text) => {
                     metacodes_tui::app::calls::prepare_turn(&mut self.state, &mut self.kernel);
@@ -849,11 +857,11 @@ impl Driver {
                     }
                 }
                 Effect::SubmitInput { local, text } => {
-                    let input_id = self.kernel.submit_input(&text).ok();
+                    let submitted = self.kernel.submit_input(&text);
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::InputSubmitted { local, input_id },
+                        metacodes_tui::app::oversize::submitted(local, submitted),
                         now,
                     );
                     self.apply(fx);
@@ -1101,6 +1109,15 @@ impl Driver {
                 | Effect::ClearAndRedraw
                 | Effect::WriteStderr(_)
                 | Effect::Panic => {}
+            }
+            if let Some(bound) = self.kernel.take_rebound_skills() {
+                let now = self.state.clock;
+                let fx = metacodes_tui::app::dispatch(
+                    &mut self.state,
+                    metacodes_tui::app::Event::SkillsBound(bound),
+                    now,
+                );
+                self.apply(fx);
             }
         }
     }

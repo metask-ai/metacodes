@@ -678,7 +678,7 @@ test "teamwork runtime: Windows refuses to start or reopen a run before writing 
     try testing.expectError(error.UnsupportedPlatform, runtime.Run.start(testing.allocator, deps, .{ .text = request_text, .source = .request_file }, cfg, .{ .state_root = root.slice(), .run_id = id, .workspace = root.slice() }));
     try testing.expectError(error.UnsupportedPlatform, runtime.Run.reopen(testing.allocator, deps, cfg, root.slice(), id));
     try testing.expect(!exists(root.slice(), "teamwork"));
-    try testing.expectError(error.Unsupported, reviewer.workspaceTree(testing.allocator, root.slice(), root.slice(), null));
+    try testing.expectError(error.Unsupported, reviewer.workspaceTree(testing.allocator, root.slice(), root.slice(), .{}, null));
 }
 
 test "teamwork runtime L2: an unavailable audit is never a pass" {
@@ -939,13 +939,13 @@ test "teamwork runtime L2: merge-back checks complete preimages after conflict d
     defer fx.deinit();
     const gpa = testing.allocator;
     try writeFile(fx.repo(), "src/app.txt", original);
-    const base = try merge_back.snapshot(gpa, fx.repo(), fx.state(), null);
+    const base = try merge_back.snapshot(gpa, fx.repo(), fx.state(), .{}, null);
     const wt = try std.fs.path.join(fx.arena.allocator(), &.{ fx.state(), "candidate" });
     try merge_back.addWorktree(gpa, fx.repo(), wt, base.commit, null);
     defer _ = merge_back.removeWorktree(gpa, fx.repo(), wt);
     try writeFile(wt, "src/app.txt", candidate);
     try writeFile(wt, "feature.txt", "feature\n");
-    const approved = try reviewer.workspaceTree(gpa, wt, fx.state(), null);
+    const approved = try reviewer.workspaceTree(gpa, wt, fx.state(), .{}, null);
     const patch = try std.fs.path.joinZ(fx.arena.allocator(), &.{ fx.state(), "merge.patch" });
     const conflicts = try std.fs.path.joinZ(fx.arena.allocator(), &.{ fx.state(), "merge-conflicts.txt" });
     try testing.expectEqual(merge_back.Result{ .conflict = 1 }, try merge_back.mergeBackAfterScan(gpa, .{
@@ -969,7 +969,7 @@ test "teamwork runtime L2: merge-back refuses a gitlink before applying any ordi
     const gpa = testing.allocator;
     const before = try fx.workspaceBytes();
     defer gpa.free(before);
-    const base = try merge_back.snapshot(gpa, fx.repo(), fx.state(), null);
+    const base = try merge_back.snapshot(gpa, fx.repo(), fx.state(), .{}, null);
     const wt = try std.fs.path.join(fx.arena.allocator(), &.{ fx.state(), "candidate" });
     try merge_back.addWorktree(gpa, fx.repo(), wt, base.commit, null);
     defer _ = merge_back.removeWorktree(gpa, fx.repo(), wt);
@@ -1038,7 +1038,7 @@ test "teamwork runtime L2: interrupted admission is retryable before publication
 test "teamwork runtime L2: abort during the final audit tree read keeps the checkout untouched" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Recheck = struct {
-        fn abortRead(_: std.mem.Allocator, _: []const u8, _: []const u8, signal: ?*const types.AbortSignal) reviewer.TreeError!reviewer.TreeId {
+        fn abortRead(_: std.mem.Allocator, _: []const u8, _: []const u8, _: reviewer.GitConfinement, signal: ?*const types.AbortSignal) reviewer.TreeError!reviewer.TreeId {
             @constCast(signal orelse return error.GitFailed).abort(.user_interrupt);
             return error.Aborted;
         }

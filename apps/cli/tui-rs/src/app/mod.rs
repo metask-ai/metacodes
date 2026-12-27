@@ -9,6 +9,7 @@ pub mod gateway_list;
 pub mod goal;
 pub mod help;
 pub mod lines;
+pub mod load_failure;
 pub mod login;
 pub mod login_flow;
 pub mod mcp;
@@ -16,6 +17,7 @@ pub mod metask;
 pub mod model_picker;
 pub mod next_step;
 pub mod openrouter;
+pub mod oversize;
 pub mod preview;
 pub mod pricing;
 pub mod reports;
@@ -26,6 +28,7 @@ pub mod share_text;
 pub mod skills;
 pub mod splash_play;
 pub mod startup;
+pub mod stopping;
 pub mod teamwork;
 pub mod terminal;
 pub mod viewer;
@@ -214,6 +217,8 @@ pub struct Generating {
     pub thinking: Option<Thinking>,
     pub current_tool: Option<String>,
     pub activity_reach: usize,
+    pub tools: Vec<(String, String)>,
+    pub stopping: Option<stopping::Stopping>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,7 +315,9 @@ pub enum Event {
     InputSubmitted {
         local: u64,
         input_id: Option<u64>,
+        refused: Option<String>,
     },
+    Rewound(Result<oversize::Rewound, String>),
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
     NewlineState(Option<crate::term::newline::Newline>),
@@ -331,6 +338,7 @@ pub enum Event {
     SessionCleared(Result<(), String>),
     BackgroundKilled(Result<usize, String>),
     CronDue(Result<Vec<String>, String>),
+    SkillsBound(Result<String, String>),
     WakeupStopped(Result<crate::kernel::WakeupStop, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
@@ -457,6 +465,7 @@ pub struct UiState {
     pub phase: Phase,
     pub dialog: Option<Dialog>,
     pub press: Option<Press>,
+    pub forced_exit: bool,
     pub usage: Usage,
     pub info: SessionInfo,
     pub clock: Instant,
@@ -482,6 +491,7 @@ pub struct UiState {
     pub spinner_fed: bool,
     pub discarded_segment: bool,
     pub model_error: Option<ModelError>,
+    pub run_draft: Option<String>,
     pub feedback: feedback::Feedback,
     pub failure_route: Option<next_step::Route>,
     pub verbose: bool,
@@ -510,12 +520,14 @@ pub struct UiState {
     pub skills_dialog: Option<skills::SkillsDialog>,
     pub resume_picker: Option<sessions::Picker>,
     pub warning_after_resume: Option<String>,
+    pub start: load_failure::Start,
     pub login_dialog: Option<login::LoginDialog>,
     pub metask_dialog: Option<metask::MetaskDialog>,
     pub metask_kept: Option<metask::KeptBox>,
     pub teamwork: Option<teamwork::Pending>,
     pub teamwork_board: Option<teamwork::Board>,
     pub skill_catalog: Option<skills::BoundCatalog>,
+    pub skills_unbound: Option<String>,
     pub skill_rows: Vec<complete::SlashCmd>,
     pub preview: u64,
     pub slash_rows: Vec<complete::SlashCmd>,
@@ -557,6 +569,7 @@ pub struct UiState {
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
+    pub local_windows_clipboard: bool,
     pub selection: Option<terminal::SelectionState>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
@@ -583,6 +596,7 @@ impl UiState {
             phase: Phase::Input,
             dialog: None,
             press: None,
+            forced_exit: false,
             usage: Usage::default(),
             info,
             clock: Instant::now(),
@@ -608,6 +622,7 @@ impl UiState {
             spinner_fed: false,
             discarded_segment: false,
             model_error: None,
+            run_draft: None,
             feedback: feedback::Feedback::from_env(),
             failure_route: None,
             verbose: false,
@@ -636,12 +651,14 @@ impl UiState {
             skills_dialog: None,
             resume_picker: None,
             warning_after_resume: None,
+            start: load_failure::Start::default(),
             login_dialog: None,
             metask_dialog: None,
             metask_kept: None,
             teamwork: None,
             teamwork_board: None,
             skill_catalog: None,
+            skills_unbound: None,
             skill_rows: Vec::new(),
             preview: 0,
             slash_rows: Vec::new(),
@@ -683,6 +700,7 @@ impl UiState {
             theme: crate::view::theme::Theme::default(),
             mouse: false,
             right_click_pastes: false,
+            local_windows_clipboard: false,
             selection: None,
             copied: None,
             pending_mode: None,
@@ -900,6 +918,8 @@ impl UiState {
             thinking: None,
             current_tool: None,
             activity_reach: 0,
+            tools: Vec::new(),
+            stopping: None,
         });
     }
 
@@ -912,6 +932,8 @@ impl UiState {
             thinking: None,
             current_tool: None,
             activity_reach: 0,
+            tools: Vec::new(),
+            stopping: None,
         });
     }
 
@@ -1053,6 +1075,8 @@ impl UiState {
                 show_archived: picker.show_archived,
                 renaming: picker.renaming.clone(),
                 notice: picker.notice.clone(),
+                unlisted: picker.unlisted.clone(),
+                start: self.start.clone(),
             };
         }
         if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
@@ -1144,6 +1168,8 @@ enum OverlaySignature {
         show_archived: bool,
         renaming: Option<sessions::RenameDraft>,
         notice: Option<String>,
+        unlisted: Option<String>,
+        start: load_failure::Start,
     },
     Teamwork,
     Picker {
@@ -1192,8 +1218,9 @@ pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> 
     .then(|| (state.panels(), view::activity_rows(state)));
     let fx = dispatch_inner(state, event, now);
     let fx = if state.share.on {
+        let fx = attach::without_session(state, fx);
         attach::settle_box(state);
-        attach::without_session(state, fx)
+        fx
     } else {
         fx
     };
@@ -1302,9 +1329,21 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     held
 }
 
+fn is_paste_shortcut(state: &UiState, key: &KeyEvent) -> bool {
+    state.local_windows_clipboard
+        && key.kind != KeyEventKind::Release
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && state.viewer.is_none()
+        && state.help_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.switcher.view == agents::AgentView::Closed
+}
+
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
+            let paste_shortcut = is_paste_shortcut(state, &key);
             let key = crate::composer::normalize_key(key);
             let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
@@ -1315,6 +1354,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else {
                 false
             };
+            if paste_shortcut {
+                let mut fx = settle_burst(state, now);
+                fx.push(Effect::PasteClipboard);
+                if cleared {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
+            }
             state.key_repeat = key.kind == KeyEventKind::Repeat;
             let mut fx = dispatch_key(state, key, now);
             state.key_repeat = false;
@@ -1438,12 +1485,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if takes_queued(state) {
                 fx.extend(submit_next_queued(state));
             }
-            let idle = !state.is_generating()
-                && state.share.accepts_work()
-                && !state.awaiting_post_switch_effort()
-                && state.dialog.is_none()
-                && state.info.unbound.is_none()
-                && state.queued.is_empty();
+            let idle = takes_wakeups(state);
             let poll_due = state
                 .cron_checked
                 .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL);
@@ -1452,9 +1494,15 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     state.cron_checked = Some(now);
                     fx.push(Effect::StopWakeup);
                 }
-            } else if idle && let Some(prompt) = state.pending_cron.pop_front() {
-                fx.extend(fire_cron(state, prompt));
-            } else if state.cron_poll && idle && poll_due {
+            } else if idle && !state.pending_cron.is_empty() {
+                if !state.share.on {
+                    fx.extend(fire_next_wakeup(state));
+                }
+            } else if state.cron_poll
+                && poll_due
+                && state.pending_cron.is_empty()
+                && may_take_wakeups(state)
+            {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
@@ -1498,10 +1546,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             {
                 fx.push(Effect::FetchAgentOutput(id));
             }
+            if !fx.iter().any(attach::begins_work) {
+                fx.extend(attach::ask_for_handoff(state));
+            }
             fx
         }
         Event::Kernel(msg) => dispatch_kernel(state, msg),
-        Event::InputSubmitted { local, input_id } => {
+        Event::InputSubmitted {
+            local,
+            refused: Some(detail),
+            ..
+        } => oversize::input_refused(state, local, &detail),
+        Event::Rewound(result) => oversize::rewound(state, result),
+        Event::InputSubmitted {
+            local, input_id, ..
+        } => {
             let mut changed = false;
             if let Some(q) = state.queued.iter_mut().find(|q| q.local == local) {
                 let sent = input_id.is_some();
@@ -1606,22 +1665,15 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::CronDue(result) => {
-            let Ok(prompts) = result else {
-                return Vec::new();
-            };
-            let Some(prompt) = prompts.into_iter().next() else {
-                return Vec::new();
-            };
-            if state.is_generating()
-                || state.awaiting_post_switch_effort()
-                || state.dialog.is_some()
-                || !state.queued.is_empty()
-            {
-                state.pending_cron.push_back(prompt);
-                return Vec::new();
+            let due = result.ok().and_then(|due| due.into_iter().next());
+            state.pending_cron.extend(due);
+            if state.share.on {
+                attach::wakeup_taken(state)
+            } else {
+                fire_next_wakeup(state)
             }
-            fire_cron(state, prompt)
         }
+        Event::SkillsBound(outcome) => skills::bound(state, outcome),
         Event::WakeupStopped(result) => goal::wakeup_stopped(state, result),
         Event::BackgroundKilled(result) => {
             let (kind, text) = match result {
@@ -1822,7 +1874,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         KernelMsg::UiRequest(request) => {
             state.collapse_thinking();
             let always = state.permission_places.always_comes_back();
-            state.dialog = Some(Dialog::new(request, always));
+            state.dialog = Some(Dialog::new(request, always).with_workspace(&state.info.cwd));
             state.gate = gate::Gate::new(state.answer_timing);
             state.gate.shown(state.clock);
             vec![Effect::Redraw]
@@ -1962,6 +2014,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         CoreEvent::ToolStart(start) => {
             state.collapse_thinking();
             state.close_segment();
+            if let Some(g) = state.generating_mut() {
+                g.tools.push((start.id.clone(), start.name.clone()));
+            }
             let name = start.name.as_str();
             if tool_card::uses_dynamic_card(name) {
                 state.live_cards.push(LiveCard {
@@ -1986,6 +2041,9 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         }
         CoreEvent::ToolResult(result) => {
             state.close_segment();
+            if let Some(g) = state.generating_mut() {
+                g.tools.retain(|(id, _)| *id != result.id);
+            }
             let name = result.name.as_str();
             let outcome = ToolOutcome {
                 content: result.content.clone(),
@@ -2221,6 +2279,14 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         )),
         StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
         StopReason::ApiError => {
+            if let Some(left_out) = oversize::left_out(state) {
+                let message = state
+                    .model_error
+                    .as_ref()
+                    .map(|e| e.message.as_str())
+                    .unwrap_or_default();
+                return Some((CellKind::Error, left_out.notice(message)));
+            }
             let next = api_error_next(state);
             Some((
                 CellKind::Error,
@@ -2243,8 +2309,8 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         StopReason::Budget => Some((
             CellKind::Warning,
             format!(
-                "Cost budget reached after {} input and {} output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
-                state.usage.input_tokens, state.usage.output_tokens
+                "Cost budget reached after {} tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+                budget_tokens(&state.usage)
             ),
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
@@ -2253,11 +2319,53 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
     }
 }
 
+fn budget_tokens(usage: &Usage) -> String {
+    if usage.cache_read_input_tokens == 0 && usage.cache_creation_input_tokens == 0 {
+        return format!(
+            "{} input and {} output",
+            usage.input_tokens, usage.output_tokens
+        );
+    }
+    format!(
+        "{} input, {} output, {} cache-read and {} cache-write",
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens
+    )
+}
+
 pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.";
 
 pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
 
+fn takes_wakeups(state: &UiState) -> bool {
+    may_take_wakeups(state) && !attach::box_opened(state)
+}
+
+fn may_take_wakeups(state: &UiState) -> bool {
+    !state.is_generating()
+        && state.start == load_failure::Start::Settled
+        && state.share.accepts_work()
+        && !state.share.wakeups_rest(state.clock)
+        && !state.awaiting_post_switch_effort()
+        && state.dialog.is_none()
+        && state.info.unbound.is_none()
+        && state.queued.is_empty()
+}
+
+fn fire_next_wakeup(state: &mut UiState) -> Vec<Effect> {
+    if state.wakeup_stop_owed || !takes_wakeups(state) {
+        return Vec::new();
+    }
+    match state.pending_cron.pop_front() {
+        Some(prompt) => fire_cron(state, prompt),
+        None => Vec::new(),
+    }
+}
+
 fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
+    state.share.wakeup_fired();
     state
         .transcript
         .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
@@ -2282,13 +2390,23 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         state.transcript.push(kind, &text);
     }
     metask::note_run_end(state, end.stop);
-    let reported = if end.stop == Some(StopReason::ApiError) {
+    let draft = state.run_draft.take();
+    let left_out = (end.stop == Some(StopReason::ApiError))
+        .then(|| oversize::left_out(state))
+        .flatten();
+    if left_out.is_some()
+        && let Some(draft) = draft
+    {
+        oversize::put_back(state, &draft);
+    }
+    let reported = if end.stop == Some(StopReason::ApiError) && left_out.is_none() {
         feedback::after_model_error(state)
     } else {
         Vec::new()
     };
     state.model_error = None;
     state.phase = Phase::Input;
+    state.share.wakeup_ended(state.clock);
     let end_turn = end.stop == Some(StopReason::EndTurn)
         || (end.stop.is_none() && end.outcome == RunOutcome::Completed);
     if end_turn && !state.auto_title_ever_armed {
@@ -2562,6 +2680,39 @@ pub fn cancelled_note(text: &str) -> String {
     format!("{} was cancelled", command_label(text))
 }
 
+pub fn give_back_queued(state: &mut UiState) {
+    let queued = std::mem::take(&mut state.queued);
+    if !queued.is_empty() {
+        state.pending_resume = None;
+        give_back(state, queued);
+    }
+}
+
+pub fn give_back(state: &mut UiState, queued: Vec<Queued>) {
+    let (commands, messages): (Vec<Queued>, Vec<Queued>) = queued
+        .into_iter()
+        .partition(|q| runs_alone(state, &q.text) || q.text.trim_start().starts_with('!'));
+    sessions::note_dropped(state, commands);
+    if messages.is_empty() {
+        return;
+    }
+    let text = messages
+        .into_iter()
+        .map(|q| q.text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    state
+        .transcript
+        .push(CellKind::Notice, load_failure::BACK_IN_THE_PROMPT);
+    let lost = paste::lost(state.state_root.as_deref(), &text, &state.session_pastes);
+    if lost > 0 {
+        state
+            .transcript
+            .push(CellKind::ResultWarn, &load_failure::lost_pastes(lost));
+    }
+    attach::put_before_draft(state, text);
+}
+
 fn runs_alone(state: &UiState, text: &str) -> bool {
     shell_command(text).is_some() || during_reply(state, text).is_some()
 }
@@ -2607,7 +2758,7 @@ fn has_block(m: &SavedMessage, kind: &str) -> bool {
     m.blocks.iter().any(|b| b.kind == kind)
 }
 
-fn is_prompt(m: &SavedMessage) -> bool {
+pub(crate) fn is_prompt(m: &SavedMessage) -> bool {
     m.role == "user"
         && m.origin == "participant"
         && !has_block(m, "tool_result")
@@ -2940,6 +3091,15 @@ fn submit_input(
     parts: &[String],
     record_history: bool,
 ) -> Vec<Effect> {
+    if commands::asks_to_exit(&text)
+        && (stopping::exit_held(state) || stopping::current(state).is_some())
+    {
+        return stopping::exit_asked(state, stopping::ExitKey::Command);
+    }
+    if stopping::current(state).is_some() {
+        state.set_draft(&text);
+        return vec![Effect::Redraw];
+    }
     if state.is_generating() {
         let class = during_reply(state, &text);
         if class.is_some() {
@@ -3001,6 +3161,7 @@ fn submit_input(
         return fx;
     }
     state.echo_user(&text);
+    let draft = text.clone();
     for part in parts {
         note_unregistered(state, part);
     }
@@ -3015,6 +3176,7 @@ fn submit_input(
     }
     state.start_generating();
     let text = paste::expand(state.state_root.as_deref(), &text, &state.session_pastes);
+    state.run_draft = Some(draft);
     vec![Effect::RunInput(text), Effect::RedrawNow]
 }
 
@@ -3266,8 +3428,8 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => {
-            if attach::refuses_commit(state) {
-                return vec![Effect::Redraw];
+            if !state.share.accepts_work() {
+                state.picker = None;
             }
             vec![Effect::SelectOffer(commit), Effect::Redraw]
         }
@@ -3453,22 +3615,32 @@ fn selected_agent(state: &UiState) -> Option<&AgentJob> {
 }
 
 fn view_agent(state: &mut UiState) -> Vec<Effect> {
+    if state.share.on && !state.share.accepts_work() {
+        return attach::refuse_action(state);
+    }
     let Some(id) = selected_agent(state).map(|a| a.id.clone()) else {
+        state.switcher.view = agents::AgentView::Viewing;
         return vec![Effect::Redraw];
     };
+    state.switcher.view = agents::AgentView::Viewing;
     state.switcher.commit_viewing(id.clone());
     vec![Effect::FetchAgentOutput(id), Effect::Redraw]
 }
 
-fn stop_agent(state: &UiState) -> Vec<Effect> {
+fn stop_agent(state: &mut UiState) -> Vec<Effect> {
     match selected_agent(state).filter(|a| a.running()) {
-        Some(a) => vec![
-            Effect::StopAgent {
-                id: a.id.clone(),
-                desc: a.desc.clone(),
-            },
-            Effect::Redraw,
-        ],
+        Some(a) => {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
+            vec![
+                Effect::StopAgent {
+                    id: a.id.clone(),
+                    desc: a.desc.clone(),
+                },
+                Effect::Redraw,
+            ]
+        }
         None => Vec::new(),
     }
 }
@@ -3499,7 +3671,6 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                         state.switcher.close();
                         vec![Effect::Redraw]
                     } else {
-                        state.switcher.view = AgentView::Viewing;
                         view_agent(state)
                     }
                 }
@@ -3681,9 +3852,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
-    if pasted_escape(state, &key, now) {
-        return Vec::new();
-    }
+    let key = pasted_escape_as_text(state, key, now);
     let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
@@ -3698,12 +3867,22 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     fx
 }
 
-fn pasted_escape(state: &UiState, key: &KeyEvent, now: Instant) -> bool {
-    key.code == KeyCode::Esc
-        && key.modifiers == KeyModifiers::NONE
-        && state.dialog.is_none()
-        && state.viewer.is_none()
-        && state.composer.burst_continues_at(now)
+fn pasted_escape_as_text(state: &mut UiState, key: KeyEvent, now: Instant) -> KeyEvent {
+    if key.code != KeyCode::Esc
+        || key.modifiers != KeyModifiers::NONE
+        || state.dialog.is_some()
+        || state.viewer.is_some()
+    {
+        return key;
+    }
+    if state.composer.escape_is_pasted_at(now) {
+        return KeyEvent {
+            code: KeyCode::Char('\x1b'),
+            ..key
+        };
+    }
+    state.composer.note_escape(now);
+    key
 }
 
 fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
@@ -3803,6 +3982,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         if ctrl && key.code == KeyCode::Char('c') {
             let answer = dialog.cancel_response();
             state.dialog = None;
+            stopping::began(state);
             return vec![Effect::Answer(answer), Effect::Abort, Effect::Redraw];
         }
         let bypass = dialog.bypasses_gate(&key);
@@ -3840,6 +4020,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if state.ctrl_x {
         state.ctrl_x = false;
         if ctrl && key.code == KeyCode::Char('k') {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
             return vec![Effect::KillBackground];
         }
         return vec![Effect::Redraw];
@@ -3992,13 +4175,16 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if state.is_generating() {
+                state.press = None;
+                if stopping::current(state).is_some() {
+                    return stopping::exit_asked(state, stopping::ExitKey::CtrlC);
+                }
                 state.set_draft("");
                 state.history_pos = None;
                 state.history_browsing = false;
                 state.history_stash_menu_dismissed = None;
                 state.menu_dismissed = None;
-                state.press = None;
-                return vec![Effect::Abort, Effect::RedrawNow];
+                return stopping::exit_asked(state, stopping::ExitKey::CtrlC);
             }
             if state.arm(PressKind::ExitCtrlC) {
                 return vec![Effect::Quit];
@@ -4010,7 +4196,11 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             state.menu_dismissed = None;
             return vec![Effect::Redraw];
         }
-        KeyCode::Char('d') if ctrl && state.draft_is_empty() && !state.is_generating() => {
+        KeyCode::Char('d') if ctrl && state.draft_is_empty() && state.is_generating() => {
+            state.press = None;
+            return stopping::exit_asked(state, stopping::ExitKey::CtrlD);
+        }
+        KeyCode::Char('d') if ctrl && state.draft_is_empty() => {
             if state.arm(PressKind::ExitCtrlD) {
                 return vec![Effect::Quit];
             }
@@ -4019,6 +4209,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         KeyCode::Esc => {
             if state.is_generating() {
                 state.press = None;
+                if stopping::current(state).is_some() {
+                    return vec![Effect::RedrawNow];
+                }
+                stopping::began(state);
                 return vec![Effect::Abort, Effect::RedrawNow];
             }
             if state.draft_is_empty() {
@@ -4213,6 +4407,22 @@ impl UiState {
         self.composer.set_text(text);
         self.composer.set_shell_raw(false);
         self.normalize_shell();
+    }
+
+    pub fn set_draft_restored(&mut self, text: &str) {
+        self.shell_mode = false;
+        if let Some(body) = text.strip_prefix('!')
+            && self.dialog.is_none()
+        {
+            self.composer
+                .set_text_with_pastes(body, &self.session_pastes);
+            self.composer.set_shell_raw(true);
+            self.shell_mode = true;
+            return;
+        }
+        self.composer
+            .set_text_with_pastes(text, &self.session_pastes);
+        self.composer.set_shell_raw(false);
     }
 
     fn normalize_shell(&mut self) {

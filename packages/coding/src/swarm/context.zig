@@ -19,6 +19,7 @@ pub const ProcessTeammate = struct {
     lease: SessionId = SessionId.single,
     name: []u8, // sanitized
     worktree_path: []u8, // 空 = 无 worktree
+    worktree_made: ?@import("../sandbox/git_confinement.zig").DirIdentity = null,
     repo: []u8, // git repo 根(removeWorktree 的 git -C);空 = 用进程 cwd
 };
 
@@ -98,6 +99,7 @@ pub const SwarmContext = struct {
     /// SW6:进程外 teammate 追踪(pid + name + worktree),供 lead 关闭时 kill + removeWorktree
     /// (in-process teammate 在 teammates registry;out-of-process 是独立进程,lead 只持记录)。
     process_teammates: std.ArrayList(ProcessTeammate) = .empty,
+    repository_programs: @import("metacodes-base").util.controller_git.RepositoryPrograms = .configured,
 
     // teammates registry 构造参数(TeamCreate 时据此建;dupe 自 App)。
     api_key: []const u8 = "",
@@ -120,6 +122,15 @@ pub const SwarmContext = struct {
     limits: ?@import("metacodes-ai").api.model_limits.ModelLimitsSource = null,
     token_renewal: @import("metacodes-ai").client.TokenRenewal = .{},
     agent_jobs: ?*AgentJobRegistry = null,
+
+    fn clearWorktree(self: *SwarmContext, teammate: *const ProcessTeammate) void {
+        if (teammate.worktree_path.len == 0) return;
+        if (teammate.worktree_made) |made| if (!made.isStillAt(self.allocator, teammate.worktree_path)) {
+            @import("metacodes-base").util.log.warn("swarm", "worktree {s} is not the directory made for {s}; it is kept", .{ teammate.worktree_path, teammate.name });
+            return;
+        };
+        @import("teammate_process.zig").removeWorktree(self.allocator, teammate.worktree_path, teammate.repo, self.repository_programs, null);
+    }
 
     /// 非阻塞 reap:对进程外 teammate waitpid(WNOHANG),已退出的收尸+removeWorktree+摘除记录。
     /// 返回仍存活的数量。POSIX only(Windows 上没有 waitpid,直接报 0;列表本身未必为空,
@@ -146,8 +157,7 @@ pub const SwarmContext = struct {
             // 已被收过)→ 同样清记录,绝不当"存活"(否则 terminate 白等宽限期)。r==0:仍活着。
             if (r == pt.pid or r == -1) {
                 // 进程已死/不存在 → 清 worktree(无写入竞态)+ 释放记录。
-                if (pt.worktree_path.len > 0)
-                    @import("teammate_process.zig").removeWorktree(self.allocator, pt.worktree_path, pt.repo, null);
+                self.clearWorktree(pt);
                 self.allocator.free(pt.name);
                 self.allocator.free(pt.worktree_path);
                 self.allocator.free(pt.repo);
@@ -189,8 +199,7 @@ pub const SwarmContext = struct {
                 wait_rc = std.c.waitpid(@intCast(pt.pid), &status, 0);
                 if (wait_rc != -1 or std.c._errno().* != @intFromEnum(std.c.E.INTR)) break;
             }
-            if (pt.worktree_path.len > 0)
-                @import("teammate_process.zig").removeWorktree(self.allocator, pt.worktree_path, pt.repo, null);
+            self.clearWorktree(pt);
             self.allocator.free(pt.name);
             self.allocator.free(pt.worktree_path);
             self.allocator.free(pt.repo);

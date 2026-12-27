@@ -23,6 +23,7 @@ pub const Outputs = struct {
     http_answer_test_cmd: *std.Build.Step.Run,
     keep_server_open_test_cmd: *std.Build.Step.Run,
     project_rules_gate_test_cmd: *std.Build.Step.Run,
+    sandbox_routes_test_cmd: *std.Build.Step.Run,
     bench_consumer_contract_test_cmd: *std.Build.Step.Run,
     model_name_test_cmd: *std.Build.Step.Run,
     test_ids_check_cmd: *std.Build.Step.Run,
@@ -124,6 +125,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const project_rules_gate_test_step = b.step("test:project-rules-gate", "Test that every child agent loop runs under the parent Run's project rule gate and every TUI Run asks for it");
     project_rules_gate_test_step.dependOn(&project_rules_gate_test_cmd.step);
     units_test_step.dependOn(&project_rules_gate_test_cmd.step);
+    const sandbox_routes_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_sandbox_routes_discipline",
+        "-v",
+    });
+    const sandbox_routes_test_step = b.step("test:sandbox-routes", "Test that host Git commands, process starts and direct file accesses are listed with where they run while the sandbox is on");
+    sandbox_routes_test_step.dependOn(&sandbox_routes_test_cmd.step);
+    units_test_step.dependOn(&sandbox_routes_test_cmd.step);
     const bench_consumer_contract_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -331,6 +342,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .http_answer_test_cmd = http_answer_test_cmd,
         .keep_server_open_test_cmd = keep_server_open_test_cmd,
         .project_rules_gate_test_cmd = project_rules_gate_test_cmd,
+        .sandbox_routes_test_cmd = sandbox_routes_test_cmd,
         .bench_consumer_contract_test_cmd = bench_consumer_contract_test_cmd,
         .model_name_test_cmd = model_name_test_cmd,
         .test_ids_check_cmd = test_ids_check_cmd,

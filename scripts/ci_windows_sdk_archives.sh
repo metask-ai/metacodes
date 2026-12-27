@@ -17,6 +17,12 @@ runner=("$temp"/sdk/*/bin/metacodes-runner.exe)
 "${runner[0]}" doctor --strict
 echo "::endgroup::"
 
+echo "::group::Separate runner archive on the SDK archive"
+bundle=("$temp"/sdk/*/)
+addon=("$dist"/agentcore-runner-*.zip)
+python scripts/agentcore_release.py check-runner --bundle "${bundle[0]}" --runner "${addon[0]}"
+echo "::endgroup::"
+
 echo "::group::Node package end-to-end suite"
 node -p 'process.version + " " + process.arch'
 tar -xzf "$dist"/metacodes-node-*.tgz -C "$temp/node"

@@ -641,10 +641,6 @@ fn a_metask_sign_in_goes_to_its_gateway_with_its_token_and_model() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "#1780: the kernel reads METASK_SITE_URL from the CRT copy of the environment, so on Windows the renewal would reach the real Metask site"
-)]
 fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
     locked(|| {
         let site = MockProvider::start(vec![Step::Json(
@@ -656,9 +652,13 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
             })
             .to_string(),
         )]);
-        unsafe { std::env::set_var("METASK_SITE_URL", site.origin()) };
         let boot = Boot::new();
         let gateway = boot.provider.origin();
+        let sites = kernel_support::SiteEnv::loopback(
+            &site.origin(),
+            &gateway,
+            &kernel_support::closed_loopback_origin(),
+        );
         let stored = |expires_at: i64| {
             json!({
                 "schema_version": 1,
@@ -677,6 +677,7 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
                 &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
             )
             .start();
+        kernel_support::assert_kernel_sites_are_loopback(s.kernel());
         assert_eq!(
             s.kernel().route_summary().expect("route").provider,
             "metask"
@@ -686,7 +687,7 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
             &stored(now - 60),
         );
         let (head, _) = s.first_request();
-        unsafe { std::env::remove_var("METASK_SITE_URL") };
+        drop(sites);
         assert!(carries(&head, "tok-renewed-1212"), "{head:?}");
         assert!(
             site.seen()
@@ -1393,6 +1394,358 @@ fn refresh_offers(screen: &mut Screen, s: &mut Started) {
         .inbox
         .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
     screen.event(s, metacodes_tui::app::Event::Kernel(msg));
+}
+
+const PIN_LACKING_MODELS: &str = r#"{"data":[{"id":"qwen4-max","max_tokens":8192,"max_input_tokens":128000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}]}"#;
+const UNAVAILABLE_DEFAULT: &str = "The default model stored with /model (offer ";
+
+fn pinned_on_the_gateway(gateway: &MockProvider) -> (String, String) {
+    let mut s = Boot::new()
+        .aimed_at_mock()
+        .env("METACODES_PROVIDER", "deepseek")
+        .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+        .file("oauth/metask.json", &signed_in_to(gateway).to_string())
+        .start();
+    let listed = refresh(&mut s);
+    let offer = listed["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| {
+            o["provider"] == "metask"
+                && o["model"] == "glm-5.3"
+                && o["protocol"] == "anthropic_messages"
+        })
+        .cloned()
+        .expect("the gateway's glm-5.3 Messages offer");
+    let commit = Commit {
+        offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+        revision: offer["revision"].as_u64().unwrap_or(0),
+        display_name: "glm-5.3".into(),
+        controls: Vec::new(),
+        effort_label: None,
+        scope: Scope::Global,
+    };
+    s.kernel().select_offer(&commit).expect("select");
+    let state = s.boot.sandbox.state.clone();
+    let stored = std::fs::read_to_string(state.join("config.json")).expect("config written");
+    assert!(stored.contains("pinned_offer"), "{stored}");
+    drop(s);
+    forget_the_gateway_list_this_process_holds();
+    let _ = std::fs::remove_dir_all(state.join("cache"));
+    (commit.offer_id, stored)
+}
+
+fn upgraded_start(gateway: &MockProvider, stored: &str) -> Started {
+    Boot::new()
+        .file("config.json", stored)
+        .file("oauth/metask.json", &signed_in_to(gateway).to_string())
+        .file(
+            "auth.json",
+            &json!({"selected_model": "qwen4-max"}).to_string(),
+        )
+        .start()
+}
+
+fn unavailable_default_notices(s: &mut Started) -> Vec<String> {
+    s.kernel()
+        .session_info()
+        .notices
+        .into_iter()
+        .filter(|n| n.starts_with(UNAVAILABLE_DEFAULT))
+        .collect()
+}
+
+#[test]
+fn a_stored_default_no_kept_list_has_is_found_in_the_fetched_list_and_used() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Json(GATEWAY_MODELS.into()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut s = upgraded_start(&gateway, &stored);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "glm-5.3");
+        assert_eq!(route.offer_id.as_deref(), Some(offer_id.as_str()));
+        assert_eq!(model_list_requests(&gateway), 2);
+        assert!(
+            unavailable_default_notices(&mut s).is_empty(),
+            "{:?}",
+            s.kernel().session_info().notices
+        );
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_stored_default_whose_list_cannot_be_fetched_is_reported_and_stays_stored() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Status(503, json!({"error": "unavailable"}).to_string()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut s = upgraded_start(&gateway, &stored);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        assert_eq!(model_list_requests(&gateway), 2);
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        let notice = &notices[0];
+        assert!(notice.contains(&offer_id), "{notice}");
+        assert!(
+            notice.contains(") is unavailable for now: Metask's model list could not be fetched ("),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("; this session uses qwen4-max · "),
+            "{notice}"
+        );
+        assert!(notice.contains("It stays the default in "), "{notice}");
+        no_secret_in(notice);
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_stored_default_the_fetched_list_lacks_is_reported_and_stays_stored() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Json(PIN_LACKING_MODELS.into()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut s = upgraded_start(&gateway, &stored);
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        assert_eq!(model_list_requests(&gateway), 2);
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        let notice = &notices[0];
+        assert!(notice.contains(&offer_id), "{notice}");
+        assert!(
+            notice.contains(") is unavailable for now: Metask's model list does not have it; "),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("; this session uses qwen4-max · "),
+            "{notice}"
+        );
+        assert!(notice.contains("It stays the default in "), "{notice}");
+        no_secret_in(notice);
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_stored_default_whose_gateway_is_slow_gives_up_within_the_listing_deadline() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::LateJson(std::time::Duration::from_secs(12), GATEWAY_MODELS.into()),
+        ]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let started = Instant::now();
+        let mut s = upgraded_start(&gateway, &stored);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(4500),
+            "startup waited {elapsed:?} for a slow model list"
+        );
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        assert_eq!(model_list_requests(&gateway), 2);
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        let notice = &notices[0];
+        assert!(notice.contains(&offer_id), "{notice}");
+        assert!(notice.contains("no answer in time"), "{notice}");
+        assert!(
+            notice.contains("; this session uses qwen4-max · "),
+            "{notice}"
+        );
+        assert!(notice.contains("It stays the default in "), "{notice}");
+        no_secret_in(notice);
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
+}
+
+#[test]
+fn a_resolved_stored_default_and_no_default_make_no_list_request() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![Step::Json(GATEWAY_MODELS.into())]);
+        let mut setup = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        let listed = refresh(&mut setup);
+        let offer = listed["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| {
+                o["provider"] == "metask"
+                    && o["model"] == "glm-5.3"
+                    && o["protocol"] == "anthropic_messages"
+            })
+            .cloned()
+            .expect("the gateway's glm-5.3 Messages offer");
+        let commit = Commit {
+            offer_id: offer["offer_id"].as_str().unwrap().to_string(),
+            revision: offer["revision"].as_u64().unwrap_or(0),
+            display_name: "glm-5.3".into(),
+            controls: Vec::new(),
+            effort_label: None,
+            scope: Scope::Global,
+        };
+        setup.kernel().select_offer(&commit).expect("select");
+        let stored = std::fs::read_to_string(setup.boot.sandbox.state.join("config.json"))
+            .expect("config written");
+        drop(setup);
+
+        let before_resolved = model_list_requests(&gateway);
+        let mut resolved = upgraded_start(&gateway, &stored);
+        assert_eq!(
+            resolved.kernel().route_summary().expect("route").model,
+            "glm-5.3"
+        );
+        assert_eq!(model_list_requests(&gateway), before_resolved);
+        drop(resolved);
+
+        let before_none = model_list_requests(&gateway);
+        let mut none = Boot::new()
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "qwen4-max"}).to_string(),
+            )
+            .start();
+        assert_eq!(
+            none.kernel().route_summary().expect("route").model,
+            "qwen4-max"
+        );
+        assert_eq!(model_list_requests(&gateway), before_none);
+    });
+}
+
+#[test]
+fn a_slow_token_renewal_at_startup_finishes_in_background_and_reuses_the_token() {
+    locked(|| {
+        let site = MockProvider::start(vec![Step::LateJson(
+            std::time::Duration::from_secs(5),
+            json!({
+                "access_token": "tok-renewed-5s",
+                "refresh_token": "refresh-renewed-5s",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        )]);
+        let gateway = MockProvider::start(vec![Step::Json(GATEWAY_MODELS.into())]);
+        let (offer_id, stored) = pinned_on_the_gateway(&gateway);
+        let mut boot = Boot::new();
+        boot.provider = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Text("ok".into()),
+            Step::Text("ok".into()),
+        ]);
+        let gateway_origin = boot.provider.origin();
+        let sites = kernel_support::SiteEnv::loopback(
+            &site.origin(),
+            &gateway_origin,
+            &kernel_support::closed_loopback_origin(),
+        );
+        let now = metacodes_tui::route::start::now_seconds();
+        let expired = json!({
+            "schema_version": 1,
+            "access_token": "tok-stale-0",
+            "refresh_token": "refresh-0",
+            "expires_at": now - 60,
+            "gateway_url": gateway_origin,
+        })
+        .to_string();
+        let started = Instant::now();
+        let mut s = boot
+            .file("config.json", &stored)
+            .file("oauth/metask.json", &expired)
+            .file(
+                "auth.json",
+                &json!({"selected_model": "qwen4-max"}).to_string(),
+            )
+            .start();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(4500),
+            "startup waited {elapsed:?} for a slow token renewal"
+        );
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.model, "qwen4-max");
+        let notices = unavailable_default_notices(&mut s);
+        assert_eq!(notices.len(), 1, "{:?}", s.kernel().session_info().notices);
+        assert!(notices[0].contains(&offer_id), "{:?}", notices[0]);
+        assert!(notices[0].contains("no answer in time"), "{:?}", notices[0]);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let oauth_path = s.boot.sandbox.state.join("oauth/metask.json");
+        loop {
+            let saved = std::fs::read_to_string(&oauth_path).unwrap_or_default();
+            if saved.contains("tok-renewed-5s") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rotated token was not saved in background: {saved}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        s.kernel().run_input("hello").expect("run");
+        let msg_deadline = Instant::now() + kernel_support::TIMEOUT;
+        let head = loop {
+            if let Some(found) = s
+                .boot
+                .provider
+                .seen()
+                .into_iter()
+                .find(|h| h.path.ends_with("/v1/messages"))
+            {
+                break found;
+            }
+            assert!(
+                Instant::now() < msg_deadline,
+                "no /v1/messages request reached the gateway: {:?}",
+                s.boot.provider.seen()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        s.kernel().abort();
+        s.inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        drop(sites);
+        assert!(carries(&head, "tok-renewed-5s"), "{head:?}");
+        let token_requests = site
+            .seen()
+            .iter()
+            .filter(|h| h.path.ends_with("/api/oauth/token"))
+            .count();
+        assert_eq!(token_requests, 1, "{:?}", site.seen());
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).expect("config kept");
+        assert_eq!(config, stored);
+    });
 }
 
 #[test]
@@ -2986,30 +3339,7 @@ fn compiled_claude_fallback_cold_start_preserves_flag_and_auth_effort() {
     });
 }
 
-struct SiteUrlGuard(Option<String>);
-
-impl SiteUrlGuard {
-    fn set(url: &str) -> Self {
-        let prev = std::env::var("METASK_SITE_URL").ok();
-        unsafe { std::env::set_var("METASK_SITE_URL", url) };
-        Self(prev)
-    }
-}
-
-impl Drop for SiteUrlGuard {
-    fn drop(&mut self) {
-        match &self.0 {
-            Some(prev) => unsafe { std::env::set_var("METASK_SITE_URL", prev) },
-            None => unsafe { std::env::remove_var("METASK_SITE_URL") },
-        }
-    }
-}
-
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "#1780: the kernel reads METASK_SITE_URL from the CRT copy of the environment, so on Windows this sign-in would reach the real Metask site"
-)]
 fn metask_login_completes_every_offered_level_against_linked_kernel() {
     use metacodes_tui::app::metask::parse_models;
     use metacodes_tui::app::model_picker::control_slots;
@@ -3077,6 +3407,7 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         let userinfo = json!({"name": "Ada"}).to_string();
 
         let run_poll = |s: &mut Started| -> Value {
+            kernel_support::assert_kernel_sites_are_loopback(s.kernel());
             s.kernel()
                 .call(&Call::Json(
                     Slot::LoginBegin,
@@ -3123,8 +3454,12 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             (site, gateway)
         };
 
-        let (site, _gateway) = start_login_servers();
-        let _guard = SiteUrlGuard::set(&site.origin());
+        let (site, gateway) = start_login_servers();
+        let sites = kernel_support::SiteEnv::loopback(
+            &site.origin(),
+            &gateway.origin(),
+            &kernel_support::closed_loopback_origin(),
+        );
         let mut s = Boot::new().start();
         let polled = run_poll(&mut s);
         let parsed = parse_models(&polled);
@@ -3214,7 +3549,7 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
         let _ = s
             .kernel()
             .call(&Call::Json(Slot::LoginCancel, String::new()));
-        drop(_guard);
+        drop(sites);
 
         if require_all_new_spec_levels {
             for expected in [
@@ -3245,8 +3580,12 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             );
         }
         for (model_id, effort) in choices_to_verify {
-            let (site, _gateway) = start_login_servers();
-            let _guard = SiteUrlGuard::set(&site.origin());
+            let (site, gateway) = start_login_servers();
+            let _sites = kernel_support::SiteEnv::loopback(
+                &site.origin(),
+                &gateway.origin(),
+                &kernel_support::closed_loopback_origin(),
+            );
             let mut s = Boot::new().start();
             let _ = run_poll(&mut s);
             let req = json!({

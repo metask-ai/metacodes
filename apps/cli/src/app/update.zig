@@ -27,6 +27,7 @@ const release_source = @import("release_source.zig");
 const release_fetch = @import("release_fetch.zig");
 const unit_archive = @import("metacodes-base").util.unit_archive;
 const state_root = @import("metacodes-base").util.state_root;
+const state_recovery = @import("metacodes-base").app.state_recovery;
 const time = @import("metacodes-base").util.time;
 
 pub const Pid = process_scan.Pid;
@@ -714,7 +715,8 @@ pub fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, se
 }
 
 /// Run an installer: with the console inherited under --verbose, else with its
-/// output captured and shown only when it fails. On
+/// output captured: its warnings and recovery line are shown, the rest only
+/// when it fails. On
 /// Windows the running executable is renamed aside first, and back if the
 /// installer failed before replacing it.
 fn delegate(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, argv: []const []const u8, log: Log) !void {
@@ -750,17 +752,17 @@ fn runInstaller(arena: std.mem.Allocator, argv: []const ?[*:0]const u8, log: Log
         log.w.writeAll(captured.stdout) catch {};
         log.w.writeAll(captured.stderr) catch {};
     } else {
-        writeInstallerWarnings(log.w, captured.stdout);
-        writeInstallerWarnings(log.w, captured.stderr);
+        writeInstallerNotices(log.w, captured.stdout);
+        writeInstallerNotices(log.w, captured.stderr);
     }
     return captured.exit_code;
 }
 
-fn writeInstallerWarnings(w: *std.Io.Writer, text: []const u8) void {
+fn writeInstallerNotices(w: *std.Io.Writer, text: []const u8) void {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
-        if (!std.mem.startsWith(u8, line, "warning: ")) continue;
+        if (!std.mem.startsWith(u8, line, "warning: ") and !state_recovery.isReportLine(line)) continue;
         w.writeAll(line) catch return;
         w.writeByte('\n') catch return;
     }
@@ -990,11 +992,16 @@ test "update removeLibexecOldLeftovers deletes only metacodes pid-suffixed .old 
     for (kept) |rel| try tmp.dir.access(testing.io, rel, .{});
 }
 
-test "update writeInstallerWarnings forwards only warning lines" {
+test "update writeInstallerNotices forwards only warning lines and the recovery line" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    writeInstallerWarnings(&out.writer, "installed metacodes\nwarning: lean kernel unavailable\r\nordinary line\nwarning: second\n");
+    writeInstallerNotices(&out.writer, "installed metacodes\nwarning: lean kernel unavailable\r\nordinary line\nwarning: second\n");
     try testing.expectEqualStrings("warning: lean kernel unavailable\nwarning: second\n", out.written());
+
+    var recovery: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer recovery.deinit();
+    writeInstallerNotices(&recovery.writer, "recovered settings from /p/state (left in place)\n  recovered config.json\nmoved nothing\ncould not recover your sign-in, settings and sessions from /p/state: /p/state (AccessDenied); it is tried again next time\nthe earlier sign-in and keys stay in /p/state (auth.json): sign in again, or copy them into /h/.metacodes if you need them\n");
+    try testing.expectEqualStrings("recovered settings from /p/state (left in place)\ncould not recover your sign-in, settings and sessions from /p/state: /p/state (AccessDenied); it is tried again next time\nthe earlier sign-in and keys stay in /p/state (auth.json): sign in again, or copy them into /h/.metacodes if you need them\n", recovery.written());
 }
 
 test "update removeOldExecutables removes renamed product executables only" {

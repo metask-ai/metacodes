@@ -62,8 +62,8 @@ pub const Error = error{
 /// The origin every address of `grant` hangs off: `METACODES_OPENROUTER_URL`
 /// when it is one this module takes (`originAccepted`), else the profile's.
 pub fn origin(grant: KeyGrant) []const u8 {
-    const raw = std.c.getenv(ORIGIN_ENV) orelse return grant.origin;
-    const text = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    const raw = auth.overrideFromEnv(ORIGIN_ENV) orelse return grant.origin;
+    const text = std.mem.trimEnd(u8, raw, "/");
     return if (originAccepted(text)) text else grant.origin;
 }
 

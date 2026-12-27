@@ -449,6 +449,14 @@ fn reask(state: &mut UiState, question: &str) -> Vec<Effect> {
     Vec::new()
 }
 
+pub fn asks_by_itself(state: &UiState) -> bool {
+    state
+        .feedback
+        .flow
+        .as_ref()
+        .is_some_and(|f| f.kind == Kind::Error && f.step == Step::Attach)
+}
+
 pub fn awaiting_yes_or_no(state: &UiState) -> bool {
     state
         .feedback
@@ -607,7 +615,10 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
             say(
                 state,
                 CellKind::ResultWarn,
-                &format!("The session files could not be read ({err}); nothing more was sent."),
+                &format!(
+                    "The session files could not be attached: {}; nothing more was sent.",
+                    super::load_failure::in_words(&err)
+                ),
             );
             close(state)
         }
@@ -616,7 +627,8 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
                 state,
                 CellKind::ResultWarn,
                 &format!(
-                    "The session files could not be read ({err}); sending the report without them."
+                    "The session files could not be attached: {}; sending the report without them.",
+                    super::load_failure::in_words(&err)
                 ),
             );
             send(state, None)

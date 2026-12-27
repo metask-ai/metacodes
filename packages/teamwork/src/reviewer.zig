@@ -32,7 +32,6 @@ const sync = @import("platform").sync;
 const swarm_team = @import("metacodes-coding").swarm.team;
 const observation = @import("metacodes-guard").tools.observation;
 const common = @import("metacodes-guard").tools.common;
-const controller_git = @import("metacodes-base").util.controller_git;
 const sandbox_config = @import("metacodes-guard").sandbox.config;
 const sandbox_exec = @import("metacodes-guard").sandbox.exec;
 const types = @import("types.zig");
@@ -430,6 +429,10 @@ pub const CheckRunner = struct {
     timeout_ms: u64 = 180_000,
     max_output_bytes: usize = 256 * 1024,
 
+    pub fn gitConfinement(self: *const CheckRunner) GitConfinement {
+        return .{ .sandbox = self.sandbox, .home_dir = self.home };
+    }
+
     pub fn run(
         self: *const CheckRunner,
         gpa: std.mem.Allocator,
@@ -505,6 +508,7 @@ pub const TreeError = error{
     /// The workspace is not inside a git work tree.
     NotARepository,
     GitFailed,
+    UnsupportedRepositoryLayout,
     /// Not implemented on this platform (Windows: see the design doc).
     Unsupported,
     PathTooLong,
@@ -512,102 +516,76 @@ pub const TreeError = error{
     OutOfMemory,
 };
 
-const scratch_index_name = "tree-index.tmp";
+const git_confinement = @import("metacodes-coding").sandbox.git_confinement;
+pub const GitConfinement = git_confinement.GitConfinement;
+pub const seat_git: GitConfinement = .{ .host_lookup = .sandboxed };
+
 const git_timeout_ms: u64 = 60_000;
 
 /// The tree id of the workspace as it is on disk: tracked changes and
 /// untracked, non-ignored files included, staged or not. Computed with a
-/// throwaway copy of the index under `scratch_dir` (outside the workspace),
+/// throwaway copy of the index in a directory of its own under `scratch_dir`,
 /// so the workspace's own index and files are untouched; the only side
 /// effect is blob objects in the repository's object store. Repository hooks,
 /// fsmonitor and content filters are disabled for controller invocations.
-pub fn workspaceTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, abort: ?*const AbortSignal) TreeError!TreeId {
-    const scratch = try std.fs.path.joinZ(gpa, &.{ scratch_dir, scratch_index_name });
-    defer gpa.free(scratch);
-    defer pfs.unlinkPath(scratch.ptr) catch {};
-    return workspaceTreeWithIndex(gpa, workspace, scratch, abort);
+pub fn workspaceTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId {
+    return stageTree(gpa, workspace, scratch_dir, null, confinement, abort);
 }
 
 /// Rebuild a caller-owned scratch index and return the tree it describes.
 /// Retaining this index lets merge-back validate the same preimages at apply.
-pub fn workspaceTreeWithIndex(gpa: std.mem.Allocator, workspace: []const u8, scratch: [:0]const u8, abort: ?*const AbortSignal) TreeError!TreeId {
+pub fn workspaceTreeWithIndex(gpa: std.mem.Allocator, workspace: []const u8, scratch: [:0]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId {
+    return stageTree(gpa, workspace, std.fs.path.dirname(scratch) orelse ".", scratch, confinement, abort);
+}
+
+fn stageTree(gpa: std.mem.Allocator, workspace: []const u8, scratch_dir: []const u8, kept: ?[:0]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!TreeId {
     if (builtin.os.tag == .windows) return error.Unsupported;
-    const index_rel = (try git(gpa, workspace, null, &.{ "rev-parse", "--git-path", "index" }, abort)) orelse
+    const index_rel = (try git(gpa, workspace, &.{ "rev-parse", "--git-path", "index" }, abort)) orelse
         return error.NotARepository;
     defer gpa.free(index_rel);
     const index_text = std.mem.trimEnd(u8, index_rel, "\r\n");
     const index_path = if (std.fs.path.isAbsolute(index_text))
-        try gpa.dupe(u8, index_text)
+        try gpa.dupeZ(u8, index_text)
     else
-        try std.fs.path.join(gpa, &.{ workspace, index_text });
+        try std.fs.path.joinZ(gpa, &.{ workspace, index_text });
     defer gpa.free(index_path);
 
-    pfs.unlinkPath(scratch.ptr) catch |err| switch (err) {
-        error.NotFound => {},
-        error.UnlinkFailed => return error.GitFailed,
-    };
     // Retain indexed paths (including staged ignored files), but not the
-    // stat cache: copying the index gives it a new timestamp and invalidates
+    // stat cache: a copied index gets a new timestamp and invalidates
     // Git's racy-file protection. Re-read tracked bytes before adding new paths.
     // A repository without an index yet starts empty.
-    if (swarm_team.readFileAlloc(gpa, index_path)) |bytes| {
-        defer gpa.free(bytes);
-        run_dir.writeAtomic(scratch, bytes) catch return error.GitFailed;
-    }
-    const rehash = (try git(gpa, workspace, scratch, &.{ "add", "--renormalize", "-A" }, abort)) orelse return error.GitFailed;
-    gpa.free(rehash);
-    const add = (try git(gpa, workspace, scratch, &.{ "add", "-A" }, abort)) orelse return error.GitFailed;
-    gpa.free(add);
-    const tree = (try git(gpa, workspace, scratch, &.{"write-tree"}, abort)) orelse return error.GitFailed;
+    const indexed = git_confinement.readRegular(gpa, index_path) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.GitFailed;
+    defer if (indexed) |bytes| gpa.free(bytes);
+    const tree = git_confinement.stageWorkspace(gpa, confinement, .{
+        .repo = workspace,
+        .state_dir = scratch_dir,
+        .start = if (indexed) |bytes| .{ .index = bytes } else .empty,
+        .renormalize = true,
+        .keep_index = kept,
+        .timeout_ms = git_timeout_ms,
+    }, abort) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Aborted => error.Aborted,
+        error.UnsupportedRepositoryLayout => error.UnsupportedRepositoryLayout,
+        error.GitFailed, error.WorkspaceHidden, error.HiddenPathsMoved => error.GitFailed,
+    };
     defer gpa.free(tree);
-    return TreeId.parse(std.mem.trimEnd(u8, tree, "\r\n")) catch error.GitFailed;
+    return TreeId.parse(tree) catch error.GitFailed;
 }
 
-/// Run git in `dir`; stdout on exit 0, null otherwise. `index_file` sets
-/// `GIT_INDEX_FILE`.
-fn git(gpa: std.mem.Allocator, dir: []const u8, index_file: ?[]const u8, args: []const []const u8, abort: ?*const AbortSignal) TreeError!?[]u8 {
-    const prefix = try controller_git.prefix(gpa, dir, abort);
-    defer prefix.deinit(gpa);
-    var owned: std.ArrayList([:0]u8) = .empty;
-    defer {
-        for (owned.items) |arg| gpa.free(arg);
-        owned.deinit(gpa);
-    }
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.append(gpa, "/usr/bin/env");
-    if (index_file) |path| {
-        const assignment = try std.fmt.allocPrint(gpa, "GIT_INDEX_FILE={s}", .{path});
-        defer gpa.free(assignment);
-        try appendGitArgument(gpa, &owned, &argv, assignment);
-    }
-    for (prefix.items) |arg| try appendGitArgument(gpa, &owned, &argv, arg);
-    if (index_file != null) {
-        try appendGitArgument(gpa, &owned, &argv, "-c");
-        try appendGitArgument(gpa, &owned, &argv, "core.splitIndex=false");
-    }
-    for (args) |arg| try appendGitArgument(gpa, &owned, &argv, arg);
-    try argv.append(gpa, null);
-    const out = common.spawnCaptureWithStderrTimed(argv.items, gpa, abort, git_timeout_ms, null, 64 * 1024, dir) catch |err| switch (err) {
-        error.Aborted => return error.Aborted,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.GitFailed,
+/// Run git in `dir`; stdout on exit 0, null otherwise.
+fn git(gpa: std.mem.Allocator, dir: []const u8, args: []const []const u8, abort: ?*const AbortSignal) TreeError!?[]u8 {
+    const out = seat_git.run(gpa, .{ .repo = dir, .args = args, .timeout_ms = git_timeout_ms, .max_bytes = 64 * 1024, .abort = abort }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Aborted => error.Aborted,
+        else => error.GitFailed,
     };
     gpa.free(out.stderr);
-    if (out.exit_code != 0 or !out.capture_complete) {
+    if (out.exit_code != 0) {
         gpa.free(out.stdout);
         return null;
     }
     return out.stdout;
-}
-
-fn appendGitArgument(gpa: std.mem.Allocator, owned: *std.ArrayList([:0]u8), argv: *std.ArrayList(?[*:0]const u8), arg: []const u8) error{OutOfMemory}!void {
-    const z = try gpa.dupeZ(u8, arg);
-    owned.append(gpa, z) catch |err| {
-        gpa.free(z);
-        return err;
-    };
-    try argv.append(gpa, z.ptr);
 }
 
 // ── judging a review ────────────────────────────────────────────────────────
@@ -768,8 +746,8 @@ pub fn judgeSeatReview(gpa: std.mem.Allocator, run: *const run_dir.RunDir, seat:
 }
 
 /// Whether `approval` still holds for the workspace as it is now.
-pub fn confirmApproval(gpa: std.mem.Allocator, approval: Approval, workspace: []const u8, scratch_dir: []const u8, abort: ?*const AbortSignal) TreeError!ApprovalStatus {
-    return approval.status(try workspaceTree(gpa, workspace, scratch_dir, abort));
+pub fn confirmApproval(gpa: std.mem.Allocator, approval: Approval, workspace: []const u8, scratch_dir: []const u8, confinement: GitConfinement, abort: ?*const AbortSignal) TreeError!ApprovalStatus {
+    return approval.status(try workspaceTree(gpa, workspace, scratch_dir, confinement, abort));
 }
 
 // ── packet ──────────────────────────────────────────────────────────────────
@@ -957,18 +935,18 @@ const Fixture = struct {
     }
 
     fn gitInit(self: *const Fixture) !void {
-        const out = (try git(testing.allocator, self.workspace(), null, &.{ "init", "-q" }, null)) orelse return error.GitInitFailed;
+        const out = (try git(testing.allocator, self.workspace(), &.{ "init", "-q" }, null)) orelse return error.GitInitFailed;
         testing.allocator.free(out);
     }
 
     fn gitConfig(self: *const Fixture, key: []const u8, value: []const u8) !void {
-        const out = (try git(testing.allocator, self.workspace(), null, &.{ "config", "--local", key, value }, null)) orelse return error.GitConfigFailed;
+        const out = (try git(testing.allocator, self.workspace(), &.{ "config", "--local", key, value }, null)) orelse return error.GitConfigFailed;
         testing.allocator.free(out);
     }
 
     fn tree(self: *const Fixture) !TreeId {
         var buf: run_dir.PathBuf = undefined;
-        return workspaceTree(testing.allocator, self.workspace(), try self.seatDir(&buf), null);
+        return workspaceTree(testing.allocator, self.workspace(), try self.seatDir(&buf), .{}, null);
     }
 
     fn context(self: *const Fixture, observed: Observed, check: ?config.CheckCommand, t: TreeId, round: u32) Context {
@@ -1160,7 +1138,7 @@ test "reviewer L2: an approval is stale once the tree changes, and a reviewer ma
 
     const before = try fx.tree();
     // Computing the tree leaves the workspace's own index alone.
-    var status_out = (try git(testing.allocator, fx.workspace(), null, &.{ "status", "--porcelain" }, null)).?;
+    var status_out = (try git(testing.allocator, fx.workspace(), &.{ "status", "--porcelain" }, null)).?;
     try testing.expectEqualStrings("?? main.zig\n", status_out);
     testing.allocator.free(status_out);
 
@@ -1180,10 +1158,10 @@ test "reviewer L2: an approval is stale once the tree changes, and a reviewer ma
     // A zero-edit review approves the tree it saw.
     const outcome = try judgeSeat(testing.allocator, &fx.run, fx.seat, &fx.ledger, fx.context(.{ .calls = &observed }, null, edited, 1));
     const approval = outcome.approved;
-    try testing.expectEqual(ApprovalStatus.current, try confirmApproval(testing.allocator, approval, fx.workspace(), scratch, null));
+    try testing.expectEqual(ApprovalStatus.current, try confirmApproval(testing.allocator, approval, fx.workspace(), scratch, .{}, null));
     // Any later change, even a new untracked file, makes it stale.
     try fx.workspaceFile("extra.txt", "x\n");
-    try testing.expectEqual(ApprovalStatus.stale, try confirmApproval(testing.allocator, approval, fx.workspace(), scratch, null));
+    try testing.expectEqual(ApprovalStatus.stale, try confirmApproval(testing.allocator, approval, fx.workspace(), scratch, .{}, null));
     // Ignored build output does not.
     try fx.workspaceFile(".gitignore", "zig-out/\nextra.txt\n");
     const ignored_now = try fx.tree();
@@ -1191,11 +1169,11 @@ test "reviewer L2: an approval is stale once the tree changes, and a reviewer ma
     try util_fs.mkdirParents(try std.fmt.bufPrint(&util_buf, "{s}/zig-out", .{fx.workspace()}));
     try fx.workspaceFile("zig-out/bin", "binary");
     try testing.expect((try fx.tree()).eql(ignored_now));
-    status_out = (try git(testing.allocator, fx.workspace(), null, &.{ "diff", "--cached", "--name-only" }, null)).?;
+    status_out = (try git(testing.allocator, fx.workspace(), &.{ "diff", "--cached", "--name-only" }, null)).?;
     defer testing.allocator.free(status_out);
     try testing.expectEqualStrings("", status_out);
 
-    try testing.expectError(error.NotARepository, workspaceTree(testing.allocator, scratch, scratch, null));
+    try testing.expectError(error.NotARepository, workspaceTree(testing.allocator, scratch, scratch, .{}, null));
 }
 
 test "reviewer L2: workspace snapshots rehash same-stat tracked edits without modifying the user index" {
@@ -1212,7 +1190,7 @@ test "reviewer L2: workspace snapshots rehash same-stat tracked edits without mo
     testing.allocator.free(touched.stdout);
     testing.allocator.free(touched.stderr);
     try testing.expectEqual(@as(i32, 0), touched.exit_code);
-    const staged = (try git(testing.allocator, fx.workspace(), null, &.{ "add", "tracked.txt" }, null)).?;
+    const staged = (try git(testing.allocator, fx.workspace(), &.{ "add", "tracked.txt" }, null)).?;
     testing.allocator.free(staged);
     var index_buf: run_dir.PathBuf = undefined;
     const index_path = try std.fmt.bufPrint(&index_buf, "{s}/.git/index", .{fx.workspace()});
@@ -1227,7 +1205,7 @@ test "reviewer L2: workspace snapshots rehash same-stat tracked edits without mo
     const tree = try fx.tree();
     const object = try std.fmt.allocPrint(testing.allocator, "{s}:tracked.txt", .{tree.slice()});
     defer testing.allocator.free(object);
-    const blob = (try git(testing.allocator, fx.workspace(), null, &.{ "show", object }, null)).?;
+    const blob = (try git(testing.allocator, fx.workspace(), &.{ "show", object }, null)).?;
     defer testing.allocator.free(blob);
     try testing.expectEqualStrings("new\n", blob);
     try testing.expect(tree.eql(try fx.tree()));
@@ -1243,7 +1221,7 @@ test "reviewer L2: workspace snapshots disable hooks and fsmonitor without chang
     defer fx.deinit();
     try fx.gitInit();
     try fx.workspaceFile("tracked.txt", "base\n");
-    const staged = (try git(testing.allocator, fx.workspace(), null, &.{ "add", "tracked.txt" }, null)).?;
+    const staged = (try git(testing.allocator, fx.workspace(), &.{ "add", "tracked.txt" }, null)).?;
     testing.allocator.free(staged);
 
     var index_buf: run_dir.PathBuf = undefined;
@@ -1272,7 +1250,7 @@ test "reviewer L2: workspace snapshots disable hooks and fsmonitor without chang
     const index_after = swarm_team.readFileAlloc(testing.allocator, index_path).?;
     defer testing.allocator.free(index_after);
     try testing.expectEqualSlices(u8, index_before, index_after);
-    const configured = (try git(testing.allocator, fx.workspace(), null, &.{ "config", "--local", "--get", "core.fsmonitor" }, null)).?;
+    const configured = (try git(testing.allocator, fx.workspace(), &.{ "config", "--local", "--get", "core.fsmonitor" }, null)).?;
     defer testing.allocator.free(configured);
     try testing.expectEqualStrings(".git/fsmonitor\n", configured);
 }
@@ -1305,13 +1283,13 @@ test "reviewer L2: workspace snapshots bypass clean and process filters from inc
     try testing.expect(!before.eql(after));
     const object = try std.fmt.allocPrint(testing.allocator, "{s}:one.dat", .{after.slice()});
     defer testing.allocator.free(object);
-    const blob = (try git(testing.allocator, fx.workspace(), null, &.{ "show", object }, null)).?;
+    const blob = (try git(testing.allocator, fx.workspace(), &.{ "show", object }, null)).?;
     defer testing.allocator.free(blob);
     try testing.expectEqualStrings("candidate bytes\n", blob);
     const marker = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/filter-ran", .{fx.workspace()}, 0);
     defer testing.allocator.free(marker);
     try testing.expect(!pfs.exists(marker.ptr));
-    const configured = (try git(testing.allocator, fx.workspace(), null, &.{ "config", "--file", "filters.cfg", "--get", "filter.Seat.Mixed.clean" }, null)).?;
+    const configured = (try git(testing.allocator, fx.workspace(), &.{ "config", "--file", "filters.cfg", "--get", "filter.Seat.Mixed.clean" }, null)).?;
     defer testing.allocator.free(configured);
     try testing.expectEqualStrings("/bin/sh ./filter.sh\n", configured);
 }

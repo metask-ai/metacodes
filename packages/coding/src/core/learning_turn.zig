@@ -71,12 +71,6 @@ pub fn labelled(options: ?Options, run_control: ?*const project_rule_activation.
     return armed;
 }
 
-/// METACODES_TASK_HINT, or empty (project-wide lessons). Process lifetime.
-pub fn taskHintFromEnv() []const u8 {
-    const raw = std.c.getenv(TASK_HINT_ENV) orelse return "";
-    return std.mem.span(raw);
-}
-
 pub const Options = struct {
     mode: Mode,
     /// Host-declared task name (`METACODES_TASK_HINT` in headless runs).

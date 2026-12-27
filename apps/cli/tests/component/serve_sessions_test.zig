@@ -1198,6 +1198,48 @@ test "#254 create {resume:true} restores the persisted conversation; /sessions/<
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, content, "remember the word PELICAN"));
 }
 
+test "#1826 create {resume:false} returns 409 without moving session when transcript exists in legacy root" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+
+    const wanted = "00000000000000aa00001826";
+    const id = SessionId.fromSlice(wanted).?;
+    const legacy_root = try std.fmt.allocPrint(a, "{s}-legacy", .{fx.state_root});
+    defer a.free(legacy_root);
+    try core.util_fs.mkdirParents(legacy_root);
+    try core.util_state_root.setLegacySessionsRoot(legacy_root);
+    defer core.util_state_root.resetForTest();
+
+    const cwd = try core.util_fs.getCwd(a);
+    defer a.free(cwd);
+    const legacy_dir = try core.transcript.sessionDir(a, .{ .path = legacy_root }, cwd, id);
+    defer a.free(legacy_dir);
+    const shared_dir = try core.transcript.sessionDir(a, .{ .path = fx.state_root }, cwd, id);
+    defer a.free(shared_dir);
+    try core.util_fs.mkdirParents(legacy_dir);
+    const meta_path = try std.fs.path.join(a, &.{ legacy_dir, "meta.json" });
+    defer a.free(meta_path);
+    const tr_path = try std.fs.path.join(a, &.{ legacy_dir, "transcript.jsonl" });
+    defer a.free(tr_path);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":1,\"title_guess\":\"legacy\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy marker\"}]}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = meta_path, .data = meta_bytes });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tr_path, .data = tr_bytes });
+
+    const response = try fx.call("POST", "/sessions/create", "{\"session_id\":\"" ++ wanted ++ "\"}");
+    defer a.free(response);
+    try expectStatus(response, "409");
+    try std.testing.expect(std.mem.indexOf(u8, response, "a transcript is persisted") != null);
+    const shared_tr = try std.fs.path.join(a, &.{ shared_dir, "transcript.jsonl" });
+    defer a.free(shared_tr);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, shared_tr, .{}));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, tr_path, a, .limited(1 << 16));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(tr_bytes, kept);
+}
+
 test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and zero disk mutations on future format_version" {
     const a = std.testing.allocator;
     var fx: Fixture = undefined;
@@ -1286,6 +1328,56 @@ test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and ze
     const v2c_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, mp, a, .limited(1 << 20));
     defer a.free(v2c_meta_after);
     try std.testing.expectEqualStrings(v2_corrupt_meta, v2c_meta_after);
+}
+
+test "L2 daemon POST /sessions/create with resume is 503 while another process moves the saved sessions, and 201 once the move is over" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{ .initial = 0 });
+    defer fx.deinit();
+    const arena = fx.arena.allocator();
+    const legacy_root = try std.fmt.allocPrint(arena, "{s}/legacy", .{std.fs.path.dirname(fx.state_root).?});
+    try core.util_fs.mkdirParents(legacy_root);
+    try @import("metacodes-base").util.state_root.setLegacySessionsRoot(legacy_root);
+
+    const id_str = "aedcba9876543210fedcba19";
+    const id = SessionId.fromSlice(id_str).?;
+    const cwd = try core.util_fs.getCwd(arena);
+    const old_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_root }, cwd, id);
+    const new_dir = try core.transcript.sessionDir(arena, .{ .path = fx.state_root }, cwd, id);
+    try core.util_fs.mkdirParents(old_dir);
+    const files = [_]struct { name: []const u8, bytes: []const u8 }{
+        .{ .name = "meta.json", .bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null}\n" },
+        .{ .name = "transcript.jsonl", .bytes = "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"before\"}]}\n" },
+    };
+    for (files) |file| try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ old_dir, file.name }), .data = file.bytes });
+
+    const lock_path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ fx.state_root, core.session_migrate.MIGRATION_LOCK_NAME }, 0);
+    const lock = pfs.open(lock_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(lock >= 0);
+    var held = true;
+    defer if (held) pfs.close(lock);
+    try pfs.tryLockExclusive(lock);
+    core.session_migrate.resume_testing.limit_ms = 300;
+    defer core.session_migrate.resume_testing.limit_ms = null;
+
+    const request = "{\"session_id\":\"" ++ id_str ++ "\",\"resume\":true}";
+    const refused = try fx.call("POST", "/sessions/create", request);
+    defer a.free(refused);
+    try expectStatus(refused, "503");
+    try std.testing.expect(std.mem.indexOf(u8, bodyOf(refused), "saved sessions are being moved to the shared directory; try again in a moment") != null);
+    try fx.expectHealth(0);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, new_dir, .{}));
+    for (files) |file| try std.testing.expectEqualStrings(file.bytes, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ old_dir, file.name }), arena, .limited(1 << 20)));
+
+    pfs.close(lock);
+    held = false;
+    const opened = try fx.call("POST", "/sessions/create", request);
+    defer a.free(opened);
+    try expectStatus(opened, "201");
+    try std.testing.expect(std.mem.indexOf(u8, bodyOf(opened), "\"messages\":1") != null);
+    try std.Io.Dir.cwd().access(std.testing.io, new_dir, .{});
+    for (files) |file| try std.testing.expectEqualStrings(file.bytes, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ old_dir, file.name }), arena, .limited(1 << 20)));
 }
 
 // ── access ──────────────────────────────────────────────────────────────────

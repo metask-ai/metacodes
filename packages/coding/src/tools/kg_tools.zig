@@ -12,6 +12,7 @@ const ToolContext = @import("context.zig").ToolContext;
 const kg_mod = @import("../kg/client.zig");
 const util_json = @import("metacodes-base").util.json;
 const common = @import("metacodes-guard").tools.common;
+const platform_paths = @import("platform").paths;
 const log = @import("metacodes-base").util.log;
 const retrieval_protocol = @import("../kg/retrieval_protocol.zig");
 const lexical_query_plan = @import("../kg/lexical_query_plan.zig");
@@ -357,11 +358,13 @@ pub fn executeRecall(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     var sym_lens: [scoped_recall_mod.MAX_SUPERSEDED_SYMBOLS]usize = undefined;
     var sym_slices: [scoped_recall_mod.MAX_SUPERSEDED_SYMBOLS][]const u8 = undefined;
     var sym_count: usize = 0;
-    if (std.c.getenv("METACODES_TASK_HINT")) |hint_c| {
+    const task_hint_env = platform_paths.envUtf8(ctx.allocator, "METACODES_TASK_HINT") catch null;
+    defer if (task_hint_env) |hint| ctx.allocator.free(hint);
+    if (task_hint_env) |hint| {
         sym_count = scoped_recall_mod.artifactSupersededSymbols(
             ctx.allocator,
             kg,
-            std.mem.span(hint_c),
+            hint,
             &sym_storage,
             &sym_lens,
         );

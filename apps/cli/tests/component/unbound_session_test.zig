@@ -389,3 +389,26 @@ test "unbound: an incomplete Metask sign-in still stops -p (#484)" {
     try expectAbsent(run.stderr, "at-incomplete");
     try testing.expectEqual(@as(usize, 0), server.requestCount());
 }
+
+test "serve says at its start that it does not use the sandbox the settings turn on" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const raw_cli = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+    var server = try harness.MockServer.startRepeatingStatus("{\"data\":[]}", "HTTP/1.1 200 OK", "");
+    defer server.stop();
+    for ([_][]const u8{ "{\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}", "{\"sandbox\":{\"enabled\":false}}" }, [_]usize{ 1, 0 }) |settings, times| {
+        var case: Case = undefined;
+        try case.init();
+        defer case.deinit();
+        const a = case.arena();
+        const cli = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_cli), a);
+        try case.tmp.dir.createDirPath(testing.io, "home/.claude");
+        try case.tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.claude/settings.json", .data = settings });
+        const url = try server.urlOwned(a);
+        const authority = url["http://127.0.0.1:".len..];
+        const taken_port = authority[0 .. std.mem.indexOfScalar(u8, authority, '/') orelse authority.len];
+        const run = try runCli(&case, cli, &.{"METACODES_NO_PROBE=1"}, &.{ "serve", taken_port, "--base-url", url, "--api-key", "sk-test", "--model", "test-model" });
+        errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+        try testing.expect(run.exit_code != 0);
+        try testing.expectEqual(times, std.mem.count(u8, run.stderr, "Sandbox is on in your settings, but this interface does not use it: commands run without a sandbox. Only metacodes -p uses it, on macOS and Linux."));
+    }
+}

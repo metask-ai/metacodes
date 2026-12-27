@@ -3,7 +3,10 @@ const sdk = @import("agentcore-sdk");
 const secure = @import("metacodes-base").util.secure;
 const wire = sdk.types;
 const log = @import("metacodes-base").util.log;
+const state_root = @import("metacodes-base").util.state_root;
 const sync = @import("platform").sync;
+const pfs = @import("platform").fs;
+const ppaths = @import("platform").paths;
 const checkpoint = @import("session_checkpoint.zig");
 
 var deferred_mutex: sync.Mutex = .{};
@@ -385,7 +388,81 @@ pub const Session = struct {
         if (!checkpoint.validSessionId(self.session_id)) return error.Refused;
         const project = try self.projectDirectory(self.gpa);
         defer self.gpa.free(project);
-        return std.fs.path.join(self.gpa, &.{ project, self.session_id });
+        const canonical_dir = try std.fs.path.join(self.gpa, &.{ project, self.session_id });
+        errdefer self.gpa.free(canonical_dir);
+        if (hasSessionPayload(canonical_dir)) return canonical_dir;
+        const projects_dir = std.fs.path.dirname(project) orelse return canonical_dir;
+        const sessions_root = std.fs.path.dirname(projects_dir) orelse return canonical_dir;
+        const canon_hash = std.fs.path.basename(project);
+        const deleted = isSessionMarkedDeleted(sessions_root, self.session_id);
+        const hashes: ?ppaths.CwdHashes = if (deleted) null else try ppaths.sessionCwdHashes(self.gpa, self.workspace_root);
+        const legacy_hashes: []const [16]u8 = if (hashes) |*h| h.legacySlice() else &.{};
+        if (!deleted) {
+            for (legacy_hashes) |h| {
+                if (std.mem.eql(u8, h[0..], canon_hash)) continue;
+                const candidate = try std.fmt.allocPrint(self.gpa, "{s}/projects/{s}/{s}", .{ sessions_root, h[0..], self.session_id });
+                if (hasSessionPayload(candidate)) {
+                    self.gpa.free(canonical_dir);
+                    return candidate;
+                }
+                self.gpa.free(candidate);
+            }
+            if (state_root.legacySessionsRoot()) |lr| {
+                if (lr.len > 0 and !std.mem.eql(u8, lr, sessions_root)) {
+                    const canon_legacy = try std.fmt.allocPrint(self.gpa, "{s}/projects/{s}/{s}", .{ lr, canon_hash, self.session_id });
+                    if (hasSessionPayload(canon_legacy)) {
+                        self.gpa.free(canonical_dir);
+                        return canon_legacy;
+                    }
+                    self.gpa.free(canon_legacy);
+                    for (legacy_hashes) |h| {
+                        if (std.mem.eql(u8, h[0..], canon_hash)) continue;
+                        const legacy_candidate = try std.fmt.allocPrint(self.gpa, "{s}/projects/{s}/{s}", .{ lr, h[0..], self.session_id });
+                        if (hasSessionPayload(legacy_candidate)) {
+                            self.gpa.free(canonical_dir);
+                            return legacy_candidate;
+                        }
+                        self.gpa.free(legacy_candidate);
+                    }
+                }
+            }
+        }
+        if (isSessionDirectory(canonical_dir)) return canonical_dir;
+        if (!deleted) {
+            for (legacy_hashes) |h| {
+                if (std.mem.eql(u8, h[0..], canon_hash)) continue;
+                const candidate = try std.fmt.allocPrint(self.gpa, "{s}/projects/{s}/{s}", .{ sessions_root, h[0..], self.session_id });
+                if (isSessionDirectory(candidate)) {
+                    self.gpa.free(canonical_dir);
+                    return candidate;
+                }
+                self.gpa.free(candidate);
+            }
+        }
+        return canonical_dir;
+    }
+
+    fn hasSessionPayload(dir: []const u8) bool {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        for ([_][]const u8{ "meta.json", "transcript.jsonl", checkpoint.filename }) |name| {
+            if (std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ dir, name })) |p| {
+                if (pfs.exists(p.ptr)) return true;
+            } else |_| {}
+        }
+        return false;
+    }
+
+    fn isSessionDirectory(dir: []const u8) bool {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const dir_z = std.fmt.bufPrintZ(&path_buf, "{s}", .{dir}) catch return false;
+        const st = pfs.statNoFollow(dir_z.ptr) catch return false;
+        return st.kind == .directory;
+    }
+
+    fn isSessionMarkedDeleted(sessions_root: []const u8, sid: []const u8) bool {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const marker_z = std.fmt.bufPrintZ(&path_buf, "{s}/.deleted-sessions/{s}", .{ sessions_root, sid }) catch return false;
+        return pfs.exists(marker_z.ptr);
     }
 
     pub fn saveCheckpoint(self: *Session) Error!void {

@@ -20,8 +20,9 @@ pub const FATAL: [libc::c_int; 8] = [
     libc::SIGTRAP,
 ];
 
-pub const ENDING: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
-pub const ENDING_LIMIT_S: libc::c_uint = 75;
+pub const ENDING: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+pub const ENDING_LIMIT_S: libc::c_uint =
+    crate::app::attach::EXIT_CEILING.as_secs() as libc::c_uint + 10;
 const LAST_RESORT_S: libc::c_uint = 1;
 const SAME_CLOSING_MS: u64 = 200;
 

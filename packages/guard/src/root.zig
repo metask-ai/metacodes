@@ -72,6 +72,7 @@ pub const sandbox = struct {
     pub const config = @import("sandbox/config.zig");
     pub const exec = @import("sandbox/exec.zig");
     pub const filesystem_helper = @import("sandbox/filesystem_helper.zig");
+    pub const hidden_paths = @import("sandbox/hidden_paths.zig");
     pub const profile = @import("sandbox/profile.zig");
     pub const seccomp = @import("sandbox/seccomp.zig");
     pub const worker = @import("sandbox/worker.zig");

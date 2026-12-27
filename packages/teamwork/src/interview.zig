@@ -114,7 +114,7 @@ pub fn draft(gpa: std.mem.Allocator, deps: runtime.Deps, cfg: config.Config.Enab
     defer gpa.free(packet);
     try dir.writePacket(id, packet);
 
-    const snapshot = try merge_back.snapshot(gpa, repo, dir.root, abort);
+    const snapshot = try merge_back.snapshot(gpa, repo, dir.root, deps.check_runner.gitConfinement(), abort);
     const worktree = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir.root, interview_worktree_dir });
     defer gpa.free(worktree);
     try merge_back.addWorktree(gpa, repo, worktree, snapshot.commit, abort);

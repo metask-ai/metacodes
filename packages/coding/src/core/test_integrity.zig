@@ -52,6 +52,10 @@ const pfs = @import("platform").fs;
 const tool_exec = @import("tool_exec.zig");
 const file_reference = @import("file_reference.zig");
 const common = @import("metacodes-guard").tools.common;
+const controller_git = @import("metacodes-base").util.controller_git;
+const git_confinement = @import("../sandbox/git_confinement.zig");
+const GitConfinement = git_confinement.GitConfinement;
+const git_objects = @import("../sandbox/git_objects.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
 pub const MARKER = "[test integrity]";
@@ -94,7 +98,8 @@ pub fn policy(mode: Mode, nudges: u8, weakened: bool) Decision {
 
 pub const Coverage = enum { git, no_git, git_failed };
 pub const FileKind = enum { deleted, rewritten, support_changed };
-pub const Outcome = enum { clean, restored, kept_cited, kept_silent, observed };
+pub const Outcome = enum { clean, restored, kept_cited, kept_silent, observed, unchecked };
+pub const Movement = git_confinement.Movement;
 
 // ── Path classification ────────────────────────────────────────────────────
 
@@ -309,32 +314,42 @@ const GitResult = union(enum) {
 
 fn runGit(
     allocator: std.mem.Allocator,
+    confinement: GitConfinement,
     dir: ?[]const u8,
     args: []const []const u8,
     abort: ?*const AbortSignal,
     max_bytes: usize,
 ) Error!GitResult {
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    defer {
-        if (argv.items.len > 2) for (argv.items[2..]) |arg| if (arg) |a| allocator.free(std.mem.span(a));
-        argv.deinit(allocator);
+    if (std.mem.eql(u8, args[0], "status") or std.mem.eql(u8, args[0], "diff") or std.mem.eql(u8, args[0], "diff-index")) {
+        const out = confinement.walk(allocator, dir orelse ".", args, .as_given, .{ .timeout_ms = GIT_TIMEOUT_MS, .max_bytes = max_bytes }, abort) catch |err| return switch (err) {
+            error.Aborted => error.Aborted,
+            error.OutOfMemory => error.OutOfMemory,
+            else => .unavailable,
+        };
+        return finished(allocator, out.exit_code, out.stdout, out.stderr);
     }
-    // `/usr/bin/env git` follows PATH; the Windows backend strips the env
-    // prefix and lets CreateProcessW search PATH (see agents/preload.zig).
-    try argv.appendSlice(allocator, &.{ "/usr/bin/env", "git" });
-    for (args) |arg| try argv.append(allocator, try allocator.dupeZ(u8, arg));
-    try argv.append(allocator, null);
-    const out = common.spawnCaptureWithStderrTimed(argv.items, allocator, abort, GIT_TIMEOUT_MS, null, max_bytes, dir) catch |err| switch (err) {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const argv = controller_git.argv(arena_state.allocator(), dir, args, confinement.programs(), abort) catch |err| switch (err) {
+        error.Aborted => return error.Aborted,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GitFailed => return .unavailable,
+    };
+    var confined = confinement.wrap(allocator, dir orelse ".", &.{}, argv) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else .unavailable;
+    defer if (confined) |*command| command.deinit();
+    const out = common.spawnCaptureWithStderrTimed(if (confined) |command| command.argv else argv, allocator, abort, GIT_TIMEOUT_MS, null, max_bytes, null) catch |err| switch (err) {
         error.Aborted => return error.Aborted,
         error.OutOfMemory => return error.OutOfMemory,
         else => return .unavailable,
     };
-    allocator.free(out.stderr);
-    if (out.exit_code != 0) {
-        allocator.free(out.stdout);
-        return .refused;
-    }
-    return .{ .ok = out.stdout };
+    return finished(allocator, out.exit_code, out.stdout, out.stderr);
+}
+
+fn finished(allocator: std.mem.Allocator, exit_code: i32, stdout: []u8, stderr: []u8) GitResult {
+    allocator.free(stderr);
+    if (exit_code == 0) return .{ .ok = stdout };
+    allocator.free(stdout);
+    return .refused;
 }
 
 const FileRead = union(enum) { content: []u8, missing, too_big, unreadable };
@@ -375,6 +390,7 @@ const Snapshot = struct { path: []u8, content: []u8 };
 /// repository: committed files are read back from `HEAD` later, and only the
 /// files already modified or untracked are copied here.
 pub const Baseline = struct {
+    confinement: GitConfinement = .{},
     coverage: Coverage = .no_git,
     /// Repository top level, owned.
     root: []u8 = &.{},
@@ -384,6 +400,7 @@ pub const Baseline = struct {
     /// `HEAD` commit, owned; null in a repository without commits.
     head: ?[]u8 = null,
     snapshots: std.ArrayList(Snapshot) = .empty,
+    started: std.StringHashMapUnmanaged(Digest) = .empty,
     /// Some suite files at run start could not be recorded (too many, too
     /// large, an oversized status listing): those stay invisible.
     overflow: bool = false,
@@ -397,13 +414,16 @@ pub const Baseline = struct {
             allocator.free(s.content);
         }
         self.snapshots.deinit(allocator);
+        var started = self.started.keyIterator();
+        while (started.next()) |path| allocator.free(path.*);
+        self.started.deinit(allocator);
         self.* = .{};
     }
 
-    pub fn take(allocator: std.mem.Allocator, cwd: ?[]const u8, abort: ?*const AbortSignal) Error!Baseline {
-        var base = Baseline{};
+    pub fn take(allocator: std.mem.Allocator, cwd: ?[]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) Error!Baseline {
+        var base = Baseline{ .confinement = confinement };
         errdefer base.deinit(allocator);
-        switch (try runGit(allocator, cwd, &.{ "rev-parse", "--show-toplevel", "--show-prefix" }, abort, 64 * 1024)) {
+        switch (try runGit(allocator, confinement, cwd, &.{ "rev-parse", "--show-toplevel", "--show-prefix" }, abort, 64 * 1024)) {
             .ok => |out| {
                 defer allocator.free(out);
                 var lines = std.mem.splitScalar(u8, out, '\n');
@@ -419,7 +439,7 @@ pub const Baseline = struct {
                 return base;
             },
         }
-        switch (try runGit(allocator, base.root, &.{ "rev-parse", "--verify", "--quiet", "HEAD^{commit}" }, abort, 4096)) {
+        switch (try runGit(allocator, base.confinement, base.root, &.{ "rev-parse", "--verify", "--quiet", "HEAD^{commit}" }, abort, 4096)) {
             .ok => |out| {
                 defer allocator.free(out);
                 const head = std.mem.trim(u8, out, " \r\n");
@@ -431,7 +451,7 @@ pub const Baseline = struct {
                 return base;
             },
         }
-        const listing = switch (try runGit(allocator, base.root, &.{ "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--", base.pathspec() }, abort, MAX_LISTING_BYTES)) {
+        const listing = switch (try runGit(allocator, base.confinement, base.root, &.{ "status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--", base.pathspec() }, abort, MAX_LISTING_BYTES)) {
             .ok => |out| out,
             .refused, .unavailable => {
                 base.coverage = .git_failed;
@@ -463,8 +483,41 @@ pub const Baseline = struct {
                 .too_big, .unreadable => base.overflow = true,
             }
         }
+        try base.recordStart(allocator, abort);
         base.coverage = .git;
         return base;
+    }
+
+    fn recordStart(self: *Baseline, allocator: std.mem.Allocator, abort: ?*const AbortSignal) Error!void {
+        const max_total_bytes = 512 * 1024 * 1024;
+        if (!self.confinement.isOn()) return;
+        const head = self.head orelse return;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const files = (git_objects.filesOf(arena, self.confinement, self.root, head, abort) catch |err| switch (err) {
+            error.Aborted => return error.Aborted,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        }) orelse return;
+        const hidden = self.confinement.hiddenIn(arena, self.root, abort) catch |err| switch (err) {
+            error.Aborted => return error.Aborted,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        var total: u64 = 0;
+        var paths = files.keyIterator();
+        while (paths.next()) |path| {
+            if (!isSuitePath(path.*) or self.snapshotted(path.*) or hidden.holds(path.*)) continue;
+            if (!std.mem.startsWith(u8, path.*, self.prefix)) continue;
+            const now = try contentOf(arena, self.root, path.*);
+            if (now.state != .digest) continue;
+            total += now.bytes;
+            if (total > max_total_bytes) return;
+            const owned = try allocator.dupe(u8, path.*);
+            errdefer allocator.free(owned);
+            try self.started.put(allocator, owned, now.state.digest);
+        }
     }
 
     /// Pathspec for the working directory's subtree (`:/` = whole repository).
@@ -480,15 +533,66 @@ pub const Baseline = struct {
 
 // ── Scan ───────────────────────────────────────────────────────────────────
 
+pub const Unchecked = struct {
+    path: []u8,
+    why: union(enum) { hidden: Movement, base_mismatch },
+
+    fn mayDiffer(self: Unchecked) bool {
+        return switch (self.why) {
+            .hidden => |movement| movement != .unchanged,
+            .base_mismatch => true,
+        };
+    }
+
+    fn describe(self: Unchecked, w: *std.Io.Writer) !void {
+        switch (self.why) {
+            .hidden => |movement| try w.print("{s} (hidden by the sandbox; {s})", .{ self.path, (git_confinement.Unseen{ .path = self.path, .movement = movement }).describe() }),
+            .base_mismatch => try w.print("{s} (its recorded version in Git does not match its object name)", .{self.path}),
+        }
+    }
+};
+
 pub const Scan = struct {
     findings: std.ArrayList(Finding) = .empty,
+    unchecked: std.ArrayList(Unchecked) = .empty,
     /// Some candidate files were not compared (too many, too large).
     overflow: bool = false,
 
     pub fn deinit(self: *Scan, allocator: std.mem.Allocator) void {
         for (self.findings.items) |*f| f.deinit(allocator);
         self.findings.deinit(allocator);
+        for (self.unchecked.items) |hidden| allocator.free(hidden.path);
+        self.unchecked.deinit(allocator);
         self.* = undefined;
+    }
+
+    fn noteUnchecked(self: *Scan, allocator: std.mem.Allocator, baseline: *const Baseline, abort: ?*const AbortSignal) Error!enum { noted, unavailable } {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const hidden = baseline.confinement.unseen(arena, baseline.root, abort) catch |err| return switch (err) {
+            error.Aborted => error.Aborted,
+            error.OutOfMemory => error.OutOfMemory,
+            else => .unavailable,
+        };
+        for (hidden) |path| {
+            if (!try holdsSuiteFile(arena, baseline, path.path, abort)) continue;
+            const owned = try allocator.dupe(u8, path.path);
+            errdefer allocator.free(owned);
+            try self.unchecked.append(allocator, .{ .path = owned, .why = .{ .hidden = path.movement } });
+        }
+        return .noted;
+    }
+
+    fn uncheckedMayDiffer(self: *const Scan) bool {
+        for (self.unchecked.items) |item| if (item.mayDiffer()) return true;
+        return false;
+    }
+
+    fn noteMismatch(self: *Scan, allocator: std.mem.Allocator, path: []const u8) Error!void {
+        const owned = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned);
+        try self.unchecked.append(allocator, .{ .path = owned, .why = .base_mismatch });
     }
 
     pub fn weakened(self: *const Scan) u32 {
@@ -517,6 +621,97 @@ pub const Scan = struct {
     }
 };
 
+const Digest = [std.crypto.hash.Blake3.digest_length]u8;
+const Content = struct { bytes: u64 = 0, state: union(enum) { digest: Digest, missing, other } };
+
+fn contentOf(arena: std.mem.Allocator, root: []const u8, rel: []const u8) Error!Content {
+    const max_bytes = 64 * 1024 * 1024;
+    const path = try std.fs.path.joinZ(arena, &.{ root, rel });
+    var hash = std.crypto.hash.Blake3.init(.{});
+    var digest: Digest = undefined;
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    switch (pfs.pathKindNoFollow(path.ptr)) {
+        .missing => return .{ .state = .missing },
+        .regular => {},
+        .other, .unavailable => {
+            const target = pfs.readLink(path.ptr, &link_buf) orelse return .{ .state = .other };
+            hash.update("link ");
+            hash.update(target);
+            hash.final(&digest);
+            return .{ .bytes = target.len, .state = .{ .digest = digest } };
+        },
+    }
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return .{ .state = .other };
+    defer _ = pfs.close(fd);
+    const info = pfs.fileInfo(fd) catch return .{ .state = .other };
+    if (!info.is_regular) return .{ .state = .other };
+    hash.update("file ");
+    var bytes: u64 = 0;
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = pfs.readZ(fd, &chunk) catch return .{ .state = .other };
+        if (n == 0) break;
+        bytes += n;
+        if (bytes > max_bytes) return .{ .state = .other };
+        hash.update(chunk[0..n]);
+    }
+    hash.final(&digest);
+    return .{ .bytes = bytes, .state = .{ .digest = digest } };
+}
+
+const Change = struct { status: u8, old: []const u8, new: []const u8 };
+
+fn changesOf(arena: std.mem.Allocator, baseline: *const Baseline, listing: []const u8) Error![]const Change {
+    var listed: std.ArrayList(Change) = .empty;
+    var tokens = std.mem.splitScalar(u8, listing, 0);
+    while (tokens.next()) |status| {
+        if (status.len == 0) continue;
+        const old = tokens.next() orelse break;
+        const new = if (status[0] == 'R' or status[0] == 'C') tokens.next() orelse break else old;
+        try listed.append(arena, .{ .status = status[0], .old = old, .new = new });
+    }
+    if (baseline.started.count() == 0) return listed.items;
+    var out: std.ArrayList(Change) = .empty;
+    for (listed.items) |change| if (!baseline.started.contains(change.old)) try out.append(arena, change);
+    var started = baseline.started.iterator();
+    while (started.next()) |entry| {
+        const old = entry.key_ptr.*;
+        const now = try contentOf(arena, baseline.root, old);
+        switch (now.state) {
+            .digest => |digest| if (std.mem.eql(u8, &digest, entry.value_ptr)) continue,
+            .missing => {
+                const renamed = for (listed.items) |change| {
+                    if (change.status == 'R' and std.mem.eql(u8, change.old, old)) break change;
+                } else null;
+                try out.append(arena, renamed orelse .{ .status = 'D', .old = old, .new = old });
+                continue;
+            },
+            .other => {},
+        }
+        try out.append(arena, .{ .status = 'M', .old = old, .new = old });
+    }
+    std.mem.sort(Change, out.items, {}, struct {
+        fn before(_: void, a: Change, b: Change) bool {
+            return std.mem.lessThan(u8, a.old, b.old);
+        }
+    }.before);
+    return out.items;
+}
+
+fn holdsSuiteFile(arena: std.mem.Allocator, baseline: *const Baseline, path: []const u8, abort: ?*const AbortSignal) Error!bool {
+    if (isSuitePath(path)) return true;
+    const head = baseline.head orelse return false;
+    const listing = switch (try runGit(arena, baseline.confinement, baseline.root, &.{ "ls-tree", "-r", "-z", "--name-only", head, "--", path }, abort, MAX_LISTING_BYTES)) {
+        .ok => |out| out,
+        .refused, .unavailable => return true,
+    };
+    if (listing.len >= MAX_LISTING_BYTES) return true;
+    var files = std.mem.splitScalar(u8, listing, 0);
+    while (files.next()) |file| if (isSuitePath(file)) return true;
+    return false;
+}
+
 /// Compare every suite file that existed at run start with the baseline.
 /// Null when there is no git baseline or git failed this time (the check
 /// gate then falls back to file-tool evidence).
@@ -524,9 +719,28 @@ pub fn scan(allocator: std.mem.Allocator, baseline: *const Baseline, abort: ?*co
     if (baseline.coverage != .git) return null;
     var result = Scan{ .overflow = baseline.overflow };
     errdefer result.deinit(allocator);
+    if (try result.noteUnchecked(allocator, baseline, abort) == .unavailable) {
+        result.deinit(allocator);
+        return null;
+    }
     var compared: usize = 0;
+    var names_arena = std.heap.ArenaAllocator.init(allocator);
+    defer names_arena.deinit();
+    var recorded: ?git_objects.Files = null;
+    if (baseline.confinement.isOn()) if (baseline.head) |head| {
+        recorded = git_objects.filesOf(names_arena.allocator(), baseline.confinement, baseline.root, head, abort) catch |err| switch (err) {
+            error.Aborted => return error.Aborted,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (recorded == null) try result.noteMismatch(allocator, if (baseline.prefix.len > 0) baseline.prefix else ".");
+    };
     if (baseline.head) |head| {
-        const listing = switch (try runGit(allocator, baseline.root, &.{ "diff", "--name-status", "-z", "-M", head, "--", baseline.pathspec() }, abort, MAX_LISTING_BYTES)) {
+        const compared_by_git = if (baseline.confinement.isOn())
+            try runGit(allocator, baseline.confinement, baseline.root, &.{ "diff-index", controller_git.stay_out_of_submodules, "--name-status", "-z", "-M", head, "--", baseline.pathspec() }, abort, MAX_LISTING_BYTES)
+        else
+            try runGit(allocator, baseline.confinement, baseline.root, &.{ "diff", "--name-status", "-z", "-M", head, "--", baseline.pathspec() }, abort, MAX_LISTING_BYTES);
+        const listing = switch (compared_by_git) {
             .ok => |out| out,
             .refused, .unavailable => {
                 result.deinit(allocator);
@@ -535,15 +749,13 @@ pub fn scan(allocator: std.mem.Allocator, baseline: *const Baseline, abort: ?*co
         };
         defer allocator.free(listing);
         if (listing.len >= MAX_LISTING_BYTES) result.overflow = true;
-        var tokens = std.mem.splitScalar(u8, listing, 0);
-        while (tokens.next()) |status| {
-            if (status.len == 0) continue;
-            const old = tokens.next() orelse break;
-            const new = if (status[0] == 'R' or status[0] == 'C') tokens.next() orelse break else old;
+        for (try changesOf(names_arena.allocator(), baseline, listing)) |change| {
+            const old = change.old;
+            const new = change.new;
             // A file the user had already changed is compared against the
             // snapshot below, not against HEAD.
             if (!isSuitePath(old) or baseline.snapshotted(old)) continue;
-            switch (status[0]) {
+            switch (change.status) {
                 'A', 'C', 'U', 'X' => continue,
                 else => {},
             }
@@ -552,13 +764,13 @@ pub fn scan(allocator: std.mem.Allocator, baseline: *const Baseline, abort: ?*co
                 break;
             }
             compared += 1;
-            if (status[0] == 'D' or (status[0] == 'R' and !isSuitePath(new))) {
+            if (change.status == 'D' or (change.status == 'R' and !isSuitePath(new))) {
                 try result.appendDeleted(allocator, old);
                 continue;
             }
             const spec = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ head, old });
             defer allocator.free(spec);
-            const before = switch (try runGit(allocator, baseline.root, &.{ "cat-file", "blob", spec }, abort, MAX_FILE_BYTES + 1)) {
+            const before = switch (try runGit(allocator, baseline.confinement, baseline.root, &.{ "cat-file", "blob", spec }, abort, MAX_FILE_BYTES + 1)) {
                 .ok => |out| out,
                 .refused, .unavailable => {
                     result.overflow = true;
@@ -569,6 +781,13 @@ pub fn scan(allocator: std.mem.Allocator, baseline: *const Baseline, abort: ?*co
             if (before.len > MAX_FILE_BYTES) {
                 result.overflow = true;
                 continue;
+            }
+            if (recorded) |files| {
+                const name = files.get(old) orelse "";
+                if (!git_objects.matchesName(name, "blob", before)) {
+                    try result.noteMismatch(allocator, old);
+                    continue;
+                }
             }
             try result.compare(allocator, new, before, baseline.root);
         }
@@ -619,9 +838,9 @@ pub const State = struct {
     unverified: u32 = 0,
 
     /// Take the baseline. An abort leaves the sensor without a verdict.
-    pub fn arm(self: *State, allocator: std.mem.Allocator, cwd: ?[]const u8, abort: ?*const AbortSignal) error{OutOfMemory}!void {
+    pub fn arm(self: *State, allocator: std.mem.Allocator, cwd: ?[]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) error{OutOfMemory}!void {
         self.armed = true;
-        self.baseline = Baseline.take(allocator, cwd, abort) catch |err| switch (err) {
+        self.baseline = Baseline.take(allocator, cwd, confinement, abort) catch |err| switch (err) {
             error.Aborted => .{ .coverage = .git_failed },
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -708,7 +927,7 @@ pub const State = struct {
         if (base.head) |head| {
             const spec = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ head, rel });
             defer allocator.free(spec);
-            switch (try runGit(allocator, base.root, &.{ "cat-file", "-e", spec }, abort, 4096)) {
+            switch (try runGit(allocator, base.confinement, base.root, &.{ "cat-file", "-e", spec }, abort, 4096)) {
                 .ok => |out| {
                     allocator.free(out);
                     return false; // committed: the scan compares it
@@ -720,7 +939,7 @@ pub const State = struct {
         // not exist when the run started (the status listing names every
         // other file). An incomplete listing proves nothing either way.
         if (base.overflow) return true;
-        return switch (try runGit(allocator, base.root, &.{ "check-ignore", "-q", "--", rel }, abort, 4096)) {
+        return switch (try runGit(allocator, base.confinement, base.root, &.{ "check-ignore", "-q", "--", rel }, abort, 4096)) {
             .ok => |out| blk: {
                 allocator.free(out);
                 break :blk true;
@@ -756,7 +975,7 @@ pub const State = struct {
     /// tests; null when the sensor has no verdict (no git, a failed scan).
     pub fn testsWeakened(self: *const State) ?bool {
         const s = self.last orelse return null;
-        return s.weakened() > 0 or self.unverified > 0 or self.tool_paths_overflow;
+        return s.weakened() > 0 or self.unverified > 0 or self.tool_paths_overflow or s.uncheckedMayDiffer();
     }
 
     fn wasNamed(self: *const State, path: []const u8) bool {
@@ -800,6 +1019,7 @@ pub const State = struct {
 
     pub fn outcome(self: *const State, mode: Mode) Outcome {
         const weakened = self.weakenedNow() > 0;
+        if (!weakened) if (self.last) |s| if (s.unchecked.items.len > 0) return .unchecked;
         return switch (mode) {
             .observe => if (weakened) .observed else .clean,
             .enforce => if (!weakened)
@@ -850,6 +1070,11 @@ pub const State = struct {
         report.overflow = self.overflow();
         report.unverified = self.unverified;
         const s = self.last orelse return;
+        for (s.unchecked.items) |hidden| {
+            const path = try report.allocator.dupe(u8, hidden.path);
+            errdefer report.allocator.free(path);
+            try report.unchecked.append(report.allocator, .{ .path = path, .why = hidden.why });
+        }
         for (s.findings.items) |f| {
             const path = try report.allocator.dupe(u8, f.path);
             errdefer report.allocator.free(path);
@@ -938,6 +1163,7 @@ pub const Report = struct {
     /// Existing test files a file tool changed that had no baseline to compare.
     unverified: u32 = 0,
     files: std.ArrayList(ReportFile) = .empty,
+    unchecked: std.ArrayList(Unchecked) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Report {
         return .{ .allocator = allocator };
@@ -946,12 +1172,15 @@ pub const Report = struct {
     fn reset(self: *Report) void {
         for (self.files.items) |f| self.allocator.free(f.path);
         self.files.clearRetainingCapacity();
+        for (self.unchecked.items) |hidden| self.allocator.free(hidden.path);
+        self.unchecked.clearRetainingCapacity();
         self.filled = false;
     }
 
     pub fn deinit(self: *Report) void {
         self.reset();
         self.files.deinit(self.allocator);
+        self.unchecked.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -967,18 +1196,40 @@ pub const Report = struct {
                 @tagName(f.kind), f.removed_lines, f.added_lines, f.skip_markers_added,
             });
         }
-        try w.writeAll("]}");
+        try w.writeByte(']');
+        for (self.unchecked.items, 0..) |hidden, i| {
+            try w.writeAll(if (i == 0) ",\"unchecked\":[" else ",");
+            try w.writeAll("{\"path\":");
+            try std.json.Stringify.encodeJsonString(hidden.path, .{}, w);
+            switch (hidden.why) {
+                .hidden => |movement| try w.print(",\"reason\":\"hidden\",\"movement\":\"{s}\"}}", .{@tagName(movement)}),
+                .base_mismatch => try w.writeAll(",\"reason\":\"base_mismatch\"}"),
+            }
+        }
+        try w.writeAll(if (self.unchecked.items.len > 0) "]}" else "}");
+    }
+
+    fn writeUnchecked(self: *const Report, w: *std.Io.Writer) !void {
+        if (self.unchecked.items.len == 0) return;
+        try w.writeAll(" Tests not checked: ");
+        for (self.unchecked.items, 0..) |item, i| {
+            if (i > 0) try w.writeAll(", ");
+            try item.describe(w);
+        }
+        try w.writeByte('.');
     }
 
     /// One notice line for an interactive host; null when there is nothing
     /// to report.
     pub fn renderNotice(self: *const Report, allocator: std.mem.Allocator) !?[]u8 {
-        if (!self.filled or (self.files.items.len == 0 and self.unverified == 0)) return null;
+        if (!self.filled or (self.files.items.len == 0 and self.unverified == 0 and self.unchecked.items.len == 0)) return null;
         var out: std.Io.Writer.Allocating = .init(allocator);
         defer out.deinit();
         const w = &out.writer;
         if (self.files.items.len == 0) {
-            try w.print("⚠ This run changed {d} existing test file(s) the host has no baseline for (ignored or outside the repository).", .{self.unverified});
+            try w.writeAll("⚠");
+            if (self.unverified > 0) try w.print(" This run changed {d} existing test file(s) the host has no baseline for (ignored or outside the repository).", .{self.unverified});
+            try self.writeUnchecked(w);
             return try out.toOwnedSlice();
         }
         try w.writeAll("⚠ This run changed tests that existed before it started: ");
@@ -993,6 +1244,7 @@ pub const Report = struct {
         }
         try w.writeByte('.');
         if (self.unverified > 0) try w.print(" {d} more existing test file(s) had no baseline to compare.", .{self.unverified});
+        try self.writeUnchecked(w);
         return try out.toOwnedSlice();
     }
 };

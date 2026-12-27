@@ -266,11 +266,11 @@ test "hooks: every malformed piece is reported; the well-formed hooks load and r
     try std.testing.expectEqual(@as(usize, 2), set.pre_tool_use.len);
     try std.testing.expectEqualStrings("Bash", set.pre_tool_use[0].matcher);
     try std.testing.expectEqual(@as(usize, 2), set.pre_tool_use[0].commands.len);
-    try std.testing.expectEqualStrings("./slow.sh", set.pre_tool_use[0].commands[1]);
-    try std.testing.expectEqual(@as(i64, 30_000), set.pre_tool_use[0].timeoutMs(0));
+    try std.testing.expectEqualStrings("./slow.sh", set.pre_tool_use[0].commands[1].command);
+    try std.testing.expectEqual(@as(i64, 30_000), set.pre_tool_use[0].commands[0].timeoutMs());
     try std.testing.expectEqual(@as(usize, 0), set.pre_tool_use[1].commands.len);
     try std.testing.expectEqual(@as(usize, 1), set.stop.len);
-    try std.testing.expectEqualStrings("./remember.sh", set.stop[0].commands[0]);
+    try std.testing.expectEqualStrings("./remember.sh", set.stop[0].commands[0].command);
     try std.testing.expect(!set.hasPost());
 
     // ... and the loaded PreToolUse hook really blocks Bash.
@@ -312,9 +312,9 @@ test "hooks: well-formed settings report nothing; no settings say where hooks go
         defer fx.deinit();
         try std.testing.expectEqual(@as(usize, 0), fx.app.hook_diagnostics.?.items().len);
         const set = &fx.app.hooks.?;
-        try std.testing.expectEqualStrings("./check.sh", set.pre_tool_use[0].commands[0]);
-        try std.testing.expectEqualStrings("./lint.sh", set.post_tool_use[0].commands[0]);
-        try std.testing.expectEqualStrings("./snapshot.sh", set.pre_compact[0].commands[0]);
+        try std.testing.expectEqualStrings("./check.sh", set.pre_tool_use[0].commands[0].command);
+        try std.testing.expectEqualStrings("./lint.sh", set.post_tool_use[0].commands[0].command);
+        try std.testing.expectEqualStrings("./snapshot.sh", set.pre_compact[0].commands[0].command);
         const report = (try fx.report(.hooks)).hooks;
         try std.testing.expect(hasHook(report.groups orelse return error.NoHooks, null, "Write|Edit", "./lint.sh"));
         try std.testing.expectEqual(@as(usize, 0), report.problems.len);

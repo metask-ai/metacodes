@@ -234,6 +234,15 @@ pub fn skills_report(
     dialog: &crate::app::skills::SkillsDialog,
     state_root: Option<&str>,
 ) -> String {
+    let unbound = dialog
+        .unbound
+        .as_deref()
+        .map(|why| format!("{}\n", crate::app::skills::unbound_notice(why)))
+        .unwrap_or_default();
+    unbound + &skills_list(dialog, state_root)
+}
+
+fn skills_list(dialog: &crate::app::skills::SkillsDialog, state_root: Option<&str>) -> String {
     let Some(catalog) = &dialog.catalog else {
         return "Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n"
             .to_string();

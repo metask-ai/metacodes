@@ -49,14 +49,14 @@ test('a permission request exposes its optional reason, absent for other request
   assert.equal(plain.reason, undefined);
 });
 
-test('permission mode names map to their Revision 38 codes', () => {
+test('permission mode names map to their wire codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 38);
+  assert.equal(metacodes.ABI_REVISION, 39);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -248,6 +248,22 @@ test('a model failure reaches the result and a later success clears it', { skip 
   assert.equal(recovered.modelError, null);
 });
 
+test('a message too large for the window is left out with zero attempts', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'small answer']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const leftOut = await session.run('h'.repeat(1024 * 1024));
+  assert.equal(leftOut.stopReason, 'api_error');
+  assert.equal(leftOut.modelError.category, 'context_window');
+  assert.equal(leftOut.modelError.code, 'message_exceeds_context_window');
+  assert.equal(leftOut.modelError.attempts, 0);
+  assert.equal(leftOut.modelError.http_status, null);
+  assert.equal(leftOut.modelError.retry, 'not_retryable');
+  assert.match(leftOut.modelError.message, /K tokens/);
+  const answered = await session.run('small');
+  assert.equal(answered.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
+});
+
 const RESTART_AFTER_STREAM_CUT =
   'Your previous response was cut off mid-stream and none of it was kept. Answer ag' +
   'ain from the start and get to the point: reason briefly, then give the response or make a tool call.';
@@ -336,6 +352,19 @@ test('a throwing tool becomes a model-visible error', { skip }, async (t) => {
   const result = await session.run('try it');
   assert.match(result.text, /disk on fire/);
   assert.equal(result.stopReason, 'end_turn');
+});
+
+test('a ToolError reaches the model word for word', { skip }, async (t) => {
+  const { ToolError } = metacodes;
+  const receipt = JSON.stringify({ code: 'stale-version', retry: false });
+  const thrown = [new Error(receipt), new ToolError(receipt), Object.assign(new ToolError('x'), { message: 7 })];
+  const provider = await withProvider(t, [...thrown.map(() => ['tool', 'broken', {}]), ['text', 'done']]);
+  const broken = metacodes.tool({ name: 'broken', handler: async () => { throw thrown.shift(); } });
+  const { session } = open(t, { tools: [], hostTools: [broken] }, provider, workspace(t), { permissionMode: 'full_access' });
+  await session.run('try it');
+  const results = toolResults(provider.requests.at(-1));
+  assert.deepEqual(results.map((result) => result.is_error), [true, true, true]);
+  assert.deepEqual(results.map((result) => JSON.parse(result.content).error.detail), [`Error: ${receipt}`, receipt, 'ToolError: 7']);
 });
 
 test('the built-in Read tool reads the workspace', { skip }, async (t) => {
@@ -552,6 +581,192 @@ test('idle inputs continue existing history without an extra user message', { sk
   assert.ok(message.indexOf('input-beta') < message.indexOf('input-gamma'));
 });
 
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const lastUserBlocks = (request) => request.messages.findLast((message) => message.role === 'user').content;
+
+test('run and stream send text and image parts in order as one user message', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t), {
+    modelCapabilities: [{ model: 'mock-model', imageInput: true }],
+  });
+  const parts = [
+    { kind: 'text', text: 'before' },
+    { kind: 'image', mediaType: 'image/png', data: PNG },
+    { kind: 'text', text: 'after' },
+  ];
+  const running = session.run(parts);
+  parts[0].text = 'changed';
+  parts.length = 1;
+  assert.equal((await running).text, 'one');
+  const sent = lastUserBlocks(provider.requests[0]).slice(-3);
+  assert.deepEqual(sent.map((block) => block.type), ['text', 'image', 'text']);
+  assert.equal(sent[0].text, 'before');
+  assert.deepEqual(sent[1].source, { type: 'base64', media_type: 'image/png', data: PNG });
+  assert.equal(sent[2].text, 'after');
+  assert.equal((await session.stream([{ kind: 'text', text: 'streamed' }]).result).text, 'two');
+  assert.equal(lastUserBlocks(provider.requests[1]).at(-1).text, 'streamed');
+});
+
+test('a malformed or refused part ends the Run before any request and the session survives', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'still works']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  for (const parts of [[], [undefined], [{ type: 'text', text: 'x' }], [{ kind: 'text' }], [{ kind: 'image', mediaType: 'image/png' }], new Array(1)]) {
+    await assert.rejects(session.run(parts), TypeError);
+  }
+  await assert.rejects(session.run(Object.create(null)), TypeError);
+  assert.throws(() => session.appendInput([{ kind: 'image', data: PNG }]), TypeError);
+  await assert.rejects(session.run([{ kind: 'image', mediaType: 'image/png', data: PNG }]),
+    (error) => error.code === 'IMAGE_INPUT_CAPABILITY_UNKNOWN');
+  await assert.rejects(session.run([{ kind: 'image', mediaType: 'image/png', data: 'AAAA' }]),
+    (error) => error.code === 'INVALID_ARGUMENT');
+  assert.equal(provider.requests.length, 0);
+  assert.equal((await session.run('hello')).text, 'still works');
+});
+
+test('context blocks lead the user message of the Run they are given to', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  await session.run('question', { contextBlocks: [{ label: 'page', text: 'first fact' }, { label: 'cursor', text: 'second fact' }] });
+  const blocks = lastUserBlocks(provider.requests[0]).map((block) => block.text);
+  const context = blocks.findIndex((text) => text.includes('# page\nfirst fact') && text.includes('# cursor\nsecond fact'));
+  assert.ok(context >= 0 && context < blocks.lastIndexOf('question'));
+  assert.ok(blocks[context].indexOf('first fact') < blocks[context].indexOf('second fact'));
+  for (const contextBlocks of [{}, [null], [{ label: 'page' }], [{ label: 1, text: 'x' }]]) {
+    await assert.rejects(session.run('x', { contextBlocks }), TypeError);
+  }
+  await assert.rejects(session.run('x', { contextBlocks: new Array(33).fill({ label: 'a', text: 'b' }) }), RangeError);
+  await assert.rejects(session.run('x', { contextBlocks: [{ label: '!', text: 'b' }] }), (error) => error.code === 'INVALID_ARGUMENT');
+  await assert.rejects(session.continueHistory({ contextBlocks: [{ label: 'a', text: 'b' }] }), (error) => error.code === 'INVALID_ARGUMENT');
+  assert.equal(provider.requests.length, 1);
+  await session.run('next');
+  assert.ok(!JSON.stringify(lastUserBlocks(provider.requests[1])).includes('first fact'));
+});
+
+test('a prompt profile edits the system prompt of every Run', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two'], ['text', 'three'], ['text', 'four']]);
+  const root = workspace(t);
+  const promptProfile = [
+    { op: 'replace', id: 'metacodes:identity', text: 'You are the Paper assistant.' },
+    { op: 'add', id: 'host:rules', order: 150, text: 'Work in {{workspace_root}} with {{model}}.', interpolate: true },
+    { op: 'remove', id: 'metacodes:tone' },
+  ];
+  const { runtime, session } = open(t, { tools: [] }, provider, root, { promptProfile });
+  const events = [];
+  await session.run('hello', { onEvent: (event) => events.push(event) });
+  const { system } = provider.requests[0];
+  assert.match(system, /You are the Paper assistant\./);
+  assert.ok(system.includes(`Work in ${root} with mock-model.`), system);
+  const plain = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root });
+  await plain.run('hello');
+  assert.doesNotMatch(provider.requests[1].system, /Paper assistant|Work in /);
+  const ids = events.find((event) => event.prompt_manifest).prompt_manifest.sections.map((section) => section.id);
+  assert.ok(ids.includes('host:rules') && !ids.includes('metacodes:tone'), ids.join());
+  assert.deepEqual(session.describe().prompt.profile, [
+    { ...promptProfile[0], order: 0, interpolate: false },
+    promptProfile[1],
+    { ...promptProfile[2], order: 0, text: '', interpolate: false },
+  ]);
+
+  session.setPromptProfile([{ op: 'add', id: 'host:rules', order: -5, text: 'Answer in French.' }]);
+  await session.run('again');
+  assert.match(provider.requests[2].system, /Answer in French\./);
+  assert.doesNotMatch(provider.requests[2].system, /Paper assistant/);
+  session.setPromptProfile(null);
+  await session.run('and again');
+  assert.equal(provider.requests[3].system, provider.requests[1].system);
+  assert.deepEqual(session.describe().prompt.profile, []);
+});
+
+test('a refused prompt profile changes nothing', { skip }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'probe', {}], ['text', 'done']]);
+  const kept = [{ op: 'add', id: 'host:kept', order: 1, text: 'kept', interpolate: false }];
+  let busy;
+  const probe = metacodes.tool({
+    name: 'probe',
+    handler: () => {
+      try { session.setPromptProfile(null); } catch (error) { busy = error; }
+      return 'ok';
+    },
+  });
+  const { runtime, session } = open(t, { tools: [], hostTools: [probe] }, provider, workspace(t), {
+    promptProfile: kept, permissionMode: 'bypassPermissions',
+  });
+  const add = { op: 'add', id: 'host:a', text: 'a' };
+  const refusals = [
+    ['add', TypeError], [{ sections: [] }, TypeError], [[null], TypeError], [['add'], TypeError],
+    [[{ ...add, op: 'append' }], TypeError], [[{ ...add, op: undefined }], TypeError], [[{ ...add, op: 'toString' }], TypeError],
+    [[{ ...add, id: 7 }], TypeError], [[{ ...add, text: null }], TypeError], [[{ ...add, order: 1.5 }], TypeError],
+    [[{ ...add, interpolate: 1 }], TypeError], [[{ ...add, title: 'x' }], /no field title/],
+    [[{ op: 'replace', id: 'metacodes:safety-policy', text: 'x' }], { code: 'INVALID_ARGUMENT' }],
+    [[{ op: 'remove', id: 'metacodes:identity' }], { code: 'INVALID_ARGUMENT' }],
+    [[add, add], { code: 'INVALID_ARGUMENT' }],
+    [[{ ...add, text: '{{user}}', interpolate: true }], { code: 'INVALID_ARGUMENT' }],
+    [[{ ...add, text: 'x'.repeat(64 * 1024 + 1) }], { code: 'RESOURCE_LIMIT' }],
+  ];
+  const sessions = runtime.sessions.size;
+  for (const [profile, expected] of refusals) {
+    assert.throws(() => session.setPromptProfile(profile), expected, JSON.stringify(profile).slice(0, 80));
+    assert.throws(() => runtime.session('mock-model', { apiKey: 'test-key', promptProfile: profile }), expected);
+  }
+  assert.throws(() => session.setPromptProfile(undefined), TypeError);
+  assert.equal(runtime.sessions.size, sessions);
+  const run = session.run('call the probe');
+  assert.throws(() => session.setPromptProfile(null), { code: 'BUSY' });
+  assert.equal((await run).text, 'done');
+  assert.equal(busy.code, 'BUSY');
+  assert.deepEqual(session.describe().prompt.profile, kept);
+  assert.match(provider.requests[1].system, /kept/);
+});
+
+test('a part that starts a Run while it is read does not lose that Run', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'inner'], ['text', 'later']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  let inner;
+  const part = { kind: 'text', get text() { inner = session.run('inner'); return 'outer'; } };
+  await assert.rejects(session.run([part]), /already active/);
+  assert.equal((await inner).text, 'inner');
+  assert.equal((await session.run('later')).text, 'later');
+});
+
+test('a Run whose request exceeds the durable budget says how much it needed', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t), {
+    modelCapabilities: [{ model: 'mock-model', maxInputTokens: 4_000_000_000, maxTokens: 1000 }],
+  });
+  for (let index = 0; index < 3; index += 1) session.appendInput('x'.repeat(5.5 * 1024 * 1024));
+  const result = await session.run('go');
+  assert.equal(result.stopReason, 'checkpoint_budget_exhausted');
+  assert.equal(result.checkpointOutcome, 'budget_exhausted');
+  assert.ok(result.requiredCheckpointBytes > 16n * 1024n * 1024n);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('a result names its Run and reports the checkpoint budget', { skip }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'which_run', {}], ['text', 'done'], ['text', 'again']]);
+  let seen = 0n;
+  const which = metacodes.tool({ name: 'which_run', handler: (args, context) => { seen = context.runId; return 'ok'; } });
+  const { session } = open(t, { tools: [], hostTools: [which] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const first = await session.run('go');
+  assert.equal(first.runId, 1n);
+  assert.equal(first.runId, seen);
+  assert.equal(first.checkpointOutcome, 'none');
+  assert.equal(first.compactionRecommended, false);
+  assert.equal(first.durableUsageBytes, BigInt(session.describe().budget.durable_usage_bytes));
+  assert.ok(first.durableUsageBytes > 0n);
+  assert.equal(first.requiredCheckpointBytes, 0n);
+  const second = await session.run('go on');
+  assert.equal(second.runId, 2n);
+  assert.ok(second.durableUsageBytes > first.durableUsageBytes);
+  const stopped = session.run('never sent');
+  session.abort();
+  const aborted = await stopped;
+  assert.equal(aborted.runId, 3n);
+  assert.deepEqual(
+    [aborted.stopReason, aborted.checkpointOutcome, aborted.compactionRecommended, aborted.durableUsageBytes, aborted.requiredCheckpointBytes],
+    ['aborted', 'none', false, 0n, 0n],
+  );
+});
+
 test('pending input probes end the job wait normally and validate their result', { skip }, async (t) => {
   for (const invalid of [false, true]) {
     const provider = await withProvider(t, [
@@ -562,7 +777,7 @@ test('pending input probes end the job wait normally and validate their result',
       permissionMode: 'full_access', shell: 'unrestricted',
       hasPendingInput: (run) => {
         calls += 1;
-        assert.equal(run.runId, 1);
+        assert.equal(run.runId, 1n);
         assert.match(run.sessionId, /^[0-9a-f]{24}$/);
         return invalid ? Promise.resolve(true) : true;
       },
@@ -790,7 +1005,7 @@ test('a background sub-agent calls a Host tool after its Run returned, with the 
   await session.run('PARENT delegate', { maxTurns: 1 });
   const job = await waitForAgentJob(session);
   assert.equal(seen.length, 1);
-  assert.equal(seen[0].runId, 1);
+  assert.equal(seen[0].runId, 1n);
   assert.equal(seen[0].jobId, job.id);
   assert.ok(seen[0].sessionId.length > 0);
   assert.equal(job.status, 'done');
@@ -942,6 +1157,360 @@ test('abort stops the active Run', { skip, timeout: TIMEOUT }, async (t) => {
   assert.equal(provider.requests.length, 1);
 });
 
+const HANDLER_CAP = 15_000;
+const ABORT_CAP = 10_000;
+
+function heldPromise(entered) {
+  return new Promise((resolve, reject) => {
+    setTimeout(resolve, HANDLER_CAP, null).unref();
+    entered(resolve, reject);
+  });
+}
+
+function holdingTool() {
+  const calls = [];
+  const waiting = [];
+  const hold = metacodes.tool({
+    name: 'hold',
+    description: 'Answers only when the test does.',
+    handler: (args, context) => heldPromise((resolve) => {
+      calls.push({ context, resolve });
+      for (const waiter of waiting.splice(0)) waiter();
+    }),
+  });
+  const called = async (count = 1) => {
+    while (calls.length < count) await new Promise((resolve) => { waiting.push(resolve); });
+  };
+  return { hold, calls, called };
+}
+
+async function abortedWithoutHandler(session, run) {
+  let cap;
+  const waited = new Promise((_, reject) => {
+    cap = setTimeout(reject, ABORT_CAP, new Error('the Run waited for a handler that never answers'));
+  });
+  session.abort();
+  try {
+    assert.equal((await Promise.race([run, waited])).stopReason, 'aborted');
+  } finally {
+    clearTimeout(cap);
+  }
+}
+
+function toolResults(request) {
+  return request.messages
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+    .filter((block) => block.type === 'tool_result');
+}
+
+test('abort ends a Run whose tool never answers, and the Session stays usable', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['text', 'second']]);
+  const { hold, called } = holdingTool();
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('first');
+  await called();
+  await abortedWithoutHandler(session, run);
+  assert.equal(provider.requests.length, 1);
+  assert.equal((await session.run('second')).text, 'second');
+  const [result] = toolResults(provider.requests[1]);
+  assert.equal(result.is_error, true);
+  assert.match(JSON.stringify(result.content), /outcome is unknown/);
+  session.close();
+  assert.equal(session._handle, null);
+});
+
+test('abort ends a Run whose permission prompt never answers and shows no further prompt', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tools', [['hold', {}], ['hold', {}]]], ['text', 'second']]);
+  const { hold, calls } = holdingTool();
+  let prompts = 0;
+  let asked;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), {
+    onUiRequest: () => heldPromise(() => { prompts += 1; asked(); }),
+  });
+  const run = session.run('first');
+  await prompted;
+  await abortedWithoutHandler(session, run);
+  assert.equal((await session.run('second')).stopReason, 'end_turn');
+  assert.equal(prompts, 1);
+  assert.equal(calls.length, 0);
+  const results = toolResults(provider.requests[1]);
+  assert.equal(results.length, 2);
+  for (const result of results) assert.match(JSON.stringify(result.content), /cancelled its permission request before anyone answered/);
+  session.close();
+});
+
+test('abort ends a Run whose question never answers', { skip, timeout: TIMEOUT }, async (t) => {
+  const question = { question: 'Which?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] };
+  const provider = await withProvider(t, [['tool', 'AskUserQuestion', { questions: [question] }], ['text', 'second']]);
+  let asked;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: ['AskUserQuestion'] }, provider, workspace(t), {
+    permissionMode: 'full_access',
+    onUiRequest: (request) => heldPromise(() => asked(request.kind)),
+  });
+  const run = session.run('first');
+  assert.equal(await prompted, 'ask_question');
+  await abortedWithoutHandler(session, run);
+  assert.equal((await session.run('second')).stopReason, 'end_turn');
+  assert.match(JSON.stringify(toolResults(provider.requests[1])), /InputAborted/);
+});
+
+test('a tool and a prompt learn from their signal that the Run was aborted', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['tool', 'ask', {}], ['tool', 'hold', {}], ['text', 'last']]);
+  const { hold, calls, called } = holdingTool();
+  const ask = metacodes.tool({ name: 'ask', handler: () => 'ran' });
+  const prompts = [];
+  let asked;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: [], hostTools: [hold, ask] }, provider, workspace(t), {
+    allow: ['hold'],
+    onUiRequest: (request) => heldPromise(() => { prompts.push(request); asked(); }),
+  });
+  const first = session.run('first');
+  await called();
+  const [{ context }] = calls;
+  assert.equal(context.signal.aborted, false);
+  let reentered = 0;
+  context.signal.addEventListener('abort', () => { reentered += 1; session.abort(); });
+  await abortedWithoutHandler(session, first);
+  assert.equal(context.signal.aborted, true);
+  assert.equal(context.signal.reason.name, 'AbortError');
+  assert.equal(reentered, 1);
+  const second = session.run('second');
+  await prompted;
+  assert.equal(prompts[0].signal.aborted, false);
+  await abortedWithoutHandler(session, second);
+  assert.equal(prompts[0].signal.aborted, true);
+  const third = session.run('third');
+  await called(2);
+  calls[1].resolve('answered');
+  await third;
+  session.close();
+  assert.equal(calls[1].context.signal.aborted, false);
+});
+
+test('a background call\'s signal ignores its Run and follows stopBackgroundWork and close', { skip, timeout: TIMEOUT }, async (t) => {
+  const ending = {
+    stopBackgroundWork: (session) => session.stopBackgroundWork(),
+    stopBackgroundWorkAsync: (session) => session.stopBackgroundWorkAsync(),
+    close: (session) => session.close(),
+    closeAsync: (session) => session.closeAsync(),
+  };
+  for (const [name, end] of Object.entries(ending)) {
+    const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}]]);
+    const { hold, calls, called } = holdingTool();
+    const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+    const run = session.run('PARENT delegate');
+    await called(2);
+    const background = calls.find((call) => call.context.jobId !== null);
+    const foreground = calls.find((call) => call.context.jobId === null);
+    await abortedWithoutHandler(session, run);
+    assert.equal(foreground.context.signal.aborted, true, name);
+    assert.equal(background.context.signal.aborted, false, name);
+    await end(session);
+    assert.equal(background.context.signal.aborted, true, name);
+    session.close();
+  }
+});
+
+test('a background call that ended before it was dispatched starts no handler', { skip, timeout: TIMEOUT }, async (t) => {
+  for (const end of ['stopBackgroundWork', 'close']) {
+    const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}]]);
+    const { hold, calls } = holdingTool();
+    const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+    await session.run('PARENT delegate', { maxTurns: 1 });
+    while (provider.requests.length < 2) await new Promise((resolve) => setImmediate(resolve));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    session[end]();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls.length, 0, end);
+    session.close();
+  }
+});
+
+test('abort answers every tool call of the turn and starts no further handler', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tools', Array.from({ length: 12 }, () => ['hold', {}])], ['text', 'second']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('first');
+  await called(2);
+  const started = calls.length;
+  await abortedWithoutHandler(session, run);
+  assert.equal(calls.length, started);
+  assert.equal((await session.run('second')).stopReason, 'end_turn');
+  const results = toolResults(provider.requests[1]);
+  assert.equal(new Set(results.map((result) => result.tool_use_id)).size, 12);
+  const saying = (text) => results.filter((result) => JSON.stringify(result.content).includes(text)).length;
+  assert.equal(saying('outcome is unknown'), started);
+  assert.equal(saying('aborted before this tool started'), 12 - started);
+});
+
+test('a tool answer after the abort changes nothing', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['tool', 'hold', {}], ['echo']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: [], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const aborted = session.run('first');
+  await called();
+  await abortedWithoutHandler(session, aborted);
+  const next = session.run('second');
+  await called(2);
+  let serialized = false;
+  calls[0].resolve({ toJSON: () => { serialized = true; } });
+  await new Promise((resolve) => setImmediate(resolve));
+  calls[1].resolve('from the second Run');
+  assert.equal((await next).text, 'saw: from the second Run');
+  assert.equal(serialized, false);
+});
+
+test('a prompt that rejects after the abort fails neither its own Run nor the next', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'ask', {}], ['tool', 'hold', {}], ['text', 'second']]);
+  const ask = metacodes.tool({ name: 'ask', description: 'Needs permission.', handler: () => 'ran' });
+  const { hold, calls, called } = holdingTool();
+  let asked;
+  let reject;
+  const prompted = new Promise((resolve) => { asked = resolve; });
+  const { session } = open(t, { tools: [], hostTools: [ask, hold] }, provider, workspace(t), {
+    allow: ['hold'],
+    onUiRequest: () => heldPromise((_, fail) => { reject = fail; asked(); }),
+  });
+  const aborted = session.run('first');
+  await prompted;
+  await abortedWithoutHandler(session, aborted);
+  const next = session.run('second');
+  await called();
+  reject(new Error('late'));
+  await new Promise((resolve) => setImmediate(resolve));
+  calls[0].resolve('ran');
+  assert.equal((await next).text, 'second');
+});
+
+test('abort from inside a tool handler or a permission handler ends the Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'stop', {}], ['tool', 'stop', {}]]);
+  let session;
+  const stop = metacodes.tool({ name: 'stop', description: 'Aborts its Run.', handler: () => { session.abort(); return 'answered'; } });
+  const { runtime, session: first } = open(t, { tools: [], hostTools: [stop] }, provider, workspace(t), { permissionMode: 'full_access' });
+  session = first;
+  assert.equal((await session.run('tool')).stopReason, 'aborted');
+  session = runtime.session('mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: workspace(t),
+    onUiRequest: (request) => { session.abort(); return request.allowOnce(); },
+  });
+  assert.equal((await session.run('prompt')).stopReason, 'aborted');
+  assert.equal(provider.requests.length, 2);
+});
+
+test('abort leaves another Session\'s Run with the same id waiting', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}], ['tool', 'hold', {}], ['text', 'finished']]);
+  const { hold, calls, called } = holdingTool();
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [], hostTools: [hold] }, provider, root, { permissionMode: 'full_access' });
+  const other = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'full_access' });
+  const otherId = other.describe().session_id;
+  const aborted = session.run('first');
+  const kept = other.run('first');
+  await called(2);
+  assert.deepEqual(calls.map((call) => call.context.runId), [1n, 1n]);
+  await abortedWithoutHandler(session, aborted);
+  calls.find((call) => call.context.sessionId === otherId).resolve('answered');
+  const result = await kept;
+  assert.equal(result.text, 'finished');
+  assert.match(JSON.stringify(toolResults(provider.requests[2])), /answered/);
+});
+
+test('abort ends a Run whose foreground sub-agent waits for a tool', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', { description: 'child', prompt: 'CHILD', subagent_type: 'general-purpose' }], ['tool', 'hold', {}]]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('delegate');
+  await called();
+  assert.equal(calls[0].context.jobId, null);
+  await abortedWithoutHandler(session, run);
+  assert.equal(provider.requests.length, 2);
+});
+
+test('abort of a Run leaves a background sub-agent\'s tool call waiting', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}], ['echo']]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const run = session.run('PARENT delegate');
+  await called(2);
+  const background = calls.find((call) => call.context.jobId !== null);
+  assert.ok(background);
+  await abortedWithoutHandler(session, run);
+  background.resolve('background answer');
+  assert.equal((await waitForAgentJob(session)).status, 'done');
+  assert.match(JSON.stringify(toolResults(provider.requests.at(-1))), /background answer/);
+});
+
+test('abort ends a waiting tool after a background request gate failure poisoned the Session', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'Task', BACKGROUND_TASK], ['tool', 'hold', {}], ['tool', 'hold', {}]]);
+  const { hold, calls, called } = holdingTool();
+  const { session } = open(t, { tools: ['Task'], hostTools: [hold] }, provider, workspace(t), { permissionMode: 'full_access' });
+  let gateCalls = 0;
+  const run = session.run('PARENT delegate', {
+    requestGate: () => {
+      gateCalls += 1;
+      if (gateCalls <= 3) return true;
+      throw new Error('gate failed');
+    },
+  });
+  await called(2);
+  calls.find((call) => call.context.jobId !== null).resolve('ask again');
+  const poisoned = () => {
+    try {
+      session.updateCredential('test-key');
+      return false;
+    } catch (error) {
+      assert.equal(error.code, 'INVALID_STATE');
+      return true;
+    }
+  };
+  while (!poisoned()) await new Promise((resolve) => setTimeout(resolve, 5));
+  await assert.rejects(abortedWithoutHandler(session, run), /gate failed/);
+  await session.closeAsync();
+  assert.equal(session._handle, null);
+});
+
+test('abort ends a Run of a Session made with the exported class', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'hold', {}]]);
+  const { hold, called } = holdingTool();
+  const runtime = new metacodes.Runtime({ tools: [], hostTools: [hold] });
+  t.after(() => runtime.close());
+  const session = new metacodes.Session(runtime, 'mock-model', {
+    baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: workspace(t), permissionMode: 'full_access',
+  });
+  const run = session.run('first');
+  await called();
+  await abortedWithoutHandler(session, run);
+});
+
+test('an aborted tool call is saved once with its unknown outcome', { skip, timeout: TIMEOUT }, (t) => {
+  const root = workspace(t);
+  const sessionsDir = path.join(root, 'sessions');
+  const child = spawnSync(process.execPath, ['-e', `
+    const [sdk, mock, sessionsDir, workspace] = process.argv.slice(1);
+    const metacodes = require(sdk);
+    require(mock).startMockProvider([['tool', 'hold', {}]]).then(async (provider) => {
+      let session;
+      const hold = metacodes.tool({ name: 'hold', description: 'Never answers.', handler: () => { setImmediate(() => session.abort()); return new Promise(() => {}); } });
+      const runtime = new metacodes.Runtime({ tools: [], hostTools: [hold], sessionsDir });
+      session = runtime.session('mock-model', { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace, permissionMode: 'full_access', persistTranscript: true });
+      const result = await session.run('first');
+      runtime.close();
+      await provider.close();
+      process.stdout.write(result.stopReason + ' ' + result.transcriptOutcome);
+    });
+  `, path.join(__dirname, '..'), path.join(__dirname, 'mock_provider.js'), sessionsDir, root], { encoding: 'utf8', timeout: TIMEOUT });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, 'aborted written');
+  const saved = fs.readdirSync(sessionsDir, { recursive: true }).filter((name) => path.basename(name) === 'transcript.jsonl');
+  assert.equal(saved.length, 1);
+  const transcript = fs.readFileSync(path.join(sessionsDir, saved[0]), 'utf8');
+  assert.equal(transcript.match(/"tool_result"/g).length, 1);
+  assert.match(transcript, /outcome is unknown/);
+});
+
 test('a finished stream handle does not abort a later Run', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['text', 'earlier'], ['tool', 'wait', {}], ['text', 'active run finished']]);
   const { wait, started, release } = blockingTool();
@@ -950,7 +1519,7 @@ test('a finished stream handle does not abort a later Run', { skip, timeout: TIM
   assert.equal((await earlier.result).stopReason, 'end_turn');
   const active = session.stream('active');
   await started;
-  earlier.abort();
+  assert.equal(earlier.abort(), 'STALE_RUN');
   release();
   const result = await active.result;
   assert.equal(result.stopReason, 'end_turn');
@@ -966,7 +1535,7 @@ test('a refused stream handle does not abort the active Run', { skip, timeout: T
   await started;
   const refused = session.stream('refused');
   await assert.rejects(refused.result, /already active/);
-  refused.abort();
+  assert.equal(refused.abort(), 'STALE_RUN');
   release();
   const result = await active.result;
   assert.equal(result.stopReason, 'end_turn');
@@ -1000,7 +1569,7 @@ test('abort right after run ends the Run before any request', { skip, timeout: T
   for (let i = 0; i < 20; i += 1) {
     const events = [];
     const run = session.run(`prompt ${i}`, { onEvent: (event) => events.push(event) });
-    session.abort();
+    assert.equal(session.abort(), 'OK');
     expectNeverStarted(await run, events);
   }
   for (let i = 0; i < 20; i += 1) {
@@ -1035,7 +1604,7 @@ test('a Run does not start before the caller that started it returns', { skip, t
   assert.deepEqual(calls, []);
   assert.equal(provider.requests.length, 0);
   assert.equal((await session.run('next')).stopReason, 'end_turn');
-  assert.deepEqual(calls, [2]);
+  assert.deepEqual(calls, [2n]);
 });
 
 test('an abort before the Run thread checks for one ends the Run without AgentCore', { skip, timeout: TIMEOUT }, async (t) => {
@@ -1057,13 +1626,13 @@ test('an abort refused before admission is sent again once the Run is admitted',
   session._runThreadHook = (stage) => {
     stages.push(stage);
     if (stage === 2) {
-      statuses.push(session._native.sessionAbort(session._handle, session._active.runId));
-      session.abort();
+      statuses.push(session._native.sessionAbort(session._handle, session._active.runId, metacodes.ABORT_TIMEOUT));
+      statuses.push(session.abort());
     }
   };
   const events = [];
   const result = await session.run('abort before admission', { onEvent: (event) => events.push(event) });
-  assert.deepEqual(statuses, [4]);
+  assert.deepEqual(statuses, ['STALE_RUN', 'OK']);
   assert.deepEqual(stages, [1, 2, 3]);
   assert.equal(result.stopReason, 'aborted');
   assert.equal(result.turns, 0);
@@ -1075,16 +1644,17 @@ test('repeated aborts after admission end the Run aborted without a provider req
   const provider = await withProvider(t, [['text', 'next']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   const stages = [];
+  const statuses = [];
   session._runThreadHook = (stage) => {
     stages.push(stage);
-    if (stage === 3) for (let i = 0; i < 3; i += 1) session.abort();
+    if (stage === 3) for (let i = 0; i < 3; i += 1) statuses.push(session.abort());
   };
   const events = [];
   const stream = session.stream('abort after admission');
   for await (const event of stream) events.push(event);
   const result = await stream.result;
-  stream.abort();
-  session.abort();
+  statuses.push(stream.abort(), session.abort());
+  assert.deepEqual(statuses, ['OK', 'OK', 'OK', 'TOO_LATE', 'TOO_LATE']);
   assert.deepEqual(stages, [1, 2, 3]);
   assert.equal(result.stopReason, 'aborted');
   assert.equal(result.turns, 0);
@@ -1092,6 +1662,71 @@ test('repeated aborts after admission end the Run aborted without a provider req
   assert.equal(provider.requests.length, 0);
   delete session._runThreadHook;
   assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
+});
+
+function recordAborts(session) {
+  const sent = [];
+  const native = session._native;
+  session._native = Object.create(native, {
+    sessionAbort: { value: (...args) => { const status = native.sessionAbort(...args); sent.push([args[2], status]); return status; } },
+  });
+  return sent;
+}
+
+test('abort passes its reason on and answers with the status', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'wait', {}], ['tool', 'wait', {}], ['tool', 'wait', {}], ['text', 'next']]);
+  const { ABORT_USER_REQUEST, ABORT_TIMEOUT } = metacodes;
+  assert.deepEqual([ABORT_USER_REQUEST, ABORT_TIMEOUT], [1, 2]);
+  let began = () => {};
+  const wait = metacodes.tool({ name: 'wait', handler: () => { began(); return new Promise(() => {}); } });
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const sent = recordAborts(session);
+  assert.equal(session.abort(), 'STALE_RUN');
+  for (const [given, code] of [[[], ABORT_USER_REQUEST], [[ABORT_TIMEOUT], ABORT_TIMEOUT], [[new Event('abort')], ABORT_USER_REQUEST]]) {
+    const waiting = new Promise((resolve) => { began = resolve; });
+    const stream = session.stream('wait');
+    await waiting;
+    for (const unknown of [0, 3, NaN]) assert.throws(() => stream.abort(unknown), RangeError);
+    assert.equal(stream.abort(...given), 'OK');
+    assert.deepEqual(sent.splice(0), [[code, 'OK']]);
+    assert.equal((await stream.result).stopReason, 'aborted');
+    assert.equal(stream.abort(), 'TOO_LATE');
+    assert.deepEqual(sent.splice(0), [[ABORT_USER_REQUEST, 'TOO_LATE']]);
+  }
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+});
+
+test('abort answers as the library does when no Run is active', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.stream('first');
+  await first.result;
+  assert.deepEqual([first.abort(), session.abort(), session.abort()], ['TOO_LATE', 'TOO_LATE', 'TOO_LATE']);
+  await session.run('second');
+  assert.deepEqual([first.abort(), session.abort()], ['STALE_RUN', 'TOO_LATE']);
+  const unstarted = session.run('never sent');
+  assert.equal(session.abort(), 'OK');
+  await unstarted;
+  assert.equal(session.abort(), 'STALE_RUN');
+  await assert.rejects(session.run('poisoned', { requestGate: () => { throw new Error('gate failed'); } }), /gate failed/);
+  assert.equal(session.abort(), 'INVALID_STATE');
+  const closing = session.closeAsync();
+  assert.equal(session.abort(), 'BUSY');
+  await closing;
+  assert.equal(session.abort(), 'INVALID_STATE');
+});
+
+test('an old stream handle does not lose the abort of a Run waiting for admission', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.stream('first');
+  await first.result;
+  const statuses = [];
+  session._runThreadHook = (stage) => { if (stage === 2) statuses.push(session.abort(), first.abort()); };
+  assert.equal((await session.run('second')).stopReason, 'aborted');
+  assert.equal(statuses[0], 'OK');
+  assert.notEqual(statuses[1], 'OK');
   assert.equal(provider.requests.length, 1);
 });
 
@@ -1205,6 +1840,29 @@ test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, asy
   const result = await session.run('ask me');
   assert.deepEqual(kinds, ['ask_question']);
   assert.match(result.text, /Blue/);
+});
+
+test('a prompt can be answered cancelled or unrenderable', { skip, timeout: TIMEOUT }, async (t) => {
+  const question = { question: 'Which?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] };
+  const answers = [metacodes.UI_CANCELLED, metacodes.UI_UNRENDERABLE, null, metacodes.UI_CANCELLED, metacodes.UI_UNRENDERABLE, null];
+  const provider = await withProvider(t, [
+    ...[1, 2, 3].map(() => ['tool', 'AskUserQuestion', { questions: [question] }]),
+    ...[1, 2, 3].map(() => ['tool', 'ask', {}]),
+    ['text', 'done'],
+  ]);
+  const ask = metacodes.tool({ name: 'ask', handler: () => 'ran' });
+  const { session } = open(t, { tools: ['AskUserQuestion'], hostTools: [ask] }, provider, workspace(t), {
+    onUiRequest: async () => answers.shift(),
+  });
+  assert.equal((await session.run('ask me')).text, 'done');
+  assert.equal(answers.length, 0);
+  const said = toolResults(provider.requests.at(-1)).map((result) => JSON.stringify(result.content));
+  assert.match(said[0], /InputAborted/);
+  assert.match(said[1], /cannot render questions/);
+  assert.doesNotMatch(said[2], /InputAborted|cannot render/);
+  assert.match(said[3], /cancelled its permission request before anyone answered/);
+  assert.match(said[4], /cannot render permission prompts/);
+  assert.match(said[5], /no way to ask for permission/);
 });
 
 // -- providers -----------------------------------------------------------
@@ -1356,7 +2014,7 @@ test('run constraints gate rejects before network and restores defaults', { skip
   const denied = await session.run('budget', { requestGate: (bound) => { bounds.push(bound); return false; } });
   assert.equal(denied.stopReason, 'budget');
   assert.equal(provider.requests.length, 0);
-  assert.equal(bounds[0].runId, 1);
+  assert.equal(bounds[0].runId, 1n);
   assert.ok(bounds[0].maxInputTokens > 0n);
   assert.ok(bounds[0].maxOutputTokens > 0n);
   assert.equal((await session.run('ordinary', { constraints: {} })).text, 'allowed');
@@ -1408,7 +2066,7 @@ test('run constraints background callbacks drain through asynchronous lifecycle'
   const asked = new Promise((resolve) => { childAsked = resolve; });
   await session.run('delegate', {
     maxTurns: 1,
-    requestGate: (bound) => { assert.equal(bound.runId, 1); if (++calls === 2) childAsked(); return calls === 1; },
+    requestGate: (bound) => { assert.equal(bound.runId, 1n); if (++calls === 2) childAsked(); return calls === 1; },
   });
   await asked;
   await session.stopBackgroundWorkAsync();
@@ -1484,6 +2142,268 @@ test('sessionsDir option overrides METACODES_SESSIONS_DIR and persists transcrip
   assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false);
 });
 
+function runtimeChild(t, script) {
+  const home = workspace(t);
+  const inherited = Object.fromEntries(Object.entries(process.env)
+    .filter(([name]) => !/^(METACODES_(HOME|SESSIONS_DIR|LOG|LOG_FILE)|METASK_HOME|HOMEDRIVE|HOMEPATH)$/i.test(name)));
+  const result = spawnSync(process.execPath, ['-e', `const assert = require('node:assert/strict');
+const { Runtime } = require(process.env.TEST_SDK);
+${script}`], {
+    env: {
+      ...inherited, HOME: home, USERPROFILE: home, TEST_SDK: path.resolve(__dirname, '..'),
+      METACODES_AGENTCORE_LIB: path.resolve(metacodes.candidateLibraryPaths().find((candidate) => fs.existsSync(candidate))),
+    },
+    cwd: home, encoding: 'utf8', timeout: TIMEOUT,
+  });
+  assert.equal(result.status, 0, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+  return { home, stderr: result.stderr };
+}
+
+test('stateDir and the log settings of the first Runtime hold for the process', { skip, timeout: TIMEOUT }, (t) => {
+  const { home, stderr } = runtimeChild(t, `
+    const settings = { stateDir: 'state', logLevel: 'info', logFile: 'agent.log', logStderr: 'suppressed' };
+    new Runtime({ tools: [], settings }).close();
+    new Runtime({ tools: [], settings }).close();
+    new Runtime({ tools: [] }).close();
+    new Runtime({ tools: [], settings: {} }).close();
+    for (const change of [{ stateDir: 'other' }, { logLevel: 'debug' }, { logFile: 'other.log' }, { logStderr: 'allowed' }]) {
+      assert.throws(() => new Runtime({ tools: [], settings: { ...settings, ...change } }), (error) => error.code === 'INVALID_ARGUMENT');
+    }
+    assert.throws(() => new Runtime({ tools: [], settings: { logStderr: 'allowed' } }), (error) => error.code === 'INVALID_ARGUMENT');`);
+  assert.equal(stderr, '');
+  assert.match(fs.readFileSync(path.join(home, 'agent.log'), 'utf8'), /runtime settings applied/);
+  assert.ok(fs.readdirSync(path.join(home, 'state')).length > 0);
+  assert.deepEqual(fs.readdirSync(home).filter((name) => /other|metacodes|metask/.test(name)), []);
+});
+
+test('logModules overrides logLevel for one module and stderr stays the default', { skip, timeout: TIMEOUT }, (t) => {
+  const quiet = runtimeChild(t, "new Runtime({ tools: [], settings: { stateDir: 'state', logLevel: 'error' } }).close();");
+  assert.doesNotMatch(quiet.stderr, /runtime settings applied/);
+  const loud = runtimeChild(t, "new Runtime({ tools: [], settings: { stateDir: 'state', logLevel: 'error', logModules: 'agentcore:info' } }).close();");
+  assert.match(loud.stderr, /runtime settings applied/);
+});
+
+test('settings.sessionsDir and sessionsDir name the same setting', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    new Runtime({ tools: [], settings: { sessionsDir: 'sessions' } }).close();
+    new Runtime({ tools: [], sessionsDir: 'sessions' }).close();
+    new Runtime({ tools: [], sessionsDir: 'sessions', settings: { sessionsDir: 'sessions' } }).close();
+    for (const other of [{ sessionsDir: 'other' }, { settings: { sessionsDir: 'other' } }]) {
+      assert.throws(() => new Runtime({ tools: [], ...other }), (error) => error.code === 'INVALID_ARGUMENT');
+    }`);
+});
+
+test('a session restored from a checkpoint goes on with its history, id and Run numbers', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [
+    ['text', 'first answer'], ['tool', 'where', {}], ['text', 'second answer'], ['text', 'third answer'],
+  ]);
+  const root = workspace(t);
+  const calls = [];
+  const where = metacodes.tool({ name: 'where', handler: (_, { sessionId, runId }) => { calls.push({ sessionId, runId }); return 'here'; } });
+  const options = { permissionMode: 'bypassPermissions' };
+  const { runtime, session } = open(t, { tools: ['Read'], hostTools: [where] }, provider, root, options);
+  assert.equal(session.restoreReport, null);
+  await session.run('remember the number 4827');
+  const id = session.describe().session_id;
+  const checkpoint = session.exportCheckpoint();
+  assert.ok(Buffer.isBuffer(checkpoint.data) && checkpoint.data.length > 0);
+  assert.equal(checkpoint.checkpointGeneration, 1n);
+  assert.match(checkpoint.digest, /^[0-9a-f]{64}$/);
+  assert.equal(session.exportCheckpoint().checkpointGeneration, 2n);
+
+  const restore = (extra = {}) => runtime.restoreSession({
+    checkpoint: checkpoint.data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, ...options, ...extra,
+  });
+  assert.throws(() => restore(), { code: 'LOGICAL_SESSION_CONFLICT' });
+  session.close();
+  assert.throws(() => session.exportCheckpoint());
+
+  const restored = restore({ onEvent: () => {} });
+  assert.equal(restored.model, 'mock-model');
+  assert.equal(restored.describe().session_id, id);
+  assert.equal(restored.describe().origin, 'restored');
+  assert.equal(restored.restoreReport.health, 'complete');
+  assert.equal(restored.restoreReport.session_id, id);
+  const result = await restored.run('where are you?');
+  assert.equal(result.text, 'second answer');
+  assert.equal(result.runId, 2n);
+  assert.deepEqual(calls, [{ sessionId: id, runId: 2n }]);
+  const sent = provider.requests[1].messages;
+  assert.match(JSON.stringify(sent[0]), /remember the number 4827/);
+  assert.match(JSON.stringify(sent[1]), /first answer/);
+  restored.close();
+
+  const copy = restore({ checkpoint: new Uint8Array(checkpoint.data) });
+  assert.equal((await copy.run('again')).text, 'third answer');
+  assert.equal(provider.requests[3].messages.length, 3);
+});
+
+test('Run ids stay exact up to the largest uint64, also through a checkpoint', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'where', {}], ['text', 'one'], ['tool', 'where', {}], ['text', 'two']]);
+  const root = workspace(t);
+  const seen = [];
+  const where = metacodes.tool({ name: 'where', handler: (_, { runId }) => { seen.push(runId); return 'here'; } });
+  const { runtime, session } = open(t, { tools: [], hostTools: [where] }, provider, root, { permissionMode: 'bypassPermissions' });
+  const last = 2n ** 64n - 1n;
+  const requestGate = ({ runId }) => { seen.push(runId); return true; };
+  session._nextRunId = last - 1n;
+  const first = await session.run('go', { requestGate });
+  assert.deepEqual([first.text, first.runId, ...seen.splice(0)], ['one', ...Array(4).fill(last - 1n)]);
+  const { data } = session.exportCheckpoint();
+  session.close();
+
+  const restored = runtime.restoreSession({
+    checkpoint: data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, permissionMode: 'bypassPermissions',
+  });
+  assert.equal(restored.abort(), 'TOO_LATE');
+  const second = await restored.run('go on', { requestGate });
+  assert.deepEqual([second.text, second.runId, ...seen.splice(0)], ['two', ...Array(4).fill(last)]);
+  assert.equal(restored.abort(), 'TOO_LATE');
+  await assert.rejects(restored.run('one too many'), /used its last Run id/);
+  assert.equal(restored.abort(), 'TOO_LATE');
+  assert.equal(provider.requests.length, 4);
+});
+
+test('exportState keeps the messages a compaction folded, exportCheckpoint only their summary', { skip, timeout: TIMEOUT }, async (t) => {
+  const tooLong = { type: 'error', error: { type: 'invalid_request_error', message: 'prompt is too long: 210000 tokens > 200000 maximum' } };
+  const provider = await withProvider(t, [
+    ...Array.from({ length: 10 }, (_, index) => ['text', `answer ${index}`]), ['status', 400, {}, tooLong],
+    ['text', '<summary>numbers were named</summary>'], ['text', 'four'],
+  ]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root);
+  for (let index = 0; index < 10; index++) await session.run(`question ${index} ${'word '.repeat(500)}`);
+  assert.equal((await session.run('one more')).text, 'four');
+  const compacted = session.describe().conversation;
+  assert.ok(compacted.compact_boundary > 0);
+  const projected = session.exportCheckpoint();
+  const full = session.exportState();
+  session.close();
+  const history = ({ data }) => {
+    const restored = runtime.restoreSession({ checkpoint: data, apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root });
+    const { conversation } = restored.describe();
+    restored.close();
+    return conversation;
+  };
+  assert.deepEqual(history(full), compacted);
+  const folded = history(projected);
+  assert.equal(folded.compact_boundary, 0);
+  assert.ok(folded.message_count < compacted.message_count);
+  const holds = (text) => [full, projected].map(({ data }) => data.includes(text));
+  assert.deepEqual(holds('question 0 '), [true, false]);
+  assert.deepEqual(holds('question 9 '), [true, true]);
+  assert.deepEqual(holds('numbers were named'), [true, true]);
+});
+
+test('a session restored from a saved one leaves the saved conversation as it is', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    (async () => {
+      const provider = await startMockProvider([['text', 'one'], ['text', 'two']]);
+      const runtime = new Runtime({ tools: [], sessionsDir: 'sessions' });
+      const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: '.' };
+      const session = runtime.session('mock-model', { ...options, persistTranscript: true });
+      await session.run('hello');
+      const { data } = session.exportState();
+      session.close();
+      const listed = () => runtime.listSessions({ cwd: process.cwd() }).sessions;
+      const before = listed();
+      const restored = runtime.restoreSession({ ...options, checkpoint: data });
+      const result = await restored.run('go on');
+      assert.equal(result.text, 'two');
+      assert.equal(result.transcriptOutcome, 'none');
+      restored.close();
+      assert.equal(before.length, 1);
+      assert.deepEqual(listed(), before);
+      runtime.close();
+      await provider.close();
+    })();`);
+});
+
+test('a restored session keeps its grants under the same permissions and reports the ones it lost', { skip, timeout: TIMEOUT }, async (t) => {
+  const root = workspace(t);
+  const note = path.join(root, 'note.txt');
+  const write = (content) => ['tool', 'Write', { file_path: note, content }];
+  const provider = await withProvider(t, [write('one'), ['text', 'ok'], ['tool', 'Read', { file_path: note }], write('two'), ['text', 'ok']]);
+  let asked = 0;
+  const host = { onUiRequest: (request) => { asked += 1; return request.allowSession(); } };
+  const { runtime, session } = open(t, { tools: ['Read', 'Write'] }, provider, root, host);
+  await session.run('write one');
+  const { data } = session.exportCheckpoint();
+  session.close();
+  const restore = (extra) => runtime.restoreSession({
+    checkpoint: data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, ...host, ...extra,
+  });
+  const narrowed = restore({ permissionMode: 'dontAsk' });
+  assert.equal(narrowed.restoreReport.health, 'degraded');
+  assert.deepEqual(narrowed.restoreReport.issues.map((issue) => issue.canonical_name), ['Write']);
+  narrowed.close();
+  const same = restore();
+  assert.equal(same.restoreReport.health, 'complete');
+  await same.run('write two');
+  assert.equal(fs.readFileSync(note, 'utf8'), 'two');
+  assert.equal(asked, 1);
+});
+
+test('a checkpoint that cannot be exported or restored leaves no session', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'probe', {}], ['text', 'done']]);
+  const root = workspace(t);
+  const refused = [];
+  const probe = metacodes.tool({
+    name: 'probe',
+    handler: () => {
+      for (const name of ['exportCheckpoint', 'exportState']) {
+        try { session[name](); } catch (error) { refused.push(error.code); }
+      }
+      return 'ok';
+    },
+  });
+  const { runtime, session } = open(t, { tools: [], hostTools: [probe] }, provider, root, { permissionMode: 'bypassPermissions' });
+  const run = session.run('call the probe');
+  assert.throws(() => session.exportCheckpoint(), { code: 'BUSY' });
+  assert.throws(() => session.exportState(), { code: 'BUSY' });
+  await run;
+  assert.deepEqual(refused, ['BUSY', 'BUSY']);
+  const { data } = session.exportState();
+  session.close();
+
+  const host = { apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: root };
+  for (const checkpoint of [undefined, null, '', data.toString('base64'), new Uint8Array(0), data.buffer, new Uint16Array(8), [...data]]) {
+    assert.throws(() => runtime.restoreSession({ ...host, checkpoint }), /non-empty Uint8Array/);
+  }
+  assert.throws(() => runtime.restoreSession(), /non-empty Uint8Array/);
+  for (const extra of [{ model: 'other' }, { newSessionId: 'a'.repeat(24) }, { initialGoalJson: '' }, { persistTranscript: true }, { autoTitle: false }, { workspce: root }]) {
+    assert.throws(() => runtime.restoreSession({ ...host, checkpoint: data, ...extra }), new RegExp(`no option ${Object.keys(extra)[0]}`));
+  }
+  const broken = Buffer.from(data);
+  broken[broken.length >> 1] ^= 1;
+  for (const checkpoint of [broken, data.subarray(0, data.length - 1), Buffer.from('not a checkpoint')]) {
+    assert.throws(() => runtime.restoreSession({ ...host, checkpoint }), (error) => /^CHECKPOINT_/.test(error.code) && /session\.restore/.test(error.message));
+  }
+  assert.throws(() => runtime.restoreSession({ ...host, checkpoint: data, apiKey: '' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(runtime.sessions.size, 0);
+  const restored = runtime.restoreSession({ ...host, checkpoint: data, model: undefined });
+  assert.equal(restored.describe().conversation.message_count, 4);
+});
+
+test('refused settings change nothing', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    for (const settings of [null, [], 'state', { stateDir: 1 }, { sessionsDir: 1 }, { logFile: null }, { logModules: [] }, { statedir: 'state' }]) {
+      assert.throws(() => new Runtime({ tools: [], settings }), TypeError);
+    }
+    assert.throws(() => new Runtime({ tools: [], sessionsDir: 'a', settings: { sessionsDir: 'b' } }), /sessionsDir and settings.sessionsDir differ/);
+    assert.throws(() => new Runtime({ tools: [], settings: { logLevel: 'loud' } }), /logLevel must be one of from_environment, debug, info, warn, error/);
+    assert.throws(() => new Runtime({ tools: [], settings: { logStderr: false } }), /logStderr must be one of allowed, suppressed/);
+    for (const settings of [{ logModules: 'agentcore:info' }, { logLevel: 'info', logModules: 'agentcore' }, { stateDir: 'state', logFile: 'missing/agent.log' }]) {
+      assert.throws(() => new Runtime({ tools: [], settings }), (error) => error.code === 'INVALID_ARGUMENT');
+    }
+    new Runtime({ tools: [], settings: { stateDir: 'state', logLevel: 'error' } }).close();`);
+  const { home } = runtimeChild(t, `
+    new Runtime({ tools: [] }).close();
+    assert.throws(() => new Runtime({ tools: [], settings: { stateDir: 'state' } }), (error) => error.code === 'INVALID_ARGUMENT');`);
+  assert.equal(fs.existsSync(path.join(home, 'state')), false);
+});
+
 test('rev 37 transcript APIs, active session renameSession, autoTitle, and session_title_updated roundtrip', { skip, timeout: TIMEOUT }, (t) => {
   const root = workspace(t);
   const stateDir = path.join(root, 'state');
@@ -1498,7 +2418,7 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
     `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
     '(async () => {',
-    "  assert.equal(metacodes.ABI_REVISION, 38);",
+    "  assert.equal(metacodes.ABI_REVISION, 39);",
     "  const provider = await startMockProvider([['text', 'hello rev 37']]);",
     '  const events = [];',
     '  try {',
@@ -1577,4 +2497,60 @@ test('rev 37 transcript APIs, active session renameSession, autoTitle, and sessi
     timeout: TIMEOUT,
   });
   assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+});
+
+test('a saved session opens again with its history and keeps its id', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    (async () => {
+      const provider = await startMockProvider([['text', 'first answer'], ['text', 'second answer']]);
+      const runtime = new Runtime({ tools: [], sessionsDir: 'sessions' });
+      const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: '.' };
+      const session = runtime.session('mock-model', { ...options, persistTranscript: true });
+      await session.run('remember the number 4827');
+      const id = session.describe().session_id;
+      const cwd = process.cwd();
+      assert.throws(() => runtime.session('mock-model', { ...options, savedSessionId: id }), { code: 'LOGICAL_SESSION_CONFLICT' });
+      assert.equal(runtime.readMessages({ cwd, session_id: id }).total, 2);
+      session.close();
+
+      const page = runtime.readMessages({ cwd, session_id: id, offset: 0, limit: 1 });
+      assert.equal(page.session_id, id);
+      assert.equal(page.total, 2);
+      assert.equal(page.messages.length, 1);
+      assert.equal(page.messages[0].role, 'user');
+      assert.match(JSON.stringify(page.messages[0].blocks), /remember the number 4827/);
+      assert.equal(runtime.readMessages({ cwd, session_id: id, offset: page.next_offset }).messages[0].role, 'assistant');
+      assert.throws(() => runtime.readMessages({ cwd, session_id: 'f'.repeat(24) }), (error) => error.code === 'INVALID_ARGUMENT');
+
+      const reopened = runtime.session('mock-model', { ...options, savedSessionId: id });
+      assert.equal(reopened.describe().session_id, id);
+      const result = await reopened.run('which number was it?');
+      assert.equal(result.text, 'second answer');
+      assert.equal(result.transcriptOutcome, 'written');
+      const sent = provider.requests[1].messages;
+      assert.deepEqual(sent.map((message) => message.role), ['user', 'assistant', 'user']);
+      assert.match(JSON.stringify(sent[0]), /remember the number 4827/);
+      assert.match(JSON.stringify(sent[1]), /first answer/);
+      reopened.close();
+      assert.equal(runtime.readMessages({ cwd, session_id: id }).total, 4);
+      assert.equal(runtime.listSessions({ cwd }).sessions.length, 1);
+      runtime.close();
+      await provider.close();
+    })();`);
+});
+
+test('a savedSessionId that cannot be opened creates no session', { skip, timeout: TIMEOUT }, (t) => {
+  const { home } = runtimeChild(t, `
+    const runtime = new Runtime({ tools: [], sessionsDir: 'sessions' });
+    const id = '0123456789abcdef01234567';
+    const open = (options) => () => runtime.session('mock-model', { apiKey: 'test-key', workspace: '.', ...options });
+    for (const savedSessionId of ['', null, 7]) assert.throws(open({ savedSessionId }), /savedSessionId must be a non-empty string/);
+    assert.throws(open({ savedSessionId: id, newSessionId: id }), /cannot be used together/);
+    assert.throws(open({ savedSessionId: id, persistTranscript: false }), /needs persistTranscript/);
+    for (const savedSessionId of [id, '../escape']) assert.throws(open({ savedSessionId }), { code: 'INVALID_ARGUMENT' });
+    assert.equal(runtime.sessions.size, 0);
+    assert.deepEqual(runtime.listSessions({ cwd: process.cwd() }).sessions, []);
+    runtime.close();`);
+  assert.equal(fs.existsSync(path.join(home, 'escape')), false);
 });

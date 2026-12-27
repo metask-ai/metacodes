@@ -31,6 +31,7 @@ pub enum Purpose {
     AddDir(String),
     SkillCatalog,
     SkillStates(super::skills::Catalog),
+    SkillsRebound,
     SkillSaved(usize),
     LogoutResolve(String),
     Logout,
@@ -377,7 +378,9 @@ fn open_skills(
     catalog: Option<super::skills::Catalog>,
     states: Vec<super::skills::SkillState>,
 ) -> Vec<Effect> {
-    state.skills_dialog = Some(super::skills::SkillsDialog::new(catalog, states));
+    let mut dialog = super::skills::SkillsDialog::new(catalog, states);
+    dialog.unbound = state.skills_unbound.clone();
+    state.skills_dialog = Some(dialog);
     vec![Effect::Redraw]
 }
 
@@ -1007,6 +1010,14 @@ fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
         "  Permissions: {}",
         crate::permission_mode::title(&mode)
     ));
+    if state
+        .info
+        .notices
+        .iter()
+        .any(|notice| notice == super::startup::SANDBOX_UNUSED)
+    {
+        out.plain("  Sandbox:     on in your settings, not used here; only metacodes -p uses it, on macOS and Linux");
+    }
     out.plain(&format!(
         "  Skills:      {}",
         state.skill_count.unwrap_or(0)
@@ -1289,6 +1300,12 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 Ok(states) => open_skills(state, Some(catalog), states),
                 Err(_) => open_skills(state, None, Vec::new()),
             }
+        }
+        Purpose::SkillsRebound => {
+            if let Ok(json) = json {
+                super::skills::adopt_states(state, &json);
+            }
+            vec![Effect::Redraw]
         }
         Purpose::SkillSaved(n) => match json {
             Ok(json) => {

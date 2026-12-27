@@ -8,12 +8,12 @@
 //!     fn extractSymbols    (60-95)  pub fn extractSymbols(...) !Symbols
 const std = @import("std");
 const pfs = @import("platform").fs;
+const filesystem = @import("../sandbox/filesystem.zig");
 const common = @import("metacodes-guard").tools.common;
 const path_mod = @import("metacodes-base").util.path;
 const toolchain = @import("metacodes-base").util.toolchain;
 const symbols = @import("metacodes-base").symbols.symbol;
 const symbol_provider = @import("symbol_provider.zig");
-const filesystem = @import("../sandbox/filesystem.zig");
 const ToolContext = @import("context.zig").ToolContext;
 const ToolResultBody = @import("context.zig").ToolResultBody;
 const artifact_store = @import("metacodes-guard").core.tool_result_artifact;
@@ -98,6 +98,7 @@ pub fn executeBody(ctx: *const ToolContext, args: []const u8) anyerror!ToolResul
 
 fn executeToWriter(ctx: *const ToolContext, args: []const u8, w: *std.Io.Writer) anyerror!void {
     const allocator = ctx.allocator;
+    if (filesystem.enabled(ctx)) return symbol_provider.refuseInSandbox(ctx, "CodeMap");
     const path_raw = common.extractJsonArg(args, "path") orelse return error.MissingPath;
     if (path_raw.len == 0) return error.EmptyPath;
     // 归一化(展开 ~、折叠、查 traversal)。path 可能含 glob 通配(src/**/*.zig),
@@ -243,7 +244,10 @@ fn renderRow(w: *std.Io.Writer, s: symbols.Symbol, depth: usize) !void {
 fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     const absolute = try filesystem.absolutePath(ctx, allocator, path);
     defer allocator.free(absolute);
-    const fd = pfs.openZ(absolute, .{ .ACCMODE = .RDONLY }, 0) catch return error.FileNotFound;
+    const fd = switch (pfs.openForReading(absolute) catch return error.FileNotFound) {
+        .file => |file| file,
+        .special => return error.NotRegularFile,
+    };
     defer pfs.close(fd);
     return try common.readAllFromFdCapped(fd, allocator, MAX_SOURCE_BYTES);
 }

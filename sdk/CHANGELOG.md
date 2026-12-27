@@ -17,6 +17,799 @@ release without a `*.migration.md` fragment.
 
 ## Unreleased
 
+## 0.24.0 — 2026-12-25
+
+### Added
+
+- A background sub-agent (`Task` or `Agent` with `run_in_background`) can call
+  the Session's Host tools, and so can one that a model-invoked Skill or a
+  forked Skill starts. The Session's callback flag
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS` (4; `CALLBACK_FLAGS_ALL` is now 7)
+  turns this on. Such a call's callback runs after the Run that started the
+  job may have returned, with that Run's `run_id` and the job's id in the new
+  `RunContextV1.job_id`. The job ends `failed` when a Host tool returns
+  `HOST_FATAL`, and the Session is poisoned. Destroying the Session or calling
+  `stop_all` from such a callback returns `BUSY`.
+- Python: `metacodes.current_tool_context()` returns the `ToolContext`
+  (`session_id`, `run_id`, `job_id`) of the Python tool handler running on the
+  thread. The Python `Session` takes `background_host_tools`, default `True`.
+- Node: a tool handler gets a second argument, the context `{ sessionId,
+  runId, jobId }`. The Session option `backgroundHostTools` defaults to
+  `true`. `session.close()` answers the Host calls still waiting for a handler
+  with `session closing` before it destroys the Session, and only once AgentCore
+  has admitted the close.
+- A `destroy` or `stop_all` that AgentCore admits, while a background job is
+  starting or running, calls `on_event` with the null-context JSON
+  `{"background_host_calls_closing":{"reason":"destroy"}}` (or
+  `"stop_background"`) on the calling thread, after it aborts the background jobs
+  and before it waits for their threads. A Session with no active background job,
+  and a refused call, send nothing. A non-`EVENT_CONTINUE` result makes `stop_all`
+  return `STATUS_CALLBACK_FAILED` and poisons the Session; `destroy` returns OK
+  (see the binary ABI document, the sub-agents section).
+- A Run whose Session's route leaves out some of the `set_run_policy`
+  `request_overrides` delivers one `request_overrides_unsent` event (tag
+  constant `EVENT_TAG_REQUEST_OVERRIDES_UNSENT`) after admission and before its
+  first provider request: `{"fields":[...],"protocol":"...","message":"Not sent
+  on <route>: <fields>."}`. `fields` names which of `temperature`, `top_p`,
+  `prompt_cache_key`, `parallel_tool_calls` and `response_format` the requests
+  go without: all five on Anthropic Messages; `response_format`,
+  `prompt_cache_key` and `parallel_tool_calls` on Bedrock Converse, with
+  `temperature` and `top_p` for a Claude model whose thinking cannot share a
+  request with them; `prompt_cache_key` and `parallel_tool_calls` on Gemini;
+  what the model's dialect does not take on OpenAI Chat Completions; none on
+  OpenAI Responses. Text, multimodal, continued and Skill Runs all report it,
+  and a Session reports a set again only after it changed. Before, these
+  overrides were left out without a word. The Zig SDK decodes it as
+  `CoreEvent.request_overrides_unsent`; Node types it on `AgentEvent`.
+
+- Ship the matching native AgentCore SDK under `bundle/` in the
+  `@metask-labs/agentcore-<os>-<cpu>` npm packages so Node and C, Zig, and Rust
+  hosts share one shared library, and export `resolve({ platform, arch })` from
+  `@metask-labs/agentcore` to locate the installed bundle without loading
+  native code (#1606).
+
+- `METASK_HOME` names a saved-session root shared between products: when it is
+  set to an absolute path, sessions go to `$METASK_HOME/sessions`. It comes
+  after `RuntimeSettingsV1.sessions_dir` and `METACODES_SESSIONS_DIR` and
+  before `RuntimeSettingsV1.state_dir` and `METACODES_HOME`. A relative value,
+  or an unsupported Windows verbatim path, leaves no sessions root, so a call
+  that needs one fails with `INVALID_STATE`; the refusal text now lists
+  `METASK_HOME` among the ways to name a root.
+- The model's `Write`, `Edit`, `NotebookEdit` and `ApplyPatch` calls can no
+  longer write a saved session's `meta.json` or `session.lock` under
+  `<sessions root>/projects/`, in every permission mode and whatever a Skill
+  allows.
+
+- A saved session's `meta.json` (still `format_version` 1) gains optional
+  fields: `creator_product` (the product that first wrote the session, kept by
+  later writers), `custom_title`, `auto_title`, `created_at_ms` and `archived`.
+  Readers that do not know them ignore them, and every writer keeps them, as it
+  keeps any other unknown `meta.json` field, across appends, flushes and bundle
+  restores.
+
+- Add the `aarch64-windows-msvc` target: releases now include the native SDK
+  archive and the `win_arm64` Python wheel, and npm adds
+  `@metask-labs/agentcore-win32-arm64`. The bundled BusyBox and Lean kernel are
+  x86_64 and need Windows 11's x64 emulation (#1747).
+
+- `auth->status` reports `metask.site` and `metask.gateway_override`: the Metask
+  site and gateway override the library uses, as addresses without user info,
+  query or fragment. On Windows the library now sees `METASK_SITE_URL`,
+  `METASK_GATEWAY_URL` and `METACODES_OPENROUTER_URL` values a Host sets while
+  it runs.
+
+- `transcript->session_occupancy` tells for up to 200 sessions who has them,
+  whether the holder is busy, what changed, which application wrote last
+  (`writer_product`) and whether a missing one was deleted (`deleted`), without
+  reading a transcript or writing any file.
+- `transcript->request_handoff` and `session_control->handoff` pass a saved
+  session from one application to another while its holder is idle.
+- `sync_gate_code` in `SessionCreateConfigV1` (offset 84) and
+  `SessionInitializeConfigV1` (offset 44) opens a session that cannot change
+  the conversation, and has written nothing to it, until the Host confirms with
+  `handoff` `confirm_synced` the version it shows.
+- `read_messages` and `describe` report a `content_id` that names the version of
+  a conversation; `read_messages` accepts `include_image_data: false`.
+- `runtime->describe_directories`, callable without a Runtime, names the shared
+  sessions root, the one metacodes uses by default, and whether earlier
+  sessions still wait to be moved. Its `metacodes_sessions_in_use` tells whether
+  metacodes keeps its sessions in the configured directory or in its earlier
+  one because the shared directory cannot be written.
+- `transcript->import_session` with the source `metacodes` brings along the
+  tool results the copied conversation refers to and reports in `tool_results`
+  how many were copied, missing or failed, with the images an `image_ref` names
+  counted apart in `images` when there are any; a full disk is
+  `insufficient_space` and leaves no copy. `copy_id` and
+  `transcript->import_progress`, an optional slot at the end of the Transcript
+  table, tell another thread how far a copy is. `metask_agentcore_table_covers`
+  checks an optional slot against the table's own size.
+- `transcript->delete_session` takes an optional `expected_content_id` and
+  refuses with `LOGICAL_SESSION_CONFLICT` (`content_changed`), changing nothing,
+  when the conversation is no longer that version, or when a copy of it in the
+  legacy state root is not the start of that version.
+- Python and Node bindings: `delete_session` / `deleteSession`, and errors of
+  the Transcript, rename and hand-over calls carry the refusal the library
+  answered as `refusal`, so `content_changed` can be told from `session_open`.
+  Python also has `import_session` and `import_progress`.
+- `transcript->migrate_sessions` says in `outcome` whether it went through the
+  whole source (`completed`), could not read part of it (`source_unreadable`),
+  or moved nothing because another process was moving sessions
+  (`lock_contended`) or the sessions root cannot be written
+  (`target_unwritable`). A Host takes a value it does not know as not finished.
+
+- `RuntimeConfigV1.preview` has the bit `METASK_AGENTCORE_PREVIEW_TASK_EVIDENCE`
+  (0x20) for the `task_evidence` preview feature, and
+  `METASK_AGENTCORE_PREVIEW_ALL` includes it (ships in revision 39).
+
+- `RuntimeConfigV1.preview` has the bit
+  `METASK_AGENTCORE_PREVIEW_TASK_VERIFICATION` (0x40) for the
+  `task_verification` preview feature, and `METASK_AGENTCORE_PREVIEW_ALL` is now
+  0x7F (ships in revision 39).
+
+### Changed
+
+- The Zig SDK's `PermissionMode.parseName` accepts `full_access` and
+  `full-access` for `PERMISSION_FULL_ACCESS`, as the kernel, the CLI and the
+  Python, Node and Rust SDKs do.
+- A metacodes install or `metacodes update` without an SDK now removes the
+  AgentCore SDK an earlier install left in `<prefix>/sdk/agentcore`, unless a
+  link or a running process uses it. The Node and Python SDKs' "library not
+  found" error says how to install it again.
+- Sub-agents (`Task`, `Agent`, `TaskBatch`, in the foreground and in the
+  background) use the `web_search` backend `set_route` gives a Session: on
+  any route they offer `WebSearch` and search at the backend with its key, or
+  with the route's credential when it has none. A backend without `model`
+  searches with the sub-agent's `model` override when it has one, otherwise
+  with the Session's model. A sub-agent takes the backend in force when it
+  starts; `set_route` is refused while one runs, so the backend never changes
+  under it. Before, a sub-agent on an OpenAI, Gemini or Bedrock route had no
+  `WebSearch`, and one on an Anthropic route searched on the route itself.
+  Zig embedders: `AgentJobRegistry.makeProviderFor(model_override)`,
+  `AgentJobRegistry.web_search_backend` and
+  `types.WebSearchRoute.Backend.follows_model` are new.
+- Session create, restore, `initialize` and `set_route` refuse a `base_url`
+  whose path ends in another protocol's endpoint than the one
+  `provider_kind_code` and `protocol_kind_code` select (`/chat/completions`,
+  `/responses`, `/messages`, Gemini's `:generateContent` and
+  `:streamGenerateContent`, Bedrock's `/converse` and `/converse-stream`;
+  query, fragment and trailing slashes ignored, case ignored). Create,
+  restore and `initialize` return `INVALID_ARGUMENT` with the diagnostic
+  `base_url ends in the <protocol> endpoint path, but provider_kind_code and
+  protocol_kind_code select <protocol>` and create no Session; `set_route`
+  returns `INVALID_ARGUMENT` with `{"error":"invalid_base_url","base_url":…,
+  "problem":"protocol_mismatch"}` and the Session keeps its route. Before, the
+  request went out as given, for example a Responses body to
+  `…/v1/chat/completions`. The Python SDK raises `AgentCoreError` and the Node
+  SDK throws an `Error` with `code` `INVALID_ARGUMENT`, both carrying the
+  diagnostic. A `base_url` without an endpoint path is used as before.
+
+- Clarified the request-gate contract in `doc/AGENTCORE_BINARY_ABI.md` (#1568):
+  each semantic provider request of a Run (and each compaction summary request)
+  asks `on_request` / `requestGate` / `request_gate` once; its connection
+  retries (including connect-phase HTTP 503/529 retries), token-refresh replay
+  and `cache_control` fallback resend do not ask again, while same-turn
+  re-issues that restart the request (compaction, context recovery,
+  rejected-image, mid-stream (including overload) and stream-turn retries) do.
+  Built-in `WebSearch` is the documented exception: it asks before every
+  physical attempt, connection retries included (though a token-refresh replay
+  or `cache_control` fallback within a single attempt still does not), and its
+  bounds exclude server-injected search results and per-search charges. No
+  runtime behavior changed.
+
+- A Runtime that names no saved-session root (no `RuntimeSettingsV1.sessions_dir`,
+  `METACODES_SESSIONS_DIR`, `METASK_HOME`, `RuntimeSettingsV1.state_dir` or
+  `METACODES_HOME`) now saves sessions under `~/.metask/sessions`
+  (`%USERPROFILE%\.metask\sessions` on Windows) instead of under the resolved
+  state root (`~/.metacodes` or an install's state root). A Host that passes
+  `state_dir`, or runs with `METACODES_HOME` set, keeps its sessions there as
+  before. The first `runtime_create` under the new root copies the sessions
+  from `<state root>/projects/` into it and leaves the originals in place; the
+  `transcript` calls also find a session that has not been copied yet, and
+  restoring such a session copies it before the first write. Opening a
+  `saved_session_id` while another process is moving sessions waits up to 2
+  seconds and then returns `METASK_AGENTCORE_STATUS_BUSY` with a displayable
+  message, writing nothing so the call can be repeated. After taking the
+  migration lock, `runtime->create` verifies write access by creating and
+  removing `<sessions root>/projects/.migration-probe`; when
+  `~/.metask/sessions` cannot be written or cannot hold sessions, the Runtime
+  logs one warning and keeps saving under the state root. Sessions saved for a
+  `cwd` spelled through a symbolic link, or with backslashes on Windows, are
+  still listed and resumed under the canonical directory. No ABI layout changes
+  ([doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)).
+
+- A Session that enforces project rules (`RUN_CONTROL_ENFORCE_PROJECT_RULES`)
+  needs the Lean kernel in a workspace whose project rules are active, and the
+  Host supplies it: AgentCore packages pin no Lean archive and do not download
+  the kernel. Run `metacodes lean install` with the metacodes version that
+  activated the rules, then start the Host with both
+  `METACODES_LEAN_KERNEL_PATH` and `METACODES_LEAN_KERNEL_SHA256` set to the
+  `path` and `sha256` that `metacodes lean status --json` prints. A kernel in
+  the CLI's own install directory is not found without the two variables. A
+  Run that has no usable kernel fails with `STATUS_CORE_ERROR`; it never runs
+  without the rules. A workspace without active project rules needs no kernel.
+  No ABI layout changes.
+
+- A `file_target` permission candidate's `target`, and the key of the grant it creates, is the call's resolved physical path when the target was resolved before the decision (symlinks and Windows junctions followed), so a grant does not cover a path that later reaches another file through a link; a target that is a link to no existing file offers no `file_target`. Because `target` is the resolved physical path (links followed, Windows short names expanded), compare it with your own path only after resolving that path the same way.
+- When an earlier call in the same batch enters or leaves a worktree, each built-in `Write`, `Edit`, `NotebookEdit` and `ApplyPatch` call that has not run yet is decided again under the new working directory, so the Host can see a second permission decision, and a second `on_ui_request` when that decision asks, with the same `tool_call_id`. The last decision counts.
+
+- **`session_compact` no longer replaces the Conversation when it cannot make
+  the summary, and says why:** a failed summary request, an answer with no
+  text, or a refusal (stop reason `refusal` or `content_filtered`) used to
+  return `COMPACT_DEGRADED` after dropping the older messages without a
+  summary. It now returns `STATUS_OK` with `COMPACT_ABORTED` and changes
+  nothing: the Conversation, the saved transcript and the compact boundary
+  stay as they were, and `CompactResultV1` still reports the usage the failed
+  request consumed. A durable budget refusal, already `STATUS_OK` with
+  `COMPACT_ABORTED`, keeps that code. In these cases the diagnostic is written
+  even though the status is `STATUS_OK`: it names the cause, never carries
+  Conversation text or a credential, and is empty only for a Host cancel
+  through `abort_compact`. A Host releases it whatever the status. A manual
+  compact no longer returns `COMPACT_DEGRADED`; an automatic compaction that
+  falls back to the degraded replacement now also sends one `notification`
+  event saying so
+  ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md#manual-compact)).
+
+- Bundle the single stripped `libexec/metacodes/metacodes-lean-kernel[.exe]`
+  binary and its `.provenance.json` / `.build-receipt.json` sidecars in
+  AgentCore bundles (`-Dlean-kernel-sha256`, `Inputs.lean_kernel_sha256`),
+  replacing the separate formal and project kernel binaries and pin options.
+
+- **A run policy's `request_overrides.max_tokens` now takes effect on
+  OpenAI-compatible and Gemini routes whose `set_route` `dialect` names a
+  vendor with an output limit field.** Affected: a Host that both declares
+  such a `dialect` and sets `max_tokens`. The value was ignored there before;
+  now the request carries it (`max_completion_tokens`, `max_tokens`,
+  `max_output_tokens` or `generation_config.maxOutputTokens`), `describe`
+  reports it as `max_tokens`, and the local window checks reserve it, up
+  to half of a window the Host did not declare. That bound also covers a
+  Host-declared output limit without a declared window.
+  Reasoning tokens count toward it, so a small value can end a reply before
+  any visible text; leave `max_tokens` out to keep the vendor's default. A
+  route without a `dialect`, or with `metask`, sends the bytes it sent before,
+  and a Host-declared model output limit is still never sent on these routes.
+  No C layout changes for this
+  ([#1741](https://github.com/metask-ai/metacodes/issues/1741)).
+
+- **A Run input that by itself does not fit the model's window is left out
+  of the Conversation:** before any request, a Run whose input (with the
+  system prompt and tools) reaches the model's local blocking limit returns
+  `STATUS_OK` with `STOP_API_ERROR` and one `model_error` with `category`
+  `context_window`, `retry` `not_retryable`, `http_status` null, `attempts` 0
+  and `code` `message_exceeds_context_window`. The input does not enter the
+  Conversation and is not saved: `RunResultV1.transcript_outcome_code` is
+  `TRANSCRIPT_OUTCOME_NONE` and `transcript.jsonl` and `meta.json` are not
+  written. A Host gives the text back to the user. Before, the input was kept,
+  every later Run stopped on it, and it stayed in the saved session.
+- When the Conversation already holds a user message after the last
+  assistant reply that by itself does not fit (a session saved by an earlier
+  release), a new Run's input is left out the same way with `code`
+  `pending_message_exceeds_context_window`. That message stays; rewinding to
+  the first user message after the last assistant reply
+  (`rewind_to_user_message`) always removes it. The `message` names its
+  position, as text only.
+- `submit_input` refuses an input that by itself, or together with the inputs
+  accepted and not yet adopted, does not fit one request with
+  `STATUS_RESOURCE_LIMIT`. Nothing changes and the Run goes on.
+  ([doc/AGENTCORE_BINARY_ABI.md](../doc/AGENTCORE_BINARY_ABI.md#automatic-compaction-inside-a-run)).
+
+- Bumped AgentCore Binary ABI from revision 35 to revision 39
+  (`METASK_AGENTCORE_ABI_REVISION == 39`): the Runtime, Transcript and Session
+  Control tables grow to 48, 104 and 192 bytes (`describe_directories`,
+  `rename_session`, `set_archived`, `migrate_sessions`, `import_progress`,
+  `session_occupancy`, `request_handoff`, `handoff`),
+  `SessionCreateConfigV1` grows to 88 bytes (`auto_title_code`,
+  `sync_gate_code`), `SessionInitializeConfigV1` replaces its offset-44
+  reserved word with `sync_gate_code`, `RunContextV1` stays 56 bytes with its
+  trailing 16 bytes now `job_id`, and `SESSION_HANDOFF_IN_PROGRESS` (37) is
+  added.
+- In a Session with a sandboxed shell, `ApplyPatch`, the files a Skill
+  includes and the Git commands behind worktrees and checks run inside the
+  sandbox.
+- In such a Session `CodeMap` and `FindSymbol` return a tool result with the
+  code `capability_unsupported`, because language servers run outside the
+  sandbox.
+- The diagnostic of a Session whose sandboxed shell cannot start says what is
+  missing and how to mend it.
+
+- Extended `metask_agentcore_transcript_api_v1` (56 -> 104 bytes in revision 39) with `rename_session` (offset 56), `set_archived` (offset 64), and `migrate_sessions` (offset 72), and enriched `list_sessions` and `resolve_session_id` with `display_label`, `title_guess`, `auto_title`, `custom_title`, `title_source`, `creator_product`, `created_at_ms`, `byte_size`, `archived`, `latest`, and D20 `[<source>]` cross-source disambiguation.
+- Extended `metask_agentcore_session_control_api_v1` (176 -> 192 bytes in revision 39) with `rename_session` (offset 176) for active persisted sessions, and extended `metask_agentcore_session_create_config_v1` (80 -> 88 bytes) with `auto_title_code` (`METASK_AGENTCORE_AUTO_TITLE_DEFAULT` 0 = off when Host does not opt in, `ON` 1 = opt in subject to `config.json` / `METACODES_AUTO_TITLE` / `TTY_SKIP_MODEL=1` / budget / low-cost matrix, `OFF` 2 = off; offset 80) and `sync_gate_code` (offset 84).
+- Added `METASK_AGENTCORE_EVENT_TAG_SESSION_TITLE_UPDATED` (`"session_title_updated"`), delivered on the Host thread via `poll_events` or during a Run, and updated Zig, Rust, Python, and Node SDK bindings and tests.
+- `transcript->delete_session` removes a session's legacy original under the merged legacy state root together with its shared copy, and refuses with `session_open` while another process holds the legacy original open. When a copy cannot be removed after the first one is gone, the result adds an optional `"legacy_retained"` key with its path and a deletion marker hides it from listing, reading and resume; otherwise the result stays byte-for-byte `{"session_id","deleted":true}`. `transcript->rename_session` and `transcript->set_archived` first move a session that only the legacy state root holds into the sessions root, and report a failed move with the existing `session_open` / `transcript_rename_failed` / `transcript_archive_failed` codes and the reason as message.
+
+- `display_label` in `transcript->list_sessions`, `resolve_session_id`, both `rename_session` calls and `session_title_updated` is now sanitized display text (terminal escapes, control, zero-width and bidirectional characters removed, whitespace collapsed); `title` and the stored title fields keep the original text. A session with no title has the `display_label` `(untitled session)` everywhere, which is never matched as a query.
+
+- `session_control->initialize` with `restore_transcript = 1` compares the
+  content id the checkpoint carries with the saved conversation. Anything
+  written elsewhere since, including a rewind, and a conversation that was
+  deleted, is `CHECKPOINT_SUPERSEDED`; so is a checkpoint without an id when a
+  conversation is on disk. A turn or compaction the Host itself failed to save
+  comes back from the checkpoint.
+- Opening, renaming, archiving and deleting a saved session wait up to 200 ms
+  for its lock, and the diagnostic for a session in use names the application.
+- `session->destroy` saves a turn once more when the last attempt failed.
+- `runtime->destroy` returns `BUSY` while `transcript->import_session` runs on
+  another thread; destroy the Runtime once it has returned. `import_session`
+  now uses the Runtime it is given, where it only refused a null one before: a
+  Runtime that is being destroyed is `INVALID_STATE`, and a handle that was
+  destroyed may no longer be passed.
+- `transcript->delete_session` always leaves a marker under
+  `<sessions root>/.deleted-sessions/`, so a legacy original in the state root of
+  another Host does not bring the session back. It deletes nothing when the
+  marker cannot be written.
+
+- `transcript_outcome_code` is `METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN`
+  once the turn is in `transcript.jsonl`. When only `meta.json` could not be
+  written, `transcript_error_code` names the reason; it was `FAILED` before,
+  although the turn was kept.
+
+- Hooks that a Session loads with `reload_hooks` take the `shell` and `args`
+  fields, and on Windows run in Git Bash, the bundled BusyBox `sh` or
+  PowerShell, never cmd (`doc/API.md`, "Hook shells and exec form").
+  `problems` can now report the kinds `invalid_shell`, `invalid_args`,
+  `unsupported_on_failure`, `powershell_without_shell` and
+  `windows_syntax_without_shell`.
+
+### Removed
+
+- The Windows bundle no longer carries `bin/metacodes-fs-helper.exe`; nothing
+  on Windows ever ran it (Windows has no sandbox backend).
+
+- AgentCore releases no longer attach `metacodes-node-<version>-<target>.tgz`.
+  Install the Node package from npm with `npm install @metask-labs/agentcore`
+  and load it with `require('@metask-labs/agentcore')`.
+
+### Fixed
+
+- A Session's PreToolUse hooks (loaded with `reload_hooks`) refuse the tool
+  call when the hook gives no complete verdict: it times out, the call's hooks
+  use up their shared time, its shell cannot be started, its output passes
+  4 KB and is cut off, or the Run is stopped while it runs. `on_event` then
+  receives a `notification` that names the hook and the cause. A hook's time
+  limit starts when its command starts; the time before the shell starts the
+  command (such as starting PowerShell on Windows) counts only against the
+  shared time of the call's hooks.
+- `auth.begin_login` with `method: "stored_session"` now returns `STATUS_OK`
+  at once and fetches and keeps the gateway's model list once on a library
+  thread when no listing is cached under `cache/models/` (renewing an expired
+  stored access token if needed), instead of refusing with
+  `STATUS_INVALID_STATE` (`"no model list is kept for the stored Metask
+  sign-in; sign in again"`). Wait with `poll_login` and cancel with
+  `cancel_login`; a cancelled fetch keeps nothing, and a failed fetch settles to
+  `failed` with `failure_step: "models"` and `failure` naming the error. When a
+  listing is already cached it still makes no request. Not an ABI change:
+  request/response shapes and the ABI revision are unchanged, and a Host needs
+  no migration
+  ([#1620](https://github.com/metask-ai/metacodes/issues/1620),
+  [#1624](https://github.com/metask-ai/metacodes/issues/1624)).
+- `set_route` zeroes its JSON parsing arena with `std.crypto.secureZero`
+  before freeing it
+  ([#1588](https://github.com/metask-ai/metacodes/issues/1588)). Detached
+  providers (`OwnedRoute`) now own copies of both the route's and the
+  `web_search` backend's `auth_scheme` header names and prefixes, preventing
+  dangling header names after `set_route` replaces the Session's route
+  ([#1589](https://github.com/metask-ai/metacodes/issues/1589)). Not an ABI
+  change: the ABI revision is unchanged, and a Host needs no migration.
+
+- `transcript->list_sessions` and `transcript->resolve_session_id` give a
+  session's `title` as the first text the user typed. Before, a session whose
+  first Run carried context blocks, including the date AgentCore adds by
+  default, had the rendered `<system-reminder>` context as its title, and a
+  Skill Run had its invocation record; now the title skips the context
+  envelope and runtime-written host text, and a Skill invocation is titled
+  `/<invocation_name> <arguments>`. A session saved before this fix gets the
+  same title from the start of its transcript, read within a fixed byte
+  budget; `meta.json` is not rewritten. Not an ABI change: the `title` field
+  and the ABI revision are unchanged, and a Host needs no migration.
+
+- A teammate a Zig `SessionHost` opens through `InheritLead` now takes its
+  lead's `WebSearch` search backend with the lead's route (`Route.web_search`),
+  so its searches go to that backend with the backend's model and key. A
+  member of a lead without a backend still has none.
+
+- A Bash or Monitor call that reads a stored password runs without a prompt in
+  full access (`bypassPermissions`), asks in `default`, `acceptEdits` and `auto`,
+  is denied in `dontAsk`, and has its output hidden in every mode. The commands
+  include `security find-generic-password`, `find-internet-password` and
+  `dump-keychain` (including attribute lookups without `-w` or `-d`), macOS
+  `security -i` and `security -p`, `secret-tool`, and on Windows
+  `Get-StoredCredential`, the CredentialManager module, `PasswordVault`
+  `.RetrievePassword()` and `.GetNetworkCredential().Password`, in the PowerShell
+  and cmd dialects.
+  A subcommand or argument taken from a variable, a backquote, `$'...'` or
+  `$(...)`, or a password read in a heredoc script, counts as a read too.
+  The output reaches no Host callback, transcript, span or tool-result
+  artifact: the tool result is `Output hidden: this command read a stored
+  password. Exit code N. To use the password, pass it to the target program
+  within the same command.` The hiding holds in every permission mode and
+  after an approval. A hidden call reports no file change: no diff or path
+  of a file it wrote, and the file-change contract says the report is
+  incomplete, so a Host reads silence as unknown, not as no change; BashOutput and a background Monitor's end notice say the
+  same. Other attribute queries (`security list-keychains`, `show-keychain-info`,
+  `default-keychain`, `cmdkey /list`) are not hidden and do not ask in full
+  access.
+
+- A call that writes a stored password to a file, or exports a keychain,
+  asks in every permission mode, including full access, and cannot be made
+  "always allow": `security export`, `security dump-keychain -d`, and a read
+  of a password in the same command as a redirection to a file other than
+  `/dev/null`, a `tee`, `-o` or `--output`, `dd of=`, `Export-Clixml`,
+  `Out-File`, or a heredoc.
+
+- Permission requests carry an optional `reason`. It is
+  `credential_to_file` for the calls above that write a password to a file or
+  export a keychain, and absent otherwise.
+
+- A permission request's `tool` carries an optional `server`, the MCP server's
+  name, for an MCP tool (`namespace` `mcp`). The Tool is `mcp__<server>__<name>`;
+  `binding`, the request id and the grants are unchanged.
+
+- Permission path rules (`Read(...)`, `Edit(...)`, `Write(...)`) and the
+  `acceptEdits` working-directory boundary now follow symbolic links and
+  Windows junctions by physical path on every platform and fail closed on
+  dangling links or unresolvable paths (#1567).
+
+- `set_run_policy` now propagates sub-agent registry limit and override errors
+  atomically instead of swallowing them: out-of-memory failures return
+  `STATUS_OUT_OF_MEMORY` and calls changing `request_overrides` after
+  `jobs->stop_all` closes the sub-agent registry return `STATUS_INVALID_STATE`,
+  leaving both the Session policy and the sub-agent registry unchanged (#1570).
+
+- Bash `file_changes` observation no longer reports `lost: true` in development
+  builds when `PATH` contains no `rg` or when `RG_BIN` points to a relative
+  path (#1592). `ripgrepResolution()` now resolves relative `RG_BIN`, `PATH`,
+  and vendored fallback paths to absolute paths before caching so spawning `rg`
+  with `.cwd` set to the session workspace succeeds. No C layout, status code,
+  or ABI revision change.
+
+- Foreground sub-agent (`depth > 0`), speculative prefetch, and internal tool
+  permission checks no longer stage receipts into the parent Run's
+  `staged_permission_provenance`. This prevents Session poisoning
+  (`STATUS_INTERNAL_ERROR`) when a foreground sub-agent reuses a parent
+  `tool_call_id`, when a fork Skill spawns a foreground `Task` grandchild, when
+  one assistant message calls an unoffered tool before `Read`, or when a stream
+  aborts between a speculative prefetch check and admission. Host-answered
+  foreground sub-agent prompts commit directly to `permission_audit` without
+  staging, and `ownsPermissionStaging()` now returns `false` when no Run thread
+  is active (#1598).
+
+- Teamwork seats and the completion auditor now evaluate explicit path rules and
+  file-target grants against each seat's own worktree `cwd` (and never against
+  the parent Session's live mutable `match_ctx` or `workingRoot`), never inherit
+  a lead Session's `additional_dirs`, never stage root-Run provenance receipts,
+  and never prompt interactive Host UI. Live fallback `match_ctx` reads use the
+  atomic `workingRoot()` snapshot with `additional_dirs` cleared to prevent torn
+  slices and dangling pointers across concurrent `EnterWorktree`/`ExitWorktree`
+  and `set_additional_directories` calls (#1622).
+
+- A tool call whose `tool_call_id` is empty or longer than 1024 bytes is now
+  rejected at admission before any permission check, Permission callback,
+  `policy_decision` event, `permission_provenance` event, or speculative
+  prefetch (#1585). The model receives the recoverable tool error
+  `invalid_args` (`category` `user_error`, `recoverable` true, `detail` naming
+  `InvalidToolCallId`), and the Run and Session continue normally with no
+  `STATUS_INTERNAL_ERROR` or `STATUS_INVALID_STATE`. An `ExecuteCode` inner
+  call whose derived `<id>/js/<index>` exceeds 1024 bytes is rejected the same
+  way. Valid `tool_call_id` values of 1 to 1024 bytes keep the existing
+  permission checks and audit records. No C layout, status code, or ABI
+  revision change of its own (ships in revision 39).
+
+- A Session started with `RUN_CONTROL_ENFORCE_PROJECT_RULES` in a subdirectory
+  of a git repository enforces the project rules activated for the
+  repository root as well as those activated for the subdirectory, and finds
+  rules left beside the session directory or in the old sessions root after
+  the sessions moved. A rules location that cannot be checked refuses the Run
+  with `ProjectRulesLookupUnavailable`.
+
+- A Run whose provider response ends abnormally (refusal, safety or content
+  filter, paused turn, context window filled mid-answer, malformed tool call, or
+  cancelled response) now stops with `STOP_API_ERROR` and one
+  `model_error` event instead of `STOP_END_TURN` with the fragment marked
+  `final` (#1731, #1742). `code` is the provider's own stop identifier,
+  `message` its explanation when it sent one, `http_status` 200 and `retry`
+  `not_retryable`. The fragment's output segment is `partial` and nothing of the
+  response enters the Conversation, so the next Run does not carry it. See
+  "Model failure detail" in `doc/AGENTCORE_BINARY_ABI.md`. It adds no C layout,
+  status code or category.
+- A stream chunk that carries reasoning, text and tool calls together delivers
+  all of them on OpenAI-compatible routes and Gemini. Gemini thought parts
+  arrive as `thinking_chunk` instead of `text_chunk`, and Gemini usage includes
+  thinking tokens and tool-use prompt tokens (#1742).
+- After compaction, the first message of every request is a user message that
+  carries the summary; it was an assistant message (#1742).
+
+- A Session's `Bash` or `Monitor` call that runs `source`, `.` or `eval` on a
+  variable or a command substitution, or `bash -c`, `python3 -c` and similar
+  with a script that holds one, is no longer treated as reading a stored
+  password unless its text names a credential tool. Its tool result carries
+  the command's output, and when it also writes a file (`> build.log`,
+  `| tee`, `gcc -o`) its permission request no longer carries
+  `"reason":"credential_to_file"` or `hard_to_undo` for that reason.
+- Fewer `Bash` and `Monitor` calls are treated as reading a stored
+  password: a program taken from a variable counts only when its first
+  non-option argument is a credential tool; `.RetrievePassword(` and
+  `.GetNetworkCredential(` count as calls and `PasswordVault` only as a
+  bracketed type or after `New-Object`, never in `rg`, `grep`, `git`, `ag`,
+  `findstr` or `Select-String`; a credential tool named in another part of
+  the command counts for an interpreter only when it reads its script from
+  standard input or runs a script after that part wrote to a file. Any
+  command that names a keychain read (`find-generic-password`,
+  `find-internet-password`, `dump-keychain`, `secret-tool`, or `security`
+  with one of those subcommands, `export`, `-i` or `-p`) is treated as a
+  keychain read (including attribute lookups), or as a write when it also
+  writes a file.
+
+- Calling `session_abort` while a model request is blocked in DNS resolution or
+  cancelable connection setup now ends the active Run promptly with
+  `STOP_ABORTED` on all provider routes (Anthropic, OpenAI Chat Completions and
+  Responses, Gemini, and Bedrock) without waiting for the OS resolver timeout,
+  triggering retries, or poisoning the Session (#1285, metask-ai/metawork#458).
+  No C layout, status code, or ABI revision change.
+
+- With `RUN_CONTROL_ENFORCE_PROJECT_RULES`, a `context: fork` Skill a Host
+  runs with `run_skill` now runs when the project has no active rules instead
+  of failing with `ProjectRulesUnsupportedForIsolatedRun`. With active rules
+  it still fails, and the error text names the rules directory; a location
+  the rules lookup cannot check fails it with `ProjectRulesLookupUnavailable`
+  and that path.
+- On a Session that enforces project rules, `teamwork->prepare`, `interview`
+  and `start` return `INVALID_STATE` while the project has active rules
+  (`ProjectRulesUnsupportedForTeamwork` and the rules directory in the
+  message) or while the rules lookup cannot check a location (the path in
+  the message).
+
+- A Run whose conversation holds images close to 16 MiB no longer ends with
+  `STOP_CHECKPOINT_BUDGET_EXHAUSTED` because the request, with its system
+  prompt, tool definitions and text, passes the default 16 MiB
+  `provider_request_cap_bytes`. The images a request carries are held to the
+  16 MiB less the rest of the request, with room to spare; the oldest images
+  the model has already seen give way to a placeholder first, and a new
+  tool result image that would not fit is kept as an artifact. A Session that
+  failed this way continues with its next Run. A Host that sets
+  `provider_request_cap_bytes` below 16 MiB is not covered: the image
+  allowance is still measured against 16 MiB. Not an ABI change: the ABI
+  revision is unchanged, and a Host needs no migration.
+
+- A tool call written as text into reasoning (for any model, with no answer
+  text and no real tool call) no longer ends the Run with `STOP_END_TURN` and
+  an empty answer: a complete call to an offered tool is dispatched like any
+  other, permission requests included, and an incomplete one is asked for
+  again, with the fourth in a row stopping the Run with `STOP_API_ERROR` and
+  `model_error` code `malformed_tool_call`. For DeepSeek models (the model name
+  contains `deepseek` in any letter case, or the endpoint is DeepSeek's), a
+  tool call written as text at the end of the answer (with no real tool call)
+  is handled the same way instead of ending the Run with `STOP_END_TURN`;
+  examples, code blocks (including indented code lines and longer code fences),
+  list items, block quotes, answers quoting or explaining the syntax, and text
+  that only ends a sentence with a closing `calls` or `invoke` tag end the Run
+  as ordinary text, and any other model's answer is left untouched and ends the
+  Run as ordinary text. The resend count and the output-limit continuation
+  count do not reset each other; both reset only after a reply that is neither
+  incomplete nor cut off at the output limit, and a reply whose call was
+  recovered from text leaves both where they were. Text events already
+  delivered are not withdrawn. No C layout, status code or ABI revision change.
+
+- More provider stop identifiers end a Run with `STOP_API_ERROR` and `model_error`
+  instead of `STOP_END_TURN`; "Why a model turn failed" in `doc/API.md` lists
+  them. `message` now also carries Anthropic's `stop_details.explanation` and
+  Gemini's `finishMessage` or `blockReasonMessage`. An identifier AgentCore does
+  not recognize still counts as a finished answer, unless a tool call's
+  arguments are not valid JSON: that Run stops with `malformed_tool_call` and
+  runs no tool.
+- A Chat Completions endpoint that finishes with `insufficient_system_resource`,
+  `aborted`, `network_error` or `error` is a failure inside the stream with that
+  `code`, under the usual retry rules, instead of a finished answer.
+- The compaction summary is separated from the prompt that follows it. A Session
+  restored from a checkpoint taken after compaction sends the same leading user
+  message as the live one; before, its first message was an assistant message.
+  The checkpoint format is unchanged, and checkpoints written by earlier versions
+  restore the same way.
+- `text_chunk`, `thinking_chunk` and tool arguments no longer carry replacement
+  characters where a provider split a character between two stream chunks, and
+  Gemini lines over 8 KB and events over several `data:` lines are read (#1741).
+- Signed and redacted thinking on Anthropic Messages and `reasoning_details` on
+  OpenRouter go back to the provider on later turns, a restored Session
+  included. They are stored as opaque reasoning items in transcripts and
+  checkpoints and are never delivered as text (#1740).
+
+- Python: `Session.close()` and `stop_background_work()` no longer hang when an
+  `on_event` listener or a background sub-agent's Host tool calls back into the
+  Session (`list_jobs()`, `update_credential()` and the like) while they run.
+  They call AgentCore's `destroy` and `stop_all` without holding the lock the
+  other methods take, and `close()` waits for calls already made from other
+  threads, `submit()`, `abort()` and `handoff()` included, before the Session is
+  destroyed. While `close()` waits for those calls and while AgentCore destroys
+  the Session, which comes after any active run has returned, the Session's
+  methods raise `RuntimeError`; every method that reaches AgentCore also raises
+  `RuntimeError` once the Session is closed. `close(timeout=...)` bounds the
+  wait for those calls too. Neither `close()` nor `stop_background_work()` can
+  be called from one of the Session's own callbacks.
+- Python: `Runtime.close()` waits for calls other threads have made on the
+  Runtime (`request_handoff()`, `import_session()`, `list_sessions()` and the
+  like) before it destroys the Runtime, instead of raising `BUSY` or, when the
+  call had not reached AgentCore yet, letting it use the destroyed Runtime. Its
+  `timeout` bounds that wait as well. When such a call opened a new Session,
+  `Runtime.close()` still raises `BUSY`; a second call closes that Session too.
+- Python: Ctrl+C while AgentCore destroys a Session or Runtime no longer leaves
+  the destroyed handle in place for the next `close()` to destroy again.
+- Python: a background sub-agent's Host tool handler runs on a thread of its
+  own. On AgentCore's `background_host_calls_closing` notice the package
+  answers every pending call of that Session with the tool error
+  `session closing` (or `background jobs stopped`) and answers new ones the
+  same way until `destroy` or `stop_all` returns, as the Node package does; the
+  handler keeps running and its result is dropped. So `close()`, and the
+  interpreter's exit, no longer wait for a handler that never returns. The
+  notice is not passed to `on_event`.
+- Python: a `Runtime` dropped without `close()` is never collected: it stays
+  alive, with its Sessions and the callbacks AgentCore holds, until the
+  interpreter exits, so a background sub-agent that calls a Host tool later no
+  longer crashes the process. Runtimes still open at exit are closed then; a
+  forked child process leaves its parent's Runtimes alone.
+
+- `transcript->read_messages` marks the context a Run started with, such as
+  today's date, as `host_injected`, as its documentation says. It was reported
+  as text the user typed. The same text typed by the user stays unmarked when it
+  is the whole input or follows the Run's context.
+
+- With `RUN_CONTROL_ENFORCE_PROJECT_RULES`, a `context: fork` Skill the model
+  invokes now runs its tool calls under the parent Run's project rules and
+  records them in the parent Run's journal, as a Task child already did.
+- When a Run enforces the first active rules and another location holds
+  different active rules, the Host now receives a `notification` event that
+  names both; it is sent once per Session for the same pair of locations.
+- A Run refused with `ProjectRulesLookupUnavailable` now returns the path that
+  could not be checked in its error text. A parent of the workspace whose
+  `.git` cannot be checked while looking for the repository root refuses the
+  Run the same way.
+
+- On Windows, files AgentCore opens are never inherited by a process the Host
+  starts. A process started while a conversation was being saved kept the
+  session's files open, and saving failed until it ended.
+
+- An endpoint that refuses returned signed thinking, or OpenAI Responses'
+  encrypted reasoning, in words metacodes does not know no longer leaves the
+  Session failing on every request, including in a restored Session. The
+  request is sent once more without them; they leave the Session only when that
+  succeeds, otherwise they stay and the first error is reported.
+
+- AgentCore restore (`saved_session_id`), `transcript->read_messages` and
+  `transcript->import_session` read a saved session whose single message is
+  longer than 16 MiB, up to the 128 MiB a saved session can hold, and a
+  string inside it that passes 4 MiB once escaped. Before, restore and
+  `read_messages` failed on such a session with `TranscriptLineTooLarge`, or
+  with `ValueTooLong` on a tool result holding an image of more than about
+  3 MiB that the model read; `import_session` refused it as
+  `session_too_large`. One string is still bounded by the 16 MiB a Session
+  checkpoint holds: restore refuses a saved session with a longer one with
+  `STATUS_RESOURCE_LIMIT` and leaves it unchanged, and `import_session`
+  refuses another tool's session with one as `session_too_large`, as before.
+  Not an ABI change: the request and response shapes and the ABI revision are
+  unchanged, and a Host needs no migration. Hosts built on an earlier
+  AgentCore still refuse these sessions.
+
+- A tool call whose arguments the provider cut at the output token limit is not
+  dispatched any more (#1745). The model gets the recoverable tool error
+  `invalid_args` (`detail` starts with `ToolArgumentsTruncated`); complete calls
+  of the same turn, and calls of turns that ended normally, run as before. After
+  four such turns in a row the Run stops with `STOP_API_ERROR` and a
+  `model_error` of category `output_limit` that names the tool calls; before, it
+  went on to the turn limit. No C layout, status code, category or ABI revision
+  change.
+- A context limit learned from a request with a large
+  `request_overrides.max_tokens` follows the current value instead of staying
+  (#1749), so lowering or clearing it gives the input its room back.
+- A `request_overrides.max_tokens` as large as the model's window, or larger
+  than the model allows, is sent as given instead of failing every Run locally,
+  so `model_error` carries the provider's own message. Once the provider has
+  refused a limit for filling the window, later Runs with the same limit stop
+  with a `context_window` `model_error` that names the output limit, and the
+  Conversation is not compacted.
+
+### Migration
+
+- A Host whose callback thread blocks until `destroy` or `stop_all` returns
+  answers its pending background Host calls on `background_host_calls_closing`.
+  A Host that answers them on its own threads ignores the notice, but must not
+  call `destroy` or `stop_all` while holding a lock that its callbacks take.
+  The Node and Python packages answer pending calls themselves; the C, Rust and
+  Zig SDKs need no change.
+- A Host that loads the library from a metacodes install
+  (`~/.local/opt/metacodes/sdk/agentcore`, found by default by the Node and
+  Python SDKs) sets `METACODES_AGENTCORE_LIB` or `METACODES_AGENTCORE_SDK` to
+  an AgentCore bundle of its own, or reinstalls the SDK with
+  `scripts/install.sh --sdk <AgentCore bundle>` and updates with
+  `metacodes update --no-sdk`.
+- ABI revision 39 (up from revision 35). The fixed size of
+  `metask_agentcore_run_context_v1` stays 56 bytes, with its last 16 bytes
+  (formerly `reserved[2]`) now the `job_id` `bytes_view`. Rebuild against the
+  revision-39 header, bindings and SDK; a library from prior releases (revision
+  35 and earlier) is refused at discovery.
+- A background sub-agent's tool list changes when the Session lacks
+  `CALLBACK_FLAG_BACKGROUND_HOST_TOOLS`: the Host tools are left out, so the
+  provider requests of a background sub-agent carry different bytes than before.
+  A Host that wants them back sets the flag. Zig, C and Rust set it in
+  `SessionCallbacksV1.flags`. Python (`background_host_tools=False` to opt out)
+  and Node (`backgroundHostTools: false`) set it by default.
+- A Host tool that checks `RunContextV1` for identity must accept a non-empty
+  `job_id` (a background sub-agent's call); an empty one is the Run's own path.
+- Windows Hosts stop deploying `bin/metacodes-fs-helper.exe`.
+- A Host that shows the request overrides it set (temperature, response
+  format, ...) shows `request_overrides_unsent.message`, or reads `fields`, so
+  its user knows the route does not carry them. A Host that does not know the
+  tag ignores it; the Python, Node and Zig SDKs and the Rust TUI pass an unknown
+  tag through without failing the Run.
+- A Host that passes a full endpoint in `base_url` makes it agree with the
+  protocol it selects: `…/v1/responses` with `OPENAI_PROTOCOL_RESPONSES`
+  (Python `openai_protocol="responses"`, Node `openaiProtocol: 'responses'`),
+  `…/v1/chat/completions` with OpenAI's default protocol, `…/v1/messages`
+  with Anthropic, or a `base_url` without an endpoint path. A Host that
+  handles a `set_route` refusal by its `error` treats `invalid_base_url`
+  with `"problem":"protocol_mismatch"` as a route to correct, not a
+  malformed URL.
+
+- A Host that shows an MCP tool's permission request names it
+  `mcp__<server>__<name>` from `tool.server` and `tool.name`.
+
+- A Host that shows a permission request for `Bash` or `Monitor` shows the
+  `reason` when it is present. The request still carries `hard_to_undo: true`
+  for the file-writing calls, so a Host offers no "always allow" for it and
+  defaults to deny.
+
+- A Host that reads a Bash tool result for a password-reading command finds
+  the hidden note instead of the command's output. It does not need the
+  output to decide anything, and the password is no longer in the result.
+
+- ABI revision 39 table and struct growth (from revision 35):
+  `metask_agentcore_runtime_api_v1` grows from 40 to 48 bytes
+  (`describe_directories`), `metask_agentcore_transcript_api_v1` from 56 to 104
+  bytes (`rename_session`, `set_archived`, `migrate_sessions`,
+  `import_progress`, `session_occupancy`, `request_handoff`),
+  `metask_agentcore_session_control_api_v1` from 176 to 192 bytes
+  (`rename_session`, `handoff`) and `metask_agentcore_session_create_config_v1`
+  from 80 to 88 bytes (`auto_title_code`, `sync_gate_code`); a zeroed
+  `auto_title_code` keeps auto-title off and a zeroed `sync_gate_code` keeps
+  the prior sync behaviour.
+- `resolve_session_id` no longer accepts an id prefix: an 8-character prefix
+  that used to resolve now answers `no_matching_session`. Pass the full
+  24-hex session id, or a title query.
+
+- A `model_error` may now carry `attempts` 0, together with `http_status`
+  null: the Run's input was left out for its size and nothing was sent to the
+  model (`message_exceeds_context_window`,
+  `pending_message_exceeds_context_window`). The Zig SDK accepts it and still
+  refuses `attempts` 0 with an HTTP status; a Host with its own decoder that
+  required `attempts` to be at least 1 accepts 0 the same way. Do not read
+  such a stop as a failed request and do not retry it: give the text back to
+  the user, or rewind for the second code.
+
+- Rebuild against the revision 39 headers or bindings; a library from prior
+  releases (revision 35 and earlier) is refused at discovery.
+- Do not select `CodeMap` or `FindSymbol` for a Session with a sandboxed shell.
+  Show the `detail` of a tool result as it is and decide by `code` and
+  `recoverable`.
+
+- Rebuild against the revision 39 headers or bindings. `sync_gate_code` occupies
+  offset 84 of `SessionCreateConfigV1` and offset 44 (formerly `reserved1`) of
+  `SessionInitializeConfigV1`; zero keeps the earlier behaviour.
+- When `initialize` returns `CHECKPOINT_SUPERSEDED`, open the conversation with
+  `saved_session_id`. Checkpoints exported by prior releases (revision 35 and
+  earlier) carry no content id, so this is the normal way back for them once
+  the conversation is on disk.
+- Full-state checkpoints of saved sessions use compatibility marker 12.
+  Libraries from prior releases (revision 35 and earlier) refuse them as
+  `CHECKPOINT_INCOMPATIBLE`; going back to an earlier library needs the
+  conversation on disk.
+- Before you restore a checkpoint of a saved session that carries no content id
+  or `none`, ask `transcript->session_occupancy` whether the session was
+  deleted, and do not restore it when `deleted` is true: the restore would write
+  the deleted conversation back for every application that shares the sessions
+  root.
+- `transcript_error_code` can now be set with
+  `METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN` too. The turn is saved then, and
+  only the session's title and other details are not up to date yet. Do not tell
+  the user that it was not saved, and do not treat the pair as a broken library.
+- Treat `SESSION_HANDOFF_IN_PROGRESS` (37), and any status the Host does not
+  know, like a session that is in use: show it, do not retry the write.
+
 ## 0.23.0 — 2026-12-17
 
 ### Added

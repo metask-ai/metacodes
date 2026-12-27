@@ -128,3 +128,14 @@ test "L2 headless --json: text 含非法 UTF-8(二进制工具输出混入)→ r
         parsed.value.object.get("text").?.string,
     );
 }
+
+test "the result line names the sandbox only when the settings turn it on" {
+    const a = std.testing.allocator;
+    const line = "{\"type\":\"result\",\"text\":\"done\"}\n";
+    const without = try headless.withSandbox(a, line, null);
+    defer a.free(without);
+    try std.testing.expectEqualStrings(line, without);
+    const missing = try headless.withSandbox(a, line, .unavailable);
+    defer a.free(missing);
+    try std.testing.expectEqualStrings("{\"type\":\"result\",\"text\":\"done\",\"sandbox\":\"unavailable\"}\n", missing);
+}

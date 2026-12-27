@@ -27,11 +27,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pfs = @import("platform").fs;
-const common = @import("metacodes-guard").tools.common;
-const controller_git = @import("metacodes-base").util.controller_git;
 const log = @import("metacodes-base").util.log;
 const run_dir = @import("run_dir.zig");
 const reviewer = @import("reviewer.zig");
+const git_confinement = @import("metacodes-coding").sandbox.git_confinement;
 const types = @import("types.zig");
 
 const Abort = ?*const types.AbortSignal;
@@ -44,6 +43,7 @@ pub const Error = error{
     /// The workspace is not inside a git work tree.
     NotARepository,
     GitFailed,
+    UnsupportedRepositoryLayout,
     /// Not implemented on this platform (Windows: `reviewer.workspaceTree`).
     Unsupported,
     PathTooLong,
@@ -66,50 +66,24 @@ const GitOut = struct {
 };
 
 fn git(gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8, abort: Abort) Error!GitOut {
-    return gitWithIndex(gpa, cwd, args, abort, null);
+    return gitFed(gpa, cwd, args, abort, null, null);
 }
 
-fn gitWithIndex(gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8, abort: Abort, index: ?[]const u8) Error!GitOut {
-    const prefix = try controller_git.prefix(gpa, cwd, abort);
-    defer prefix.deinit(gpa);
-    var owned: std.ArrayList([:0]u8) = .empty;
-    defer {
-        for (owned.items) |arg| gpa.free(arg);
-        owned.deinit(gpa);
-    }
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.append(gpa, "/usr/bin/env");
-    if (index) |path| {
-        const assignment = try std.fmt.allocPrint(gpa, "GIT_INDEX_FILE={s}", .{path});
-        defer gpa.free(assignment);
-        try appendArgument(gpa, &owned, &argv, assignment);
-    }
-    for (prefix.items) |arg| try appendArgument(gpa, &owned, &argv, arg);
-    for (args) |arg| {
-        try appendArgument(gpa, &owned, &argv, arg);
-    }
-    try argv.append(gpa, null);
-    const out = common.spawnCaptureWithStderrTimed(argv.items, gpa, abort, git_timeout_ms, null, max_git_output, cwd) catch |err| switch (err) {
-        error.Aborted => return error.Aborted,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.GitFailed,
+fn gitFed(gpa: std.mem.Allocator, cwd: []const u8, args: []const []const u8, abort: Abort, index: ?[]const u8, stdin: ?[]const u8) Error!GitOut {
+    const out = reviewer.seat_git.run(gpa, .{
+        .repo = cwd,
+        .args = args,
+        .index = index,
+        .stdin = stdin,
+        .timeout_ms = git_timeout_ms,
+        .max_bytes = max_git_output,
+        .abort = abort,
+    }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Aborted => error.Aborted,
+        else => error.GitFailed,
     };
-    if (!out.capture_complete) {
-        gpa.free(out.stdout);
-        gpa.free(out.stderr);
-        return error.GitFailed;
-    }
     return .{ .exit_code = out.exit_code, .stdout = out.stdout, .stderr = out.stderr };
-}
-
-fn appendArgument(gpa: std.mem.Allocator, owned: *std.ArrayList([:0]u8), argv: *std.ArrayList(?[*:0]const u8), arg: []const u8) error{OutOfMemory}!void {
-    const z = try gpa.dupeZ(u8, arg);
-    owned.append(gpa, z) catch |err| {
-        gpa.free(z);
-        return err;
-    };
-    try argv.append(gpa, z.ptr);
 }
 
 /// stdout of a git command that must succeed, trimmed; owned by `gpa`.
@@ -147,14 +121,15 @@ pub const Snapshot = struct {
 
 /// Snapshot the workspace at `repo` without touching its index, refs or
 /// files. `scratch_dir` (outside the workspace) holds a throwaway index.
-pub fn snapshot(gpa: std.mem.Allocator, repo: []const u8, scratch_dir: []const u8, abort: Abort) Error!Snapshot {
-    const tree = reviewer.workspaceTree(gpa, repo, scratch_dir, abort) catch |err| return switch (err) {
+pub fn snapshot(gpa: std.mem.Allocator, repo: []const u8, scratch_dir: []const u8, confinement: reviewer.GitConfinement, abort: Abort) Error!Snapshot {
+    const tree = reviewer.workspaceTree(gpa, repo, scratch_dir, confinement, abort) catch |err| return switch (err) {
         error.NotARepository => error.NotARepository,
         error.Unsupported => error.Unsupported,
         error.PathTooLong => error.PathTooLong,
         error.Aborted => error.Aborted,
         error.OutOfMemory => error.OutOfMemory,
         error.GitFailed => error.GitFailed,
+        error.UnsupportedRepositoryLayout => error.UnsupportedRepositoryLayout,
     };
     var head_out = try git(gpa, repo, &.{ "rev-parse", "--verify", "-q", "HEAD^{commit}" }, abort);
     defer head_out.deinit(gpa);
@@ -261,6 +236,7 @@ pub const Input = struct {
     approved: TreeId,
     /// A directory outside the workspace for a throwaway index.
     scratch_dir: []const u8,
+    confinement: reviewer.GitConfinement = .{},
     /// Where the patch and the conflict list are written (run directory).
     patch_path: [:0]const u8,
     conflicts_path: [:0]const u8,
@@ -284,13 +260,15 @@ pub fn mergeBack(gpa: std.mem.Allocator, in: Input) Error!Result {
 
 /// Test seam for the interval between conflict discovery and apply.
 pub fn mergeBackAfterScan(gpa: std.mem.Allocator, in: Input, after_scan: ?*const fn (Input) Error!void) Error!Result {
-    var ours = try changedPaths(gpa, in.repo, in.base.commit, in.approved, null);
+    var reviewed = try Reviewed.open(gpa, in);
+    defer reviewed.close(gpa);
+    var ours = try changedPaths(gpa, reviewed.repo, in.base.tree, in.approved, null);
     defer ours.deinit(gpa);
-    const patch = try diffPatch(gpa, in.repo, in.base.commit, in.approved, null);
+    const patch = try diffPatch(gpa, reviewed.repo, in.base.tree, in.approved, null);
     defer gpa.free(patch);
     run_dir.writeAtomic(in.patch_path, patch) catch return error.GitFailed;
 
-    if (try changesGitlinks(gpa, in)) {
+    if (try changesGitlinks(gpa, reviewed.repo, in)) {
         run_dir.writeAtomic(in.conflicts_path, "The approved diff changes submodule commits. Apply the saved patch manually.\n") catch return error.GitFailed;
         return .apply_failed;
     }
@@ -303,16 +281,16 @@ pub fn mergeBackAfterScan(gpa: std.mem.Allocator, in: Input, after_scan: ?*const
     const index = try std.fs.path.joinZ(gpa, &.{ in.scratch_dir, "merge-index" });
     defer gpa.free(index);
     defer pfs.unlinkPath(index.ptr) catch {};
-    const user_now = try reviewer.workspaceTreeWithIndex(gpa, in.repo, index, null);
-    const conflicts = try recordConflicts(gpa, in, ours.items.items, user_now);
+    const user_now = try reviewer.workspaceTreeWithIndex(gpa, in.repo, index, in.confinement, null);
+    const conflicts = try recordConflicts(gpa, reviewed, in, ours.items.items, user_now);
     if (conflicts != 0) return .{ .conflict = conflicts };
     if (after_scan) |hook| try hook(in);
 
-    var out = try gitWithIndex(gpa, in.repo, &.{ "-c", "core.splitIndex=false", "apply", "--index", "--binary", "--whitespace=nowarn", in.patch_path }, null, index);
+    var out = try gitFed(gpa, in.repo, &.{ "apply", "--index", "--binary", "--whitespace=nowarn", "-" }, null, index, patch);
     defer out.deinit(gpa);
     if (out.exit_code != 0) {
-        const latest = try reviewer.workspaceTree(gpa, in.repo, in.scratch_dir, null);
-        const late_conflicts = try recordConflicts(gpa, in, ours.items.items, latest);
+        const latest = try reviewer.workspaceTree(gpa, in.repo, in.scratch_dir, in.confinement, null);
+        const late_conflicts = try recordConflicts(gpa, reviewed, in, ours.items.items, latest);
         if (late_conflicts != 0) return .{ .conflict = late_conflicts };
         run_dir.writeAtomic(in.conflicts_path, out.stderr) catch {};
         log.warn("teamwork", "merge-back: git apply refused the patch: {s}", .{std.mem.trimEnd(u8, out.stderr, "\r\n")});
@@ -321,8 +299,47 @@ pub fn mergeBackAfterScan(gpa: std.mem.Allocator, in: Input, after_scan: ?*const
     return .{ .applied = .{ .files = @intCast(ours.items.items.len) } };
 }
 
-fn changesGitlinks(gpa: std.mem.Allocator, in: Input) Error!bool {
-    var out = try git(gpa, in.repo, &.{ "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", in.base.commit.slice(), in.approved.slice() }, null);
+const Reviewed = struct {
+    repo: []const u8,
+    pinned: ?git_confinement.Pinned = null,
+    own_dir: ?[:0]const u8 = null,
+
+    fn open(gpa: std.mem.Allocator, in: Input) Error!Reviewed {
+        if (!in.confinement.isOn()) return .{ .repo = in.repo };
+        const dir = git_confinement.freshDir(gpa, in.scratch_dir, "reviewed") catch |err| return errorOf(err);
+        errdefer {
+            git_confinement.removeTree(gpa, dir);
+            gpa.free(dir);
+        }
+        git_confinement.initRepository(gpa, reviewer.seat_git, in.scratch_dir, dir, in.approved.slice(), .bare, null) catch |err| return errorOf(err);
+        const self = Reviewed{ .repo = dir, .own_dir = dir, .pinned = .{ .confinement = in.confinement, .source = in.repo, .state_dir = in.scratch_dir, .repo = dir } };
+        try self.hold(gpa, &.{ in.base.tree.slice(), in.approved.slice() });
+        return self;
+    }
+
+    fn hold(self: Reviewed, gpa: std.mem.Allocator, trees: []const []const u8) Error!void {
+        const pinned = self.pinned orelse return;
+        pinned.holdTrees(gpa, trees, null) catch |err| return errorOf(err);
+    }
+
+    fn close(self: *Reviewed, gpa: std.mem.Allocator) void {
+        const dir = self.own_dir orelse return;
+        git_confinement.removeTree(gpa, dir);
+        gpa.free(dir);
+        self.* = undefined;
+    }
+
+    fn errorOf(err: git_confinement.Error) Error {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Aborted => error.Aborted,
+            else => error.GitFailed,
+        };
+    }
+};
+
+fn changesGitlinks(gpa: std.mem.Allocator, repo: []const u8, in: Input) Error!bool {
+    var out = try git(gpa, repo, &.{ "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", in.base.tree.slice(), in.approved.slice() }, null);
     defer out.deinit(gpa);
     if (out.exit_code != 0) return error.GitFailed;
     var fields = std.mem.splitScalar(u8, out.stdout, 0);
@@ -335,8 +352,9 @@ fn changesGitlinks(gpa: std.mem.Allocator, in: Input) Error!bool {
     return false;
 }
 
-fn recordConflicts(gpa: std.mem.Allocator, in: Input, ours: []const []u8, user_now: TreeId) Error!u32 {
-    var theirs = try changedPaths(gpa, in.repo, in.base.tree, user_now, null);
+fn recordConflicts(gpa: std.mem.Allocator, reviewed: Reviewed, in: Input, ours: []const []u8, user_now: TreeId) Error!u32 {
+    try reviewed.hold(gpa, &.{user_now.slice()});
+    var theirs = try changedPaths(gpa, reviewed.repo, in.base.tree, user_now, null);
     defer theirs.deinit(gpa);
 
     var report: std.ArrayList(u8) = .empty;

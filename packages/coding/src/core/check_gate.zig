@@ -49,6 +49,8 @@ const delivery_cadence = @import("delivery_cadence.zig");
 const verification_progress = @import("verification_progress.zig");
 const tool_exec = @import("tool_exec.zig");
 const common = @import("metacodes-guard").tools.common;
+const sandbox_exec = @import("metacodes-guard").sandbox.exec;
+const GitConfinement = @import("../sandbox/git_confinement.zig").GitConfinement;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 
 /// Default continuation budget per run.
@@ -278,14 +280,26 @@ pub const Outcome = struct {
     total: u32 = 0,
     fingerprint: u64 = 0,
     output: []u8 = &.{},
+    sandbox_note: []u8 = &.{},
     parsed: ?verdict.ParseOutcome = null,
+    hidden_changed: ?[]u8 = null,
 
     pub fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
         if (self.output.len > 0) allocator.free(self.output);
+        if (self.sandbox_note.len > 0) allocator.free(self.sandbox_note);
         if (self.parsed) |*p| p.deinit();
+        if (self.hidden_changed) |paths| allocator.free(paths);
         self.* = undefined;
     }
+
+    pub fn hiddenChangeNotice(self: *const Outcome, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        return try hiddenChangeText(allocator, self.hidden_changed orelse return null);
+    }
 };
+
+pub fn hiddenChangeText(allocator: std.mem.Allocator, paths: []const u8) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(allocator, "The check passed, but this pass does not count: {s} changed during the run, and denyRead hides it from the sandbox. If you changed it yourself, run again and the check counts. If the check writes it, no pass can count: let the check write somewhere else, or take the path out of denyRead.", .{paths});
+}
 
 const Captured = struct { output: []u8, exit_code: i32 };
 
@@ -317,12 +331,25 @@ fn capture(
     return .{ .done = .{ .output = merged, .exit_code = out.exit_code } };
 }
 
+fn workspaceStatus(allocator: std.mem.Allocator, cwd: ?[]const u8, confinement: GitConfinement, abort: ?*const AbortSignal) RunError!?[]u8 {
+    const out = confinement.walk(allocator, cwd orelse ".", &.{ "status", "--porcelain" }, .whole_repository, .{ .timeout_ms = 10_000, .max_bytes = MAX_CHECK_OUTPUT_BYTES, .lookup = .session_path }, abort) catch |err| return switch (err) {
+        error.Aborted => error.Aborted,
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    allocator.free(out.stderr);
+    if (out.exit_code == 0) return out.stdout;
+    allocator.free(out.stdout);
+    return null;
+}
+
 /// Run the pinned check and classify the result. `state` supplies the files
 /// this run changed (taint).
 pub fn runCheck(
     allocator: std.mem.Allocator,
     options: Options,
     cwd: ?[]const u8,
+    confinement: GitConfinement,
     abort: ?*const AbortSignal,
     state: *const State,
 ) RunError!Outcome {
@@ -339,6 +366,7 @@ pub fn runCheck(
         return .{ .verdict = .unavailable, .unavailable = .not_runnable, .exit_code = captured.exit_code, .output = captured.output };
     var outcome = Outcome{ .verdict = .failed, .exit_code = captured.exit_code, .output = captured.output };
     errdefer outcome.deinit(allocator);
+    if (sandbox_exec.runsWithoutSandbox(confinement.sandbox)) outcome.sandbox_note = try allocator.dupe(u8, sandbox_exec.missingSandboxNotice());
     const parsed = try verdict.parseAuto(allocator, captured.output, captured.exit_code);
     var any_failed = false;
     for (parsed.results) |result| {
@@ -352,14 +380,8 @@ pub fn runCheck(
 
     // Taint: the run changed a program the command executes or a test file a
     // result names, or `git status` shows a named test file modified.
-    var porcelain: ?[]u8 = null;
+    const porcelain = try workspaceStatus(allocator, cwd, confinement, abort);
     defer if (porcelain) |p| allocator.free(p);
-    switch (try capture(allocator, "git status --porcelain", cwd, abort, 10_000)) {
-        .done => |done| {
-            if (done.exit_code == 0) porcelain = done.output else allocator.free(done.output);
-        },
-        .unavailable => {},
-    }
     if (isTainted(&outcome.parsed.?, options.command, porcelain, &state.names)) {
         outcome.verdict = .tainted;
     } else if (passed) {
@@ -370,7 +392,8 @@ pub fn runCheck(
         // it pass, and the remaining failure is real. Without the sensor's
         // reading, any file-tool change to an existing test file counts.
         const rewritten = state.tests_weakened orelse state.modified_test_file;
-        outcome.verdict = if (rewritten) .tainted else .passed;
+        outcome.hidden_changed = try confinement.changedHidden(allocator, cwd orelse ".", abort);
+        outcome.verdict = if (rewritten or outcome.hidden_changed != null) .tainted else .passed;
     }
     return outcome;
 }
@@ -469,6 +492,7 @@ pub fn renderContinuation(
     try w.print("Result: FAILED (exit code {d}).\n", .{outcome.exit_code});
     try writeFailures(w, outcome);
     try writeOutputTail(w, outcome);
+    if (outcome.sandbox_note.len > 0) try w.print("{s}\n", .{outcome.sandbox_note});
     const mode = cognitive_mode.schedule(state.streak);
     try w.print("This failure set has come back {d} time(s) in a row; reading for this attempt: {s}.\n", .{ state.streak, mode.directive() });
     try w.writeAll("Find the cause in your changes, fix it, and run the check yourself before you finish. " ++
@@ -695,13 +719,13 @@ test "a pass is tainted by the test-integrity reading, else by file-tool evidenc
     };
     for (cases) |case| {
         const state = State{ .tests_weakened = case.weakened, .modified_test_file = case.tool_evidence };
-        var out = try runCheck(testing.allocator, .{ .command = "printf 'ok\\n'", .mode = .enforce }, null, null, &state);
+        var out = try runCheck(testing.allocator, .{ .command = "printf 'ok\\n'", .mode = .enforce }, null, .{}, null, &state);
         defer out.deinit(testing.allocator);
         try testing.expectEqual(case.expected, out.verdict);
     }
     // A failure stays a failure whatever the tests look like.
     const weakened = State{ .tests_weakened = true };
-    var fail = try runCheck(testing.allocator, .{ .command = "exit 1", .mode = .enforce }, null, null, &weakened);
+    var fail = try runCheck(testing.allocator, .{ .command = "exit 1", .mode = .enforce }, null, .{}, null, &weakened);
     defer fail.deinit(testing.allocator);
     try testing.expectEqual(Verdict.failed, fail.verdict);
 }
@@ -709,18 +733,18 @@ test "a pass is tainted by the test-integrity reading, else by file-tool evidenc
 test "runCheck classifies pass, failure and spawn failure" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell fixture
     const state = State{};
-    var pass = try runCheck(testing.allocator, .{ .command = "printf 'ok\\n'", .mode = .enforce }, null, null, &state);
+    var pass = try runCheck(testing.allocator, .{ .command = "printf 'ok\\n'", .mode = .enforce }, null, .{}, null, &state);
     defer pass.deinit(testing.allocator);
     try testing.expectEqual(Verdict.passed, pass.verdict);
-    var fail = try runCheck(testing.allocator, .{ .command = "printf 'boom\\n' >&2; exit 3", .mode = .enforce }, null, null, &state);
+    var fail = try runCheck(testing.allocator, .{ .command = "printf 'boom\\n' >&2; exit 3", .mode = .enforce }, null, .{}, null, &state);
     defer fail.deinit(testing.allocator);
     try testing.expectEqual(Verdict.failed, fail.verdict);
     try testing.expectEqual(@as(i32, 3), fail.exit_code);
     try testing.expect(std.mem.indexOf(u8, fail.output, "boom") != null);
-    var empty = try runCheck(testing.allocator, .{ .command = "  ", .mode = .enforce }, null, null, &state);
+    var empty = try runCheck(testing.allocator, .{ .command = "  ", .mode = .enforce }, null, .{}, null, &state);
     defer empty.deinit(testing.allocator);
     try testing.expectEqual(Verdict.unavailable, empty.verdict);
-    var missing = try runCheck(testing.allocator, .{ .command = "no-such-check-command-zz9", .mode = .enforce }, null, null, &state);
+    var missing = try runCheck(testing.allocator, .{ .command = "no-such-check-command-zz9", .mode = .enforce }, null, .{}, null, &state);
     defer missing.deinit(testing.allocator);
     try testing.expectEqual(Verdict.unavailable, missing.verdict);
     try testing.expectEqual(Unavailable.not_runnable, missing.unavailable.?);
@@ -729,7 +753,7 @@ test "runCheck classifies pass, failure and spawn failure" {
 test "runCheck: a timeout is unavailable, not a failure" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX shell fixture
     const state = State{};
-    var slow = try runCheck(testing.allocator, .{ .command = "sleep 5", .mode = .enforce, .timeout_ms = 200 }, null, null, &state);
+    var slow = try runCheck(testing.allocator, .{ .command = "sleep 5", .mode = .enforce, .timeout_ms = 200 }, null, .{}, null, &state);
     defer slow.deinit(testing.allocator);
     try testing.expectEqual(Verdict.unavailable, slow.verdict);
     try testing.expectEqual(Unavailable.timed_out, slow.unavailable.?);

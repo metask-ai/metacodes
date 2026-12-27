@@ -224,6 +224,30 @@ test "METACODES_TUI_SESSIONS_ROOT left in the environment is removed when the st
     try expectSessionsRootHandedOver(&install, "-");
 }
 
+test "the TUI is told when the settings turn on a sandbox it does not use" {
+    for ([_]struct { settings: []const u8, told: []const u8 }{
+        .{ .settings = "{\"sandbox\":{\"enabled\":true}}", .told = "1" },
+        .{ .settings = "{\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true}}", .told = "1" },
+        .{ .settings = "{\"sandbox\":{\"enabled\":false}}", .told = "-" },
+        .{ .settings = "{}", .told = "-" },
+    }) |case| {
+        var install: Install = undefined;
+        try install.init(.stub);
+        defer install.deinit();
+        try install.tmp.dir.createDirPath(testing.io, "home/.claude");
+        try install.tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.claude/settings.json", .data = case.settings });
+        const out = try install.run(&.{
+            .{ "METACODES_TUI_STUB_EXIT", "7" },
+            .{ "METACODES_TUI_STUB_SANDBOX", "1" },
+            .{ "METACODES_TUI_SANDBOX_UNUSED", "left-over" },
+        }, &.{"--no-stall-gate"});
+        errdefer std.debug.print("{s}: exit {d}\nstderr:\n{s}\n{s}\n", .{ case.settings, out.code, out.stderr, install.handedOver() });
+        try testing.expectEqual(@as(u8, 7), out.code);
+        const needle = try std.fmt.allocPrint(install.arena_state.allocator(), " sandbox_unused={s} ", .{case.told});
+        try testing.expect(std.mem.indexOf(u8, install.handedOver(), needle) != null);
+    }
+}
+
 fn expectNewlineHandedOver(install: *Install, want: []const u8) !void {
     const log = install.handedOver();
     errdefer std.debug.print("the TUI logged:\n{s}\n", .{log});

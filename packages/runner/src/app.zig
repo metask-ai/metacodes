@@ -111,6 +111,7 @@ const api_keys_mod = @import("metacodes-internal").api.api_keys;
 const models_cache_mod = @import("metacodes-internal").api.models_cache;
 const openrouter_catalog_mod = @import("metacodes-internal").api.openrouter_catalog;
 const openai_mod = @import("metacodes-internal").api.openai_client;
+const provider_factory_mod = @import("metacodes-internal").api.provider_factory;
 const gemini_mod = @import("metacodes-internal").api.gemini_client;
 const bedrock_mod = @import("metacodes-internal").api.bedrock_client;
 const provider_host_mod = @import("metacodes-internal").provider.host;
@@ -469,24 +470,32 @@ pub const SessionFactory = struct {
             error.OutOfMemory => return error.CreateFailed,
         };
         const persisted = SessionFiles.hasTranscript(saved.dir);
-        if (restore and !persisted) {
+        if (!persisted) {
             const raw_cwd = @import("metacodes-base").util.fs.getCwd(gpa) catch return error.CreateFailed;
             defer gpa.free(raw_cwd);
             const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
-            const found = (transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed) orelse return error.TranscriptNotFound;
-            defer found.deinit(gpa);
-            transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
-                error.UnsupportedTranscriptFormat => {
-                    diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
-                    return error.UnsupportedTranscriptFormat;
-                },
-                error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
-                error.OutOfMemory => return error.CreateFailed,
-            };
-            if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+            const found_opt = transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed;
+            if (found_opt) |found| {
+                defer found.deinit(gpa);
+                if (!restore) {
+                    if (SessionFiles.hasTranscript(found.path)) return error.TranscriptExists;
+                    return saved;
+                }
+                transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
+                    error.UnsupportedTranscriptFormat => {
+                        diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
+                        return error.UnsupportedTranscriptFormat;
+                    },
+                    error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
+                    error.OutOfMemory => return error.CreateFailed,
+                };
+                if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+                return saved;
+            }
+            if (restore) return error.TranscriptNotFound;
             return saved;
         }
-        if (!restore and persisted) return error.TranscriptExists;
+        if (!restore) return error.TranscriptExists;
         return saved;
     }
 
@@ -494,7 +503,12 @@ pub const SessionFactory = struct {
         var config = self.config;
         config.session_id = id.asSlice();
         if (restore) config.resume_session = .{ .query = id.asSlice() };
-        return App.init(gpa, io, config, self.api_key);
+        const app = try App.init(gpa, io, config, self.api_key);
+        if (app.transcript_meta_error) |err| if (err == error.MigrationLockBusy) {
+            app.deinit();
+            return error.MigrationLockBusy;
+        };
+        return app;
     }
 };
 
@@ -745,9 +759,10 @@ pub const App = struct {
     // **注:此分区是注释级"地图"(未来真拆分的指引),非编译器 enforced 边界——
     //   加字段时自觉归对区。真拆 struct 时才需 enforcement。**
     conversation: Conversation,
-    /// The I/O runtime the process runs on; shared with every client and the
-    /// kernel flows a command runs inline (`/login`, issue #33).
+    /// The I/O runtime the process runs on; shared with the kernel flows a
+    /// command runs inline (`/login`, issue #33).
     io: std.Io,
+    provider_io: *std.Io.Threaded,
     api_client: client_mod.Client,
     /// OpenAI 后端(config.provider_kind==.openai 时非 null)。与 api_client 二选一:
     /// provider() 据 config.provider_kind 选哪个的 .provider()。**core/UI 只见 App.provider()
@@ -1009,6 +1024,10 @@ pub const App = struct {
     ) !*App {
         const app = try allocator.create(App);
         errdefer allocator.destroy(app);
+        const provider_io = try allocator.create(std.Io.Threaded);
+        errdefer allocator.destroy(provider_io);
+        provider_io.* = provider_factory_mod.providerIo(allocator, .{});
+        errdefer provider_io.deinit();
         var active_config = config;
         if (!config.permission_mode_explicit) active_config.permission_mode = @import("metacodes-internal").permission.settings.startupMode(null);
         active_config.preview = try @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview);
@@ -1040,7 +1059,7 @@ pub const App = struct {
                 if (!std.mem.eql(u8, initial_key, tokens.access_token)) return error.GatewayChanged;
             }
             if (options.metask_session == null)
-                owned_key = try oauth_exchange_mod.metaskAccessToken(&login.?, io, @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
+                owned_key = try oauth_exchange_mod.metaskAccessToken(&login.?, provider_io.io(), @import("metacodes-internal").util.time.nowUnix(), oauth_exchange_mod.EXCHANGE_TIMEOUT_MS);
         }
         const api_key = owned_key orelse initial_key;
         // 顺序：先把 conversation/skills/jobs/tasks/abort 等"空壳"放好,
@@ -1072,7 +1091,8 @@ pub const App = struct {
             .conversation = Conversation.init(allocator),
             .file_change_journal = @import("metacodes-internal").core.file_change.Journal.init(std.heap.c_allocator),
             .io = io,
-            .api_client = client_mod.Client.initWithBaseUrl(allocator, io, api_key, config.model, config.base_url),
+            .provider_io = provider_io,
+            .api_client = client_mod.Client.initWithBaseUrl(allocator, provider_io.io(), api_key, config.model, config.base_url),
             .tool_defs = &.{}, // 占位，下面重建
             .tool_defs_arena = std.heap.ArenaAllocator.init(allocator),
             .permission_ctx = permission_mod.createContext(active_config.permission_mode, allocator),
@@ -1109,7 +1129,7 @@ pub const App = struct {
         // 按 config.openai_protocol 显式选择)。base_url 复用 config.base_url(record/replay
         // 指 MockServer);null → 按 protocol 选 OpenAI 官方端点。
         if (config.provider_kind == .openai) {
-            app.openai_client = openai_mod.OpenAIClient.init(allocator, io, api_key, config.model, config.base_url);
+            app.openai_client = openai_mod.OpenAIClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
             app.openai_client.?.protocol = config.openai_protocol;
             app.openai_client.?.web_search = config.web_search;
             app.openai_client.?.max_tokens_override = config.max_tokens;
@@ -1121,13 +1141,13 @@ pub const App = struct {
         app.api_client.token_refresh.setRenewal(app.tokenRenewalHook());
         // Gemini 后端:仅当 provider_kind==.gemini 才建(讲 generateContent 协议 + 有状态缓存)。
         if (config.provider_kind == .gemini) {
-            app.gemini_client = gemini_mod.GeminiClient.init(allocator, io, api_key, config.model, config.base_url);
+            app.gemini_client = gemini_mod.GeminiClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
             app.gemini_client.?.overrides = buildOverridesFromConfig(config);
             app.gemini_client.?.max_tokens_override = config.max_tokens;
         }
         // Bedrock 后端:仅当 provider_kind==.bedrock 才建(Converse + AWS event stream)。
         if (config.provider_kind == .bedrock) {
-            app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, io, api_key, config.model, config.base_url);
+            app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
             app.bedrock_client.?.overrides = buildOverridesFromConfig(config);
             app.bedrock_client.?.reasoning_effort = config.reasoning_effort;
         }
@@ -1326,7 +1346,7 @@ pub const App = struct {
                     .kept => |body| body,
                     .not_needed, .failed => null,
                 };
-                const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, io, session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+                const fetched: ?[]u8 = if (options.metask_start_listing != .not_needed) null else switch (metask_listing_mod.fetch(app.allocator, provider_io.io(), session_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
                     .body => |body| body,
                     .refused => blk: {
                         @import("metacodes-internal").util.log.warn("catalog", "Metask /v1/models fetch failed: the sign-in was refused", .{});
@@ -1413,7 +1433,7 @@ pub const App = struct {
             !namedByStartAlias(app.allocator, config.provider_profile) and
             (app.config.dialect.bound() == .metask or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
         {
-            app.loadMetaskChatKeyCatalog(io, api_key, options.models_cache, options.metask_start_listing);
+            app.loadMetaskChatKeyCatalog(provider_io.io(), api_key, options.models_cache, options.metask_start_listing);
         } else {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (provider={s})", .{@tagName(config.provider_kind)});
         }
@@ -3074,6 +3094,8 @@ pub const App = struct {
         if (app.system_prompt) |s| app.allocator.free(s);
         if (app.rsi_policy) |*policy| policy.deinit();
         if (app.user_context) |u| app.allocator.free(u);
+        app.provider_io.deinit();
+        app.allocator.destroy(app.provider_io);
         app.allocator.destroy(app);
         // Every Run of this App has ended: send what is queued (last App only).
         @import("metacodes-internal").telemetry.telemetry.release();
@@ -4805,7 +4827,7 @@ pub const App = struct {
         if (openai_client) |oc| oc.model = model;
         if (gemini_client) |gc| gc.model = model;
         if (bedrock_client) |bc| bc.model = model;
-        if (transcript_writer) |w| w.model = model;
+        if (transcript_writer) |w| w.setModel(model);
         swarm.model = model;
     }
 
@@ -5160,17 +5182,29 @@ pub const App = struct {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
                 app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted => app.transcript_meta_error = err,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy => app.transcript_meta_error = err,
             else => {},
         }
     }
 
     fn initTranscriptWriter(app: *App) !void {
         app.transcript_not_opened = null;
-        app.openTranscriptWriter() catch |err| {
-            if (@as(anyerror, err) == error.NoSpace or pfs.lastErrnoIsNoSpace()) app.transcript_not_opened = .no_space;
-            return err;
-        };
+        var tries: usize = 1;
+        while (true) : (tries += 1) {
+            return app.openTranscriptWriter() catch |err| {
+                if (@as(anyerror, err) == error.MovedMeanwhile) {
+                    if (tries < 3) continue;
+                    app.transcript_meta_error = error.MigrationLockBusy;
+                    return error.MigrationLockBusy;
+                }
+                if (@as(anyerror, err) == error.NoSpace or pfs.lastErrnoIsNoSpace()) app.transcript_not_opened = .no_space;
+                return err;
+            };
+        }
+    }
+
+    fn tellSessionsMoving() void {
+        std.debug.print("Another process is moving saved sessions to the shared sessions directory; waiting for it...\n", .{});
     }
 
     fn openTranscriptWriter(app: *App) !void {
@@ -5179,6 +5213,8 @@ pub const App = struct {
         defer files.deinit(app.allocator);
         var fallback_dir: ?[]u8 = null;
         defer if (fallback_dir) |d| app.allocator.free(d);
+        var fallback_cwd: ?[]u8 = null;
+        defer if (fallback_cwd) |c| app.allocator.free(c);
         if (!SessionFiles.hasTranscript(files.dir)) {
             const raw_cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
             defer app.allocator.free(raw_cwd);
@@ -5192,7 +5228,18 @@ pub const App = struct {
                         return err;
                     };
                     const canonical_hash = try transcript.sessionCwdHash(app.allocator, files.cwd);
-                    if (@import("metacodes-internal").core.session_migrate.migrateSingleSession(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id)) |_| {} else |err| switch (err) {
+                    const session_migrate = @import("metacodes-internal").core.session_migrate;
+                    if (session_migrate.moveForResume(app.allocator, found.path, sessions_dir, canonical_hash[0..], app.session_id, .{
+                        .waiting = if (app.config.prompt != null) &tellSessionsMoving else null,
+                    })) |place| switch (place) {
+                        .shared => {},
+                        .stays => |why| {
+                            @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(why) });
+                            fallback_cwd = try app.allocator.dupe(u8, raw_cwd);
+                            free_found = false;
+                            fallback_dir = found.path;
+                        },
+                    } else |err| switch (err) {
                         error.SessionLocked => {
                             var conflict_holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
                             switch (@import("metacodes-internal").core.session_lock.probe(found.path) catch .free) {
@@ -5206,12 +5253,11 @@ pub const App = struct {
                             app.recordTranscriptErrorAt(found.path, error.UnsupportedTranscriptFormat);
                             return error.UnsupportedTranscriptFormat;
                         },
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {
-                            @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(err) });
-                            free_found = false;
-                            fallback_dir = found.path;
+                        error.MigrationLockBusy => {
+                            app.recordTranscriptErrorAt(found.path, err);
+                            return err;
                         },
+                        error.OutOfMemory => return error.OutOfMemory,
                     }
                 }
             }
@@ -5223,12 +5269,23 @@ pub const App = struct {
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
-            const opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
+            var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
             fallback_dir = null;
+            const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{
+                .sessions_root = sessions_dir,
+                .shared_dir = files.dir,
+                .current_dir = dir_owned,
+                .raw_cwd = fallback_cwd,
+                .session_id = app.session_id,
+            };
+            left.confirm() catch {
+                opened.deinit();
+                return error.MovedMeanwhile;
+            };
             break :blk opened;
         } else blk: {
             files.checkWritable(app.allocator) catch |err| {
@@ -5332,7 +5389,7 @@ pub const App = struct {
         const restored = app.restoreSessionSelection() catch |err| return .{ .unavailable = err };
         if (!restored) return .kept;
         const model = app.activeModel();
-        if (app.transcript_writer) |*writer| writer.model = model;
+        if (app.transcript_writer) |*writer| writer.setModel(model);
         return .{ .restored = model };
     }
 
@@ -6582,42 +6639,22 @@ pub const App = struct {
     /// 读 project/.claude/settings.json + ~/.claude/settings.json 的 sandbox 段,
     /// 取第一个 enabled 的(简化:不跨层合并 filesystem 数组,本期足够)。
     fn loadSandboxConfig(app: *App, home: ?[]const u8) !void {
-        const sb_config = @import("metacodes-internal").sandbox.config;
-        const candidates = [_]?[]const u8{
-            app.config.settings_path,
-            if (app.project_dir) |r| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{r}) catch null) else null,
-            if (home) |h| (std.fmt.allocPrint(app.allocator, "{s}/.claude/settings.json", .{h}) catch null) else null,
-        };
-        // 后两个是 allocPrint 的,用完 free
-        defer {
-            if (candidates[1]) |p| app.allocator.free(p);
-            if (candidates[2]) |p| app.allocator.free(p);
-        }
-
-        for (candidates) |maybe_path| {
-            const path = maybe_path orelse continue;
-            const content = readFileAlloc(app.allocator, path) catch continue;
-            defer app.allocator.free(content);
-            var parsed = json_depth.parseFromSlice(std.json.Value, app.allocator, content, .{}) catch continue;
-            defer parsed.deinit();
-            var sb = sb_config.parse(app.allocator, parsed.value) catch continue;
-            if (sb.enabled) {
-                app.sandbox_settings = sb;
-                // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
-                // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
-                app.permission_ctx.sandbox = app.sandboxPtr();
-                @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{path});
-                if (!@import("metacodes-internal").sandbox.exec.hostSupported()) {
-                    const consequence = if (sb.fail_if_unavailable)
-                        "failIfUnavailable refuses every Bash command"
-                    else
-                        "Bash commands run unsandboxed and autoAllowBashIfSandboxed does not apply";
-                    @import("metacodes-internal").util.log.warn("sandbox", "enabled in {s}, but this host has no sandbox backend (macOS sandbox-exec, or a Linux bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP that can create user namespaces): {s}", .{ path, consequence });
-                }
-                return;
-            }
-            sb.deinit();
-        }
+        const found = (try @import("sandbox_settings.zig").turnedOn(app.allocator, .{ .flag = app.config.settings_path, .project_dir = app.project_dir, .home = home })) orelse return;
+        defer app.allocator.free(found.path);
+        const sandbox_exec = @import("metacodes-internal").sandbox.exec;
+        var sb = found.settings;
+        errdefer sb.deinit();
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = if (app.cwdAbs().len > 0) app.cwdAbs() else pfs.getCwd(&cwd_buf) orelse "/";
+        try sb.settleDenyRead(root, home orelse "", if (app.sandbox_settings) |before| before.deny_read else &.{});
+        try sandbox_exec.noteWritable(&sb, root, home orelse "", app.additionalDirs());
+        app.sandbox_settings = sb;
+        // 权限链与 Bash 工具看同一份设置:autoAllowBashIfSandboxed 只放行
+        // sandbox_exec.plan 判为 .sandboxed 的调用(不再凭"设置开着"放行)。
+        app.permission_ctx.sandbox = app.sandboxPtr();
+        @import("metacodes-internal").util.log.info("sandbox", "enabled (from {s})", .{found.path});
+        if (sandbox_exec.presence(app.sandboxPtr()) == .unavailable)
+            @import("metacodes-internal").util.log.warn("sandbox", "{s}: {s}", .{ found.path, if (sandbox_exec.runsWithoutSandbox(app.sandboxPtr())) sandbox_exec.missingSandboxNotice() else sandbox_exec.refusedRunNotice() });
     }
 
     /// 运行时追加一个 additionalDirectory(/add-dir 命令),重建 settings 使其立即生效。

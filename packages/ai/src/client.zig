@@ -166,6 +166,7 @@ fn backOffBeforeRetry(
     failure: []const u8,
 ) error{Aborted}!void {
     if (reporter) |rep| {
+        rep.noteFailure(failure);
         if (!rep.failed(attempt, max_attempts, delay_ms))
             return error.Aborted;
     }

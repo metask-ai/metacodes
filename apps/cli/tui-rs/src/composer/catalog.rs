@@ -219,6 +219,15 @@ pub const TABLE: &[SlashCmd] = &[
         needs_preview: 0,
     },
     SlashCmd {
+        name: "/rewind",
+        desc: "Move your unanswered messages back to the input box; answered turns stay",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "",
+        needs_preview: 0,
+    },
+    SlashCmd {
         name: "/skills",
         desc: "List available skills",
         hint: "",

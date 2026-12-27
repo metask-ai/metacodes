@@ -447,8 +447,13 @@ pub const Deps = struct {
     state_root: []const u8,
     home_dir: []const u8 = "",
     sandbox: ?*const @import("metacodes-guard").sandbox.config.SandboxSettings = null,
+    hidden_watch: ?*const @import("../sandbox/git_confinement.zig").Watch = null,
     model_tiers: ?*const model_tiers.ProviderTiers = null,
     artifact_root: []const u8 = "",
+
+    pub fn gitConfinement(self: *const Deps) @import("../sandbox/git_confinement.zig").GitConfinement {
+        return .{ .sandbox = self.sandbox, .home_dir = self.home_dir, .watch = self.hidden_watch };
+    }
 };
 
 /// The verifier's tool definitions: `defs` ∩ `TOOL_NAMES`, built-in tools
@@ -483,6 +488,10 @@ pub fn renderPacket(allocator: std.mem.Allocator, request: *const VerifyRequest,
         try w.writeAll("PINNED CHECK: none was given.\n\n");
     }
     try w.print("CANDIDATE SNAPSHOT\npath: {s} (your working directory)\nrefs: `base` is the state before the work, `candidate` is the work; `git diff base candidate` shows exactly what changed.\n", .{if (request.aliased_workspace_packet) "$" ++ tools_common.workspace_alias else snapshot.path});
+    if (snapshot.unseen.len > 0) {
+        try w.writeAll("\nNOT IN THE SNAPSHOT (the sandbox hides these paths, so nobody has compared them; the files there may differ from `base`)\n");
+        for (snapshot.unseen) |path| try w.print("- {s}: {s}\n", .{ path.path, path.describe() });
+    }
     if (request.prior_failing_probes.len > 0) {
         try w.writeAll("\nPRIOR FAILING PROBES (from an earlier verifier; re-run each)\n");
         for (request.prior_failing_probes) |probe| try w.print("- {s}\n", .{probe});
@@ -545,7 +554,7 @@ fn runSpawn(
     const snapshot: *const isolation.Snapshot = switch (request.workspace) {
         .snapshot => |s| s,
         .git => |g| blk: {
-            owned_snapshot.* = isolation.Snapshot.create(gpa, deps.state_root, g.repo, g.base_head, deps.abort) catch |err| {
+            owned_snapshot.* = isolation.Snapshot.create(gpa, deps.state_root, g.repo, g.base_head, deps.gitConfinement(), deps.abort) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 log.warn("verifier", "snapshot unavailable: {s}", .{@errorName(err)});
                 result.outcome = .{ .unavailable = .snapshot_failed };

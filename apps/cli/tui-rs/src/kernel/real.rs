@@ -8,6 +8,7 @@ use std::process::Command;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -35,6 +36,7 @@ use super::protections::ReopenSteps;
 use super::protections::RunJournal;
 use super::protections::RunSource;
 use super::protections::StallGate;
+use crate::app::load_failure::FailedStart;
 use sharing::SyncGate;
 
 mod sharing;
@@ -364,6 +366,7 @@ pub struct RealConfig {
     pub announce_resume: bool,
     pub open_resume_picker: bool,
     pub view_when_held: bool,
+    pub pick_when_refused: bool,
     pub new_session_id: Option<String>,
     pub max_turns: u32,
     pub cost_budget_usd: Option<f64>,
@@ -421,6 +424,7 @@ impl RealConfig {
             announce_resume: false,
             open_resume_picker: false,
             view_when_held: false,
+            pick_when_refused: false,
             new_session_id: None,
             max_turns: DEFAULT_MAX_TURNS,
             cost_budget_usd: None,
@@ -612,13 +616,19 @@ pub fn status_name(status: u32) -> String {
     name.to_string()
 }
 
-fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
-    let what = match outcome {
-        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => "This turn was not saved in the session",
+fn unsaved_save(
+    failed_what: &str,
+    written_what: &str,
+    failed_tail: &str,
+    outcome: u32,
+    error: u32,
+) -> Option<String> {
+    let (what, tail) = match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => (failed_what, failed_tail),
         raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
             if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
         {
-            "This turn is saved in the session. The session's title and other details are not up to date yet"
+            (written_what, "")
         }
         _ => return None,
     };
@@ -631,9 +641,46 @@ fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
         raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT => {
             "a newer version wrote the session's files"
         }
-        _ => return Some(format!("{what}. The disk may be full.")),
+        _ => return Some(format!("{what}. The disk may be full.{tail}")),
     };
-    Some(format!("{what}: {reason}."))
+    Some(format!("{what}: {reason}.{tail}"))
+}
+
+fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
+    unsaved_save(
+        "This turn was not saved in the session",
+        "This turn is saved in the session. The session's title and other details are not up to date yet",
+        "",
+        outcome,
+        error,
+    )
+}
+
+fn unsaved_compaction(outcome: u32, error: u32) -> Option<String> {
+    unsaved_save(
+        "The compaction was not saved in the session",
+        "The compaction is saved in the session. The session's title and other details are not up to date yet",
+        " metacodes will try again with the next save.",
+        outcome,
+        error,
+    )
+}
+
+fn note_save_outcome(unsaved_save: &AtomicBool, outcome: u32, error: u32) {
+    match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => {
+            unsaved_save.store(true, Ordering::SeqCst);
+        }
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
+            if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
+        {
+            unsaved_save.store(true, Ordering::SeqCst);
+        }
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN => {
+            unsaved_save.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
 }
 
 fn stop_reason(code: u32) -> StopReason {
@@ -667,6 +714,7 @@ struct Bridge {
     abandoned: Mutex<AbandonedNotice>,
     root_run: AtomicU64,
     moved_run: AtomicU64,
+    unsaved_save: AtomicBool,
 }
 
 impl Bridge {
@@ -717,6 +765,23 @@ impl Bridge {
     }
 }
 
+pub const STUCK_TOOL_ENV: &str = "METACODES_TUI_TEST_STUCK_TOOL";
+
+fn holds_the_run(event: &CoreEvent) -> bool {
+    static STUCK: OnceLock<Option<String>> = OnceLock::new();
+    let CoreEvent::ToolStart(start) = event else {
+        return false;
+    };
+    STUCK
+        .get_or_init(|| {
+            std::env::var(STUCK_TOOL_ENV)
+                .ok()
+                .filter(|name| !name.is_empty())
+        })
+        .as_deref()
+        == Some(start.name.as_str())
+}
+
 unsafe extern "C" fn on_event(
     ctx: *mut c_void,
     run: *const raw::metask_agentcore_run_context_v1,
@@ -735,7 +800,13 @@ unsafe extern "C" fn on_event(
             if matches!(event, CoreEvent::Notification(_)) {
                 bridge.note_notification(run);
             }
+            let held = holds_the_run(&event);
             (bridge.sink)(KernelMsg::Event(event));
+            if held {
+                loop {
+                    std::thread::park();
+                }
+            }
         }
     });
     match result {
@@ -827,6 +898,35 @@ fn check(status: u32, diagnostic: &sys::OwnedBuffer) -> Result<(), KernelError> 
     }
 }
 
+fn answered(
+    status: u32,
+    out: &sys::OwnedBuffer,
+    error: &sys::OwnedBuffer,
+) -> Result<String, KernelError> {
+    let json = buffer_text(out);
+    match check(status, error) {
+        Ok(()) => Ok(json),
+        Err(err) => Err(KernelError {
+            status: err.status,
+            detail: super::share::refusal_detail(&json, err.detail),
+        }),
+    }
+}
+
+fn explain_query(err: KernelError) -> KernelError {
+    let told = err.to_string();
+    match crate::app::load_failure::denied(&told) {
+        Some(_) => KernelError {
+            status: err.status,
+            detail: format!(
+                "error: --resume: {}",
+                crate::app::load_failure::in_words(&told)
+            ),
+        },
+        None => err,
+    }
+}
+
 struct RuntimeHandle {
     api: sys::Api,
     raw: *mut raw::metask_agentcore_runtime,
@@ -901,6 +1001,7 @@ pub struct RealKernel {
     last_constraints: Option<String>,
     login: *mut raw::metask_agentcore_login,
     skill_query: Option<String>,
+    rebound_skills: Option<Result<String, String>>,
     interview: Option<JoinHandle<()>>,
     compaction: Option<Compaction>,
     once: Option<OnceRoute>,
@@ -916,6 +1017,7 @@ pub struct RealKernel {
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
     announced_resume_label: Option<String>,
+    failed_start: Option<FailedStart>,
     host: sharing::Host,
 }
 
@@ -956,6 +1058,7 @@ impl RealKernel {
             abandoned: Mutex::new(AbandonedNotice::default()),
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
         });
         let mut kernel = RealKernel {
             api,
@@ -974,6 +1077,7 @@ impl RealKernel {
             last_constraints: None,
             login: ptr::null_mut(),
             skill_query: None,
+            rebound_skills: None,
             interview: None,
             compaction: None,
             once: None,
@@ -989,12 +1093,34 @@ impl RealKernel {
             problems: super::ConfigProblems::default(),
             start_input: None,
             announced_resume_label: None,
+            failed_start: None,
             host: sharing::Host::default(),
         };
         let resolved = if kernel.config.resume_latest {
-            Some(kernel.resolve_session("", true, false)?)
+            Some(
+                kernel
+                    .resolve_session("", true, false)
+                    .map_err(explain_query)?,
+            )
         } else if let Some(query) = kernel.config.resume_session_id.take() {
-            Some(kernel.resolve_session(&query, false, false)?)
+            match kernel
+                .resolve_session(&query, false, false)
+                .map_err(explain_query)
+            {
+                Ok(entry) => Some(entry),
+                Err(err) if kernel.config.pick_when_refused => {
+                    kernel.failed_start = Some(FailedStart::Unresolved {
+                        query,
+                        detail: if err.detail.is_empty() {
+                            err.to_string()
+                        } else {
+                            err.detail
+                        },
+                    });
+                    None
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             None
         };
@@ -1057,7 +1183,7 @@ impl RealKernel {
                 preset: chosen.preset,
             });
         }
-        let resume = kernel.config.resume_session_id.clone();
+        let mut resume = kernel.config.resume_session_id.clone();
         kernel.persisted = resume.is_some();
         let fresh = kernel.config.new_session_id.clone();
         kernel.connect_mcp();
@@ -1073,6 +1199,29 @@ impl RealKernel {
             Some(id) => kernel.explain_refusal(id, err),
             None => err,
         });
+        let refused = match (&created, &resume, &resume_label) {
+            (Err(err), Some(id), Some(label)) if kernel.config.pick_when_refused => {
+                Some(FailedStart::NotOpened {
+                    id: id.clone(),
+                    label: label.clone(),
+                    detail: err.detail.clone(),
+                    status_line: err.to_string(),
+                })
+            }
+            _ => None,
+        };
+        let replaced =
+            refused.and_then(|failed| Some((failed, kernel.create_session(None, None).ok()?)));
+        let created = match replaced {
+            Some((failed, empty)) => {
+                kernel.failed_start = Some(failed);
+                kernel.persisted = false;
+                kernel.config.resume_session_id = None;
+                resume = None;
+                Ok(empty)
+            }
+            None => created,
+        };
         (kernel.session, kernel.journal) = created.map_err(|err| match &resume_label {
             Some(label) => KernelError {
                 status: err.status,
@@ -1537,6 +1686,7 @@ impl RealKernel {
     }
 
     fn renew_metask_sign_in(&mut self) -> bool {
+        self.settle_refresh();
         let Some(current) = self
             .config
             .route
@@ -1659,6 +1809,7 @@ impl RealKernel {
         match self.destroy_session() {
             Ok(()) => {
                 self.session = fresh;
+                self.bridge.unsaved_save.store(false, Ordering::SeqCst);
                 Ok(())
             }
             Err(err) => {
@@ -2022,6 +2173,11 @@ impl RealKernel {
                         bridge.note_abandoned(&buffer_text(&out));
                     }
                 }
+                note_save_outcome(
+                    &bridge.unsaved_save,
+                    result.transcript_outcome_code,
+                    result.transcript_error_code,
+                );
                 if let Some(warning) =
                     unsaved_turn(result.transcript_outcome_code, result.transcript_error_code)
                 {
@@ -2679,10 +2835,22 @@ impl Kernel for RealKernel {
 
     fn settle_for_exit(
         &mut self,
-        limit: std::time::Duration,
+        clock: &super::share_steps::ExitClock,
         stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> super::share::Exit {
-        self.settle(limit, stop)
+        self.settle(clock, stop)
+    }
+
+    fn save_unsaved(&self) -> bool {
+        self.bridge.unsaved_save.load(Ordering::SeqCst)
+    }
+
+    fn wind_down(
+        &mut self,
+        clock: &super::share_steps::ExitClock,
+        stop: &mut dyn FnMut(std::time::Duration) -> bool,
+    ) -> bool {
+        self.wind_down_run(clock, stop)
     }
 
     fn goal_anchor(&mut self) -> Option<super::share::ContentId> {
@@ -3049,6 +3217,13 @@ impl Kernel for RealKernel {
         self.persisted.then(|| self.session_id()).flatten()
     }
 
+    fn open_session_id(&self) -> Option<String> {
+        if self.session.is_null() {
+            return None;
+        }
+        described_session_id(self.api, self.session).or_else(|| self.session_id())
+    }
+
     fn resume_hint_target(&mut self) -> Option<String> {
         let id = self.resume_id()?;
         let listing = match self.dispatch_call(&super::Call::ListSessions) {
@@ -3068,6 +3243,14 @@ impl Kernel for RealKernel {
 
     fn wants_resume_picker(&self) -> bool {
         self.config.open_resume_picker
+    }
+
+    fn failed_start(&self) -> Option<FailedStart> {
+        self.failed_start.clone()
+    }
+
+    fn take_rebound_skills(&mut self) -> Option<Result<String, String>> {
+        self.rebound_skills.take()
     }
 
     fn poll_events(&mut self) -> Result<(), String> {
@@ -3273,8 +3456,7 @@ impl RealKernel {
                 error.as_mut_ptr(),
             )
         };
-        check(status, &error)?;
-        Ok(buffer_text(&out))
+        answered(status, &out, &error)
     }
 
     fn resolve_session(
@@ -3567,8 +3749,7 @@ impl RealKernel {
                 error.as_mut_ptr(),
             )
         };
-        check(status, &error)?;
-        Ok(buffer_text(&out))
+        answered(status, &out, &error)
     }
 
     fn slot_json(&mut self, slot: super::Slot, request: &str) -> Result<String, KernelError> {
@@ -3951,11 +4132,13 @@ impl RealKernel {
 
     fn rebind_skills(&mut self) {
         if let Some(request) = self.skill_query.clone() {
-            let _ = self.bind_skills(&request);
+            let bound = self.bind_skills(&request).map_err(|e| e.to_string());
+            self.rebound_skills = Some(bound);
         }
     }
 
     fn bind_skills(&mut self, request: &str) -> Result<String, KernelError> {
+        self.skill_query = Some(request.to_string());
         let bind = self
             .api
             .skill()
@@ -3965,7 +4148,10 @@ impl RealKernel {
         query["workspace_home"] = serde_json::Value::String(self.config.home_text());
         let query = query.to_string();
         let session = self.session;
-        let bound_json = self.with_skill_catalog(&query, move |kernel, handle, json| {
+        if session.is_null() {
+            return self.skill_catalog(&query);
+        }
+        self.with_skill_catalog(&query, move |kernel, handle, json| {
             let catalog: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
             let ids: Vec<String> = catalog["skills"]
                 .as_array()
@@ -3989,9 +4175,7 @@ impl RealKernel {
             let mut error = kernel.api.owned_buffer();
             let status = unsafe { bind(session, handle, &policy, error.as_mut_ptr()) };
             check(status, &error)
-        })?;
-        self.skill_query = Some(request.to_string());
-        Ok(bound_json)
+        })
     }
 
     fn settle_refresh(&mut self) {
@@ -4066,11 +4250,24 @@ impl RealKernel {
                 let mut error = api.0.owned_buffer();
                 let status =
                     unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
+                let warning = if status == raw::METASK_AGENTCORE_STATUS_OK {
+                    note_save_outcome(
+                        &bridge.unsaved_save,
+                        result.transcript_outcome_code,
+                        result.transcript_error_code,
+                    );
+                    unsaved_compaction(result.transcript_outcome_code, result.transcript_error_code)
+                } else {
+                    None
+                };
                 let outcome = check(status, &error)
                     .map(|()| compact_report(&result, messages, buffer_text(&error)))
                     .map_err(|err| err.to_string());
                 let succeeded = outcome.is_ok();
                 running.store(false, Ordering::SeqCst);
+                if let Some(warning) = warning {
+                    (bridge.sink)(KernelMsg::Warning(warning));
+                }
                 (bridge.sink)(KernelMsg::Compacted(outcome));
                 succeeded
             });
@@ -4213,10 +4410,6 @@ impl RealKernel {
         Ok(super::Reply::Json(json))
     }
 
-    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
-        goal_file(&self.library(), id)
-    }
-
     fn sync_goal_file(&mut self, document_json: &str) -> Result<bool, String> {
         if self.session.is_null()
             || !self.persisted
@@ -4228,10 +4421,10 @@ impl RealKernel {
         let Some(id) = resolve_session_id(self.api, self.session, &self.bridge) else {
             return Ok(false);
         };
-        let Some(project_dir) = self.library().project_directory() else {
+        let Some(session_dir) = self.library().dir_while_open(&id) else {
             return Ok(false);
         };
-        let saved = write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
+        let saved = write_goal_document(&session_dir, document_json, self.goal_cleared);
         self.goal_saved(saved.is_ok());
         saved.map_err(|e| e.to_string())
     }
@@ -4293,13 +4486,6 @@ fn running_jobs(jobs: &serde_json::Value) -> Vec<serde_json::Value> {
                 .map(move |id| serde_json::json!({ "kind": kind, "id": id }))
         })
         .collect()
-}
-
-fn goal_file(library: &sharing::Library, id: &str) -> Option<PathBuf> {
-    if !valid_session_id(id) {
-        return None;
-    }
-    Some(library.project_directory()?.join(id).join("goal.json"))
 }
 
 struct Opener {
@@ -4460,15 +4646,18 @@ impl Opener {
     }
 
     fn load_goal_document(&self, id: &str) -> Option<String> {
-        use std::io::Read;
-        let path = goal_file(&self.library, id)?;
-        let read = crate::route::config_store::patiently(|| {
-            let mut bytes = Vec::new();
-            std::fs::File::open(&path)?
-                .take(MAX_GOAL_FILE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        });
+        if !valid_session_id(id) {
+            return None;
+        }
+        let Some((dir, read)) = self.library.read_where_saved(id, |dir| {
+            read_at_most(&dir.join(GOAL_FILE), MAX_GOAL_FILE_BYTES + 1)
+        }) else {
+            crate::term::console_log::record(|| {
+                format!("the directory of session {id} was not found; its goal was not read")
+            });
+            return None;
+        };
+        let path = dir.join(GOAL_FILE);
         let bytes = match read {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
@@ -4520,6 +4709,17 @@ fn resolve_session_id(
     {
         return Some(id);
     }
+    let id = described_session_id(api, session)?;
+    if let Ok(mut slot) = bridge.session_id.lock() {
+        *slot = Some(id.clone());
+    }
+    Some(id)
+}
+
+fn described_session_id(
+    api: sys::Api,
+    session: *mut raw::metask_agentcore_session,
+) -> Option<String> {
     if session.is_null() {
         return None;
     }
@@ -4531,28 +4731,36 @@ fn resolve_session_id(
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(&buffer_text(&out)).ok()?;
-    let id = value["session_id"].as_str().filter(|s| !s.is_empty())?;
-    if let Ok(mut slot) = bridge.session_id.lock() {
-        *slot = Some(id.to_string());
-    }
-    Some(id.to_string())
+    value["session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+const GOAL_FILE: &str = "goal.json";
+
+fn read_at_most(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    crate::route::config_store::patiently(|| {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(limit)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
 }
 
 fn write_goal_document(
-    project_dir: &Path,
-    id: &str,
+    session_dir: &Path,
     document_json: &str,
     allow_unlink: bool,
 ) -> std::io::Result<bool> {
-    if !valid_session_id(id) {
-        return Ok(false);
-    }
-    let path = project_dir.join(id).join("goal.json");
+    let path = session_dir.join(GOAL_FILE);
     let doc =
         serde_json::from_str::<serde_json::Value>(document_json).map_err(std::io::Error::other)?;
     match doc.get("goal") {
         Some(goal) if goal.is_object() => {
-            if !path.parent().is_some_and(Path::is_dir) {
+            if !session_dir.is_dir() {
                 return Ok(false);
             }
             let mut encoded = serde_json::to_string(goal).map_err(std::io::Error::other)?;
@@ -4645,6 +4853,66 @@ impl crate::route::catalog::Catalog for RealKernel {
             .ok_or_else(|| Self::missing("models list_offers").to_string())?;
         self.runtime_json(call, request).map_err(|e| e.to_string())
     }
+
+    fn offers_within(
+        &mut self,
+        request: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        self.settle_refresh();
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("models list_offers").to_string())?;
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        let ask = super::OffersAsk(self.offers_asked + 1);
+        let request = request.to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(0);
+        let handle = std::thread::Builder::new()
+            .name("agentcore-offers-refresh".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        runtime.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let listed = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                if let Err(std::sync::mpsc::SendError(listed)) = tx.send(listed) {
+                    sink(KernelMsg::OffersRefreshed { ask, listed });
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        self.offers_asked = ask.0;
+        self.refresher = Some((ask, handle));
+        match rx.recv_timeout(timeout) {
+            Ok(res) => {
+                drop(rx);
+                self.settle_refresh();
+                res.map(Some)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                drop(rx);
+                Ok(None)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.settle_refresh();
+                Err("model list lookup thread ended unexpectedly".to_string())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4687,6 +4955,47 @@ mod tests {
                 "This turn is saved in the session. The session's title and other details are not up to date yet. The disk may be full."
             )
         );
+        assert_eq!(
+            unsaved_compaction(
+                failed,
+                raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED
+            )
+            .as_deref(),
+            Some(
+                "The compaction was not saved in the session: permission denied. metacodes will try again with the next save."
+            )
+        );
+        assert_eq!(
+            unsaved_compaction(failed, raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE).as_deref(),
+            Some(
+                "The compaction was not saved in the session. The disk may be full. metacodes will try again with the next save."
+            )
+        );
+        let flag = AtomicBool::new(false);
+        note_save_outcome(
+            &flag,
+            failed,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -4699,6 +5008,7 @@ mod tests {
             abandoned: Mutex::new(AbandonedNotice::default()),
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
         };
         let deliver = |run_id: u64, json: &str| {
             let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };

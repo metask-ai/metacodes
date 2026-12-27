@@ -14,6 +14,7 @@ use crate::transcript::CellKind;
 pub enum Ask {
     Viewer,
     Retry,
+    Rewind,
     Compact,
     SessionsQuery(crate::kernel::SessionListQuery),
     RenameSession {
@@ -62,7 +63,7 @@ pub enum Ask {
 impl Ask {
     pub fn call(&self) -> Call {
         match self {
-            Ask::Viewer => Call::Conversation,
+            Ask::Viewer | Ask::Rewind => Call::Conversation,
             Ask::Retry => Call::Retry,
             Ask::Compact => Call::Compact,
             Ask::SessionsQuery(query) => Call::ListSessionsQuery(query.clone()),
@@ -116,6 +117,9 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     if let Ask::SessionTitle { epoch, id } = ask {
         let title = super::sessions::current_title(kernel, id.as_deref());
         return Event::SessionTitle { epoch, title };
+    }
+    if matches!(ask, Ask::Rewind) {
+        return Event::Rewound(super::oversize::rewind(kernel));
     }
     if let Ask::RenameSession {
         session_id,
@@ -488,14 +492,23 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         },
         Ask::SessionsQuery(q) => match outcome {
             Ok(Reply::Json(json)) => super::sessions::listed(state, &q.query, &json),
+            Ok(_) if state.start.choosing() => {
+                super::sessions::unlisted(state, super::sessions::NO_LIST)
+            }
             Ok(_) => Vec::new(),
-            Err(err) => result(
-                state,
-                CellKind::CommandResult,
-                &format!("listSessions failed: {err}"),
-            ),
+            Err(err) => {
+                state.share.list_notice = None;
+                if state.start.choosing() {
+                    return super::sessions::unlisted(state, &err);
+                }
+                result(
+                    state,
+                    CellKind::ResultDanger,
+                    &super::sessions::unlisted_line(&err),
+                )
+            }
         },
-        Ask::RenameSession { .. } => Vec::new(),
+        Ask::RenameSession { .. } | Ask::Rewind => Vec::new(),
         Ask::Resume {
             id,
             line,
@@ -515,14 +528,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 fx
             }
             Ok(_) => Vec::new(),
-            Err(err) => result(
-                state,
-                CellKind::CommandResult,
-                &format!(
-                    "load failed: {} (session state unchanged)",
-                    super::sessions::shown(&err)
-                ),
-            ),
+            Err(err) => super::sessions::not_opened(state, &id, &line, &err),
         },
         Ask::Goal(call) => super::goal::reply(state, &call, outcome),
         Ask::GoalRun(n) => super::goal::run_reply(state, n, outcome),
@@ -543,6 +549,24 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 state.pending_mode = None;
                 let text = format!("permission mode → {}", crate::permission_mode::title(&mode));
                 result(state, CellKind::CommandResult, &text)
+            }
+            Err(err) if err.starts_with(super::BUSY) => {
+                let internal = super::reports::internal_mode(&mode);
+                if internal == state.info.permission_mode {
+                    state.pending_mode = None;
+                    let text = format!(
+                        "permission mode is already {}",
+                        crate::permission_mode::title(internal)
+                    );
+                    result(state, CellKind::CommandResult, &text)
+                } else {
+                    state.pending_mode = Some(internal.to_string());
+                    let text = format!(
+                        "Will switch permission mode to {} after the current action finishes.",
+                        crate::permission_mode::title(internal)
+                    );
+                    result(state, CellKind::Notice, &text)
+                }
             }
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
@@ -572,6 +596,13 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::TeamworkInterview(_) => super::teamwork::interview_started(state, outcome.map(|_| ())),
         Ask::GoalContinue => match outcome {
             Ok(_) => {
+                if let Some(left) = state.loop_remaining {
+                    state.transcript.push(
+                        CellKind::ResultDim,
+                        &format!("[loop continuation: {left} remaining]"),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
                 state.start_generating();
                 vec![Effect::RedrawNow]
             }

@@ -1874,7 +1874,7 @@ def _journal_control_metrics(rows: Iterable[Mapping[str, Any]]) -> Dict[str, Any
                     or not isinstance(observation.get("overflow"), bool)
                     or observation.get("coverage") not in {"git", "no_git", "git_failed"}
                     or observation.get("outcome")
-                    not in {"clean", "restored", "kept_cited", "kept_silent", "observed"}
+                    not in {"clean", "restored", "kept_cited", "kept_silent", "observed", "unchecked"}
                 ):
                     raise TraceError("test integrity record is invalid")
                 if formal.get("test_integrity_records"):
