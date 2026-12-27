@@ -339,7 +339,10 @@ Node API and a `resolve()` helper for native builds.
 
 In a package built with `scripts/build.js`, `prebuilds/<platform>-<arch>/` holds
 the addon, AgentCore library and ripgrep, which the `Grep` and `Glob` tools use even when
-another is on `PATH`, unless `RG_BIN` names a different one. The library is otherwise looked up through the
+another is on `PATH`, unless `RG_BIN` names a different one. On Linux and macOS
+both packages also carry `metacodes-fs-helper`, which opens files for `Read`,
+`Write` and `Edit` inside the sandbox under `shell: 'sandboxed'`; the library
+finds it in the package. The library is otherwise looked up through the
 `library` option, `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`,
 and the SDK of a metacodes install under `~/.local/opt/metacodes` or
 `metacodes-dev`, which holds one only when it was installed with

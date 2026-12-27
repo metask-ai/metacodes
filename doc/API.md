@@ -7,7 +7,9 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, a Host that loads the AgentCore shared library from its bundle, the Python wheel
+or the Node package uses the `metacodes-fs-helper` shipped with it. Otherwise deploy the bundled
+`bin/metacodes-fs-helper` beside the library or the embedded Host, or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
