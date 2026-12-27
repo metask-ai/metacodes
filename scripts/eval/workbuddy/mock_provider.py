@@ -77,16 +77,21 @@ def _private_new(path: Path, payload: bytes) -> None:
         raise ValueError("mock-provider artifact parent must be owned by the current user")
     if path.exists() or path.is_symlink():
         raise ValueError(f"refusing to overwrite mock-provider artifact: {path}")
+    staging = parent / f".{path.name}.{os.getpid()}.staging"
     descriptor = os.open(
-        parent / path.name,
+        staging,
         _O_BINARY | os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
         0o600,
     )
     try:
-        _write_all(descriptor, payload)
-        os.fsync(descriptor)
+        try:
+            _write_all(descriptor, payload)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.link(staging, parent / path.name)
     finally:
-        os.close(descriptor)
+        os.unlink(staging)
     _fsync_directory(parent)
 
 

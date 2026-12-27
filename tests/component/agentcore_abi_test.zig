@@ -32624,14 +32624,14 @@ test "L2 task tools: a background sub-agent's tool call that needs approval is d
     try fixture.init();
     defer fixture.deinit();
     const write = teamToolSse("w1", "Write", "{\\\"file_path\\\":\\\"asked.txt\\\",\\\"content\\\":\\\"x\\\"}");
-    const bodies = [_][]const u8{
+    const child_bodies = [_][]const u8{ write, FINAL_SSE };
+    const parent_bodies = [_][]const u8{
         teamToolSse("t1", "Task", "{\\\"description\\\":\\\"probe\\\",\\\"prompt\\\":\\\"write it\\\",\\\"run_in_background\\\":true}"),
         write,
-        write,
-        FINAL_SSE,
         FINAL_SSE,
     };
-    var server = try harness.MockServer.startCassette(&bodies, 0);
+    var parent_route = [_]harness.MockServer.Route{.{ .needle = "delegate in the background", .bodies = &parent_bodies }};
+    var server = try harness.MockServer.startCassetteRouted(&child_bodies, &parent_route);
     defer server.stop();
     const url = try server.urlOwned(a);
     defer a.free(url);
