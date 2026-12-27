@@ -64,6 +64,7 @@ pub struct RunOptions {
 enum Incoming {
     Term(crossterm::event::Event, Instant),
     Kernel(KernelMsg),
+    Clipboard(crate::term::clipboard::CopyUpdate),
     Advance(Arc<AtomicUsize>),
     InputClosed,
     Ending,
@@ -250,6 +251,12 @@ where
         let _ = ending.send(Incoming::Ending);
     });
     spawn_input_thread(tx.clone(), held);
+    let clipboard_tx = tx.clone();
+    let mut clipboard = (!term_env.windows).then(|| {
+        crate::term::clipboard::CopyWorker::new(move |update| {
+            let _ = clipboard_tx.send(Incoming::Clipboard(update));
+        })
+    });
     let _ticker = match options.auto_interval {
         Some(interval) => Some(spawn_ticker(tx, interval)),
         None => {
@@ -326,6 +333,10 @@ where
                 Round::Ticked => tick_at = None,
                 Round::Open => {}
             }
+            for bytes in std::mem::take(&mut pending.clipboard_output) {
+                terminal.backend_mut().write_all(&bytes)?;
+                terminal.backend_mut().flush()?;
+            }
             persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
             if crate::term::take_continued() {
                 if guard.reconcile()? {
@@ -341,7 +352,14 @@ where
                 if suspends {
                     titles.write(&mut terminal, title::RESTORE)?;
                 }
-                let event = run_terminal_job(&job, &mut terminal, &guard, &marks, &term_env)?;
+                let event = run_terminal_job(
+                    &job,
+                    &mut terminal,
+                    &guard,
+                    &marks,
+                    &term_env,
+                    clipboard.as_ref(),
+                )?;
                 if suspends {
                     titles.write(&mut terminal, title::SAVE)?;
                     titles.forget();
@@ -371,6 +389,9 @@ where
         }
         Ok(())
     }));
+    if let Some(clipboard) = clipboard.as_mut() {
+        clipboard.shutdown();
+    }
     crate::term::defer_panic_message(false);
     match looped {
         Ok(result) => result?,
@@ -1225,6 +1246,7 @@ pub struct Pending {
     pub quit: bool,
     pub jobs: Vec<Effect>,
     pub after_frame: Vec<Effect>,
+    pub clipboard_output: Vec<Vec<u8>>,
 }
 
 pub fn job_needs_clear(job: &Effect) -> bool {
@@ -1306,6 +1328,7 @@ fn apply<K: Kernel>(
         quit,
         jobs,
         after_frame,
+        clipboard_output: _,
     } = pending;
     match effect {
         Effect::Redraw => *dirty = true,
@@ -1565,6 +1588,7 @@ fn run_terminal_job(
     guard: &TermGuard,
     marks: &Marks,
     env: &crate::term::env::TerminalEnv,
+    clipboard: Option<&crate::term::clipboard::CopyWorker>,
 ) -> io::Result<Option<Event>> {
     match job {
         Effect::Suspend => {
@@ -1595,8 +1619,14 @@ fn run_terminal_job(
             }))
         }
         Effect::CopyText(text) => {
-            let notice = crate::term::clipboard::copy(text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(notice)))
+            if env.windows {
+                let notice = crate::term::clipboard::copy(text, env, terminal.backend_mut());
+                return Ok(Some(Event::Copied(notice)));
+            }
+            clipboard
+                .expect("clipboard worker is running")
+                .copy(text.clone(), env.clone());
+            Ok(None)
         }
         Effect::CopySelection(sel) => {
             let Some(buffer) = &marks.snapshot else {
@@ -1606,8 +1636,14 @@ fn run_terminal_job(
             if text.is_empty() {
                 return Ok(None);
             }
-            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(notice)))
+            if env.windows {
+                let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+                return Ok(Some(Event::Copied(notice)));
+            }
+            clipboard
+                .expect("clipboard worker is running")
+                .copy(text, env.clone());
+            Ok(None)
         }
         Effect::PasteClipboard => Ok(crate::term::clipboard::read_text()
             .filter(|text| !text.is_empty())
@@ -1707,6 +1743,13 @@ impl<K: Kernel> Pump for LoopPump<'_, K> {
                 (None, None)
             }
             Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
+            Incoming::Clipboard(crate::term::clipboard::CopyUpdate::Output(bytes)) => {
+                self.pending.clipboard_output.push(bytes);
+                (None, None)
+            }
+            Incoming::Clipboard(crate::term::clipboard::CopyUpdate::Done(notice)) => {
+                (Some(Event::Copied(notice)), None)
+            }
             Incoming::Advance(due) => {
                 advance_due(self.kernel, &due);
                 if self.kernel.debug_steps() != steps {
@@ -2380,6 +2423,47 @@ mod ticker_tests {
         }
         assert!(!pending.dirty);
         assert_eq!(kernel.debug_steps(), 1);
+    }
+
+    #[test]
+    fn clipboard_worker_output_and_notice_reach_the_ui_loop() {
+        use crate::term::clipboard::CopyNotice;
+        use crate::term::clipboard::CopyUpdate;
+        use std::num::NonZeroUsize;
+
+        let (tx, rx) = mpsc::channel::<Incoming>();
+        let sink: KernelSink = Arc::new(move |msg| {
+            let _ = tx.send(Incoming::Kernel(msg));
+        });
+        let mut kernel = FakeKernel::new(Script::parse("").unwrap(), Pace::Manual, sink);
+        let mut state = super::UiState::new(kernel.session_info(), 80, 24);
+        let mut pending = super::Pending::default();
+        let notice = Some(CopyNotice::SystemClipboard {
+            chars: NonZeroUsize::new(2).unwrap(),
+        });
+        let mut pump = super::LoopPump {
+            rx: &rx,
+            state: &mut state,
+            kernel: &mut kernel,
+            pending: &mut pending,
+            last_frame: Instant::now(),
+            focus_reported: false,
+            keys: None,
+        };
+        assert_eq!(
+            super::Pump::handle(
+                &mut pump,
+                Incoming::Clipboard(CopyUpdate::Output(b"osc52".to_vec()))
+            ),
+            super::Handled::Done
+        );
+        assert_eq!(pump.pending.clipboard_output, vec![b"osc52".to_vec()]);
+        assert_eq!(
+            super::Pump::handle(&mut pump, Incoming::Clipboard(CopyUpdate::Done(notice))),
+            super::Handled::Done
+        );
+        assert_eq!(pump.state.copied, notice);
+        assert!(pump.pending.dirty);
     }
 
     #[test]
