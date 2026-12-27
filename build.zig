@@ -1280,7 +1280,12 @@ fn packageTestModule(
 const CoreSuite = struct {
     compile: *std.Build.Step.Compile,
     shards: u8,
+    isolated_home: bool = false,
 };
+
+fn resolvesStateRoot(package: []const u8) bool {
+    return std.mem.eql(u8, package, "session");
+}
 
 /// The core suite is one test executable per lower package, rooted at the
 /// package's own module, plus `src/lib.zig`: a test only runs in the module
@@ -1298,6 +1303,7 @@ fn addCoreSuites(
         suites[index] = .{
             .compile = addCoreSuite(b, b.fmt("metacodes-{s}-test", .{name}), packageTestModule(b, index, target, optimize), tfilter),
             .shards = if (std.mem.eql(u8, name, "coding")) shards else 1,
+            .isolated_home = resolvesStateRoot(name),
         };
     }
     suites[lower_packages.len] = .{ .compile = addCoreSuite(b, "metacodes-core-test", facade, tfilter), .shards = 1 };
@@ -1313,7 +1319,7 @@ fn addCoreSuitesRun(
 ) *std.Build.Step {
     const step = b.allocator.create(std.Build.Step) catch @panic("OOM");
     step.* = .init(.{ .id = .custom, .name = name, .owner = b });
-    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite.compile, suite.shards, reporter, lean_kernels));
+    for (suites) |suite| step.dependOn(addCoreSuiteRun(b, suite, reporter, lean_kernels));
     return step;
 }
 
@@ -1322,14 +1328,16 @@ fn addCoreSuitesRun(
 /// reports only when together they cover exactly the compiled test inventory.
 fn addCoreSuiteRun(
     b: *std.Build,
-    suite: *std.Build.Step.Compile,
-    shards: u8,
+    core_suite: CoreSuite,
     reporter: *std.Build.Step.Compile,
     lean_kernels: StagedLeanKernels,
 ) *std.Build.Step {
+    const suite = core_suite.compile;
+    const shards = core_suite.shards;
     const reports = b.allocator.alloc(std.Build.LazyPath, shards) catch @panic("OOM");
     for (reports, 0..) |*report, shard_index| {
         const run_shard = addTestRunArtifact(b, suite);
+        if (core_suite.isolated_home) agentcore.isolateHome(run_shard, b.fmt("{s}-{t}-shard-{}", .{ suite.name, suite.root_module.optimize.?, shard_index }));
         // captureStdOut would otherwise make the Run step cacheable. A test
         // gate must execute on every invocation; cached reports are evidence
         // from an earlier repository/environment state, not current feedback.
@@ -1404,6 +1412,7 @@ fn addAggregateSuiteRun(
     const reports = b.allocator.alloc(std.Build.LazyPath, shards) catch @panic("OOM");
     for (reports, 0..) |*report, shard_index| {
         const run_shard = addTestRunArtifact(b, suite);
+        agentcore.isolateHome(run_shard, b.fmt("{s}-shard-{}", .{ suite.name, shard_index }));
         run_shard.has_side_effects = true;
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", b.fmt("{}", .{shards}));
         run_shard.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", b.fmt("{}", .{shard_index}));
@@ -2355,6 +2364,7 @@ pub fn build(b: *std.Build) void {
     const core_test_monolithic_step = b.step("test:lib-monolithic", "Run the complete metacodes-core suite with one diagnostic process per package");
     for (core_suites) |suite| {
         const core_monolithic_run = addTestRunArtifact(b, suite.compile);
+        if (suite.isolated_home) agentcore.isolateHome(core_monolithic_run, b.fmt("{s}-monolithic", .{suite.compile.name}));
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
         core_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
         wireLeanKernelTestInputs(core_monolithic_run, staged_lean_kernels);
@@ -2396,6 +2406,7 @@ pub fn build(b: *std.Build) void {
             },
         });
         const core_timed_run = addTestRunArtifact(b, core_timed_test);
+        if (suite.isolated_home) agentcore.isolateHome(core_timed_run, core_timed_test.name);
         wireLeanKernelTestInputs(core_timed_run, staged_lean_kernels);
         core_test_times_step.dependOn(&core_timed_run.step);
     }
@@ -2863,6 +2874,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const contract_run = addTestRunArtifact(b, contract_test);
+    agentcore.isolateHome(contract_run, "contract");
     contract_run.setCwd(b.path("."));
     contract_run.setEnvironmentVariable("TZ", "UTC");
     contract_run.setEnvironmentVariable("SHELL", "/bin/sh");
@@ -2934,6 +2946,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const runner_test_run = addTestRunArtifact(b, runner_test);
+    agentcore.isolateHome(runner_test_run, runner_test.name);
     selectInlineTests(b, runner_test_run, "runner");
     wireTinyKgTestInput(runner_test_run, staged_tinykg);
     wireTinyKgdTestInput(runner_test_run, staged_tinykgd);
@@ -2953,6 +2966,7 @@ pub fn build(b: *std.Build) void {
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
         const package_test_run = addTestRunArtifact(b, package_test);
+        if (resolvesStateRoot(name)) agentcore.isolateHome(package_test_run, package_test.name);
         selectInlineTests(b, package_test_run, name);
         wireTinyKgTestInput(package_test_run, staged_tinykg);
         wireTinyKgdTestInput(package_test_run, staged_tinykgd);
@@ -3093,6 +3107,7 @@ pub fn build(b: *std.Build) void {
     cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, cli_suite_inputs));
 
     const integration_monolithic_run = addTestRunArtifact(b, integration_suite_test);
+    agentcore.isolateHome(integration_monolithic_run, "integration-suite-monolithic");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_COUNT", "1");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SHARD_INDEX", "0");
     integration_monolithic_run.setEnvironmentVariable("METACODES_TEST_SOURCE_ROOT", "tests/");
@@ -3110,6 +3125,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const integration_timed_run = addTestRunArtifact(b, integration_timed_test);
+    agentcore.isolateHome(integration_timed_run, integration_timed_test.name);
     wireAggregateSuiteInputs(b, integration_timed_run, aggregate_suite_inputs);
     const integration_times_step = b.step("test:integration-times", "Run aggregate component/integration tests with per-test timings");
     integration_times_step.dependOn(&integration_timed_run.step);
@@ -3227,7 +3243,9 @@ pub fn build(b: *std.Build) void {
             .root_module = m,
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
-        session_autotitle_step.dependOn(&addTestRunArtifact(b, t).step);
+        const run_t = addTestRunArtifact(b, t);
+        agentcore.isolateHome(run_t, t.name);
+        session_autotitle_step.dependOn(&run_t.step);
     }
 
     const session_migrate_step = b.step("test:session-migrate", "Run session_migrate_test L2 component suite");
@@ -3247,7 +3265,9 @@ pub fn build(b: *std.Build) void {
             .root_module = m,
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
-        session_migrate_step.dependOn(&addTestRunArtifact(b, t).step);
+        const run_t = addTestRunArtifact(b, t);
+        agentcore.isolateHome(run_t, t.name);
+        session_migrate_step.dependOn(&run_t.step);
     }
     const new_step = b.step("test:new", "Run only the new e2e-framework L2 component tests");
     const new_files = [_][]const u8{
@@ -3345,7 +3365,9 @@ pub fn build(b: *std.Build) void {
             .root_module = m,
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
-        new_step.dependOn(&addTestRunArtifact(b, t).step);
+        const run_t = addTestRunArtifact(b, t);
+        agentcore.isolateHome(run_t, b.pathJoin(&.{ t.name, f }));
+        new_step.dependOn(&run_t.step);
     }
 
     // 五个 AgentDef 运行字段的聚焦门；开发时无需编译整套 component artifacts。
