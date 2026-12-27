@@ -165,9 +165,11 @@ test "L2: a Bash call whose arguments nest 300 levels deep gets a tool error and
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const result = fx.lastToolResult() orelse return error.NoToolResult;
     try std.testing.expect(result.is_error);
-    try expectContains(result.content, "ArgumentsTooDeep");
+    try expectContains(result.content, "invalid_args");
+    try expectContains(result.content, "more than 100 levels deep");
     const second = (server.requestAt(1) orelse return error.NoRequestCaptured).body();
-    try expectContains(second, "ArgumentsTooDeep");
+    try expectContains(second, "invalid_args");
+    try expectContains(second, "more than 100 levels deep");
     try expectContains(second, deep);
 }
 
@@ -200,7 +202,8 @@ test "L2: a PreToolUse hook whose updatedInput nests 300 levels deep turns the c
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const result = fx.lastToolResult() orelse return error.NoToolResult;
     try std.testing.expect(result.is_error);
-    try expectContains(result.content, "ArgumentsTooDeep");
+    try expectContains(result.content, "invalid_args");
+    try expectContains(result.content, "more than 100 levels deep");
 }
 
 test "L2: settings.json and config.json nested 300 levels deep are set aside like malformed files and a turn completes" {

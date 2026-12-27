@@ -2095,7 +2095,7 @@ test "diagnostics: a settings file nested 300 levels deep loads none of its hook
     var set = try parseAndMerge(alloc, &layers, &diag);
     defer set.deinit();
     try testing.expectEqualStrings("/p/.claude/settings.json", diag.find(.invalid_json).?.source);
-    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0]);
+    try testing.expectEqualStrings("mem.sh", set.stop[0].commands[0].command);
     try testing.expect(!set.hasPre());
 }
 
