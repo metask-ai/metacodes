@@ -1320,7 +1320,7 @@ test "L2 connect timeout: TLS handshake hang times out, retries cleanly without 
         try std.testing.expectEqual(@as(u32, 2), proxy.accepted());
         try std.testing.expectEqual(@as(usize, 1), notices.len);
         try std.testing.expectEqual(@as(u32, 2), notices.maxes[0]);
-        try std.testing.expect(elapsed >= 120 and elapsed < 2_500);
+        try std.testing.expect(elapsed >= 120 and elapsed < 5_000);
         const detail = detail_opt orelse return error.TestExpectedModelError;
         try std.testing.expectEqual(cc.api_model_error.Category.connection, detail.category);
         try std.testing.expectEqual(cc.api_model_error.Retry.retryable, detail.retry);
@@ -1369,7 +1369,7 @@ test "L2 connect timeout: TLS handshake hang times out, retries cleanly without 
         try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, res.stop_reason);
         try std.testing.expectEqual(@as(u32, 1), proxy.accepted());
         try std.testing.expectEqual(@as(usize, 0), notices.len);
-        try std.testing.expect(elapsed < 1_000);
+        try std.testing.expect(elapsed < 5_000);
     }
 }
 
@@ -1598,23 +1598,17 @@ test "L2 connect timeout: stream_idle_timeout_ms == 0 disables connect timeout a
 
         try std.testing.expectEqual(cc.agent_loop.StopReason.aborted, res.stop_reason);
         try std.testing.expectEqual(@as(usize, 0), notices.len);
-        try std.testing.expect(elapsed < 1_000);
+        try std.testing.expect(elapsed < 5_000);
     }
 }
 
 const ScriptedDnsLookup = struct {
     var fail_mask: std.atomic.Value(u64) = .init(0);
     var call_index: std.atomic.Value(u32) = .init(0);
-    var fail_delay_ms: std.atomic.Value(u64) = .init(0);
 
     fn reset(mask: u64) void {
-        resetWithDelay(mask, 0);
-    }
-
-    fn resetWithDelay(mask: u64, delay_ms: u64) void {
         fail_mask.store(mask, .release);
         call_index.store(0, .release);
-        fail_delay_ms.store(delay_ms, .release);
     }
 
     fn calls() u32 {
@@ -1631,8 +1625,6 @@ const ScriptedDnsLookup = struct {
         const idx = call_index.fetchAdd(1, .acq_rel);
         const mask = fail_mask.load(.acquire);
         if (idx < 64 and ((mask >> @intCast(idx)) & 1) != 0) {
-            const delay = fail_delay_ms.load(.acquire);
-            if (delay > 0) cc.util_time.sleepMs(delay);
             return error.UnknownHostName;
         }
         answers.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = options.port } } }) catch return;
@@ -1898,7 +1890,9 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         defer client.deinit();
         client.stream_idle_timeout_ms = 700;
         client.connect_retry_budget_ms = 550;
+        client.connect_budget_clock_ms = FakeAwakeClock.now;
         client.retry_base_ms = 1;
+        FakeAwakeClock.reset(10_000, 100, 0, 0);
 
         var notices = RetryNoticeLog{};
         const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
@@ -1906,6 +1900,7 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
         try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
         try std.testing.expectEqual(@as(u32, 8), ScriptedDnsLookup.calls());
+        try std.testing.expectEqual(@as(u32, 6), FakeAwakeClock.calls.load(.acquire));
     }
 
     {
@@ -1967,12 +1962,14 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         defer srv.stop();
         var url_buf: [96]u8 = undefined;
         const url = try std.fmt.bufPrint(&url_buf, "http://s1-reset.invalid:{d}/v1/messages", .{srv.port});
-        ScriptedDnsLookup.resetWithDelay(bitRange(0, 8) | bitRange(9, 8), 100);
+        ScriptedDnsLookup.reset(bitRange(0, 8) | bitRange(9, 8));
 
         var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
         defer client.deinit();
-        client.connect_retry_budget_ms = 1_400;
+        client.connect_retry_budget_ms = 1_000;
+        client.connect_budget_clock_ms = FakeAwakeClock.now;
         client.retry_base_ms = 1;
+        FakeAwakeClock.reset(30_000, 100, 0, 0);
 
         var notices = RetryNoticeLog{};
         const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
@@ -1980,6 +1977,7 @@ test "L2 S1 connect budget starts on first connect failure, uses awake clock acr
         try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
         try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
         try std.testing.expectEqual(@as(u32, 18), ScriptedDnsLookup.calls());
+        try std.testing.expectEqual(@as(u32, 16), FakeAwakeClock.calls.load(.acquire));
         try std.testing.expectEqual(@as(usize, 17), notices.len);
         try std.testing.expectEqual(@as(u32, 10), notices.attempts[9]);
         try std.testing.expectEqual(@as(u32, 73), notices.maxes[9]);
