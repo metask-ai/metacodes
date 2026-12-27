@@ -29,7 +29,7 @@ PEER_CONFIG = (
     "CN=metacodes-test-tls-front\n"
     "[peer]\n"
     "basicConstraints=critical,CA:TRUE\n"
-    "subjectAltName=DNS:127.0.0.1,IP:127.0.0.1\n"
+    "subjectAltName=DNS:127.0.0.1,DNS:localhost,IP:127.0.0.1\n"
 )
 
 

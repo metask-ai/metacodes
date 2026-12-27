@@ -80,6 +80,7 @@ pub const BedrockClient = struct {
     base_url: []const u8,
     model: []const u8,
     http_client: http.Client,
+    observe_io: http_connection.ObservedIo,
     abort_registry: provider_mod.RequestAbortRegistry = .{},
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     stream_body_idle_timeout_ms: ?u64 = null,
@@ -105,12 +106,14 @@ pub const BedrockClient = struct {
     last_context_window_numbers: error_class.ContextWindowNumbers = .{},
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, api_key: []const u8, model: []const u8, base_url: ?[]const u8) BedrockClient {
+        const base_io = name_lookup.cancelable(http_connection.ObservedIo.unwrap(io));
         return .{
             .allocator = allocator,
             .credential = .{ .fixed = api_key },
             .base_url = base_url orelse DEFAULT_BEDROCK_BASE,
             .model = model,
-            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
+            .http_client = http.Client{ .allocator = allocator, .io = base_io },
+            .observe_io = http_connection.ObservedIo.init(base_io),
             .stream_idle_timeout_ms = client_mod.streamIdleTimeoutMsFromEnv(),
             .stream_body_idle_timeout_ms = client_mod.streamBodyIdleTimeoutMsFromEnv(),
         };
@@ -118,12 +121,14 @@ pub const BedrockClient = struct {
 
     pub fn deinit(self: *BedrockClient) void {
         self.abort_registry.deinit(self.allocator);
+        self.observe_io.bind(&self.http_client);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
         self.host_capabilities.deinit();
     }
 
     pub fn provider(self: *BedrockClient) provider_mod.Provider {
+        self.observe_io.bind(&self.http_client);
         return .{
             .ctx = @ptrCast(self),
             .host_capabilities = &self.host_capabilities,
@@ -348,6 +353,7 @@ pub const BedrockClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
+        self.observe_io.bind(&self.http_client);
         req_ptr.* = http_connection.openRequestWithTimeout(&self.http_client, .POST, uri, .{
             .keep_alive = false,
             .redirect_behavior = no_redirects,

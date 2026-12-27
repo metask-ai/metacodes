@@ -1103,6 +1103,7 @@ pub const App = struct {
             .cron_registry = CronRegistry.init(allocator),
             .model_context = @import("metacodes-internal").api.model_context.ModelContext.init(allocator),
         };
+        app.api_client.observe_io.bind(&app.api_client.http_client);
         app.permission_ctx.sessions_root_abs = app.sessionsRoot();
         app.permission_ctx.state_root_abs = app.stateRoot();
         login = null;
@@ -1123,6 +1124,7 @@ pub const App = struct {
         // 指 MockServer);null → 按 protocol 选 OpenAI 官方端点。
         if (config.provider_kind == .openai) {
             app.openai_client = openai_mod.OpenAIClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
+            app.openai_client.?.observe_io.bind(&app.openai_client.?.http_client);
             app.openai_client.?.protocol = config.openai_protocol;
             app.openai_client.?.web_search = config.web_search;
             app.openai_client.?.max_tokens_override = config.max_tokens;
@@ -1135,12 +1137,14 @@ pub const App = struct {
         // Gemini 后端:仅当 provider_kind==.gemini 才建(讲 generateContent 协议 + 有状态缓存)。
         if (config.provider_kind == .gemini) {
             app.gemini_client = gemini_mod.GeminiClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
+            app.gemini_client.?.observe_io.bind(&app.gemini_client.?.http_client);
             app.gemini_client.?.overrides = buildOverridesFromConfig(config);
             app.gemini_client.?.max_tokens_override = config.max_tokens;
         }
         // Bedrock 后端:仅当 provider_kind==.bedrock 才建(Converse + AWS event stream)。
         if (config.provider_kind == .bedrock) {
             app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
+            app.bedrock_client.?.observe_io.bind(&app.bedrock_client.?.http_client);
             app.bedrock_client.?.overrides = buildOverridesFromConfig(config);
             app.bedrock_client.?.reasoning_effort = config.reasoning_effort;
         }
@@ -4627,6 +4631,7 @@ pub const App = struct {
                         binding.request_model_id,
                         endpoint,
                     );
+                    app.openai_client.?.observe_io.bind(&app.openai_client.?.http_client);
                     app.openai_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.openai_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.openai_client.?.max_tokens_override = app.config.max_tokens;
@@ -4643,6 +4648,7 @@ pub const App = struct {
                         binding.request_model_id,
                         endpoint,
                     );
+                    app.gemini_client.?.observe_io.bind(&app.gemini_client.?.http_client);
                     app.gemini_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.gemini_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.gemini_client.?.max_tokens_override = app.config.max_tokens;
@@ -4656,6 +4662,7 @@ pub const App = struct {
                         binding.request_model_id,
                         endpoint,
                     );
+                    app.bedrock_client.?.observe_io.bind(&app.bedrock_client.?.http_client);
                     app.bedrock_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.bedrock_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.bedrock_client.?.reasoning_effort = app.config.reasoning_effort;

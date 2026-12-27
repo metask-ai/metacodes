@@ -451,10 +451,15 @@ const RetryNoticeLog = struct {
     delays: [64]u64 = undefined,
     len: usize = 0,
     abort_on_notice: ?*cc.util_abort.AbortSignal = null,
+    on_text_chunk_flag: ?*std.atomic.Value(bool) = null,
     first_notice_ms: std.atomic.Value(i64) = .init(0),
 
     fn emit(ctx: *anyopaque, _: cc.session_id.SessionId, ev: cc.ui_event.CoreEvent) void {
         const self: *RetryNoticeLog = @ptrCast(@alignCast(ctx));
+        if (ev == .text_chunk) {
+            if (self.on_text_chunk_flag) |flag| flag.store(true, .release);
+            return;
+        }
         if (ev != .retry_notice) return;
         const r = ev.retry_notice;
         if (self.len == 0) {
@@ -2535,5 +2540,805 @@ test "L2 MC1b pre-send OAuth renewal abort interrupts hung token endpoint prompt
         try std.testing.expect(elapsed_ms < 500);
         try std.testing.expectEqual(@as(usize, 1), token_srv.requestCount());
         try std.testing.expectEqual(@as(usize, 0), api_srv.requestCount());
+    }
+}
+
+const TlsFaultMode = enum {
+    eof_zero,
+    rst,
+    truncated_handshake,
+    tls_alert,
+    plaintext_http,
+    short_banner,
+};
+
+const TlsFaultProxy = struct {
+    const pnet = @import("platform").net;
+    const RelayPair = struct {
+        client: pnet.Socket,
+        upstream: pnet.Socket,
+        c2u: std.Thread,
+        u2c: std.Thread,
+    };
+
+    listener: pnet.Listener,
+    mode: TlsFaultMode,
+    fail_first_n: u32,
+    forward_port: u16,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    accepted_count: std.atomic.Value(u32) = .init(0),
+    rst_sent_count: std.atomic.Value(u32) = .init(0),
+    banner_read_flag: ?*std.atomic.Value(bool) = null,
+    accept_thread: std.Thread = undefined,
+    relays: [16]RelayPair = undefined,
+    relays_len: usize = 0,
+
+    fn start(allocator: std.mem.Allocator, mode: TlsFaultMode, fail_first_n: u32, forward_port: u16) !*TlsFaultProxy {
+        const listener = try pnet.listenLoopback(0, 32);
+        errdefer pnet.closeSocket(listener.sock);
+        const self = try allocator.create(TlsFaultProxy);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .listener = listener,
+            .mode = mode,
+            .fail_first_n = fail_first_n,
+            .forward_port = forward_port,
+        };
+        self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+        return self;
+    }
+
+    fn stop(self: *TlsFaultProxy, allocator: std.mem.Allocator) void {
+        self.stop_flag.store(true, .release);
+        pnet.shutdownSocket(self.listener.sock);
+        self.accept_thread.join();
+        pnet.closeSocket(self.listener.sock);
+        for (self.relays[0..self.relays_len]) |*pair| {
+            pnet.shutdownSocket(pair.client);
+            pnet.shutdownSocket(pair.upstream);
+            pair.c2u.join();
+            pair.u2c.join();
+            pnet.closeSocket(pair.client);
+            pnet.closeSocket(pair.upstream);
+        }
+        allocator.destroy(self);
+    }
+
+    fn accepted(self: *const TlsFaultProxy) u32 {
+        return self.accepted_count.load(.acquire);
+    }
+
+    fn sendAll(sock: pnet.Socket, bytes: []const u8) void {
+        var sent: usize = 0;
+        while (sent < bytes.len) {
+            const w = pnet.send(sock, bytes[sent..]);
+            if (w <= 0) return;
+            sent += @intCast(w);
+        }
+    }
+
+    fn resetSocket(sock: pnet.Socket) bool {
+        var ok = false;
+        if (comptime @import("builtin").os.tag != .windows) {
+            const linger: std.c.linger = .{ .onoff = 1, .linger = 0 };
+            ok = std.c.setsockopt(sock, std.c.SOL.SOCKET, std.c.SO.LINGER, &linger, @sizeOf(std.c.linger)) == 0;
+        }
+        pnet.closeSocket(sock);
+        return ok;
+    }
+
+    fn acceptLoop(self: *TlsFaultProxy) void {
+        while (!self.stop_flag.load(.acquire)) {
+            if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+            if (self.stop_flag.load(.acquire)) break;
+            const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+            const index = self.accepted_count.fetchAdd(1, .acq_rel);
+            if (index < self.fail_first_n or self.forward_port == 0) {
+                var hello_buf: [4096]u8 = undefined;
+                if (pnet.pollReadable(conn, 2_000)) {
+                    _ = pnet.recv(conn, &hello_buf);
+                }
+                switch (self.mode) {
+                    .eof_zero => pnet.closeSocket(conn),
+                    .rst => {
+                        if (resetSocket(conn)) _ = self.rst_sent_count.fetchAdd(1, .acq_rel);
+                    },
+                    .truncated_handshake => {
+                        const partial = [_]u8{ 0x16, 0x03, 0x03, 0x00, 0x20, 0x02, 0x00, 0x00, 0x1c };
+                        sendAll(conn, &partial);
+                        pnet.closeSocket(conn);
+                    },
+                    .tls_alert => {
+                        const alert = [_]u8{ 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 };
+                        sendAll(conn, &alert);
+                        pnet.closeSocket(conn);
+                    },
+                    .plaintext_http => {
+                        sendAll(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+                        pnet.closeSocket(conn);
+                    },
+                    .short_banner => {
+                        if (self.banner_read_flag) |flag| flag.store(false, .release);
+                        sendAll(conn, "ERR\n");
+                        if (self.banner_read_flag) |flag| {
+                            var waited_ms: u32 = 0;
+                            while (!flag.load(.acquire) and !self.stop_flag.load(.acquire) and waited_ms < 2_000) : (waited_ms += 1) {
+                                @import("platform").sync.sleepMs(1);
+                            }
+                        }
+                        if (resetSocket(conn)) _ = self.rst_sent_count.fetchAdd(1, .acq_rel);
+                    },
+                }
+                continue;
+            }
+            const upstream = pnet.connectLoopback(self.forward_port) catch {
+                pnet.closeSocket(conn);
+                continue;
+            };
+            if (self.relays_len >= self.relays.len) {
+                pnet.closeSocket(upstream);
+                pnet.closeSocket(conn);
+                continue;
+            }
+            const c2u = std.Thread.spawn(.{}, relayLoop, .{ conn, upstream }) catch {
+                pnet.closeSocket(upstream);
+                pnet.closeSocket(conn);
+                continue;
+            };
+            const u2c = std.Thread.spawn(.{}, relayLoop, .{ upstream, conn }) catch {
+                pnet.shutdownSocket(conn);
+                pnet.shutdownSocket(upstream);
+                c2u.join();
+                pnet.closeSocket(upstream);
+                pnet.closeSocket(conn);
+                continue;
+            };
+            self.relays[self.relays_len] = .{
+                .client = conn,
+                .upstream = upstream,
+                .c2u = c2u,
+                .u2c = u2c,
+            };
+            self.relays_len += 1;
+        }
+    }
+
+    fn relayLoop(src: pnet.Socket, dst: pnet.Socket) void {
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = pnet.recv(src, &buf);
+            if (n <= 0) break;
+            sendAll(dst, buf[0..@intCast(n)]);
+        }
+        pnet.shutdownSocket(dst);
+    }
+};
+
+const RstSpyIo = struct {
+    base: std.Io,
+    saw_read: std.atomic.Value(bool) = .init(false),
+    rst_seen: std.atomic.Value(u32) = .init(0),
+
+    fn io(self: *RstSpyIo) std.Io {
+        return .{ .userdata = @ptrCast(self), .vtable = &vtable };
+    }
+
+    fn fromUserdata(userdata: ?*anyopaque) *RstSpyIo {
+        return @ptrCast(@alignCast(userdata orelse unreachable));
+    }
+
+    fn paramType(comptime params: []const std.builtin.Type.Fn.Param, comptime idx: usize) type {
+        return params[idx].type orelse @compileError("missing param");
+    }
+
+    fn forward(comptime field_name: []const u8) @FieldType(std.Io.VTable, field_name) {
+        const Ptr = @FieldType(std.Io.VTable, field_name);
+        const Fn = @typeInfo(Ptr).pointer.child;
+        const info = @typeInfo(Fn).@"fn";
+        const Ret = info.return_type orelse @compileError("missing return type");
+        const P = info.params;
+        return switch (P.len) {
+            1 => &struct {
+                fn call(userdata: ?*anyopaque) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata);
+                }
+            }.call,
+            2 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1);
+                }
+            }.call,
+            3 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2);
+                }
+            }.call,
+            4 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3);
+                }
+            }.call,
+            5 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3), a4: paramType(P, 4)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3, a4);
+                }
+            }.call,
+            6 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3), a4: paramType(P, 4), a5: paramType(P, 5)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3, a4, a5);
+                }
+            }.call,
+            7 => &struct {
+                fn call(userdata: ?*anyopaque, a1: paramType(P, 1), a2: paramType(P, 2), a3: paramType(P, 3), a4: paramType(P, 4), a5: paramType(P, 5), a6: paramType(P, 6)) Ret {
+                    const ctx = fromUserdata(userdata);
+                    return @field(ctx.base.vtable, field_name)(ctx.base.userdata, a1, a2, a3, a4, a5, a6);
+                }
+            }.call,
+            else => @compileError("unsupported Io.VTable arity"),
+        };
+    }
+
+    fn spyNetRead(
+        userdata: ?*anyopaque,
+        src: std.Io.net.Socket.Handle,
+        data: [][]u8,
+    ) std.Io.net.Stream.Reader.Error!usize {
+        const self = fromUserdata(userdata);
+        const n = self.base.vtable.netRead(self.base.userdata, src, data) catch |err| {
+            if (err == error.ConnectionResetByPeer) {
+                _ = self.rst_seen.fetchAdd(1, .acq_rel);
+            }
+            return err;
+        };
+        if (n > 0) {
+            self.saw_read.store(true, .release);
+        }
+        return n;
+    }
+
+    const vtable: std.Io.VTable = init_vtable: {
+        var table: std.Io.VTable = undefined;
+        for (@typeInfo(std.Io.VTable).@"struct".fields) |field| {
+            if (std.mem.eql(u8, field.name, "netRead")) {
+                @field(table, field.name) = spyNetRead;
+            } else {
+                @field(table, field.name) = forward(field.name);
+            }
+        }
+        break :init_vtable table;
+    };
+};
+
+const MidBodyResetServer = struct {
+    const pnet = @import("platform").net;
+
+    listener: pnet.Listener,
+    cut_trigger: *std.atomic.Value(bool),
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    request_count: std.atomic.Value(u32) = .init(0),
+    resets_sent: std.atomic.Value(u32) = .init(0),
+    saw_text_before_reset: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    fn start(allocator: std.mem.Allocator, cut_trigger: *std.atomic.Value(bool)) !*MidBodyResetServer {
+        const listener = try pnet.listenLoopback(0, 16);
+        errdefer pnet.closeSocket(listener.sock);
+        const self = try allocator.create(MidBodyResetServer);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .listener = listener,
+            .cut_trigger = cut_trigger,
+        };
+        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+        return self;
+    }
+
+    fn stop(self: *MidBodyResetServer, allocator: std.mem.Allocator) void {
+        self.stop_flag.store(true, .release);
+        pnet.shutdownSocket(self.listener.sock);
+        self.thread.join();
+        pnet.closeSocket(self.listener.sock);
+        allocator.destroy(self);
+    }
+
+    fn writeChunk(sock: pnet.Socket, payload: []const u8) void {
+        var len_buf: [32]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&len_buf, "{x}\r\n", .{payload.len}) catch return;
+        TlsFaultProxy.sendAll(sock, prefix);
+        TlsFaultProxy.sendAll(sock, payload);
+        TlsFaultProxy.sendAll(sock, "\r\n");
+    }
+
+    fn drainRequest(conn: pnet.Socket) void {
+        var buf: [16 * 1024]u8 = undefined;
+        var total: usize = 0;
+        var head_end: ?usize = null;
+        while (total < buf.len) {
+            if (!pnet.pollReadable(conn, 2_000)) break;
+            const n = pnet.recv(conn, buf[total..]);
+            if (n <= 0) break;
+            total += @intCast(n);
+            if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |idx| {
+                head_end = idx + 4;
+                break;
+            }
+        }
+        const he = head_end orelse return;
+        var content_length: usize = 0;
+        var lines = std.mem.splitSequence(u8, buf[0..he], "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "content-length")) continue;
+            content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+            break;
+        }
+        var unread = content_length -| (total - he);
+        var discard: [4096]u8 = undefined;
+        while (unread > 0) {
+            if (!pnet.pollReadable(conn, 2_000)) break;
+            const n = pnet.recv(conn, discard[0..@min(unread, discard.len)]);
+            if (n <= 0) break;
+            unread -= @intCast(n);
+        }
+    }
+
+    fn serveLoop(self: *MidBodyResetServer) void {
+        const header =
+            "HTTP/1.1 200 OK\r\n" ++
+            "content-type: text/event-stream\r\n" ++
+            "cache-control: no-cache\r\n" ++
+            "transfer-encoding: chunked\r\n" ++
+            "connection: close\r\n\r\n";
+        while (!self.stop_flag.load(.acquire)) {
+            if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+            if (self.stop_flag.load(.acquire)) break;
+            const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+            drainRequest(conn);
+            const idx = self.request_count.fetchAdd(1, .acq_rel);
+            TlsFaultProxy.sendAll(conn, header);
+            if (idx == 0) {
+                writeChunk(conn, ANTHROPIC_START ++ ANTHROPIC_TEXT_A);
+                var waited_ms: u32 = 0;
+                while (!self.cut_trigger.load(.acquire) and !self.stop_flag.load(.acquire) and waited_ms < 5_000) : (waited_ms += 1) {
+                    @import("platform").sync.sleepMs(1);
+                }
+                if (self.cut_trigger.load(.acquire)) {
+                    self.saw_text_before_reset.store(true, .release);
+                }
+                if (TlsFaultProxy.resetSocket(conn)) {
+                    _ = self.resets_sent.fetchAdd(1, .acq_rel);
+                }
+            } else {
+                writeChunk(conn, quietBody(.anthropic));
+                TlsFaultProxy.sendAll(conn, "0\r\n\r\n");
+                pnet.closeSocket(conn);
+            }
+        }
+    }
+};
+
+const MultiAddrLoopbackLookup = struct {
+    var closed_port: std.atomic.Value(u16) = .init(0);
+
+    fn install() !void {
+        const pnet = @import("platform").net;
+        const probe = try pnet.listenLoopback(0, 1);
+        const port = probe.port;
+        pnet.closeSocket(probe.sock);
+        closed_port.store(port, .release);
+        @import("platform").name_lookup.replaceSystemLookupForTest(resolve);
+    }
+
+    fn remove() void {
+        @import("platform").name_lookup.replaceSystemLookupForTest(null);
+    }
+
+    fn resolve(
+        _: std.Io.net.HostName,
+        io: std.Io,
+        answers: *@import("platform").name_lookup.Answers,
+        options: std.Io.net.HostName.LookupOptions,
+    ) std.Io.net.HostName.LookupError!void {
+        defer answers.close(io);
+        const dead = closed_port.load(.acquire);
+        if (dead != 0) {
+            answers.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = dead } } }) catch return;
+        }
+        answers.putOne(io, .{ .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = options.port } } }) catch return;
+    }
+};
+
+test "L2 MC1c: TLS handshake 0-byte EOF, RST, and 0x16 truncation over multi-address hostname enter 10-minute budget and recover" {
+    const a = std.testing.allocator;
+    var env_guard = try MaxRetriesEnv.clear();
+    defer env_guard.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    try MultiAddrLoopbackLookup.install();
+    defer {
+        MultiAddrLoopbackLookup.remove();
+        waitLookupDrain(io) catch {};
+    }
+
+    inline for ([_]TlsFaultMode{ .eof_zero, .rst, .truncated_handshake }) |mode| {
+        var srv = try harness.MockServer.startCassette(&.{quietBody(.anthropic)}, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        var proxy = try TlsFaultProxy.start(a, mode, 4, front.port);
+        defer proxy.stop(a);
+
+        var url_buf: [96]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/v1/messages", .{proxy.listener.port});
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        try front.trust(&client.http_client);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try waitLookupDrain(io);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 5), proxy.accepted());
+        try std.testing.expectEqual(@as(usize, 4), notices.len);
+        try std.testing.expectEqual(cc.client_mod.CONNECT_RETRY_MAX_ATTEMPTS, notices.maxes[0]);
+    }
+
+    {
+        var srv = try harness.MockServer.startCassette(&.{quietBody(.anthropic)}, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        var proxy = try TlsFaultProxy.start(a, .eof_zero, 4, front.port);
+        defer proxy.stop(a);
+
+        var url_buf: [96]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/v1/messages", .{proxy.listener.port});
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        try front.trust(&client.http_client);
+        client.stream_idle_timeout_ms = 0;
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try waitLookupDrain(io);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 5), proxy.accepted());
+        try std.testing.expectEqual(@as(usize, 4), notices.len);
+        try std.testing.expectEqual(cc.client_mod.CONNECT_RETRY_MAX_ATTEMPTS, notices.maxes[0]);
+    }
+
+    inline for (std.enums.values(AllWires)) |wire| {
+        const body: []const u8 = switch (wire) {
+            .anthropic => quietBody(.anthropic),
+            .openai_chat => quietBody(.openai_chat),
+            .gemini => quietBody(.gemini),
+            .bedrock => &BEDROCK_OK,
+        };
+        var srv = try harness.MockServer.start(body, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        var proxy = try TlsFaultProxy.start(a, .eof_zero, 4, front.port);
+        defer proxy.stop(a);
+
+        var url_buf: [96]u8 = undefined;
+        const url = switch (wire) {
+            .anthropic, .openai_chat => try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/v1/messages", .{proxy.listener.port}),
+            .gemini, .bedrock => try std.fmt.bufPrint(&url_buf, "https://localhost:{d}", .{proxy.listener.port}),
+        };
+        var notices = RetryNoticeLog{};
+        const res = switch (wire) {
+            .anthropic => blk: {
+                const init_val = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+                var client = init_val;
+                defer client.deinit();
+                try front.trust(&client.http_client);
+                client.connect_retry_budget_ms = 30_000;
+                client.retry_base_ms = 1;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+            .openai_chat => blk: {
+                const init_val = cc.api_openai.OpenAIClient.init(a, io, "k", "model", url);
+                var client = init_val;
+                defer client.deinit();
+                try front.trust(&client.http_client);
+                client.connect_retry_budget_ms = 30_000;
+                client.retry_base_ms = 1;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+            .gemini => blk: {
+                const init_val = cc.api_gemini.GeminiClient.init(a, io, "k", "gemini-2.5-flash", url);
+                var client = init_val;
+                defer client.deinit();
+                try front.trust(&client.http_client);
+                client.connect_retry_budget_ms = 30_000;
+                client.retry_base_ms = 1;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+            .bedrock => blk: {
+                const init_val = cc.api_bedrock.BedrockClient.init(a, io, "k", "anthropic.claude-3", url);
+                var client = init_val;
+                defer client.deinit();
+                try front.trust(&client.http_client);
+                client.connect_retry_budget_ms = 30_000;
+                client.retry_base_ms = 1;
+                break :blk try runBadNetTurn(a, client.provider(), &notices, null, .{});
+            },
+        };
+        try waitLookupDrain(io);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+        try std.testing.expectEqual(@as(u32, 5), proxy.accepted());
+        try std.testing.expectEqual(@as(usize, 4), notices.len);
+        try std.testing.expectEqual(cc.client_mod.CONNECT_RETRY_MAX_ATTEMPTS, notices.maxes[0]);
+    }
+}
+
+test "L2 MC1c: untrusted certificate, hostname mismatch, and TLS Alert 0x15 stay capped at 3 attempts" {
+    const a = std.testing.allocator;
+    var env_guard = try MaxRetriesEnv.clear();
+    defer env_guard.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    {
+        var srv = try harness.MockServer.startCassette(&.{quietBody(.anthropic)}, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        const url = try front.urlOwned(a);
+        defer a.free(url);
+
+        clearLastError();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.http_client.now = std.Io.Clock.real.now(io);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 0), srv.requestCount());
+        try std.testing.expectEqual(@as(usize, 2), notices.len);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
+        var err_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = cc.api_last_error.take(&err_buf) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.indexOf(u8, summary, "TlsInitializationFailed") != null);
+    }
+
+    {
+        try MultiAddrLoopbackLookup.install();
+        defer {
+            MultiAddrLoopbackLookup.remove();
+            waitLookupDrain(io) catch {};
+        }
+        var srv = try harness.MockServer.startCassette(&.{quietBody(.anthropic)}, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        var url_buf: [96]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://wrong-host.invalid:{d}/v1/messages", .{front.port});
+
+        clearLastError();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        try front.trust(&client.http_client);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try waitLookupDrain(io);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 0), srv.requestCount());
+        try std.testing.expectEqual(@as(usize, 2), notices.len);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
+        var err_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = cc.api_last_error.take(&err_buf) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.indexOf(u8, summary, "TlsInitializationFailed") != null);
+    }
+
+    {
+        var proxy = try TlsFaultProxy.start(a, .tls_alert, 16, 0);
+        defer proxy.stop(a);
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{proxy.listener.port});
+
+        clearLastError();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.http_client.now = std.Io.Clock.real.now(io);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(u32, 3), proxy.accepted());
+        try std.testing.expectEqual(@as(usize, 2), notices.len);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
+        var err_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = cc.api_last_error.take(&err_buf) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.indexOf(u8, summary, "TlsInitializationFailed") != null);
+    }
+}
+
+test "L2 MC1c: plaintext HTTP port and short non-TLS banner stay capped at 3 attempts" {
+    const a = std.testing.allocator;
+    var env_guard = try MaxRetriesEnv.clear();
+    defer env_guard.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    inline for ([_]TlsFaultMode{ .plaintext_http, .short_banner }) |mode| {
+        var spy = RstSpyIo{ .base = io };
+        var proxy = try TlsFaultProxy.start(a, mode, 16, 0);
+        defer proxy.stop(a);
+        if (mode == .short_banner) {
+            proxy.banner_read_flag = &spy.saw_read;
+        }
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{proxy.listener.port});
+
+        clearLastError();
+        var client = cc.client_mod.Client.initWithBaseUrl(a, if (mode == .short_banner) spy.io() else io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.http_client.now = std.Io.Clock.real.now(io);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(u32, 3), proxy.accepted());
+        try std.testing.expectEqual(@as(usize, 2), notices.len);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
+        if (mode == .short_banner and comptime @import("builtin").os.tag != .windows) {
+            try std.testing.expectEqual(@as(u32, 3), proxy.rst_sent_count.load(.acquire));
+            try std.testing.expectEqual(@as(u32, 3), spy.rst_seen.load(.acquire));
+        }
+        var err_buf: [cc.api_last_error.SUMMARY_BUF_LEN]u8 = undefined;
+        const summary = cc.api_last_error.take(&err_buf) orelse return error.TestExpectedLastError;
+        try std.testing.expect(std.mem.indexOf(u8, summary, "TlsInitializationFailed") != null);
+    }
+}
+
+test "L2 MC1c: post-handshake HTTPS body streaming and mid-stream disconnects remain unaffected" {
+    const a = std.testing.allocator;
+    var env_guard = try MaxRetriesEnv.clear();
+    defer env_guard.restore();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    {
+        const truncated_sse = ANTHROPIC_START ++ ANTHROPIC_TEXT_A;
+        const bodies = [_][]const u8{ quietBody(.anthropic), truncated_sse, quietBody(.anthropic) };
+        var srv = try harness.MockServer.startCassette(&bodies, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        const url = try front.urlOwned(a);
+        defer a.free(url);
+
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        try front.trust(&client.http_client);
+
+        var notices1 = RetryNoticeLog{};
+        const ok_res = try runBadNetTurn(a, client.provider(), &notices1, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, ok_res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 0), notices1.len);
+        try std.testing.expectEqual(@as(usize, 1), srv.requestCount());
+
+        var notices2 = RetryNoticeLog{};
+        const cut_res = try runBadNetTurn(a, client.provider(), &notices2, null, .{
+            .max_stream_turn_retries = 2,
+        });
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, cut_res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+        try std.testing.expectEqual(@as(usize, 1), notices2.len);
+        try std.testing.expectEqual(@as(u32, 4), notices2.maxes[0]);
+        try std.testing.expectEqual(@as(u64, 1_000), notices2.delays[0]);
+    }
+
+    {
+        var saw_text_chunk = std.atomic.Value(bool).init(false);
+        var mid_srv = try MidBodyResetServer.start(a, &saw_text_chunk);
+        defer mid_srv.stop(a);
+        const front = try harness.TlsFront.start(mid_srv.listener.port, .{});
+        defer front.stop();
+        const url = try front.urlOwned(a);
+        defer a.free(url);
+
+        var spy = RstSpyIo{ .base = io };
+        var client = cc.client_mod.Client.initWithBaseUrl(a, spy.io(), "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        try front.trust(&client.http_client);
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{ .on_text_chunk_flag = &saw_text_chunk };
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{
+            .max_stream_turn_retries = 2,
+        });
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+        try std.testing.expect(mid_srv.saw_text_before_reset.load(.acquire));
+        try std.testing.expect(saw_text_chunk.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 2), mid_srv.request_count.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), notices.len);
+        try std.testing.expectEqual(@as(u32, 4), notices.maxes[0]);
+        try std.testing.expectEqual(@as(u64, 1_000), notices.delays[0]);
+        if (comptime @import("builtin").os.tag != .windows) {
+            try std.testing.expectEqual(@as(u32, 1), mid_srv.resets_sent.load(.acquire));
+            try std.testing.expectEqual(@as(u32, 1), spy.rst_seen.load(.acquire));
+        }
+    }
+}
+
+test "L2 MC1c: explicit CLAUDE_CODE_MAX_RETRIES caps TLS disconnect at N without entering 10-minute budget" {
+    const a = std.testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const io = io_rt.io();
+
+    inline for (.{ .{ "2", @as(u32, 2) }, .{ "4", @as(u32, 4) } }) |case| {
+        var env_guard = try MaxRetriesEnv.set(case[0]);
+        defer env_guard.restore();
+        var proxy = try TlsFaultProxy.start(a, .eof_zero, 16, 0);
+        defer proxy.stop(a);
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{proxy.listener.port});
+
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.http_client.now = std.Io.Clock.real.now(io);
+        client.connect_retry_budget_ms = 30_000;
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(case[1], proxy.accepted());
+        try std.testing.expectEqual(@as(usize, case[1] - 1), notices.len);
+        try std.testing.expectEqual(case[1], notices.maxes[0]);
+    }
+
+    {
+        var env_guard = try MaxRetriesEnv.set("5");
+        defer env_guard.restore();
+        var srv = try harness.MockServer.startCassette(&.{quietBody(.anthropic)}, 0);
+        defer srv.stop();
+        const front = try harness.TlsFront.start(srv.port, .{});
+        defer front.stop();
+        const url = try front.urlOwned(a);
+        defer a.free(url);
+
+        var client = cc.client_mod.Client.initWithBaseUrl(a, io, "k", "claude-3-5-haiku-20241022", url);
+        defer client.deinit();
+        client.http_client.now = std.Io.Clock.real.now(io);
+        client.retry_base_ms = 1;
+
+        var notices = RetryNoticeLog{};
+        const res = try runBadNetTurn(a, client.provider(), &notices, null, .{});
+        try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, res.stop_reason);
+        try std.testing.expectEqual(@as(usize, 2), notices.len);
+        try std.testing.expectEqual(cc.client_mod.TLS_SETUP_MAX_ATTEMPTS, notices.maxes[0]);
     }
 }

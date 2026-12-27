@@ -935,6 +935,7 @@ pub const Client = struct {
     pub const AbortableRefreshFn = token_refresh_mod.AbortableRefreshFn;
     allocator: std.mem.Allocator,
     http_client: http.Client,
+    observe_io: http_connection.ObservedIo,
     /// What every request authenticates with, read when its header is built
     /// (each attempt, retries included). A Session's clients share its
     /// replaceable cell (issue #336); the CLI's borrow fixed bytes.
@@ -1006,9 +1007,11 @@ pub const Client = struct {
         model: []const u8,
         base_url_override: ?[]const u8,
     ) Client {
+        const base_io = name_lookup.cancelable(http_connection.ObservedIo.unwrap(io));
         return .{
             .allocator = allocator,
-            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
+            .http_client = http.Client{ .allocator = allocator, .io = base_io },
+            .observe_io = http_connection.ObservedIo.init(base_io),
             .credential = .{ .fixed = api_key },
             .model = model,
             .base_url = base_url_override orelse ANTHROPIC_API_URL,
@@ -1021,6 +1024,7 @@ pub const Client = struct {
     pub fn deinit(client: *Client) void {
         client.token_refresh.deinit(client.allocator);
         client.abort_registry.deinit(client.allocator);
+        client.observe_io.bind(&client.http_client);
         client.http_client.deinit();
         client.catalog.deinit();
         client.host_capabilities.deinit();
@@ -1047,6 +1051,7 @@ pub const Client = struct {
     // Client.provider() 产出一个 Provider,其 fn-ptr 转调本 Client 的现有方法,行为零变化。
     // agent_loop 后续(P1)改收 AnthropicProvider 而非 *Client,解耦到接口。
     pub fn provider(client: *Client) AnthropicProvider {
+        client.observe_io.bind(&client.http_client);
         return .{
             .ctx = @ptrCast(client),
             .host_capabilities = &client.host_capabilities,
@@ -1253,6 +1258,7 @@ pub const Client = struct {
     /// GET <base>/v1/models with this client's route and credential: the body,
     /// owned by `client.allocator`.
     pub fn fetchModelsList(client: *Client) ![]u8 {
+        client.observe_io.bind(&client.http_client);
         var status: u16 = 0;
         defer if (status != 0) {
             client.last_http_status = status;
@@ -1565,6 +1571,7 @@ pub const Client = struct {
         // process-wide connection_gate(MAX_CONNECTING_REQUESTS) 限制，不重新引入陈旧池连接。
         // std 只在收到响应头后才执行 keep_alive=false:receiveHead 失败它自己关连接,
         // 发送失败的连接靠 http_connection 丢弃。
+        client.observe_io.bind(&client.http_client);
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
         const transport = manager orelse &client.http_client;
@@ -1857,7 +1864,7 @@ fn getModelsPage(
     const manager = try http_connection.managerClient(http_client, uri, header.value);
     defer http_connection.releaseManagerClient(manager);
     const transport = manager orelse http_client;
-    var req = transport.request(.GET, uri, .{
+    var req = http_connection.callTransportRequest(transport, .GET, uri, .{
         .keep_alive = false, // 同 POST:不复用陈旧连接
         .redirect_behavior = no_redirects, // 同 POST:key 不随重定向去别的主机
         .extra_headers = &.{
@@ -2888,4 +2895,70 @@ test "isConnectNotSentError classifies phase-1 DNS and route failures without pu
     try std.testing.expectEqual(@as(u64, 0), effectiveConnectTimeoutMs(0, DEFAULT_CONNECT_TIMEOUT_MS));
     try std.testing.expectEqual(DEFAULT_CONNECT_TIMEOUT_MS, effectiveConnectTimeoutMs(DEFAULT_STREAM_IDLE_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS));
     try std.testing.expectEqual(@as(u64, 80), effectiveConnectTimeoutMs(1_000, 80));
+}
+
+test "Client: post-bind value move with poisoned old stack safely rebinds ObservedIo and preserves TLS disconnect observation" {
+    const pnet = @import("platform").net;
+    const EofServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                var buf: [512]u8 = undefined;
+                if (pnet.pollReadable(conn, 2_000)) {
+                    _ = pnet.recv(conn, &buf);
+                }
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+
+    const listener = try pnet.listenLoopback(0, 8);
+    var srv = EofServer{ .listener = listener };
+    srv.thread = try std.Thread.spawn(.{}, EofServer.run, .{&srv});
+    defer {
+        srv.stop_flag.store(true, .release);
+        pnet.shutdownSocket(srv.listener.sock);
+        srv.thread.join();
+        pnet.closeSocket(srv.listener.sock);
+    }
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/v1/messages", .{srv.listener.port});
+
+    var old_client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+    _ = old_client.provider();
+    try std.testing.expect(old_client.observe_io.bound.load(.acquire));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&old_client.observe_io)), old_client.http_client.io.userdata);
+
+    var moved_client = old_client;
+    @memset(@as([*]volatile u8, @ptrCast(&old_client))[0..@sizeOf(Client)], 0xaa);
+    moved_client.http_client.now = std.Io.Clock.real.now(io_rt.io());
+    try std.testing.expectError(
+        error.ConnectionResetByPeer,
+        moved_client.doRequest("{}", false, null, null, 1024),
+    );
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_client.observe_io)), moved_client.http_client.io.userdata);
+
+    var moved_again = moved_client;
+    @memset(@as([*]volatile u8, @ptrCast(&moved_client))[0..@sizeOf(Client)], 0xaa);
+    defer moved_again.deinit();
+
+    _ = moved_again.provider();
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_again.observe_io)), moved_again.http_client.io.userdata);
+    try std.testing.expectError(
+        error.ConnectionResetByPeer,
+        moved_again.doRequest("{}", false, null, null, 1024),
+    );
+    try std.testing.expectEqual(@as(u32, 2), srv.accepted.load(.acquire));
 }
