@@ -1399,10 +1399,14 @@ pub fn checkProviders(allocator: std.mem.Allocator) u8 {
             defer allocator.free(text);
             // Reported individually rather than swallowed: the whole point of a
             // dry run is to say which definition is wrong.
-            host.adoptCustomProviders(text) catch |err| {
+            host.adoptCustomProvidersLenient(text) catch |err| {
                 std.debug.print("custom_providers: INVALID ({s})\n", .{@errorName(err)});
                 status = 2;
             };
+            for (host.skippedCustomProviders()) |skipped| {
+                std.debug.print("custom_providers.{s}: INVALID ({s})\n", .{ skipped.name, @errorName(skipped.err) });
+                status = 2;
+            }
             host.ingestConfiguredCatalogs(text) catch |err| {
                 std.debug.print("provider_catalogs: NOT INGESTED ({s})\n", .{@errorName(err)});
                 status = 2;
