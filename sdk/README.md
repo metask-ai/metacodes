@@ -207,11 +207,10 @@ its stop reason) and no tool call had started (#461);
 `RunOptionsV1.stream_retry_budget` (Revision 29, 0 to
 `MAX_STREAM_RETRY_BUDGET_V1` = 8, default 0) lets a Run send such a request
 again more times, after a started tool call too. A server's error and a local
-decode failure are never re-sent. Each re-issue of an attempt that showed
-output tells the Host what to take back: the attempt's segment closes
-`discarded`, `thinking_discarded` names the thinking it showed (by that
-segment's `index`), and `retry_notice` announces the next attempt, which
-follows a short backoff that an abort ends.
+decode failure are never re-sent. Each re-issue closes the attempt's segment
+`discarded`, emits `thinking_discarded` when thinking was shown (by that
+segment's `index`), and emits `retry_notice` before waiting a cancellable
+1000 ms then 3000 ms backoff.
 `skill->resolve_catalog` merges the default `.agents/skills` sources with up to
 64 Host-registered sources. Their source priorities (`SkillSourceV1.priority`,
 `SkillCatalogQueryV1.default_user_source_priority` and

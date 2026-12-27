@@ -544,7 +544,7 @@ print(json.dumps(requests))
         )
         # One failed stream of at most three: the first attempt, the request's
         # own re-issue (#461) and the budget's one, after the short backoff.
-        self.assertEqual(payloads["retry_notice"], [{"attempt": 1, "max": 3, "delay_ms": 500}])
+        self.assertEqual(payloads["retry_notice"], [{"attempt": 1, "max": 3, "delay_ms": 1000}])
         self.assertEqual(
             [segment["disposition"] for segment in result.segments], ["discarded", "final"]
         )
@@ -576,7 +576,7 @@ print(json.dumps(requests))
         self.assertEqual(
             payloads["thinking_discarded"], [{"index": 0, "turn": 1, "group": 0, "bytes": 17}]
         )
-        self.assertEqual(payloads["retry_notice"], [{"attempt": 1, "max": 2, "delay_ms": 500}])
+        self.assertEqual(payloads["retry_notice"], [{"attempt": 1, "max": 2, "delay_ms": 1000}])
         self.assertEqual(result.model_error.attempts, 2)
 
     def test_python_tool_result_reaches_the_model(self) -> None:

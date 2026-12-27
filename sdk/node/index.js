@@ -815,9 +815,9 @@ class Session {
    * Run one prompt to completion. Every request is sent once more by itself
    * when its stream breaks off without an answer before any tool call started;
    * `streamRetryBudget` (0 to 8, default 0) is how many more times the Run may
-   * send a request again after that. Each retry of an attempt that showed
-   * output ends its segment `discarded`, takes back its thinking with a
-   * `thinking_discarded` event and is announced by `retry_notice`.
+   * send a request again after that. Each retry ends its segment `discarded`,
+   * takes back any thinking with a `thinking_discarded` event, and emits
+   * `retry_notice` before waiting a cancellable 1000 ms then 3000 ms backoff.
    * @returns {Promise<{runId: bigint, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {

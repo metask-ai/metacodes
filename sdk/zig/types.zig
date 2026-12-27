@@ -1257,10 +1257,10 @@ pub const RunOptionsV1 = extern struct {
     /// stream that ended before its stop report, a dropped connection) after
     /// it showed output, 0..MAX_STREAM_RETRY_BUDGET_V1, beyond the one
     /// re-issue every request has of its own while it started no tool call
-    /// (#461). Each re-issue of an attempt that showed output closes its
-    /// segment `discarded`, withdraws its thinking with `thinking_discarded`
-    /// and is announced by `retry_notice`. Zero grants nothing beyond that
-    /// one.
+    /// (#461). Each re-issue closes its segment `discarded`, withdraws any
+    /// thinking with `thinking_discarded`, and emits `retry_notice` before a
+    /// cancellable 1000 ms then 3000 ms backoff. Zero grants nothing beyond
+    /// that one.
     stream_retry_budget: u32,
     reserved0: u32,
 };

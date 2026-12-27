@@ -1161,7 +1161,7 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
 - **流存活性靠客户端自己保证**(2026-09-10 起):对端"连接活着、字节不来"时,std.http 的读没有
   超时,abort 标志只在事件之间被检查,卡在 `readv` 里的线程谁也叫不醒——一次真实故障让 TaskBatch
   的 join 和整个 TUI 冻了 40 分钟。现在每个在飞请求都登记进 `RequestAbortRegistry` 并带空闲上限:
-  监视线程超时 shutdown 连接,收头阶段归为 TransientNetwork 重试,正文阶段以 `StreamStalled` 结束
+  监视线程超时 shutdown 连接,收头阶段归为 `HeadTimeout` 重试(默认最多 3 次),正文阶段以 `StreamStalled` 结束
   本轮(`stop_reason=api_error`);TaskBatch 看门狗、TUI 的 Esc/Ctrl+C、`abortAllRunning` 现在都真的
   调 `provider.cancel`。**两个阶段、两个上限、按字节计**(2026-09-11 起):收头阶段用严上限
   (`METACODES_STREAM_IDLE_TIMEOUT_MS`,默认 120s);响应头一到就切到正文阶段上限
@@ -1206,12 +1206,13 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
   **额度之外的重发**:`max_stream_turn_retries`(headless 为 2,任何流内失败,`ApiError` 也算)与
   `Options.retractable_stream_retries`(#452,AgentCore `RunOptionsV1.stream_retry_budget`,默认 0,只限
   上面那三种失败,开始了工具调用也可以)按 Run 计、共用一个计数,在请求自己那一次用完之后才用;
-  每次重发各有自己的建连重试。重发一个已流出内容的尝试时,不论用的是哪一份额度,都先告诉宿主撤回什么:
+  每次重发各有自己的建连重试。重发任何断流尝试时,不论用的是哪一份额度、也不论是否已有可见输出,
   该段照常以 `discarded` 收口;流出过 thinking 时紧跟 `thinking_discarded`(同一段的 index/turn/group
-  与 thinking 字节数);再发 `retry_notice`(`attempt` = 本请求已断的流数,含本次;`max` = 本请求至多
-  几次尝试:首次 + 自带一次 + Run 额度余量;`delay_ms` = `Options.stream_retry_backoff_ms`,默认
-  `STREAM_RETRY_BACKOFF_MS` 500 ms),然后等这段退避再重发。退避期间 abort → Run 以 `aborted` 收口,
-  不再发请求。零可见输出的重发不发这些事件、也不等。
+  与 thinking 字节数);随后一律发 `retry_notice`(`attempt` = 本请求已断的流数,含本次;`max` = 本请求至多
+  几次尝试:首次 + 自带一次 + Run 额度余量;`delay_ms` = 默认固定 1 s、3 s 退避表,若显式覆写
+  `Options.stream_retry_backoff_ms != STREAM_RETRY_BACKOFF_MS` 则按覆写值),`run_state` 切为
+  `retrying`,并等这段退避再重发。退避期间 abort → Run 以 `aborted` 收口,不再发请求。零可见输出的
+  重发同样发 `retry_notice`、切 `retrying` 并等待相同退避(不发 `thinking_discarded`)。
   被丢弃尝试流式预取的只读工具结果在 `Prefetch.joinAll` 之后不可再取:重发的尝试即使复用同一个
   工具调用 id,也会真正执行该调用。仍然成立的边界:TaskBatch 的 join 有界于空闲上限,
   不会 detach 卡死的 worker;TUI 每个 provider 回合结束就刷 transcript,但一个回合内的内容仍只在
