@@ -1517,7 +1517,7 @@ test('a finished stream handle does not abort a later Run', { skip, timeout: TIM
   assert.equal((await earlier.result).stopReason, 'end_turn');
   const active = session.stream('active');
   await started;
-  earlier.abort();
+  assert.equal(earlier.abort(), 'STALE_RUN');
   release();
   const result = await active.result;
   assert.equal(result.stopReason, 'end_turn');
@@ -1533,7 +1533,7 @@ test('a refused stream handle does not abort the active Run', { skip, timeout: T
   await started;
   const refused = session.stream('refused');
   await assert.rejects(refused.result, /already active/);
-  refused.abort();
+  assert.equal(refused.abort(), 'STALE_RUN');
   release();
   const result = await active.result;
   assert.equal(result.stopReason, 'end_turn');
@@ -1567,7 +1567,7 @@ test('abort right after run ends the Run before any request', { skip, timeout: T
   for (let i = 0; i < 20; i += 1) {
     const events = [];
     const run = session.run(`prompt ${i}`, { onEvent: (event) => events.push(event) });
-    session.abort();
+    assert.equal(session.abort(), 'OK');
     expectNeverStarted(await run, events);
   }
   for (let i = 0; i < 20; i += 1) {
@@ -1624,13 +1624,13 @@ test('an abort refused before admission is sent again once the Run is admitted',
   session._runThreadHook = (stage) => {
     stages.push(stage);
     if (stage === 2) {
-      statuses.push(session._native.sessionAbort(session._handle, session._active.runId));
-      session.abort();
+      statuses.push(session._native.sessionAbort(session._handle, session._active.runId, metacodes.ABORT_TIMEOUT));
+      statuses.push(session.abort());
     }
   };
   const events = [];
   const result = await session.run('abort before admission', { onEvent: (event) => events.push(event) });
-  assert.deepEqual(statuses, [4]);
+  assert.deepEqual(statuses, ['STALE_RUN', 'OK']);
   assert.deepEqual(stages, [1, 2, 3]);
   assert.equal(result.stopReason, 'aborted');
   assert.equal(result.turns, 0);
@@ -1642,16 +1642,17 @@ test('repeated aborts after admission end the Run aborted without a provider req
   const provider = await withProvider(t, [['text', 'next']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   const stages = [];
+  const statuses = [];
   session._runThreadHook = (stage) => {
     stages.push(stage);
-    if (stage === 3) for (let i = 0; i < 3; i += 1) session.abort();
+    if (stage === 3) for (let i = 0; i < 3; i += 1) statuses.push(session.abort());
   };
   const events = [];
   const stream = session.stream('abort after admission');
   for await (const event of stream) events.push(event);
   const result = await stream.result;
-  stream.abort();
-  session.abort();
+  statuses.push(stream.abort(), session.abort());
+  assert.deepEqual(statuses, ['OK', 'OK', 'OK', 'TOO_LATE', 'TOO_LATE']);
   assert.deepEqual(stages, [1, 2, 3]);
   assert.equal(result.stopReason, 'aborted');
   assert.equal(result.turns, 0);
@@ -1659,6 +1660,71 @@ test('repeated aborts after admission end the Run aborted without a provider req
   assert.equal(provider.requests.length, 0);
   delete session._runThreadHook;
   assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
+});
+
+function recordAborts(session) {
+  const sent = [];
+  const native = session._native;
+  session._native = Object.create(native, {
+    sessionAbort: { value: (...args) => { const status = native.sessionAbort(...args); sent.push([args[2], status]); return status; } },
+  });
+  return sent;
+}
+
+test('abort passes its reason on and answers with the status', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'wait', {}], ['tool', 'wait', {}], ['tool', 'wait', {}], ['text', 'next']]);
+  const { ABORT_USER_REQUEST, ABORT_TIMEOUT } = metacodes;
+  assert.deepEqual([ABORT_USER_REQUEST, ABORT_TIMEOUT], [1, 2]);
+  let began = () => {};
+  const wait = metacodes.tool({ name: 'wait', handler: () => { began(); return new Promise(() => {}); } });
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const sent = recordAborts(session);
+  assert.equal(session.abort(), 'STALE_RUN');
+  for (const [given, code] of [[[], ABORT_USER_REQUEST], [[ABORT_TIMEOUT], ABORT_TIMEOUT], [[new Event('abort')], ABORT_USER_REQUEST]]) {
+    const waiting = new Promise((resolve) => { began = resolve; });
+    const stream = session.stream('wait');
+    await waiting;
+    for (const unknown of [0, 3, NaN]) assert.throws(() => stream.abort(unknown), RangeError);
+    assert.equal(stream.abort(...given), 'OK');
+    assert.deepEqual(sent.splice(0), [[code, 'OK']]);
+    assert.equal((await stream.result).stopReason, 'aborted');
+    assert.equal(stream.abort(), 'TOO_LATE');
+    assert.deepEqual(sent.splice(0), [[ABORT_USER_REQUEST, 'TOO_LATE']]);
+  }
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+});
+
+test('abort answers as the library does when no Run is active', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.stream('first');
+  await first.result;
+  assert.deepEqual([first.abort(), session.abort(), session.abort()], ['TOO_LATE', 'TOO_LATE', 'TOO_LATE']);
+  await session.run('second');
+  assert.deepEqual([first.abort(), session.abort()], ['STALE_RUN', 'TOO_LATE']);
+  const unstarted = session.run('never sent');
+  assert.equal(session.abort(), 'OK');
+  await unstarted;
+  assert.equal(session.abort(), 'STALE_RUN');
+  await assert.rejects(session.run('poisoned', { requestGate: () => { throw new Error('gate failed'); } }), /gate failed/);
+  assert.equal(session.abort(), 'INVALID_STATE');
+  const closing = session.closeAsync();
+  assert.equal(session.abort(), 'BUSY');
+  await closing;
+  assert.equal(session.abort(), 'INVALID_STATE');
+});
+
+test('an old stream handle does not lose the abort of a Run waiting for admission', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.stream('first');
+  await first.result;
+  const statuses = [];
+  session._runThreadHook = (stage) => { if (stage === 2) statuses.push(session.abort(), first.abort()); };
+  assert.equal((await session.run('second')).stopReason, 'aborted');
+  assert.equal(statuses[0], 'OK');
+  assert.notEqual(statuses[1], 'OK');
   assert.equal(provider.requests.length, 1);
 });
 
@@ -2093,14 +2159,15 @@ ${script}`], {
 
 test('stateDir and the log settings of the first Runtime hold for the process', { skip, timeout: TIMEOUT }, (t) => {
   const { home, stderr } = runtimeChild(t, `
-    const settings = { stateDir: 'state', logLevel: 'info', logFile: 'agent.log', logStderr: false };
-    new Runtime({ tools: [], ...settings }).close();
-    new Runtime({ tools: [], ...settings }).close();
+    const settings = { stateDir: 'state', logLevel: 'info', logFile: 'agent.log', logStderr: 'suppressed' };
+    new Runtime({ tools: [], settings }).close();
+    new Runtime({ tools: [], settings }).close();
     new Runtime({ tools: [] }).close();
-    for (const change of [{ stateDir: 'other' }, { logLevel: 'debug' }, { logFile: 'other.log' }, { logStderr: true }]) {
-      assert.throws(() => new Runtime({ tools: [], ...settings, ...change }), (error) => error.code === 'INVALID_ARGUMENT');
+    new Runtime({ tools: [], settings: {} }).close();
+    for (const change of [{ stateDir: 'other' }, { logLevel: 'debug' }, { logFile: 'other.log' }, { logStderr: 'allowed' }]) {
+      assert.throws(() => new Runtime({ tools: [], settings: { ...settings, ...change } }), (error) => error.code === 'INVALID_ARGUMENT');
     }
-    assert.throws(() => new Runtime({ tools: [], logStderr: true }), (error) => error.code === 'INVALID_ARGUMENT');`);
+    assert.throws(() => new Runtime({ tools: [], settings: { logStderr: 'allowed' } }), (error) => error.code === 'INVALID_ARGUMENT');`);
   assert.equal(stderr, '');
   assert.match(fs.readFileSync(path.join(home, 'agent.log'), 'utf8'), /runtime settings applied/);
   assert.ok(fs.readdirSync(path.join(home, 'state')).length > 0);
@@ -2108,10 +2175,20 @@ test('stateDir and the log settings of the first Runtime hold for the process', 
 });
 
 test('logModules overrides logLevel for one module and stderr stays the default', { skip, timeout: TIMEOUT }, (t) => {
-  const quiet = runtimeChild(t, "new Runtime({ tools: [], stateDir: 'state', logLevel: 'error' }).close();");
+  const quiet = runtimeChild(t, "new Runtime({ tools: [], settings: { stateDir: 'state', logLevel: 'error' } }).close();");
   assert.doesNotMatch(quiet.stderr, /runtime settings applied/);
-  const loud = runtimeChild(t, "new Runtime({ tools: [], stateDir: 'state', logLevel: 'error', logModules: 'agentcore:info' }).close();");
+  const loud = runtimeChild(t, "new Runtime({ tools: [], settings: { stateDir: 'state', logLevel: 'error', logModules: 'agentcore:info' } }).close();");
   assert.match(loud.stderr, /runtime settings applied/);
+});
+
+test('settings.sessionsDir and sessionsDir name the same setting', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    new Runtime({ tools: [], settings: { sessionsDir: 'sessions' } }).close();
+    new Runtime({ tools: [], sessionsDir: 'sessions' }).close();
+    new Runtime({ tools: [], sessionsDir: 'sessions', settings: { sessionsDir: 'sessions' } }).close();
+    for (const other of [{ sessionsDir: 'other' }, { settings: { sessionsDir: 'other' } }]) {
+      assert.throws(() => new Runtime({ tools: [], ...other }), (error) => error.code === 'INVALID_ARGUMENT');
+    }`);
 });
 
 test('a session restored from a checkpoint goes on with its history, id and Run numbers', { skip, timeout: TIMEOUT }, async (t) => {
@@ -2128,9 +2205,9 @@ test('a session restored from a checkpoint goes on with its history, id and Run 
   const id = session.describe().session_id;
   const checkpoint = session.exportCheckpoint();
   assert.ok(Buffer.isBuffer(checkpoint.data) && checkpoint.data.length > 0);
-  assert.equal(checkpoint.generation, 1);
+  assert.equal(checkpoint.checkpointGeneration, 1n);
   assert.match(checkpoint.digest, /^[0-9a-f]{64}$/);
-  assert.equal(session.exportCheckpoint().generation, 2);
+  assert.equal(session.exportCheckpoint().checkpointGeneration, 2n);
 
   const restore = (extra = {}) => runtime.restoreSession({
     checkpoint: checkpoint.data, baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root, ...options, ...extra,
@@ -2283,17 +2360,19 @@ test('a checkpoint that cannot be exported or restored leaves no session', { ski
 
 test('refused settings change nothing', { skip, timeout: TIMEOUT }, (t) => {
   runtimeChild(t, `
-    for (const bad of [{ stateDir: 1 }, { logFile: null }, { logModules: [] }, { logStderr: 'no' }]) {
-      assert.throws(() => new Runtime({ tools: [], ...bad }), TypeError);
+    for (const settings of [null, [], 'state', { stateDir: 1 }, { sessionsDir: 1 }, { logFile: null }, { logModules: [] }, { statedir: 'state' }]) {
+      assert.throws(() => new Runtime({ tools: [], settings }), TypeError);
     }
-    assert.throws(() => new Runtime({ tools: [], logLevel: 'loud' }), /logLevel must be one of debug, info, warn, error/);
-    for (const refused of [{ logModules: 'agentcore:info' }, { logLevel: 'info', logModules: 'agentcore' }, { stateDir: 'state', logFile: 'missing/agent.log' }]) {
-      assert.throws(() => new Runtime({ tools: [], ...refused }), (error) => error.code === 'INVALID_ARGUMENT');
+    assert.throws(() => new Runtime({ tools: [], sessionsDir: 'a', settings: { sessionsDir: 'b' } }), /sessionsDir and settings.sessionsDir differ/);
+    assert.throws(() => new Runtime({ tools: [], settings: { logLevel: 'loud' } }), /logLevel must be one of from_environment, debug, info, warn, error/);
+    assert.throws(() => new Runtime({ tools: [], settings: { logStderr: false } }), /logStderr must be one of allowed, suppressed/);
+    for (const settings of [{ logModules: 'agentcore:info' }, { logLevel: 'info', logModules: 'agentcore' }, { stateDir: 'state', logFile: 'missing/agent.log' }]) {
+      assert.throws(() => new Runtime({ tools: [], settings }), (error) => error.code === 'INVALID_ARGUMENT');
     }
-    new Runtime({ tools: [], stateDir: 'state', logLevel: 'error' }).close();`);
+    new Runtime({ tools: [], settings: { stateDir: 'state', logLevel: 'error' } }).close();`);
   const { home } = runtimeChild(t, `
     new Runtime({ tools: [] }).close();
-    assert.throws(() => new Runtime({ tools: [], stateDir: 'state' }), (error) => error.code === 'INVALID_ARGUMENT');`);
+    assert.throws(() => new Runtime({ tools: [], settings: { stateDir: 'state' } }), (error) => error.code === 'INVALID_ARGUMENT');`);
   assert.equal(fs.existsSync(path.join(home, 'state')), false);
 });
 

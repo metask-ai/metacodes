@@ -103,9 +103,11 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 | Web/daemon HTTP surface | `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
 
-Node's `new Runtime()` takes the process-wide `RuntimeSettingsV1` fields
-`stateDir`, `sessionsDir`, `logLevel`, `logModules`, `logFile` and `logStderr`;
-the first Runtime that gives any of them decides them for the process.
+Node's `new Runtime()` takes `settings` (`RuntimeConfigV1.settings`) with the
+process-wide `RuntimeSettingsV1` fields `stateDir`, `sessionsDir`, `logLevel`,
+`logModules`, `logFile` and `logStderr`; the first Runtime that gives any of
+them decides them for the process. `sessionsDir` is also taken beside
+`settings`.
 
 Node's `runtime.session()` takes `savedSessionId`
 (`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
@@ -141,10 +143,12 @@ Node's `session.run()` and `session.stream()` take text or an array of text and
 image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
 (`RunOptionsV1.context_blocks`). Their result carries `runId` and the
 `RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
-`durableUsageBytes` and `requiredCheckpointBytes`.
+`durableUsageBytes` and `requiredCheckpointBytes`. `session.abort()` and a
+stream's `abort()` take `ABORT_USER_REQUEST` or `ABORT_TIMEOUT` and return the
+status of `session->abort`.
 
 Node's `session.exportCheckpoint()` and `session.exportState()` return a
-checkpoint's bytes with its `generation` and `digest`
+checkpoint's bytes with its `checkpointGeneration` and `digest`
 (`session_control->export_checkpoint`, `export_state`), and
 `runtime.restoreSession()` opens a session from them
 (`session_control->restore`) with the restore report as

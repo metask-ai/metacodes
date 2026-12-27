@@ -1057,6 +1057,7 @@ typedef struct session_s {
     metask_agentcore_run_constraints_v1 *constraints;
     atomic_uint constraint_owners;
     int lifecycle_active;
+    atomic_uint abort_reason;
     atomic_ullong abort_run_id;
     atomic_ullong abort_sent_run_id;
     int hold_run_thread;
@@ -1226,7 +1227,7 @@ static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v
         atomic_load(&session->abort_run_id) == run->run_id &&
         atomic_exchange(&session->abort_sent_run_id, run->run_id) != run->run_id) {
         metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-        g_api->session->abort(run->session, run->run_id, METASK_AGENTCORE_ABORT_USER_REQUEST, &diagnostic);
+        g_api->session->abort(run->session, run->run_id, atomic_load(&session->abort_reason), &diagnostic);
         g_api->buffer_release(&diagnostic);
     }
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
@@ -1556,6 +1557,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     }
     session->runtime = runtime;
     atomic_init(&session->constraint_owners, 0);
+    atomic_init(&session->abort_reason, METASK_AGENTCORE_ABORT_USER_REQUEST);
     atomic_init(&session->abort_run_id, 0);
     atomic_init(&session->abort_sent_run_id, 0);
     napi_value resource_name;
@@ -1793,24 +1795,33 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
 }
 
 static napi_value session_abort(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
+    size_t argc = 3;
+    napi_value argv[3];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     session_t *session = get_session(env, argv[0]);
     if (session == NULL) return NULL;
     int64_t run_id = 0;
-    napi_get_value_int64(env, argv[1], &run_id);
-    uint32_t status = METASK_AGENTCORE_STATUS_OK;
-    if (run_id <= 0 || atomic_load(&session->abort_sent_run_id) != (unsigned long long)run_id) {
-        if (run_id > 0) atomic_store(&session->abort_run_id, (unsigned long long)run_id);
-        metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-        status = g_api->session->abort(session->handle, (uint64_t)run_id, METASK_AGENTCORE_ABORT_USER_REQUEST, &diagnostic);
-        g_api->buffer_release(&diagnostic);
-        if (run_id > 0 && (status == METASK_AGENTCORE_STATUS_OK || status == METASK_AGENTCORE_STATUS_TOO_LATE))
-            atomic_store(&session->abort_sent_run_id, (unsigned long long)run_id);
+    uint32_t reason = 0;
+    if (argc < 3 || napi_get_value_int64(env, argv[1], &run_id) != napi_ok || run_id <= 0 ||
+        napi_get_value_uint32(env, argv[2], &reason) != napi_ok) {
+        napi_throw_type_error(env, NULL, "expected (session, runId, reason)");
+        return NULL;
     }
+    bool latest = (uint64_t)run_id == session->run_id;
+    if (latest) {
+        if (atomic_load(&session->abort_run_id) != (unsigned long long)run_id) {
+            atomic_store(&session->abort_reason, reason);
+            atomic_store(&session->abort_run_id, (unsigned long long)run_id);
+        }
+        reason = atomic_load(&session->abort_reason);
+    }
+    metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+    uint32_t status = g_api->session->abort(session->handle, (uint64_t)run_id, reason, &diagnostic);
+    g_api->buffer_release(&diagnostic);
+    if (latest && (status == METASK_AGENTCORE_STATUS_OK || status == METASK_AGENTCORE_STATUS_TOO_LATE))
+        atomic_store(&session->abort_sent_run_id, (unsigned long long)run_id);
     napi_value value;
-    napi_create_uint32(env, status, &value);
+    napi_create_string_utf8(env, status_name(status), NAPI_AUTO_LENGTH, &value);
     return value;
 }
 
@@ -2129,8 +2140,8 @@ static napi_value session_export(napi_env env, napi_callback_info info, const ch
     if (napi_create_buffer_copy(env, output.len, output.ptr, NULL, &data) == napi_ok) {
         napi_create_object(env, &result);
         napi_set_named_property(env, result, "data", data);
-        napi_create_int64(env, (int64_t)exported.checkpoint_generation, &value);
-        napi_set_named_property(env, result, "generation", value);
+        napi_create_bigint_uint64(env, exported.checkpoint_generation, &value);
+        napi_set_named_property(env, result, "checkpointGeneration", value);
         napi_create_string_utf8(env, digest, NAPI_AUTO_LENGTH, &value);
         napi_set_named_property(env, result, "digest", value);
     }

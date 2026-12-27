@@ -177,7 +177,16 @@ final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run; a stream's `abort()` stops only the run
 that stream started and does nothing once that run has ended or when the
-session refused to start it. A run starts natively at the next turn of the
+session refused to start it. Both return the library's status for that run
+(`session.abort()` between runs asks about the latest one): `'OK'` when the run
+is stopping, `'TOO_LATE'` when it has ended and no run came after it,
+`'STALE_RUN'` when a later run came or the library never saw it, and
+`'INVALID_STATE'` when the session is closed or an error has made it unusable;
+`'BUSY'` and `'SESSION_HANDOFF_IN_PROGRESS'` name what else the session is doing
+between runs. Both take a reason, `metacodes.ABORT_USER_REQUEST` (the
+default) or `metacodes.ABORT_TIMEOUT`; another number throws a `RangeError`, and
+anything else, such as the event of a listener, counts as no reason. The first
+reason given for a run stays. A run starts natively at the next turn of the
 event loop, so an abort in the same synchronous code as `run()` or `stream()`
 ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
 is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
@@ -254,7 +263,7 @@ the answers given for the session. Keep it wherever your program keeps its data
 and restore it later, also in another process:
 
 ```js
-const { data, generation, digest } = session.exportState();
+const { data, checkpointGeneration, digest } = session.exportState();
 session.close();
 
 const restored = runtime.restoreSession({ checkpoint: data, workspace: '.', onUiRequest });
@@ -263,8 +272,8 @@ await restored.run('Where were we?');
 
 `exportState()` keeps every message; `exportCheckpoint()` keeps what the model
 still sees, so messages a compaction folded are left with their summary only.
-`digest` is the SHA-256 the library computed, in hex, and `generation` counts the
-session's exports. Both throw `BUSY` during a run. The bytes are opaque, and only
+`digest` is the SHA-256 the library computed, in hex, and
+`checkpointGeneration`, a `bigint`, counts the session's exports. Both throw `BUSY` during a run. The bytes are opaque, and only
 the library reads them. They hold the conversation as it is, a secret someone
 typed included, but not the session's API key.
 
@@ -279,7 +288,7 @@ is `'degraded'` when some no longer apply. Data that is not a whole checkpoint
 throws with a `CHECKPOINT_*` code.
 
 A checkpoint does not contain the large tool results the session moved to files.
-They stay in `agentcore/sessions/<session id>` under `stateDir` (else
+They stay in `agentcore/sessions/<session id>` under `settings.stateDir` (else
 `METACODES_HOME`, else `.metacodes` in `workspaceHome` or `workspace`), so keep
 that directory with the checkpoint; without it the model can no longer read
 them. A session with `persistTranscript` keeps them beside its saved
@@ -292,15 +301,18 @@ the Runtime names another place, and logs to stderr:
 
 ```js
 const runtime = new metacodes.Runtime({
-  stateDir: path.join(app.getPath('userData'), 'agent'),
-  logLevel: 'info',                // else METACODES_LOG decides
-  logModules: 'provider:debug',    // per-module levels, needs logLevel
-  logFile: path.join(app.getPath('logs'), 'agent.log'),
-  logStderr: false,
+  settings: {
+    stateDir: path.join(app.getPath('userData'), 'agent'),
+    logLevel: 'info',                // else METACODES_LOG decides
+    logModules: 'provider:debug',    // per-module levels, needs logLevel
+    logFile: path.join(app.getPath('logs'), 'agent.log'),
+    logStderr: 'suppressed',         // else 'allowed'
+  },
 });
 ```
 
-`sessionsDir` moves only the saved sessions; without it they go where
+`settings.sessionsDir`, which can also be given as `sessionsDir` beside
+`settings`, moves only the saved sessions; without it they go where
 `METACODES_SESSIONS_DIR` or `METASK_HOME` says, else under `stateDir`. These settings belong to the process: pass them
 to the first Runtime. A later Runtime may repeat them or leave them all out;
 different ones throw an `Error` with `code` `INVALID_ARGUMENT`, and so does a
