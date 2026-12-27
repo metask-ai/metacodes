@@ -932,6 +932,10 @@ fn a_right_click_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() 
 fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
     let key =
         |c, modifiers, kind| Event::Key(KeyEvent::new_with_kind(KeyCode::Char(c), modifiers, kind));
+    let settle_burst = |state: &mut UiState| {
+        state.clock += std::time::Duration::from_millis(200);
+        assert!(!send(state, Event::Tick).contains(&Effect::PasteClipboard));
+    };
 
     let mut remote_or_unix = long_conversation(false);
     remote_or_unix.right_click_pastes = false;
@@ -943,6 +947,8 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    settle_burst(&mut remote_or_unix);
+    assert_eq!(remote_or_unix.composer.text(), "");
 
     let local = || {
         let mut state = long_conversation(false);
@@ -980,6 +986,7 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    settle_burst(&mut release);
     assert_eq!(release.composer.text(), "");
 
     let mut ctrl_shift_upper = local();
@@ -994,6 +1001,7 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    settle_burst(&mut ctrl_shift_upper);
     assert_eq!(ctrl_shift_upper.composer.text(), "");
 
     let mut ctrl_shift_lower = local();
@@ -1008,6 +1016,7 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    settle_burst(&mut ctrl_shift_lower);
     assert_eq!(ctrl_shift_lower.composer.text(), "");
 
     let mut ctrl_alt = local();
@@ -1022,6 +1031,7 @@ fn ctrl_v_on_a_local_windows_console_pastes_the_clipboard_as_one_paste() {
         )
         .contains(&Effect::PasteClipboard)
     );
+    settle_burst(&mut ctrl_alt);
     #[cfg(windows)]
     assert_eq!(ctrl_alt.composer.text(), "v");
     #[cfg(not(windows))]
