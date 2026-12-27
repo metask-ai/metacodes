@@ -74,6 +74,10 @@ impl AnswerQueue {
                         format!("[Permission] {tool}: answer queue used up -> denied"),
                     ),
                 };
+                let note = match d.reason_text() {
+                    Some(reason) => format!("{note} ({reason})"),
+                    None => note,
+                };
                 Answered {
                     response: d.respond(choice),
                     note: Some(note),

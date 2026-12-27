@@ -7,7 +7,9 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, a Host that loads the AgentCore shared library from its bundle, the Python wheel
+or the Node package uses the `metacodes-fs-helper` shipped with it. Otherwise deploy the bundled
+`bin/metacodes-fs-helper` beside the library or the embedded Host, or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
@@ -103,9 +105,16 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | TinyKG executable distribution | `vendor/tinykg/manifest.json` | bundle v1 | exact target, format, source commit, and SHA-256 pinning |
 | Web/daemon HTTP surface | `metacodes serve` | pre-1.0 | endpoints, authentication and bind rules as in [Web and daemon HTTP surface](#web-and-daemon-http-surface); changes with changelog notice |
 
-Node's `new Runtime()` takes the process-wide `RuntimeSettingsV1` fields
-`stateDir`, `sessionsDir`, `logLevel`, `logModules`, `logFile` and `logStderr`;
-the first Runtime that gives any of them decides them for the process.
+Node's `new Runtime()` takes `settings` (`RuntimeConfigV1.settings`) with the
+process-wide `RuntimeSettingsV1` fields `stateDir`, `sessionsDir`, `logLevel`,
+`logModules`, `logFile` and `logStderr`; the first Runtime that gives any of
+them decides them for the process. `sessionsDir` is also taken beside
+`settings`.
+
+Node's `runtime.session()` takes `savedSessionId`
+(`SessionCreateConfigV1.saved_session_id`) to open a saved session and go on
+with it, and `runtime.readMessages()` reads one
+(`transcript->read_messages`).
 
 Python and Node accept the same permission-mode names in Session creation,
 mode updates and their public lookup helper, including canonical camelCase,
@@ -113,6 +122,10 @@ underscore and hyphenated spellings, historical aliases and `full_access`.
 The kernel and the CLI accept `full_access` and `full-access` too, for
 `bypassPermissions`; see
 [AgentCore permission names](AGENTCORE_BINARY_ABI.md#runtime-settings).
+
+Node's `runtime.session()` takes `promptProfile`
+(`SessionCreateConfigV1.prompt_profile`), and `session.setPromptProfile()`
+replaces or clears it while idle (`session_control->set_prompt_profile`).
 
 A Node tool handler throws `ToolError` to give the model its text without the
 `Name: ` prefix, and `onUiRequest` returns `UI_CANCELLED` or `UI_UNRENDERABLE`
@@ -132,7 +145,18 @@ Node's `session.run()` and `session.stream()` take text or an array of text and
 image parts (`RUN_INPUT_MULTIMODAL`) and `contextBlocks`
 (`RunOptionsV1.context_blocks`). Their result carries `runId` and the
 `RunResultV1` budget fields as `checkpointOutcome`, `compactionRecommended`,
-`durableUsageBytes` and `requiredCheckpointBytes`.
+`durableUsageBytes` and `requiredCheckpointBytes`. The Run id, there and in tool,
+`hasPendingInput` and `requestGate` callbacks, and the two sizes are `bigint`,
+the ABI's `uint64_t`. `session.abort()` and a
+stream's `abort()` take `ABORT_USER_REQUEST` or `ABORT_TIMEOUT` and return the
+status of `session->abort`.
+
+Node's `session.exportCheckpoint()` and `session.exportState()` return a
+checkpoint's bytes with its `checkpointGeneration` and `digest`
+(`session_control->export_checkpoint`, `export_state`), and
+`runtime.restoreSession()` opens a session from them
+(`session_control->restore`) with the restore report as
+`session.restoreReport`.
 
 Beyond the endpoints and access rules of
 [Web and daemon HTTP surface](#web-and-daemon-http-surface), there is no
@@ -1350,7 +1374,9 @@ removable by running uninstall again), and 2 means a usage error.
   one answer per non-empty line, in order: an
   answer that starts with `y` or `a` (either case) allows once and any other
   denies, writing `[Permission] <tool>: queued answer '<answer>' -> allowed`
-  (or `denied`) to stderr; a question takes an option number, comma-separated
+  (or `denied`) to stderr, followed by the reason in parentheses for a
+  request that writes a stored password to a file or exports a keychain
+  (`credential_to_file`); a question takes an option number, comma-separated
   numbers for one that allows several, or the line as its answer. Once the
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the

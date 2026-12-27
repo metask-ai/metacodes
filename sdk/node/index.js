@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isUint8Array } = require('node:util/types');
 
 const ABI_REVISION = 39;
 const AUTO_TITLE_DEFAULT = 0;
@@ -43,9 +44,16 @@ function permissionModeCode(name) {
   const snake = name.replaceAll('-', '_');
   return Object.hasOwn(PERMISSION_MODES, snake) ? PERMISSION_MODES[snake] : null;
 }
-const LOG_LEVELS = { debug: 1, info: 2, warn: 3, error: 4 };
+const LOG_LEVELS = { from_environment: 0, debug: 1, info: 2, warn: 3, error: 4 };
+const LOG_STDERR = { allowed: 0, suppressed: 1 };
+const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
+const RESTORE_OPTIONS = [
+  'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
+  'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
+  'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
+];
 const CAPABILITY_SUPPORTED = 1;
 const CAPABILITY_UNSUPPORTED = 2;
 const MAX_MODEL_CAPABILITIES = 256;
@@ -55,6 +63,8 @@ const STOP_REASONS = {
   9: 'budget', 10: 'backgrounded',
 };
 const STOP_ABORTED = 3;
+const ABORT_USER_REQUEST = 1;
+const ABORT_TIMEOUT = 2;
 const CHECKPOINT_OUTCOMES = { 0: 'none', 2: 'budget_exhausted', 3: 'resource_limit' };
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
@@ -165,15 +175,19 @@ function copyCapabilities(entries) {
   });
 }
 
-function runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile, logStderr }) {
+function runtimeSettings(settings, runtimeSessionsDir) {
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
+  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr, ...rest } = settings;
+  const [unknown] = Object.keys(rest);
+  if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
+  if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
   const strings = { stateDir, sessionsDir, logModules, logFile };
   for (const [name, value] of Object.entries(strings)) {
     if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
   }
-  if (logLevel !== undefined && !Object.hasOwn(LOG_LEVELS, logLevel)) {
-    throw new Error(`logLevel must be one of ${Object.keys(LOG_LEVELS).join(', ')}`);
+  for (const [name, value, codes] of [['logLevel', logLevel, LOG_LEVELS], ['logStderr', logStderr, LOG_STDERR]]) {
+    if (value !== undefined && !Object.hasOwn(codes, value)) throw new Error(`${name} must be one of ${Object.keys(codes).join(', ')}`);
   }
-  if (logStderr !== undefined && typeof logStderr !== 'boolean') throw new TypeError('logStderr must be a boolean');
   if (!Object.values(strings).some(Boolean) && logLevel === undefined && logStderr === undefined) return null;
   const resolved = (value) => (value ? path.resolve(value) : '');
   return {
@@ -182,7 +196,7 @@ function runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile,
     logModules: logModules ?? '',
     logFile: resolved(logFile),
     logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
-    logStderrCode: logStderr === false ? 1 : 0,
+    logStderrCode: logStderr === undefined ? 0 : LOG_STDERR[logStderr],
   };
 }
 
@@ -221,6 +235,21 @@ function copyContextBlocks(blocks) {
   });
 }
 
+function copyPromptProfile(profile) {
+  if (!Array.isArray(profile)) throw new TypeError('promptProfile must be an array');
+  return Array.from(profile, (section) => {
+    if (section === null || typeof section !== 'object') throw new TypeError('a promptProfile entry must be an object');
+    const { op, id, order = 0, text = '', interpolate = false, ...rest } = section;
+    const [unknown] = Object.keys(rest);
+    if (unknown !== undefined) throw new TypeError(`a promptProfile entry has no field ${unknown}`);
+    if (typeof op !== 'string' || !Object.hasOwn(PROMPT_OPS, op)) throw new TypeError(`promptProfile op must be one of ${Object.keys(PROMPT_OPS).join(', ')}`);
+    if (typeof id !== 'string' || typeof text !== 'string') throw new TypeError('promptProfile id and text must be strings');
+    if (!Number.isSafeInteger(order)) throw new TypeError('promptProfile order must be a safe integer');
+    if (typeof interpolate !== 'boolean') throw new TypeError('promptProfile interpolate must be a boolean');
+    return { opCode: PROMPT_OPS[op], id, order, text, interpolate: interpolate ? 1 : 0 };
+  });
+}
+
 function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
@@ -245,6 +274,10 @@ function once(handle, fallbackStatus) {
     done = true;
     native.completeCall(handle, status ?? fallbackStatus, text ?? '');
   };
+}
+
+function busyError() {
+  return Object.assign(new Error('a Run is active on this session'), { code: 'BUSY' });
 }
 
 function wasAborted(run) {
@@ -379,14 +412,11 @@ class AgentCoreError extends Error {
 
 class Runtime {
   /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, stateDir?: string, sessionsDir?: string, logLevel?: string, logModules?: string, logFile?: string, logStderr?: boolean}} [options]
+   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, settings?: object, sessionsDir?: string}} [options]
    */
-  constructor({
-    tools = DEFAULT_TOOLS, hostTools = [], library, preview = false,
-    stateDir, sessionsDir, logLevel, logModules, logFile, logStderr,
-  } = {}) {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
-    const processSettings = runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile, logStderr });
+    const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -439,6 +469,13 @@ class Runtime {
     return new Session(this, model, options);
   }
 
+  restoreSession({ checkpoint, ...options } = {}) {
+    if (!isUint8Array(checkpoint) || checkpoint.length === 0) throw new TypeError('checkpoint must be a non-empty Uint8Array');
+    const unknown = Object.keys(options).find((name) => options[name] !== undefined && !RESTORE_OPTIONS.includes(name));
+    if (unknown !== undefined) throw new TypeError(`restoreSession has no option ${unknown}`);
+    return new Session(this, undefined, options, new Uint8Array(checkpoint));
+  }
+
   close() {
     if (!this._handle) return;
     for (const session of [...this.sessions]) session.close();
@@ -456,6 +493,10 @@ class Runtime {
 
   listSessions(request) {
     return JSON.parse(this._native.runtimeTranscriptListSessions(this._handle, toJson(request, 'listSessions request')));
+  }
+
+  readMessages(request) {
+    return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
   }
 
   resolveSessionId(request) {
@@ -492,7 +533,7 @@ class Runtime {
 }
 
 class Session {
-  constructor(runtime, model, options = {}) {
+  constructor(runtime, model, options = {}, checkpoint = null) {
     const {
       provider = 'anthropic',
       apiKey,
@@ -500,8 +541,9 @@ class Session {
       workspace = '.',
       workspaceHome = '',
       newSessionId = '',
+      savedSessionId,
       initialGoalJson = '',
-      persistTranscript = false,
+      persistTranscript = savedSessionId !== undefined,
       autoTitle = undefined,
       syncGate = false,
       diagnosticEvents = false,
@@ -516,14 +558,21 @@ class Session {
       ask = [],
       deny = [],
       modelCapabilities = [],
+      promptProfile,
       webSearch,
       onEvent,
       onUiRequest,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
     const backend = webSearchBackend(webSearch);
+    const profile = promptProfile == null ? null : copyPromptProfile(promptProfile);
     if (typeof persistTranscript !== 'boolean') {
       throw new TypeError('persistTranscript must be a boolean');
+    }
+    if (savedSessionId !== undefined) {
+      if (typeof savedSessionId !== 'string' || savedSessionId === '') throw new TypeError('savedSessionId must be a non-empty string');
+      if (newSessionId) throw new TypeError('savedSessionId and newSessionId cannot be used together');
+      if (!persistTranscript) throw new TypeError('savedSessionId needs persistTranscript');
     }
     if (autoTitle !== undefined && autoTitle !== null && typeof autoTitle !== 'boolean') {
       throw new TypeError('autoTitle must be a boolean');
@@ -570,12 +619,13 @@ class Session {
     this._native = runtime._native;
     this._onEvent = onEvent;
     this._onUiRequest = onUiRequest;
-    this._nextRunId = 1;
+    this._nextRunId = 1n;
     this._nextInputId = 1;
     this._active = null;
     this._waiting = new Set();
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
+    const output = { restoreReport: null };
     this._handle = this._native.sessionCreate(
       runtime._handle,
       {
@@ -588,6 +638,7 @@ class Session {
         workspaceRoot: path.resolve(workspace),
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
+        savedSessionId,
         initialGoalJson,
         persistTranscript: persistTranscript ? 1 : 0,
         autoTitleCode,
@@ -595,15 +646,24 @@ class Session {
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0) | (backgroundHostTools ? 4 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
+        checkpoint,
         tools: selected,
         allow,
         ask,
         deny,
         modelCapabilities: capabilities,
+        promptProfile: profile,
       },
       (kind, a, b) => this._dispatch(kind, a, b),
+      output,
     );
     try {
+      this.restoreReport = output.restoreReport === null ? null : JSON.parse(output.restoreReport);
+      if (checkpoint) {
+        const restored = this._native.sessionDescribe(this._handle);
+        this.model = JSON.parse(restored).model;
+        this._nextRunId = BigInt(/"last_run_id":\s*(\d+)/.exec(restored)[1]) + 1n;
+      }
       if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
       if (backend) {
         this._native.sessionSetRoute(this._handle, JSON.stringify({
@@ -611,7 +671,7 @@ class Session {
           protocol_kind_code: protocol,
           base_url: baseUrl,
           api_key: key,
-          model,
+          model: this.model,
           web_search: backend,
         }));
       }
@@ -758,7 +818,7 @@ class Session {
    * send a request again after that. Each retry of an attempt that showed
    * output ends its segment `discarded`, takes back its thinking with a
    * `thinking_discarded` event and is announced by `retry_notice`.
-   * @returns {Promise<{runId: number, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
+   * @returns {Promise<{runId: bigint, text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {
     return this._runInput(prompt, RUN_INPUT_TEXT, options).result;
@@ -785,6 +845,7 @@ class Session {
     }
     if (!this._handle) return refuse(new Error('session is closed'));
     if (this._active) return refuse(new Error('a Run is already active on this session'));
+    if (this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
       return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
@@ -831,7 +892,7 @@ class Session {
       this._done({
         status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, turns: 0, toolCalls: 0, inputAccepted: 0,
         inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, checkpointOutcomeCode: 0,
-        compactionRecommended: false, durableUsageBytes: 0, requiredCheckpointBytes: 0, diagnostic: '',
+        compactionRecommended: false, durableUsageBytes: 0n, requiredCheckpointBytes: 0n, diagnostic: '',
       });
       return;
     }
@@ -863,7 +924,7 @@ class Session {
     result.catch(() => {});
     return {
       result,
-      abort: () => this._abortRun(started.run),
+      abort: (reason) => this._abortRun(started.run, reason),
       async *[Symbol.asyncIterator]() {
         while (true) {
           if (queue.length) { yield queue.shift(); continue; }
@@ -876,17 +937,30 @@ class Session {
   }
 
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
-  abort() {
-    this._abortRun(this._active);
+  abort(reason) {
+    const latest = this._nextRunId - 1n;
+    return this._abortRun(this._active ?? (latest > 0n ? { runId: latest } : null), reason);
   }
 
-  _abortRun(run) {
-    if (!run || run !== this._active || !this._handle) return;
+  _abortRun(run, reason) {
+    const code = typeof reason === 'number' ? reason : ABORT_USER_REQUEST;
+    if (code !== ABORT_USER_REQUEST && code !== ABORT_TIMEOUT) throw new RangeError('reason must be ABORT_USER_REQUEST or ABORT_TIMEOUT');
+    if (!this._handle) return 'INVALID_STATE';
+    if (!run) return 'STALE_RUN';
+    if (run !== this._active) {
+      try {
+        return this._native.sessionAbort(this._handle, run.runId, code);
+      } catch (error) {
+        return error.code;
+      }
+    }
     run.abortRequested = true;
-    if (run.started) this._native.sessionAbort(this._handle, run.runId);
+    const status = run.started ? this._native.sessionAbort(this._handle, run.runId, code) : 'OK';
+    const sentAgainOnAdmission = status === 'STALE_RUN';
     const calls = takeCalls(run.waiting);
     for (const call of calls) call.answer();
     for (const call of calls) call.end();
+    return sentAgainOnAdmission ? 'OK' : status;
   }
 
   abortShell(operationId) {
@@ -953,9 +1027,24 @@ class Session {
     return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
+  exportCheckpoint() {
+    if (this._active) throw busyError();
+    return this._native.sessionExportCheckpoint(this._handle);
+  }
+
+  exportState() {
+    if (this._active) throw busyError();
+    return this._native.sessionExportState(this._handle);
+  }
+
   setModel(model) {
     this._native.sessionSetModel(this._handle, model);
     this.model = model;
+  }
+
+  setPromptProfile(profile) {
+    if (this._active) throw busyError();
+    this._native.sessionSetPromptProfile(this._handle, profile === null ? null : copyPromptProfile(profile));
   }
 
   setPermissionMode(mode) {
@@ -1013,6 +1102,8 @@ class Session {
 
 module.exports = {
   ABI_REVISION,
+  ABORT_TIMEOUT,
+  ABORT_USER_REQUEST,
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,

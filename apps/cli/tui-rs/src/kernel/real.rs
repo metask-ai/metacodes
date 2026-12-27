@@ -1641,6 +1641,7 @@ impl RealKernel {
     }
 
     fn renew_metask_sign_in(&mut self) -> bool {
+        self.settle_refresh();
         let Some(current) = self
             .config
             .route
@@ -4783,6 +4784,66 @@ impl crate::route::catalog::Catalog for RealKernel {
             .list_offers()
             .ok_or_else(|| Self::missing("models list_offers").to_string())?;
         self.runtime_json(call, request).map_err(|e| e.to_string())
+    }
+
+    fn offers_within(
+        &mut self,
+        request: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        self.settle_refresh();
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("models list_offers").to_string())?;
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        let ask = super::OffersAsk(self.offers_asked + 1);
+        let request = request.to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(0);
+        let handle = std::thread::Builder::new()
+            .name("agentcore-offers-refresh".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        runtime.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let listed = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                if let Err(std::sync::mpsc::SendError(listed)) = tx.send(listed) {
+                    sink(KernelMsg::OffersRefreshed { ask, listed });
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        self.offers_asked = ask.0;
+        self.refresher = Some((ask, handle));
+        match rx.recv_timeout(timeout) {
+            Ok(res) => {
+                drop(rx);
+                self.settle_refresh();
+                res.map(Some)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                drop(rx);
+                Ok(None)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.settle_refresh();
+                Err("model list lookup thread ended unexpectedly".to_string())
+            }
+        }
     }
 }
 

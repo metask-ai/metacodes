@@ -346,6 +346,21 @@ pub fn skipped_default_notice(label: &str, instead: Option<&Route>) -> String {
     }
 }
 
+pub fn unavailable_default_notice(
+    pin: &str,
+    why: &str,
+    config_path: &str,
+    instead: Option<&Route>,
+) -> String {
+    let instead = match instead {
+        Some(route) => format!("this session uses {}", route.model_line()),
+        None => "nothing else is set up".to_string(),
+    };
+    format!(
+        "The default model stored with /model ({pin}) is unavailable for now: {why}; {instead}. It stays the default in {config_path} and is used again once a model list has it; /model chooses another."
+    )
+}
+
 pub fn short_reason(reason: &Unbound) -> String {
     let text = reminder(reason, &ReminderContext::default());
     let first = text.lines().next().unwrap_or_default();

@@ -45,17 +45,19 @@ case "$target" in
     ;;
   *)
     lib=$(python3 -c 'import json,os,sys; b=sys.argv[1]; print(os.path.join(b, json.load(open(os.path.join(b, "manifest.json")))["shared_library"]["path"]))' "$bundle")
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+      echo "::group::Install bubblewrap for the sandboxed Write test"
+      bash scripts/ci/install-bubblewrap.sh
+      echo "::endgroup::"
+    fi
+
     echo "::group::Python package end-to-end suite"
     METACODES_PY_SDK_REQUIRE_LIB=1 METACODES_AGENTCORE_LIB="$lib" python3 -m unittest discover -s sdk/python/tests -v
     echo "::endgroup::"
 
     echo "::group::Python wheel installs and passes the suite from site-packages"
     python3 sdk/python/build_wheel.py --bundle "$bundle" --out "$temp/wheels"
-    python3 -m venv "$temp/venv"
-    "$temp/venv/bin/python" -m pip install --no-index "$temp"/wheels/*.whl
-    mkdir -p "$temp/empty-home"
-    (cd "$temp" && HOME="$temp/empty-home" METACODES_PY_SDK_REQUIRE_LIB=1 METACODES_PY_SDK_TEST_INSTALLED=1 \
-      "$temp/venv/bin/python" -m unittest discover -s "$root/sdk/python/tests" -v)
+    scripts/ci_python_wheel.sh "$temp/wheels"
     echo "::endgroup::"
     ;;
 esac

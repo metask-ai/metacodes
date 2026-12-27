@@ -14,6 +14,7 @@ use super::catalog::Catalog;
 use super::catalog::Picked;
 use super::catalog::ProviderEntry;
 use super::catalog::Providers;
+use super::catalog::StoredDefault as ListedDefault;
 use super::catalog::Want;
 use super::catalog::parse_offers;
 use super::catalog::pick;
@@ -108,6 +109,7 @@ pub struct ConfigFacts {
     pub presets: Vec<(String, Value)>,
     pub directory_presets: Vec<(String, String)>,
     pub global_default: bool,
+    pub stored_pin: Option<String>,
     pub other_env: Vec<String>,
 }
 
@@ -182,6 +184,7 @@ pub fn read_config(state_root: &Path) -> ConfigFacts {
     if let Some(on) = root.get("global_default").and_then(Value::as_bool) {
         facts.global_default = on;
     }
+    facts.stored_pin = stored_pin(&root["global_selection"]["target"]);
     if let Some(map) = root.get("providers").and_then(Value::as_object) {
         for entry in map.values() {
             for pooled in entry["credentials"].as_array().into_iter().flatten() {
@@ -199,6 +202,14 @@ pub fn read_config(state_root: &Path) -> ConfigFacts {
         }
     }
     facts
+}
+
+fn stored_pin(target: &Value) -> Option<String> {
+    match target["kind"].as_str()? {
+        "pinned_offer" => Some(format!("offer {}", target["offer_id"].as_str()?)),
+        "auto_route" => Some(format!("'{}'", target["selector"].as_str()?)),
+        _ => None,
+    }
 }
 
 fn trim_separators(path: &str) -> &str {
@@ -320,8 +331,26 @@ pub struct Binder<'a> {
 
 impl Binder<'_> {
     pub fn metask_session_key(&self, catalog: &mut dyn Catalog) -> Option<(Found, Option<String>)> {
+        self.metask_session_key_checked(catalog, true, false)
+    }
+
+    pub fn metask_session_key_checked(
+        &self,
+        catalog: &mut dyn Catalog,
+        allow_refresh: bool,
+        renewal_in_flight: bool,
+    ) -> Option<(Found, Option<String>)> {
         let mut session = self.credentials.metask_session()?;
         if !session.fresh(self.now) {
+            if !allow_refresh {
+                return renewal_in_flight.then_some((
+                    Found {
+                        key: session.access,
+                        origin: Origin::MetaskSignIn,
+                    },
+                    session.gateway,
+                ));
+            }
             let _ = catalog.offers(&json!({ "provider": METASK, "refresh": true }).to_string());
             session = self.credentials.metask_session()?;
             if !session.fresh(now_seconds().max(self.now)) {
@@ -429,7 +458,7 @@ fn environment_keys(providers: &Providers, env: &Env) -> Vec<String> {
 }
 
 pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, String> {
-    let providers = Providers::parse(
+    let mut providers = Providers::parse(
         &catalog
             .providers()
             .map_err(|e| format!("cannot read the provider list: {e}"))?,
@@ -504,6 +533,19 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     };
     let file_key_counts = credentials.local_metask_key_counts(local_preset_on_metask);
     let metask_key_requested = credentials.metask_key_requested(file_key_counts);
+    let above_default = named || preset.found().is_some() || directory_preset.found().is_some();
+    let consults_default = !above_default && config.global_default && config.unreadable.is_none();
+    let mut default_lookup = None;
+    if consults_default && providers.default == Some(ListedDefault::Unresolved) {
+        let lookup = look_up_stored_default(catalog, &credentials, metask_key_requested);
+        if !lookup.timed_out
+            && let Ok(json) = catalog.providers()
+            && Providers::well_formed(&json)
+        {
+            providers = Providers::parse(&json);
+        }
+        default_lookup = Some(lookup);
+    }
     let binder = Binder {
         credentials: &credentials,
         providers: &providers,
@@ -511,7 +553,6 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         file_key_counts,
         metask_key_requested,
     };
-    let above_default = named || preset.found().is_some() || directory_preset.found().is_some();
     let stored_default = if above_default || !config.global_default {
         StoredDefault::None
     } else if config.unreadable.is_some() {
@@ -519,25 +560,31 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     } else {
         match &providers.default {
             None => StoredDefault::None,
-            Some(stored) => {
-                let label = format!(
-                    "{} · {}",
-                    providers.display_name(&stored.provider),
-                    stored.model
-                );
-                match providers.find(&stored.provider) {
-                    _ if !stored.resolved => StoredDefault::Unavailable {
-                        pin: label,
-                        why: "the current catalog does not offer it".to_string(),
-                    },
+            Some(ListedDefault::Unresolved) => StoredDefault::Unavailable {
+                pin: config
+                    .stored_pin
+                    .clone()
+                    .unwrap_or_else(|| "global_selection".to_string()),
+                why: default_lookup
+                    .as_ref()
+                    .map(|lookup| lookup.why.clone())
+                    .unwrap_or_else(|| NO_LIST_HAS_IT.to_string()),
+            },
+            Some(ListedDefault::Resolved {
+                provider,
+                model,
+                effort,
+            }) => {
+                let label = format!("{} · {}", providers.display_name(provider), model);
+                match providers.find(provider) {
                     Some(entry) if !binder.has_credential(entry) => {
                         StoredDefault::LacksCredential(label)
                     }
                     _ => StoredDefault::Usable(StoredChoice {
                         label,
-                        provider: stored.provider.clone(),
-                        model: stored.model.clone(),
-                        effort: stored.effort.clone(),
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
                     }),
                 }
             }
@@ -632,7 +679,13 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
         && model.is_none()
         && auth.selected_model.is_none();
     let listed_default = if sign_in_unchosen {
-        listed_metask_default(catalog)
+        match &default_lookup {
+            Some(lookup) if lookup.fetched_session => lookup
+                .session_offers
+                .as_deref()
+                .and_then(listed_metask_default_from),
+            _ => listed_metask_default(catalog),
+        }
     } else {
         None
     };
@@ -750,7 +803,13 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                     .metask_key(file_key_counts)
                     .map(|found| (found, None))
             } else {
-                binder.metask_session_key(catalog)
+                let allow_refresh = !default_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| lookup.fetched_session);
+                let renewal_in_flight = default_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| lookup.timed_out);
+                binder.metask_session_key_checked(catalog, allow_refresh, renewal_in_flight)
             };
             match found {
                 Some((found, gateway)) => {
@@ -849,6 +908,14 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     if let StoredDefault::LacksCredential(label) = &stored_default {
         notices.push(super::skipped_default_notice(label, route.as_ref()));
     }
+    if let StoredDefault::Unavailable { pin, why } = &stored_default {
+        notices.push(super::unavailable_default_notice(
+            pin,
+            why,
+            &config.path.display().to_string(),
+            route.as_ref(),
+        ));
+    }
     let endpoint_override = base_url.and_then(|url| {
         let provider = match &route {
             Some(route) => route.provider.clone(),
@@ -907,16 +974,86 @@ fn listed_default_notice(model: &str) -> String {
     )
 }
 
-fn listed_metask_default(catalog: &mut dyn Catalog) -> Option<String> {
+const NO_LIST_HAS_IT: &str = "no model list on this machine has it";
+const DEFAULT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct DefaultLookup {
+    why: String,
+    session_offers: Option<String>,
+    fetched_session: bool,
+    timed_out: bool,
+}
+
+fn look_up_stored_default(
+    catalog: &mut dyn Catalog,
+    credentials: &Credentials,
+    metask_key_requested: bool,
+) -> DefaultLookup {
+    if metask_key_requested || credentials.metask_session().is_none() {
+        return DefaultLookup {
+            why: NO_LIST_HAS_IT.to_string(),
+            session_offers: None,
+            fetched_session: false,
+            timed_out: false,
+        };
+    }
     let request = json!({ "provider": METASK, "refresh": true, "metask": { "via": "session" } });
-    let listed = catalog.offers(&request.to_string()).ok()?;
-    let offers = parse_offers(&listed);
+    let listed = match catalog.offers_within(&request.to_string(), DEFAULT_LOOKUP_TIMEOUT) {
+        Ok(Some(listed)) => listed,
+        Ok(None) => {
+            return DefaultLookup {
+                why: "Metask's model list could not be fetched (no answer in time)".to_string(),
+                session_offers: None,
+                fetched_session: true,
+                timed_out: true,
+            };
+        }
+        Err(why) => {
+            return DefaultLookup {
+                why: format!("Metask's model list could not be fetched ({why})"),
+                session_offers: None,
+                fetched_session: true,
+                timed_out: false,
+            };
+        }
+    };
+    let refresh = serde_json::from_str::<Value>(&listed).unwrap_or_default()["refresh"].clone();
+    let (why, session_offers) = match refresh["outcome"].as_str() {
+        Some("failed") => (
+            format!(
+                "Metask's model list could not be fetched ({})",
+                refresh["reason"].as_str().unwrap_or("no answer")
+            ),
+            None,
+        ),
+        Some("not_signed_in") => (NO_LIST_HAS_IT.to_string(), None),
+        _ => (
+            "Metask's model list does not have it".to_string(),
+            Some(listed),
+        ),
+    };
+    DefaultLookup {
+        why,
+        session_offers,
+        fetched_session: true,
+        timed_out: false,
+    }
+}
+
+fn listed_metask_default_from(listed: &str) -> Option<String> {
+    let offers = parse_offers(listed);
     metask_default_model(
         offers
             .iter()
             .filter(|offer| offer.provider == METASK)
             .map(|offer| offer.model.as_str()),
     )
+}
+
+fn listed_metask_default(catalog: &mut dyn Catalog) -> Option<String> {
+    let request = json!({ "provider": METASK, "refresh": true, "metask": { "via": "session" } });
+    let listed = catalog.offers(&request.to_string()).ok()?;
+    listed_metask_default_from(&listed)
 }
 
 impl From<String> for Bind {
