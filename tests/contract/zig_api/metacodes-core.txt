@@ -14961,6 +14961,7 @@ metacodes-core.util_json.extractAndUnescapeStringField: fn extractAndUnescapeStr
 metacodes-core.util_json.extractStringOrNumberField: fn extractStringOrNumberField(data: []const u8, field: []const u8) ?[]const u8
 metacodes-core.util_json.extractBoolField: fn extractBoolField(data: []const u8, field: []const u8) ?bool
 metacodes-core.util_json.extractIntField: fn extractIntField(data: []const u8, field: []const u8) u64
+metacodes-core.util_json.extractSignedIntField: fn extractSignedIntField(data: []const u8, field: []const u8) ?i64
 metacodes-core.util_json.topLevelField: fn topLevelField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.ArrayElements: struct
 metacodes-core.util_json.ArrayElements.data: []const u8
