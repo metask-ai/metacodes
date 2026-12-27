@@ -1223,7 +1223,9 @@ fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const
         else => return if (filesystem.enabled(ctx)) err else error.WriteError,
     };
     defer _ = pfs.close(fd);
-    defer if (landed_slot) |slot| slot.* = observeLandedFd(fd);
+    defer {
+        if (landed_slot) |slot| slot.* = observeLandedFd(fd);
+    }
     try filesystem.replaceContents(ctx, abs, fd, content);
     if (comptime @import("builtin").os.tag != .windows) {
         if (mode) |bits| try keepMode(fd, bits);
