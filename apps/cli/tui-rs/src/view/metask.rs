@@ -16,8 +16,8 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     p.title(crate::l10n::metask_title());
     p.blank();
     match &k.standing {
-        Standing::Refused => p.line(theme::warn(), crate::l10n::metask_kept_refused()),
-        Standing::ModelUnchosen => p.line(theme::warn(), crate::l10n::metask_kept_unchosen()),
+        Standing::Refused => p.paragraph(theme::warn(), crate::l10n::metask_kept_refused()),
+        Standing::ModelUnchosen => p.paragraph(theme::warn(), crate::l10n::metask_kept_unchosen()),
         Standing::SignedIn => p.text(crate::l10n::metask_kept_signed_in()),
         Standing::OnModel(model_and_level) => {
             p.text(&crate::l10n::metask_kept_on_model(&model_and_level))
@@ -102,7 +102,7 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
         }
         Stage::ChooseModel => {}
         Stage::Failed => {
-            p.line(theme::danger(), &crate::l10n::metask_failed(&d.failure));
+            p.paragraph(theme::danger(), &crate::l10n::metask_failed(&d.failure));
             p.blank();
             p.paragraph(Style::default(), crate::l10n::metask_nothing_stored());
             p.blank();

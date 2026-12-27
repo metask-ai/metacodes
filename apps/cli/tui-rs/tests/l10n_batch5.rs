@@ -381,3 +381,68 @@ fn batch5_chinese_snapshots_80x24_and_60x20() {
         );
     });
 }
+
+#[test]
+fn english_short_reason_matches_original_bytes_for_every_variant() {
+    l10n::with(Lang::En, || {
+        let cases = [
+            (Unbound::NothingConfigured, "No model is set up"),
+            (
+                Unbound::MetaskLoginIncomplete,
+                "the Metask sign-in has no API key and model chosen yet",
+            ),
+            (
+                Unbound::MetaskModelUnchosen,
+                "the Metask sign-in has no model chosen yet; /model chooses one",
+            ),
+            (Unbound::SignedOut, "you signed out of Metask"),
+            (
+                Unbound::MissingCredential {
+                    display_name: "Metask".into(),
+                    variables: Vec::new(),
+                    login_id: None,
+                    metask: true,
+                },
+                "Metask has no sign-in",
+            ),
+            (
+                Unbound::MissingCredential {
+                    display_name: "DeepSeek".into(),
+                    variables: vec!["DEEPSEEK_API_KEY".into()],
+                    login_id: Some("deepseek".into()),
+                    metask: false,
+                },
+                "DeepSeek has no key",
+            ),
+            (
+                Unbound::DirectoryUnchosen {
+                    directory: "/work/app".into(),
+                    config_path: "config.json".into(),
+                    presets: vec!["fast".into()],
+                    unreadable: Some("permission denied".into()),
+                },
+                "No model is chosen for this directory: config.json cannot be read (permission denied), so no preset can be looked up, and global_default is off",
+            ),
+            (
+                Unbound::DirectoryUnchosen {
+                    directory: "/work/app".into(),
+                    config_path: "config.json".into(),
+                    presets: vec!["fast".into()],
+                    unreadable: None,
+                },
+                "No model is chosen for this directory: it remembers no preset, and global_default is off",
+            ),
+            (
+                Unbound::PresetUnavailable {
+                    name: "fast".into(),
+                    config_path: "config.json".into(),
+                    why: "preset missing".into(),
+                },
+                "the preset fast cannot be used (preset missing)",
+            ),
+        ];
+        for (reason, expected) in cases {
+            assert_eq!(route::short_reason(&reason), expected, "{reason:?}");
+        }
+    });
+}

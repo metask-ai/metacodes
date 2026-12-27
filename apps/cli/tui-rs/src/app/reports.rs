@@ -1609,13 +1609,9 @@ pub fn find_provider(status: &Value, name: &str) -> Option<String> {
 
 fn revocation_lines(out: &mut Styled, who: &str, revocation: &str) {
     match revocation {
-        "revoked" => out.line(vec![dim(format!("{who} revoked it too."))]),
-        "failed" => out.line(vec![warn(format!(
-            "{who} could not revoke it; it stays valid there until it expires."
-        ))]),
-        "timed_out" => out.line(vec![warn(format!(
-            "{who} did not answer the revocation in time; it may stay valid there until it expires."
-        ))]),
+        "revoked" => out.line(vec![dim(crate::l10n::logout_revoked(&who))]),
+        "failed" => out.line(vec![warn(crate::l10n::logout_revoke_failed(&who))]),
+        "timed_out" => out.line(vec![warn(crate::l10n::logout_revoke_timed_out(&who))]),
         _ => {}
     }
 }
