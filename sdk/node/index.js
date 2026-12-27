@@ -44,7 +44,8 @@ function permissionModeCode(name) {
   const snake = name.replaceAll('-', '_');
   return Object.hasOwn(PERMISSION_MODES, snake) ? PERMISSION_MODES[snake] : null;
 }
-const LOG_LEVELS = { debug: 1, info: 2, warn: 3, error: 4 };
+const LOG_LEVELS = { from_environment: 0, debug: 1, info: 2, warn: 3, error: 4 };
+const LOG_STDERR = { allowed: 0, suppressed: 1 };
 const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
@@ -62,6 +63,8 @@ const STOP_REASONS = {
   9: 'budget', 10: 'backgrounded',
 };
 const STOP_ABORTED = 3;
+const ABORT_USER_REQUEST = 1;
+const ABORT_TIMEOUT = 2;
 const CHECKPOINT_OUTCOMES = { 0: 'none', 2: 'budget_exhausted', 3: 'resource_limit' };
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
@@ -172,15 +175,19 @@ function copyCapabilities(entries) {
   });
 }
 
-function runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile, logStderr }) {
+function runtimeSettings(settings, runtimeSessionsDir) {
+  if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) throw new TypeError('settings must be an object');
+  const { stateDir, sessionsDir = runtimeSessionsDir, logLevel, logModules, logFile, logStderr, ...rest } = settings;
+  const [unknown] = Object.keys(rest);
+  if (unknown !== undefined) throw new TypeError(`settings has no field ${unknown}`);
+  if (runtimeSessionsDir !== undefined && runtimeSessionsDir !== sessionsDir) throw new TypeError('sessionsDir and settings.sessionsDir differ');
   const strings = { stateDir, sessionsDir, logModules, logFile };
   for (const [name, value] of Object.entries(strings)) {
     if (value !== undefined && typeof value !== 'string') throw new TypeError(`${name} must be a string`);
   }
-  if (logLevel !== undefined && !Object.hasOwn(LOG_LEVELS, logLevel)) {
-    throw new Error(`logLevel must be one of ${Object.keys(LOG_LEVELS).join(', ')}`);
+  for (const [name, value, codes] of [['logLevel', logLevel, LOG_LEVELS], ['logStderr', logStderr, LOG_STDERR]]) {
+    if (value !== undefined && !Object.hasOwn(codes, value)) throw new Error(`${name} must be one of ${Object.keys(codes).join(', ')}`);
   }
-  if (logStderr !== undefined && typeof logStderr !== 'boolean') throw new TypeError('logStderr must be a boolean');
   if (!Object.values(strings).some(Boolean) && logLevel === undefined && logStderr === undefined) return null;
   const resolved = (value) => (value ? path.resolve(value) : '');
   return {
@@ -189,7 +196,7 @@ function runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile,
     logModules: logModules ?? '',
     logFile: resolved(logFile),
     logLevelCode: logLevel === undefined ? 0 : LOG_LEVELS[logLevel],
-    logStderrCode: logStderr === false ? 1 : 0,
+    logStderrCode: logStderr === undefined ? 0 : LOG_STDERR[logStderr],
   };
 }
 
@@ -405,14 +412,11 @@ class AgentCoreError extends Error {
 
 class Runtime {
   /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, stateDir?: string, sessionsDir?: string, logLevel?: string, logModules?: string, logFile?: string, logStderr?: boolean}} [options]
+   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, settings?: object, sessionsDir?: string}} [options]
    */
-  constructor({
-    tools = DEFAULT_TOOLS, hostTools = [], library, preview = false,
-    stateDir, sessionsDir, logLevel, logModules, logFile, logStderr,
-  } = {}) {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
-    const processSettings = runtimeSettings({ stateDir, sessionsDir, logLevel, logModules, logFile, logStderr });
+    const processSettings = runtimeSettings(settings, sessionsDir);
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -920,7 +924,7 @@ class Session {
     result.catch(() => {});
     return {
       result,
-      abort: () => this._abortRun(started.run),
+      abort: (reason) => this._abortRun(started.run, reason),
       async *[Symbol.asyncIterator]() {
         while (true) {
           if (queue.length) { yield queue.shift(); continue; }
@@ -933,17 +937,30 @@ class Session {
   }
 
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
-  abort() {
-    this._abortRun(this._active);
+  abort(reason) {
+    const latest = this._nextRunId - 1;
+    return this._abortRun(this._active ?? (latest > 0 ? { runId: latest } : null), reason);
   }
 
-  _abortRun(run) {
-    if (!run || run !== this._active || !this._handle) return;
+  _abortRun(run, reason) {
+    const code = typeof reason === 'number' ? reason : ABORT_USER_REQUEST;
+    if (code !== ABORT_USER_REQUEST && code !== ABORT_TIMEOUT) throw new RangeError('reason must be ABORT_USER_REQUEST or ABORT_TIMEOUT');
+    if (!this._handle) return 'INVALID_STATE';
+    if (!run) return 'STALE_RUN';
+    if (run !== this._active) {
+      try {
+        return this._native.sessionAbort(this._handle, run.runId, code);
+      } catch (error) {
+        return error.code;
+      }
+    }
     run.abortRequested = true;
-    if (run.started) this._native.sessionAbort(this._handle, run.runId);
+    const status = run.started ? this._native.sessionAbort(this._handle, run.runId, code) : 'OK';
+    const sentAgainOnAdmission = status === 'STALE_RUN';
     const calls = takeCalls(run.waiting);
     for (const call of calls) call.answer();
     for (const call of calls) call.end();
+    return sentAgainOnAdmission ? 'OK' : status;
   }
 
   abortShell(operationId) {
@@ -1085,6 +1102,8 @@ class Session {
 
 module.exports = {
   ABI_REVISION,
+  ABORT_TIMEOUT,
+  ABORT_USER_REQUEST,
   AgentCoreError,
   BUILTIN_TOOLS,
   DEFAULT_TOOLS,
