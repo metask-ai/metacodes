@@ -4776,7 +4776,7 @@ is the holder's side:
 |---|---|---|
 | `poll` | `host_wakeups`: how many loops the Host itself runs for the session | `{"request":null}` or `{"request":{"request_id","requester_product","requested_at_ms"}}` |
 | `decline` | `request_id`, `reason`: `host_queue` or `host_busy` | `{}` |
-| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` |
+| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` (optional `"turn_unsaved":true` when `reason` is `background_job` and a retry of the pending transcript save still fails) |
 | `abort_yield` | `reason` | `{}` |
 | `confirm_synced` | `content_id` | see "The sync gate" |
 
