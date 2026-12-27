@@ -3807,3 +3807,50 @@ test "spawnToFiles: 子进程 stdin 是 /dev/null,不继承父进程的 fd 0(读
     _ = std.c.waitpid(helper, &st, 0);
     try std.testing.expectEqualStrings("stdin-is-devnull\n", got);
 }
+
+pub fn ntStatusCrashCode(os_tag: std.Target.Os.Tag, exit_code: i32) ?u32 {
+    if (os_tag != .windows) return null;
+    const raw: u32 = @bitCast(exit_code);
+    if (raw >= 0xC0000000) return raw;
+    return null;
+}
+
+const windows_crash_field_prefix = ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0x";
+const windows_crash_field_suffix = "; shell crash, not command exit.\"";
+pub const WINDOWS_CRASH_FIELD_BYTES: usize = windows_crash_field_prefix.len + 8 + windows_crash_field_suffix.len;
+
+pub fn writeWindowsCrashField(writer: *std.Io.Writer, os_tag: std.Target.Os.Tag, exit_code: i32) !void {
+    const raw = ntStatusCrashCode(os_tag, exit_code) orelse return;
+    try writer.print(
+        windows_crash_field_prefix ++ "{X:0>8}" ++ windows_crash_field_suffix,
+        .{raw},
+    );
+}
+
+test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows" {
+    try std.testing.expectEqual(@as(?u32, 0xC0000005), ntStatusCrashCode(.windows, -1073741819));
+    try std.testing.expectEqual(@as(?u32, 0xC0000000), ntStatusCrashCode(.windows, -1073741824));
+    try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), ntStatusCrashCode(.windows, -1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 0));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 127));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, std.math.maxInt(i32)));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.linux, -1073741819));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.macos, -1073741819));
+    try std.testing.expectEqual(@as(usize, 94), WINDOWS_CRASH_FIELD_BYTES);
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    try writeWindowsCrashField(&aw.writer, .windows, -1073741819);
+    try std.testing.expectEqualStrings(
+        ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit.\"",
+        aw.written(),
+    );
+    try std.testing.expectEqual(WINDOWS_CRASH_FIELD_BYTES, aw.written().len);
+
+    aw.clearRetainingCapacity();
+    try writeWindowsCrashField(&aw.writer, .macos, -1073741819);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    try writeWindowsCrashField(&aw.writer, .windows, 1);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+}

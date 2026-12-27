@@ -225,8 +225,7 @@ pub const State = struct {
         if (slot.decision != .run or slot.pending or slot.is_error or
             !std.mem.eql(u8, slot.name, "Bash")) return false;
         const content = slot.content orelse return false;
-        if (std.mem.indexOf(u8, content, "\"exit_code\":") == null or
-            util_json.extractIntField(content, "exit_code") != 0) return false;
+        if (util_json.extractSignedIntField(content, "exit_code") != 0) return false;
         const command = decodedCommand(allocator, slot.input) orelse return false;
         defer allocator.free(command);
         if (!tierTwoCommandShape(command)) return false;
@@ -243,8 +242,8 @@ pub const State = struct {
         if (slot.decision != .run or slot.pending or
             !std.mem.eql(u8, slot.name, "Bash")) return false;
         const content = slot.content orelse return false;
-        if (std.mem.indexOf(u8, content, "\"exit_code\":") == null) return false;
-        if (util_json.extractIntField(content, "exit_code") == 0) return false;
+        const exit_code = util_json.extractSignedIntField(content, "exit_code") orelse return false;
+        if (exit_code == 0) return false;
         const command = decodedCommand(allocator, slot.input) orelse return false;
         defer allocator.free(command);
         if (isVerificationCommand(allocator, command)) return true;
@@ -419,8 +418,7 @@ fn isSuccessfulVerification(allocator: std.mem.Allocator, slot: tool_exec.Slot) 
     if (slot.decision != .run or slot.pending or slot.is_error or
         !std.mem.eql(u8, slot.name, "Bash")) return false;
     const content = slot.content orelse return false;
-    if (std.mem.indexOf(u8, content, "\"exit_code\":") == null or
-        util_json.extractIntField(content, "exit_code") != 0) return false;
+    if (util_json.extractSignedIntField(content, "exit_code") != 0) return false;
 
     const encoded = common.extractJsonArg(slot.input, "command") orelse return false;
     const command = util_json.unescapeString(encoded, allocator) catch return false;
@@ -929,4 +927,36 @@ test "M2: assert token heuristic scans raw escaped input" {
     try std.testing.expect(editTouchesAssertTokens("{\"new_string\":\"expectEqual(a,b)\"}"));
     try std.testing.expect(editTouchesAssertTokens("{\"content\":\"ASSERT_TRUE(ok)\"}"));
     try std.testing.expect(!editTouchesAssertTokens("{\"content\":\"print(1)\\n\"}"));
+}
+
+test "negative exit_code counts as failed verification and blocks reobservation" {
+    const a = std.testing.allocator;
+    const crashed = "{\"exit_code\":-1073741819,\"stdout\":\"\",\"stderr\":\"\"}";
+    var state = State{};
+    _ = state.observeTurn(a, &.{testEditSlot(EDIT_HEADERS)});
+    const pytest_cmd = "{\"command\":\"python -m pytest -q\"}";
+    _ = state.observeTurn(a, &.{testBashSlot(pytest_cmd, crashed)});
+    try std.testing.expect(state.known_failing);
+    try std.testing.expect(state.unverified_mutation);
+    try std.testing.expectEqual(@as(u32, 0), state.tier1_verifications);
+
+    var tier2_state = State{};
+    _ = tier2_state.observeTurn(a, &.{testEditSlot(EDIT_HEADERS)});
+    const probe = "{\"command\":\"python3 -m py_compile tornado_like/headers.py\"}";
+    _ = tier2_state.observeTurn(a, &.{testBashSlot(probe, crashed)});
+    try std.testing.expect(tier2_state.unverified_mutation);
+    try std.testing.expect(tier2_state.known_failing);
+    try std.testing.expectEqual(@as(u32, 0), tier2_state.tier2_verifications);
+
+    var missing_state = State{};
+    _ = missing_state.observeTurn(a, &.{testEditSlot(EDIT_HEADERS)});
+    _ = missing_state.observeTurn(a, &.{testBashSlot(pytest_cmd, "{\"stdout\":\"\",\"stderr\":\"\"}")});
+    try std.testing.expect(missing_state.unverified_mutation);
+    try std.testing.expect(!missing_state.known_failing);
+
+    var invalid_state = State{};
+    _ = invalid_state.observeTurn(a, &.{testEditSlot(EDIT_HEADERS)});
+    _ = invalid_state.observeTurn(a, &.{testBashSlot(pytest_cmd, "{\"exit_code\":\"0\",\"stdout\":\"\",\"stderr\":\"\"}")});
+    try std.testing.expect(invalid_state.unverified_mutation);
+    try std.testing.expect(!invalid_state.known_failing);
 }

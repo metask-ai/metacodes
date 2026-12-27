@@ -294,6 +294,32 @@ fn formatChannels(
     metrics: ?*ResultMetrics,
     attachments: *tool_result.SealedHandles,
 ) ![]u8 {
+    return formatChannelsForOs(
+        allocator,
+        stdout,
+        stderr,
+        exit_code,
+        artifact_root,
+        capture_complete,
+        budget,
+        metrics,
+        attachments,
+        @import("builtin").os.tag,
+    );
+}
+
+fn formatChannelsForOs(
+    allocator: std.mem.Allocator,
+    stdout: Channel,
+    stderr: Channel,
+    exit_code: i32,
+    artifact_root: []const u8,
+    capture_complete: bool,
+    budget: result_budget.Budget,
+    metrics: ?*ResultMetrics,
+    attachments: *tool_result.SealedHandles,
+    os_tag: std.Target.Os.Tag,
+) ![]u8 {
     // The split needs real demand: giving each channel a fixed half would
     // forfeit half the allowance to the empty stderr that most commands
     // produce, and overstating a small channel takes the difference straight
@@ -306,7 +332,9 @@ fn formatChannels(
     try stdout.append(&aw.writer, allocator, "stdout", artifact_root, capture_complete, allowance.first, metrics, attachments);
     try aw.writer.writeByte(',');
     try stderr.append(&aw.writer, allocator, "stderr", artifact_root, capture_complete, allowance.second, metrics, attachments);
-    try aw.writer.print(",\"exit_code\":{d}}}", .{exit_code});
+    try aw.writer.print(",\"exit_code\":{d}", .{exit_code});
+    try process.writeWindowsCrashField(&aw.writer, os_tag, exit_code);
+    try aw.writer.writeByte('}');
     return try aw.toOwnedSlice();
 }
 
@@ -2438,4 +2466,65 @@ test "a Bash result is read from the original spool even when the command swaps 
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 200000), parsed.value.object.get("stdout_captured_bytes").?.integer);
     try std.testing.expect(std.mem.startsWith(u8, parsed.value.object.get("stdout").?.string, "OOOOOOOOOOOOOOOO"));
+}
+
+test "formatChannelsForOs reports Windows NTSTATUS crash without dropping channels or exit_code" {
+    const allocator = std.testing.allocator;
+    const budget = result_budget.Budget.floor;
+    var attachments = tool_result.SealedHandles{};
+    defer attachments.discard();
+
+    const crashed = try formatChannelsForOs(
+        allocator,
+        .{ .memory = "hello" },
+        .{ .memory = "boom" },
+        -1073741819,
+        "",
+        true,
+        budget,
+        null,
+        &attachments,
+        .windows,
+    );
+    defer allocator.free(crashed);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, crashed, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, -1073741819), parsed.value.object.get("exit_code").?.integer);
+    try std.testing.expectEqualStrings("hello", parsed.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("boom", parsed.value.object.get("stderr").?.string);
+    const crash_msg = parsed.value.object.get("shell_crash").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, crash_msg, "0xC0000005") != null);
+    try std.testing.expect(std.mem.indexOf(u8, crash_msg, "shell crash") != null);
+
+    inline for (.{ 0, 1, 127 }) |code| {
+        const normal = try formatChannelsForOs(
+            allocator,
+            .{ .memory = "" },
+            .{ .memory = "" },
+            code,
+            "",
+            true,
+            budget,
+            null,
+            &attachments,
+            .windows,
+        );
+        defer allocator.free(normal);
+        try std.testing.expect(std.mem.indexOf(u8, normal, "shell_crash") == null);
+    }
+
+    const non_win = try formatChannelsForOs(
+        allocator,
+        .{ .memory = "" },
+        .{ .memory = "" },
+        -1073741819,
+        "",
+        true,
+        budget,
+        null,
+        &attachments,
+        .macos,
+    );
+    defer allocator.free(non_win);
+    try std.testing.expect(std.mem.indexOf(u8, non_win, "shell_crash") == null);
 }

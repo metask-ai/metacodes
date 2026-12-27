@@ -114,6 +114,7 @@ pub fn run(allocator: std.mem.Allocator, deps: Deps, input: Input) Outcome {
     var state = learning_turn.State{};
     defer state.deinit(allocator);
     state.grounding = input.evidence.grounding;
+    if (!deps.kg.ready and (state.grounding == .passed or state.grounding == .failed)) _ = deps.kg.reconnectIfListening(deps.abort);
     const decision = learning_turn.decide(state.grounding, deps.kg.ready);
     state.decision = decision;
     var outcome = Outcome{ .report = state.report(input.mode) };
