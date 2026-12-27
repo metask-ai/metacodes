@@ -218,7 +218,7 @@
   "logout.provider_key_removed": "已删除本地保存的 {label} 密钥。",
   "logout.provider_signed_out": "已退出 {label}：已删除登录凭据。",
   "logout.registry_unavailable": "模型服务列表暂不可用：{err}",
-  "logout.revoke_failed": "{who} 未能撤销该凭据；在过期前它可能仍然有效。",
+  "logout.revoke_failed": "{who} 未能撤销该凭据；在过期前它仍然有效。",
   "logout.revoke_timed_out": "{who} 未及时响应撤销请求；在过期前它可能仍然有效。",
   "logout.revoked": "{who} 也已撤销该凭据。",
   "logout.unknown_provider": "未知的模型服务「{provider}」",
