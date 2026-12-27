@@ -38,6 +38,7 @@ pub struct PermissionDialog {
     pub selected: usize,
     pub expanded: bool,
     pub first_line: usize,
+    pub location: Option<WriteLocation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,13 @@ impl Dialog {
             }
             UiRequest::AskQuestion(questions) => Dialog::Ask(AskDialog::new(questions)),
         }
+    }
+
+    pub fn with_workspace(mut self, workspace: &str) -> Self {
+        if let Dialog::Permission(d) = &mut self {
+            d.location = write_location(&d.request, workspace);
+        }
+        self
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, cols: u16, rows: u16) -> DialogOutcome {
@@ -167,6 +175,69 @@ pub fn answer_rows(label: &str, width: usize) -> Vec<String> {
     wrap_rows(&words.join(" "), room)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteLocation {
+    pub text: String,
+    pub outside: bool,
+}
+
+fn write_location(request: &PermissionRequest, workspace: &str) -> Option<WriteLocation> {
+    let target = request.candidate.as_ref()?.target.as_deref()?;
+    let arguments: serde_json::Value = serde_json::from_str(&request.arguments_json).ok()?;
+    let named = arguments
+        .get("file_path")
+        .or_else(|| arguments.get("path"))?
+        .as_str()?;
+    let root = std::path::Path::new(workspace);
+    let named = std::path::Path::new(named);
+    let named = if named.is_relative() && !workspace.is_empty() {
+        root.join(named)
+    } else {
+        named.to_path_buf()
+    };
+    let target_key = path_key(std::path::Path::new(target));
+    if path_key(&named) == target_key {
+        return None;
+    }
+    let outside = !workspace.is_empty() && !target_key.starts_with(&path_key(root));
+    let mut shown = String::new();
+    for c in crate::transcript::tool_card::printable_text(target).chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    Some(WriteLocation {
+        text: if outside {
+            format!("Actual file (outside the workspace): {shown}")
+        } else {
+            format!("Actual file: {shown}")
+        },
+        outside,
+    })
+}
+
+fn path_key(path: &std::path::Path) -> Vec<String> {
+    path.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| {
+            if let std::path::Component::Prefix(prefix) = c
+                && let std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) =
+                    prefix.kind()
+            {
+                return format!("{}:", char::from(drive).to_ascii_lowercase());
+            }
+            let part = c.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                part.to_lowercase()
+            } else {
+                part.into_owned()
+            }
+        })
+        .collect()
+}
+
 pub fn permission_tool_label(tool: &crate::kernel::event::PermissionTool) -> String {
     let name = crate::transcript::tool_card::printable_text(&tool.name);
     match tool.server.as_deref() {
@@ -213,6 +284,7 @@ impl PermissionDialog {
             selected,
             expanded: false,
             first_line: 0,
+            location: None,
         }
     }
 
@@ -236,6 +308,13 @@ impl PermissionDialog {
                 "Writes a stored password to a file or exports a keychain, so it asks in every mode.",
             ),
             _ => None,
+        }
+    }
+
+    pub fn location_rows(&self, width: usize) -> Vec<String> {
+        match &self.location {
+            Some(location) => answer_rows(&location.text, width),
+            None => Vec::new(),
         }
     }
 
@@ -272,7 +351,7 @@ impl PermissionDialog {
         if arguments_only {
             return shown + hint;
         }
-        let reason = self.reason_rows(width).len();
+        let reason = self.reason_rows(width).len() + self.location_rows(width).len();
         2 + 1 + reason + shown + hint + 1 + self.option_rows(width)
     }
 

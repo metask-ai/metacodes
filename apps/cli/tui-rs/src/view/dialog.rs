@@ -60,6 +60,13 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
         for row in d.reason_rows(width) {
             content.push(vec![Span::styled(row, theme::dim())]);
         }
+        let location_style = match &d.location {
+            Some(location) if location.outside => theme::warn(),
+            _ => theme::dim(),
+        };
+        for row in d.location_rows(width) {
+            content.push(vec![Span::styled(row, location_style)]);
+        }
     }
     for line in shown {
         content.push(vec![Span::styled(line.clone(), theme::dim())]);

@@ -1517,6 +1517,47 @@ fn an_escape_character_inside_a_burst_of_key_events_never_reaches_the_draft() {
 }
 
 #[test]
+fn a_windows_console_paste_whose_escapes_arrive_as_esc_keys_keeps_no_colour_code() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "first \x1b[31mred\x1b[0m\r\x1b[1;32mgreen\x1b[0m line",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "first red\ngreen line");
+    assert!(d.kernel.inputs.is_empty());
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["first red\ngreen line".to_string()]);
+}
+
+#[test]
+fn a_short_windows_console_paste_of_cjk_text_with_esc_keys_keeps_no_colour_code() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "错误：\x1b[31m失败\x1b[0m",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "错误：失败");
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn a_windows_console_paste_that_starts_with_an_esc_key_keeps_no_colour_code() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "\x1b[31mred\x1b[0m alert",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "red alert");
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
 fn an_esc_typed_after_a_pause_still_arms_clearing_the_draft() {
     let mut d = driver("");
     typed(&mut d, "draft");

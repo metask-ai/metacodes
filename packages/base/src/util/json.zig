@@ -552,6 +552,29 @@ pub fn extractIntField(data: []const u8, field: []const u8) u64 {
     return std.fmt.parseInt(u64, data[start..i], 10) catch 0;
 }
 
+pub fn extractSignedIntField(data: []const u8, field: []const u8) ?i64 {
+    var pat_buf: [256]u8 = undefined;
+    if (field.len >= pat_buf.len - 3) return null;
+    pat_buf[0] = '"';
+    @memcpy(pat_buf[1..][0..field.len], field);
+    pat_buf[1 + field.len] = '"';
+    pat_buf[2 + field.len] = ':';
+    const pat = pat_buf[0 .. 3 + field.len];
+    const idx = std.mem.indexOf(u8, data, pat) orelse return null;
+    var i = idx + pat.len;
+    while (i < data.len and (data[i] == ' ' or data[i] == '\t')) : (i += 1) {}
+    const start = i;
+    if (i < data.len and data[i] == '-') i += 1;
+    const digits_start = i;
+    while (i < data.len and data[i] >= '0' and data[i] <= '9') : (i += 1) {}
+    if (i == digits_start) return null;
+    if (i < data.len and switch (data[i]) {
+        ',', '}', ']', ' ', '\t', '\r', '\n' => false,
+        else => true,
+    }) return null;
+    return std.fmt.parseInt(i64, data[start..i], 10) catch null;
+}
+
 /// 顶层成员原值:`data` 是一个 JSON object 文本,返回其**顶层**(深度 1)成员 `key` 的
 /// 完整值字节(借用 data;string 含引号,object/array 含两端括号,标量原样)。
 /// 与上面的 extract*Field 不同,这里不做首次 substring 匹配:键只出现在嵌套对象里、或
@@ -810,6 +833,20 @@ test "field extractors reject oversized names without touching scratch buffers" 
     try std.testing.expect(extractStringOrNumberField("{}", long_name) == null);
     try std.testing.expect(extractBoolField("{}", long_name) == null);
     try std.testing.expectEqual(@as(u64, 0), extractIntField("{}", long_name));
+    try std.testing.expect(extractSignedIntField("{}", long_name) == null);
+}
+
+test "extractSignedIntField parses negative, zero, positive and rejects invalid values" {
+    try std.testing.expectEqual(@as(?i64, -1073741819), extractSignedIntField("{\"exit_code\":-1073741819}", "exit_code"));
+    try std.testing.expectEqual(@as(?i64, -1), extractSignedIntField("{\"exit_code\": -1}", "exit_code"));
+    try std.testing.expectEqual(@as(?i64, 0), extractSignedIntField("{\"exit_code\":0}", "exit_code"));
+    try std.testing.expectEqual(@as(?i64, 42), extractSignedIntField("{\"x\":{\"exit_code\":42}}", "exit_code"));
+    try std.testing.expect(extractSignedIntField("{\"a\":1}", "exit_code") == null);
+    try std.testing.expect(extractSignedIntField("{\"exit_code\":null}", "exit_code") == null);
+    try std.testing.expect(extractSignedIntField("{\"exit_code\":\"0\"}", "exit_code") == null);
+    try std.testing.expect(extractSignedIntField("{\"exit_code\":-}", "exit_code") == null);
+    try std.testing.expect(extractSignedIntField("{\"exit_code\":0.5}", "exit_code") == null);
+    try std.testing.expect(extractSignedIntField("{\"exit_code\":0abc}", "exit_code") == null);
 }
 
 test "unescapeString basic" {

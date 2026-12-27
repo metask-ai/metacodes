@@ -161,7 +161,8 @@ left checked cannot leave installs and updates pointing at it.
 **The door.** Before anything is drafted, the `publish` job runs `verify-dist
 --product`. For AgentCore it reads every archive, wheel and Node package back,
 compares them with each other and with the ledger, refuses anything that is not
-an AgentCore deliverable, and compares every asset with the `SHA256SUMS` of every
+an AgentCore deliverable, requires the wheel's `rg` and `metacodes-fs-helper` to be
+executable, and compares every asset with the `SHA256SUMS` of every
 published release. The job then removes the Node packages: they are the input of
 the npm packages (stage C′), and neither the release nor its `SHA256SUMS` carries
 them. For the main project it requires the units, each stating the

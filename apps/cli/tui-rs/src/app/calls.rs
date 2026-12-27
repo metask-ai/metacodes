@@ -503,7 +503,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 }
                 result(
                     state,
-                    CellKind::CommandResult,
+                    CellKind::ResultDanger,
                     &super::sessions::unlisted_line(&err),
                 )
             }
@@ -578,6 +578,13 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::TeamworkInterview(_) => super::teamwork::interview_started(state, outcome.map(|_| ())),
         Ask::GoalContinue => match outcome {
             Ok(_) => {
+                if let Some(left) = state.loop_remaining {
+                    state.transcript.push(
+                        CellKind::ResultDim,
+                        &format!("[loop continuation: {left} remaining]"),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
                 state.start_generating();
                 vec![Effect::RedrawNow]
             }

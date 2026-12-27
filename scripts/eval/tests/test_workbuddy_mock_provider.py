@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from scripts.eval.workbuddy import mock_provider
 from scripts.eval.workbuddy.mock_provider import (
     LEADERBOARD_ANCHOR_INPUT_TOKENS,
     LEADERBOARD_RESULT,
@@ -238,6 +239,26 @@ class WorkBuddyMockProviderTest(unittest.TestCase):
                 self.assertEqual(output.stat().st_mode & 0o777, 0o600)
             with self.assertRaisesRegex(ValueError, "overwrite"):
                 _private_new(output, b"replacement")
+
+    def test_private_artifact_is_not_visible_until_its_payload_is_complete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            output = root / "ready.json"
+            seen = []
+            original_write_all = mock_provider._write_all
+
+            def observed_write_all(descriptor: int, payload: bytes) -> None:
+                seen.append(output.read_bytes() if output.exists() else None)
+                original_write_all(descriptor, payload)
+                seen.append(output.read_bytes() if output.exists() else None)
+
+            with mock.patch.object(mock_provider, "_write_all", side_effect=observed_write_all):
+                _private_new(output, b'{"port": 1}\n')
+
+            self.assertEqual(seen, [None, None])
+            self.assertEqual(output.read_bytes(), b'{"port": 1}\n')
+            self.assertEqual([path.name for path in root.iterdir()], ["ready.json"])
 
     def test_cli_serves_anthropic_sse_and_audits_request_without_secret(self):
         with tempfile.TemporaryDirectory() as directory:

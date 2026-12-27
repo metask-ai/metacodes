@@ -391,8 +391,9 @@ fn renderReadme(
         \\on `PATH` also resolve.
         \\
         \\On Linux and macOS, `bin/metacodes-fs-helper` is the trusted native filesystem
-        \\executor, built from this same revision and pinned in `files`. For sandboxed
-        \\file tools, deploy it next to the Host executable or set
+        \\executor, built from this same revision and pinned in `files`. A Host that loads
+        \\the shared library from this layout uses it for sandboxed file tools. Otherwise
+        \\deploy it next to the shared library or the Host executable, or set
         \\`METACODES_SANDBOX_HELPER` to its absolute path. An enabled sandbox refuses
         \\the operation if the helper or platform backend cannot run; it never opens
         \\the target on the Host as a fallback. Windows has no sandbox backend, and its

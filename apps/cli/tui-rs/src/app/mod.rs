@@ -569,6 +569,7 @@ pub struct UiState {
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
+    pub local_windows_clipboard: bool,
     pub selection: Option<terminal::SelectionState>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
@@ -699,6 +700,7 @@ impl UiState {
             theme: crate::view::theme::Theme::default(),
             mouse: false,
             right_click_pastes: false,
+            local_windows_clipboard: false,
             selection: None,
             copied: None,
             pending_mode: None,
@@ -1327,9 +1329,21 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     held
 }
 
+fn is_paste_shortcut(state: &UiState, key: &KeyEvent) -> bool {
+    state.local_windows_clipboard
+        && key.kind != KeyEventKind::Release
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && state.viewer.is_none()
+        && state.help_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.switcher.view == agents::AgentView::Closed
+}
+
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
+            let paste_shortcut = is_paste_shortcut(state, &key);
             let key = crate::composer::normalize_key(key);
             let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
@@ -1340,6 +1354,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else {
                 false
             };
+            if paste_shortcut {
+                let mut fx = settle_burst(state, now);
+                fx.push(Effect::PasteClipboard);
+                if cleared {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
+            }
             state.key_repeat = key.kind == KeyEventKind::Repeat;
             let mut fx = dispatch_key(state, key, now);
             state.key_repeat = false;
@@ -1852,7 +1874,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         KernelMsg::UiRequest(request) => {
             state.collapse_thinking();
             let always = state.permission_places.always_comes_back();
-            state.dialog = Some(Dialog::new(request, always));
+            state.dialog = Some(Dialog::new(request, always).with_workspace(&state.info.cwd));
             state.gate = gate::Gate::new(state.answer_timing);
             state.gate.shown(state.clock);
             vec![Effect::Redraw]
@@ -2287,14 +2309,30 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         StopReason::Budget => Some((
             CellKind::Warning,
             format!(
-                "Cost budget reached after {} input and {} output tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
-                state.usage.input_tokens, state.usage.output_tokens
+                "Cost budget reached after {} tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+                budget_tokens(&state.usage)
             ),
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
             Some((CellKind::Error, format!("Error: {}", stop.name())))
         }
     }
+}
+
+fn budget_tokens(usage: &Usage) -> String {
+    if usage.cache_read_input_tokens == 0 && usage.cache_creation_input_tokens == 0 {
+        return format!(
+            "{} input and {} output",
+            usage.input_tokens, usage.output_tokens
+        );
+    }
+    format!(
+        "{} input, {} output, {} cache-read and {} cache-write",
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_creation_input_tokens
+    )
 }
 
 pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.";
@@ -3805,9 +3843,7 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     if key.kind == KeyEventKind::Release {
         return Vec::new();
     }
-    if pasted_escape(state, &key, now) {
-        return Vec::new();
-    }
+    let key = pasted_escape_as_text(state, key, now);
     let key = pasted_tab_as_text(state, key, now);
     let plain_char = matches!(key.code, KeyCode::Char(_))
         && !key
@@ -3822,12 +3858,22 @@ fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect>
     fx
 }
 
-fn pasted_escape(state: &UiState, key: &KeyEvent, now: Instant) -> bool {
-    key.code == KeyCode::Esc
-        && key.modifiers == KeyModifiers::NONE
-        && state.dialog.is_none()
-        && state.viewer.is_none()
-        && state.composer.burst_continues_at(now)
+fn pasted_escape_as_text(state: &mut UiState, key: KeyEvent, now: Instant) -> KeyEvent {
+    if key.code != KeyCode::Esc
+        || key.modifiers != KeyModifiers::NONE
+        || state.dialog.is_some()
+        || state.viewer.is_some()
+    {
+        return key;
+    }
+    if state.composer.escape_is_pasted_at(now) {
+        return KeyEvent {
+            code: KeyCode::Char('\x1b'),
+            ..key
+        };
+    }
+    state.composer.note_escape(now);
+    key
 }
 
 fn pasted_tab_as_text(state: &UiState, key: KeyEvent, now: Instant) -> KeyEvent {
