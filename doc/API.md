@@ -2859,7 +2859,7 @@ is also blocked when the hook gives no complete verdict:
 - its shell or its exec-form program cannot be started;
 - PowerShell cannot parse it, so none of it runs;
 - its `shell` or `args` value is invalid;
-- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- it writes more than 1 MiB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
   found (Claude Code applies the same rule when it falls back to PowerShell),

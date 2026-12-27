@@ -1,0 +1,3 @@
+- Fixed `PreToolUse` and `PostToolUse` hook stdin serialization so non-JSON, malformed, truncated, or invalid UTF-8 `tool_input` and `tool_response` payloads (such as `Read`, `Grep`, and MCP text results) are safely encoded as valid RFC 8259 JSON strings while valid JSON values remain structured.
+- Fixed `PreCompact` hook stdin serialization to JSON-escape `trigger`.
+- Raised the hook stdout/stderr capture ceiling from 4 KiB to 1 MiB so hooks emitting larger diagnostics, `updatedInput`, or `additionalContext` payloads are no longer terminated at 4 KiB, while keeping runaway output bounded and `PreToolUse` fail-closed if the limit is exceeded.

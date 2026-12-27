@@ -7231,6 +7231,15 @@ fn recoverDurableCapacity(args: RecoveryArgs) DurableRecovery {
     };
 }
 
+fn buildPreCompactStdin(allocator: std.mem.Allocator, trigger: []const u8, active_messages: usize, tokens: usize) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.writeAll("{\"hook_event_name\":\"PreCompact\",\"trigger\":");
+    try util_json.writeJsonString(&aw.writer, trigger);
+    try aw.writer.print(",\"active_messages\":{d},\"tokens\":{d}}}", .{ active_messages, tokens });
+    return try aw.toOwnedSlice();
+}
+
 /// 构造 PostCompact hook 的 stdin JSON(summary 是自由文本须 JSON 转义)。
 fn buildPostCompactStdin(allocator: std.mem.Allocator, trigger: []const u8, summary: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -7493,9 +7502,8 @@ fn runAutoCompactControlled(
     }
 
     if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
-        // PreCompact hook(压缩前):喂 {trigger, active_msgs, tokens},side-effect(如存盘/记忆快照),非阻塞。
         if (hookset) |hs| if (hs.hasPreCompact()) {
-            const pre_json = std.fmt.allocPrint(allocator, "{{\"hook_event_name\":\"PreCompact\",\"trigger\":\"{s}\",\"active_messages\":{d},\"tokens\":{d}}}", .{ trigger_cause, conversation.activeMessages().len, request_tokens_before }) catch null;
+            const pre_json = buildPreCompactStdin(allocator, trigger_cause, conversation.activeMessages().len, request_tokens_before) catch null;
             if (pre_json) |pj| {
                 defer allocator.free(pj);
                 if (hooks_mod.runLifecycleHooks(hs.pre_compact, allocator, "PreCompact", pj)) |ac| allocator.free(ac);
