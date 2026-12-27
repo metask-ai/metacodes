@@ -4832,12 +4832,8 @@ metacodes-core.transcript.validateCustomTitle: fn validateCustomTitle(title: []c
 metacodes-core.transcript.createdAtMsFromSessionId: fn createdAtMsFromSessionId(id: []const u8) ?i64
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
+metacodes-core.transcript.CwdHashes: const = ppaths.CwdHashes
 metacodes-core.transcript.canonicalSessionCwd: fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8
-metacodes-core.transcript.CwdHashes: struct
-metacodes-core.transcript.CwdHashes.canonical: [16]u8
-metacodes-core.transcript.CwdHashes.legacy: [2][16]u8 = @splat(@splat(0))
-metacodes-core.transcript.CwdHashes.legacy_len: usize = 0
-metacodes-core.transcript.CwdHashes.legacySlice: fn legacySlice(self: *const CwdHashes) []const [16]u8
 metacodes-core.transcript.ResolvedSessionPath: struct
 metacodes-core.transcript.ResolvedSessionPath.path: []u8
 metacodes-core.transcript.ResolvedSessionPath.cwd_hash: [16]u8
@@ -5302,6 +5298,9 @@ metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.m
 metacodes-core.session_migrate.LeftInPlace: struct
 metacodes-core.session_migrate.LeftInPlace.sessions_root: []const u8
 metacodes-core.session_migrate.LeftInPlace.shared_dir: []const u8
+metacodes-core.session_migrate.LeftInPlace.current_dir: ?[]const u8 = null
+metacodes-core.session_migrate.LeftInPlace.raw_cwd: ?[]const u8 = null
+metacodes-core.session_migrate.LeftInPlace.session_id: ?SessionId = null
 metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void
 metacodes-core.session_migrate.MutationRoots: struct
 metacodes-core.session_migrate.MutationRoots.sessions_root: []const u8

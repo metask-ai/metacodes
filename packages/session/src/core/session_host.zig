@@ -940,6 +940,9 @@ pub const SessionHost = struct {
                                 restore.left_in_place = .{
                                     .sessions_root = sessions_root.path,
                                     .shared_dir = try transcript.sessionDir(request_arena.allocator(), sessions_root, session_cwd, id),
+                                    .current_dir = f.path,
+                                    .raw_cwd = policy.root,
+                                    .session_id = id,
                                 };
                             },
                         }

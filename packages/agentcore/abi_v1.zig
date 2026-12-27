@@ -8907,6 +8907,9 @@ fn buildAbiSession(
         .left_in_place = if (shared_dir) |dir| if (std.mem.eql(u8, dir, saved_dir.?)) null else .{
             .sessions_root = config.transcript.?.state_root.path,
             .shared_dir = dir,
+            .current_dir = saved_dir.?,
+            .raw_cwd = config.workspace.root,
+            .session_id = saved_id,
         } else null,
     };
     defer if (saved_read.session_lock) |*lock| lock.release();

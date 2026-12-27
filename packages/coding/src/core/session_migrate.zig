@@ -1552,9 +1552,38 @@ pub fn moveForResume(
 pub const LeftInPlace = struct {
     sessions_root: []const u8,
     shared_dir: []const u8,
+    current_dir: ?[]const u8 = null,
+    raw_cwd: ?[]const u8 = null,
+    session_id: ?SessionId = null,
 
     pub fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void {
         if (isMoverActive(self.sessions_root) or sessionDirHasPayload(self.shared_dir)) return error.MigrationLockBusy;
+        const cwd = self.raw_cwd orelse return;
+        const sid = self.session_id orelse return;
+        const hashes = transcript.sessionCwdHashes(std.heap.page_allocator, cwd) catch return error.MigrationLockBusy;
+        if (self.hasCandidatePayload(hashes, sid)) return error.MigrationLockBusy;
+    }
+
+    fn hasCandidatePayload(self: LeftInPlace, hashes: transcript.CwdHashes, sid: SessionId) bool {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.fmt.bufPrint(&dir_buf, "{s}/projects/{s}/{s}", .{ self.sessions_root, hashes.canonical[0..], sid.asSlice() })) |dir| {
+            if (!self.isCurrentDir(dir) and sessionDirHasPayload(dir)) return true;
+        } else |_| {
+            return true;
+        }
+        for (hashes.legacySlice()) |legacy_hash| {
+            if (std.fmt.bufPrint(&dir_buf, "{s}/projects/{s}/{s}", .{ self.sessions_root, legacy_hash[0..], sid.asSlice() })) |dir| {
+                if (!self.isCurrentDir(dir) and sessionDirHasPayload(dir)) return true;
+            } else |_| {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn isCurrentDir(self: LeftInPlace, candidate: []const u8) bool {
+        const current = self.current_dir orelse return false;
+        return std.mem.eql(u8, candidate, current);
     }
 };
 
@@ -3558,6 +3587,53 @@ test "L2 session_migrate: a session stays in its old directory only while nobody
     try left.confirm();
     try testWriteFile(allocator, shared_dir, "meta.json", "{}");
     try std.testing.expectError(error.MigrationLockBusy, left.confirm());
+}
+
+test "L2 session_migrate: LeftInPlace.confirm checks legacy project directory names under sessions_root and skips current_dir" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const work_dir = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(work_dir);
+    try util_fs.mkdirParents(work_dir);
+    const raw_cwd = try std.fmt.allocPrint(allocator, "{s}/", .{work_dir});
+    defer allocator.free(raw_cwd);
+    const hashes = try transcript.sessionCwdHashes(allocator, raw_cwd);
+    try std.testing.expect(hashes.legacySlice().len >= 1);
+    const legacy_hash = hashes.legacySlice()[0];
+    const sid = transcript.genSessionId();
+
+    const sessions_root = try std.fmt.allocPrint(allocator, "{s}/shared", .{base});
+    defer allocator.free(sessions_root);
+    const shared_dir = try transcript.sessionDirForHash(allocator, .{ .path = sessions_root }, hashes.canonical[0..], sid);
+    defer allocator.free(shared_dir);
+    const legacy_shared_dir = try transcript.sessionDirForHash(allocator, .{ .path = sessions_root }, legacy_hash[0..], sid);
+    defer allocator.free(legacy_shared_dir);
+    const old_root_dir = try std.fmt.allocPrint(allocator, "{s}/old/projects/{s}/{s}", .{ base, legacy_hash[0..], sid.asSlice() });
+    defer allocator.free(old_root_dir);
+
+    const left_from_old: LeftInPlace = .{
+        .sessions_root = sessions_root,
+        .shared_dir = shared_dir,
+        .current_dir = old_root_dir,
+        .raw_cwd = raw_cwd,
+        .session_id = sid,
+    };
+    try left_from_old.confirm();
+
+    try testWriteFile(allocator, legacy_shared_dir, "meta.json", "{}");
+    try std.testing.expectError(error.MigrationLockBusy, left_from_old.confirm());
+
+    const left_in_legacy_shared: LeftInPlace = .{
+        .sessions_root = sessions_root,
+        .shared_dir = shared_dir,
+        .current_dir = legacy_shared_dir,
+        .raw_cwd = raw_cwd,
+        .session_id = sid,
+    };
+    try left_in_legacy_shared.confirm();
 }
 
 test "L2 session_migrate: Windows sharing violation retry via migrate() preserves staging and source on exhaustion and succeeds on bounded retry" {
