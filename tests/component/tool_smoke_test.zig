@@ -16,6 +16,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const cc = @import("test_core");
+const bash_result_assert = @import("../helpers/bash_result_assert.zig");
 
 const tools = cc.tools;
 const ToolContext = cc.tool_context.ToolContext;
@@ -84,8 +85,7 @@ test "L2 smoke: Bash echo → stdout 含输出, exit_code 0" {
     var ctx = simpleCtx(a);
     const out = try dispatchOk(&ctx, "Bash", "{\"command\":\"echo cc_smoke_hello\"}");
     defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "cc_smoke_hello") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"exit_code\":0") != null);
+    try bash_result_assert.expectResult(out, false, &.{ "cc_smoke_hello", "\"exit_code\":0" });
 }
 
 test "L2 smoke: Bash 非零退出 → exit_code 透传" {
@@ -93,7 +93,7 @@ test "L2 smoke: Bash 非零退出 → exit_code 透传" {
     var ctx = simpleCtx(a);
     const out = try dispatchOk(&ctx, "Bash", "{\"command\":\"exit 3\"}");
     defer a.free(out);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"exit_code\":3") != null);
+    try bash_result_assert.expectResult(out, false, &.{"\"exit_code\":3"});
 }
 
 // ============================================================================

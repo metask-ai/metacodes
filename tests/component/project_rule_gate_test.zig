@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const cc = @import("test_core");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
+const bash_result_assert = @import("../helpers/bash_result_assert.zig");
 
 const GovernedGateProbe = struct {
     pre_calls: usize = 0,
@@ -1494,12 +1495,7 @@ test "L2 governed executeOne rejects detached Bash and Monitor before process cr
                 for (refs) |*ref| ref.deinit(allocator);
                 allocator.free(refs);
             };
-            try std.testing.expect(!done.is_error);
-            try std.testing.expect(std.mem.indexOf(
-                u8,
-                done.content orelse return error.MissingToolResult,
-                "governed-sync",
-            ) != null);
+            try bash_result_assert.expectResult(done.content, done.is_error, &.{"governed-sync"});
         },
         else => return error.UnexpectedToolResult,
     }
