@@ -817,6 +817,7 @@ pub const LostCause = union(enum) {
     unrunnable,
     strict_exit: struct { code: u8, reason: StrictReason },
     output_cut_off,
+    ended_unexpectedly,
     aborted,
     unreadable,
     out_of_memory,
@@ -860,6 +861,7 @@ pub const LostVerdict = struct {
                 .sh_without_shell => try w.print("has no \"shell\" and its command could not be run in sh (exit {d}); the tool call was blocked. Add \"shell\": \"powershell\" or \"shell\": \"bash\" to the hook.", .{strict.code}),
             },
             .output_cut_off => try w.print("wrote more than {d} bytes, so its verdict was cut off; the tool call was blocked.", .{HOOK_OUTPUT_MAX_BYTES}),
+            .ended_unexpectedly => try w.writeAll("did not run to completion; the tool call was blocked."),
             .aborted => try w.writeAll("was stopped before it gave a verdict; the tool call was blocked."),
             .unreadable => try w.writeAll("output could not be read; the tool call was blocked."),
             .out_of_memory => try w.writeAll("could not run for lack of memory; the tool call was blocked."),
@@ -1330,12 +1332,12 @@ fn runOneHookFull(alloc: std.mem.Allocator, hook: HookCommand, stdin_json: []con
     defer alloc.free(r.stdout);
     defer alloc.free(r.stderr);
     if (r.timed_out) log.warn("hook", "hook 超时被杀(保留部分输出判决): {s}", .{cmd});
-    if (built.powershell and !r.timed_out and !startedMarkSeen(r.stdout)) {
+    const ended_unexpectedly = unexpectedHookExit(builtin.os.tag, r.exit_code);
+    if (built.powershell and !r.timed_out and r.capture_complete and !ended_unexpectedly and !startedMarkSeen(r.stdout)) {
         log.warn("hook", "PowerShell could not parse the hook: {s}", .{cmd});
         return .{ .failed = .not_parsed };
     }
     const stdout = if (marked) afterStartedMark(r.stdout) else r.stdout;
-    // 超时/被 kill(exit_code 负)→ 非 exit-2,走 stdout 决策;正常退出取实 exit code(exit 2 = block)。
     const exit_code: u8 = if (r.timed_out) 1 else if (r.exit_code >= 0 and r.exit_code <= 255) @intCast(r.exit_code) else 1;
 
     var result = OneHookResult{ .exit_code = exit_code, .strict = strict };
@@ -1375,7 +1377,12 @@ fn runOneHookFull(alloc: std.mem.Allocator, hook: HookCommand, stdin_json: []con
     }
     if (r.timed_out) return .{ .cut_short = .{ .partial = result, .cause = timeoutCause(limit, marked, r.timeout_stage) } };
     if (!r.capture_complete) return .{ .cut_short = .{ .partial = result, .cause = .output_cut_off } };
+    if (ended_unexpectedly) return .{ .cut_short = .{ .partial = result, .cause = .ended_unexpectedly } };
     return .{ .answered = result };
+}
+
+fn unexpectedHookExit(os_tag: std.Target.Os.Tag, exit_code: i32) bool {
+    return if (os_tag == .windows) process.ntStatusCrashCode(os_tag, exit_code) != null else exit_code < 0;
 }
 
 fn timeoutCause(limit: HookLimit, marked: bool, stage: ?process.TimeoutStage) LostCause {
@@ -1635,6 +1642,93 @@ test "runPreToolUseFull: a hook stopped by an abort blocks" {
     defer if (r.modified_input) |mi| alloc.free(mi);
     try testing.expect(r.decision() == .block);
     try expectLost(r, .aborted);
+    try noticeContains(r.outcome.lost, "was stopped before it gave a verdict; the tool call was blocked.");
+}
+
+test "runPreToolUse: a hook ended by a signal leaves the call blocked" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const lost = try expectPreLost(.{ .command = "kill -KILL $$" }, .ended_unexpectedly);
+    try noticeContains(lost, "did not run to completion; the tool call was blocked.");
+}
+
+test "runPreToolUse: a partial denial from a hook ended by a signal remains a denial" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const hook: HookCommand = .{ .command = "printf '{\"decision\":\"block\",\"reason\":\"keep denied\"}'; kill -KILL $$" };
+    try expectPre(hook, .block);
+    const run = runOne(testing.allocator, hook);
+    switch (run) {
+        .cut_short => |cut| {
+            defer cut.partial.deinit(testing.allocator);
+            try testing.expectEqual(HookDecision.block, cut.partial.decision);
+            try testing.expectEqual(std.meta.Tag(LostCause).ended_unexpectedly, std.meta.activeTag(cut.cause));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "runPreToolUse: ordinary nonzero exits keep their decisions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectPre(.{ .command = "exit 1" }, .proceed);
+    try expectPre(.{ .command = "exit 3" }, .proceed);
+    try expectPre(.{ .command = "exit 2" }, .block);
+}
+
+test "runPreToolUse: incomplete output from a signal-ended hook blocks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const lost = try expectPreLost(.{ .command = "printf '{\"deci'; kill -KILL $$" }, .ended_unexpectedly);
+    try noticeContains(lost, "did not run to completion; the tool call was blocked.");
+}
+
+test "runPreToolUse: a shell-reported signal status keeps its ordinary exit decision" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    try expectPre(.{ .command = "sh -c 'kill -KILL $$'; exit $?" }, .proceed);
+}
+
+test "runStopHooks: a hook ended by a signal does not block the stop" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const commands = [_]HookCommand{.{ .command = "kill -KILL $$" }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &commands }};
+    var result = runStopHooks(&entries, testing.allocator, "{}", null);
+    defer result.deinit(testing.allocator);
+    try testing.expect(!result.blocked);
+    try testing.expect(result.reason == null);
+}
+
+test "runStopHooks: a partial denial from a signal-ended hook keeps its reason" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const commands = [_]HookCommand{.{ .command = "printf '{\"decision\":\"block\",\"reason\":\"keep denied\"}'; kill -KILL $$" }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &commands }};
+    var result = runStopHooks(&entries, testing.allocator, "{}", null);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.blocked);
+    try testing.expectEqualStrings("keep denied", result.reason.?);
+}
+
+test "nonblocking hook events keep partial output after a signal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const commands = [_]HookCommand{.{ .command = "printf '{\"additionalContext\":\"kept\"}'; kill -KILL $$" }};
+    const entries = [_]HookEntry{.{ .matcher = "*", .commands = &commands }};
+    const set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &entries, .allocator = testing.allocator };
+    const post = runPostToolUse(&set, testing.allocator, "Bash", "{}", "{}", null);
+    defer if (post) |value| testing.allocator.free(value);
+    try testing.expectEqualStrings("kept", post.?);
+    for ([_][]const u8{ "PreCompact", "PostCompact" }) |event_name| {
+        const output = runLifecycleHooks(&entries, testing.allocator, event_name, "{}");
+        defer if (output) |value| testing.allocator.free(value);
+        try testing.expectEqualStrings("kept", output.?);
+    }
+}
+
+test "unexpectedHookExit recognizes signal and Windows error status only" {
+    try testing.expect(unexpectedHookExit(.macos, -9));
+    try testing.expect(unexpectedHookExit(.linux, -15));
+    try testing.expect(!unexpectedHookExit(.macos, 1));
+    try testing.expect(!unexpectedHookExit(.macos, 3));
+    try testing.expect(!unexpectedHookExit(.macos, 2));
+    try testing.expect(unexpectedHookExit(.windows, @bitCast(@as(u32, 0xC0000005))));
+    try testing.expect(!unexpectedHookExit(.windows, 256));
+    try testing.expect(!unexpectedHookExit(.windows, 259));
+    try testing.expect(!unexpectedHookExit(.windows, @bitCast(@as(u32, 0x80000001))));
 }
 
 test "runPreToolUse: a verdict past the captured output limit blocks" {
@@ -1647,7 +1741,9 @@ test "runPreToolUse: a verdict past the captured output limit blocks" {
     const entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &cmds }};
     const set = HookSet{ .pre_tool_use = &entries, .allocator = alloc };
     try testing.expect(preVerdictAtExit(&set, alloc, "Bash", "{}") == .block);
-    try expectLost(preAtExit(&set, alloc, null), .output_cut_off);
+    const result = preAtExit(&set, alloc, null);
+    try expectLost(result, .output_cut_off);
+    try noticeContains(result.outcome.lost, "so its verdict was cut off; the tool call was blocked.");
 }
 
 test "runPreToolUse: a verdict written in pieces with pauses before the exit still blocks" {

@@ -1,0 +1,1 @@
+- Hooks ended by a POSIX signal or Windows error-level NTSTATUS now use the same incomplete-result handling as timed-out hooks. PreToolUse blocks a tool call unless the captured output already denies it; other hook events keep their existing decision handling.

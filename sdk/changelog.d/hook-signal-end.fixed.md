@@ -1,0 +1,1 @@
+- AgentCore Hosts now receive the existing hook notification and blocked tool result when a PreToolUse hook ends by a POSIX signal or Windows error-level NTSTATUS before giving a complete decision.
