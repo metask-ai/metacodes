@@ -1772,16 +1772,17 @@ fn a_bare_resume_in_a_terminal_lists_the_real_saved_sessions_and_enter_resumes_t
         Step::Text("resumed reply".into()),
     ]);
     let mut dir = tempfile::tempdir().expect("workspace");
-    for prompt in ["older notes", "fix the build"] {
+    for (prompt, answer) in [
+        ("older notes", "⏺ older reply"),
+        ("fix the build", "⏺ latest reply"),
+    ] {
         let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
         s.wait_for("first frame", |s| s.status().contains("input"));
+        let asked = provider.bodies().len();
         type_line(&mut s, prompt);
-        s.wait_for("run ended", |s| {
-            s.status().contains("input") && !provider.bodies().is_empty()
-        });
-        s.wait_for("answer", |s| {
-            screen_has(s, "⏺ older reply") || screen_has(s, "⏺ latest reply")
-        });
+        s.wait_for("request", |_| provider.bodies().len() > asked);
+        s.wait_for("answer", |s| screen_has(s, answer));
+        s.wait_for("run ended", |s| s.status().contains("input"));
         dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
         quit(&mut s);
     }
