@@ -83,6 +83,7 @@ pub const DEFAULT_OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 
 pub const OpenAIClient = struct {
     pub const RefreshFn = token_refresh_mod.RefreshFn;
+    pub const AbortableRefreshFn = token_refresh_mod.AbortableRefreshFn;
     allocator: std.mem.Allocator,
     /// Read when each request's header is built (see `client_mod.Client.credential`).
     credential: credential_mod.Credential,
@@ -160,6 +161,10 @@ pub const OpenAIClient = struct {
 
     pub fn setRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn) void {
         self.token_refresh.setRefreshCallback(ctx, callback);
+    }
+
+    pub fn setAbortableRefreshCallback(self: *OpenAIClient, ctx: *anyopaque, callback: RefreshFn, abortable: ?AbortableRefreshFn) void {
+        self.token_refresh.setAbortableRefreshCallback(ctx, callback, abortable);
     }
 
     /// 本次请求的实际端点:显式 base_url 优先,否则按 protocol 选官方端点。
@@ -421,10 +426,10 @@ pub const OpenAIClient = struct {
         retry_hint: *client_mod.RetryHint,
     ) !StreamHandle {
         self.last_retry_attempt = 0;
-        self.token_refresh.renewBeforeSend(self.allocator, &self.credential, &self.base_url, "openai");
+        try self.token_refresh.renewBeforeSendAbortable(self.allocator, &self.credential, &self.base_url, abort, "openai");
         return self.doStream(body, abort, dialect, content_chunks, image_placeholder_ids, generation_tokens, 0, retry_hint) catch |err| {
             if (err != error.TokenExpired and err != error.CredentialRejected) return err;
-            try self.token_refresh.refreshExpired(self.allocator, &self.credential, &self.base_url);
+            try self.token_refresh.refreshExpiredAbortable(self.allocator, &self.credential, &self.base_url, abort);
             self.last_retry_attempt = 1;
             retry_hint.* = .{};
             model_error.nextSendIs(.token_replay);

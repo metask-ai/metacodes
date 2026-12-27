@@ -520,6 +520,7 @@ pub fn sessionMiss(err: MetaskSessionError) PinMissing {
         error.RefreshRejected => .{ .why = "the Metask sign-in has expired", .sign_in_again = .metask },
         error.GatewayChanged => .{ .why = "Metask's model gateway changed; start again to use the saved session" },
         error.RefreshFailed => .{ .why = "no connection while renewing the Metask session" },
+        error.Aborted => .{ .why = "renewing the Metask session was cancelled" },
         error.MalformedTokenResponse => .{ .why = "Metask's answer to renewing the session was not understood" },
         error.OutOfMemory, error.PersistFailed, error.NoHome, error.PathTooLong => .{ .why = "the renewed Metask session could not be saved" },
     };

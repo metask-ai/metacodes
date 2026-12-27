@@ -68,6 +68,7 @@ pub const api = struct {
     pub const silent_address_test_support = @import("metacodes-ai").api.silent_address_test_support;
     pub const stored_sign_in = @import("metacodes-ai").api.stored_sign_in;
     pub const stream = @import("metacodes-ai").api.stream;
+    pub const token_refresh = @import("metacodes-ai").api.token_refresh;
     pub const dialects = struct {
         pub const registry = @import("metacodes-ai").api.dialects.registry;
     };

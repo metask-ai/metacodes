@@ -136,6 +136,7 @@ const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const selection_credentials = @import("metacodes-internal").api.selection_credentials;
 const provider_profile_mod = @import("metacodes-internal").provider.profile;
 const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
+const token_refresh_mod = @import("metacodes-internal").api.token_refresh;
 const oauth_revoke_mod = @import("metacodes-internal").api.oauth_revoke;
 const metask_oauth_mod = @import("metacodes-internal").api.metask_oauth;
 const provider_mod = @import("metacodes-internal").api.provider;
@@ -694,8 +695,9 @@ pub const App = struct {
     /// within one call.
     oauth_session: ?provider_oauth_mod.Session = null,
     oauth_session_provider: ?provider_ids_mod.Slug = null,
-    oauth_session_guard: sync.Mutex = .{},
+    oauth_session_guard: token_refresh_mod.SessionBorrowGate = .{},
     oauth_exchange_timeout_ms: u32 = oauth_exchange_mod.EXCHANGE_TIMEOUT_MS,
+    oauth_shutdown_grace_ms: u32 = provider_oauth_mod.DEFAULT_SHUTDOWN_GRACE_MS,
     oauth_renewal_route: std.atomic.Value(?*const OAuthRenewalRoute) = .init(null),
     retained_renewal_routes: std.ArrayList(*OAuthRenewalRoute) = .empty,
     /// The route the live clients were last bound to (`bindCommittedSelection`),
@@ -1600,11 +1602,19 @@ pub const App = struct {
     }
 
     fn refreshMetaskToken(ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8 {
-        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .any);
+        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .any, null);
+    }
+
+    fn refreshMetaskTokenAbortable(ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8, abort: ?*const AbortSignal) anyerror![]u8 {
+        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .any, abort);
     }
 
     fn refreshIssuedMetaskToken(ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8) anyerror![]u8 {
-        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .issued_by_session);
+        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .issued_by_session, null);
+    }
+
+    fn refreshIssuedMetaskTokenAbortable(ctx: *anyopaque, allocator: std.mem.Allocator, stale_access_token: []const u8, abort: ?*const AbortSignal) anyerror![]u8 {
+        return metaskTokenAfterExpiry(@ptrCast(@alignCast(ctx)), allocator, stale_access_token, .issued_by_session, abort);
     }
 
     fn metaskTokenAfterExpiry(
@@ -1612,9 +1622,11 @@ pub const App = struct {
         allocator: std.mem.Allocator,
         stale_access_token: []const u8,
         lineage: enum { any, issued_by_session },
+        abort: ?*const AbortSignal,
     ) anyerror![]u8 {
-        app.oauth_session_guard.lock();
-        defer app.oauth_session_guard.unlock();
+        if (abort) |signal| try signal.throwIfAborted();
+        try app.oauth_session_guard.borrowAbortable(abort);
+        defer app.oauth_session_guard.releaseBorrow();
         // Metask's sign-in only. A `/model` switch to another OAuth provider
         // makes the process's session that provider's (`oauthAccessToken`):
         // its refresh token is not Metask's to see, nor its token a Metask
@@ -1622,37 +1634,44 @@ pub const App = struct {
         const owner = app.oauth_session_provider orelse return error.NoTokens;
         if (!owner.eqlText("metask")) return error.NoTokens;
         const session = if (app.oauth_session) |*loaded| loaded else return error.NoTokens;
-        if (!metaskGatewayServes(session, app.config.base_url orelse return error.GatewayChanged)) return error.GatewayChanged;
+        if (!metaskGatewayServes(session, app.config.base_url orelse return error.GatewayChanged) and !session.hasPendingPersist()) return error.GatewayChanged;
         var site_buf: [1024]u8 = undefined;
         const token_url = try metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf);
         var exchange = oauth_exchange_mod.MetaskHttpExchange{
             .allocator = app.allocator,
-            .io = app.api_client.http_client.io,
+            .io = app.provider_io.io(),
             .token_url = token_url,
             .timeout_ms = app.oauth_exchange_timeout_ms,
         };
         const now = @import("metacodes-internal").util.time.nowUnix();
+        const cancel = token_refresh_mod.cancelCheck(abort);
         const token = switch (lineage) {
-            .any => try session.refreshIfStale(now, exchange.exchange(), stale_access_token),
-            .issued_by_session => try session.refreshIssued(now, exchange.exchange(), stale_access_token),
+            .any => try session.refreshIfStaleAbortable(now, exchange.exchange(), stale_access_token, cancel),
+            .issued_by_session => try session.refreshIssuedAbortable(now, exchange.exchange(), stale_access_token, cancel),
         };
         defer provider_oauth_mod.secureFree(app.allocator, token);
         return allocator.dupe(u8, token);
     }
 
     fn renewRouteTokenBeforeSend(ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8) anyerror!?[]u8 {
+        return renewRouteTokenBeforeSendAbortable(ctx, allocator, current_access_token, null);
+    }
+
+    fn renewRouteTokenBeforeSendAbortable(ctx: *anyopaque, allocator: std.mem.Allocator, current_access_token: []const u8, abort: ?*const AbortSignal) anyerror!?[]u8 {
+        if (abort) |signal| try signal.throwIfAborted();
         const app: *App = @ptrCast(@alignCast(ctx));
         const route = app.oauth_renewal_route.load(.acquire) orelse return null;
-        app.oauth_session_guard.lock();
-        defer app.oauth_session_guard.unlock();
+        try app.oauth_session_guard.borrowAbortable(abort);
+        defer app.oauth_session_guard.releaseBorrow();
         const owner = app.oauth_session_provider orelse return null;
         if (!owner.eql(route.provider)) return null;
         const session = if (app.oauth_session) |*loaded| loaded else return null;
         const now = @import("metacodes-internal").util.time.nowUnix();
-        const io = app.api_client.http_client.io;
+        const io = app.provider_io.io();
+        const cancel = token_refresh_mod.cancelCheck(abort);
         const replacement = switch (route.exchange) {
             .metask => blk: {
-                if (!metaskGatewayServes(session, app.config.base_url orelse return null)) return null;
+                if (!metaskGatewayServes(session, app.config.base_url orelse return null) and !session.hasPendingPersist()) return null;
                 var site_buf: [1024]u8 = undefined;
                 var exchange = oauth_exchange_mod.MetaskHttpExchange{
                     .allocator = app.allocator,
@@ -1660,7 +1679,7 @@ pub const App = struct {
                     .token_url = try metask_oauth_mod.tokenUrl(metask_oauth_mod.siteUrl(), &site_buf),
                     .timeout_ms = app.oauth_exchange_timeout_ms,
                 };
-                break :blk try session.replacementAccessToken(now, exchange.exchange(), current_access_token);
+                break :blk try session.replacementAccessTokenAbortable(now, exchange.exchange(), current_access_token, cancel);
             },
             .form => |endpoint| blk: {
                 var exchange = oauth_exchange_mod.HttpExchange{
@@ -1669,7 +1688,7 @@ pub const App = struct {
                     .endpoint = .{ .token_url = endpoint.token_url, .client_id = session.clientIdFor(endpoint.declared_client_id) },
                     .timeout_ms = app.oauth_exchange_timeout_ms,
                 };
-                break :blk try session.replacementAccessToken(now, exchange.exchange(), current_access_token);
+                break :blk try session.replacementAccessTokenAbortable(now, exchange.exchange(), current_access_token, cancel);
             },
         } orelse return null;
         defer provider_oauth_mod.secureFree(app.allocator, replacement);
@@ -1677,13 +1696,13 @@ pub const App = struct {
     }
 
     fn tokenRenewalHook(app: *App) client_mod.PreSendRenewal {
-        return .{ .ctx = @ptrCast(app), .run = renewRouteTokenBeforeSend };
+        return .{ .ctx = @ptrCast(app), .run = renewRouteTokenBeforeSend, .run_abortable = renewRouteTokenBeforeSendAbortable };
     }
 
     fn childTokenRenewal(app: *App) client_mod.TokenRenewal {
         return .{
             .before_send = app.tokenRenewalHook(),
-            .after_token_expired = .{ .ctx = @ptrCast(app), .run = refreshIssuedMetaskToken },
+            .after_token_expired = .{ .ctx = @ptrCast(app), .run = refreshIssuedMetaskToken, .run_abortable = refreshIssuedMetaskTokenAbortable },
         };
     }
 
@@ -1696,9 +1715,23 @@ pub const App = struct {
         provider: ?provider_ids_mod.Slug,
     };
 
+    fn notifyOAuthSessionShutdown(app: *App) void {
+        app.oauth_session_guard.borrowForNotify();
+        defer app.oauth_session_guard.releaseBorrow();
+        if (app.oauth_session) |*held| {
+            held.shutdown_grace_ms = app.oauth_shutdown_grace_ms;
+            held.beginShutdown();
+        }
+    }
+
     fn takeOAuthSession(app: *App) SetAsideOAuthSession {
-        app.oauth_session_guard.lock();
-        defer app.oauth_session_guard.unlock();
+        app.notifyOAuthSessionShutdown();
+        app.oauth_session_guard.lockExclusive();
+        defer app.oauth_session_guard.unlockExclusive();
+        if (app.oauth_session) |*held| {
+            held.shutdown_grace_ms = app.oauth_shutdown_grace_ms;
+            held.drainBackground();
+        }
         const taken: SetAsideOAuthSession = .{ .session = app.oauth_session, .provider = app.oauth_session_provider };
         app.oauth_session = null;
         app.oauth_session_provider = null;
@@ -1706,10 +1739,15 @@ pub const App = struct {
     }
 
     fn installOAuthSession(app: *App, session: ?provider_oauth_mod.Session, owner: ?provider_ids_mod.Slug) void {
-        app.oauth_session_guard.lock();
-        defer app.oauth_session_guard.unlock();
-        if (app.oauth_session) |*old| old.deinit();
+        app.notifyOAuthSessionShutdown();
+        app.oauth_session_guard.lockExclusive();
+        defer app.oauth_session_guard.unlockExclusive();
+        if (app.oauth_session) |*old| {
+            old.shutdown_grace_ms = app.oauth_shutdown_grace_ms;
+            old.deinit();
+        }
         app.oauth_session = session;
+        if (app.oauth_session) |*installed| installed.shutdown_grace_ms = app.oauth_shutdown_grace_ms;
         app.oauth_session_provider = owner;
     }
 
@@ -1747,8 +1785,8 @@ pub const App = struct {
     fn armMetaskRefresh(app: *App, armed: bool) void {
         app.armTokenRenewal(if (armed) &OAuthRenewalRoute.metask else null);
         if (armed) {
-            app.api_client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
-            if (app.openai_client) |*client| client.setRefreshCallback(@ptrCast(app), refreshMetaskToken);
+            app.api_client.setAbortableRefreshCallback(@ptrCast(app), refreshMetaskToken, refreshMetaskTokenAbortable);
+            if (app.openai_client) |*client| client.setAbortableRefreshCallback(@ptrCast(app), refreshMetaskToken, refreshMetaskTokenAbortable);
             return;
         }
         app.api_client.token_refresh.disarm();
@@ -2941,6 +2979,11 @@ pub const App = struct {
         if (app.agent_jobs) |*aj| aj.deinit();
         // Swarm:abort+join 全 teammate → free（必须早于共享资源释放，同 agent_jobs 理由）。
         app.swarm.deinit();
+        if (app.oauth_session) |*session| {
+            session.shutdown_grace_ms = app.oauth_shutdown_grace_ms;
+            session.deinit();
+            app.oauth_session = null;
+        }
         if (app.transcript_writer) |*w| {
             w.settleMeta(&app.conversation);
             w.deinit();
@@ -2965,7 +3008,6 @@ pub const App = struct {
             app.allocator.destroy(worker);
             slot.* = null;
         };
-        if (app.oauth_session) |*session| session.deinit();
         for (app.retained_renewal_routes.items) |route| route.destroy(app.allocator);
         app.retained_renewal_routes.deinit(app.allocator);
         if (app.provider_host) |host| host.destroy();
@@ -3462,6 +3504,8 @@ pub const App = struct {
     }
 
     fn metaskSessionToken(app: *App, gateway: []const u8) ?[]u8 {
+        app.oauth_session_guard.borrowAbortable(null) catch unreachable;
+        defer app.oauth_session_guard.releaseBorrow();
         const owner = app.oauth_session_provider orelse return app.storedMetaskToken(gateway);
         if (!owner.eqlText("metask")) return app.storedMetaskToken(gateway);
         const session = if (app.oauth_session) |*held| held else return null;
@@ -3476,6 +3520,8 @@ pub const App = struct {
     }
 
     fn metaskSignInServes(app: *App, endpoint: []const u8) bool {
+        app.oauth_session_guard.borrowAbortable(null) catch unreachable;
+        defer app.oauth_session_guard.releaseBorrow();
         const owner = app.oauth_session_provider orelse return false;
         if (!owner.eqlText("metask")) return false;
         const session = if (app.oauth_session) |*held| held else return false;
@@ -3912,14 +3958,13 @@ pub const App = struct {
         if (built.id.eqlText("metask") and !app.metaskSignInListed()) return null;
         if (!selection_credentials.servesOAuth(built)) return null;
 
-        // One session per provider, kept for the process: single flight is a
-        // property of the object, so a fresh one per call would let two callers
-        // both refresh and make the loser present a rotated-away token.
-        const same_provider = if (app.oauth_session_provider) |id| id.eql(built.id) else false;
-        if (!same_provider) {
+        while (true) {
+            app.oauth_session_guard.borrowAbortable(null) catch unreachable;
+            const same_provider = if (app.oauth_session_provider) |id| id.eql(built.id) else false;
+            if (same_provider and app.oauth_session != null) break;
+            app.oauth_session_guard.releaseBorrow();
+
             var loaded = try provider_oauth_mod.Session.initHome(app.allocator, app.stateRoot(), built.id);
-            // No stored login is not an error: the provider simply falls
-            // through to its API-key aliases.
             if (!(loaded.load() catch false)) {
                 loaded.deinit();
                 app.dropOAuthSession();
@@ -3927,21 +3972,23 @@ pub const App = struct {
             }
             app.installOAuthSession(loaded, built.id);
         }
-        const session = &app.oauth_session.?;
+        defer app.oauth_session_guard.releaseBorrow();
+        const session = if (app.oauth_session) |*held| held else return null;
 
-        const before = session.generation;
-        const token = try selection_credentials.exchangeAccessToken(session, built, app.allocator, app.api_client.http_client.io, now_seconds, app.oauth_exchange_timeout_ms);
+        const before = session.statusSnapshot().generation;
+        const token = try selection_credentials.exchangeAccessToken(session, built, app.allocator, app.provider_io.io(), now_seconds, app.oauth_exchange_timeout_ms);
 
         // The session is the only thing that knows this credential's expiry, so
         // it is the only thing that can warn before a turn fails. A refresh
         // that happened is also a status change a UI may want to show.
         if (app.provider_host) |host| {
-            if (session.tokens) |current| {
-                if (current.expires_at - now_seconds <= provider_host_mod.Host.CREDENTIAL_EXPIRY_WARNING_SECONDS) {
-                    host.kernel.noteCredentialExpiring(built.id, built.id, current.expires_at);
+            const after = session.statusSnapshot();
+            if (after.expires_at) |expires_at| {
+                if (expires_at - now_seconds <= provider_host_mod.Host.CREDENTIAL_EXPIRY_WARNING_SECONDS) {
+                    host.kernel.noteCredentialExpiring(built.id, built.id, expires_at);
                 }
             }
-            if (session.generation != before) {
+            if (after.generation != before) {
                 host.kernel.noteAuthChanged(built.id, built.id, .active);
             }
         }

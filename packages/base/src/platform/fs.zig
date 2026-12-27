@@ -728,6 +728,24 @@ pub fn lockFirstByte(fd: Fd) error{LockFailed}!void {
     }
 }
 
+pub fn tryLockFirstByte(fd: Fd) error{LockFailed}!bool {
+    if (is_windows) {
+        const raw = _get_osfhandle(fd);
+        if (raw == -1) return error.LockFailed;
+        var overlapped: Overlapped = .{};
+        if (LockFileEx(@ptrFromInt(@as(usize, @bitCast(raw))), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped) != 0)
+            return true;
+        if (GetLastError() == ERROR_LOCK_VIOLATION) return false;
+        return error.LockFailed;
+    }
+    while (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) {
+        if (lastErrnoIs(.INTR)) continue;
+        if (lastErrnoIs(.AGAIN)) return false;
+        return error.LockFailed;
+    }
+    return true;
+}
+
 /// 4 GiB × 0x4000_0000: past any file this lock guards.
 const lock_range_offset_high: u32 = 0x4000_0000;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;

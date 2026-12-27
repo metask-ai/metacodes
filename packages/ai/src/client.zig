@@ -893,11 +893,13 @@ pub fn reportStreamIncomplete(comptime module: []const u8, rid: log.RequestId) v
 pub const RetryReporter = api_stream.RetryReporter;
 
 pub const PreSendRenewFn = token_refresh_mod.PreSendRenewFn;
+pub const AbortablePreSendRenewFn = token_refresh_mod.AbortablePreSendRenewFn;
 pub const PreSendRenewal = token_refresh_mod.PreSendRenewal;
 
 pub const ExpiredTokenRefresh = struct {
     ctx: *anyopaque,
     run: Client.RefreshFn,
+    run_abortable: ?token_refresh_mod.AbortableRefreshFn = null,
 };
 
 pub const TokenRenewal = struct {
@@ -930,6 +932,7 @@ pub fn interruptibleSleepMs(total_ms: u64, abort: ?*const AbortSignal) bool {
 /// API 客户端
 pub const Client = struct {
     pub const RefreshFn = token_refresh_mod.RefreshFn;
+    pub const AbortableRefreshFn = token_refresh_mod.AbortableRefreshFn;
     allocator: std.mem.Allocator,
     http_client: http.Client,
     /// What every request authenticates with, read when its header is built
@@ -1034,6 +1037,10 @@ pub const Client = struct {
     /// already passed serialization.
     pub fn setRefreshCallback(client: *Client, ctx: *anyopaque, callback: RefreshFn) void {
         client.token_refresh.setRefreshCallback(ctx, callback);
+    }
+
+    pub fn setAbortableRefreshCallback(client: *Client, ctx: *anyopaque, callback: RefreshFn, abortable: ?AbortableRefreshFn) void {
+        client.token_refresh.setAbortableRefreshCallback(ctx, callback, abortable);
     }
 
     // ── P0:Provider vtable 包装(AnthropicProvider = Client 的 thunk)─────────
@@ -1421,13 +1428,13 @@ pub const Client = struct {
         max_tokens: u32,
     ) !RequestResult {
         client.last_retry_attempt = 0;
-        client.token_refresh.renewBeforeSend(client.allocator, &client.credential, &client.base_url, "client");
+        try client.token_refresh.renewBeforeSendAbortable(client.allocator, &client.credential, &client.base_url, abort, "client");
         // The error paths below return an error held in a variable, never a
         // literal `error.X`: in a function returning the 8 KiB RequestResult a
         // literal costs a constant that size (doc/PERF_MEMORY_PRINCIPLES.md §3g).
         var result = client.doRequest(body, streaming, abort, retry_hint, max_tokens) catch |err| {
             if (err != error.TokenExpired and err != error.CredentialRejected) return err;
-            try client.token_refresh.refreshExpired(client.allocator, &client.credential, &client.base_url);
+            try client.token_refresh.refreshExpiredAbortable(client.allocator, &client.credential, &client.base_url, abort);
             client.last_retry_attempt = 1;
             model_error.nextSendIs(.token_replay);
             // No event has been delivered: the body is still the exact slice

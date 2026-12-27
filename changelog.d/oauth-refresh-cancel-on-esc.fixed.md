@@ -1,0 +1,1 @@
+- Pressing Esc or cancelling an active run while an OAuth token renewal or expired-token refresh is waiting on a stalled token endpoint or shared renewal lock now aborts promptly instead of waiting up to 30 seconds for the renewal timeout, without disrupting an in-flight renewal serving another caller or discarding an already-completed token rotation.

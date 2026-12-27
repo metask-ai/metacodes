@@ -1,0 +1,1 @@
+- Cancelling a run while a pre-send OAuth token renewal or expired-token refresh is blocked on a stalled token endpoint or shared renewal lock now ends the run promptly with `aborted` instead of waiting up to 30 seconds or reporting an authentication error, without disrupting another caller's in-flight renewal.
