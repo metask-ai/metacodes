@@ -646,7 +646,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         var target: Original = if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path);
         if (pl.kind == .delete and target.link) {
             target.backup = try linkBackupPath(arena, pl.path);
-            target.authorized_physical = (binding.find(pl.path, false) orelse return error.PermissionDenied).physical orelse return error.PermissionDenied;
+            if (binding == .paths) {
+                const absolute = try filesystem.absolutePath(ctx, arena, pl.path);
+                target.authorized_physical = (binding.find(absolute, false) orelse return error.PermissionDenied).physical orelse return error.PermissionDenied;
+            }
         }
         if (target.contents == null and pl.kind != .delete) target.recovery_temp = try linkBackupPath(arena, pl.path);
         originals[i] = .{ target, if (pl.move_from) |from| try captureOriginal(ctx, arena, from) else null };
@@ -686,7 +689,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         if (!target.stashed) continue;
         const cleaned: anyerror!void = if (@import("builtin").is_test and fail_backup_cleanup_after_for_test == cleaned_backups)
             error.WriteError
-        else if (sameLink(ctx.allocator, target, target.backup.?))
+        else if (sameLink(ctx, target, target.backup.?))
             deleteFile(&recovery_ctx, target.backup.?)
         else
             error.WriteError;
@@ -929,7 +932,7 @@ fn captureOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, path: []co
         error.FileNotFound => null,
         else => return err,
     };
-    const path_z = try arena.dupeZ(u8, path);
+    const path_z = try absolutePathZ(ctx, arena, path);
     const link = pfs.isSymlink(path_z.ptr);
     return .{ .path = path, .contents = contents, .mode = if (contents != null) filesystem.permissionBits(ctx, path) else null, .link = link, .link_identity = if (link) try pfs.statNoFollowByHandle(path_z.ptr) else null, .original_identity = if (link) null else if (observeLanded(ctx, path)) |landed| landed.identity else null };
 }
@@ -943,18 +946,29 @@ fn linkBackupPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
 fn stashLink(ctx: *const ToolContext, arena: std.mem.Allocator, original: *Original) !void {
     const backup = original.backup.?;
     if (@import("builtin").is_test) if (before_stash_hook_for_test) |hook| hook();
-    if (!sameLink(ctx.allocator, original.*, original.path)) return error.WriteError;
+    if (!sameLink(ctx, original.*, original.path)) return error.WriteError;
     const targets = [_]filesystem.Target{
         .{ .path = original.path, .follow_final_link = false },
         .{ .path = backup, .follow_final_link = true },
     };
     var binding = try filesystem.bindTargets(ctx, &targets, arena);
     defer binding.deinit(arena);
-    const refreshed = binding.find(original.path, false) orelse return error.PermissionDenied;
-    if (!samePhysical(original.authorized_physical, refreshed.physical)) return error.PermissionDenied;
+    if (binding == .paths) {
+        const absolute = try filesystem.absolutePath(ctx, arena, original.path);
+        const refreshed = binding.find(absolute, false) orelse return error.PermissionDenied;
+        if (!samePhysical(original.authorized_physical, refreshed.physical)) return error.PermissionDenied;
+    }
     if (ctx.permission_ctx) |pctx| {
         const decision = @import("metacodes-guard").permission.decision;
         const roots: decision.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
+        if (binding == .none) {
+            for ([_][]const u8{ original.path, backup }) |path| {
+                const absolute = try filesystem.absolutePath(ctx, arena, path);
+                if (roots.protects(arena, absolute) or decision.pathProtection(arena, absolute) != .unprotected) return error.PermissionDenied;
+                const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = absolute }, .{});
+                if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) return error.PermissionDenied;
+            }
+        }
         for (binding.boundPaths()) |entry| {
             const physical = entry.physical orelse return error.PermissionDenied;
             if (roots.protects(arena, physical) or decision.pathProtection(arena, physical) != .unprotected) return error.PermissionDenied;
@@ -965,9 +979,9 @@ fn stashLink(ctx: *const ToolContext, arena: std.mem.Allocator, original: *Origi
     var stash_ctx = ctx.*;
     stash_ctx.write_binding = binding;
     stash_ctx.error_detail = null;
-    if (!sameLink(ctx.allocator, original.*, original.path)) return error.WriteError;
+    if (!sameLink(ctx, original.*, original.path)) return error.WriteError;
     try filesystem.renameFreshBound(&stash_ctx, original.path, backup);
-    if (!sameLink(ctx.allocator, original.*, backup)) {
+    if (!sameLink(ctx, original.*, backup)) {
         var recovery_ctx = ctx.*;
         recovery_ctx.write_binding = .none;
         recovery_ctx.error_detail = null;
@@ -1013,23 +1027,23 @@ fn restorePlan(ctx: *const ToolContext, originals: [2]?Original, index: usize) !
 fn restoreOne(ctx: *const ToolContext, original: Original) !void {
     if (matchesOriginal(ctx, original)) return;
     if (original.stashed) {
-        const path_z = try ctx.allocator.dupeZ(u8, original.path);
+        const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
         defer ctx.allocator.free(path_z);
-        if (!sameLink(ctx.allocator, original, original.backup.?) or pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
+        if (!sameLink(ctx, original, original.backup.?) or pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
         try filesystem.renameFreshBound(ctx, original.backup.?, original.path);
         if (!matchesOriginal(ctx, original)) return error.WriteError;
         return;
     }
     if (original.contents) |bytes| {
         if (original.link) {
-            const path_z = try ctx.allocator.dupeZ(u8, original.path);
+            const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
             defer ctx.allocator.free(path_z);
             if (!pfs.isSymlink(path_z.ptr)) return error.WriteError;
         } else if (observeLanded(ctx, original.path)) |current| {
             const identity = original.original_identity orelse return error.WriteError;
             if (!sameIdentity(identity, current.identity)) return error.WriteError;
         } else {
-            const path_z = try ctx.allocator.dupeZ(u8, original.path);
+            const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
             defer ctx.allocator.free(path_z);
             if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
         }
@@ -1057,10 +1071,10 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
 }
 
 fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
-    const path_z = ctx.allocator.dupeZ(u8, original.path) catch return false;
+    const path_z = absolutePathZ(ctx, ctx.allocator, original.path) catch return false;
     defer ctx.allocator.free(path_z);
     if (original.stashed) {
-        const backup_z = ctx.allocator.dupeZ(u8, original.backup.?) catch return false;
+        const backup_z = absolutePathZ(ctx, ctx.allocator, original.backup.?) catch return false;
         defer ctx.allocator.free(backup_z);
         if (pfs.pathKindNoFollow(backup_z.ptr) != .missing) return false;
     }
@@ -1070,9 +1084,11 @@ fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
             const target = [_]filesystem.Target{.{ .path = original.path, .follow_final_link = false }};
             var current = filesystem.bindTargets(ctx, &target, ctx.allocator) catch return false;
             defer current.deinit(ctx.allocator);
-            if (!samePhysical(authorized, (current.find(original.path, false) orelse return false).physical)) return false;
+            const absolute = filesystem.absolutePath(ctx, ctx.allocator, original.path) catch return false;
+            defer ctx.allocator.free(absolute);
+            if (!samePhysical(authorized, (current.find(absolute, false) orelse return false).physical)) return false;
         }
-        return sameLink(ctx.allocator, original, original.path);
+        return sameLink(ctx, original, original.path);
     }
     if (original.contents) |bytes| {
         const current = readFileArena(ctx, ctx.allocator, original.path) catch return false;
@@ -1082,19 +1098,25 @@ fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
         return true;
     }
     if (original.recovery_temp) |parked| {
-        const parked_z = ctx.allocator.dupeZ(u8, parked) catch return false;
+        const parked_z = absolutePathZ(ctx, ctx.allocator, parked) catch return false;
         defer ctx.allocator.free(parked_z);
         if (pfs.pathKindNoFollow(parked_z.ptr) != .missing) return false;
     }
     return !(targetExists(ctx, original.path) catch return false);
 }
 
-fn sameLink(gpa: std.mem.Allocator, original: Original, path: []const u8) bool {
+fn sameLink(ctx: *const ToolContext, original: Original, path: []const u8) bool {
     const before = original.link_identity orelse return false;
-    const path_z = gpa.dupeZ(u8, path) catch return false;
-    defer gpa.free(path_z);
+    const path_z = absolutePathZ(ctx, ctx.allocator, path) catch return false;
+    defer ctx.allocator.free(path_z);
     const now = pfs.statNoFollowByHandle(path_z.ptr) catch return false;
     return now.kind == .symlink and before.device == now.device and before.inode == now.inode and before.created_ns == now.created_ns;
+}
+
+fn absolutePathZ(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![:0]u8 {
+    const absolute = try filesystem.absolutePath(ctx, allocator, path);
+    defer allocator.free(absolute);
+    return allocator.dupeZ(u8, absolute);
 }
 
 fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []const PlannedWrite, originals: []const [2]?Original, stopped: usize, failed_path: []const u8, err: anyerror, restored: []const bool) void {
@@ -1734,7 +1756,11 @@ test "landing failure removes a new move target after a later move step fails" {
 }
 
 test "landing failure restores an earlier deleted symlink" {
-    try testLandingDeletedLink(null);
+    try testLandingDeletedLink(null, true);
+}
+
+test "landing failure restores an earlier deleted symlink with relative unsandboxed paths" {
+    try testLandingDeletedLink(null, false);
 }
 
 test "landing failure restores an earlier deleted symlink in the sandbox" {
@@ -1742,10 +1768,10 @@ test "landing failure restores an earlier deleted symlink in the sandbox" {
     if (comptime !guard.filesystem_helper.supported) return error.SkipZigTest;
     if (!guard.exec.hostSupported()) return error.SkipZigTest;
     const sandbox: SandboxSettings = .{ .enabled = true, .fail_if_unavailable = true };
-    try testLandingDeletedLink(&sandbox);
+    try testLandingDeletedLink(&sandbox, true);
 }
 
-fn testLandingDeletedLink(sandbox: ?*const SandboxSettings) !void {
+fn testLandingDeletedLink(sandbox: ?*const SandboxSettings, resolve_relative_paths: bool) !void {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1755,9 +1781,15 @@ fn testLandingDeletedLink(sandbox: ?*const SandboxSettings) !void {
     try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = resolve_relative_paths;
+    ctx.sandbox = sandbox;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
     fail_landing_index_for_test = 1;
     defer fail_landing_index_for_test = null;
-    try testing.expectError(error.WriteError, applyIn(a, root, sandbox, "*** Begin Patch\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n"));
+    try testing.expectError(error.WriteError, execute(&ctx, args));
     var link_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, "link.txt", &link_buf)]);
     try expectFileHolds(tmp.dir, "target.txt", "target\n");
@@ -1765,6 +1797,43 @@ fn testLandingDeletedLink(sandbox: ?*const SandboxSettings) !void {
     const names = try entryNames(a, tmp.dir);
     defer a.free(names);
     try testing.expectEqualStrings("later.txt link.txt target.txt", names);
+}
+
+test "landing failure fixture permits an ordinary sandboxed symlink delete" {
+    const guard = @import("metacodes-guard").sandbox;
+    if (comptime !guard.filesystem_helper.supported) return error.SkipZigTest;
+    if (!guard.exec.hostSupported()) return error.SkipZigTest;
+    const sandbox: SandboxSettings = .{ .enabled = true, .fail_if_unavailable = true };
+    try testOrdinaryDeletedLink(&sandbox, true);
+}
+
+test "landing failure fixture permits an ordinary relative unsandboxed symlink delete" {
+    try testOrdinaryDeletedLink(null, false);
+}
+
+fn testOrdinaryDeletedLink(sandbox: ?*const SandboxSettings, resolve_relative_paths: bool) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = resolve_relative_paths;
+    ctx.sandbox = sandbox;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    const result = try execute(&ctx, args);
+    defer a.free(result);
+    try testing.expect(std.mem.indexOf(u8, result, "\"success\":true") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "link.txt", .{}));
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("target.txt", names);
 }
 
 test "landing failure during backup cleanup reports a link that cannot be recovered" {
