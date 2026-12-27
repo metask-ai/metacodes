@@ -616,13 +616,19 @@ pub fn status_name(status: u32) -> String {
     name.to_string()
 }
 
-fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
-    let what = match outcome {
-        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => "This turn was not saved in the session",
+fn unsaved_save(
+    failed_what: &str,
+    written_what: &str,
+    failed_tail: &str,
+    outcome: u32,
+    error: u32,
+) -> Option<String> {
+    let (what, tail) = match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => (failed_what, failed_tail),
         raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
             if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
         {
-            "This turn is saved in the session. The session's title and other details are not up to date yet"
+            (written_what, "")
         }
         _ => return None,
     };
@@ -635,9 +641,46 @@ fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
         raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT => {
             "a newer version wrote the session's files"
         }
-        _ => return Some(format!("{what}. The disk may be full.")),
+        _ => return Some(format!("{what}. The disk may be full.{tail}")),
     };
-    Some(format!("{what}: {reason}."))
+    Some(format!("{what}: {reason}.{tail}"))
+}
+
+fn unsaved_turn(outcome: u32, error: u32) -> Option<String> {
+    unsaved_save(
+        "This turn was not saved in the session",
+        "This turn is saved in the session. The session's title and other details are not up to date yet",
+        "",
+        outcome,
+        error,
+    )
+}
+
+fn unsaved_compaction(outcome: u32, error: u32) -> Option<String> {
+    unsaved_save(
+        "The compaction was not saved in the session",
+        "The compaction is saved in the session. The session's title and other details are not up to date yet",
+        " metacodes will try again with the next save.",
+        outcome,
+        error,
+    )
+}
+
+fn note_save_outcome(unsaved_save: &AtomicBool, outcome: u32, error: u32) {
+    match outcome {
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_FAILED => {
+            unsaved_save.store(true, Ordering::SeqCst);
+        }
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN
+            if error != raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE =>
+        {
+            unsaved_save.store(true, Ordering::SeqCst);
+        }
+        raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN => {
+            unsaved_save.store(false, Ordering::SeqCst);
+        }
+        _ => {}
+    }
 }
 
 fn stop_reason(code: u32) -> StopReason {
@@ -671,6 +714,7 @@ struct Bridge {
     abandoned: Mutex<AbandonedNotice>,
     root_run: AtomicU64,
     moved_run: AtomicU64,
+    unsaved_save: AtomicBool,
 }
 
 impl Bridge {
@@ -1014,6 +1058,7 @@ impl RealKernel {
             abandoned: Mutex::new(AbandonedNotice::default()),
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
         });
         let mut kernel = RealKernel {
             api,
@@ -1641,6 +1686,7 @@ impl RealKernel {
     }
 
     fn renew_metask_sign_in(&mut self) -> bool {
+        self.settle_refresh();
         let Some(current) = self
             .config
             .route
@@ -1763,6 +1809,7 @@ impl RealKernel {
         match self.destroy_session() {
             Ok(()) => {
                 self.session = fresh;
+                self.bridge.unsaved_save.store(false, Ordering::SeqCst);
                 Ok(())
             }
             Err(err) => {
@@ -2126,6 +2173,11 @@ impl RealKernel {
                         bridge.note_abandoned(&buffer_text(&out));
                     }
                 }
+                note_save_outcome(
+                    &bridge.unsaved_save,
+                    result.transcript_outcome_code,
+                    result.transcript_error_code,
+                );
                 if let Some(warning) =
                     unsaved_turn(result.transcript_outcome_code, result.transcript_error_code)
                 {
@@ -2787,6 +2839,10 @@ impl Kernel for RealKernel {
         stop: &mut dyn FnMut(std::time::Duration) -> bool,
     ) -> super::share::Exit {
         self.settle(clock, stop)
+    }
+
+    fn save_unsaved(&self) -> bool {
+        self.bridge.unsaved_save.load(Ordering::SeqCst)
     }
 
     fn wind_down(
@@ -4194,11 +4250,24 @@ impl RealKernel {
                 let mut error = api.0.owned_buffer();
                 let status =
                     unsafe { call(session.0, compact_id, &mut result, error.as_mut_ptr()) };
+                let warning = if status == raw::METASK_AGENTCORE_STATUS_OK {
+                    note_save_outcome(
+                        &bridge.unsaved_save,
+                        result.transcript_outcome_code,
+                        result.transcript_error_code,
+                    );
+                    unsaved_compaction(result.transcript_outcome_code, result.transcript_error_code)
+                } else {
+                    None
+                };
                 let outcome = check(status, &error)
                     .map(|()| compact_report(&result, messages, buffer_text(&error)))
                     .map_err(|err| err.to_string());
                 let succeeded = outcome.is_ok();
                 running.store(false, Ordering::SeqCst);
+                if let Some(warning) = warning {
+                    (bridge.sink)(KernelMsg::Warning(warning));
+                }
                 (bridge.sink)(KernelMsg::Compacted(outcome));
                 succeeded
             });
@@ -4784,6 +4853,66 @@ impl crate::route::catalog::Catalog for RealKernel {
             .ok_or_else(|| Self::missing("models list_offers").to_string())?;
         self.runtime_json(call, request).map_err(|e| e.to_string())
     }
+
+    fn offers_within(
+        &mut self,
+        request: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        self.settle_refresh();
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("models list_offers").to_string())?;
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        let ask = super::OffersAsk(self.offers_asked + 1);
+        let request = request.to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(0);
+        let handle = std::thread::Builder::new()
+            .name("agentcore-offers-refresh".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        runtime.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let listed = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                if let Err(std::sync::mpsc::SendError(listed)) = tx.send(listed) {
+                    sink(KernelMsg::OffersRefreshed { ask, listed });
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        self.offers_asked = ask.0;
+        self.refresher = Some((ask, handle));
+        match rx.recv_timeout(timeout) {
+            Ok(res) => {
+                drop(rx);
+                self.settle_refresh();
+                res.map(Some)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                drop(rx);
+                Ok(None)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.settle_refresh();
+                Err("model list lookup thread ended unexpectedly".to_string())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4826,6 +4955,47 @@ mod tests {
                 "This turn is saved in the session. The session's title and other details are not up to date yet. The disk may be full."
             )
         );
+        assert_eq!(
+            unsaved_compaction(
+                failed,
+                raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_PERMISSION_DENIED
+            )
+            .as_deref(),
+            Some(
+                "The compaction was not saved in the session: permission denied. metacodes will try again with the next save."
+            )
+        );
+        assert_eq!(
+            unsaved_compaction(failed, raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE).as_deref(),
+            Some(
+                "The compaction was not saved in the session. The disk may be full. metacodes will try again with the next save."
+            )
+        );
+        let flag = AtomicBool::new(false);
+        note_save_outcome(
+            &flag,
+            failed,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NO_SPACE,
+        );
+        assert!(flag.load(Ordering::SeqCst));
+        note_save_outcome(
+            &flag,
+            raw::METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN,
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_NONE,
+        );
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -4838,6 +5008,7 @@ mod tests {
             abandoned: Mutex::new(AbandonedNotice::default()),
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
         };
         let deliver = |run_id: u64, json: &str| {
             let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };

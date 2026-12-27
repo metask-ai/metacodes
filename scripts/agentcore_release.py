@@ -909,7 +909,7 @@ def lock_findings(manifest: dict, coordinate: str, lock: Lock) -> List[str]:
 
 
 def executable_members(archive: Path) -> Set[str]:
-    if archive.name.endswith(".zip"):
+    if archive.name.endswith((".zip", ".whl")):
         with zipfile.ZipFile(archive) as opened:
             return {info.filename for info in opened.infolist() if (info.external_attr >> 16) & 0o111}
     with tarfile.open(archive, "r:gz") as opened:
@@ -1338,6 +1338,9 @@ def _library_digest(manifest: dict) -> str:
     return next(item["sha256"] for item in manifest["files"] if item["path"] == shared)
 
 
+WHEEL_PROGRAMS = ("rg", "metacodes-fs-helper")
+
+
 def _check_wheel(path: Path, entry: contract.Release, libraries: Dict[str, str]) -> List[str]:
     expected = contract.python_version(entry.version)
     prefix = f"metacodes-{expected}-py3-none-"
@@ -1360,6 +1363,17 @@ def _check_wheel(path: Path, entry: contract.Release, libraries: Dict[str, str])
     if native != [str(entry.abi_revision)]:
         findings.append(f"{path.name}: the binding speaks ABI revision {native}, but AgentCore {entry.version} is {entry.abi_revision}")
     findings.extend(_check_packaged_library(path.name, members, "metacodes/_lib/", libraries.get(tag), f"platform tag {tag}"))
+    if tag.startswith("win_"):
+        if "metacodes/_lib/rg.exe" not in members:
+            findings.append(f"{path.name}: missing metacodes/_lib/rg.exe")
+    else:
+        executable = executable_members(path)
+        for name in WHEEL_PROGRAMS:
+            member = f"metacodes/_lib/{name}"
+            if member not in members:
+                findings.append(f"{path.name}: missing {member}")
+            elif member not in executable:
+                findings.append(f"{path.name}: {member} is not executable")
     return findings
 
 

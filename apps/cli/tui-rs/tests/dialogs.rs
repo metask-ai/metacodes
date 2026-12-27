@@ -770,6 +770,81 @@ fn permission_with(responses: &str) -> metacodes_tui::kernel::event::PermissionR
     }
 }
 
+fn write_request(named: &str, target: &str) -> UiRequest {
+    let json = serde_json::json!({
+        "type": "permission",
+        "request_id": "r1",
+        "policy_generation": 7,
+        "tool": {"namespace": "builtin", "name": "Write"},
+        "arguments_json": serde_json::json!({"file_path": named, "content": "new"}).to_string(),
+        "candidate": {"rule_id": "rule-1", "scope": "file_target", "target": target},
+        "responses": ["allow_once", "deny_once", "deny_session"],
+    });
+    UiRequest::decode(&json.to_string()).expect("decode")
+}
+
+#[test]
+fn the_permission_box_names_the_file_a_link_really_writes_and_says_when_it_is_outside() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("ws");
+    let outside = root.path().join("elsewhere");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let workspace = std::fs::canonicalize(&workspace).unwrap();
+    let outside = std::fs::canonicalize(&outside).unwrap();
+    let path = |p: &Path| p.display().to_string();
+    let squeeze = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !c.is_whitespace() && *c != '│')
+            .collect()
+    };
+    let shown = |named: &Path, target: &Path| -> String {
+        let mut d = Driver::new("", 120, 40, &workspace);
+        d.event(Event::Kernel(metacodes_tui::kernel::KernelMsg::UiRequest(
+            write_request(&path(named), &path(target)),
+        )));
+        assert!(d.state.dialog.is_some(), "no permission box");
+        squeeze(&dialog_text(&d).concat())
+    };
+
+    let victim = outside.join("victim.txt");
+    let drawn = shown(&workspace.join("link-out.txt"), &victim);
+    let expected = format!("Actual file (outside the workspace): {}", path(&victim));
+    assert!(drawn.contains(&squeeze(&expected)), "{drawn}");
+
+    let real_in = workspace.join("real-in.txt");
+    let drawn = shown(&workspace.join("link-in.txt"), &real_in);
+    let expected = format!("Actual file: {}", path(&real_in));
+    assert!(drawn.contains(&squeeze(&expected)), "{drawn}");
+    assert!(!drawn.contains("outsidetheworkspace"), "{drawn}");
+
+    let plain = workspace.join("plain.txt");
+    let drawn = shown(&plain, &plain);
+    assert!(drawn.contains("plain.txt"), "{drawn}");
+    assert!(!drawn.contains("Actualfile"), "{drawn}");
+    let drawn = shown(Path::new("plain.txt"), &plain);
+    assert!(!drawn.contains("Actualfile"), "{drawn}");
+
+    let odd = outside.join("bad\nname.txt");
+    let drawn = shown(&workspace.join("link-odd.txt"), &odd);
+    assert!(drawn.contains("bad\\nname.txt"), "{drawn}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_path_spelled_with_the_verbatim_prefix_or_another_case_is_the_same_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 120, 40, root.path());
+    d.state.info.cwd = r"C:\Work\ws".into();
+    d.event(Event::Kernel(metacodes_tui::kernel::KernelMsg::UiRequest(
+        write_request(r"\\?\c:\work\WS\note.txt", r"C:\Work\ws\note.txt"),
+    )));
+    let Some(Dialog::Permission(dialog)) = &d.state.dialog else {
+        panic!("no permission box");
+    };
+    assert_eq!(dialog.location, None);
+}
+
 fn answer(choice: PermissionChoice) -> UiResponse {
     UiResponse::Permission {
         choice,

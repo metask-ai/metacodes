@@ -503,7 +503,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 }
                 result(
                     state,
-                    CellKind::CommandResult,
+                    CellKind::ResultDanger,
                     &super::sessions::unlisted_line(&err),
                 )
             }
@@ -550,6 +550,24 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 let text = format!("permission mode → {}", crate::permission_mode::title(&mode));
                 result(state, CellKind::CommandResult, &text)
             }
+            Err(err) if err.starts_with(super::BUSY) => {
+                let internal = super::reports::internal_mode(&mode);
+                if internal == state.info.permission_mode {
+                    state.pending_mode = None;
+                    let text = format!(
+                        "permission mode is already {}",
+                        crate::permission_mode::title(internal)
+                    );
+                    result(state, CellKind::CommandResult, &text)
+                } else {
+                    state.pending_mode = Some(internal.to_string());
+                    let text = format!(
+                        "Will switch permission mode to {} after the current action finishes.",
+                        crate::permission_mode::title(internal)
+                    );
+                    result(state, CellKind::Notice, &text)
+                }
+            }
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
         Ask::UseModel { selector, route } => crate::commands::model::resolved(
@@ -578,6 +596,13 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::TeamworkInterview(_) => super::teamwork::interview_started(state, outcome.map(|_| ())),
         Ask::GoalContinue => match outcome {
             Ok(_) => {
+                if let Some(left) = state.loop_remaining {
+                    state.transcript.push(
+                        CellKind::ResultDim,
+                        &format!("[loop continuation: {left} remaining]"),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
                 state.start_generating();
                 vec![Effect::RedrawNow]
             }
