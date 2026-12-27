@@ -19096,7 +19096,7 @@ test "L2 Revision 28 stream_retry_budget re-issues the issue #452 reproduction a
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/3 after 500\n" ++
+            "retry 1/3 after 1000\n" ++
             "begin 1\n" ++
             "text 4\n" ++
             "end 1 turn 1 group 0 final 4\n",
@@ -19143,7 +19143,7 @@ test "L2 issue #461 with zeroed RunOptions the reproduction is re-issued once an
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/2 after 500\n" ++
+            "retry 1/2 after 1000\n" ++
             "begin 1\n" ++
             "text 4\n" ++
             "end 1 turn 1 group 0 final 4\n",
@@ -19185,7 +19185,7 @@ test "L2 issue #461 with zeroed RunOptions a request cut twice ends api_error af
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/2 after 500\n" ++
+            "retry 1/2 after 1000\n" ++
             "begin 1\n" ++
             "thinking 17\n" ++
             // The second failure is not re-issued: no withdrawal, no notice.
@@ -19249,17 +19249,17 @@ test "L2 Revision 28 an exhausted budget ends the Run, and model_error counts ev
             "thinking 17\n" ++
             "end 0 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 0 turn 1 group 0 17\n" ++
-            "retry 1/4 after 500\n" ++
+            "retry 1/4 after 1000\n" ++
             "begin 1\n" ++
             "thinking 17\n" ++
             "end 1 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 1 turn 1 group 0 17\n" ++
-            "retry 2/4 after 500\n" ++
+            "retry 2/4 after 3000\n" ++
             "begin 2\n" ++
             "thinking 17\n" ++
             "end 2 turn 1 group 0 discarded 0\n" ++
             "thinking_discarded 2 turn 1 group 0 17\n" ++
-            "retry 3/4 after 500\n" ++
+            "retry 3/4 after 3000\n" ++
             "begin 3\n" ++
             "thinking 17\n" ++
             // The last attempt is not re-issued: no withdrawal, no notice.
@@ -19395,7 +19395,7 @@ fn runSkillWithRetryBudget(context_line: []const u8, budget: u32) !void {
     try expectReissuedRequestBodies(server);
     const log = probe.logText();
     var expected_buf: [128]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buf, "end 0 turn 1 group 0 discarded 0\nthinking_discarded 0 turn 1 group 0 17\nretry 1/{d} after 500\n", .{2 + budget});
+    const expected = try std.fmt.bufPrint(&expected_buf, "end 0 turn 1 group 0 discarded 0\nthinking_discarded 0 turn 1 group 0 17\nretry 1/{d} after 1000\n", .{2 + budget});
     try std.testing.expect(std.mem.indexOf(u8, log, expected) != null);
     try std.testing.expectEqualStrings("done", probe.answer[0..probe.answer_len]);
 }

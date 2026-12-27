@@ -7,8 +7,8 @@
 //! report) and only while the failed response had not begun a tool call, not
 //! even one whose arguments were still streaming. The failed attempt's output
 //! (text and thinking) is discarded with it, the same request goes out again,
-//! and an attempt that showed something is announced with `retry_notice`
-//! before a short backoff that an abort cuts short. These tests drive the real
+//! and every re-issued attempt is announced with `retry_notice` before a
+//! cancellable backoff. These tests drive the real
 //! clients and the real loop against a cassette server and read the events and
 //! request bodies the way a Host does.
 
@@ -473,17 +473,15 @@ test "issue #461: a server-declared error, a local parse failure and a cut durin
     }
 }
 
-test "issue #461: an attempt that showed nothing is re-issued at once and without a notice" {
+test "issue #461: an attempt that showed nothing is re-issued with retry_notice and backoff" {
     const a = std.testing.allocator;
     var fx = try Fixture.init(a, &.{ START, COMPLETE });
     defer fx.deinit();
-    // A backoff the test would notice: a silent re-issue does not wait.
-    const started = cc.util_time.nowNs();
-    try fx.run(.{ .backoff_ms = 60_000 });
-    const elapsed_ms = @divTrunc(cc.util_time.nowNs() - started, std.time.ns_per_ms);
+    try fx.run(.{ .backoff_ms = 5 });
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, fx.result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), fx.requests());
     try std.testing.expectEqualStrings(try fx.body(0), try fx.body(1));
-    try std.testing.expectEqual(@as(usize, 0), fx.events.count("retry "));
-    try std.testing.expect(elapsed_ms < 30_000);
+    try std.testing.expectEqual(@as(usize, 1), fx.events.count("retry "));
+    try std.testing.expectEqual(@as(usize, 1), fx.events.count("retry 1/2 after 5\n"));
+    try std.testing.expectEqual(@as(usize, 0), fx.events.count("thinking_discarded "));
 }

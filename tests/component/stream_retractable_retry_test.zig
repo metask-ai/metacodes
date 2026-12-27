@@ -6,13 +6,13 @@
 //! always drops after visible output. Every request has one re-issue of its
 //! own for that (#461, `STREAM_RETRIES_PER_REQUEST`); a retractable budget
 //! grants the Run more, after a started tool call too, but only for a
-//! connection that gave no answer (`isSilentRetryFailure`). Every re-issue of
-//! an attempt that showed something says so: the attempt's segment closes
-//! `discarded`, its thinking is withdrawn with `thinking_discarded`, and a
-//! `retry_notice` precedes the next attempt. These tests drive the real
-//! clients and the real loop against a cassette server and read the events
-//! the way a host does; the backoff after a notice is set to zero here
-//! (`stream_retry_default_test.zig` covers it).
+//! connection that gave no answer (`isSilentRetryFailure`). Every re-issue
+//! (whether or not visible output arrived) says so: the attempt's segment
+//! closes `discarded`, any shown thinking is withdrawn with
+//! `thinking_discarded`, and a `retry_notice` precedes the next attempt. These
+//! tests drive the real clients and the real loop against a cassette server
+//! and read the events the way a host does; the backoff after a notice is set
+//! to zero here (`stream_retry_default_test.zig` covers it).
 
 const std = @import("std");
 const harness = @import("harness");
@@ -425,7 +425,7 @@ test "issue #452: the budget bounds the re-issues; the last failure ends the Run
     try std.testing.expectEqualStrings("", out.answer);
 }
 
-test "issue #452: an attempt that showed nothing is still re-issued silently, and the budget raises that limit too" {
+test "issue #452: an attempt that showed nothing still emits retry_notice on re-issue, and the budget raises that limit too" {
     const a = std.testing.allocator;
     {
         // Two silent failures: the request's own allowance is one re-issue.
@@ -435,15 +435,15 @@ test "issue #452: an attempt that showed nothing is still re-issued silently, an
         try std.testing.expectEqual(@as(usize, 2), out.requests);
     }
     {
-        // A budget of two covers both, and nothing shown means nothing to
-        // withdraw or announce.
         var out = try run(a, .anthropic, &.{ ANTHROPIC_SILENT_EOF, ANTHROPIC_SILENT_EOF, ANTHROPIC_COMPLETE }, 2, 4);
         defer out.deinit(a);
         try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
         try std.testing.expectEqual(@as(usize, 3), out.requests);
         try out.expectReissuedRequests();
         try std.testing.expectEqualStrings(out.bodies.items[0], out.bodies.items[2]);
-        try std.testing.expectEqual(@as(usize, 0), out.events.count("retry "));
+        try std.testing.expectEqual(@as(usize, 2), out.events.count("retry "));
+        try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 1/4 after 0\n"));
+        try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 2/4 after 0\n"));
         try std.testing.expectEqual(@as(usize, 0), out.events.count("thinking_discarded "));
         try std.testing.expectEqualStrings("complete answer", out.answer);
     }
@@ -458,18 +458,18 @@ test "issue #452: a silent and a visible failure share the request's own re-issu
         defer out.deinit(a);
         try std.testing.expectEqual(agent_loop.StopReason.api_error, out.result.stop_reason);
         try std.testing.expectEqual(@as(usize, 2), out.requests);
-        try std.testing.expectEqual(@as(usize, 0), out.events.count("retry "));
+        try std.testing.expectEqual(@as(usize, 1), out.events.count("retry "));
+        try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 1/2 after 0\n"));
         try std.testing.expectEqual(@as(usize, 0), out.events.count("thinking_discarded "));
     }
     {
-        // A budget of one covers the visible failure: the request's second
-        // failed stream of at most three.
         var out = try run(a, .anthropic, &.{ ANTHROPIC_SILENT_EOF, ANTHROPIC_THINKING_THEN_EOF, ANTHROPIC_COMPLETE }, 1, 4);
         defer out.deinit(a);
         try std.testing.expectEqual(agent_loop.StopReason.end_turn, out.result.stop_reason);
         try std.testing.expectEqual(@as(usize, 3), out.requests);
         try out.expectReissuedRequests();
-        try std.testing.expectEqual(@as(usize, 1), out.events.count("retry "));
+        try std.testing.expectEqual(@as(usize, 2), out.events.count("retry "));
+        try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 1/3 after 0\n"));
         try std.testing.expectEqual(@as(usize, 1), out.events.count("retry 2/3 after 0\n"));
         try std.testing.expectEqual(@as(usize, 1), out.events.count("thinking_discarded "));
         try std.testing.expectEqualStrings("complete answer", out.answer);
