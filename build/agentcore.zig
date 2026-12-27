@@ -22,6 +22,7 @@ pub const Inputs = struct {
     test_harness_mod: *std.Build.Module,
     sandbox_helper_exe: ?*std.Build.Step.Compile,
     runner_exe: *std.Build.Step.Compile,
+    separate_runner_exe: *std.Build.Step.Compile,
     http_status_gate_step: *std.Build.Step,
     tinykg: ?root.StagedTinyKg,
     tinykgd: ?root.StagedTinyKgd,
@@ -542,6 +543,48 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const agentcore_archive_step = b.step("agentcore:archive", "Create an immutable AgentCore zip or tar.gz plus SHA-256");
     agentcore_archive_step.dependOn(&agentcore_archive_cmd.step);
 
+    const separate_runner_rel = b.fmt("agentcore-runner/{s}", .{resolved_agentcore_target});
+    const separate_runner_root = b.pathFromRoot(b.getInstallPath(.prefix, separate_runner_rel));
+    const install_separate_runner = b.addInstallArtifact(inputs.separate_runner_exe, .{
+        .dest_dir = .{ .override = .{ .custom = b.fmt("{s}/bin", .{separate_runner_rel}) } },
+        .pdb_dir = .disabled,
+    });
+    const separate_runner_manifest_cmd = b.addSystemCommand(&.{
+        agentcore_python,
+        "scripts/package_agentcore.py",
+        agentcore_install_root,
+        "--runner",
+        separate_runner_root,
+        "--runner-optimize",
+        @tagName(inputs.separate_runner_exe.root_module.optimize.?),
+    });
+    separate_runner_manifest_cmd.setCwd(b.path("."));
+    isolateHome(separate_runner_manifest_cmd, "agentcore-separate-runner-manifest");
+    separate_runner_manifest_cmd.step.dependOn(&install_separate_runner.step);
+    separate_runner_manifest_cmd.step.dependOn(&manifest_cmd.step);
+    for ([_][2][]const u8{
+        .{ "LICENSE", "licenses/metacodes-LICENSE" },
+        .{ "vendor/quickjs/LICENSE", "licenses/quickjs-LICENSE" },
+    }) |license| {
+        const install = b.addInstallFileWithDir(b.path(license[0]), .prefix, b.fmt("{s}/{s}", .{ separate_runner_rel, license[1] }));
+        separate_runner_manifest_cmd.step.dependOn(&install.step);
+    }
+    const separate_runner_step = b.step("agentcore:runner", "Stage the separate runner of an AgentCore bundle, with the manifest that names that bundle");
+    separate_runner_step.dependOn(&separate_runner_manifest_cmd.step);
+    const separate_runner_archive_cmd = b.addSystemCommand(&.{
+        agentcore_python,
+        "scripts/package_agentcore.py",
+        agentcore_install_root,
+        agentcore_archive_dir,
+        "--runner",
+        separate_runner_root,
+    });
+    separate_runner_archive_cmd.setCwd(b.path("."));
+    separate_runner_archive_cmd.step.dependOn(separate_runner_step);
+    separate_runner_archive_cmd.step.dependOn(&agentcore_archive_test_cmd.step);
+    const separate_runner_archive_step = b.step("agentcore:runner-archive", "Create the immutable agentcore-runner zip or tar.gz plus SHA-256");
+    separate_runner_archive_step.dependOn(&separate_runner_archive_cmd.step);
+
     const consumer_cmd = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
     addNestedBuildCacheArgs(b, consumer_cmd);
     consumer_cmd.addArgs(&.{
@@ -594,12 +637,28 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         cmd.step.dependOn(&manifest_cmd.step);
         break :blk cmd;
     } else null;
+    const separate_runner_check_cmd: ?*std.Build.Step.Run = if (runner_doctor_cmd != null) blk: {
+        const cmd = b.addSystemCommand(&.{
+            agentcore_python,
+            "scripts/agentcore_release.py",
+            "check-runner",
+            "--bundle",
+            agentcore_install_root,
+            "--runner",
+            separate_runner_root,
+        });
+        cmd.setCwd(b.path("."));
+        isolateStagingHome(cmd, "agentcore-separate-runner-check");
+        cmd.step.dependOn(separate_runner_step);
+        break :blk cmd;
+    } else null;
     if (native_agentcore_failure) |failure|
         agentcore_consumer_step.dependOn(&failure.step)
     else {
         agentcore_consumer_step.dependOn(&consumer_cmd.step);
         agentcore_consumer_step.dependOn(&zig_package_check_cmd.step);
         if (runner_doctor_cmd) |cmd| agentcore_consumer_step.dependOn(&cmd.step);
+        if (separate_runner_check_cmd) |cmd| agentcore_consumer_step.dependOn(&cmd.step);
     }
 
     const agentcore_gate_step = b.step("agentcore:gate", "Build, link and run the native source-free AgentCore delivery gate");
@@ -610,6 +669,8 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         agentcore_gate_step.dependOn(&consumer_cmd.step);
         agentcore_gate_step.dependOn(&zig_package_check_cmd.step);
         if (runner_doctor_cmd) |cmd| agentcore_gate_step.dependOn(&cmd.step);
+        agentcore_gate_step.dependOn(separate_runner_step);
+        if (separate_runner_check_cmd) |cmd| agentcore_gate_step.dependOn(&cmd.step);
         if (agentcoreRustTarget(target.result)) |rust_target| {
             const rust_native_cmd = b.addSystemCommand(&.{ "cargo", "run", "--locked", "--example", "link_probe" });
             rust_native_cmd.addArgs(&.{

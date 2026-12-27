@@ -547,8 +547,10 @@ which its Host provides (Python ships it). Windows x64 SDK releases after
 second time against the shared library through `dlopen`/`LoadLibraryEx`, with
 no AgentCore link input, from discovery through a complete Run.
 `agentcore:consumer` additionally runs the resulting programs, while
-`agentcore:gate` combines that native consumer check with the ABI test suite
-and runs the Rust ABI link probe plus crate unit tests. Every process the gate
+`agentcore:gate` combines that native consumer check with the ABI test suite,
+runs the Rust ABI link probe plus crate unit tests and always builds the separate
+runner (`agentcore:runner`). With `-Dlean-kernel-sha256` both steps also run
+`doctor --strict` with the bundled runner and with the separate one. Every process the gate
 runs (its test binaries, the tools it builds and runs, its staging and repack
 scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
 in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
@@ -4667,9 +4669,10 @@ Zig exposes `sessionControl().initialize()`, Rust `session_control().initialize(
 both return an absent function for the original table; `exportState()` /
 `export_state()` likewise probes the optional full-state exporter. Python declares the raw
 descriptor/slot and accepts creation `initial_goal_json`; Node's C binding and
-creation `initialGoalJson` use the same slot. Those two high-level SDKs retain
-their existing lack of a checkpoint convenience API; the opaque checkpoint
-control surface remains available to low-level hosts.
+creation `initialGoalJson` use the same slot. Node also wraps
+`export_checkpoint`, `export_state` and `restore`, without recording; Python
+has no checkpoint convenience API, and the opaque checkpoint control surface
+remains available to low-level hosts.
 
 ### Sharing saved sessions between applications
 

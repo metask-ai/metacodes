@@ -1,6 +1,8 @@
 // Type declarations for the `metacodes` Node package (index.js).
 
 export const ABI_REVISION: number;
+export const ABORT_USER_REQUEST: 1;
+export const ABORT_TIMEOUT: 2;
 export const PERMISSION_MODE_NAMES: Readonly<Record<number, string>>;
 export function permissionModeCode(name: string): number | null;
 export const BUILTIN_TOOLS: readonly string[];
@@ -47,7 +49,7 @@ export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaT
 
 export interface ToolCallContext {
   sessionId: string;
-  runId: number;
+  runId: bigint;
   jobId: string | null;
   signal: AbortSignal;
 }
@@ -114,7 +116,7 @@ export interface ContextBlock {
 }
 
 export interface RunResult {
-  runId: number;
+  runId: bigint;
   text: string;
   stopReason: string;
   turns: number;
@@ -136,8 +138,8 @@ export interface RunResult {
     | 'path_too_long' | 'lock_busy' | 'out_of_memory' | 'io_error' | null;
   checkpointOutcome: 'none' | 'budget_exhausted' | 'resource_limit';
   compactionRecommended: boolean;
-  durableUsageBytes: number;
-  requiredCheckpointBytes: number;
+  durableUsageBytes: bigint;
+  requiredCheckpointBytes: bigint;
 }
 
 export class AgentCoreError extends Error {
@@ -160,6 +162,11 @@ export interface WebSearchBackend {
   authScheme?: string;
 }
 
+export type PromptProfileEntry =
+  | { op: 'add'; id: string; text: string; order?: number; interpolate?: boolean }
+  | { op: 'replace'; id: string; text: string; order?: 0; interpolate?: boolean }
+  | { op: 'remove'; id: string; text?: ''; order?: 0; interpolate?: false };
+
 export type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | null | undefined;
 
 export interface SessionOptions {
@@ -170,6 +177,8 @@ export interface SessionOptions {
   workspace?: string;
   workspaceHome?: string;
   newSessionId?: string;
+  /** Opens this saved session of `workspace` instead of a fresh one; implies `persistTranscript`. */
+  savedSessionId?: string;
   initialGoalJson?: string;
   persistTranscript?: boolean;
   autoTitle?: boolean;
@@ -177,7 +186,7 @@ export interface SessionOptions {
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   backgroundHostTools?: boolean;
-  hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
+  hasPendingInput?: (run: { sessionId: string; runId: bigint }) => boolean;
   tools?: string[];
   permissionMode?: 'default' | 'acceptEdits' | 'accept_edits' | 'accept-edits' | 'auto' | 'dontAsk' | 'dont_ask' | 'dont-ask' | 'bypassPermissions' | 'bypass_permissions' | 'bypass-permissions' | 'prompt' | 'bypass' | 'full_access' | 'full-access';
   shell?: 'disabled' | 'sandboxed' | 'unrestricted';
@@ -186,10 +195,32 @@ export interface SessionOptions {
   ask?: string[];
   deny?: string[];
   modelCapabilities?: readonly ModelCapability[];
+  /** Edits to the named sections of the system prompt, in order. */
+  promptProfile?: readonly PromptProfileEntry[] | null;
   webSearch?: WebSearchBackend;
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => UiAnswer | Promise<UiAnswer>;
 }
+
+export interface Checkpoint {
+  data: Uint8Array;
+  checkpointGeneration: bigint;
+  /** SHA-256 of the checkpoint, in hex. */
+  digest: string;
+}
+
+/** What `runtime.session()` takes, without what the checkpoint itself holds. */
+export type RestoreOptions = Pick<SessionOptions,
+  | 'provider' | 'apiKey' | 'baseUrl' | 'workspace' | 'workspaceHome'
+  | 'diagnosticEvents' | 'extendedEvents' | 'backgroundHostTools' | 'hasPendingInput' | 'tools' | 'permissionMode'
+  | 'shell' | 'openaiProtocol' | 'allow' | 'ask' | 'deny' | 'modelCapabilities' | 'webSearch' | 'onEvent' | 'onUiRequest'
+> & { checkpoint: Uint8Array };
+
+export type RestoreReport = Record<string, unknown> & {
+  health: 'complete' | 'degraded';
+  session_id: string;
+  checkpoint_generation: number;
+};
 
 export interface RunConstraints {
   policy?: Record<string, unknown> | null;
@@ -201,7 +232,7 @@ export interface RunConstraints {
 
 export interface RequestBound {
   sessionId: string;
-  runId: number;
+  runId: bigint;
   maxInputTokens: bigint;
   maxOutputTokens: bigint;
 }
@@ -216,17 +247,22 @@ export interface RunOptions {
   onEvent?: (event: AgentEvent) => void;
 }
 
+export type AbortReason = typeof ABORT_USER_REQUEST | typeof ABORT_TIMEOUT;
+export type AbortStatus = 'OK' | 'STALE_RUN' | 'TOO_LATE' | 'INVALID_STATE' | 'BUSY' | 'SESSION_HANDOFF_IN_PROGRESS';
+
 export interface EventStream extends AsyncIterable<AgentEvent> {
   result: Promise<RunResult>;
-  abort(): void;
+  abort(reason?: AbortReason | object): AbortStatus;
 }
 
 export class Session {
   readonly runtime: Runtime;
+  /** The library's report on a session `restoreSession()` made; null for any other. */
+  readonly restoreReport: RestoreReport | null;
   model: string;
   run(prompt: string | readonly InputPart[], options?: RunOptions): Promise<RunResult>;
   stream(prompt: string | readonly InputPart[], options?: RunOptions): EventStream;
-  abort(): void;
+  abort(reason?: AbortReason | object): AbortStatus;
   abortShell(operationId: number): void;
   submit(text: string): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
@@ -244,11 +280,24 @@ export class Session {
   pollEvents(): void;
   appendInput(input: string | readonly InputPart[]): void;
   continueHistory(options?: Omit<RunOptions, 'contextBlocks'>): Promise<RunResult>;
+  exportCheckpoint(): Checkpoint;
+  exportState(): Checkpoint;
   setModel(model: string): void;
+  /** Replaces the prompt profile while no Run is active; null clears it. */
+  setPromptProfile(profile: readonly PromptProfileEntry[] | null): void;
   setPermissionMode(mode: NonNullable<SessionOptions['permissionMode']>): void;
   /** Revision 27: drop the user message at a 1-based position and everything after it. */
   rewindToUserMessage(position: number): void;
   close(): void;
+}
+
+export interface RuntimeSettings {
+  stateDir?: string;
+  sessionsDir?: string;
+  logLevel?: 'from_environment' | 'debug' | 'info' | 'warn' | 'error';
+  logModules?: string;
+  logFile?: string;
+  logStderr?: 'allowed' | 'suppressed';
 }
 
 export class Runtime {
@@ -257,19 +306,17 @@ export class Runtime {
     hostTools?: Tool<any>[];
     library?: string;
     preview?: boolean;
-    stateDir?: string;
+    settings?: RuntimeSettings;
     sessionsDir?: string;
-    logLevel?: 'debug' | 'info' | 'warn' | 'error';
-    logModules?: string;
-    logFile?: string;
-    logStderr?: boolean;
   });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;
+  restoreSession(options: RestoreOptions): Session;
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;
+  readMessages(request: Record<string, unknown>): Record<string, unknown>;
   resolveSessionId(request: Record<string, unknown>): Record<string, unknown>;
   renameSession(request: Record<string, unknown>): Record<string, unknown>;
   setArchived(request: Record<string, unknown>): Record<string, unknown>;

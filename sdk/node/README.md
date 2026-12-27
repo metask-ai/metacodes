@@ -22,14 +22,24 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 `attempts`. It is `null` on any other stop. The SDK attaches no meaning to
 `code`; whether it means "add funds" is yours to decide.
 
-`result.runId` is the number tool handlers see as `context.runId`.
+`result.runId` is the id tool handlers see as `context.runId`.
 `result.durableUsageBytes` is the size of the session's durable state after the
-Run (0 when an abort ended the Run before it started), and
+Run (`0n` when an abort ended the Run before it started), and
 `result.compactionRecommended` says that it reached the soft limit.
 When `stopReason` is `'checkpoint_budget_exhausted'` or
 `'checkpoint_resource_limit'`, `result.checkpointOutcome` (`'budget_exhausted'`
 or `'resource_limit'`, otherwise `'none'`) and `result.requiredCheckpointBytes`
 say what did not fit.
+
+Run ids and these two sizes are `bigint`, as they are `uint64_t` in the C ABI.
+`JSON.stringify` throws on a `bigint`, so give it a replacer to store a result:
+
+```js
+JSON.stringify(result, (key, value) => (typeof value === 'bigint' ? String(value) : value));
+```
+
+Events and `result.modelError` are JSON from the library, so the Run id in them
+is a number: `BigInt(result.modelError.run_id) === result.runId`.
 
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
@@ -106,6 +116,30 @@ await session.run('Shorten this paragraph.', {
 });
 ```
 
+## The system prompt
+
+`promptProfile` edits the named sections the system prompt is made of, in
+order: `add` puts a section of yours (`host:<name>`) at `order`, `replace` gives
+a section new text, and `remove` drops one:
+
+```js
+const session = runtime.session('claude-sonnet-4-5', {
+  promptProfile: [
+    { op: 'replace', id: 'metacodes:identity', text: 'You are the assistant of the Paper editor.' },
+    { op: 'add', id: 'host:rules', order: 1500, text: 'The documents are in {{workspace_root}}.', interpolate: true },
+    { op: 'remove', id: 'metacodes:tone' },
+  ],
+});
+session.setPromptProfile([{ op: 'add', id: 'host:rules', order: 1500, text: 'Answer in French.' }]);
+```
+
+`setPromptProfile()` replaces the whole profile for the next runs, `null` clears
+it, and it throws `BUSY` during a run. Each change starts a new prompt cache.
+The safety policy and the system rules cannot be changed; a profile the library
+refuses throws with `code` `INVALID_ARGUMENT` or `RESOURCE_LIMIT` and changes
+nothing. The sections, the variables of `interpolate` and the limits are in
+[doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#system-prompt-profiles-and-context-blocks).
+
 ## Tools written in JavaScript
 
 ```js
@@ -119,7 +153,7 @@ const runtime = new metacodes.Runtime({ tools: ['Read'], hostTools: [lookupOrder
 ```
 
 A handler gets a second argument, the call's context `{ sessionId, runId, jobId, signal }`:
-`jobId` is the background sub-agent job that made the call, and `null` on the
+`runId` is a `bigint`, `jobId` is the background sub-agent job that made the call, and `null` on the
 Run's own path. `signal` is an `AbortSignal` to hand to `fetch` and the like; it
 aborts when the call stops waiting for an answer. A background sub-agent's call needs the Session's
 `backgroundHostTools: true` (the default).
@@ -153,7 +187,16 @@ final answer rebuilt from the `output_segment_*` events. The event vocabulary
 is listed in [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run; a stream's `abort()` stops only the run
 that stream started and does nothing once that run has ended or when the
-session refused to start it. A run starts natively at the next turn of the
+session refused to start it. Both return the library's status for that run
+(`session.abort()` between runs asks about the latest one): `'OK'` when the run
+is stopping, `'TOO_LATE'` when it has ended and no run came after it,
+`'STALE_RUN'` when a later run came or the library never saw it, and
+`'INVALID_STATE'` when the session is closed or an error has made it unusable;
+`'BUSY'` and `'SESSION_HANDOFF_IN_PROGRESS'` name what else the session is doing
+between runs. Both take a reason, `metacodes.ABORT_USER_REQUEST` (the
+default) or `metacodes.ABORT_TIMEOUT`; another number throws a `RangeError`, and
+anything else, such as the event of a listener, counts as no reason. The first
+reason given for a run stays. A run starts natively at the next turn of the
 event loop, so an abort in the same synchronous code as `run()` or `stream()`
 ends it `aborted` before it starts: it has no events (no `run_state`), `turns`
 is 0 and `transcriptOutcome` is `none`. An abort that arrives later but before
@@ -223,6 +266,44 @@ const session = runtime.session('…', {
 });
 ```
 
+## Checkpoints
+
+A checkpoint is a session as bytes: the conversation, the model, the goal and
+the answers given for the session. Keep it wherever your program keeps its data
+and restore it later, also in another process:
+
+```js
+const { data, checkpointGeneration, digest } = session.exportState();
+session.close();
+
+const restored = runtime.restoreSession({ checkpoint: data, workspace: '.', onUiRequest });
+await restored.run('Where were we?');
+```
+
+`exportState()` keeps every message; `exportCheckpoint()` keeps what the model
+still sees, so messages a compaction folded are left with their summary only.
+`digest` is the SHA-256 the library computed, in hex, and
+`checkpointGeneration`, a `bigint`, counts the session's exports. Both throw `BUSY` during a run. The bytes are opaque, and only
+the library reads them. They hold the conversation as it is, a secret someone
+typed included, but not the session's API key.
+
+`restoreSession()` takes the options of `runtime.session()` except those the
+checkpoint answers itself, such as the model, the session id and the goal, and
+those about saving (`persistTranscript`, `autoTitle` and `syncGate`): a restored
+session does not save its conversation. It keeps its session id, so close the
+original first, or the same runtime answers `LOGICAL_SESSION_CONFLICT`. Tools and
+permissions are those of the new call.
+`restored.restoreReport` tells what became of the old session's grants: `health`
+is `'degraded'` when some no longer apply. Data that is not a whole checkpoint
+throws with a `CHECKPOINT_*` code.
+
+A checkpoint does not contain the large tool results the session moved to files.
+They stay in `agentcore/sessions/<session id>` under `settings.stateDir` (else
+`METACODES_HOME`, else `.metacodes` in `workspaceHome` or `workspace`), so keep
+that directory with the checkpoint; without it the model can no longer read
+them. A session with `persistTranscript` keeps them beside its saved
+conversation, where a restored session does not look.
+
 ## State directory and logging
 
 The library keeps its state under `~/.metacodes` (or `METACODES_HOME`) unless
@@ -230,19 +311,46 @@ the Runtime names another place, and logs to stderr:
 
 ```js
 const runtime = new metacodes.Runtime({
-  stateDir: path.join(app.getPath('userData'), 'agent'),
-  logLevel: 'info',                // else METACODES_LOG decides
-  logModules: 'provider:debug',    // per-module levels, needs logLevel
-  logFile: path.join(app.getPath('logs'), 'agent.log'),
-  logStderr: false,
+  settings: {
+    stateDir: path.join(app.getPath('userData'), 'agent'),
+    logLevel: 'info',                // else METACODES_LOG decides
+    logModules: 'provider:debug',    // per-module levels, needs logLevel
+    logFile: path.join(app.getPath('logs'), 'agent.log'),
+    logStderr: 'suppressed',         // else 'allowed'
+  },
 });
 ```
 
-`sessionsDir` moves only the saved sessions; without it they go where
+`settings.sessionsDir`, which can also be given as `sessionsDir` beside
+`settings`, moves only the saved sessions; without it they go where
 `METACODES_SESSIONS_DIR` or `METASK_HOME` says, else under `stateDir`. These settings belong to the process: pass them
 to the first Runtime. A later Runtime may repeat them or leave them all out;
 different ones throw an `Error` with `code` `INVALID_ARGUMENT`, and so does a
 `stateDir` given after an earlier Runtime has already settled on another one.
+
+## Saved sessions
+
+With `persistTranscript: true` a session saves its conversation as it goes, by
+default where the metacodes CLI saves its own, so either can list and continue
+the other's:
+
+```js
+const cwd = path.resolve('.');
+const { sessions } = runtime.listSessions({ cwd });
+const { messages, next_offset } = runtime.readMessages({ cwd, session_id: sessions[0].session_id, limit: 50 });
+
+const session = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: sessions[0].session_id });
+await session.run('Where were we?');
+```
+
+`savedSessionId` opens that session under its own id, with its history, and
+saves later runs to it; it implies `persistTranscript`. The model and every
+other option come from the new `session()` call, not from the saved session. An
+id with no saved session for `workspace` throws with `code` `INVALID_ARGUMENT`,
+and one that is open anywhere, in this process or another, with
+`LOGICAL_SESSION_CONFLICT`. `readMessages()` also reads a session that is open.
+The requests and results are those of the `transcript` table in
+[doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md#saved-sessions).
 
 ## Where the native pieces come from
 
@@ -280,7 +388,7 @@ Linux and Windows, where an x64 host also builds it for an ARM64 bundle.
 On Windows, Node does not ship its headers, so point
 `NODE_INCLUDE_DIR` at the `include` directory of the `node-api-headers`
 package. Skills,
-MCP, checkpoints, goals and teams exist in the ABI but are not wrapped yet;
+MCP, goals and teams exist in the ABI but are not wrapped yet;
 contributions welcome.
 
 `session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.

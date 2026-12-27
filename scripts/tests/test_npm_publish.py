@@ -219,6 +219,18 @@ class NpmPublishTest(unittest.TestCase):
         self.assertTrue((self.work / "metacodes-win32-x64/unit/bin/metacodes.exe").is_file())
         self.assertEqual(manifest(self.work / "metacodes-win32-x64")["cpu"], ["x64"])
 
+    def test_stage_leaves_the_separate_runner_archives_out(self):
+        fake_dist(self.dist)
+        before = npm.stage(self.dist, Path(self.tmp.name) / "before", ROOT)
+        for target in npm.AGENTCORE.targets:
+            suffix = ".zip" if "-windows-" in target else ".tar.gz"
+            (self.dist / f"agentcore-runner-{AGENTCORE_VERSION}-{target}{suffix}").write_bytes(b"runner archive")
+        after = npm.stage(self.dist, Path(self.tmp.name) / "after", ROOT)
+        self.assertEqual([(package.name, package.version) for package in after], [(package.name, package.version) for package in before])
+        files = [sorted((path.relative_to(package.directory).as_posix(), path.read_bytes()) for path in package.directory.rglob("*") if path.is_file())
+                 for staged in (before, after) for package in staged]
+        self.assertEqual(files[len(before):], files[:len(before)])
+
     def test_stage_maps_development_coordinates_to_npm_versions(self):
         fake_dist(self.dist, cli="1.2.4-dev+0123456789ab", agentcore="0.4.6-dev+0123456789ab", agentcore_package="0.4.6-dev.0")
         packages = npm.stage(self.dist, self.work, ROOT)

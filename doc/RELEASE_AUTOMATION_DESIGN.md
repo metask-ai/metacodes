@@ -167,10 +167,28 @@ the npm packages (stage C′), and neither the release nor its `SHA256SUMS` carr
 them. For the main project it requires the units, each stating the
 tree's ABI revision, and refuses any AgentCore deliverable.
 
+**The runner archive.** An AgentCore release also carries, for each platform,
+`agentcore-runner-X.Y.Z-<target>.tar.gz` (`.zip` on Windows): a `ReleaseSafe`
+`metacodes-runner`, the build mode of the library it is released with, and its
+licenses. `agentcore:runner-archive` builds it in the job that builds the
+AgentCore archive, because the runner pins the digest of that job's Lean
+kernel. Its `runner-manifest.json` (`metacodes.agentcore-runner/v1`) names the
+version, target, source commit and ABI revision, and the bundle itself by
+`agentcore.manifest_sha256`, the SHA-256 of the bundle's `manifest.json`, which
+pins every file of the bundle. The door requires one archive per AgentCore
+target, built from the tag's commit in a clean tree, whose `manifest_sha256` is
+that of the AgentCore archive drafted beside it and whose members are exactly
+the pinned ones. It is a GitHub release asset only: npm carries none of it, and
+the bundle keeps the runner it ships.
+
 **The rehearsal.** `SDK bindings` runs `agentcore_release.py rehearse` on every PR:
 in a scratch worktree it finalizes AgentCore, tags it `agentcore-vX.Y.Z` locally, builds the stable archive
-with the real `agentcore:archive`, packages the wheel and the Node package, and passes
-the door. Nothing is pushed. Between real releases this is the only run of the formal
+with the real `agentcore:archive` and `agentcore:runner-archive`, packages the wheel and
+the Node package, and passes the door. It then runs `doctor --strict` twice on the
+unpacked archive: with the runner the bundle ships, and through `check-runner`, which
+copies the bundle, removes that runner from the copy, installs the one from the runner
+archive and requires it to report the commit, build mode and ABI revision its manifest
+states. Nothing is pushed. Between real releases this is the only run of the formal
 path on real binaries.
 
 ## 2b. AgentCore development bundles, locks and compatibility
@@ -200,8 +218,9 @@ receipts under `vendor/tinykg/`, and their license under `licenses/`.
 Linux and Windows carry the pinned BusyBox and license from the CLI release's
 existing source. Ripgrep and the filesystem helper retain their existing
 locations. These files join the manifest, source-free consumer's file
-contract and immutable archive; there is no separate runner download or
-publishing workflow. The Lean governance checkers remain separate optional
+contract and immutable archive. Development bundles have no separate runner
+archive; `zig build agentcore:runner` stages one locally, and only a release
+publishes it (§2a). The Lean governance checkers remain separate optional
 executables for AgentCore hosts. Native runner behavior must be verified
 with the bundle outside the source tree as part of the producing change.
 The input digest includes `vendor/tinykg/`, `vendor/busybox/` and their
