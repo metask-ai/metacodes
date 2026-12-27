@@ -1123,8 +1123,13 @@ fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []cons
     const slot = ctx.error_detail orelse return;
     var out: std.Io.Writer.Allocating = .init(arena);
     writeStop(&out.writer, plans, originals, stopped, failed_path, err, restored) catch return;
-    if (slot.*) |old| ctx.allocator.free(old);
-    setDetail(ctx, ctx.allocator, "{s}", .{out.written()});
+    const previous = slot.*;
+    const detail = if (previous) |old|
+        std.fmt.allocPrint(ctx.allocator, "{s} {s}", .{ old, out.written() }) catch return
+    else
+        ctx.allocator.dupe(u8, out.written()) catch return;
+    if (previous) |old| ctx.allocator.free(old);
+    slot.* = detail;
 }
 
 fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, originals: []const [2]?Original, stopped: usize, failed_path: []const u8, err: anyerror, restored: []const bool) std.Io.Writer.Error!void {
@@ -1176,7 +1181,7 @@ fn livePlan(ctx: *const ToolContext, known: *filesystem.Known, plans: []PlannedW
 
 fn isGone(ctx: *const ToolContext, known: *filesystem.Known, plans: []const PlannedWrite, path: []const u8) !bool {
     for (plans) |pl| {
-        if (pl.kind == .delete and try filesystem.sameTarget(ctx, known, pl.path, path)) return true;
+        if (pl.kind == .delete and try filesystem.sameDeletionEntry(ctx, known, pl.path, path)) return true;
         if (pl.move_from) |from| if (try filesystem.sameTarget(ctx, known, from, path)) return true;
     }
     return false;

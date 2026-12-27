@@ -715,6 +715,23 @@ pub fn sameTarget(ctx: *const ToolContext, known: *Known, a: []const u8, b: []co
     return !(pfs.exists(a_z.ptr) and pfs.exists(b_z.ptr));
 }
 
+pub fn sameDeletionEntry(ctx: *const ToolContext, known: *Known, a: []const u8, b: []const u8) anyerror!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const allocator = ctx.allocator;
+    const abs_a = try absolutePath(ctx, allocator, a);
+    defer allocator.free(abs_a);
+    const a_z = try allocator.dupeZ(u8, abs_a);
+    defer allocator.free(a_z);
+    if (!pfs.isSymlink(a_z.ptr)) return sameTarget(ctx, known, a, b);
+    const abs_b = try absolutePath(ctx, allocator, b);
+    defer allocator.free(abs_b);
+    const b_z = try allocator.dupeZ(u8, abs_b);
+    defer allocator.free(b_z);
+    const left = pfs.statNoFollowByHandle(a_z.ptr) catch return false;
+    const right = pfs.statNoFollowByHandle(b_z.ptr) catch return false;
+    return right.kind == .symlink and left.device == right.device and left.inode == right.inode and left.created_ns == right.created_ns;
+}
+
 fn sameFile(a: Known.File, b: Known.File) bool {
     if (a.identity) |left| if (b.identity) |right| {
         return left.volume == right.volume and std.mem.eql(u8, &left.id, &right.id);
