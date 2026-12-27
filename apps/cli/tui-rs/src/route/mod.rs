@@ -375,12 +375,10 @@ pub fn unavailable_default_notice(
     instead: Option<&Route>,
 ) -> String {
     let instead = match instead {
-        Some(route) => format!("this session uses {}", route.model_line()),
-        None => "nothing else is set up".to_string(),
+        Some(route) => crate::l10n::route_default_instead_route(&route.model_line()),
+        None => crate::l10n::route_default_instead_none().to_string(),
     };
-    format!(
-        "The default model stored with /model ({pin}) is unavailable for now: {why}; {instead}. It stays the default in {config_path} and is used again once a model list has it; /model chooses another."
-    )
+    crate::l10n::route_default_unavailable(&pin, &why, &instead, &config_path)
 }
 
 pub fn short_reason(reason: &Unbound) -> String {

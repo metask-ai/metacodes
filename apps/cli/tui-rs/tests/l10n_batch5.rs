@@ -446,3 +446,29 @@ fn english_short_reason_matches_original_bytes_for_every_variant() {
         }
     });
 }
+
+#[test]
+fn unavailable_default_notice_matches_english_and_keeps_reason_in_chinese() {
+    let en = l10n::with(Lang::En, || {
+        route::unavailable_default_notice(
+            "offer-1",
+            "Metask's model list could not be fetched (timeout)",
+            "config.json",
+            None,
+        )
+    });
+    assert_eq!(
+        en,
+        "The default model stored with /model (offer-1) is unavailable for now: Metask's model list could not be fetched (timeout); nothing else is set up. It stays the default in config.json and is used again once a model list has it; /model chooses another."
+    );
+    chinese(|| {
+        let zh = route::unavailable_default_notice(
+            "offer-1",
+            "没能拉取 Metask 的模型列表（503 Service Unavailable）",
+            "config.json",
+            None,
+        );
+        assert!(zh.contains("offer-1") && zh.contains("503 Service Unavailable"));
+        assert!(zh.contains("暂时不可用") && zh.contains("/model"));
+    });
+}

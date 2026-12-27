@@ -568,7 +568,7 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 why: default_lookup
                     .as_ref()
                     .map(|lookup| lookup.why.clone())
-                    .unwrap_or_else(|| NO_LIST_HAS_IT.to_string()),
+                    .unwrap_or_else(|| crate::l10n::route_default_list_no_local().to_string()),
             },
             Some(ListedDefault::Resolved {
                 provider,
@@ -971,7 +971,6 @@ fn listed_default_notice(model: &str) -> String {
     crate::l10n::start_model_not_chosen(&crate::transcript::tool_card::printable_text(model))
 }
 
-const NO_LIST_HAS_IT: &str = "no model list on this machine has it";
 const DEFAULT_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct DefaultLookup {
@@ -988,7 +987,7 @@ fn look_up_stored_default(
 ) -> DefaultLookup {
     if metask_key_requested || credentials.metask_session().is_none() {
         return DefaultLookup {
-            why: NO_LIST_HAS_IT.to_string(),
+            why: crate::l10n::route_default_list_no_local().to_string(),
             session_offers: None,
             fetched_session: false,
             timed_out: false,
@@ -999,7 +998,7 @@ fn look_up_stored_default(
         Ok(Some(listed)) => listed,
         Ok(None) => {
             return DefaultLookup {
-                why: "Metask's model list could not be fetched (no answer in time)".to_string(),
+                why: crate::l10n::route_default_list_timeout().to_string(),
                 session_offers: None,
                 fetched_session: true,
                 timed_out: true,
@@ -1007,7 +1006,7 @@ fn look_up_stored_default(
         }
         Err(why) => {
             return DefaultLookup {
-                why: format!("Metask's model list could not be fetched ({why})"),
+                why: crate::l10n::route_default_list_fetch_failed(&why),
                 session_offers: None,
                 fetched_session: true,
                 timed_out: false,
@@ -1017,15 +1016,14 @@ fn look_up_stored_default(
     let refresh = serde_json::from_str::<Value>(&listed).unwrap_or_default()["refresh"].clone();
     let (why, session_offers) = match refresh["outcome"].as_str() {
         Some("failed") => (
-            format!(
-                "Metask's model list could not be fetched ({})",
-                refresh["reason"].as_str().unwrap_or("no answer")
+            crate::l10n::route_default_list_fetch_failed(
+                &refresh["reason"].as_str().unwrap_or("no answer"),
             ),
             None,
         ),
-        Some("not_signed_in") => (NO_LIST_HAS_IT.to_string(), None),
+        Some("not_signed_in") => (crate::l10n::route_default_list_no_local().to_string(), None),
         _ => (
-            "Metask's model list does not have it".to_string(),
+            crate::l10n::route_default_list_missing_it().to_string(),
             Some(listed),
         ),
     };
