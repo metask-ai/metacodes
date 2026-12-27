@@ -1963,6 +1963,19 @@ pub fn build(b: *std.Build) void {
     });
     const install_handover_probe = b.addInstallArtifact(handover_probe_exe, .{});
 
+    const threaded_io_sigio_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/_harness/threaded_io_sigio_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    addPlatform(b, threaded_io_sigio_probe_mod);
+    const threaded_io_sigio_probe_exe = b.addExecutable(.{
+        .name = "threaded_io_sigio_probe",
+        .root_module = threaded_io_sigio_probe_mod,
+    });
+    const install_threaded_io_sigio_probe = b.addInstallArtifact(threaded_io_sigio_probe_exe, .{});
+
     // update_unit_probe 二进制:`metacodes update` 组件测试里 fixture release unit 的
     // `bin/metacodes`。`install …` 跑真安装器(apps/cli/src/app/install.zig,不做 doctor 自检),
     // 其余调用只记 argv;只链 platform + 安装器那一小块,不拖整个 app 图。
@@ -2048,6 +2061,7 @@ pub fn build(b: *std.Build) void {
     test_harness_step.dependOn(&install_replay.step);
     test_harness_step.dependOn(&install_selfexe_probe.step);
     test_harness_step.dependOn(&install_handover_probe.step);
+    test_harness_step.dependOn(&install_threaded_io_sigio_probe.step);
     test_harness_step.dependOn(&install_update_unit_probe.step);
     test_harness_step.dependOn(&install_tui_stub.step);
 
@@ -3063,7 +3077,7 @@ pub fn build(b: *std.Build) void {
     const aggregate_suite_inputs: AggregateSuiteInputs = .{
         .cli_bin = b.getInstallPath(.bin, exe.out_filename),
         .runner_bin = b.getInstallPath(.bin, runner_exe.out_filename),
-        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
+        .installs = &.{ install_cli, install_runner, &install_mock_mcp.step, &install_mock_mcp_abi.step, &install_selfexe_probe.step, &install_handover_probe.step, &install_threaded_io_sigio_probe.step, &install_update_unit_probe.step, &install_tui_stub.step },
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
         .lean_kernels = staged_lean_kernels,
@@ -3366,6 +3380,25 @@ pub fn build(b: *std.Build) void {
             .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
         });
         agentdef_fields_step.dependOn(&addTestRunArtifact(b, t).step);
+    }
+
+    const sigio_cancel_step = b.step("test:sigio-cancel", "Run standalone subprocess tests for threadedIo SIGIO cancellation");
+    {
+        const m = b.createModule(.{
+            .root_source_file = b.path("tests/component/threaded_io_sigio_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        addPlatform(b, m);
+        const t = addRecordedTest(b, .{
+            .name = "sigio-cancel",
+            .root_module = m,
+            .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+        });
+        const run_t = addTestRunArtifact(b, t);
+        run_t.step.dependOn(&install_threaded_io_sigio_probe.step);
+        sigio_cancel_step.dependOn(&run_t.step);
     }
 
     // test:mem —— 记忆系统 L2 组件测试(隔离 artifact,绕开主套件 integration 挂起)。

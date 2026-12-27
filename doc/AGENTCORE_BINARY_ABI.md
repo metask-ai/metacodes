@@ -1066,6 +1066,16 @@ it is destroyed, as the CLI's App does, and its Sessions record spans only
 when they persist a transcript (`persist_transcript = 1`); an ephemeral
 Session has no directory to record into.
 
+On POSIX Hosts, when the process starts with `SIGIO` set to its default or
+ignored disposition, the library keeps a no-op `SIGIO` handler installed so
+internal I/O cancellation stays active across overlapping Runtime lifetimes.
+That handler remains installed after all Runtime instances are destroyed
+(it is not restored to default or ignored), so Hosts must not unload the
+dynamic library while the process continues running. A custom `SIGIO` handler
+installed by the Host (including one with `SA_RESTART`) is preserved as-is;
+do not set `SA_RESTART` on a Host-installed `SIGIO` handler, or cancellation
+and connect timeouts will fail to wake blocking I/O reads and writes.
+
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,
 `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) and the spellings a
