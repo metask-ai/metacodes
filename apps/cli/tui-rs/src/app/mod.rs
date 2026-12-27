@@ -569,6 +569,7 @@ pub struct UiState {
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
+    pub local_windows_clipboard: bool,
     pub selection: Option<terminal::SelectionState>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
@@ -699,6 +700,7 @@ impl UiState {
             theme: crate::view::theme::Theme::default(),
             mouse: false,
             right_click_pastes: false,
+            local_windows_clipboard: false,
             selection: None,
             copied: None,
             pending_mode: None,
@@ -1327,9 +1329,21 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     held
 }
 
+fn is_paste_shortcut(state: &UiState, key: &KeyEvent) -> bool {
+    state.local_windows_clipboard
+        && key.kind != KeyEventKind::Release
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && state.viewer.is_none()
+        && state.help_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.switcher.view == agents::AgentView::Closed
+}
+
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
+            let paste_shortcut = is_paste_shortcut(state, &key);
             let key = crate::composer::normalize_key(key);
             let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
@@ -1340,6 +1354,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else {
                 false
             };
+            if paste_shortcut {
+                let mut fx = settle_burst(state, now);
+                fx.push(Effect::PasteClipboard);
+                if cleared {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
+            }
             state.key_repeat = key.kind == KeyEventKind::Repeat;
             let mut fx = dispatch_key(state, key, now);
             state.key_repeat = false;
