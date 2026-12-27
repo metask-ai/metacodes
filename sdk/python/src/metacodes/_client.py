@@ -73,6 +73,9 @@ class _HostCall:
     def wait(self) -> None:
         self._done.wait()
 
+    def answered(self) -> bool:
+        return self._done.is_set()
+
 
 _LIVE_RUNTIMES: Dict[int, "Runtime"] = {}
 _LIVE_RUNTIMES_LOCK = threading.Lock()
@@ -686,6 +689,8 @@ class Runtime(_NativeHandle):
                 return n.HOST_FAILED, notice.reason.encode("utf-8")
 
             def handle() -> None:
+                if call.answered():
+                    return
                 result = (n.HOST_FAILED, b"the Host tool handler did not return")
                 try:
                     with _InCallback(session), _InToolCall(context):

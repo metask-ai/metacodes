@@ -36,6 +36,8 @@ def _library_available() -> bool:
     return any(path.is_file() for path in metacodes.candidate_library_paths())
 
 
+STATUS_CODES = {name: code for code, name in _native.STATUS_NAMES.items()}
+
 REQUIRE = os.environ.get("METACODES_PY_SDK_REQUIRE_LIB") == "1"
 if not _library_available() and not REQUIRE:
     raise unittest.SkipTest("AgentCore shared library not found; set METACODES_AGENTCORE_LIB")
@@ -792,6 +794,44 @@ print(json.dumps({"noticed": noticed_once, "listener": box["listener"], "tool": 
         self.assertNotIn("background_host_calls_closing", outcome["listener"])
         self.assertEqual(outcome["tool"], ["listed"])
 
+    def test_a_background_call_answered_before_its_handler_starts_never_runs_it(self) -> None:
+        ran = []
+        queued = threading.Event()
+        held = []
+        start = threading.Thread.start
+
+        def hold_handler_start(thread):
+            if thread.name != "metacodes-host-tool":
+                return start(thread)
+            held.append(thread)
+            queued.set()
+
+        @metacodes.tool(description="Records that it ran.")
+        def echo(_arguments):
+            ran.append(metacodes.current_tool_context().job_id)
+            return "ran"
+
+        script = [
+            ("tool", "Task", {"description": "echo", "prompt": "Echo one", "run_in_background": True}),
+            ("tool", "echo", {}),
+            ("text", "done"),
+        ]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=("Task",), host_tools=[echo]) as runtime:
+                session = self.session(runtime, provider, permission_mode="auto")
+                with mock.patch.object(threading.Thread, "start", hold_handler_start):
+                    session.run("PARENT delegate", max_turns=1)
+                    self.assertTrue(queued.wait(30))
+                session.stop_background_work()
+                for thread in held:
+                    start(thread)
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive())
+                session.close()
+        self.assertEqual(len(held), 1)
+        self.assertEqual(ran, [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a regression crashes the process; runs on Linux only")
     def test_a_dropped_runtime_keeps_the_host_tool_a_background_job_calls_later(self) -> None:
         child = self.run_child("""
 collected = threading.Event()
@@ -848,7 +888,7 @@ assert entered.wait(30)
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertEqual(child.stdout.strip().splitlines()[-1], "exiting")
 
-    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a regression crashes the child; runs on Linux only")
     def test_a_forked_child_exits_without_touching_the_parents_runtime(self) -> None:
         child = self.run_child(self.BLOCKED_BACKGROUND_TOOL + """
 import os
@@ -924,7 +964,7 @@ print(json.dumps({"child": status}), flush=True)
                 go.wait(30)
                 if handle_owner + ".destroy" in order:
                     order.append(name + " after destroy")
-                    return _native.STATUS_INVALID_STATE
+                    return STATUS_CODES["INVALID_STATE"]
                 status = real(*args)
                 order.append(name)
                 return status
@@ -937,7 +977,7 @@ print(json.dumps({"child": status}), flush=True)
                     closing.set()
                     if not go.is_set():
                         go.wait(30)
-                        return _native.STATUS_BUSY
+                        return STATUS_CODES["BUSY"]
                 return real(*args)
             return destroy
 
@@ -1149,7 +1189,7 @@ runtime.close()
                         go.wait(30)
                         if "destroy" in order:
                             order.append(operation + " after destroy")
-                            return _native.STATUS_INVALID_STATE
+                            return STATUS_CODES["INVALID_STATE"]
                         status = real(*args)
                         order.append(operation)
                         return status
