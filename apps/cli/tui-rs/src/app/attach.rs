@@ -2502,7 +2502,9 @@ fn prepared(state: &mut UiState, job: JobId, result: Result<Prepared, String>) -
                 wakeups,
             })];
         }
-        Ok(Prepared::NotReady(refusal)) => Unprepared::Refused(Some(refusal)),
+        Ok(Prepared::NotReady(refusal) | Prepared::NotReadyUnsaved(refusal)) => {
+            Unprepared::Refused(Some(refusal))
+        }
         Ok(Prepared::RetryLater | Prepared::RequestCancelled) => Unprepared::Refused(None),
         Ok(Prepared::GoalUnsaved(why)) => {
             crate::term::console_log::record(|| format!("the goal could not be saved: {why}"));
@@ -3490,7 +3492,11 @@ pub fn leave_timed<K: Kernel + ?Sized>(
             stop(state, wait)
         });
         if !ended {
-            given_up(state);
+            let save_unsaved = kernel.save_unsaved();
+            given_up(state, save_unsaved);
+            if save_unsaved {
+                return Some(unsaved_exit_warning());
+            }
         }
         return None;
     }
@@ -3499,17 +3505,13 @@ pub fn leave_timed<K: Kernel + ?Sized>(
         stop(state, wait)
     });
     let Exit::Settled(settlement) = exit else {
-        given_up(state);
-        return None;
+        let save_unsaved = kernel.save_unsaved();
+        given_up(state, save_unsaved);
+        return save_unsaved.then(unsaved_exit_warning);
     };
     let mut warnings = Vec::new();
     if settlement.turn_unsaved {
-        let category = "share_copy_unsaved";
-        crate::term::console_log::record(|| {
-            format!("the last turn was not saved to the shared session folder: {category}")
-        });
-        warnings.push(text::UNSAVED_WARNING.to_string());
-        warnings.push(text::unsaved_detail(category));
+        warnings.push(unsaved_exit_warning());
     }
     if let Some(why) = settlement.goal_unsaved {
         warnings.push(text::goal_unsaved(&why));
@@ -3517,9 +3519,21 @@ pub fn leave_timed<K: Kernel + ?Sized>(
     (!warnings.is_empty()).then(|| warnings.join("\n"))
 }
 
-fn given_up(state: &mut UiState) {
+fn unsaved_exit_warning() -> String {
+    let category = "share_copy_unsaved";
+    crate::term::console_log::record(|| {
+        format!("the last turn was not saved to the shared session folder: {category}")
+    });
+    format!(
+        "{}\n{}",
+        text::UNSAVED_WARNING,
+        text::unsaved_detail(category)
+    )
+}
+
+fn given_up(state: &mut UiState, save_unsaved: bool) {
     crate::term::console_log::record(|| "left before the session was settled".to_string());
-    state.share.turn_at_risk = state.is_generating();
+    state.share.turn_at_risk = state.is_generating() || save_unsaved;
     if state.share.turn_at_risk {
         crate::term::console_log::record(|| text::TURN_AT_RISK.to_string());
     }

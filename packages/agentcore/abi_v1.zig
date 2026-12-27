@@ -8907,6 +8907,9 @@ fn buildAbiSession(
         .left_in_place = if (shared_dir) |dir| if (std.mem.eql(u8, dir, saved_dir.?)) null else .{
             .sessions_root = config.transcript.?.state_root.path,
             .shared_dir = dir,
+            .current_dir = saved_dir.?,
+            .raw_cwd = config.workspace.root,
+            .session_id = saved_id,
         } else null,
     };
     defer if (saved_read.session_lock) |*lock| lock.release();
@@ -12290,6 +12293,32 @@ fn notReady(reason: NotReady, failure: *auth_login.Failure) auth_login.Error![]u
     return std.fmt.allocPrint(allocator, "{{\"ready\":false,\"reason\":\"{s}\"}}", .{@tagName(reason)}) catch auth_login.outOfMemory(failure);
 }
 
+fn notReadyWithUnsaved(reason: NotReady, turn_unsaved: bool, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    if (reason == .background_job and turn_unsaved) {
+        return std.fmt.allocPrint(allocator, "{{\"ready\":false,\"reason\":\"{s}\",\"turn_unsaved\":true}}", .{@tagName(reason)}) catch auth_login.outOfMemory(failure);
+    }
+    return notReady(reason, failure);
+}
+
+fn backgroundJobNotReady(self: *AbiSession, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    const outcome: enum { clean, retry, still_unsaved } = blk: {
+        self.call_mutex.lock();
+        defer self.call_mutex.unlock();
+        if (!self.last_transcript_outcome.owesSave()) break :blk .clean;
+        if (self.hold == .none and self.call_state == .idle) {
+            self.call_state = .mutating;
+            break :blk .retry;
+        }
+        break :blk .still_unsaved;
+    };
+    if (outcome == .clean) return notReady(.background_job, failure);
+    const turn_unsaved = if (outcome == .retry) blk: {
+        defer self.finishMutation();
+        break :blk self.last_transcript_outcome.owesSave() and self.persistTranscript().owesSave();
+    } else true;
+    return notReadyWithUnsaved(.background_job, turn_unsaved, failure);
+}
+
 fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_handoff.RequestId, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (request_id) |asked| {
         const pending = core.session_handoff.readRequest(dir) orelse return notReady(.request_cancelled, failure);
@@ -12302,6 +12331,7 @@ fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_ha
         .busy => |busy| switch (busy) {
             inline .run, .compact, .awaiting_user, .background_job => |reason| {
                 if (request_id) |asked| core.session_handoff.refuse(dir, asked, @field(core.session_handoff.RefusalReason, @tagName(reason)));
+                if (reason == .background_job) return backgroundJobNotReady(self, failure);
                 return notReady(@field(NotReady, @tagName(reason)), failure);
             },
             .migrating => return notReady(.retry_later, failure),
@@ -12334,10 +12364,14 @@ fn prepareYield(self: *AbiSession, dir: []const u8, request_id: ?core.session_ha
     else
         null;
     if (obstacle) |reason| {
+        const turn_unsaved = if (reason == .background_job)
+            self.last_transcript_outcome.owesSave() and self.persistTranscript().owesSave()
+        else
+            false;
         self.setHold(.none);
         _ = self.publishPresence(.{ .session = self });
         if (request_id) |asked| core.session_handoff.refuse(dir, asked, reason);
-        return notReady(if (reason == .background_job) .background_job else .share_copy_unsaved, failure);
+        return notReadyWithUnsaved(if (reason == .background_job) .background_job else .share_copy_unsaved, turn_unsaved, failure);
     }
     _ = self.publishPresence(.{ .session = self });
     var id_buf: [core.content_id.MAX_TEXT_BYTES]u8 = undefined;

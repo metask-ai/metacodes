@@ -16,6 +16,7 @@ use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::CoreEvent;
 use metacodes_tui::kernel::GoalAction;
 use metacodes_tui::kernel::GoalCall;
+use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::OpenTarget;
 use metacodes_tui::kernel::RunEnd;
@@ -1763,6 +1764,16 @@ fn leaving_warns_when_the_last_turn_was_not_shared() {
         leave(&mut d).expect("warning"),
         "Warning: the last turn could not be saved to the shared session folder.\nOther apps will not see it. (share_copy_unsaved)"
     );
+    d.kernel
+        .share
+        .prepared
+        .push_back(Prepared::NotReadyUnsaved(Refusal::Busy(
+            BusyReason::BackgroundJob,
+        )));
+    assert_eq!(
+        leave(&mut d).expect("warning"),
+        "Warning: the last turn could not be saved to the shared session folder.\nOther apps will not see it. (share_copy_unsaved)"
+    );
     for quiet in [
         Prepared::NotReady(Refusal::Busy(BusyReason::BackgroundJob)),
         Prepared::RetryLater,
@@ -3474,6 +3485,35 @@ fn a_turn_still_unsaved_when_the_exit_gives_up_is_known_to_be_at_risk() {
         assert_eq!(warning, None);
         assert_eq!(d.state.share.turn_at_risk, replying);
     }
+    let mut d = shared("await-input\nassistant working\nend");
+    d.kernel.share.exit_hangs = true;
+    d.kernel.share.save_unsaved = true;
+    let warning = attach::leave(
+        &mut d.state,
+        &mut d.kernel,
+        attach::EXIT_WAIT,
+        &mut |_, _| true,
+    );
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "Warning: the last turn could not be saved to the shared session folder.\nOther apps will not see it. (share_copy_unsaved)"
+        )
+    );
+    assert!(d.state.share.turn_at_risk);
+    d.kernel.new_session().unwrap();
+    assert!(!d.kernel.save_unsaved());
+    let warning = attach::leave(
+        &mut d.state,
+        &mut d.kernel,
+        attach::EXIT_WAIT,
+        &mut |_, _| true,
+    );
+    assert_eq!(warning, None);
+    assert!(!d.state.share.turn_at_risk);
+    d.kernel.share.save_unsaved = true;
+    d.kernel.release_session("other").unwrap();
+    assert!(!d.kernel.save_unsaved());
 }
 
 const RUN: &str = "await-input\nassistant done\nend\n";
