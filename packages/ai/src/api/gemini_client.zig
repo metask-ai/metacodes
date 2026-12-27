@@ -102,6 +102,9 @@ pub const GeminiClient = struct {
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     /// 正文阶段空闲上限的平覆盖;null = 按 max_tokens 自动(client.zig bodyIdleLimitMs)。
     stream_body_idle_timeout_ms: ?u64 = null,
+    connect_timeout_ms: u64 = client_mod.DEFAULT_CONNECT_TIMEOUT_MS,
+    connect_retry_budget_ms: u64 = client_mod.CONNECT_RETRY_BUDGET_MS,
+    retry_base_ms: u64 = 0,
     max_tokens: u32 = 8192,
     max_tokens_override: ?u32 = null,
     model_context: ?*const model_context_mod.ModelContext = null,
@@ -348,8 +351,10 @@ pub const GeminiClient = struct {
         // The Messages client's connect retry (issue #434): the request is
         // serialized once, so every attempt sends the same bytes to the same
         // model's URL.
-        var retry = ConnectRetry.init(max_retries, retry_base_ms, reporter, abort);
-        return cast(ctx).sendStreamWith(messages, system, tools, abort, model_override, tool_choice, &retry);
+        const self = cast(ctx);
+        const effective_base = if (retry_base_ms > 0) retry_base_ms else self.retry_base_ms;
+        var retry = ConnectRetry.initWithBudget(max_retries, effective_base, reporter, abort, self.connect_retry_budget_ms);
+        return self.sendStreamWith(messages, system, tools, abort, model_override, tool_choice, &retry);
     }
     fn pSendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!StreamHandle {
         _ = user_query;
@@ -427,7 +432,7 @@ pub const GeminiClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
-        req_ptr.* = http_connection.openRequest(&self.http_client, .POST, uri, .{
+        req_ptr.* = http_connection.openRequestWithTimeout(&self.http_client, .POST, uri, .{
             // 每请求独立连接:不复用 pooled 连接，避免"干净 EOF→连接入池→复用已弃连接
             // →HttpConnectionClosing"；process-wide connection_gate 负责限制握手洪峰。
             .keep_alive = false,
@@ -442,7 +447,7 @@ pub const GeminiClient = struct {
                 .{ .name = "content-type", .value = "application/json" },
                 .{ .name = auth.name, .value = auth.value },
             },
-        }, abort) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms)) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("gemini", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
@@ -471,6 +476,10 @@ pub const GeminiClient = struct {
         http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (client_mod.cancelled(abort)) return error.Aborted;
+            if (self.abort_registry.stalled(req_ptr)) |stall| {
+                client_mod.reportHeadStall("gemini", rid, stall);
+                return error.HeadTimeout;
+            }
             return client_mod.requestTransportFailure("gemini", rid, "sendBody", err);
         };
         const response = http_connection.receiveHead(req_ptr, &.{}) catch |err| {
@@ -481,7 +490,7 @@ pub const GeminiClient = struct {
             }
             if (self.abort_registry.stalled(req_ptr)) |stall| {
                 client_mod.reportHeadStall("gemini", rid, stall);
-                return error.TransientNetwork;
+                return error.HeadTimeout;
             }
             return client_mod.requestTransportFailure("gemini", rid, "receiveHead", err);
         };

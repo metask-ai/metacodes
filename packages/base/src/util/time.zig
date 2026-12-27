@@ -25,6 +25,7 @@ pub const Nanos = i128;
 const winclock = struct {
     extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) c_int;
+    extern "kernel32" fn QueryUnbiasedInterruptTime(UnbiasedTime: *u64) callconv(.winapi) c_int;
     extern "kernel32" fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *[2]u32) callconv(.winapi) void;
     extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
     // FILETIME(1601)→unix(1970) 差:11644473600 秒 = 116444736000000000 个 100ns tick。
@@ -59,12 +60,32 @@ fn wallRawNs() Nanos {
     return @as(Nanos, @intCast(ts.sec)) * std.time.ns_per_s + @as(Nanos, @intCast(ts.nsec));
 }
 
+fn awakeRawNs() Nanos {
+    if (is_windows) {
+        var ticks_100ns: u64 = 0;
+        if (winclock.QueryUnbiasedInterruptTime(&ticks_100ns) == 0) return monotonicRawNs();
+        return @as(Nanos, ticks_100ns) * 100;
+    }
+    var ts: std.c.timespec = undefined;
+    const clock_id = if (comptime builtin.os.tag.isDarwin()) std.c.CLOCK.UPTIME_RAW else std.c.CLOCK.MONOTONIC;
+    if (std.c.clock_gettime(clock_id, &ts) != 0) return 0;
+    return @as(Nanos, @intCast(ts.sec)) * std.time.ns_per_s + @as(Nanos, @intCast(ts.nsec));
+}
+
 pub fn nowMs() Millis {
     return @intCast(@divTrunc(monotonicRawNs(), 1_000_000));
 }
 
 pub fn nowNs() Nanos {
     return monotonicRawNs();
+}
+
+pub fn awakeNowMs() Millis {
+    return @intCast(@divTrunc(awakeRawNs(), 1_000_000));
+}
+
+pub fn awakeNowNs() Nanos {
+    return awakeRawNs();
 }
 
 pub fn nowWallNs() Nanos {
@@ -148,6 +169,17 @@ test "nowNs is monotonic and positive" {
     const b = nowNs();
     try std.testing.expect(a > 0);
     try std.testing.expect(b >= a);
+}
+
+test "awakeNowMs and awakeNowNs are monotonic and positive" {
+    const ms_a = awakeNowMs();
+    const ms_b = awakeNowMs();
+    try std.testing.expect(ms_a > 0);
+    try std.testing.expect(ms_b >= ms_a);
+    const ns_a = awakeNowNs();
+    const ns_b = awakeNowNs();
+    try std.testing.expect(ns_a > 0);
+    try std.testing.expect(ns_b >= ns_a);
 }
 
 test "nowWallNs is positive" {

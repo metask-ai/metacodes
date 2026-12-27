@@ -97,6 +97,9 @@ pub const OpenAIClient = struct {
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     /// 正文阶段空闲上限的平覆盖;null = 按 max_tokens 自动(client.zig bodyIdleLimitMs)。
     stream_body_idle_timeout_ms: ?u64 = null,
+    connect_timeout_ms: u64 = client_mod.DEFAULT_CONNECT_TIMEOUT_MS,
+    connect_retry_budget_ms: u64 = client_mod.CONNECT_RETRY_BUDGET_MS,
+    retry_base_ms: u64 = 0,
     max_tokens: u32 = 4096,
     max_tokens_override: ?u32 = null,
     context_window: u32 = 128_000,
@@ -350,8 +353,10 @@ pub const OpenAIClient = struct {
         // The Messages client's connect retry (issue #434): the request is
         // serialized once, so every attempt sends the same bytes for the same
         // protocol and model.
-        var retry = ConnectRetry.init(max_retries, retry_base_ms, reporter, abort);
-        return cast(ctx).sendStreamWith(messages, system, tools, abort, model_override, tool_choice, &retry);
+        const self = cast(ctx);
+        const effective_base = if (retry_base_ms > 0) retry_base_ms else self.retry_base_ms;
+        var retry = ConnectRetry.initWithBudget(max_retries, effective_base, reporter, abort, self.connect_retry_budget_ms);
+        return self.sendStreamWith(messages, system, tools, abort, model_override, tool_choice, &retry);
     }
     fn pSendStream(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, user_query: []const u8) anyerror!StreamHandle {
         _ = user_query; // OpenAI 无 server-tool web_search → 无需 query 透传
@@ -509,7 +514,7 @@ pub const OpenAIClient = struct {
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
         const transport = manager orelse &self.http_client;
-        req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
+        req_ptr.* = http_connection.openRequestWithTimeout(transport, .POST, uri, .{
             // 保持禁用陈旧池连接；跨 provider 的 process-wide connection_gate 限制并发握手。
             .keep_alive = false,
             // The key rides in a header; a 3xx is reported, not followed.
@@ -520,7 +525,7 @@ pub const OpenAIClient = struct {
             // cannot read.
             .headers = .{ .accept_encoding = .omit },
             .extra_headers = extra_headers,
-        }, abort) catch |raw_err| {
+        }, abort, client_mod.effectiveConnectTimeoutMs(self.stream_idle_timeout_ms, self.connect_timeout_ms)) catch |raw_err| {
             if (raw_err == error.Aborted or client_mod.cancelled(abort)) {
                 log.warnId("openai", rid, "request setup cancelled ({s}) → Aborted", .{@errorName(raw_err)});
                 return error.Aborted;
@@ -549,6 +554,10 @@ pub const OpenAIClient = struct {
         http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (client_mod.cancelled(abort)) return error.Aborted;
+            if (self.abort_registry.stalled(req_ptr)) |stall| {
+                client_mod.reportHeadStall("openai", rid, stall);
+                return error.HeadTimeout;
+            }
             return client_mod.requestTransportFailure("openai", rid, "sendBody", err);
         };
         const response = http_connection.receiveHead(req_ptr, &.{}) catch |err| {
@@ -559,7 +568,7 @@ pub const OpenAIClient = struct {
             }
             if (self.abort_registry.stalled(req_ptr)) |stall| {
                 client_mod.reportHeadStall("openai", rid, stall);
-                return error.TransientNetwork;
+                return error.HeadTimeout;
             }
             return client_mod.requestTransportFailure("openai", rid, "receiveHead", err);
         };
