@@ -449,6 +449,7 @@ const Original = struct {
     mode: ?u32,
     link: bool,
     link_identity: ?pfs.PathStat = null,
+    authorized_physical: ?[]const u8 = null,
     backup: ?[]const u8 = null,
     recovery_temp: ?[]const u8 = null,
     stashed: bool = false,
@@ -477,10 +478,16 @@ var replacement_done_for_test = false;
 var landing_failure_hook_for_test: ?*const fn () void = null;
 var before_stash_hook_for_test: ?*const fn () void = null;
 var fail_backup_cleanup_after_for_test: ?usize = null;
+var parent_swap_for_test: ?struct { link_from: [:0]const u8, link_to: [:0]const u8, parent_from: [:0]const u8, parent_to: [:0]const u8 } = null;
 
 fn testReplaceCreated() void {
     const replacement = replace_created_for_test orelse return;
     replacement_done_for_test = pfs.renameReplace(replacement.from.ptr, replacement.to.ptr) == 0;
+}
+
+fn testSwapLinkParent() void {
+    const swap = parent_swap_for_test orelse return;
+    replacement_done_for_test = pfs.renameReplace(swap.link_from.ptr, swap.link_to.ptr) == 0 and pfs.renameReplace(swap.parent_from.ptr, swap.parent_to.ptr) == 0;
 }
 
 fn setDetail(ctx: *const ToolContext, allocator: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
@@ -637,7 +644,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const originals = try arena.alloc([2]?Original, plans.items.len);
     for (plans.items, 0..) |pl, i| {
         var target: Original = if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path);
-        if (pl.kind == .delete and target.link) target.backup = try linkBackupPath(arena, pl.path);
+        if (pl.kind == .delete and target.link) {
+            target.backup = try linkBackupPath(arena, pl.path);
+            target.authorized_physical = (binding.find(pl.path, false) orelse return error.PermissionDenied).physical orelse return error.PermissionDenied;
+        }
         if (target.contents == null and pl.kind != .delete) target.recovery_temp = try linkBackupPath(arena, pl.path);
         originals[i] = .{ target, if (pl.move_from) |from| try captureOriginal(ctx, arena, from) else null };
     }
@@ -940,6 +950,18 @@ fn stashLink(ctx: *const ToolContext, arena: std.mem.Allocator, original: *Origi
     };
     var binding = try filesystem.bindTargets(ctx, &targets, arena);
     defer binding.deinit(arena);
+    const refreshed = binding.find(original.path, false) orelse return error.PermissionDenied;
+    if (!samePhysical(original.authorized_physical, refreshed.physical)) return error.PermissionDenied;
+    if (ctx.permission_ctx) |pctx| {
+        const decision = @import("metacodes-guard").permission.decision;
+        const roots: decision.SessionRoots = .{ .sessions = pctx.sessions_root_abs, .state = pctx.state_root_abs };
+        for (binding.boundPaths()) |entry| {
+            const physical = entry.physical orelse return error.PermissionDenied;
+            if (roots.protects(arena, physical) or decision.pathProtection(arena, physical) != .unprotected) return error.PermissionDenied;
+            const fp_args = try std.json.Stringify.valueAlloc(arena, .{ .file_path = physical }, .{});
+            if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) return error.PermissionDenied;
+        }
+    }
     var stash_ctx = ctx.*;
     stash_ctx.write_binding = binding;
     stash_ctx.error_detail = null;
@@ -953,6 +975,12 @@ fn stashLink(ctx: *const ToolContext, arena: std.mem.Allocator, original: *Origi
         return error.WriteError;
     }
     original.stashed = true;
+}
+
+fn samePhysical(a: ?[]const u8, b: ?[]const u8) bool {
+    const left = a orelse return false;
+    const right = b orelse return false;
+    return std.mem.eql(u8, left, right);
 }
 
 fn observeLanded(ctx: *const ToolContext, path: []const u8) ?Landed {
@@ -1038,6 +1066,12 @@ fn matchesOriginal(ctx: *const ToolContext, original: Original) bool {
     }
     if (original.link != pfs.isSymlink(path_z.ptr)) return false;
     if (original.link) {
+        if (original.authorized_physical) |authorized| {
+            const target = [_]filesystem.Target{.{ .path = original.path, .follow_final_link = false }};
+            var current = filesystem.bindTargets(ctx, &target, ctx.allocator) catch return false;
+            defer current.deinit(ctx.allocator);
+            if (!samePhysical(authorized, (current.find(original.path, false) orelse return false).physical)) return false;
+        }
         return sameLink(ctx.allocator, original, original.path);
     }
     if (original.contents) |bytes| {
@@ -1838,6 +1872,75 @@ test "landing failure refuses a swapped symlink before stashing it" {
     try testing.expectEqualStrings("link.txt target.txt", names);
     try testing.expect(detail != null);
     try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+}
+
+test "landing failure refuses a symlink whose parent moved to a protected path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "safe");
+    try tmp.dir.createDirPath(testing.io, ".git");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "../target.txt", "safe/link.txt", .{});
+    try tmp.dir.symLink(testing.io, "safe", "entry", .{ .is_directory = true });
+    try tmp.dir.symLink(testing.io, ".git", "alternate", .{ .is_directory = true });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const link_from = try std.fs.path.joinZ(a, &.{ root, "safe/link.txt" });
+    defer a.free(link_from);
+    const link_to = try std.fs.path.joinZ(a, &.{ root, ".git/link.txt" });
+    defer a.free(link_to);
+    const parent_from = try std.fs.path.joinZ(a, &.{ root, "alternate" });
+    defer a.free(parent_from);
+    const parent_to = try std.fs.path.joinZ(a, &.{ root, "entry" });
+    defer a.free(parent_to);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: entry/link.txt\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    parent_swap_for_test = .{ .link_from = link_from, .link_to = link_to, .parent_from = parent_from, .parent_to = parent_to };
+    defer parent_swap_for_test = null;
+    replacement_done_for_test = false;
+    before_stash_hook_for_test = testSwapLinkParent;
+    defer before_stash_hook_for_test = null;
+    try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    try testing.expect(replacement_done_for_test);
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("../target.txt", link_buf[0..try tmp.dir.readLink(testing.io, ".git/link.txt", &link_buf)]);
+    try expectFileHolds(tmp.dir, "entry/link.txt", "target\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "safe/link.txt", .{}));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings(".git entry safe target.txt", names);
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+}
+
+test "landing failure never overwrites a concurrent rename destination or uses an unsupported fallback" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source.txt", .data = "patch\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "destination.txt", .data = "actor\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const source = try std.fs.path.joinZ(a, &.{ root, "source.txt" });
+    defer a.free(source);
+    const destination = try std.fs.path.joinZ(a, &.{ root, "destination.txt" });
+    defer a.free(destination);
+    try testing.expect(!pfs.renameFresh(source.ptr, destination.ptr));
+    try expectFileHolds(tmp.dir, "source.txt", "patch\n");
+    try expectFileHolds(tmp.dir, "destination.txt", "actor\n");
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    try testing.expect(!pfs.renameFresh(source.ptr, destination.ptr));
+    try expectFileHolds(tmp.dir, "source.txt", "patch\n");
+    try expectFileHolds(tmp.dir, "destination.txt", "actor\n");
 }
 
 test "landing failure restores modified and deleted files and removes a creation" {

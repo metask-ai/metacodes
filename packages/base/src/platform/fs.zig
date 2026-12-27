@@ -1536,6 +1536,7 @@ pub fn renameDirNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameDirError
 }
 
 pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceError!void {
+    if (builtin.is_test and rename_no_replace_unsupported_for_test) return error.Unsupported;
     if (is_windows) {
         var fbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
         var tbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
@@ -1570,11 +1571,10 @@ pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceEr
     return error.Unsupported;
 }
 
+pub var rename_no_replace_unsupported_for_test = false;
+
 pub fn renameFresh(from: [*:0]const u8, to: [*:0]const u8) bool {
-    renameNoReplace(from, to) catch |err| switch (err) {
-        error.Unsupported => return renameReplace(from, to) == 0,
-        else => return false,
-    };
+    renameNoReplace(from, to) catch return false;
     return true;
 }
 
