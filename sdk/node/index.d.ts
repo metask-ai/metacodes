@@ -1,6 +1,8 @@
 // Type declarations for the `metacodes` Node package (index.js).
 
 export const ABI_REVISION: number;
+export const ABORT_USER_REQUEST: 1;
+export const ABORT_TIMEOUT: 2;
 export const PERMISSION_MODE_NAMES: Readonly<Record<number, string>>;
 export function permissionModeCode(name: string): number | null;
 export const BUILTIN_TOOLS: readonly string[];
@@ -202,7 +204,7 @@ export interface SessionOptions {
 
 export interface Checkpoint {
   data: Uint8Array;
-  generation: number;
+  checkpointGeneration: bigint;
   /** SHA-256 of the checkpoint, in hex. */
   digest: string;
 }
@@ -245,9 +247,12 @@ export interface RunOptions {
   onEvent?: (event: AgentEvent) => void;
 }
 
+export type AbortReason = typeof ABORT_USER_REQUEST | typeof ABORT_TIMEOUT;
+export type AbortStatus = 'OK' | 'STALE_RUN' | 'TOO_LATE' | 'INVALID_STATE' | 'BUSY' | 'SESSION_HANDOFF_IN_PROGRESS';
+
 export interface EventStream extends AsyncIterable<AgentEvent> {
   result: Promise<RunResult>;
-  abort(): void;
+  abort(reason?: AbortReason | object): AbortStatus;
 }
 
 export class Session {
@@ -257,7 +262,7 @@ export class Session {
   model: string;
   run(prompt: string | readonly InputPart[], options?: RunOptions): Promise<RunResult>;
   stream(prompt: string | readonly InputPart[], options?: RunOptions): EventStream;
-  abort(): void;
+  abort(reason?: AbortReason | object): AbortStatus;
   abortShell(operationId: number): void;
   submit(text: string): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
@@ -286,18 +291,23 @@ export class Session {
   close(): void;
 }
 
+export interface RuntimeSettings {
+  stateDir?: string;
+  sessionsDir?: string;
+  logLevel?: 'from_environment' | 'debug' | 'info' | 'warn' | 'error';
+  logModules?: string;
+  logFile?: string;
+  logStderr?: 'allowed' | 'suppressed';
+}
+
 export class Runtime {
   constructor(options?: {
     tools?: string[];
     hostTools?: Tool<any>[];
     library?: string;
     preview?: boolean;
-    stateDir?: string;
+    settings?: RuntimeSettings;
     sessionsDir?: string;
-    logLevel?: 'debug' | 'info' | 'warn' | 'error';
-    logModules?: string;
-    logFile?: string;
-    logStderr?: boolean;
   });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
