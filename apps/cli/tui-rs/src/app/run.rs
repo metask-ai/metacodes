@@ -142,6 +142,10 @@ where
             return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
         }
     };
+    if crate::term::ended_by().is_some() {
+        super::startup::stop_running_git();
+        return guard.leave();
+    }
     if term_env.inside_tmux() {
         crate::term::clipboard::ask_tmux_in_background();
     }
@@ -165,23 +169,38 @@ where
             match wait_for_start(&startup.done, typed, &mut next_term_event) {
                 Waited::Ready(held) => (wordmark, held),
                 Waited::Interrupted => interrupt(),
+                Waited::Ending => {
+                    super::startup::stop_running_git();
+                    let _ = terminal.backend_mut().flush();
+                    crate::term::restore();
+                    (wordmark, Vec::new())
+                }
             }
         },
         || {
             let mut kernel = make_kernel(sink)?;
-            let mut state = prepare_state(
-                &mut kernel,
-                &options,
-                size.width,
-                size.height,
-                &mut suggestion,
-            );
-            super::settings::show_unenforced_rules_warning(&mut state);
+            let mut state = if crate::term::ended_by().is_some() {
+                UiState::new(kernel.session_info(), size.width, size.height)
+            } else {
+                prepare_state(
+                    &mut kernel,
+                    &options,
+                    size.width,
+                    size.height,
+                    &mut suggestion,
+                )
+            };
+            if crate::term::ended_by().is_none() {
+                super::settings::show_unenforced_rules_warning(&mut state);
+            }
             Ok::<_, String>((kernel, state))
         },
     );
     let (wordmark, held) = shown;
     let (mut kernel, mut state) = started.map_err(io::Error::other)?;
+    if crate::term::ended_by().is_some() {
+        return leave_after_startup_signal(kernel, state, terminal, guard, &rx);
+    }
     let wordmark = wordmark?;
     let settled_size = terminal.size()?;
     state.width = settled_size.width;
@@ -264,6 +283,10 @@ where
             None
         }
     };
+
+    if crate::term::ended_by().is_some() {
+        return leave_after_startup_signal(kernel, state, terminal, guard, &rx);
+    }
 
     let home = crate::kernel::home_dir();
     let mut titles = Titles {
@@ -462,6 +485,24 @@ where
         return Err(io::Error::other(CALLBACK_PANICKED));
     }
     Ok(())
+}
+
+fn leave_after_startup_signal<K: Kernel>(
+    mut kernel: K,
+    mut state: UiState,
+    terminal: Terminal<Backend>,
+    guard: TermGuard,
+    rx: &mpsc::Receiver<Incoming>,
+) -> io::Result<()> {
+    super::startup::stop_running_git();
+    kernel.abort();
+    let clock = super::attach::exit_clock(true, cfg!(windows));
+    let mut patience = Patience::default();
+    let _ = super::attach::leave_timed(&mut state, &mut kernel, &clock, &mut |_state, wait| {
+        patience.ran_out(rx, &clock, wait, cfg!(windows))
+    });
+    drop(terminal);
+    guard.leave()
 }
 
 #[derive(Default)]
@@ -794,6 +835,7 @@ pub struct Startup {
 pub enum Waited {
     Ready(Vec<crossterm::event::Event>),
     Interrupted,
+    Ending,
 }
 
 pub fn wait_for_start(
@@ -803,7 +845,13 @@ pub fn wait_for_start(
 ) -> Waited {
     let mut typed = typed.into_iter();
     let mut held = Vec::new();
+    if crate::term::ended_by().is_some() {
+        return Waited::Ending;
+    }
     while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        if crate::term::ended_by().is_some() {
+            return Waited::Ending;
+        }
         match typed
             .next()
             .or_else(|| next(std::time::Duration::from_millis(50)))
@@ -820,6 +868,9 @@ pub fn wait_for_start(
             Some(event) => held.push(event),
             None => {}
         }
+    }
+    if crate::term::ended_by().is_some() {
+        return Waited::Ending;
     }
     held.extend(typed);
     Waited::Ready(held)
