@@ -1726,6 +1726,9 @@ test "unexpectedHookExit recognizes signal and Windows error status only" {
     try testing.expect(!unexpectedHookExit(.macos, 3));
     try testing.expect(!unexpectedHookExit(.macos, 2));
     try testing.expect(unexpectedHookExit(.windows, @bitCast(@as(u32, 0xC0000005))));
+    try testing.expect(unexpectedHookExit(.windows, @bitCast(@as(u32, 0xC000013A))));
+    try testing.expect(!unexpectedHookExit(.windows, -1));
+    try testing.expect(!unexpectedHookExit(.windows, -196608));
     try testing.expect(!unexpectedHookExit(.windows, 256));
     try testing.expect(!unexpectedHookExit(.windows, 259));
     try testing.expect(!unexpectedHookExit(.windows, @bitCast(@as(u32, 0x80000001))));

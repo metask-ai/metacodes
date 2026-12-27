@@ -2861,7 +2861,7 @@ is also blocked when the hook gives no complete verdict:
 - its `shell` or `args` value is invalid;
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
-- its process ends by a POSIX signal or with a Windows error-level NTSTATUS;
+- its process ends by a POSIX signal or with a Windows NTSTATUS error status whose reserved N bit is clear;
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
   found (Claude Code applies the same rule when it falls back to PowerShell),
   or, on Windows with no `shell`, it was written for Windows as described
@@ -2869,7 +2869,7 @@ is also blocked when the hook gives no complete verdict:
 - on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
   command was not found or could not run.
 
-Output captured before a signal or error-level NTSTATUS is handled like output
+Output captured before a signal or such an NTSTATUS error is handled like output
 captured before a timeout: an already printed denial still blocks, while an
 incomplete decision blocks the call. A `Stop` hook that already printed a
 denial keeps its reason under the existing Stop handling.

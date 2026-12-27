@@ -5502,7 +5502,7 @@ the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
 A `PreToolUse` hook that gives no complete verdict (it times out, ends by a
-POSIX signal or Windows error-level NTSTATUS, the call's
+POSIX signal or a Windows NTSTATUS error status whose reserved N bit is clear, the call's
 hooks run out of their shared time, its shell or program cannot start,
 PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
 passes 4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
