@@ -16,7 +16,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const cc = @import("test_core");
-const bash_result_assert = @import("../helpers/bash_result_assert.zig");
+const bash_result_assert = @import("bash_result_assert.zig");
 
 const tools = cc.tools;
 const ToolContext = cc.tool_context.ToolContext;

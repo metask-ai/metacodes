@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 const cc = @import("test_core");
 const pfs = @import("platform").fs;
 const harness = @import("harness");
-const bash_result_assert = @import("../helpers/bash_result_assert.zig");
+const bash_result_assert = @import("bash_result_assert.zig");
 
 const GovernedGateProbe = struct {
     pre_calls: usize = 0,
