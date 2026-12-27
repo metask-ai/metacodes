@@ -962,7 +962,7 @@ fn ensureRunControlLean(
         .project_root = project_root,
         .cwd = project_root,
         .legacy_root = null,
-    }, require_state_root, abort, lean_opts_override, write_ctx, write_fn);
+    }, require_state_root, abort, lean_opts_override, write_ctx, write_fn, null);
 }
 
 fn ensureRunControlLeanFor(
@@ -973,6 +973,7 @@ fn ensureRunControlLeanFor(
     lean_opts_override: ?lean_trigger.EnsureOptions,
     write_ctx: ?*anyopaque,
     write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+    rules_directory_out: ?*?[]u8,
 ) bool {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -1007,6 +1008,7 @@ fn ensureRunControlLeanFor(
     };
     if (project_activation.shadowNotice(a, rules) catch null) |notice| write_fn(write_ctx, notice);
     const rules_dir = rules.directory;
+    if (rules_directory_out) |slot| slot.* = allocator.dupe(u8, rules_dir) catch null;
 
     const state_root = state_root_opt orelse "";
     var prefix_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1037,8 +1039,7 @@ fn ensureRunControlLeanFor(
         error.KernelEnvInvalid => return true,
         else => |lean_err| {
             var msg_buf: [256]u8 = undefined;
-            var line_buf: [280]u8 = undefined;
-            const msg = std.fmt.bufPrint(&line_buf, "error: {s}", .{lean_trigger.formatFailure(&msg_buf, lean_err)}) catch lean_trigger.formatFailure(&msg_buf, lean_err);
+            const msg = std.fmt.allocPrint(a, "error: project rule activation refused for {s}: {s}; run metacodes doctor", .{ rules_dir, lean_trigger.formatFailure(&msg_buf, lean_err) }) catch "error: project rule activation refused; run metacodes doctor";
             write_fn(write_ctx, msg);
             return false;
         },
@@ -1079,34 +1080,71 @@ fn openRunControl(app: *app_mod.App, allocator: std.mem.Allocator, dir: []const 
     const project_root = if (app.project_dir_or_empty().len > 0) app.project_dir_or_empty() else app.cwdAbs();
     const state_root_opt: ?[]const u8 = if (app.stateRoot().len > 0) app.stateRoot() else null;
     const legacy_root = @import("metacodes-internal").util.state_root.legacySessionsRoot();
-    if (!ensureRunControlLeanFor(allocator, .{
+    return openRunControlFor(allocator, .{
         .session_dir = dir,
         .state_root = state_root_opt,
         .project_root = project_root,
         .cwd = app.cwdAbs(),
         .legacy_root = legacy_root,
-    }, true, &app.abort, null, null, defaultStderrLine)) return null;
+    }, app.session_id, &app.abort, null, defaultStderrLine);
+}
+
+fn openRunControlFor(
+    allocator: std.mem.Allocator,
+    lookup: project_activation.RulesLookup,
+    session_id: @import("metacodes-internal").core.session_id.SessionId,
+    abort: ?*const @import("metacodes-internal").util.abort.AbortSignal,
+    write_ctx: ?*anyopaque,
+    write_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void,
+) ?*project_activation.RunControl {
+    var rules_directory: ?[]u8 = null;
+    defer if (rules_directory) |path| allocator.free(path);
+    if (!ensureRunControlLeanFor(allocator, lookup, true, abort, null, write_ctx, write_fn, &rules_directory)) return null;
     var report: run_journal.OpenReport = .{};
     var text_buf: [512]u8 = undefined;
     const control = project_activation.RunControl.initWithOptions(
         allocator,
-        dir,
-        app.session_id,
+        lookup.session_dir,
+        session_id,
         .{
-            .project_root = project_root,
+            .project_root = lookup.project_root,
             .abandoned_run = .record_abandoned,
-            .abort = &app.abort,
+            .abort = abort,
             .report = &report,
-            .state_root = state_root_opt,
+            .state_root = lookup.state_root,
             .require_state_root = true,
-            .cwd = app.cwdAbs(),
-            .legacy_root = legacy_root,
+            .cwd = lookup.cwd,
+            .legacy_root = lookup.legacy_root,
         },
     ) catch |err| {
-        std.debug.print("error: {s}\n", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)});
+        if (err == error.ProjectKernelDigestMismatch or err == error.PromotionReattestationFailed or
+            err == error.ProjectKernelConfigurationMissing or err == error.ProjectKernelConfigurationInvalid)
+        {
+            const reason: []const u8 = switch (err) {
+                error.ProjectKernelDigestMismatch => "the Lean component digest does not match the active rules or this installation",
+                error.PromotionReattestationFailed => "Lean could not confirm the saved rule check",
+                error.ProjectKernelConfigurationMissing => "the Lean component is missing",
+                error.ProjectKernelConfigurationInvalid => "the Lean component configuration is invalid",
+                else => unreachable,
+            };
+            var line_buf: [std.fs.max_path_bytes + 512]u8 = undefined;
+            const line = if (rules_directory) |path|
+                std.fmt.bufPrint(&line_buf, "error: project rule activation refused for {s}: {s}; run metacodes doctor, then metacodes lean install if the Lean component needs repair", .{ path, reason }) catch "error: project rule activation refused; run metacodes doctor"
+            else
+                std.fmt.bufPrint(&line_buf, "error: project rule activation refused: {s}; run metacodes doctor, then metacodes lean install if the Lean component needs repair", .{reason}) catch "error: project rule activation refused; run metacodes doctor";
+            write_fn(write_ctx, line);
+        } else {
+            var line_buf: [600]u8 = undefined;
+            const line = std.fmt.bufPrint(&line_buf, "error: {s}", .{run_journal.describeRefusal(&text_buf, err, &report) orelse @errorName(err)}) catch "error: project rule activation failed";
+            write_fn(write_ctx, line);
+        }
         return null;
     };
-    if (report.unfinished) |abandoned| std.debug.print("note: {s}\n", .{run_journal.describeAbandoned(&text_buf, &abandoned)});
+    if (report.unfinished) |abandoned| {
+        var line_buf: [600]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "note: {s}", .{run_journal.describeAbandoned(&text_buf, &abandoned)}) catch "note: previous run was abandoned";
+        write_fn(write_ctx, line);
+    }
     return control;
 }
 
@@ -1612,7 +1650,7 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
 
     const Capture = struct {
         lines: usize = 0,
-        last: [280]u8 = undefined,
+        last: [std.fs.max_path_bytes + 512]u8 = undefined,
         last_len: usize = 0,
         fn write(ctx: ?*anyopaque, line: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -1656,6 +1694,9 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
     try std.testing.expectEqual(@as(usize, 1), fail_cap.lines);
     const err_line = fail_cap.last[0..fail_cap.last_len];
     try std.testing.expect(std.mem.indexOfScalar(u8, err_line, '\n') == null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, "project rule activation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, "metacodes doctor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, err_line, root) != null);
     try std.testing.expect(std.mem.indexOf(u8, err_line, "metacodes lean install --from") != null);
 
     const split_state = try std.fs.path.join(a, &.{ root, "split-state" });
@@ -1689,7 +1730,63 @@ test "headless ensureRunControlLean skips when no active rules and writes stderr
         .inject_fallback_path = false,
     }, &split_cap, Capture.write));
     try std.testing.expectEqual(@as(usize, 1), split_cap.lines);
+    try std.testing.expect(std.mem.indexOf(u8, split_cap.last[0..split_cap.last_len], split_rules_dir) != null);
     try std.testing.expect(std.mem.indexOf(u8, split_cap.last[0..split_cap.last_len], "metacodes lean install --from") != null);
+}
+
+test "headless openRunControl names the resolved active rules directory on activation refusal" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const project_root = try std.fs.path.join(allocator, &.{ root, "workspace" });
+    defer allocator.free(project_root);
+    const state_root = try std.fs.path.join(allocator, &.{ root, "state" });
+    defer allocator.free(state_root);
+    const session_dir = try std.fs.path.join(allocator, &.{ root, "session" });
+    defer allocator.free(session_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(project_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(state_root);
+    try @import("metacodes-internal").util.fs.mkdirParents(session_dir);
+    const hash = try @import("metacodes-internal").core.transcript.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try @import("metacodes-internal").util.fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(allocator, &.{ rules_dir, "active.json" });
+    defer allocator.free(active_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+    try platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "relative-kernel");
+    defer platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", null) catch {};
+    platform_paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null) catch {};
+
+    const Capture = struct {
+        last: [std.fs.max_path_bytes + 512]u8 = undefined,
+        len: usize = 0,
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.len = @min(line.len, self.last.len);
+            @memcpy(self.last[0..self.len], line[0..self.len]);
+        }
+    };
+    var capture = Capture{};
+    const sid = @import("metacodes-internal").core.session_id.SessionId.fromSlice("0123456789abcdef0123456c").?;
+    const control = openRunControlFor(allocator, .{
+        .session_dir = session_dir,
+        .state_root = state_root,
+        .project_root = project_root,
+        .cwd = project_root,
+        .legacy_root = null,
+    }, sid, null, &capture, Capture.write);
+    if (control) |value| {
+        value.deinit();
+        return error.TestUnexpectedResult;
+    }
+    const notice = capture.last[0..capture.len];
+    try std.testing.expect(std.mem.indexOf(u8, notice, rules_dir) != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, project_root) == null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Lean component configuration is invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "metacodes doctor") != null);
 }
 
 test "headless ensureRunControlLeanFor names the other active rules it does not enforce" {
@@ -1756,7 +1853,7 @@ test "headless ensureRunControlLeanFor names the other active rules it does not 
         .state_root = state,
         .use_env_overrides = false,
         .inject_fallback_path = false,
-    }, &lines, Lines.write);
+    }, &lines, Lines.write, null);
     try std.testing.expect(lines.count >= 1);
     const notice = lines.items[0][0..lines.lens[0]];
     try std.testing.expect(std.mem.indexOf(u8, notice, "not enforced") != null);
@@ -1831,7 +1928,7 @@ test "headless ensureRunControlLeanFor says which other rules location it could 
         .state_root = state,
         .use_env_overrides = false,
         .inject_fallback_path = false,
-    }, &lines, Lines.write);
+    }, &lines, Lines.write, null);
     try std.testing.expect(lines.count >= 1);
     const notice = lines.items[0][0..lines.lens[0]];
     try std.testing.expect(std.mem.indexOf(u8, notice, "could not be checked") != null);

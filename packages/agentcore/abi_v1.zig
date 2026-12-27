@@ -2169,7 +2169,7 @@ const AbiSession = struct {
             var buf: [192]u8 = undefined;
             return fail(status, std.fmt.bufPrint(&buf, "{s} ({s})", .{ STOPPED_BY_FULL_DISK, @errorName(err) }) catch STOPPED_BY_FULL_DISK, out_error);
         }
-        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
+        if (err == error.JournalBusy or err == error.ProjectRulesStateRootUnavailable or err == error.ProjectRulesLookupUnavailable or err == error.ProjectRulesUnsupportedForIsolatedRun or err == error.ProjectKernelDigestMismatch or err == error.PromotionReattestationFailed or err == error.ProjectKernelConfigurationMissing or err == error.ProjectKernelConfigurationInvalid or core.lean_trigger.isRefusalError(err)) if (self.core_session.run_refusal_notice) |notice|
             return fail(status, notice, out_error);
         return failError(status, err, out_error);
     }
@@ -16889,7 +16889,7 @@ test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors o
         .allowed_tools = &.{},
     });
     defer native_session.destroy() catch unreachable;
-    const notice_text = "Lean component is not installed and auto_download is disabled; run metacodes lean install --from <path>";
+    const notice_text = "project rule activation refused for /example/project-rules: Lean component failed; run metacodes doctor or metacodes lean install --from <path>";
     native_session.run_refusal_notice = try std.testing.allocator.dupe(u8, notice_text);
 
     var fake = AbiSession{
@@ -16908,7 +16908,21 @@ test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors o
         fake.reconcileRunFailure(native_session.session_id, 30, wire.STATUS_CORE_ERROR, error.AutoDownloadDisabled, false, &lean_diag),
     );
     const lean_detail = lean_diag.ptr.?[0..@intCast(lean_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, lean_detail, "/example/project-rules") != null);
     try std.testing.expect(std.mem.indexOf(u8, lean_detail, "metacodes lean install") != null);
+
+    for ([_]anyerror{ error.ProjectKernelDigestMismatch, error.PromotionReattestationFailed }) |refusal| {
+        fake.run_state_projector.begin(30);
+        var rule_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer bufferRelease(&rule_diag);
+        try std.testing.expectEqual(
+            wire.STATUS_CORE_ERROR,
+            fake.reconcileRunFailure(native_session.session_id, 30, wire.STATUS_CORE_ERROR, refusal, false, &rule_diag),
+        );
+        const rule_detail = rule_diag.ptr.?[0..@intCast(rule_diag.len)];
+        try std.testing.expect(std.mem.indexOf(u8, rule_detail, "/example/project-rules") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rule_detail, "metacodes doctor") != null);
+    }
 
     fake.run_state_projector.begin(31);
     var oom_diag = std.mem.zeroes(wire.OwnedBytesV1);

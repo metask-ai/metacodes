@@ -5509,7 +5509,7 @@ pub const AgentSession = struct {
                         error.KernelEnvInvalid => {},
                         else => |lean_err| {
                             var msg_buf: [256]u8 = undefined;
-                            self.noteLeanRefusal(lean_trigger.formatFailure(&msg_buf, lean_err));
+                            self.noteLeanRefusal(rules_dir, lean_trigger.formatFailure(&msg_buf, lean_err));
                             control.journal.finishRun("lean_kernel_unavailable") catch {};
                             control.deinit();
                             return .{ .refused = lean_err };
@@ -5518,6 +5518,11 @@ pub const AgentSession = struct {
                 }
                 control.loadProjectGate(self.workspace.root, &self.abort_signal) catch |err| {
                     if (err == error.ProjectRulesStateRootUnavailable) self.noteRunRefusal(err, &report);
+                    if (err == error.ProjectKernelDigestMismatch or err == error.PromotionReattestationFailed or
+                        err == error.ProjectKernelConfigurationMissing or err == error.ProjectKernelConfigurationInvalid)
+                    {
+                        if (maybe_rules_dir) |rules_dir| self.noteProjectRuleActivationRefusal(rules_dir, err);
+                    }
                     control.deinit();
                     return .{ .refused = err };
                 };
@@ -5622,9 +5627,21 @@ pub const AgentSession = struct {
         self.run_refusal_notice = std.fmt.allocPrint(self.allocator, project_rule_activation.lookup_unavailable_format, .{path}) catch null;
     }
 
-    fn noteLeanRefusal(self: *AgentSession, message: []const u8) void {
+    fn noteLeanRefusal(self: *AgentSession, rules_dir: []const u8, message: []const u8) void {
         self.clearRunRefusal();
-        self.run_refusal_notice = self.allocator.dupe(u8, message) catch null;
+        self.run_refusal_notice = std.fmt.allocPrint(self.allocator, "project rule activation refused for {s}: {s}; run metacodes doctor", .{ rules_dir, message }) catch null;
+    }
+
+    fn noteProjectRuleActivationRefusal(self: *AgentSession, rules_dir: []const u8, err: anyerror) void {
+        const reason: []const u8 = switch (err) {
+            error.ProjectKernelDigestMismatch => "the Lean component digest does not match the active rules or this installation",
+            error.PromotionReattestationFailed => "Lean could not confirm the saved rule check",
+            error.ProjectKernelConfigurationMissing => "the Lean component is missing",
+            error.ProjectKernelConfigurationInvalid => "the Lean component configuration is invalid",
+            else => unreachable,
+        };
+        self.clearRunRefusal();
+        self.run_refusal_notice = std.fmt.allocPrint(self.allocator, "project rule activation refused for {s}: {s}; run metacodes doctor, then metacodes lean install if the Lean component needs repair", .{ rules_dir, reason }) catch null;
     }
 
     fn clearRunRefusal(self: *AgentSession) void {
@@ -7362,6 +7379,80 @@ test "AdmittedRun uses a borrowed Provider override without mutating Session own
         self.conversation.messages.items.len - 1
     ];
     try std.testing.expectEqualStrings("override reply", last.blocks[0].text);
+}
+
+test "AgentSession refuses active project rules with the resolved directory and Lean repair guidance" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const project_root = try std.fs.path.join(allocator, &.{ root, "workspace" });
+    defer allocator.free(project_root);
+    const state_root = try std.fs.path.join(allocator, &.{ root, "state" });
+    defer allocator.free(state_root);
+    const session_dir = try std.fs.path.join(allocator, &.{ root, "session" });
+    defer allocator.free(session_dir);
+    try util_fs.mkdirParents(project_root);
+    try util_fs.mkdirParents(state_root);
+    try util_fs.mkdirParents(session_dir);
+    const hash = try transcript_mod.sessionCwdHash(allocator, project_root);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/projects/{s}/project-rules", .{ state_root, hash[0..] });
+    defer allocator.free(rules_dir);
+    try util_fs.mkdirParents(rules_dir);
+    const active_path = try std.fs.path.join(allocator, &.{ rules_dir, "active.json" });
+    defer allocator.free(active_path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = "{}" });
+    const runtime = try createTestRuntime(allocator);
+    defer runtime.destroy() catch unreachable;
+    const self = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = project_root },
+        .rules_state_root = state_root,
+        .run_journal = .{ .exact_root = session_dir },
+        .allowed_tools = &.{},
+    });
+    defer self.destroy() catch unreachable;
+    const paths = @import("platform").paths;
+    var prior_path_buf: [paths.ENV_VALUE_MAX]u8 = undefined;
+    var prior_sha_buf: [paths.ENV_VALUE_MAX]u8 = undefined;
+    const prior_path = paths.envRaw("METACODES_LEAN_KERNEL_PATH", &prior_path_buf);
+    const prior_sha = paths.envRaw("METACODES_LEAN_KERNEL_SHA256", &prior_sha_buf);
+    if (prior_path == .too_long or prior_sha == .too_long) return error.SkipZigTest;
+    defer {
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", switch (prior_path) {
+            .unset => null,
+            .empty => "",
+            .value => |value| value,
+            .too_long => unreachable,
+        }) catch {};
+        paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", switch (prior_sha) {
+            .unset => null,
+            .empty => "",
+            .value => |value| value,
+            .too_long => unreachable,
+        }) catch {};
+    }
+    try paths.setEnvUtf8("METACODES_LEAN_KERNEL_PATH", "relative-kernel");
+    try paths.setEnvUtf8("METACODES_LEAN_KERNEL_SHA256", null);
+    const opening = try self.openRunControl(.{ .session_id = self.session_id, .run_id = 1 }, .{
+        .entries = &.{},
+        .sha256 = [_]u8{0} ** 32,
+    }, true);
+    switch (opening) {
+        .open => |opened| {
+            opened.control.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .refused => |err| try std.testing.expectEqual(error.ProjectKernelConfigurationInvalid, err),
+    }
+    const notice = self.run_refusal_notice orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, notice, rules_dir) != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "Lean component configuration is invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "metacodes doctor") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "metacodes lean install") != null);
 }
 
 test "AgentSession durable profile wires provider effects into unified run journal" {

@@ -546,6 +546,7 @@ fn reattestPromotion(
         .bundle_revision = active.revision,
     }, abort);
     defer invocation.deinit(allocator);
+    if (invocation.failure == .checker_hash_mismatch) return error.ProjectKernelDigestMismatch;
     if (!invocation.checkerAdmitted() or invocation.verdict_sha256 == null or
         !std.mem.eql(u8, &invocation.verdict_sha256.?, &active.promotion_verdict_sha256) or
         invocation.verdict_payload == null or
@@ -571,8 +572,10 @@ fn loadActiveWithoutPromotionReplay(
     if (!std.mem.eql(u8, &observation.sha256Hex(body_json), &pointer_sha) or
         !std.mem.eql(u8, active.body.schema_version, ACTIVE_SCHEMA) or
         !equalHex(active.body.project_sha256, expected_project) or
-        !equalHex(active.body.kernel_sha256, expected_kernel) or active.body.revision == 0)
+        active.body.revision == 0)
         return error.InvalidActivePointer;
+    const active_kernel = parseHex(active.body.kernel_sha256) orelse return error.InvalidActivePointer;
+    if (!std.mem.eql(u8, &active_kernel, &expected_kernel)) return error.ProjectKernelDigestMismatch;
     const bundle_sha = parseHex(active.body.bundle_sha256) orelse return error.InvalidActivePointer;
     const receipt_id = parseHex(active.body.promotion_receipt_id) orelse return error.InvalidActivePointer;
     const request_sha = parseHex(active.body.promotion_request_sha256) orelse return error.InvalidActivePointer;
@@ -979,6 +982,37 @@ test "inactive bundle without active pointer is not loadable authority" {
         .{'b'} ** 64,
     );
     try std.testing.expect(loaded == .missing);
+}
+
+test "active rules report a Lean digest mismatch separately from a damaged pointer" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const project = [_]u8{'a'} ** 64;
+    const previous_kernel = [_]u8{'b'} ** 64;
+    const current_kernel = [_]u8{'c'} ** 64;
+    const body = ActiveBody{
+        .project_sha256 = &project,
+        .bundle_sha256 = &([_]u8{'d'} ** 64),
+        .revision = 1,
+        .kernel_sha256 = &previous_kernel,
+        .promotion_receipt_id = &([_]u8{'e'} ** 64),
+        .promotion_request_sha256 = &([_]u8{'f'} ** 64),
+        .promotion_verdict_sha256 = &([_]u8{'0'} ** 64),
+    };
+    const body_json = try std.json.Stringify.valueAlloc(allocator, body, .{});
+    defer allocator.free(body_json);
+    const pointer_sha = observation.sha256Hex(body_json);
+    const record = ActiveRecord{ .pointer_sha256 = &pointer_sha, .body = body };
+    const record_json = try std.json.Stringify.valueAlloc(allocator, record, .{});
+    defer allocator.free(record_json);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ACTIVE_FILE, .data = record_json });
+    try std.testing.expectError(
+        error.ProjectKernelDigestMismatch,
+        loadActiveWithoutPromotionReplay(allocator, root, project, current_kernel),
+    );
 }
 
 test "active pointer publication rejects stale revision instead of overwriting it" {
