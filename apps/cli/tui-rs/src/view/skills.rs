@@ -3,6 +3,7 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 
 use super::pane::Pane;
+use super::sessions::padded;
 use super::theme;
 use crate::app::skills::Mode;
 use crate::app::skills::SkillState;
@@ -90,7 +91,7 @@ fn row(p: &mut Pane, d: &SkillsDialog, index: usize, selected: bool) {
     } else {
         Style::default()
     };
-    let label = format!("{:<11}", state.label());
+    let label = padded(state.label(), 11);
     let detail = format!(" · {} · {}", record.scope, token_estimate(record));
     let pointer = if selected { "❯ " } else { "  " };
     p.spans(&[
@@ -108,4 +109,15 @@ fn row(p: &mut Pane, d: &SkillsDialog, index: usize, selected: bool) {
         (emphasis, &record.name),
         (theme::dim(), &detail),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::padded;
+
+    #[test]
+    fn a_wide_state_label_keeps_the_name_column() {
+        assert_eq!(padded("on", 11), format!("{:<11}", "on"));
+        assert_eq!(padded("仅限用户", 11), "仅限用户   ");
+    }
 }

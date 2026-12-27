@@ -295,27 +295,8 @@ fn skills_list(dialog: &crate::app::skills::SkillsDialog, state_root: Option<&st
 }
 
 fn one_line(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    for word in text.split_whitespace() {
-        let need = word.len() + usize::from(!out.is_empty());
-        if out.len() + need > max {
-            if !out.is_empty() && out.len() < max {
-                out.push(' ');
-            }
-            for c in word.chars() {
-                if out.len() + c.len_utf8() > max {
-                    break;
-                }
-                out.push(c);
-            }
-            break;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
+    let words: Vec<&str> = text.split_whitespace().collect();
+    crate::text::truncate_to_width(&words.join(" "), max).to_string()
 }
 
 const MODEL_INSTEAD: &str =
