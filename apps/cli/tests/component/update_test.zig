@@ -1956,11 +1956,13 @@ test "uninstall: on Windows the installed CLI removes its whole install after it
         try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
     } else {
         std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ outside.output, cleanupLog(a, temp) orelse "(none)" });
+        printRemainingInstall(testing.allocator, env.prefix, launcher);
         return error.TestUnexpectedResult;
     }
     const record = recordedRemoval(a, temp).?;
     if (!std.mem.startsWith(u8, record, "removed ")) {
         std.debug.print("cleanup log:\n{s}\n", .{cleanupLog(a, temp).?});
+        printRemainingInstall(testing.allocator, env.prefix, launcher);
         return error.TestUnexpectedResult;
     }
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
@@ -2097,6 +2099,7 @@ test "uninstall: on Windows the installed CLI never deletes through a junction i
     while (waited < 1200 and recordedRemoval(a, temp) == null) : (waited += 1) try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
     const record = recordedRemoval(a, temp) orelse {
         std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ result.output, cleanupLog(a, temp) orelse "(none)" });
+        printRemainingInstall(testing.allocator, env.prefix, null);
         return error.TestUnexpectedResult;
     };
     try testing.expect(std.mem.startsWith(u8, record, "removed "));
@@ -2240,6 +2243,70 @@ fn printCleanupStatus(label: []const u8, status: CleanupPathStatus) void {
 }
 
 const UninstallRun = struct { code: u8, output: []const u8 };
+
+const RemainingInstall = struct {
+    scratch: std.mem.Allocator,
+    seen: usize = 0,
+    unreadable: usize = 0,
+
+    fn noteUnreadable(self: *@This(), path: []const u8, err: anyerror) void {
+        self.unreadable += 1;
+        if (self.seen <= 100) std.debug.print("  {s}: unreadable ({s})\n", .{ path, @errorName(err) });
+    }
+
+    fn list(self: *@This(), dir: std.Io.Dir, relative: []const u8) void {
+        var iterator = dir.iterate();
+        while (true) {
+            const entry = iterator.next(testing.io) catch |err| {
+                self.noteUnreadable(if (relative.len == 0) "." else relative, err);
+                return;
+            } orelse break;
+            self.seen += 1;
+            const path = std.fs.path.join(self.scratch, &.{ relative, entry.name }) catch |err| {
+                self.noteUnreadable(relative, err);
+                continue;
+            };
+            defer self.scratch.free(path);
+            if (self.seen <= 100) std.debug.print("  {s} ({s})\n", .{ path, @tagName(entry.kind) });
+            if (entry.kind != .directory) continue;
+            const child = dir.openDir(testing.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+                self.noteUnreadable(path, err);
+                continue;
+            };
+            defer child.close(testing.io);
+            self.list(child, path);
+        }
+    }
+};
+
+fn printRemainingInstall(scratch: std.mem.Allocator, prefix: []const u8, launcher: ?[]const u8) void {
+    if (std.Io.Dir.cwd().openDir(testing.io, prefix, .{ .iterate = true, .follow_symlinks = false })) |dir| {
+        defer dir.close(testing.io);
+        std.debug.print("remaining install paths:\n", .{});
+        var listing = RemainingInstall{ .scratch = scratch };
+        listing.list(dir, "");
+        if (listing.seen == 0 and listing.unreadable == 0) std.debug.print("  (empty)\n", .{});
+        if (listing.seen > 100) std.debug.print("  {d} more paths\n", .{listing.seen - 100});
+        if (listing.unreadable > 0) std.debug.print("  {d} unreadable location(s)\n", .{listing.unreadable});
+    } else |err| {
+        if (err == error.FileNotFound) {
+            std.debug.print("install directory: absent\n", .{});
+        } else {
+            std.debug.print("install directory: unreadable ({s})\n", .{@errorName(err)});
+        }
+    }
+    if (launcher) |path| {
+        if (std.Io.Dir.cwd().statFile(testing.io, path, .{ .follow_symlinks = false })) |_| {
+            std.debug.print("launcher: present\n", .{});
+        } else |err| {
+            if (err == error.FileNotFound) {
+                std.debug.print("launcher: absent\n", .{});
+            } else {
+                std.debug.print("launcher: unreadable ({s})\n", .{@errorName(err)});
+            }
+        }
+    }
+}
 
 fn runUninstall(a: std.mem.Allocator, exe: []const u8, map: *const std.process.Environ.Map, cwd: []const u8) !UninstallRun {
     const result = try std.process.run(a, testing.io, .{
