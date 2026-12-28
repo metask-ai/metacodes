@@ -3189,7 +3189,7 @@ fn testRenameInTwoSteps(sandbox: ?*const SandboxSettings) !void {
     const names = try entryNames(a, tmp.dir);
     defer a.free(names);
     try testing.expectEqualStrings("README.md lower.txt", names);
-    try expectFileHolds(tmp.dir, "lower.txt", "y\n");
+    try expectFileHolds(tmp.dir, "lower.txt", "x\n");
 }
 
 test "execute: a Move to onto another file that exists and was not read is refused; once read, the move replaces it" {
