@@ -41,8 +41,33 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
 }
 
 pub fn lines_within(d: &LoginDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
+    let limit = (rows as usize).saturating_sub(1).max(1);
     let (lines, focus, foot_len) = lines_with_focus(d, cols);
+    if d.stage == Stage::CodeEntry && lines.len() > limit {
+        let (compact, compact_focus, compact_foot) = compact_code_entry(d, cols);
+        return super::pane::fit_with_footer(compact, 2, compact_focus, compact_foot, rows);
+    }
     super::pane::fit_with_footer(lines, 2, focus, foot_len, rows)
+}
+
+fn compact_code_entry(
+    d: &LoginDialog,
+    cols: u16,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>, usize) {
+    let mut p = Pane::new(cols as usize);
+    p.rule();
+    p.title(crate::l10n::login_title());
+    p.blank();
+    let start = p.lines.len();
+    p.url(&d.verification_uri);
+    p.text(&secret_line(
+        crate::l10n::login_label_code(),
+        d.secret.len(),
+    ));
+    let focus = Some((start, p.lines.len()));
+    p.blank();
+    p.footer(crate::l10n::login_footer_finish());
+    (p.lines, focus, p.foot_len)
 }
 
 fn lines_with_focus(
@@ -92,10 +117,6 @@ fn lines_with_focus(
             p.text(crate::l10n::login_code_step1());
             let start = p.lines.len();
             p.url(&d.verification_uri);
-            let end = p.lines.len();
-            if end > start {
-                focus = Some((start, end));
-            }
             p.text(&crate::l10n::login_code_step2(&label));
             p.text(crate::l10n::login_code_step3());
             p.blank();
@@ -103,6 +124,10 @@ fn lines_with_focus(
                 crate::l10n::login_label_code(),
                 d.secret.len(),
             ));
+            let end = p.lines.len();
+            if end > start {
+                focus = Some((start, end));
+            }
             p.blank();
             p.footer(crate::l10n::login_footer_finish());
         }

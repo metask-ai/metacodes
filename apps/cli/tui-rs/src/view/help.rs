@@ -43,7 +43,11 @@ pub fn lines(
     }
     p.blank();
     p.footer(crate::l10n::help_footer());
-    p.lines
+    if cols < 80 {
+        super::pane::fit_with_footer(p.lines, 2, None, p.foot_len, rows)
+    } else {
+        p.lines
+    }
 }
 
 fn tabs(p: &mut Pane, active: Tab) {

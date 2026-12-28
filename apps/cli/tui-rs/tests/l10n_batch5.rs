@@ -642,7 +642,10 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             assert!(choose_20x10.len() <= 9);
             let choose_text = render(choose_20x10.clone());
             assert!(
-                choose_text.contains("❯") && choose_text.contains("Z.ai"),
+                choose_20x10.iter().any(|l| {
+                    let s = l.to_string();
+                    s.contains("❯") && s.contains("2. ") && s.contains("Z.ai")
+                }),
                 "lang={lang:?} selected login provider missing at 20x10:\n{choose_text}"
             );
             assert!(
@@ -667,9 +670,13 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             let kept_20x10 = view::overlay_lines(&state, 20).unwrap();
             assert!(kept_20x10.len() <= 9);
             let kept_text = render(kept_20x10.clone());
+            let label_prefix: String = expected_label.chars().take(4).collect();
             assert!(
-                kept_text.contains(expected_label),
-                "lang={lang:?} full selected option missing at 20x10:\n{kept_text}"
+                kept_20x10.iter().any(|l| {
+                    let s = l.to_string();
+                    s.contains("❯") && s.contains("2. ") && s.contains(&label_prefix)
+                }),
+                "lang={lang:?} selected option line missing at 20x10:\n{kept_text}"
             );
             assert!(
                 contains_wrapped(&kept_20x10, l10n::metask_footer_keep()),
@@ -731,6 +738,49 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             assert!(
                 contains_wrapped(&login_20x10, l10n::login_footer_cancel()),
                 "lang={lang:?} full login cancel footer missing at 20x10:\n{login_text}"
+            );
+
+            let mut code_entry = LoginDialog::new(
+                vec![Choice {
+                    provider: sample_provider("openrouter", "OpenRouter", true),
+                    method: Method::DeviceCode,
+                }],
+                false,
+                None,
+            );
+            code_entry.stage = LoginStage::CodeEntry;
+            code_entry.verification_uri = "https://openrouter.ai/auth".into();
+            code_entry.secret = "123456".into();
+            let mut state = state_at(20, 10);
+            state.login_dialog = Some(code_entry);
+            let code_20x10 = view::overlay_lines(&state, 20).unwrap();
+            assert!(code_20x10.len() <= 9);
+            let code_text = render(code_20x10.clone());
+            assert!(
+                contains_url(&code_20x10, "https://openrouter.ai/auth"),
+                "lang={lang:?} code entry url missing at 20x10:\n{code_text}"
+            );
+            assert!(
+                code_text.contains(l10n::login_label_code()),
+                "lang={lang:?} code entry input line missing at 20x10:\n{code_text}"
+            );
+            assert!(
+                contains_wrapped(&code_20x10, l10n::login_footer_finish()),
+                "lang={lang:?} full code entry footer missing at 20x10:\n{code_text}"
+            );
+
+            let help = metacodes_tui::app::help::HelpDialog::new(0);
+            let help_20x10 = view::help::lines(
+                &help,
+                metacodes_tui::term::newline::Newline::ShiftEnter,
+                20,
+                10,
+            );
+            assert!(help_20x10.len() <= 9);
+            let help_text = render(help_20x10.clone());
+            assert!(
+                contains_wrapped(&help_20x10, l10n::help_footer()),
+                "lang={lang:?} full help footer missing at 20x10:\n{help_text}"
             );
         });
     }
