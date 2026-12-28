@@ -655,25 +655,23 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             metask_sign.transcript = "https://metask.example/device\nCode: ABCD-1234".into();
             let sign_20x10 = view::metask::lines_for_within(&metask_sign, 20, 10, true);
             assert!(sign_20x10.len() <= 9);
+            let sign_text = render(sign_20x10.clone());
             assert!(
                 contains_wrapped(&sign_20x10, "ABCD-1234"),
-                "device code missing at 20x10:\n{}",
-                render(sign_20x10)
+                "device code missing at 20x10:\n{sign_text}"
             );
             assert!(
                 contains_wrapped(&sign_20x10, "https://metask.example/device"),
-                "url missing at 20x10:\n{}",
-                render(sign_20x10)
+                "url missing at 20x10:\n{sign_text}"
             );
             assert!(
-                render(sign_20x10.clone()).contains(
+                sign_text.contains(
                     &l10n::login_footer_cancel()
                         .chars()
                         .take(4)
                         .collect::<String>()
                 ),
-                "footer missing at 20x10:\n{}",
-                render(sign_20x10)
+                "footer missing at 20x10:\n{sign_text}"
             );
 
             let mut login_sign = LoginDialog::new(
@@ -688,25 +686,23 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             login_sign.transcript = "https://openrouter.ai/auth\nCode: WXYZ-9876".into();
             let login_20x10 = view::login::lines_within(&login_sign, 20, 10);
             assert!(login_20x10.len() <= 9);
+            let login_text = render(login_20x10.clone());
             assert!(
                 contains_wrapped(&login_20x10, "WXYZ-9876"),
-                "login code missing at 20x10:\n{}",
-                render(login_20x10)
+                "login code missing at 20x10:\n{login_text}"
             );
             assert!(
                 contains_wrapped(&login_20x10, "https://openrouter.ai/auth"),
-                "login url missing at 20x10:\n{}",
-                render(login_20x10)
+                "login url missing at 20x10:\n{login_text}"
             );
             assert!(
-                render(login_20x10.clone()).contains(
+                login_text.contains(
                     &l10n::login_footer_cancel()
                         .chars()
                         .take(4)
                         .collect::<String>()
                 ),
-                "login footer missing at 20x10:\n{}",
-                render(login_20x10)
+                "login footer missing at 20x10:\n{login_text}"
             );
         });
     }
