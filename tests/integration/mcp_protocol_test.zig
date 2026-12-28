@@ -277,35 +277,19 @@ test "MCP stdio: a tool list or a tool result nested 300 levels deep is an error
     try std.testing.expect(std.mem.indexOf(u8, echoed, "still here") != null);
 }
 
-test "MCP stdio: a tool list and a tool result within 100 levels fit the product limit and 200 levels are refused" {
+test "MCP stdio: a tool list and a tool result 200 levels deep fit the product limit and are written back whole" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     if (std.c.access("tests/_harness/mock_mcp_deep_server.py", 1) != 0) return error.SkipZigTest;
-    {
-        var client = try connectDeep(a, &.{ "--list-depth", "80", "--call-depth", "80" });
-        defer client.close();
-        const tools = try client.listTools();
-        defer a.free(tools);
-        try expectTool(tools, "echo");
-        try std.testing.expect(std.mem.indexOf(u8, tools, "[" ** 80 ++ "]" ** 80) != null);
-        const out = try client.callTool("deep", "{}");
-        defer a.free(out);
-        try std.testing.expect(std.mem.indexOf(u8, out, "[" ** 80 ++ "]" ** 80) != null);
-    }
-    {
-        var client = try connectDeep(a, &.{ "--list-depth", "200" });
-        defer client.close();
-        if (client.listTools()) |tools| {
-            a.free(tools);
-            return error.TestUnexpectedResult;
-        } else |_| {}
-    }
-    var client = try connectDeep(a, &.{ "--call-depth", "200" });
+    var client = try connectDeep(a, &.{ "--list-depth", "200", "--call-depth", "200" });
     defer client.close();
-    if (client.callTool("deep", "{}")) |out| {
-        a.free(out);
-        return error.TestUnexpectedResult;
-    } else |_| {}
+    const tools = try client.listTools();
+    defer a.free(tools);
+    try expectTool(tools, "echo");
+    try std.testing.expect(std.mem.indexOf(u8, tools, "[" ** 200 ++ "]" ** 200) != null);
+    const out = try client.callTool("deep", "{}");
+    defer a.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[" ** 200 ++ "]" ** 200) != null);
 }
 
 test "MCP stdio: an elicitation request nested 300 levels deep is answered with invalid params, not handed on" {
