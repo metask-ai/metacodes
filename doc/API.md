@@ -2021,8 +2021,16 @@ loop clears the oldest already-delivered images — both image tool results
 and first-class user `.image` blocks — until the active history fits, and
 the projection spills the largest images of the current turn that would not
 fit, estimated from the last request's other bytes, into artifact envelopes.
-A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
-the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
+Images are held to the lesser of `provider_request_cap_bytes` and 16 MiB,
+less the non-image request body and 128 KiB of headroom. When a turn's
+undelivered new images still exceed the remaining image budget after all
+eligible delivered images are cleared, the images that do not fit are
+replaced in place with descriptive text placeholders naming their ordinal,
+byte size, remaining budget, and request cap while request slack permits
+(up to 16 omitted images; additional images use compact placeholders), and a
+`notification` event reports the omission to the user. If the message
+history still exceeds the cap after clearing images, the request is refused
+with a notification instead of sent. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against

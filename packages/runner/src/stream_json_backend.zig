@@ -191,6 +191,11 @@ pub const StreamJsonBackend = struct {
             // 消费者:按 `index` 把 `text` 行归段,收到本行后按 `disposition` 处置
             // (`discarded` → 丢弃该段已缓冲字节;`final`+`continued` 同 `group` 拼成答案)。
             // 增量 type,按本文件头的前向兼容约定,老消费者按 type 过滤即可无视。
+            .notification => |n| {
+                try w.writeAll("{\"type\":\"notification\",\"message\":");
+                try util_json.writeJsonString(w, n.message);
+                try w.writeAll("}\n");
+            },
             .output_segment_begin => |seg| try w.print(
                 "{{\"type\":\"output_segment_begin\",\"index\":{d},\"turn\":{d},\"group\":{d}}}\n",
                 .{ seg.index, seg.turn, seg.group },
@@ -776,4 +781,21 @@ test "incompleteUtf8Tail: 只悬挂合法但不完整的序列前缀" {
             );
         }
     }
+}
+
+test "StreamJsonBackend: notification emits properly escaped JSON line" {
+    const a = std.testing.allocator;
+    var cap = CaptureSink{ .allocator = a };
+    defer cap.buf.deinit(a);
+    var sjb = StreamJsonBackend.init(a, cap.sink());
+    const be = sjb.backend();
+    const message = "image limit: omitted \"a\\b\"\nline2\t\x01";
+    be.emit(be.ctx, .single, .{ .notification = .{ .message = message } });
+    try expectStrictNdjson(a, cap.buf.items);
+    const trimmed = std.mem.trimEnd(u8, cap.buf.items, "\n");
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("notification", obj.get("type").?.string);
+    try std.testing.expectEqualStrings(message, obj.get("message").?.string);
 }

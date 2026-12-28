@@ -254,8 +254,10 @@ pub fn run(
     // c_allocator:emit 可能来自工具线程,App arena 非线程安全(WebUI 同则)。
     var sjb = stream_json_mod.StreamJsonBackend.init(std.heap.c_allocator, stdoutStreamSink());
     var sjb_be = sjb.backend();
+    const stderr_notice_be = stderr_notification_backend;
+    var notice_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &stderr_notice_be };
     var stream_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &sjb_be };
-    var be = if (app.config.stream_json) stream_tee.backend() else wb_be;
+    var be = if (app.config.stream_json) stream_tee.backend() else notice_tee.backend();
     const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
         openRunControl(app, allocator, dir) orelse return 1
     else if (rulesNeedMissingSessionDir(app, allocator))
@@ -624,6 +626,25 @@ var pending_requester_dummy: u8 = 0;
 var retry_line_ctx: u8 = 0;
 
 const stderr_retry_observer: agent_loop.RetryObserver = .{ .ctx = @ptrCast(&retry_line_ctx), .notifyFn = &printRetryLine };
+
+var notification_line_ctx: u8 = 0;
+
+const stderr_notification_backend: ui_backend_mod.UiBackend = .{
+    .ctx = @ptrCast(&notification_line_ctx),
+    .emit = &printNotificationEvent,
+    .poll = &nullNotificationPoll,
+};
+
+fn printNotificationEvent(_: *anyopaque, _: ui_backend_mod.SessionId, ev: ui_backend_mod.CoreEvent) void {
+    switch (ev) {
+        .notification => |n| std.debug.print("{s}\n", .{n.message}),
+        else => {},
+    }
+}
+
+fn nullNotificationPoll(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+    return null;
+}
 
 fn printRetryLine(_: *anyopaque, retry: agent_loop.RetryObserver.Retry) void {
     var buf: [256]u8 = undefined;
