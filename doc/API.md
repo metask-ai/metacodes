@@ -2017,27 +2017,32 @@ picture itself reaches the provider. Two different units apply: context estimati
 the AgentCore payload cap charge it at `IMAGE_RESULT_BUDGET_BYTES` (6,400
 budget bytes, four bytes per token). The AgentCore durable budget is charged
 the real bytes. Because images bypass the byte budgets, the bytes they put
-on the wire are capped separately: a request's images get what
+on the wire are capped separately: a request's images get what the lesser of
+`agent_loop.Options.provider_request_bytes_cap` and
 `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST` (16 MiB, the AgentCore default
 `provider_request_cap_bytes`, under every wired provider's inline-image
 request limit) leaves after the request's other bytes — system prompt, tool
 definitions and conversation text, measured the way the AgentCore budget
 measures them — and 128 KiB of headroom, and never more than
-`agent_loop.Options.image_request_bytes_cap`. Before each request the agent
+`agent_loop.Options.image_request_bytes_cap` (which caps image bytes only and
+does not lower the whole-request cap). Before each request the agent
 loop clears the oldest already-delivered images — both image tool results
 and first-class user `.image` blocks — until the active history fits, and
 the projection spills the largest images of the current turn that would not
 fit, estimated from the last request's other bytes, into artifact envelopes.
 Images are held to the lesser of `provider_request_cap_bytes` and 16 MiB,
-less the non-image request body and 128 KiB of headroom. When a turn's
-undelivered new images still exceed the remaining image budget after all
-eligible delivered images are cleared, the images that do not fit are
-replaced in place with descriptive text placeholders naming their ordinal,
-byte size, remaining budget, and request cap while request slack permits
-(up to 16 omitted images; additional images use compact placeholders), and a
-`notification` event reports the omission to the user. If the message
-history still exceeds the cap after clearing images, the request is refused
-with a notification instead of sent. A cleared user image is replaced in place
+less the non-image request body and 128 KiB of headroom. Only when a Host
+explicitly sets `provider_request_cap_bytes` (`provider_request_bytes_cap`)
+below 16 MiB, and a turn's undelivered new images still exceed the remaining
+image budget on a vision-capable model after all eligible delivered images are
+cleared, are the images that do not fit replaced in place with descriptive text
+placeholders naming their ordinal, byte size, remaining budget, and request cap
+while request slack permits (up to 16 omitted images; additional images use
+compact placeholders), with a `notification` event reporting the omission to
+the user; if the message history still exceeds that cap after clearing images,
+the request is refused with a notification instead of sent. At the default
+16 MiB cap (or larger), undelivered new images are left untouched and sent as
+provided (logging a warning when over cap). A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against

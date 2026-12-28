@@ -331,7 +331,8 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
             }
         }
         for (documents.claude_settings) |settings| {
-            const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena, settings.bytes, .{}) catch {
+            const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena, settings.bytes, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try builder.problem(.claude_project, settings.path, "", "settings file is not valid JSON; its MCP approvals were ignored", .{});
                 continue;
             };
@@ -349,7 +350,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
     if (import_codex) {
         var trusted_dirs: []const []const u8 = &.{};
         if (documents.codex_user_config) |document| {
-            if (parseToml(&builder, .codex_user, document)) |root| {
+            if (try parseToml(&builder, .codex_user, document)) |root| {
                 trusted_dirs = try codexTrustedDirs(arena, root);
                 if (root.get("mcp_servers")) |servers| try addTomlServers(&builder, .codex_user, document.path, servers);
             }
@@ -364,7 +365,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
                 try builder.problem(.codex_project, document.path, "", "project is not trusted in Codex; its MCP servers were not loaded", .{});
                 continue;
             }
-            if (parseToml(&builder, .codex_project, document)) |root| {
+            if (try parseToml(&builder, .codex_project, document)) |root| {
                 if (root.get("mcp_servers")) |servers| try addTomlServers(&builder, .codex_project, document.path, servers);
             }
         }
@@ -372,7 +373,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
 
     if (import_metacode) {
         if (documents.metacode_user_config) |document| {
-            if (parseToml(&builder, .metacode_user, document)) |root| {
+            if (try parseToml(&builder, .metacode_user, document)) |root| {
                 if (root.get("mcp_servers")) |servers| try addTomlServers(&builder, .metacode_user, document.path, servers);
             }
         }
@@ -896,10 +897,11 @@ const Approvals = struct {
 // TOML sources (Codex)
 // ----------------------------------------------------------------------------
 
-fn parseToml(builder: *Builder, origin: Origin, document: Document) ?toml.Value {
+fn parseToml(builder: *Builder, origin: Origin, document: Document) Error!?toml.Value {
     var diagnostic = toml.Diagnostic{};
     const root = toml.parse(builder.arena, document.bytes, .{}, &diagnostic) catch |err| {
-        builder.problem(origin, document.path, "", "not valid TOML at line {d} ({s})", .{ diagnostic.line, @errorName(err) }) catch {};
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try builder.problem(origin, document.path, "", "not valid TOML at line {d} ({s})", .{ diagnostic.line, @errorName(err) });
         return null;
     };
     return .{ .table = root };
@@ -1518,4 +1520,34 @@ test "legacy mcp_servers skips command arrays with non-string element followed b
     try testing.expect(findServer(resolved, "good") != null);
     try testing.expect(findServer(resolved, "bad") == null);
     try testing.expectEqual(@as(usize, 1), resolved.problems.len);
+}
+
+test "resolve propagates OutOfMemory from claude_settings JSON and TOML parsing" {
+    var fail_index: usize = 0;
+    var saw_success = false;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        const result = resolve(arena.allocator(), .{
+            .claude_settings = &.{.{
+                .path = "/repo/.claude/settings.local.json",
+                .bytes = "{\"enableAllProjectMcpServers\":true}",
+                .may_approve = true,
+            }},
+            .codex_user_config = .{
+                .path = "/home/.codex/config.toml",
+                .bytes = "[mcp_servers.cx]\ncommand = \"c\"\n",
+            },
+        }, testContext());
+        if (result) |resolved| {
+            try testing.expectEqual(@as(usize, 1), resolved.servers.len);
+            try testing.expectEqual(@as(usize, 0), resolved.problems.len);
+            saw_success = true;
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(saw_success);
 }
