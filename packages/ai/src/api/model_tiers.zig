@@ -23,6 +23,7 @@
 //! DeepSeek thinking body)由 api/model_adapter.zig 按模型族处理。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const types = @import("../types.zig");
 
 pub const Tier = enum {
@@ -160,7 +161,7 @@ pub fn loadFromHome(allocator: std.mem.Allocator, state_root: []const u8) ParseE
 /// 结构严格:未知 provider 键 / 未知档位键 / 未知 spec 字段 / 非法 effort
 /// 都在解析期拒绝,不静默吞掉拼写错误。
 pub fn parseTableFromConfig(allocator: std.mem.Allocator, config_json: []const u8) ParseError!?TierTable {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch |err| switch (err) {
+    var parsed = json_depth.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTierTable,
     };
@@ -316,4 +317,11 @@ test "tier table parse is strict about unknown keys and invalid efforts" {
         error.InvalidTierEffort,
         parseTableFromConfig(a, "{\"model_tiers\":{\"openai\":{\"low\":{\"effort\":\"ultra\"}}}}"),
     );
+}
+
+test "tier table parse refuses config nested 300 levels deep" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidTierTable, parseTableFromConfig(a, deep));
 }

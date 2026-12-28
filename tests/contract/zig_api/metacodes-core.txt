@@ -12969,7 +12969,7 @@ metacodes-core.mcp_client.Profile.input_continuation: bool
 metacodes-core.mcp_client.Profile.limits: canonical.Limits
 metacodes-core.mcp_client.Profile.max_list_pages: usize
 metacodes-core.mcp_client.Profile.truncate_catalog: bool
-metacodes-core.mcp_client.Profile.product: const = Profile{ .conformance = .interop, .probe = .reuse, .input_continuation = true, .limits = .{ .max_frame_bytes = 128 * 1024 * 1024 + 1024 * 1024, .max_tools = 2048, .max_tool_name_bytes = 64 * 1024, .max_text_bytes = 1024 * 1024, .max_schema_bytes = 64 * 1024 * 1024, .max_json_depth = 256, .max_json_nodes = 8 * 1024 * 1024, .max_cursor_bytes = 1024 * 1024, .max_versions = 64, }, .max_list_pages = 100, .truncate_catalog = true, }
+metacodes-core.mcp_client.Profile.product: const = Profile{ .conformance = .interop, .probe = .reuse, .input_continuation = true, .limits = .{ .max_frame_bytes = 128 * 1024 * 1024 + 1024 * 1024, .max_tools = 2048, .max_tool_name_bytes = 64 * 1024, .max_text_bytes = 1024 * 1024, .max_schema_bytes = 64 * 1024 * 1024, .max_json_depth = json_depth.max_depth, .max_json_nodes = 8 * 1024 * 1024, .max_cursor_bytes = 1024 * 1024, .max_versions = 64, }, .max_list_pages = 100, .truncate_catalog = true, }
 metacodes-core.mcp_client.Profile.hostContract: fn hostContract(limits: canonical.Limits) Profile
 metacodes-core.mcp_client.ProtocolPolicy: enum
 metacodes-core.mcp_client.ProtocolPolicy.auto

@@ -219,12 +219,15 @@ pub fn stage(
             },
             .ctx = @ptrCast(tool_ctx),
             .execute = executeTool,
-            .authority_binding = try deriveAuthorityBinding(
+            .authority_binding = deriveAuthorityBinding(
                 allocator,
                 package,
                 global_name,
                 raw_tool.input_schema,
-            ),
+            ) catch |err| switch (err) {
+                error.JsonNestingTooDeep => return error.InvalidToolDefinition,
+                error.OutOfMemory => return error.OutOfMemory,
+            },
         };
     }
     return .{ .tools = staged_tools };
@@ -235,8 +238,8 @@ fn deriveAuthorityBinding(
     package: *const PackageContext,
     global_name: []const u8,
     input_schema: std.json.Value,
-) std.mem.Allocator.Error![32]u8 {
-    const schema_json = try std.json.Stringify.valueAlloc(allocator, input_schema, .{});
+) (std.mem.Allocator.Error || json_depth.Error)![32]u8 {
+    const schema_json = try json_depth.writeAlloc(allocator, input_schema, .{});
     defer allocator.free(schema_json);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("metacodes-process-tool-authority-v1\x00");

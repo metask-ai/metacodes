@@ -17,6 +17,7 @@
 //! this is the floor the reference gateway guarantees.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 
 /// Tokens in a window; a quotation shorter than this passes.
 pub const NGRAM: usize = 8;
@@ -156,13 +157,13 @@ pub fn redactText(allocator: std.mem.Allocator, corpus: *const Corpus, text: []c
 /// replaced strings live until the document is written out.
 pub fn redactJsonStrings(allocator: std.mem.Allocator, corpus: *const Corpus, json: []const u8) !Redacted {
     if (corpus.isEmpty()) return .{ .text = try allocator.dupe(u8, json), .spans = 0 };
-    var value = std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{}) catch
+    var value = json_depth.parseFromSliceLeaky(std.json.Value, allocator, json, .{}) catch
         return .{ .text = try allocator.dupe(u8, json), .spans = 0 };
     const spans = try redactValue(allocator, corpus, &value);
     if (spans == 0) return .{ .text = try allocator.dupe(u8, json), .spans = 0 };
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try json_depth.write(value, .{}, &out.writer);
     return .{ .text = try out.toOwnedSlice(), .spans = spans };
 }
 

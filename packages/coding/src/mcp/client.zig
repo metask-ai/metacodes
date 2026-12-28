@@ -129,7 +129,7 @@ pub const Profile = struct {
             .max_tool_name_bytes = 64 * 1024,
             .max_text_bytes = 1024 * 1024,
             .max_schema_bytes = 64 * 1024 * 1024,
-            .max_json_depth = 256,
+            .max_json_depth = json_depth.max_depth,
             .max_json_nodes = 8 * 1024 * 1024,
             .max_cursor_bytes = 1024 * 1024,
             .max_versions = 64,
@@ -1140,7 +1140,10 @@ pub const McpClient = struct {
                 params = retry;
                 continue;
             }
-            return json_depth.writeAlloc(self.allocator, result, .{}) catch error.OutOfMemory;
+            return json_depth.writeAlloc(self.allocator, result, .{}) catch |err| switch (err) {
+                error.JsonNestingTooDeep => return error.McpResourceLimit,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
         }
     }
 
