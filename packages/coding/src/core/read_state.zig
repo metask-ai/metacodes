@@ -172,7 +172,8 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        try self.put(path, mtime_ns, byte_size, content_hash, .whole, identity);
+        const key = self.lookupKeyLocked(path, identity) orelse path;
+        try self.put(key, mtime_ns, byte_size, content_hash, .whole, identity);
     }
 
     pub fn recordLines(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, span: LineSpan, total: ?u64) !void {
@@ -513,4 +514,39 @@ test "missing or replaced file does not match an unrelated read entry" {
 
     try std.testing.expect(rs.get(path_b) == null);
     try std.testing.expect(rs.get(missing) == null);
+}
+
+test "recordHashed and recordEdited reuse one entry across case aliases" {
+    var lower_buf: [512]u8 = undefined;
+    var upper_buf: [512]u8 = undefined;
+    const lower = tt.path(&lower_buf, "readstate-alias-notes.txt");
+    const upper = tt.path(&upper_buf, "READSTATE-ALIAS-NOTES.TXT");
+    try writeTestFile(lower, "v1");
+    defer pfs.unlinkPath(lower.ptr) catch {};
+    if (!sameFilePath(lower, upper)) return error.SkipZigTest;
+
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+    const st1 = try statPath(lower);
+    try rs.recordHashed(lower, st1.mtime_ns, st1.size, 11);
+    rs.markHinted(lower);
+    try rs.recordHashed(upper, st1.mtime_ns, st1.size, 11);
+    try std.testing.expectEqual(@as(usize, 1), rs.map.count());
+    try std.testing.expect(rs.wasHinted(lower));
+    try std.testing.expect(rs.wasHinted(upper));
+
+    try writeTestFile(upper, "v2-updated");
+    const st2 = try statPath(upper);
+    try rs.recordEdited(upper, st2.mtime_ns, st2.size, 22);
+    try std.testing.expectEqual(@as(usize, 1), rs.map.count());
+    try std.testing.expectEqual(@as(u64, 22), rs.get(lower).?.content_hash);
+    try std.testing.expectEqual(@as(u64, 22), rs.get(upper).?.content_hash);
+
+    try writeTestFile(lower, "v3-again");
+    const st3 = try statPath(lower);
+    try rs.recordEdited(lower, st3.mtime_ns, st3.size, 33);
+    try std.testing.expectEqual(@as(usize, 1), rs.map.count());
+    try std.testing.expectEqual(@as(u64, 33), rs.get(upper).?.content_hash);
+    try std.testing.expectEqual(@as(u64, 33), rs.get(lower).?.content_hash);
+    try std.testing.expect(rs.wasHinted(lower));
 }
