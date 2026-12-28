@@ -5,7 +5,7 @@
     python3 sdk/python/build_wheel.py --bundle zig-out/agentcore/<resolved-target> --out dist/
 
 The wheel carries the package sources plus, under ``metacodes/_lib/``, the
-bundle's shared library, its ripgrep and their licenses. It is built with the
+bundle's shared library, the programs from its ``bin/`` and their licenses. It is built with the
 standard library only (no setuptools/wheel), deterministically: fixed
 timestamps, sorted entries, so the same inputs give the same bytes.
 
@@ -34,6 +34,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 import agentcore_contract  # noqa: E402  (repository tooling; the wheel does not ship it)
 import agentcore_release  # noqa: E402
 
+PROGRAMS = ("rg", "rg.exe", "metacodes-fs-helper")
 SUMMARY = "Embed the metacodes agent runtime (AgentCore C ABI) in Python"
 
 
@@ -86,10 +87,11 @@ def build(bundle: Path, out_dir: Path, tag_override: str = "", formal: bool = Fa
     for path in sorted(source.rglob("*.py")):
         files["%s/%s" % (PACKAGE, path.relative_to(source).as_posix())] = (path.read_bytes(), 0o644)
     files["%s/_lib/%s" % (PACKAGE, library.name)] = (library.read_bytes(), 0o755)
-    for asset in sorted((bundle / "bin").glob("*")):
-        if asset.is_file():
-            mode = 0o755 if asset.name in ("rg", "rg.exe") else 0o644
-            files["%s/_lib/%s" % (PACKAGE, asset.name)] = (asset.read_bytes(), mode)
+    for entry in manifest["files"]:
+        folder, _, name = entry["path"].rpartition("/")
+        if folder == "bin":
+            mode = 0o755 if name in PROGRAMS else 0o644
+            files["%s/_lib/%s" % (PACKAGE, name)] = ((bundle / "bin" / name).read_bytes(), mode)
 
     dist_info = "%s-%s.dist-info" % (PACKAGE, version)
     files["%s/licenses/LICENSE" % dist_info] = ((root / "LICENSE").read_bytes(), 0o644)

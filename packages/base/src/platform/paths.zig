@@ -771,6 +771,150 @@ pub fn hashCwd(cwd: []const u8) [16]u8 {
     return out;
 }
 
+pub const CwdHashes = struct {
+    canonical: [16]u8,
+    legacy: [2][16]u8 = @splat(@splat(0)),
+    legacy_len: usize = 0,
+
+    pub fn legacySlice(self: *const CwdHashes) []const [16]u8 {
+        return self.legacy[0..self.legacy_len];
+    }
+
+    fn addLegacy(self: *CwdHashes, h: [16]u8) void {
+        if (std.mem.eql(u8, &h, &self.canonical)) return;
+        for (self.legacy[0..self.legacy_len]) |existing| {
+            if (std.mem.eql(u8, &existing, &h)) return;
+        }
+        if (self.legacy_len < self.legacy.len) {
+            self.legacy[self.legacy_len] = h;
+            self.legacy_len += 1;
+        }
+    }
+};
+
+pub fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8 {
+    if (raw_cwd.len == 0 or raw_cwd.len >= std.fs.max_path_bytes) return error.InvalidCwd;
+    if (std.mem.indexOfScalar(u8, raw_cwd, 0) != null) return error.InvalidCwd;
+    if (!std.fs.path.isAbsolute(raw_cwd)) return error.InvalidCwd;
+    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    @memcpy(path_z[0..raw_cwd.len], raw_cwd);
+    path_z[raw_cwd.len] = 0;
+    var resolved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const resolved_ptr = @import("fs.zig").finalPath(path_z[0..raw_cwd.len :0].ptr, &resolved_buf) orelse return error.InvalidCwd;
+    return normalizeCanonicalSessionCwd(allocator, std.mem.span(resolved_ptr), is_windows);
+}
+
+pub fn normalizeCanonicalSessionCwd(allocator: std.mem.Allocator, resolved: []const u8, windows_style: bool) error{ InvalidCwd, OutOfMemory }![]u8 {
+    if (resolved.len == 0) return error.InvalidCwd;
+    var buf = if (windows_style)
+        @import("fs.zig").plainWin32Path(allocator, resolved) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnsupportedVerbatimPath => error.InvalidCwd,
+        }
+    else
+        try allocator.dupe(u8, resolved);
+    errdefer allocator.free(buf);
+    if (!windows_style) {
+        if (buf.len > 1 and buf[buf.len - 1] == '/') {
+            var end = buf.len;
+            while (end > 1 and buf[end - 1] == '/') end -= 1;
+            buf = try allocator.realloc(buf, end);
+        }
+        return buf;
+    }
+
+    for (buf) |*ch| {
+        if (ch.* == '\\') ch.* = '/';
+    }
+    if (buf.len >= 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
+        buf[0] = std.ascii.toUpper(buf[0]);
+    }
+    if (buf.len > 3 and buf[buf.len - 1] == '/') {
+        var end = buf.len;
+        while (end > 3 and buf[end - 1] == '/') end -= 1;
+        buf = try allocator.realloc(buf, end);
+    }
+    return buf;
+}
+
+pub fn sessionCwdHash(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}![16]u8 {
+    if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
+        defer allocator.free(canon);
+        return hashCwd(canon);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => {},
+    }
+    if (normalizeCanonicalSessionCwd(allocator, raw_cwd, is_windows)) |norm| {
+        defer allocator.free(norm);
+        return hashCwd(norm);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => return hashCwd(raw_cwd),
+    }
+}
+
+pub fn sessionCwdHashesForStyle(
+    allocator: std.mem.Allocator,
+    raw_cwd: []const u8,
+    resolved_cwd: ?[]const u8,
+    windows_style: bool,
+) error{OutOfMemory}!CwdHashes {
+    const canon_owned = if (resolved_cwd) |resolved|
+        normalizeCanonicalSessionCwd(allocator, resolved, windows_style) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        }
+    else
+        normalizeCanonicalSessionCwd(allocator, raw_cwd, windows_style) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCwd => null,
+        };
+    defer if (canon_owned) |c| allocator.free(c);
+
+    const canonical_hash = if (canon_owned) |c| hashCwd(c) else hashCwd(raw_cwd);
+    var out: CwdHashes = .{ .canonical = canonical_hash };
+    if (raw_cwd.len > 0) {
+        out.addLegacy(hashCwd(raw_cwd));
+    }
+    if (resolved_cwd) |resolved| {
+        if (resolved.len > 0) out.addLegacy(hashCwd(resolved));
+    }
+    if (windows_style) {
+        if (canon_owned) |c| {
+            const backslash = try allocator.dupe(u8, c);
+            defer allocator.free(backslash);
+            for (backslash) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            out.addLegacy(hashCwd(backslash));
+        }
+    }
+    return out;
+}
+
+pub fn sessionCwdHashes(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!CwdHashes {
+    const canon_opt: ?[]u8 = canonicalSessionCwd(allocator, raw_cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => null,
+    };
+    defer if (canon_opt) |c| allocator.free(c);
+    if (canon_opt) |canon| {
+        var out: CwdHashes = .{ .canonical = hashCwd(canon) };
+        if (raw_cwd.len > 0) out.addLegacy(hashCwd(raw_cwd));
+        if (is_windows) {
+            const backslash = try allocator.dupe(u8, canon);
+            defer allocator.free(backslash);
+            for (backslash) |*ch| {
+                if (ch.* == '/') ch.* = '\\';
+            }
+            out.addLegacy(hashCwd(backslash));
+        }
+        return out;
+    }
+    return sessionCwdHashesForStyle(allocator, raw_cwd, null, is_windows);
+}
+
 test "null_device 平台正确" {
     const nd = std.mem.span(null_device);
     if (is_windows) {

@@ -903,6 +903,7 @@ impl RealKernel {
         self.config.resume_session_id = None;
         self.host.anchor_held = false;
         self.host.goal_unsaved = false;
+        self.bridge.unsaved_save.store(false, Ordering::SeqCst);
         self.host.startup = None;
         if let Ok(mut slot) = self.bridge.session_id.lock() {
             *slot = Some(view.to_string());

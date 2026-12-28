@@ -9,6 +9,7 @@ pub mod model_picker;
 pub mod pane;
 pub mod panel;
 pub mod readonly;
+pub mod search_bar;
 pub mod sessions;
 pub mod skills;
 pub mod splash;
@@ -66,73 +67,77 @@ pub struct Areas {
 }
 
 pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> {
-    if state.dialog.is_some() {
-        return Some(dialog::lines(state, width));
-    }
-    if let Some(help) = &state.help_dialog {
-        return Some(help::lines(
-            help,
-            state.newline.current(),
-            width,
-            state.height,
-        ));
-    }
-    if let Some(dialog) = &state.login_dialog {
-        return Some(login::lines(dialog, width));
-    }
-    if let Some(kept) = &state.metask_kept {
-        return Some(metask::kept_lines(kept, width));
-    }
-    if let Some(dialog) = &state.metask_dialog {
-        return Some(metask::lines_for(dialog, width, state.theme.unicode()));
-    }
-    if let Some(dialog) = &state.skills_dialog {
-        return Some(skills::lines(dialog, width, state.height));
-    }
-    if let Some(picker) = &state.resume_picker {
-        return Some(sessions::lines_for(
-            picker,
-            &state.share.list.seen,
-            &state.start,
-            width,
-            state.height,
-        ));
-    }
-    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
-        return Some(teamwork::dialog_lines(p, width));
-    }
-    if let Some(picker) = &state.picker {
-        return Some(model_picker::lines_for(
-            picker,
-            width,
-            state.is_generating(),
-            state.theme.unicode(),
-        ));
-    }
-    readonly::lines(state, width)
+    overlay_frame(state, width).map(|(lines, _)| lines)
 }
 
 pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
-    if state.dialog.is_some()
-        || state.help_dialog.is_some()
-        || state.login_dialog.is_some()
-        || state.metask_kept.is_some()
-    {
-        return None;
+    overlay_frame(state, width).and_then(|(_, cursor)| cursor)
+}
+
+type OverlayFrame = (Vec<Line<'static>>, Option<(u16, u16)>);
+
+fn overlay_frame(state: &UiState, width: u16) -> Option<OverlayFrame> {
+    if state.dialog.is_some() {
+        return Some(dialog::lines_and_cursor(state, width));
+    }
+    if let Some(help) = &state.help_dialog {
+        return Some((
+            help::lines(help, state.newline.current(), width, state.height),
+            None,
+        ));
+    }
+    if let Some(dialog) = &state.login_dialog {
+        return Some((login::lines(dialog, width), None));
+    }
+    if let Some(kept) = &state.metask_kept {
+        return Some((metask::kept_lines(kept, width), None));
     }
     if let Some(dialog) = &state.metask_dialog {
-        return metask::cursor_pos_for(dialog, width, state.theme.unicode());
+        let unicode = state.theme.unicode();
+        return Some((
+            metask::lines_for(dialog, width, unicode),
+            metask::cursor_pos_for(dialog, width, unicode),
+        ));
     }
-    if state.skills_dialog.is_some()
-        || state.resume_picker.is_some()
-        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
-    {
-        return None;
+    if let Some(dialog) = &state.skills_dialog {
+        let unicode = state.theme.unicode();
+        return Some((
+            skills::lines_for(dialog, width, state.height, unicode),
+            skills::cursor_pos_for(dialog, width, state.height, unicode),
+        ));
     }
-    state
-        .picker
-        .as_ref()
-        .and_then(|picker| model_picker::cursor_pos_for(picker, width, state.theme.unicode()))
+    if let Some(picker) = &state.resume_picker {
+        let unicode = state.theme.unicode();
+        return Some((
+            sessions::lines_for_mode(
+                picker,
+                &state.share.list.seen,
+                &state.start,
+                width,
+                state.height,
+                unicode,
+            ),
+            sessions::cursor_pos_for(
+                picker,
+                &state.share.list.seen,
+                &state.start,
+                width,
+                state.height,
+                unicode,
+            ),
+        ));
+    }
+    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
+        return Some(teamwork::dialog_lines_and_cursor(p, width));
+    }
+    if let Some(picker) = &state.picker {
+        let unicode = state.theme.unicode();
+        return Some((
+            model_picker::lines_for(picker, width, state.is_generating(), unicode),
+            model_picker::cursor_pos_for(picker, width, unicode),
+        ));
+    }
+    readonly::lines(state, width).map(|lines| (lines, None))
 }
 
 pub fn layout(state: &UiState) -> Areas {
@@ -413,10 +418,10 @@ fn render_body(state: &UiState, frame: &mut Frame) {
         return;
     }
     render_transcript(state, areas.transcript.intersection(area), buf);
-    if let Some(lines) = overlay_lines(state, state.width) {
+    if let Some((lines, cursor)) = overlay_frame(state, state.width) {
         let dialog = areas.dialog.intersection(area);
         draw_lines(buf, dialog, &lines);
-        if let Some((cx, cy)) = overlay_cursor(state, state.width)
+        if let Some((cx, cy)) = cursor
             && cx < dialog.width
             && cy < dialog.height
         {
@@ -500,6 +505,11 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     if let Some(search) = &state.search {
         let text = truncate_to_width(&search.line(), status.width as usize).to_string();
         draw_lines(frame.buffer_mut(), status, &[Line::raw(text)]);
+        if status.height > 0 && status.width > 0 {
+            let prefix_w = "(reverse-search)`".width() + search.query.width();
+            let cx = prefix_w.min(status.width.saturating_sub(1) as usize) as u16;
+            frame.set_cursor_position(Position::new(status.x + cx, status.y));
+        }
         return;
     }
     let mut lines = vec![footer_line(state)];

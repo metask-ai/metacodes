@@ -58,6 +58,7 @@ const builtin = @import("builtin");
 const time = @import("metacodes-base").util.time;
 const pfs = @import("platform").fs;
 const codepage = @import("platform").codepage;
+const process = @import("platform").process;
 const common = @import("metacodes-guard").tools.common;
 const ToolContext = @import("context.zig").ToolContext;
 const result_budget = @import("metacodes-kernel").result_budget;
@@ -351,6 +352,15 @@ const GUARD_NOTE_PATTERN = "Several polls in a row returned only a few bytes whi
 /// object (at most ~90 bytes) and the longer of the notes.
 pub const GUARD_ENVELOPE_BYTES: result_budget.Encoded = .of(@max(GUARD_NOTE_EXIT.len, GUARD_NOTE_PATTERN.len) + 128);
 
+fn resultOverhead(guarded: bool, os_tag: std.Target.Os.Tag, exit_code: ?i32) result_budget.Encoded {
+    var total = ENVELOPE_OVERHEAD_BYTES.raw();
+    if (guarded) total +|= GUARD_ENVELOPE_BYTES.raw();
+    if (exit_code) |ec| {
+        if (process.ntStatusCrashCode(os_tag, ec) != null) total +|= process.WINDOWS_CRASH_FIELD_BYTES;
+    }
+    return .of(total);
+}
+
 pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     const allocator = ctx.allocator;
     // One parse for every field. A scraped field and a parsed one disagreed
@@ -412,10 +422,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     // silent and the fix is the same one `ReadArtifact` already got, not
     // because it was happening constantly. A guarded result also carries the
     // guard object and its note, so it reserves room for them.
-    const overhead: result_budget.Encoded = if (guard != null)
-        .of(ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw())
-    else
-        ENVELOPE_OVERHEAD_BYTES;
+    const overhead = resultOverhead(guard != null, builtin.os.tag, job.exit_code);
     const allowance = ctx.result_budget.payloadAllowance(overhead);
     const max_bytes = args.max_bytes orelse @max(1, @min(MAX_MAX_BYTES, allowance.raw()));
     const page: Page = .{ .max_bytes = max_bytes, .allowance_raw = allowance.raw(), .guarded = guard != null };
@@ -445,6 +452,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     try aw.writer.print(",\"status\":\"{s}\"", .{@tagName(job.status)});
     if (job.exit_code) |ec| {
         try aw.writer.print(",\"exit_code\":{d}", .{ec});
+        try process.writeWindowsCrashField(&aw.writer, builtin.os.tag, ec);
     }
     // `max_bytes` bounds the *read*; what the model is charged for is the
     // rendered result, so the two channels share one encoded allowance the
@@ -462,7 +470,8 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     defer stdout_page.deinit(allocator);
     var stderr_page = try PageText.of(allocator, decoder, stderr_chunk, job.status);
     defer stderr_page.deinit(allocator);
-    const shares = result_budget.splitPair(allowance, stdout_page.demand(), stderr_page.demand());
+    const channel_allowance = ctx.result_budget.payloadAllowance(resultOverhead(guard != null, builtin.os.tag, job.exit_code));
+    const shares = result_budget.splitPair(channel_allowance, stdout_page.demand(), stderr_page.demand());
     const stdout_shown = try stdout_page.show(allocator, decoder, shares.first);
     const stderr_shown = try stderr_page.show(allocator, decoder, shares.second);
     const stdout_next_offset: u64 = @as(u64, @intCast(stdout_since)) + stdout_shown.source_bytes;
@@ -2339,7 +2348,9 @@ test "BashOutput envelope reservations cover their worst case" {
     for (pattern_fields) |wait| for (channel_forms) |shown| {
         var base: std.Io.Writer.Allocating = .init(a);
         defer base.deinit();
-        try base.writer.writeAll("{\"job_id\":\"0123456789ab\",\"status\":\"running\",\"exit_code\":-2147483648");
+        try base.writer.writeAll("{\"job_id\":\"0123456789ab\",\"status\":\"running\",\"exit_code\":-1073741824");
+        try process.writeWindowsCrashField(&base.writer, .windows, -1073741824);
+        try std.testing.expect(std.mem.indexOf(u8, base.written(), "0xC0000000") != null);
         inline for (.{ Channel.stdout, Channel.stderr }) |channel| {
             try writeChannel(&base.writer, a, @tagName(channel), shown);
             try writeChannelCursor(&base.writer, channel, max, max, true);
@@ -2347,13 +2358,47 @@ test "BashOutput envelope reservations cover their worst case" {
         try writeWaitFields(&base.writer, wait);
         try base.writer.writeAll("}");
         const charged_to_channels = 2 * (4 + if (shown.code_page != null) SOURCE_ENCODING_FIELD_BYTES.raw() else 0);
-        try std.testing.expect(base.written().len - charged_to_channels <= ENVELOPE_OVERHEAD_BYTES.raw());
+        const crash_overhead = resultOverhead(false, .windows, -1073741824);
+        try std.testing.expect(base.written().len - charged_to_channels <= crash_overhead.raw());
     };
 
     var guard: std.Io.Writer.Allocating = .init(a);
     defer guard.deinit();
     try writeGuardFields(&guard.writer, .{ .streak = std.math.maxInt(u8), .min_wait_ms = POLL_GUARD_MAX_WAIT_MS }, .{ .pattern = "x" }, true);
     try std.testing.expect(guard.written().len <= GUARD_ENVELOPE_BYTES.raw());
+
+    const guarded_crash_overhead = resultOverhead(true, .windows, -1073741824);
+    try std.testing.expectEqual(
+        ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw() + process.WINDOWS_CRASH_FIELD_BYTES,
+        guarded_crash_overhead.raw(),
+    );
+    const budget = result_budget.Budget.fromModel(200_000);
+    const crash_allowance = budget.payloadAllowance(guarded_crash_overhead);
+    try std.testing.expect(crash_allowance.raw() + guarded_crash_overhead.raw() <= budget.per_result_bytes);
+}
+
+test "BashOutput non-crash budget matches fixed 512-byte envelope overhead" {
+    try std.testing.expectEqual(@as(usize, 512), ENVELOPE_OVERHEAD_BYTES.raw());
+    const budgets = [_]result_budget.Budget{
+        result_budget.Budget.fromModel(200_000),
+        result_budget.Budget.fromModel(0),
+    };
+    const non_windows_codes = [_]?i32{ null, 0, 1, -1, -1073741819 };
+    const windows_codes = [_]?i32{ null, 0, 1, std.math.minInt(i32) };
+    for (budgets) |budget| {
+        const expected_plain = budget.payloadAllowance(ENVELOPE_OVERHEAD_BYTES);
+        const expected_guarded = budget.payloadAllowance(.of(ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw()));
+        for (non_windows_codes) |ec| {
+            inline for (.{ std.Target.Os.Tag.linux, std.Target.Os.Tag.macos }) |os_tag| {
+                try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, os_tag, ec)));
+                try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, os_tag, ec)));
+            }
+        }
+        for (windows_codes) |ec| {
+            try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, .windows, ec)));
+            try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, .windows, ec)));
+        }
+    }
 }
 
 test "BashOutput finds a pattern far past one scan budget" {

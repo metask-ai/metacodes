@@ -1,0 +1,1 @@
+- `session_control->handoff` `prepare_yield` now retries a pending transcript save when refusing with `background_job` and adds optional `"turn_unsaved": true` when the save still fails, without changing `ABI_REVISION`.

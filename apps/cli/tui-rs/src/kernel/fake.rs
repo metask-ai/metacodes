@@ -1137,6 +1137,7 @@ impl Kernel for FakeKernel {
         self.save_to_disk();
         self.history.clear();
         self.goal = None;
+        self.share.save_unsaved = false;
         if self.share.on {
             self.fake_new_session();
         }
@@ -1273,6 +1274,7 @@ impl Kernel for FakeKernel {
                 Some(messages) => {
                     self.history = messages.clone();
                     self.resume_id = Some(id.clone());
+                    self.share.save_unsaved = false;
                     if let Some(goal) = self.saved_goals.get(id) {
                         self.goal = goal.clone();
                     }
@@ -1440,6 +1442,10 @@ impl Kernel for FakeKernel {
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> super::share::Exit {
         self.fake_exit(clock, stop)
+    }
+
+    fn save_unsaved(&self) -> bool {
+        self.share.save_unsaved
     }
 
     fn wind_down(

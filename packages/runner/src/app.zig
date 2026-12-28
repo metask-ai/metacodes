@@ -469,24 +469,32 @@ pub const SessionFactory = struct {
             error.OutOfMemory => return error.CreateFailed,
         };
         const persisted = SessionFiles.hasTranscript(saved.dir);
-        if (restore and !persisted) {
+        if (!persisted) {
             const raw_cwd = @import("metacodes-base").util.fs.getCwd(gpa) catch return error.CreateFailed;
             defer gpa.free(raw_cwd);
             const legacy_root: ?transcript.StateRoot = if (@import("metacodes-base").util.state_root.legacySessionsRoot()) |p| .{ .path = p } else null;
-            const found = (transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed) orelse return error.TranscriptNotFound;
-            defer found.deinit(gpa);
-            transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
-                error.UnsupportedTranscriptFormat => {
-                    diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
-                    return error.UnsupportedTranscriptFormat;
-                },
-                error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
-                error.OutOfMemory => return error.CreateFailed,
-            };
-            if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+            const found_opt = transcript.resolveExistingSessionDirWithLegacyRoot(gpa, .{ .path = self.config.sessions_root }, legacy_root, raw_cwd, id) catch return error.CreateFailed;
+            if (found_opt) |found| {
+                defer found.deinit(gpa);
+                if (!restore) {
+                    if (SessionFiles.hasTranscript(found.path)) return error.TranscriptExists;
+                    return saved;
+                }
+                transcript.checkWritableFormat(found.path, gpa) catch |err| switch (err) {
+                    error.UnsupportedTranscriptFormat => {
+                        diagnostic.* = SessionFiles.diagnosticAt(found.path, gpa);
+                        return error.UnsupportedTranscriptFormat;
+                    },
+                    error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return error.RestoreFailed,
+                    error.OutOfMemory => return error.CreateFailed,
+                };
+                if (!SessionFiles.hasTranscript(found.path)) return error.TranscriptNotFound;
+                return saved;
+            }
+            if (restore) return error.TranscriptNotFound;
             return saved;
         }
-        if (!restore and persisted) return error.TranscriptExists;
+        if (!restore) return error.TranscriptExists;
         return saved;
     }
 
@@ -5204,6 +5212,8 @@ pub const App = struct {
         defer files.deinit(app.allocator);
         var fallback_dir: ?[]u8 = null;
         defer if (fallback_dir) |d| app.allocator.free(d);
+        var fallback_cwd: ?[]u8 = null;
+        defer if (fallback_cwd) |c| app.allocator.free(c);
         if (!SessionFiles.hasTranscript(files.dir)) {
             const raw_cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
             defer app.allocator.free(raw_cwd);
@@ -5224,6 +5234,7 @@ pub const App = struct {
                         .shared => {},
                         .stays => |why| {
                             @import("metacodes-internal").util.log.warn("session_migrate", "failed to migrate session {s} from '{s}' ({s}); continuing in legacy directory", .{ app.session_id.asSlice(), found.path, @errorName(why) });
+                            fallback_cwd = try app.allocator.dupe(u8, raw_cwd);
                             free_found = false;
                             fallback_dir = found.path;
                         },
@@ -5263,7 +5274,13 @@ pub const App = struct {
                 return err;
             };
             fallback_dir = null;
-            const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{ .sessions_root = sessions_dir, .shared_dir = files.dir };
+            const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{
+                .sessions_root = sessions_dir,
+                .shared_dir = files.dir,
+                .current_dir = dir_owned,
+                .raw_cwd = fallback_cwd,
+                .session_id = app.session_id,
+            };
             left.confirm() catch {
                 opened.deinit();
                 return error.MovedMeanwhile;

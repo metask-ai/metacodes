@@ -237,7 +237,13 @@ session = runtime.session("…", on_ui_request=approve, allow=["Read"], deny=["B
 
 Platform wheels carry `libmetask_agentcore` and ripgrep inside the package;
 the `Grep` and `Glob` tools use that ripgrep, even when another is on `PATH`,
-unless `RG_BIN` names a different one.
+unless `RG_BIN` names a different one. The Linux and macOS wheels also carry
+`metacodes-fs-helper`, which opens files for `Read`, `Write` and `Edit` inside
+the sandbox under `shell="sandboxed"`. The library finds it in the package;
+`PATH`, project files and the working directory never select it, and
+`METACODES_SANDBOX_HELPER` names a different one by absolute path. Windows has
+no sandbox backend, so its wheels carry no helper and refuse
+`shell="sandboxed"`.
 Otherwise the package looks, in order, at `Runtime(library=...)`,
 `METACODES_AGENTCORE_LIB`, `METACODES_AGENTCORE_SDK/lib`, and the SDK of a
 metacodes install under `~/.local/opt/metacodes` or `metacodes-dev`, which
