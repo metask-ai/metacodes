@@ -2954,7 +2954,7 @@ const MultiAddrLoopbackLookup = struct {
     }
 };
 
-test "L2 MC1c: TLS handshake 0-byte EOF, RST, and 0x16 truncation over multi-address hostname enter 10-minute budget and recover" {
+test "L2 TLS handshake 0-byte EOF, RST, and 0x16 truncation over multi-address hostname enter 10-minute budget and recover" {
     const a = std.testing.allocator;
     var env_guard = try MaxRetriesEnv.clear();
     defer env_guard.restore();
@@ -3088,7 +3088,7 @@ test "L2 MC1c: TLS handshake 0-byte EOF, RST, and 0x16 truncation over multi-add
     }
 }
 
-test "L2 MC1c: untrusted certificate, hostname mismatch, and TLS Alert 0x15 stay capped at 3 attempts" {
+test "L2 untrusted certificate, hostname mismatch, and TLS Alert 0x15 stay capped at 3 attempts" {
     const a = std.testing.allocator;
     var env_guard = try MaxRetriesEnv.clear();
     defer env_guard.restore();
@@ -3179,7 +3179,7 @@ test "L2 MC1c: untrusted certificate, hostname mismatch, and TLS Alert 0x15 stay
     }
 }
 
-test "L2 MC1c: plaintext HTTP port and short non-TLS banner stay capped at 3 attempts" {
+test "L2 plaintext HTTP port and short non-TLS banner stay capped at 3 attempts" {
     const a = std.testing.allocator;
     var env_guard = try MaxRetriesEnv.clear();
     defer env_guard.restore();
@@ -3220,7 +3220,7 @@ test "L2 MC1c: plaintext HTTP port and short non-TLS banner stay capped at 3 att
     }
 }
 
-test "L2 MC1c: post-handshake HTTPS body streaming and mid-stream disconnects remain unaffected" {
+test "L2 post-handshake HTTPS body streaming and mid-stream disconnects remain unaffected" {
     const a = std.testing.allocator;
     var env_guard = try MaxRetriesEnv.clear();
     defer env_guard.restore();
@@ -3292,7 +3292,7 @@ test "L2 MC1c: post-handshake HTTPS body streaming and mid-stream disconnects re
     }
 }
 
-test "L2 MC1c: explicit CLAUDE_CODE_MAX_RETRIES caps TLS disconnect at N without entering 10-minute budget" {
+test "L2 explicit CLAUDE_CODE_MAX_RETRIES caps TLS disconnect at N without entering 10-minute budget" {
     const a = std.testing.allocator;
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
