@@ -872,6 +872,50 @@ test "execute concurrent resolves AgentDef overrides and emits one parent warnin
     const set_mod = @import("../agents/set.zig");
     const permission = @import("metacodes-guard").permission_root;
     const ajr = @import("../core/agent_job_registry.zig");
+    const net = @import("platform").net;
+
+    const StopServer = struct {
+        listener: net.Listener,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        handle: ?std.Thread = null,
+        const response =
+            "HTTP/1.1 400 Bad Request\r\n" ++
+            "Content-Type: application/json\r\n" ++
+            "Connection: close\r\n" ++
+            "Content-Length: 74\r\n\r\n" ++
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"stop\"}}";
+
+        fn serve(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const conn = net.acceptConn(self.listener.sock) orelse continue;
+                defer net.closeSocket(conn);
+                if (self.stop.load(.acquire)) return;
+                net.setRecvTimeoutMs(conn, 2000);
+                var req_buf: [4096]u8 = undefined;
+                if (net.recv(conn, &req_buf) <= 0) continue;
+                var off: usize = 0;
+                while (off < response.len) {
+                    const n = net.send(conn, response[off..]);
+                    if (n <= 0) break;
+                    off += @intCast(n);
+                }
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            self.stop.store(true, .release);
+            if (net.connectLoopback(self.listener.port)) |s| net.closeSocket(s) else |_| {}
+            if (self.handle) |h| h.join();
+            net.closeSocket(self.listener.sock);
+        }
+    };
+
+    var stop_server = StopServer{ .listener = try net.listenLoopback(0, 16) };
+    stop_server.handle = try std.Thread.spawn(.{}, StopServer.serve, .{&stop_server});
+    defer stop_server.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const base_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{stop_server.listener.port});
 
     var agents = set_mod.AgentSet.init(a);
     defer agents.deinit();
@@ -884,7 +928,7 @@ test "execute concurrent resolves AgentDef overrides and emits one parent warnin
     try agents.agents.append(a, def);
 
     var perm = permission.createContext(.default, a);
-    var reg = try ajr.AgentJobRegistry.init(a, "test-key", "http://127.0.0.1:9", "claude-sonnet-4-6", .anthropic);
+    var reg = try ajr.AgentJobRegistry.init(a, "test-key", base_url, "claude-sonnet-4-6", .anthropic);
     defer reg.deinit();
 
     const Rec = struct {
