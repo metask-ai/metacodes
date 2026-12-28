@@ -4832,12 +4832,8 @@ metacodes-core.transcript.validateCustomTitle: fn validateCustomTitle(title: []c
 metacodes-core.transcript.createdAtMsFromSessionId: fn createdAtMsFromSessionId(id: []const u8) ?i64
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
+metacodes-core.transcript.CwdHashes: const = ppaths.CwdHashes
 metacodes-core.transcript.canonicalSessionCwd: fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8
-metacodes-core.transcript.CwdHashes: struct
-metacodes-core.transcript.CwdHashes.canonical: [16]u8
-metacodes-core.transcript.CwdHashes.legacy: [2][16]u8 = @splat(@splat(0))
-metacodes-core.transcript.CwdHashes.legacy_len: usize = 0
-metacodes-core.transcript.CwdHashes.legacySlice: fn legacySlice(self: *const CwdHashes) []const [16]u8
 metacodes-core.transcript.ResolvedSessionPath: struct
 metacodes-core.transcript.ResolvedSessionPath.path: []u8
 metacodes-core.transcript.ResolvedSessionPath.cwd_hash: [16]u8
@@ -5302,6 +5298,9 @@ metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.m
 metacodes-core.session_migrate.LeftInPlace: struct
 metacodes-core.session_migrate.LeftInPlace.sessions_root: []const u8
 metacodes-core.session_migrate.LeftInPlace.shared_dir: []const u8
+metacodes-core.session_migrate.LeftInPlace.current_dir: ?[]const u8 = null
+metacodes-core.session_migrate.LeftInPlace.raw_cwd: ?[]const u8 = null
+metacodes-core.session_migrate.LeftInPlace.session_id: ?SessionId = null
 metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void
 metacodes-core.session_migrate.MutationRoots: struct
 metacodes-core.session_migrate.MutationRoots.sessions_root: []const u8
@@ -7470,6 +7469,9 @@ metacodes-core.kg_client.KgClient.StartReason.not_running
 metacodes-core.kg_client.KgClient.StartReason.key_refused
 metacodes-core.kg_client.KgClient.StartReason.stale_pin
 metacodes-core.kg_client.KgClient.AUTOSTART_RETRY_MS: const i64 = 30_000
+metacodes-core.kg_client.KgClient.RECONNECT_PROBE_TIMEOUT_MS: const u64 = 2_000
+metacodes-core.kg_client.KgClient.loopbackAccepting: fn loopbackAccepting(port: u16) bool
+metacodes-core.kg_client.KgClient.reconnectIfListening: fn reconnectIfListening(self: *KgClient, abort: ?*const AbortSignal) bool
 metacodes-core.kg_client.KgClient.setAbort: fn setAbort(self: *KgClient, abort: ?*const AbortSignal) void
 metacodes-core.kg_client.KgClient.deinit: fn deinit(self: *KgClient) void
 metacodes-core.kg_client.KgClient.ResolveOptions: struct
@@ -14958,6 +14960,7 @@ metacodes-core.util_json.extractAndUnescapeStringField: fn extractAndUnescapeStr
 metacodes-core.util_json.extractStringOrNumberField: fn extractStringOrNumberField(data: []const u8, field: []const u8) ?[]const u8
 metacodes-core.util_json.extractBoolField: fn extractBoolField(data: []const u8, field: []const u8) ?bool
 metacodes-core.util_json.extractIntField: fn extractIntField(data: []const u8, field: []const u8) u64
+metacodes-core.util_json.extractSignedIntField: fn extractSignedIntField(data: []const u8, field: []const u8) ?i64
 metacodes-core.util_json.topLevelField: fn topLevelField(data: []const u8, key: []const u8) ?[]const u8
 metacodes-core.util_json.ArrayElements: struct
 metacodes-core.util_json.ArrayElements.data: []const u8

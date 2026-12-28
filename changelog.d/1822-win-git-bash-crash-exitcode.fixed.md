@@ -1,0 +1,1 @@
+- Windows: when a shell or background process exits with a Windows error status such as `0xC0000005` (ordinary negative exit codes such as `-1` do not count), `Bash` and `BashOutput` tool results include a `shell_crash` message naming the hex code while keeping `stdout`, `stderr`, and `exit_code`. Verification progress checks parse negative `exit_code` values as signed integers.

@@ -699,6 +699,11 @@
     "ready": false,
     "reason": "background_job"
   },
+  "session_handoff_not_ready_unsaved": {
+    "ready": false,
+    "reason": "background_job",
+    "turn_unsaved": true
+  },
   "session_handoff_confirm_synced": {
     "synced": true,
     "wrote": "none",

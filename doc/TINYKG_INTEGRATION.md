@@ -342,6 +342,20 @@ cross-process lock per state root (`<state root>/kg/kgd.autostart.lock`):
    `<state root>/kg/kgd.log`) when nothing listens on the port;
 4. wait up to 20 s for the port to accept connections, then probe again.
 
+A service that does not listen within those 20 s (a loaded machine) leaves the
+session degraded, and the log says so. Each top-level run of the session
+(including the first) checks once before its first request, and again before
+the learning turn decision when a passed or failed verdict is ready (both
+in-run and end-of-run), whether the port listens now
+(`KgClient.reconnectIfListening`). When the port does not listen, the check
+returns at once without waiting, starting anything, or advancing backoff. When
+it does listen, the session probes it with a 2 s timeout
+(`KgClient.RECONNECT_PROBE_TIMEOUT_MS`), honors `abort`, suppresses autostart,
+and on failure backs off (5 s doubling to 5 min). Once the probe succeeds, the
+session uses the service from that point on, so that run's learning turn can
+store a lesson; the log says so too. Earlier runs are not backfilled, and the
+check rebuilds neither the system prompt nor the tool list.
+
 Besides a service that is not configured or not listening, a session asks the
 host when its readiness probe meets a loopback service that refuses its key,
 then reads `daemon.json` again and probes once more. Before this, a test run in

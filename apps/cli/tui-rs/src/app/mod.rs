@@ -569,6 +569,7 @@ pub struct UiState {
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
+    pub local_windows_clipboard: bool,
     pub selection: Option<terminal::SelectionState>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
@@ -699,6 +700,7 @@ impl UiState {
             theme: crate::view::theme::Theme::default(),
             mouse: false,
             right_click_pastes: false,
+            local_windows_clipboard: false,
             selection: None,
             copied: None,
             pending_mode: None,
@@ -1327,9 +1329,21 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     held
 }
 
+fn is_paste_shortcut(state: &UiState, key: &KeyEvent) -> bool {
+    state.local_windows_clipboard
+        && key.kind != KeyEventKind::Release
+        && key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && state.viewer.is_none()
+        && state.help_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.switcher.view == agents::AgentView::Closed
+}
+
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
+            let paste_shortcut = is_paste_shortcut(state, &key);
             let key = crate::composer::normalize_key(key);
             let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
@@ -1340,6 +1354,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else {
                 false
             };
+            if paste_shortcut {
+                let mut fx = settle_burst(state, now);
+                fx.push(Effect::PasteClipboard);
+                if cleared {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
+            }
             state.key_repeat = key.kind == KeyEventKind::Repeat;
             let mut fx = dispatch_key(state, key, now);
             state.key_repeat = false;
@@ -2586,10 +2608,10 @@ const HELD_COMMAND_SHOWN: usize = 60;
 
 fn command_label(text: &str) -> String {
     let line = commands::trim_line(text).lines().next().unwrap_or("");
-    if line.chars().count() <= HELD_COMMAND_SHOWN {
+    let head = crate::text::truncate_to_width(line, HELD_COMMAND_SHOWN);
+    if head.len() == line.len() {
         return line.to_string();
     }
-    let head: String = line.chars().take(HELD_COMMAND_SHOWN).collect();
     format!("{head}…")
 }
 
@@ -3406,8 +3428,8 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => {
-            if attach::refuses_commit(state) {
-                return vec![Effect::Redraw];
+            if !state.share.accepts_work() {
+                state.picker = None;
             }
             vec![Effect::SelectOffer(commit), Effect::Redraw]
         }
@@ -3593,22 +3615,32 @@ fn selected_agent(state: &UiState) -> Option<&AgentJob> {
 }
 
 fn view_agent(state: &mut UiState) -> Vec<Effect> {
+    if state.share.on && !state.share.accepts_work() {
+        return attach::refuse_action(state);
+    }
     let Some(id) = selected_agent(state).map(|a| a.id.clone()) else {
+        state.switcher.view = agents::AgentView::Viewing;
         return vec![Effect::Redraw];
     };
+    state.switcher.view = agents::AgentView::Viewing;
     state.switcher.commit_viewing(id.clone());
     vec![Effect::FetchAgentOutput(id), Effect::Redraw]
 }
 
-fn stop_agent(state: &UiState) -> Vec<Effect> {
+fn stop_agent(state: &mut UiState) -> Vec<Effect> {
     match selected_agent(state).filter(|a| a.running()) {
-        Some(a) => vec![
-            Effect::StopAgent {
-                id: a.id.clone(),
-                desc: a.desc.clone(),
-            },
-            Effect::Redraw,
-        ],
+        Some(a) => {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
+            vec![
+                Effect::StopAgent {
+                    id: a.id.clone(),
+                    desc: a.desc.clone(),
+                },
+                Effect::Redraw,
+            ]
+        }
         None => Vec::new(),
     }
 }
@@ -3639,7 +3671,6 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                         state.switcher.close();
                         vec![Effect::Redraw]
                     } else {
-                        state.switcher.view = AgentView::Viewing;
                         view_agent(state)
                     }
                 }
@@ -3989,6 +4020,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if state.ctrl_x {
         state.ctrl_x = false;
         if ctrl && key.code == KeyCode::Char('k') {
+            if state.share.on && !state.share.accepts_work() {
+                return attach::refuse_action(state);
+            }
             return vec![Effect::KillBackground];
         }
         return vec![Effect::Redraw];
@@ -4373,6 +4407,22 @@ impl UiState {
         self.composer.set_text(text);
         self.composer.set_shell_raw(false);
         self.normalize_shell();
+    }
+
+    pub fn set_draft_restored(&mut self, text: &str) {
+        self.shell_mode = false;
+        if let Some(body) = text.strip_prefix('!')
+            && self.dialog.is_none()
+        {
+            self.composer
+                .set_text_with_pastes(body, &self.session_pastes);
+            self.composer.set_shell_raw(true);
+            self.shell_mode = true;
+            return;
+        }
+        self.composer
+            .set_text_with_pastes(text, &self.session_pastes);
+        self.composer.set_shell_raw(false);
     }
 
     fn normalize_shell(&mut self) {

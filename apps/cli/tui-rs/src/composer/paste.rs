@@ -193,6 +193,29 @@ pub fn placeholder_id(text: &str) -> Option<usize> {
     leading_number(body).map(|(id, _)| id)
 }
 
+pub fn placeholder_ranges(text: &str, session: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(MARKER) {
+        let start = offset + rel;
+        let tail = &text[start..];
+        let body = &tail[MARKER.len()..];
+        let matched = leading_number(body)
+            .filter(|(id, _)| session.contains(id))
+            .and_then(|(_, rest)| leading_number(rest.strip_prefix(" +")?))
+            .and_then(|(_, rest)| rest.strip_prefix(" lines]"))
+            .map(|after| tail.len() - after.len());
+        if let Some(len) = matched {
+            let end = start + len;
+            ranges.push(start..end);
+            offset = end;
+        } else {
+            offset = start + MARKER.len();
+        }
+    }
+    ranges
+}
+
 fn leading_number(s: &str) -> Option<(usize, &str)> {
     let end = s.bytes().take_while(u8::is_ascii_digit).count();
     if end == 0 {

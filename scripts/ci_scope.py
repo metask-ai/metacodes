@@ -215,6 +215,7 @@ TEST_BINARIES = {
     "mock_mcp_abi_server": "tests/_harness/mock_mcp_abi_server.zig",
     "selfexe_probe": "tests/_harness/selfexe_probe.zig",
     "handover_probe": "tests/_harness/handover_probe.zig",
+    "threaded_io_sigio_probe": "tests/_harness/threaded_io_sigio_probe.zig",
     "update_unit_probe": "apps/cli/tests/_harness/update_unit_probe.zig",
     "session_peer": "apps/cli/tests/_harness/session_peer.zig",
     "tui_stub": "apps/cli/tests/_harness/tui_stub.zig",

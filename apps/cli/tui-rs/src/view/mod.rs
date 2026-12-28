@@ -9,6 +9,7 @@ pub mod model_picker;
 pub mod pane;
 pub mod panel;
 pub mod readonly;
+pub mod search_bar;
 pub mod sessions;
 pub mod skills;
 pub mod splash;
@@ -25,9 +26,7 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
-use std::ops::Range;
 
-use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,6 +37,8 @@ use crate::composer::complete;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
 use crate::term::newline::Reason;
+use crate::text::rows::cells;
+use crate::text::rows::wrap_words;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
 
@@ -66,73 +67,77 @@ pub struct Areas {
 }
 
 pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> {
-    if state.dialog.is_some() {
-        return Some(dialog::lines(state, width));
-    }
-    if let Some(help) = &state.help_dialog {
-        return Some(help::lines(
-            help,
-            state.newline.current(),
-            width,
-            state.height,
-        ));
-    }
-    if let Some(dialog) = &state.login_dialog {
-        return Some(login::lines(dialog, width));
-    }
-    if let Some(kept) = &state.metask_kept {
-        return Some(metask::kept_lines(kept, width));
-    }
-    if let Some(dialog) = &state.metask_dialog {
-        return Some(metask::lines_for(dialog, width, state.theme.unicode()));
-    }
-    if let Some(dialog) = &state.skills_dialog {
-        return Some(skills::lines(dialog, width, state.height));
-    }
-    if let Some(picker) = &state.resume_picker {
-        return Some(sessions::lines_for(
-            picker,
-            &state.share.list.seen,
-            &state.start,
-            width,
-            state.height,
-        ));
-    }
-    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
-        return Some(teamwork::dialog_lines(p, width));
-    }
-    if let Some(picker) = &state.picker {
-        return Some(model_picker::lines_for(
-            picker,
-            width,
-            state.is_generating(),
-            state.theme.unicode(),
-        ));
-    }
-    readonly::lines(state, width)
+    overlay_frame(state, width).map(|(lines, _)| lines)
 }
 
 pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
-    if state.dialog.is_some()
-        || state.help_dialog.is_some()
-        || state.login_dialog.is_some()
-        || state.metask_kept.is_some()
-    {
-        return None;
+    overlay_frame(state, width).and_then(|(_, cursor)| cursor)
+}
+
+type OverlayFrame = (Vec<Line<'static>>, Option<(u16, u16)>);
+
+fn overlay_frame(state: &UiState, width: u16) -> Option<OverlayFrame> {
+    if state.dialog.is_some() {
+        return Some(dialog::lines_and_cursor(state, width));
+    }
+    if let Some(help) = &state.help_dialog {
+        return Some((
+            help::lines(help, state.newline.current(), width, state.height),
+            None,
+        ));
+    }
+    if let Some(dialog) = &state.login_dialog {
+        return Some((login::lines(dialog, width), None));
+    }
+    if let Some(kept) = &state.metask_kept {
+        return Some((metask::kept_lines(kept, width), None));
     }
     if let Some(dialog) = &state.metask_dialog {
-        return metask::cursor_pos_for(dialog, width, state.theme.unicode());
+        let unicode = state.theme.unicode();
+        return Some((
+            metask::lines_for(dialog, width, unicode),
+            metask::cursor_pos_for(dialog, width, unicode),
+        ));
     }
-    if state.skills_dialog.is_some()
-        || state.resume_picker.is_some()
-        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
-    {
-        return None;
+    if let Some(dialog) = &state.skills_dialog {
+        let unicode = state.theme.unicode();
+        return Some((
+            skills::lines_for(dialog, width, state.height, unicode),
+            skills::cursor_pos_for(dialog, width, state.height, unicode),
+        ));
     }
-    state
-        .picker
-        .as_ref()
-        .and_then(|picker| model_picker::cursor_pos_for(picker, width, state.theme.unicode()))
+    if let Some(picker) = &state.resume_picker {
+        let unicode = state.theme.unicode();
+        return Some((
+            sessions::lines_for_mode(
+                picker,
+                &state.share.list.seen,
+                &state.start,
+                width,
+                state.height,
+                unicode,
+            ),
+            sessions::cursor_pos_for(
+                picker,
+                &state.share.list.seen,
+                &state.start,
+                width,
+                state.height,
+                unicode,
+            ),
+        ));
+    }
+    if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
+        return Some(teamwork::dialog_lines_and_cursor(p, width));
+    }
+    if let Some(picker) = &state.picker {
+        let unicode = state.theme.unicode();
+        return Some((
+            model_picker::lines_for(picker, width, state.is_generating(), unicode),
+            model_picker::cursor_pos_for(picker, width, unicode),
+        ));
+    }
+    readonly::lines(state, width).map(|lines| (lines, None))
 }
 
 pub fn layout(state: &UiState) -> Areas {
@@ -413,10 +418,10 @@ fn render_body(state: &UiState, frame: &mut Frame) {
         return;
     }
     render_transcript(state, areas.transcript.intersection(area), buf);
-    if let Some(lines) = overlay_lines(state, state.width) {
+    if let Some((lines, cursor)) = overlay_frame(state, state.width) {
         let dialog = areas.dialog.intersection(area);
         draw_lines(buf, dialog, &lines);
-        if let Some((cx, cy)) = overlay_cursor(state, state.width)
+        if let Some((cx, cy)) = cursor
             && cx < dialog.width
             && cy < dialog.height
         {
@@ -500,6 +505,11 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     if let Some(search) = &state.search {
         let text = truncate_to_width(&search.line(), status.width as usize).to_string();
         draw_lines(frame.buffer_mut(), status, &[Line::raw(text)]);
+        if status.height > 0 && status.width > 0 {
+            let prefix_w = "(reverse-search)`".width() + search.query.width();
+            let cx = prefix_w.min(status.width.saturating_sub(1) as usize) as u16;
+            frame.set_cursor_position(Position::new(status.x + cx, status.y));
+        }
         return;
     }
     let mut lines = vec![footer_line(state)];
@@ -918,12 +928,6 @@ pub fn thinking_rows(text: &str, width: usize) -> Vec<String> {
 
 const CUT_MARK: &str = "…";
 
-fn cells(text: &str) -> usize {
-    text.graphemes(true)
-        .map(|g| usize::from(g.cell_width()))
-        .sum()
-}
-
 fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<String> {
     let mark = cells(CUT_MARK);
     let first = width.saturating_sub(mark);
@@ -942,80 +946,6 @@ fn cut_rows(line: &str, mut start: usize, width: usize, room: usize) -> Vec<Stri
         }
         return out;
     }
-}
-
-struct Word {
-    span: Range<usize>,
-    width: usize,
-    gap: usize,
-}
-
-fn split_words(line: &str) -> Vec<Word> {
-    let mut words: Vec<Word> = Vec::new();
-    let mut open = false;
-    let mut gap = 0;
-    for (at, cluster) in line.grapheme_indices(true) {
-        let end = at + cluster.len();
-        let w = cells(cluster);
-        if cluster == " " {
-            open = false;
-            gap += w;
-            continue;
-        }
-        match words.last_mut() {
-            Some(word) if open && w < 2 => {
-                word.span.end = end;
-                word.width += w;
-            }
-            _ => {
-                words.push(Word {
-                    span: at..end,
-                    width: w,
-                    gap,
-                });
-                gap = 0;
-                open = w < 2;
-            }
-        }
-    }
-    words
-}
-
-fn wrap_words(line: &str, first: usize, rest: usize) -> Vec<Range<usize>> {
-    let mut rows: Vec<Range<usize>> = Vec::new();
-    let mut row: Option<(Range<usize>, usize)> = None;
-    for word in split_words(line) {
-        let limit = if rows.is_empty() { first } else { rest };
-        if let Some((span, used)) = row.as_mut()
-            && *used + word.gap + word.width <= limit
-        {
-            span.end = word.span.end;
-            *used += word.gap + word.width;
-            continue;
-        }
-        rows.extend(row.take().map(|(span, _)| span));
-        let limit = if rows.is_empty() { first } else { rest };
-        if word.width <= limit {
-            row = Some((word.span, word.width));
-            continue;
-        }
-        let mut start = word.span.start;
-        let mut used = 0;
-        for (at, cluster) in line[word.span.clone()].grapheme_indices(true) {
-            let at = word.span.start + at;
-            let w = cells(cluster);
-            let limit = if rows.is_empty() { first } else { rest };
-            if used > 0 && used + w > limit {
-                rows.push(start..at);
-                start = at;
-                used = 0;
-            }
-            used += w;
-        }
-        row = Some((start..word.span.end, used));
-    }
-    rows.extend(row.map(|(span, _)| span));
-    rows
 }
 
 fn mode_title(mode: &str) -> &str {

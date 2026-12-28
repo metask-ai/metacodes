@@ -2,7 +2,6 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use unicode_width::UnicodeWidthChar;
-use unicode_width::UnicodeWidthStr;
 
 use crate::kernel::UiRequest;
 use crate::kernel::UiResponse;
@@ -10,6 +9,7 @@ use crate::kernel::event::ASK_CHAT_SENTINEL;
 use crate::kernel::event::AskQuestion;
 use crate::kernel::event::PermissionChoice;
 use crate::kernel::event::PermissionRequest;
+use crate::text::rows::wrap_rows;
 
 pub const MAX_FOLDED_ARG_LINES: usize = 10;
 const WIDEST_CONTENT: usize = 64;
@@ -171,23 +171,71 @@ pub fn content_width(cols: u16) -> usize {
 
 pub fn answer_rows(label: &str, width: usize) -> Vec<String> {
     let room = width.saturating_sub(ANSWER_INDENT).max(1);
-    let mut rows: Vec<String> = vec![String::new()];
-    let mut used = 0;
-    for word in label.split(' ').filter(|w| !w.is_empty()) {
-        for (p, piece) in wrap_hard(word, room).into_iter().enumerate() {
-            let w = piece.width();
-            if used > 0 && (p > 0 || used + 1 + w > room) {
-                rows.push(String::new());
-                used = 0;
-            } else if used > 0 {
-                rows.last_mut().unwrap().push(' ');
-                used += 1;
-            }
-            rows.last_mut().unwrap().push_str(&piece);
-            used += w;
+    let words: Vec<&str> = label.split(' ').filter(|w| !w.is_empty()).collect();
+    wrap_rows(&words.join(" "), room)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteLocation {
+    pub text: String,
+    pub outside: bool,
+}
+
+fn write_location(request: &PermissionRequest, workspace: &str) -> Option<WriteLocation> {
+    let target = request.candidate.as_ref()?.target.as_deref()?;
+    let arguments: serde_json::Value = serde_json::from_str(&request.arguments_json).ok()?;
+    let named = arguments
+        .get("file_path")
+        .or_else(|| arguments.get("path"))?
+        .as_str()?;
+    let root = std::path::Path::new(workspace);
+    let named = std::path::Path::new(named);
+    let named = if named.is_relative() && !workspace.is_empty() {
+        root.join(named)
+    } else {
+        named.to_path_buf()
+    };
+    let target_key = path_key(std::path::Path::new(target));
+    if path_key(&named) == target_key {
+        return None;
+    }
+    let outside = !workspace.is_empty() && !target_key.starts_with(&path_key(root));
+    let mut shown = String::new();
+    for c in crate::transcript::tool_card::printable_text(target).chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
         }
     }
-    rows
+    Some(WriteLocation {
+        text: if outside {
+            crate::l10n::permission_actual_file_outside(&shown)
+        } else {
+            crate::l10n::permission_actual_file(&shown)
+        },
+        outside,
+    })
+}
+
+fn path_key(path: &std::path::Path) -> Vec<String> {
+    path.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| {
+            if let std::path::Component::Prefix(prefix) = c
+                && let std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) =
+                    prefix.kind()
+            {
+                return format!("{}:", char::from(drive).to_ascii_lowercase());
+            }
+            let part = c.as_os_str().to_string_lossy();
+            if cfg!(windows) {
+                part.to_lowercase()
+            } else {
+                part.into_owned()
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

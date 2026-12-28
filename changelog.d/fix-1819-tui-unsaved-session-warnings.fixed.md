@@ -1,0 +1,1 @@
+- Terminal interface now warns when `/compact` fails to save to the session, when exiting with a running background job after a failed save (`prepare_yield` adds optional `"turn_unsaved": true` for `background_job` refusals), or when exit settlement times out with an unsaved save pending.
