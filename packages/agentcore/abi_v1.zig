@@ -4896,10 +4896,10 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
-        const prev_image_cap = self.core_session.image_request_bytes_cap;
-        const image_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
-        self.core_session.setImageRequestBytesCap(image_cap);
-        defer self.core_session.setImageRequestBytesCap(prev_image_cap);
+        const prev_request_cap = self.core_session.provider_request_bytes_cap;
+        const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
+        self.core_session.setProviderRequestBytesCap(request_cap);
+        defer self.core_session.setProviderRequestBytesCap(prev_request_cap);
         // Host input submitted during the Run is budgeted by the same controller.
         self.core_session.setRunInputAdmission(SubmittedInputBudget.admission(&budget_controller));
         defer self.core_session.finishRunInputAdmission();
@@ -5094,10 +5094,10 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
-        const prev_image_cap = self.core_session.image_request_bytes_cap;
-        const image_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
-        self.core_session.setImageRequestBytesCap(image_cap);
-        defer self.core_session.setImageRequestBytesCap(prev_image_cap);
+        const prev_request_cap = self.core_session.provider_request_bytes_cap;
+        const request_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
+        self.core_session.setProviderRequestBytesCap(request_cap);
+        defer self.core_session.setProviderRequestBytesCap(prev_request_cap);
         // Host input submitted during the Run is budgeted by the same controller.
         self.core_session.setRunInputAdmission(SubmittedInputBudget.admission(&budget_controller));
         defer self.core_session.finishRunInputAdmission();

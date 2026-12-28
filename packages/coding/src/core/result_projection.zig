@@ -2782,7 +2782,7 @@ test "trimUndeliveredImageBytes keeps images that fit in order and replaces the 
     @memset(img1, 'A');
     const img2 = try allocator.alloc(u8, 1200);
     @memset(img2, 'B');
-    const img3 = try allocator.alloc(u8, 500);
+    const img3 = try allocator.alloc(u8, 600);
     @memset(img3, 'C');
     blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
     blocks[1] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/jpeg"), .data = img2 } };
@@ -2796,7 +2796,7 @@ test "trimUndeliveredImageBytes keeps images that fit in order and replaces the 
     try std.testing.expectEqual(@as(usize, 3), fallback.total_undelivered);
     try std.testing.expectEqual(@as(usize, 2), fallback.degraded);
     try std.testing.expectEqual(@as(usize, 0), fallback.compact_degraded);
-    try std.testing.expectEqual(@as(usize, 1700), fallback.bytes_before);
+    try std.testing.expectEqual(@as(usize, 1800), fallback.bytes_before);
     try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
     try std.testing.expectEqual(@as(usize, 2), fallback.first_ordinal);
     try std.testing.expectEqual(@as(usize, 1200), fallback.first_bytes);
@@ -2810,9 +2810,44 @@ test "trimUndeliveredImageBytes keeps images that fit in order and replaces the 
         out_blocks[1].text,
     );
     try std.testing.expectEqualStrings(
-        "[image 3 of 3 (image/webp, 500 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        "[image 3 of 3 (image/webp, 600 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
         out_blocks[2].text,
     );
+}
+
+test "trimUndeliveredImageBytes keeps a later image that exactly fills the remaining budget" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 3);
+    const img1 = try allocator.alloc(u8, 1000);
+    @memset(img1, 'A');
+    const img2 = try allocator.alloc(u8, 800);
+    @memset(img2, 'B');
+    const img3 = try allocator.alloc(u8, 500);
+    @memset(img3, 'C');
+    blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
+    blocks[1] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/jpeg"), .data = img2 } };
+    blocks[2] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/webp"), .data = img3 } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 1500,
+        .request_cap = 4096,
+    });
+    try std.testing.expectEqual(@as(usize, 3), fallback.total_undelivered);
+    try std.testing.expectEqual(@as(usize, 1), fallback.degraded);
+    try std.testing.expectEqual(@as(usize, 800), fallback.bytes_before);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+
+    const out_blocks = conv.messages.items[0].blocks;
+    try std.testing.expect(out_blocks[0] == .image);
+    try std.testing.expectEqualStrings(
+        "[image 2 of 3 (image/jpeg, 800 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        out_blocks[1].text,
+    );
+    try std.testing.expect(out_blocks[2] == .image);
 }
 
 test "trimUndeliveredImageBytes degrades the first new image when it alone exceeds the budget" {

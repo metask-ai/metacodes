@@ -356,6 +356,7 @@ metacodes-core.agent_loop.Options.read_state: ?*ReadState = null
 metacodes-core.agent_loop.Options.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_loop.Options.auto_compact_threshold: ?usize = null
 metacodes-core.agent_loop.Options.image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
+metacodes-core.agent_loop.Options.provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
 metacodes-core.agent_loop.Options.auto_compact_keep_recent: usize = 10
 metacodes-core.agent_loop.Options.jobs: ?*@import("job_registry.zig").JobRegistry = null
 metacodes-core.agent_loop.Options.job_notifications: ?*@import("job_registry.zig").JobRegistry = null
@@ -999,7 +1000,7 @@ metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink 
 metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
-metacodes-core.agent_session.AgentSession.image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
+metacodes-core.agent_session.AgentSession.provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
 metacodes-core.agent_session.AgentSession.run_input_admission: ?run_input.Admission = null
 metacodes-core.agent_session.AgentSession.mutex: sync.Mutex = .{}
@@ -1153,7 +1154,7 @@ metacodes-core.agent_session.AgentSession.permissionMatchContext: fn permissionM
 metacodes-core.agent_session.AgentSession.pushWorkingRoot: fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void
 metacodes-core.agent_session.AgentSession.popWorkingRoot: fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
-metacodes-core.agent_session.AgentSession.setImageRequestBytesCap: fn setImageRequestBytesCap(self: *AgentSession, cap: usize) void
+metacodes-core.agent_session.AgentSession.setProviderRequestBytesCap: fn setProviderRequestBytesCap(self: *AgentSession, cap: usize) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
 metacodes-core.agent_session.AgentSession.updateCredential: fn updateCredential(self: *AgentSession, candidate: []const u8) CredentialUpdateError!u64

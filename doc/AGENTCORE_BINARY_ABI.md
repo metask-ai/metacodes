@@ -1592,6 +1592,16 @@ of a tool batch. Three pressures start it:
 | Provider refusal | The provider rejects the request as exceeding its context window. A window that fills while the answer is streaming does not start one: that Run ends (see "Model failure detail") | `context_window_exceeded_recovery` |
 | Checkpoint capacity | The durable estimate reaches `soft_bytes` (what `RUN_RESULT_COMPACTION_RECOMMENDED` reports), or the next sampling request would not fit under `hard_bytes` (or `provider_request_cap_bytes`) beside the durable state | `durable_capacity_threshold`, `durable_capacity_recovery` |
 
+For inline images on budgeted Runs, AgentCore forwards
+`provider_request_cap_bytes` into the agent loop's separate
+`provider_request_bytes_cap` (leaving `image_request_bytes_cap` for image bytes
+only). Only when `provider_request_cap_bytes` is explicitly set below 16 MiB
+does the loop replace over-budget undelivered new images on a vision-capable
+model with descriptive text placeholders (emitting a `notification` event) and
+refuse the request if cleared stubs still exceed the cap. At the default 16 MiB
+cap or larger, undelivered new images are left untouched and sent as provided,
+matching delivered-image clearing behavior.
+
 `summary_fallback` and `tool_result_pressure` replace the cause when the
 summary request failed (the kernel's degraded replacement, which keeps the
 user's own requests) or oversized tool results had to be cut as well. A
