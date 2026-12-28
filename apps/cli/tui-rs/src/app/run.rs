@@ -2613,10 +2613,10 @@ mod ticker_tests {
             std::env::temp_dir().join(format!("metacodes-history-sync-{}", std::process::id()));
         let path = dir.join("history");
         let mut sync = super::HistorySync::new(0, &[]);
-        let mut attempts = 0usize;
+        let attempts = std::cell::Cell::new(0usize);
         let mut saved: Vec<String> = Vec::new();
         let mut record_call = |fail: bool, pending: &[String]| -> std::io::Result<()> {
-            attempts += 1;
+            attempts.set(attempts.get() + 1);
             if fail {
                 Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
             } else {
@@ -2631,7 +2631,7 @@ mod ticker_tests {
                 record_call(true, pending)
             });
         }
-        assert_eq!(attempts, 1);
+        assert_eq!(attempts.get(), 1);
         assert!(!sync.disabled);
         assert_eq!(sync.saved_gen, 0);
 
@@ -2639,13 +2639,13 @@ mod ticker_tests {
         super::persist_history_with(Some(&path), 2, &second, &mut sync, false, |_, pending| {
             record_call(true, pending)
         });
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts.get(), 2);
         assert_eq!(sync.saved_gen, 0);
 
         super::persist_history_with(Some(&path), 2, &second, &mut sync, true, |_, pending| {
             record_call(false, pending)
         });
-        assert_eq!(attempts, 3);
+        assert_eq!(attempts.get(), 3);
         assert_eq!(sync.saved_gen, 2);
         assert_eq!(saved, vec!["one".to_string(), "two".to_string()]);
     }
