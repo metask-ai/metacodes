@@ -903,13 +903,24 @@ const BedrockStream = struct {
                     break;
                 };
             } else if (objectField(delta, "reasoningContent")) |reasoning| {
+                const text_opt = stringField(reasoning, "text");
+                const signature_opt = stringField(reasoning, "signature");
+                const redacted_opt = stringField(reasoning, "redactedContent");
+                const has_text = if (text_opt) |t| t.len > 0 else false;
+                const has_signature = if (signature_opt) |s| s.len > 0 else false;
+                const has_redacted = redacted_opt != null;
+                if (self.reasoningIndex(index)) |existing_i| {
+                    if (reasoningNeedsSplit(&self.reasoning.items[existing_i], has_text, has_signature, has_redacted)) {
+                        try self.finishReasoning(existing_i);
+                    }
+                }
                 const block = try self.reasoningBlock(index);
-                if (stringField(reasoning, "text")) |text| {
+                if (text_opt) |text| {
                     try block.text.appendSlice(self.allocator, text);
                     if (text.len > 0) try self.pushCopy(.thinking, text);
                 }
-                if (stringField(reasoning, "signature")) |signature| try block.signature.appendSlice(self.allocator, signature);
-                if (stringField(reasoning, "redactedContent")) |redacted| {
+                if (signature_opt) |signature| try block.signature.appendSlice(self.allocator, signature);
+                if (redacted_opt) |redacted| {
                     // Copy first: a failed copy leaves the old bytes owned once.
                     const owned = try self.allocator.dupe(u8, redacted);
                     if (block.redacted) |old| self.allocator.free(old);
@@ -953,8 +964,13 @@ const BedrockStream = struct {
         }
     }
 
+    fn reasoningIndex(self: *const BedrockStream, index: u64) ?usize {
+        for (self.reasoning.items, 0..) |r, i| if (r.index == index) return i;
+        return null;
+    }
+
     fn reasoningBlock(self: *BedrockStream, index: u64) !*ReasoningBlock {
-        for (self.reasoning.items) |*r| if (r.index == index) return r;
+        if (self.reasoningIndex(index)) |i| return &self.reasoning.items[i];
         // Reasoning that starts after the answer did is not at the head of
         // the message: it, and everything after it, stays out of the replay.
         if (self.content_started and !self.reasoning_cut) {
@@ -1033,6 +1049,14 @@ const BedrockStream = struct {
         return failure;
     }
 };
+
+fn reasoningNeedsSplit(block: *const ReasoningBlock, has_text: bool, has_signature: bool, has_redacted: bool) bool {
+    const has_content = block.text.items.len > 0 or block.signature.items.len > 0 or block.redacted != null;
+    if (has_redacted and has_content) return true;
+    if (has_text and (block.signature.items.len > 0 or block.redacted != null)) return true;
+    if (has_signature and block.redacted != null) return true;
+    return false;
+}
 
 fn freeReasoningBlock(allocator: std.mem.Allocator, r: *ReasoningBlock) void {
     r.text.deinit(allocator);
@@ -1351,4 +1375,126 @@ test "BedrockClient: aborting during stalled DNS resolution returns Aborted prom
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+fn testStreamReasoningItems(allocator: std.mem.Allocator, events: []const [2][]const u8) ![][]u8 {
+    var stream: BedrockStream = .{
+        .allocator = allocator,
+        .request = undefined,
+        .response = undefined,
+        .id = log.genRequestId(),
+        .credential = null,
+    };
+    defer {
+        for (stream.queue.items) |ev| freeEvent(allocator, ev);
+        stream.queue.deinit(allocator);
+        for (stream.tools.items) |*t| {
+            allocator.free(t.id);
+            allocator.free(t.name);
+            t.input.deinit(allocator);
+        }
+        stream.tools.deinit(allocator);
+        for (stream.reasoning.items) |*r| freeReasoningBlock(allocator, r);
+        stream.reasoning.deinit(allocator);
+    }
+    for (events) |event| {
+        const frame = try event_stream.encodeEvent(allocator, event[0], event[1]);
+        defer allocator.free(frame);
+        try stream.handleFrame(frame);
+    }
+    var items: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (items.items) |item| allocator.free(item);
+        items.deinit(allocator);
+    }
+    for (stream.queue.items) |ev| {
+        if (ev == .reasoning_item) {
+            try items.append(allocator, try allocator.dupe(u8, ev.reasoning_item));
+        }
+    }
+    return items.toOwnedSlice(allocator);
+}
+
+fn freeTestReasoningItems(allocator: std.mem.Allocator, items: [][]u8) void {
+    for (items) |item| allocator.free(item);
+    allocator.free(items);
+}
+
+test "BedrockStream: consecutive signed reasoning blocks on the same index stay separate" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expect(std.mem.startsWith(u8, items[0], REASONING_ITEM_PREFIX));
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expect(std.mem.startsWith(u8, items[1], REASONING_ITEM_PREFIX));
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: signed reasoning blocks separated by contentBlockStop stay separate" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: signed reasoning blocks on distinct indexes stay separate" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":1}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: redacted reasoning after a signed block on the same index keeps both" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"redactedContent\":\"RED-1\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"redactedContent\":\"RED-1\"}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "BedrockStream: multi-chunk signature stays on the first block before the next block starts" {
+    const a = testing.allocator;
+    const items = try testStreamReasoningItems(a, &.{
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"first\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"1\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"second\"}}}" },
+        .{ "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"signature\":\"SIG-2\"}}}" },
+        .{ "contentBlockStop", "{\"contentBlockIndex\":0}" },
+    });
+    defer freeTestReasoningItems(a, items);
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
+    try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
 }
