@@ -546,7 +546,7 @@ fn narrow_wrap_keeps_full_login_and_metask_sentences_at_20_and_40_cols() {
                     None,
                 );
                 oauth.stage = LoginStage::Failed;
-                oauth.pasting = true;
+                oauth.pasting = false;
                 oauth.failure = long_reason.into();
                 let rendered = view::login::lines(&oauth, cols);
                 let expected = l10n::login_failed(&"OpenRouter", &long_reason);
