@@ -1055,27 +1055,6 @@ timeout means the pool stopped taking jobs, and the next plan goes `hosted`.
 Windows' hosted runners do not queue, so its gates never queue behind its
 pool.
 
-**Windows unit and integration shell anchor.** Before these two test legs,
-one Git Bash process starts alone and reports readiness within 30 seconds;
-the step checks it is still alive one second later. It then waits on one long
-sleep without repeatedly starting MSYS processes. Its standard output and
-standard error go to separate job temporary files, leaving no inherited step
-output pipe open.
-The shell selection follows the product's `METACODES_GIT_BASH_PATH`, standard
-Git installs, and Git beside `git.exe`; the long-lived executable is the
-selected install's `usr/bin/bash.exe`, rather than the `bin/bash.exe` launcher.
-The job's PowerShell and test steps use the same runner login and integrity
-level, so this process holds the same per-user MSYS shared region as the test
-shells. This avoids the concurrent cold initialization reported in
-[Git for Windows #6368](https://github.com/git-for-windows/git/issues/6368)
-while the runtime fix in
-[MSYS2 #333](https://github.com/msys2/msys2-runtime/pull/333) is pending.
-If startup fails, the step warns and tests run normally. An `always()` step
-after the suites reports whether the anchor survived, then stops its process
-tree. GitHub runner process cleanup uses `RUNNER_TRACKING_ID` at job completion,
-not between steps, so the anchor can span the test steps without surviving the
-job.
-
 **Falling back after dispatch.** Two runs can see the same free slot, and a
 pool can fail after a run chose it. `gates-macos-watch` and
 `windows-gates-watch` (`… watch`) follow their run's pool job: a VM that
