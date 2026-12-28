@@ -170,7 +170,11 @@ fn core_events_decode_from_tagged_json() {
     );
     assert_eq!(
         CoreEvent::decode(r#"{"request_overrides_unsent":{"fields":["response_format"],"protocol":"anthropic_messages","message":"Not sent on Anthropic Messages: response_format."}}"#).unwrap(),
-        CoreEvent::Other("request_overrides_unsent".into())
+        CoreEvent::RequestOverridesUnsent(metacodes_tui::kernel::event::RequestOverridesUnsent {
+            fields: vec!["response_format".into()],
+            protocol: "anthropic_messages".into(),
+            message: "Not sent on Anthropic Messages: response_format.".into(),
+        })
     );
     assert!(CoreEvent::decode(r#"{"a":1,"b":2}"#).is_err());
     assert!(CoreEvent::decode("[]").is_err());

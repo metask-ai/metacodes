@@ -207,6 +207,9 @@ pub fn run(
     }
     const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
     defer if (task_hint_env) |hint| allocator.free(hint);
+    const cost_budget_env = try platform_paths.envUtf8(allocator, "METACODES_COST_BUDGET");
+    defer if (cost_budget_env) |raw| allocator.free(raw);
+    const cost_budget_usd = if (cost_budget_env) |raw| parseCostBudgetUsd(raw) else null;
 
     // A headless caller owns stdin and cannot answer an interactive permission
     // prompt.  This must be set on the session PermissionContext itself (rather
@@ -249,15 +252,15 @@ pub fn run(
 
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
     var wb_be = wb.backend();
+    var notice_be = NotificationStderrBackend{ .inner = &wb_be };
+    var notice_ui = notice_be.backend();
     // --stream-json:实时 NDJSON 事件流(运行中止损/定位)。tee 挂在 usage 记账
     // 的 null writer 之上;下游 eval tee 组合拿到的 `be` 已含流式腿,零感知。
     // c_allocator:emit 可能来自工具线程,App arena 非线程安全(WebUI 同则)。
     var sjb = stream_json_mod.StreamJsonBackend.init(std.heap.c_allocator, stdoutStreamSink());
     var sjb_be = sjb.backend();
-    const stderr_notice_be = stderr_notification_backend;
-    var notice_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &stderr_notice_be };
-    var stream_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &sjb_be };
-    var be = if (app.config.stream_json) stream_tee.backend() else notice_tee.backend();
+    var stream_tee = tee_backend_mod.TeeBackend{ .primary = &notice_ui, .secondary = &sjb_be };
+    var be = if (app.config.stream_json) stream_tee.backend() else notice_ui;
     const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
         openRunControl(app, allocator, dir) orelse return 1
     else if (rulesNeedMissingSessionDir(app, allocator))
@@ -399,6 +402,7 @@ pub fn run(
     );
     if (run_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     run_options.obligations = obligation_runtime;
+    run_options.cost_budget_usd = cost_budget_usd;
     run_options.model_error_out = model_error_out;
     // Lesson headers name the run by its journal id (stable for the Run).
     run_options.learning_turn = learning_turn_mod.labelled(run_options.learning_turn, run_control);
@@ -415,6 +419,7 @@ pub fn run(
     if (run_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
+    printUnsentOverridesNotice(app);
     const result = agent_loop.run(
         &app.conversation,
         app.provider(),
@@ -627,25 +632,6 @@ var retry_line_ctx: u8 = 0;
 
 const stderr_retry_observer: agent_loop.RetryObserver = .{ .ctx = @ptrCast(&retry_line_ctx), .notifyFn = &printRetryLine };
 
-var notification_line_ctx: u8 = 0;
-
-const stderr_notification_backend: ui_backend_mod.UiBackend = .{
-    .ctx = @ptrCast(&notification_line_ctx),
-    .emit = &printNotificationEvent,
-    .poll = &nullNotificationPoll,
-};
-
-fn printNotificationEvent(_: *anyopaque, _: ui_backend_mod.SessionId, ev: ui_backend_mod.CoreEvent) void {
-    switch (ev) {
-        .notification => |n| std.debug.print("{s}\n", .{n.message}),
-        else => {},
-    }
-}
-
-fn nullNotificationPoll(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
-    return null;
-}
-
 fn printRetryLine(_: *anyopaque, retry: agent_loop.RetryObserver.Retry) void {
     var buf: [256]u8 = undefined;
     std.debug.print("{s}\n", .{retryLine(&buf, retry)});
@@ -757,6 +743,7 @@ pub fn buildOptions(
         .synthetic_user_input = scoped_recall,
         .dyn_registry = &app.dyn_registry,
         .hide_deferred_tools = true,
+        .host_notifications = true,
         .host_services = app.hostServices(),
         .project_dir = app.project_dir_or_empty(),
         .sandbox = app.sandboxPtr(),
@@ -857,7 +844,9 @@ pub fn resumeSuspended(
     };
 
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
-    const be = wb.backend();
+    var wb_be = wb.backend();
+    var notice_be = NotificationStderrBackend{ .inner = &wb_be };
+    const be = notice_be.backend();
     var run_control = openRunControl(app, allocator, dir) orelse return 1;
     defer run_control.deinit();
     run_control.requireDetachedIdle(
@@ -901,12 +890,16 @@ pub fn resumeSuspended(
     resume_options.output_ledger = &output_ledger;
     const task_hint_env = try platform_paths.envUtf8(allocator, learning_turn_mod.TASK_HINT_ENV);
     defer if (task_hint_env) |hint| allocator.free(hint);
+    const cost_budget_env = try platform_paths.envUtf8(allocator, "METACODES_COST_BUDGET");
+    defer if (cost_budget_env) |raw| allocator.free(raw);
+    resume_options.cost_budget_usd = if (cost_budget_env) |raw| parseCostBudgetUsd(raw) else null;
     if (resume_options.learning_turn) |*learning| learning.task_hint = task_hint_env orelse "";
     var integrity_report = test_integrity_mod.Report.init(allocator);
     defer integrity_report.deinit();
     if (resume_options.test_integrity) |*integrity| integrity.report = &integrity_report;
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
+    printUnsentOverridesNotice(app);
     const result = agent_loop.resumeRun(
         &app.conversation,
         app.provider(),
@@ -1148,6 +1141,204 @@ fn enterNonInteractivePermissionBoundary(ctx: *permission_mod.PermissionContext)
     const previous = ctx.no_interactive_prompt;
     ctx.no_interactive_prompt = true;
     return previous;
+}
+
+const OverrideFields = @import("metacodes-internal").api.request_overrides.OverrideFields;
+
+pub fn parseCostBudgetUsd(raw: []const u8) ?f64 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const value = std.fmt.parseFloat(f64, trimmed) catch return null;
+    if (!std.math.isFinite(value) or value <= 0) return null;
+    return value;
+}
+
+fn unsentWireLabel(app: *const app_mod.App) []const u8 {
+    return switch (app.config.provider_kind) {
+        .anthropic => "Anthropic Messages",
+        .openai => switch (app.config.openai_protocol) {
+            .chat_completions => "OpenAI Chat Completions",
+            .responses => "OpenAI Responses",
+        },
+        .gemini => "Gemini",
+        .bedrock => "Bedrock Converse",
+    };
+}
+
+pub fn formatUnsentOverridesNotice(buf: []u8, label: []const u8, unsent: OverrideFields) ?[]const u8 {
+    if (unsent.isEmpty()) return null;
+    var pos: usize = 0;
+    const Append = struct {
+        fn slice(out: []u8, cursor: *usize, text: []const u8) bool {
+            if (cursor.* + text.len > out.len) return false;
+            @memcpy(out[cursor.* .. cursor.* + text.len], text);
+            cursor.* += text.len;
+            return true;
+        }
+    };
+    if (!Append.slice(buf, &pos, "warning: Not sent on ")) return null;
+    if (!Append.slice(buf, &pos, label)) return null;
+    if (!Append.slice(buf, &pos, ": ")) return null;
+    var wrote_any = false;
+    inline for (comptime std.meta.tags(OverrideFields.Field)) |field| {
+        if (unsent.has(field)) {
+            if (wrote_any) {
+                if (!Append.slice(buf, &pos, ", ")) return null;
+            }
+            if (!Append.slice(buf, &pos, @tagName(field))) return null;
+            wrote_any = true;
+        }
+    }
+    if (!Append.slice(buf, &pos, ".")) return null;
+    return buf[0..pos];
+}
+
+fn unsentOverridesForHeadlessNotice(
+    provider_kind: @import("metacodes-internal").types.ProviderKind,
+    response_format: ?[]const u8,
+    unsent: OverrideFields,
+) OverrideFields {
+    var filtered = unsent;
+    if (response_format != null and (provider_kind == .anthropic or provider_kind == .bedrock)) {
+        filtered.response_format = false;
+    }
+    return filtered;
+}
+
+fn notificationPrefix(message: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, message, "warning: ")) "" else "warning: ";
+}
+
+const NotificationStderrBackend = struct {
+    inner: *const ui_backend_mod.UiBackend,
+    emit_line: ?*const fn (ctx: *anyopaque, prefix: []const u8, message: []const u8) void = null,
+    emit_line_ctx: ?*anyopaque = null,
+
+    fn backend(self: *const NotificationStderrBackend) ui_backend_mod.UiBackend {
+        return .{ .ctx = @ptrCast(@constCast(self)), .emit = &emitFn, .poll = &pollFn };
+    }
+
+    fn pollFn(raw: *anyopaque, sess: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+        const self: *const NotificationStderrBackend = @ptrCast(@alignCast(raw));
+        return self.inner.pollEvent(sess);
+    }
+
+    fn emitFn(raw: *anyopaque, sess: ui_backend_mod.SessionId, ev: ui_backend_mod.CoreEvent) void {
+        const self: *const NotificationStderrBackend = @ptrCast(@alignCast(raw));
+        if (ev == .notification) {
+            const prefix = notificationPrefix(ev.notification.message);
+            if (self.emit_line) |sink| {
+                sink(self.emit_line_ctx.?, prefix, ev.notification.message);
+            } else {
+                std.debug.print("{s}{s}\n", .{ prefix, ev.notification.message });
+            }
+        }
+        self.inner.emitEvent(sess, ev);
+    }
+};
+
+test "NotificationStderrBackend emits unsent-override and image-limit notifications once without double warning prefix" {
+    const a = std.testing.allocator;
+    const Capture = struct {
+        lines: std.ArrayList([]u8) = .empty,
+        forwarded: usize = 0,
+        allocator: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.lines.items) |line| self.allocator.free(line);
+            self.lines.deinit(self.allocator);
+        }
+
+        fn recordLine(raw: *anyopaque, prefix: []const u8, message: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const line = std.fmt.allocPrint(self.allocator, "{s}{s}\n", .{ prefix, message }) catch return;
+            self.lines.append(self.allocator, line) catch self.allocator.free(line);
+        }
+
+        fn innerEmit(raw: *anyopaque, _: ui_backend_mod.SessionId, _: ui_backend_mod.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.forwarded += 1;
+        }
+
+        fn innerPoll(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+            return null;
+        }
+    };
+
+    var cap = Capture{ .allocator = a };
+    defer cap.deinit();
+    const inner_be = ui_backend_mod.UiBackend{
+        .ctx = @ptrCast(&cap),
+        .emit = &Capture.innerEmit,
+        .poll = &Capture.innerPoll,
+    };
+    const notice_be = NotificationStderrBackend{
+        .inner = &inner_be,
+        .emit_line = &Capture.recordLine,
+        .emit_line_ctx = @ptrCast(&cap),
+    };
+    const be = notice_be.backend();
+
+    be.emitEvent(.single, .{ .notification = .{ .message = "subagent request overrides not sent on this provider/model: temperature" } });
+    be.emitEvent(.single, .{ .notification = .{ .message = "image limit: omitted image 1 of 1 (image/png, 4500000 bytes); exceeded remaining image budget of 4063232 bytes (request cap 4194304 bytes)" } });
+    be.emitEvent(.single, .{ .notification = .{ .message = "warning: already prefixed" } });
+
+    try std.testing.expectEqual(@as(usize, 3), cap.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 3), cap.forwarded);
+    try std.testing.expectEqualStrings("warning: subagent request overrides not sent on this provider/model: temperature\n", cap.lines.items[0]);
+    try std.testing.expectEqualStrings("warning: image limit: omitted image 1 of 1 (image/png, 4500000 bytes); exceeded remaining image budget of 4063232 bytes (request cap 4194304 bytes)\n", cap.lines.items[1]);
+    try std.testing.expectEqualStrings("warning: already prefixed\n", cap.lines.items[2]);
+}
+
+fn printUnsentOverridesNotice(app: *app_mod.App) void {
+    const unsent = unsentOverridesForHeadlessNotice(
+        app.config.provider_kind,
+        app.config.response_format,
+        app.provider().unsentOverrides(app.requestOverrides()),
+    );
+    var buf: [256]u8 = undefined;
+    if (formatUnsentOverridesNotice(&buf, unsentWireLabel(app), unsent)) |notice| {
+        std.debug.print("{s}\n", .{notice});
+    }
+}
+
+test "unsentOverridesForHeadlessNotice deduplicates response_format already warned at startup" {
+    const both: OverrideFields = .{ .temperature = true, .response_format = true };
+    const anthropic = unsentOverridesForHeadlessNotice(.anthropic, "json_object", both);
+    try std.testing.expect(anthropic.temperature);
+    try std.testing.expect(!anthropic.response_format);
+    const bedrock = unsentOverridesForHeadlessNotice(.bedrock, "json_schema", both);
+    try std.testing.expect(bedrock.temperature);
+    try std.testing.expect(!bedrock.response_format);
+    const openai = unsentOverridesForHeadlessNotice(.openai, "json_object", both);
+    try std.testing.expect(openai.temperature);
+    try std.testing.expect(openai.response_format);
+    const no_flag = unsentOverridesForHeadlessNotice(.anthropic, null, both);
+    try std.testing.expect(no_flag.response_format);
+}
+
+test "parseCostBudgetUsd accepts positive finite numbers and rejects invalid values" {
+    try std.testing.expectEqual(@as(?f64, 0.5), parseCostBudgetUsd("0.5"));
+    try std.testing.expectEqual(@as(?f64, 1.25), parseCostBudgetUsd(" 1.25\n"));
+    try std.testing.expect(parseCostBudgetUsd("") == null);
+    try std.testing.expect(parseCostBudgetUsd("0") == null);
+    try std.testing.expect(parseCostBudgetUsd("-2") == null);
+    try std.testing.expect(parseCostBudgetUsd("nan") == null);
+    try std.testing.expect(parseCostBudgetUsd("inf") == null);
+    try std.testing.expect(parseCostBudgetUsd("abc") == null);
+}
+
+test "formatUnsentOverridesNotice formats unsent fields in order and skips empty sets" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expect(formatUnsentOverridesNotice(&buf, "Anthropic Messages", .{}) == null);
+    try std.testing.expectEqualStrings(
+        "warning: Not sent on Anthropic Messages: temperature, top_p.",
+        formatUnsentOverridesNotice(&buf, "Anthropic Messages", .{ .top_p = true, .temperature = true }).?,
+    );
+    try std.testing.expectEqualStrings(
+        "warning: Not sent on Bedrock Converse: temperature, response_format.",
+        formatUnsentOverridesNotice(&buf, "Bedrock Converse", .{ .temperature = true, .response_format = true }).?,
+    );
 }
 
 fn restoreInteractivePermissionBoundary(ctx: *permission_mod.PermissionContext, previous: bool) void {

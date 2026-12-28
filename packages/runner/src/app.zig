@@ -5399,6 +5399,10 @@ pub const App = struct {
         return SessionFiles.hasTranscript(dir);
     }
 
+    pub fn requestOverrides(app: *const App) request_overrides.RequestOverrides {
+        return buildOverridesFromConfig(app.config);
+    }
+
     /// Stop the work this session runs beside its driver and wait for each
     /// piece to end: background agent jobs (nested ones included), swarm
     /// teammates (in-process and process ones; the team is detached as
