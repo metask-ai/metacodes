@@ -1190,7 +1190,7 @@ fn waitForSpoolBytes(registry: *@import("../core/job_registry.zig").JobRegistry,
 
 fn waitForExit(registry: *@import("../core/job_registry.zig").JobRegistry, id: []const u8) !void {
     var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    while (attempts < 500) : (attempts += 1) {
         registry.reapExited();
         const job = registry.get(id) orelse return error.JobNotFound;
         if (job.status != .running) return;

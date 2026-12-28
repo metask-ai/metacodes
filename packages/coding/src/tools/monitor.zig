@@ -494,7 +494,5 @@ test "Monitor with monitor_events: a timed monitor whose timer cannot start is n
 }
 
 fn testSleepMs(ms: u64) void {
-    var ts = std.c.timespec{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
-    var rem: std.c.timespec = undefined;
-    _ = std.c.nanosleep(&ts, &rem);
+    std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
