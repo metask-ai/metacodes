@@ -52,8 +52,9 @@ impl HelpDialog {
         }
         let footer_rows = if term_cols <= 24 { 4 } else { 2 };
         let limit = term_rows.saturating_sub(1).max(1);
-        let body = limit.saturating_sub(footer_rows);
-        (body / 2).max(1)
+        let room = limit.saturating_sub(footer_rows);
+        let body_room = if room >= 5 { room - 3 } else { room };
+        (body_room / 2).max(1)
     }
 
     pub fn count(&self) -> usize {
