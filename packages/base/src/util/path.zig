@@ -105,14 +105,18 @@ pub fn normalize(allocator: std.mem.Allocator, path: []const u8, opts: Normalize
 /// 词法折叠:split on sep → 丢空段和 "." → ".." 弹栈(保留越根的 ..)→ 重组。
 /// 保留绝对性(首字符是 sep)。不碰文件系统(不解析 symlink,路径不存在也能折叠)。
 fn foldLexical(allocator: std.mem.Allocator, path: []const u8) PathError![]u8 {
-    const win = @import("builtin").os.tag == .windows;
-    // Windows 段分隔符认 '/' 与 '\\'(模型多传 '/');可选驱动器前缀 "X:"。输出统一用 '/'
-    // (Windows 也接受,且避免下游 JSON 转义)。POSIX:win=false → 只认 '/',行为与旧版一致。
-    var body = path;
+    return foldLexicalForPlatform(allocator, path, @import("builtin").os.tag == .windows);
+}
+
+fn foldLexicalForPlatform(allocator: std.mem.Allocator, path: []const u8, win: bool) PathError![]u8 {
+    var body = switch (toolPathForm(path, win)) {
+        .verbatim_drive => |rest| rest,
+        .plain, .network_or_device => path,
+    };
     var drive: []const u8 = "";
-    if (win and path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':') {
-        drive = path[0..2];
-        body = path[2..];
+    if (win and body.len >= 2 and std.ascii.isAlphabetic(body[0]) and body[1] == ':') {
+        drive = body[0..2];
+        body = body[2..];
     }
     const is_abs = body.len > 0 and isSepChar(body[0], win);
     const rooted = is_abs or drive.len > 0;
@@ -402,4 +406,24 @@ test "normalizeChecked: 归一化在前,traversal 在后" {
     const home_ok = try normalizeChecked(testing.allocator, "~/foo", .{ .home = "/Users/x" });
     defer testing.allocator.free(home_ok);
     try testing.expectEqualStrings("/Users/x/foo", home_ok);
+}
+
+test "foldLexicalForPlatform: Windows verbatim drive path unwraps while volume, device, and UNC stay un-unwrapped" {
+    const got = try foldLexicalForPlatform(testing.allocator, "\\\\?\\C:\\Users\\runneradmin\\AppData\\Local\\Temp\\.tmp1Gjtw1\\extra\\first.txt", true);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("C:/Users/runneradmin/AppData/Local/Temp/.tmp1Gjtw1/extra/first.txt", got);
+
+    const folded = try foldLexicalForPlatform(testing.allocator, "//?/d:/work/./a/../b.txt", true);
+    defer testing.allocator.free(folded);
+    try testing.expectEqualStrings("d:/work/b.txt", folded);
+
+    for ([_][]const u8{
+        "\\\\?\\Volume{0a1b2c3d}\\work\\extra\\first.txt",
+        "\\\\.\\PhysicalDrive0",
+        "\\\\?\\UNC\\srv\\share\\..\\other",
+    }) |unsafe| {
+        const out = try foldLexicalForPlatform(testing.allocator, unsafe, true);
+        defer testing.allocator.free(out);
+        try testing.expect(std.mem.startsWith(u8, out, "/?/") or std.mem.startsWith(u8, out, "/./"));
+    }
 }
