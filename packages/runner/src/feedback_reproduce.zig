@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const transcript = @import("metacodes-internal").core.transcript;
 const session_query = @import("metacodes-internal").core.session_query;
 const session_bundle = @import("metacodes-internal").core.session_bundle;
@@ -342,7 +343,7 @@ fn summary(arena: std.mem.Allocator, report: ?[]const u8, report_id: []const u8)
         try w.writeAll("  (no report.json in the bundle)\n");
         return out.written();
     };
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch {
+    const value = json_depth.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch {
         try w.writeAll("  (report.json is not readable)\n");
         return out.written();
     };
@@ -380,7 +381,7 @@ fn line(arena: std.mem.Allocator, w: *std.Io.Writer, name: []const u8, value: ?s
 fn writeScalar(arena: std.mem.Allocator, w: *std.Io.Writer, value: std.json.Value) !void {
     switch (value) {
         .string => |text| try w.writeAll(try session_query.sanitizeTerminalDisplay(arena, text)),
-        else => try std.json.Stringify.value(value, .{}, w),
+        else => try json_depth.write(value, .{}, w),
     }
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const platform = @import("platform");
 const state_root = @import("metacodes-base").util.state_root;
@@ -164,7 +165,7 @@ pub fn sessionsRootRefusal(err: state_root.Error) []const u8 {
 
 pub fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
     if (bytes.len == 0) return .{};
-    return std.json.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {
+    return json_depth.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(failure),
         else => refuse(failure, wire.STATUS_INVALID_ARGUMENT, "request_json is not a valid request object for this call"),
     };

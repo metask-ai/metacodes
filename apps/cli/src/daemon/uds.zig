@@ -37,6 +37,7 @@
 //! back.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const net = @import("platform").net;
 const log = @import("metacodes-base").util.log;
 const time = @import("metacodes-base").util.time;
@@ -177,7 +178,7 @@ pub const UdsServer = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const v = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch {
+        const v = parseRequest(a, line) orelse {
             _ = self.writeLine(conn, "{\"ok\":false,\"error\":\"bad json\"}");
             return false;
         };
@@ -364,7 +365,19 @@ fn getUint(v: std.json.Value, key: []const u8) ?usize {
 // Tests —— NDJSON dispatch 纯逻辑(getStr/getUint 解析)+ 真 UDS 往返在 e2e(daemon_serve_multi_e2e)。
 // 注册在 main.zig 测试聚合器,否则 lazy analysis 整个跳过。
 // ============================================================================
+fn parseRequest(arena: std.mem.Allocator, line: []const u8) ?std.json.Value {
+    return json_depth.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch null;
+}
+
 const testing = std.testing;
+
+test "a request line nested 300 levels deep is bad json" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expect(parseRequest(a, try json_depth.nested(a, "{\"op\":\"attach\",\"x\":", 300, "}")) == null);
+    try testing.expectEqualStrings("attach", getStr(parseRequest(a, "{\"op\":\"attach\"}").?, "op").?);
+}
 
 test "getStr/getUint 解析 NDJSON 字段" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

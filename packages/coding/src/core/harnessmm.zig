@@ -2,6 +2,7 @@
 //! This controller only supplies literal ToolUse values to AgentLoop's existing
 //! dispatcher. It neither executes tools nor replaces any native admission.
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const msg = @import("metacodes-kernel").message;
 const json = @import("metacodes-ai").json;
@@ -107,7 +108,7 @@ pub const Journal = struct {
     }
 
     pub fn append(self: Journal, gpa: std.mem.Allocator, certificate: *const Certificate) !void {
-        const bytes = try std.json.Stringify.valueAlloc(gpa, certificate.value, .{});
+        const bytes = try json_depth.writeAlloc(gpa, certificate.value, .{});
         defer gpa.free(bytes);
         if (!pfs.writeAll(self.fd, bytes) or !pfs.writeAll(self.fd, "\n")) return error.HarnessMMJournalWriteFailed;
         try pfs.fsyncChecked(self.fd);
@@ -382,7 +383,7 @@ fn literalArguments(a: std.mem.Allocator, value: std.json.Value) ![]const u8 {
     if (value.object.get("run_in_background")) |background| {
         if (background != .bool or background.bool) return error.UnsupportedEDGBackground;
     }
-    const encoded = try std.json.Stringify.valueAlloc(a, value, .{});
+    const encoded = try json_depth.writeAlloc(a, value, .{});
     if (encoded.len > MAX_ARGUMENT_BYTES) return error.InvalidEDGArguments;
     return try args.canonicalizeArgs(a, encoded);
 }

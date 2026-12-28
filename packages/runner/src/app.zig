@@ -6,6 +6,7 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const session_auth = @import("metacodes-base").app.session_auth;
 const session_host = @import("metacodes-base").app.session_host;
 const reports = @import("metacodes-base").app.config_reports;
@@ -5680,7 +5681,7 @@ pub const App = struct {
         var arena = std.heap.ArenaAllocator.init(app.allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return;
+        const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return;
         if (root != .object) return;
         const section = root.object.get("provider_catalogs") orelse return;
         if (section != .object) return;
@@ -6715,7 +6716,7 @@ pub const App = struct {
             try all.appendSlice(app.allocator, buf[0..@intCast(n)]);
         }
 
-        var parsed = try std.json.parseFromSlice(std.json.Value, app.allocator, all.items, .{});
+        var parsed = try json_depth.parseFromSlice(std.json.Value, app.allocator, all.items, .{});
         defer parsed.deinit();
         const root = parsed.value;
         if (root != .object) return;
