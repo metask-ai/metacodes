@@ -74,7 +74,18 @@ fn history_is_written_to_the_state_root_on_exit_and_read_back_on_start() {
     quit(&mut s);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "\"plain old entry\"\n\"two\\nlines\"\n"
+        "plain old entry\n\"two\\nlines\"\n"
+    );
+
+    let mut s = start_with_state(tempfile::tempdir().unwrap(), state.path());
+    s.send(b"third line");
+    s.settle(Duration::from_millis(150));
+    s.send(ENTER);
+    s.wait_for("echo", |s| s.lines().iter().any(|l| l == "❯ third line"));
+    quit(&mut s);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "\"plain old entry\"\n\"two\\nlines\"\n\"third line\"\n"
     );
 }
 
