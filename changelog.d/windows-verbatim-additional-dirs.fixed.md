@@ -1,1 +1,1 @@
-- Normalize Windows verbatim drive and UNC paths when matching targets against working and additional directories.
+- Match write targets spelled as Windows verbatim drive paths (`\?\C:\...`) against the working and added directories, so writing inside an added directory no longer asks for permission.
