@@ -1041,9 +1041,10 @@ at most two pool jobs; a third would start no sooner than on the hosted
 runners, hence the cap. Each round of runs queued ahead (one run per slot)
 adds its whole `timeout_minutes` to the pickup timeout, and a partial round
 counts as a whole one: with two slots, jobs 20 and 10 minutes in and one run
-queued, the queued run takes the slot freed at minute 40 and the other frees
-at minute 50, past 5 + 40. macOS waits at most 5 + 60 + 60 minutes either way,
-and the watch's own `timeout-minutes` covers that plus the pool job's limit.
+queued, the queued run takes the slot freed at minute 70 and the other frees
+at minute 80, past 5 + 70. macOS waits at most 5 + 90 + 90 minutes either way,
+and the watch's 300-minute limit covers that plus the pool job's 90-minute
+limit with 25 minutes to spare.
 A run that has waited longer than a running job's limit plus the pickup
 timeout means the pool stopped taking jobs, and the next plan goes `hosted`.
 Windows' hosted runners do not queue, so its gates never queue behind its

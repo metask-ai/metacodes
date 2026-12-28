@@ -1145,7 +1145,7 @@ jobs:
     name: macOS pool watch
     needs: [runner-plan]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode == 'self-hosted' || needs.runner-plan.outputs.macos_mode == 'both') }}
-    timeout-minutes: 200
+    timeout-minutes: 300
     runs-on: ubuntu-latest
     outputs:
       fallback: ${{ steps.watch.outputs.fallback }}
