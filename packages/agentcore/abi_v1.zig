@@ -4896,6 +4896,10 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        const prev_image_cap = self.core_session.image_request_bytes_cap;
+        const image_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
+        self.core_session.setImageRequestBytesCap(image_cap);
+        defer self.core_session.setImageRequestBytesCap(prev_image_cap);
         // Host input submitted during the Run is budgeted by the same controller.
         self.core_session.setRunInputAdmission(SubmittedInputBudget.admission(&budget_controller));
         defer self.core_session.finishRunInputAdmission();
@@ -5090,6 +5094,10 @@ const AbiSession = struct {
         };
         self.core_session.setCompactionControl(run_compaction.control());
         defer self.core_session.setCompactionControl(null);
+        const prev_image_cap = self.core_session.image_request_bytes_cap;
+        const image_cap: usize = @intCast(@min(self.budget_state.profile.provider_request_cap_bytes, std.math.maxInt(usize)));
+        self.core_session.setImageRequestBytesCap(image_cap);
+        defer self.core_session.setImageRequestBytesCap(prev_image_cap);
         // Host input submitted during the Run is budgeted by the same controller.
         self.core_session.setRunInputAdmission(SubmittedInputBudget.admission(&budget_controller));
         defer self.core_session.finishRunInputAdmission();
@@ -6154,6 +6162,8 @@ comptime {
     if (wire.MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 !=
         std.base64.standard.Encoder.calcSize(core.tool_read.MAX_IMAGE_BYTES))
         @compileError("MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1 must match the Read tool image cap");
+    if (session_budget.DEFAULT_PROVIDER_REQUEST_CAP_BYTES != core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST)
+        @compileError("DEFAULT_PROVIDER_REQUEST_CAP_BYTES must equal types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST");
 }
 
 /// The image media types every wired provider dialect accepts, and the

@@ -23,6 +23,32 @@ const msg = @import("metacodes-kernel").message;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const TaskStore = @import("task_store.zig").TaskStore;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
+const OverrideFields = @import("metacodes-ai").api.request_overrides.OverrideFields;
+
+fn formatUnsentOverridesWarning(buf: []u8, unsent: OverrideFields) ?[]const u8 {
+    if (unsent.isEmpty()) return null;
+    var pos: usize = 0;
+    const Append = struct {
+        fn slice(out: []u8, cursor: *usize, text: []const u8) bool {
+            if (cursor.* + text.len > out.len) return false;
+            @memcpy(out[cursor.* .. cursor.* + text.len], text);
+            cursor.* += text.len;
+            return true;
+        }
+    };
+    if (!Append.slice(buf, &pos, "subagent request overrides not sent on this provider/model: ")) return null;
+    var wrote_any = false;
+    inline for (comptime std.meta.tags(OverrideFields.Field)) |field| {
+        if (unsent.has(field)) {
+            if (wrote_any) {
+                if (!Append.slice(buf, &pos, ", ")) return null;
+            }
+            if (!Append.slice(buf, &pos, @tagName(field))) return null;
+            wrote_any = true;
+        }
+    }
+    return buf[0..pos];
+}
 
 pub const SubagentResult = struct {
     allocator: std.mem.Allocator,
@@ -251,6 +277,13 @@ pub fn spawnAgentSink(
     const saved_overrides = prov.requestOverrides();
     var overrides_applied = false;
     if (opts.overrides_override) |o| {
+        const unsent = prov.unsentOverrides(o);
+        if (!unsent.isEmpty()) {
+            var unsent_buf: [256]u8 = undefined;
+            if (formatUnsentOverridesWarning(&unsent_buf, unsent)) |notice| {
+                backend.emitEvent(opts.session, .{ .notification = .{ .message = notice } });
+            }
+        }
         // AgentDef is a scoped overlay, not a replacement for the parent
         // provider policy. Preserve parent cache/routing knobs that the child
         // did not explicitly override, then restore the exact parent value.
@@ -445,4 +478,13 @@ test "captureTranscript: only the last assistant message, and every Bash command
     try captureTranscript(a, conv.messages.items, &out);
     try testing.expectEqualStrings("no token here", out.last_text);
     try testing.expectEqual(@as(usize, 0), out.bash_commands.len);
+}
+
+test "formatUnsentOverridesWarning names unsent subagent fields and skips empty sets" {
+    var buf: [256]u8 = undefined;
+    try testing.expect(formatUnsentOverridesWarning(&buf, .{}) == null);
+    try testing.expectEqualStrings(
+        "subagent request overrides not sent on this provider/model: temperature, top_p",
+        formatUnsentOverridesWarning(&buf, .{ .top_p = true, .temperature = true }).?,
+    );
 }

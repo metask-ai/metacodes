@@ -269,6 +269,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .tool_dispatcher = ctx.tool_dispatcher,
         .host_run = ctx.host_run,
         .execution_policy = child_tool_policy.executionPolicy(),
+        .reasoning_effort_override = null,
+        .overrides_override = if (def_opt) |d| d.overrides else null,
         .host_services = if (ctx.host_services) |hs| hs.skillOnly() else null,
         .tool_observer = ctx.tool_observer,
         .execution_boundary = ctx.execution_boundary,
@@ -318,8 +320,14 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             j.owned = reg.makeProvider() catch null; // 失败 → runBatchJob 记 ProviderUnavailable
         }
         defer for (jobs) |*j| if (j.owned) |*o| o.deinit();
+        emitBatchUnsentOverrides(ctx, shared_opts.overrides_override, firstOwnedProvider(jobs));
         try runConcurrent(jobs, ctx.abort);
     } else {
+        if (ctx.api_client) |api_client| {
+            emitBatchUnsentOverrides(ctx, shared_opts.overrides_override, ctx.provider orelse api_client.provider());
+        } else if (ctx.provider) |prov| {
+            emitBatchUnsentOverrides(ctx, shared_opts.overrides_override, prov);
+        }
         try runSerial(ctx, jobs);
     }
 
@@ -644,6 +652,23 @@ test "#394 recordResult: api_error / aborted / 超时仍只记 error,不带正�
     }
 }
 
+fn firstOwnedProvider(jobs: []BatchJob) ?@import("metacodes-ai").api.provider.Provider {
+    for (jobs) |*j| {
+        if (j.owned) |*o| return o.provider();
+    }
+    return null;
+}
+
+fn emitBatchUnsentOverrides(
+    ctx: *const ToolContext,
+    overrides_opt: ?@import("metacodes-ai").api.request_overrides.RequestOverrides,
+    prov_opt: ?@import("metacodes-ai").api.provider.Provider,
+) void {
+    const overrides = overrides_opt orelse return;
+    const prov = prov_opt orelse return;
+    @import("agent.zig").emitUnsentOverridesNotice(ctx, prov.unsentOverrides(overrides));
+}
+
 test "stripTool: 从 subagent 工具集剥掉 TaskBatch(防嵌套指数 fan-out)" {
     const a = testing.allocator;
     const Def = @import("metacodes-ai").json.ToolDefinition;
@@ -662,4 +687,242 @@ test "stripTool: 从 subagent 工具集剥掉 TaskBatch(防嵌套指数 fan-out)
         has_read = true;
     };
     try testing.expect(has_read);
+}
+
+test "emitBatchUnsentOverrides emits one parent notification for unsupported provider overrides" {
+    const Rec = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        calls: usize = 0,
+        fn agentFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.AgentLifecycle) void {}
+        fn tasksFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.TasksChanged) void {}
+        fn notifyFn(raw: *anyopaque, message: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const n = @min(message.len, self.buf.len);
+            @memcpy(self.buf[0..n], message[0..n]);
+            self.len = n;
+        }
+        fn modelFn(_: *anyopaque) []const u8 {
+            return "test-model";
+        }
+        fn maxTokensFn(_: *anyopaque) u32 {
+            return 1024;
+        }
+        fn reasoningEffortFn(_: *anyopaque) ?@import("metacodes-ai").types.ReasoningEffort {
+            return null;
+        }
+        fn supportsFn(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+    };
+    var rec = Rec{};
+    const fake_provider = provider_mod.Provider{
+        .ctx = @ptrCast(&rec),
+        .modelFn = Rec.modelFn,
+        .sendStreamFn = undefined,
+        .sendStreamRetryFn = undefined,
+        .sendFn = undefined,
+        .maxTokensFn = Rec.maxTokensFn,
+        .maxInputTokensFn = Rec.maxTokensFn,
+        .reasoningEffortFn = Rec.reasoningEffortFn,
+        .supportsFn = Rec.supportsFn,
+    };
+    var ctx = ToolContext.simple(testing.allocator);
+    ctx.event_reporter = .{
+        .ctx = @ptrCast(&rec),
+        .agentFn = &Rec.agentFn,
+        .tasksFn = &Rec.tasksFn,
+        .notificationFn = &Rec.notifyFn,
+    };
+    emitBatchUnsentOverrides(&ctx, null, fake_provider);
+    try testing.expectEqual(@as(usize, 0), rec.calls);
+    emitBatchUnsentOverrides(&ctx, .{ .temperature = 0.25, .top_p = 0.9 }, fake_provider);
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+    try testing.expectEqualStrings(
+        "subagent request overrides not sent on this provider/model: temperature, top_p",
+        rec.buf[0..rec.len],
+    );
+}
+
+test "execute serial resolves AgentDef overrides, passes them to child, and emits one parent warning" {
+    const a = testing.allocator;
+    const def_mod = @import("../agents/def.zig");
+    const set_mod = @import("../agents/set.zig");
+    const permission = @import("metacodes-guard").permission_root;
+    const request_overrides = @import("metacodes-ai").api.request_overrides;
+
+    var agents = set_mod.AgentSet.init(a);
+    defer agents.deinit();
+    const def = try def_mod.parseAgentMd(
+        a,
+        "---\nname: cool\ndescription: Cool agent.\ntemperature: 0.5\n---\nAnswer briefly.\n",
+        "cool.md",
+        .project,
+    );
+    try agents.agents.append(a, def);
+
+    var perm = permission.createContext(.default, a);
+    var client = client_mod.Client.init(a, std.testing.io, "test-key", "test-model");
+    defer client.deinit();
+
+    const Rec = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        notify_calls: usize = 0,
+        set_calls: usize = 0,
+        last_temperature: ?f32 = null,
+        saved: request_overrides.RequestOverrides = .{},
+        fn agentFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.AgentLifecycle) void {}
+        fn tasksFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.TasksChanged) void {}
+        fn notifyFn(raw: *anyopaque, message: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.notify_calls += 1;
+            const n = @min(message.len, self.buf.len);
+            @memcpy(self.buf[0..n], message[0..n]);
+            self.len = n;
+        }
+        fn modelFn(_: *anyopaque) []const u8 {
+            return "test-model";
+        }
+        fn maxTokensFn(_: *anyopaque) u32 {
+            return 1024;
+        }
+        fn reasoningEffortFn(_: *anyopaque) ?@import("metacodes-ai").types.ReasoningEffort {
+            return null;
+        }
+        fn supportsFn(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn requestOverridesFn(raw: *anyopaque) request_overrides.RequestOverrides {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.saved;
+        }
+        fn setRequestOverridesFn(raw: *anyopaque, o: request_overrides.RequestOverrides) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.set_calls += 1;
+            if (o.temperature != null) self.last_temperature = o.temperature;
+            self.saved = o;
+        }
+        fn unsentOverridesFn(_: *anyopaque, o: request_overrides.RequestOverrides) request_overrides.OverrideFields {
+            return .{ .temperature = o.temperature != null };
+        }
+        fn sendStreamRetryFn(
+            _: *anyopaque,
+            _: []const @import("metacodes-ai").types.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const @import("metacodes-ai").json.ToolDefinition,
+            _: ?*const AbortSignal,
+            _: ?[]const u8,
+            _: ?@import("metacodes-ai").json.ToolChoice,
+            _: u32,
+            _: u64,
+            _: ?provider_mod.RetryReporter,
+            _: []const u8,
+        ) anyerror!@import("metacodes-ai").api.stream.StreamHandle {
+            return error.Unsupported;
+        }
+    };
+    var rec = Rec{};
+    const fake_provider = provider_mod.Provider{
+        .ctx = @ptrCast(&rec),
+        .modelFn = Rec.modelFn,
+        .sendStreamFn = undefined,
+        .sendStreamRetryFn = Rec.sendStreamRetryFn,
+        .sendFn = undefined,
+        .maxTokensFn = Rec.maxTokensFn,
+        .maxInputTokensFn = Rec.maxTokensFn,
+        .reasoningEffortFn = Rec.reasoningEffortFn,
+        .requestOverridesFn = Rec.requestOverridesFn,
+        .setRequestOverridesFn = Rec.setRequestOverridesFn,
+        .unsentOverridesFn = Rec.unsentOverridesFn,
+        .supportsFn = Rec.supportsFn,
+    };
+    const defs = [_]@import("metacodes-ai").json.ToolDefinition{
+        .{ .name = "Read", .description = "", .input_schema = .{ .type = "object" } },
+    };
+    const ctx = ToolContext{
+        .allocator = a,
+        .tool_defs = &defs,
+        .permission_ctx = &perm,
+        .agents = &agents,
+        .api_client = &client,
+        .provider = fake_provider,
+        .event_reporter = .{
+            .ctx = @ptrCast(&rec),
+            .agentFn = &Rec.agentFn,
+            .tasksFn = &Rec.tasksFn,
+            .notificationFn = &Rec.notifyFn,
+        },
+    };
+    const res = try execute(&ctx, "{\"prompt_template\":\"hi {x}\",\"subagent_type\":\"cool\",\"items\":[{\"x\":\"1\"}]}");
+    defer a.free(res);
+    try testing.expectEqual(@as(usize, 1), rec.notify_calls);
+    try testing.expectEqualStrings(
+        "subagent request overrides not sent on this provider/model: temperature",
+        rec.buf[0..rec.len],
+    );
+    try testing.expect(rec.set_calls >= 1);
+    try testing.expectEqual(@as(?f32, 0.5), rec.last_temperature);
+}
+
+test "execute concurrent resolves AgentDef overrides and emits one parent warning" {
+    const a = testing.allocator;
+    const def_mod = @import("../agents/def.zig");
+    const set_mod = @import("../agents/set.zig");
+    const permission = @import("metacodes-guard").permission_root;
+    const ajr = @import("../core/agent_job_registry.zig");
+
+    var agents = set_mod.AgentSet.init(a);
+    defer agents.deinit();
+    const def = try def_mod.parseAgentMd(
+        a,
+        "---\nname: cool\ndescription: Cool agent.\ntemperature: 0.5\n---\nAnswer briefly.\n",
+        "cool.md",
+        .project,
+    );
+    try agents.agents.append(a, def);
+
+    var perm = permission.createContext(.default, a);
+    var reg = try ajr.AgentJobRegistry.init(a, "test-key", "http://127.0.0.1:9", "claude-sonnet-4-6", .anthropic);
+    defer reg.deinit();
+
+    const Rec = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        notify_calls: usize = 0,
+        fn agentFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.AgentLifecycle) void {}
+        fn tasksFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.TasksChanged) void {}
+        fn notifyFn(raw: *anyopaque, message: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.notify_calls += 1;
+            const n = @min(message.len, self.buf.len);
+            @memcpy(self.buf[0..n], message[0..n]);
+            self.len = n;
+        }
+    };
+    var rec = Rec{};
+    const defs = [_]@import("metacodes-ai").json.ToolDefinition{
+        .{ .name = "Read", .description = "", .input_schema = .{ .type = "object" } },
+    };
+    const ctx = ToolContext{
+        .allocator = a,
+        .tool_defs = &defs,
+        .permission_ctx = &perm,
+        .agents = &agents,
+        .agent_jobs = &reg,
+        .event_reporter = .{
+            .ctx = @ptrCast(&rec),
+            .agentFn = &Rec.agentFn,
+            .tasksFn = &Rec.tasksFn,
+            .notificationFn = &Rec.notifyFn,
+        },
+    };
+    const res = try execute(&ctx, "{\"prompt_template\":\"hi {x}\",\"subagent_type\":\"cool\",\"items\":[{\"x\":\"1\"},{\"x\":\"2\"}]}");
+    defer a.free(res);
+    try testing.expectEqual(@as(usize, 1), rec.notify_calls);
+    try testing.expectEqualStrings(
+        "subagent request overrides not sent on this provider/model: temperature",
+        rec.buf[0..rec.len],
+    );
 }

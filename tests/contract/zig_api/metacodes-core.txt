@@ -999,6 +999,7 @@ metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink 
 metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
+metacodes-core.agent_session.AgentSession.image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
 metacodes-core.agent_session.AgentSession.run_input_admission: ?run_input.Admission = null
 metacodes-core.agent_session.AgentSession.mutex: sync.Mutex = .{}
@@ -1152,6 +1153,7 @@ metacodes-core.agent_session.AgentSession.permissionMatchContext: fn permissionM
 metacodes-core.agent_session.AgentSession.pushWorkingRoot: fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void
 metacodes-core.agent_session.AgentSession.popWorkingRoot: fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
+metacodes-core.agent_session.AgentSession.setImageRequestBytesCap: fn setImageRequestBytesCap(self: *AgentSession, cap: usize) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
 metacodes-core.agent_session.AgentSession.updateCredential: fn updateCredential(self: *AgentSession, candidate: []const u8) CredentialUpdateError!u64
@@ -2531,6 +2533,28 @@ metacodes-core.result_projection.microcompactToolResults: fn microcompactToolRes
 metacodes-core.result_projection.microcompactToolResultsByRecentResults: fn microcompactToolResultsByRecentResults(conversation: *Conversation, keep_recent_results: usize) ToolResultReduction
 metacodes-core.result_projection.truncateLargeToolResults: fn truncateLargeToolResults(conversation: *Conversation, max_bytes: usize) ToolResultReduction
 metacodes-core.result_projection.trimDeliveredImageBytes: fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversation.ImageTrim
+metacodes-core.result_projection.UndeliveredImageOptions: struct
+metacodes-core.result_projection.UndeliveredImageOptions.image_cap: usize
+metacodes-core.result_projection.UndeliveredImageOptions.request_cap: usize
+metacodes-core.result_projection.UndeliveredImageOptions.max_extra_placeholder_bytes: usize = std.math.maxInt(usize)
+metacodes-core.result_projection.UndeliveredImageOptions.max_descriptive_placeholders: usize = MAX_DESCRIPTIVE_PLACEHOLDERS
+metacodes-core.result_projection.UndeliveredImageFallback: struct
+metacodes-core.result_projection.UndeliveredImageFallback.total_undelivered: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.degraded: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.compact_degraded: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.bytes_before: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.bytes_after: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.remaining_over_cap: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_ordinal: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_bytes: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_media_type_buf: [MAX_PLACEHOLDER_MEDIA_TYPE_BYTES]u8 = undefined
+metacodes-core.result_projection.UndeliveredImageFallback.first_media_type_len: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_tool_use_id_buf: [MAX_PLACEHOLDER_TOOL_USE_ID_BYTES]u8 = undefined
+metacodes-core.result_projection.UndeliveredImageFallback.first_tool_use_id_len: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.firstMediaType: fn firstMediaType(self: *const UndeliveredImageFallback) []const u8
+metacodes-core.result_projection.UndeliveredImageFallback.firstToolUseId: fn firstToolUseId(self: *const UndeliveredImageFallback) ?[]const u8
+metacodes-core.result_projection.activeImageBytes: fn activeImageBytes(conversation: *Conversation) usize
+metacodes-core.result_projection.trimUndeliveredImageBytes: fn trimUndeliveredImageBytes( conversation: *Conversation, options: UndeliveredImageOptions, ) error{OutOfMemory}!UndeliveredImageFallback
 metacodes-core.result_projection.REJECTED_IMAGE_STUB: const = "[image removed: the model provider rejected this image, so it is no longer sent; do not guess its contents]"
 metacodes-core.result_projection.dropUndeliveredImages: fn dropUndeliveredImages(conversation: *Conversation) usize
 metacodes-core.result_budget: file
