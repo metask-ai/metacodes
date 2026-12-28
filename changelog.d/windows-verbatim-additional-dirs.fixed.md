@@ -1,0 +1,1 @@
+- Normalize Windows verbatim drive and UNC paths when matching targets against working and additional directories.
