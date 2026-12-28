@@ -515,8 +515,12 @@ except its own executable and the install record itself, and only then starts
 a windowless PowerShell cleanup outside its Job Object where the job allows
 breakaway. The cleanup waits for the CLI to exit, removes those two files,
 their now empty folders, the prefix and the launcher, retrying for about 30
-seconds, and appends `removed <prefix>` or `FAILED: still there: ...` to
-`%TEMP%\metacodes-uninstall-<pid>.log`, whose path the CLI prints. A file the
+seconds. It first tries for about 2 seconds to append `started` to
+`%TEMP%\metacodes-uninstall-<pid>.log`, whose path the CLI prints, and continues
+removal even if that write fails. It retries a final `removed ...` or
+`FAILED: ...` log line for about 10 seconds when the log is temporarily in use;
+unexpected cleanup errors also become `FAILED: ...`. A missing final line does
+not prove that files remain, so inspect the install and launcher. A file the
 CLI cannot remove fails the command before the cleanup is scheduled, with the
 install record and executable still in place, so uninstall can run again.
 

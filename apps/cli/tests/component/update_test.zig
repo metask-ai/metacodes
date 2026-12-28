@@ -1922,31 +1922,12 @@ test "uninstall: on Windows the installed CLI removes its whole install after it
     try env.init();
     defer env.deinit();
     const a = env.arena();
-    env.prefix = try std.fs.path.join(a, &.{ env.root, "O\u{2019}Brien \u{5B89}\u{88C5} it's", "mc" });
-    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
-    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
-    try std.Io.Dir.cwd().deleteFile(testing.io, exe);
-    try std.Io.Dir.cwd().copyFile(cli, std.Io.Dir.cwd(), exe, testing.io, .{});
-    const state_file = try std.fs.path.join(a, &.{ env.prefix, "state", "config.json" });
-    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(state_file).?);
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
-    const launcher = try std.fs.path.join(a, &.{ env.root, "link dir", "metacodes.cmd" });
-    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(launcher).?);
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = launcher, .data = try install.launcherBody(a, exe) });
-    const temp = try std.fs.path.join(a, &.{ env.root, "temp \u{4E34}\u{65F6}" });
-    try std.Io.Dir.cwd().createDirPath(testing.io, temp);
-
-    var map: std.process.Environ.Map = .init(a);
-    for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec" }) |name| {
-        if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
-    }
-    const home = try std.fs.path.join(a, &.{ env.root, "home" });
-    try map.put("USERPROFILE", home);
-    try map.put("TEMP", temp);
-    try map.put("TMP", temp);
-    try map.put("METACODES_LAUNCHER", launcher);
-    try map.put("METACODES_NO_PROBE", "1");
-    try map.put("METACODES_KG_AUTOSTART", "0");
+    const prepared = try prepareInstalledCliForWindowsUninstall(&env, cli);
+    const exe = prepared.exe;
+    const state_file = prepared.state_file;
+    const launcher = prepared.launcher;
+    const temp = prepared.temp;
+    const map = prepared.map;
 
     const tinykgd = try std.fs.path.join(a, &.{ env.prefix, "vendor", "tinykg", TINYKGD });
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ tinykgd, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
@@ -1975,15 +1956,104 @@ test "uninstall: on Windows the installed CLI removes its whole install after it
         try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
     } else {
         std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ outside.output, cleanupLog(a, temp) orelse "(none)" });
+        printRemainingInstall(testing.allocator, env.prefix, launcher);
         return error.TestUnexpectedResult;
     }
     const record = recordedRemoval(a, temp).?;
     if (!std.mem.startsWith(u8, record, "removed ")) {
         std.debug.print("cleanup log:\n{s}\n", .{cleanupLog(a, temp).?});
+        printRemainingInstall(testing.allocator, env.prefix, launcher);
         return error.TestUnexpectedResult;
     }
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
     try std.Io.Dir.cwd().access(testing.io, std.fs.path.dirname(env.prefix).?, .{});
+}
+
+test "uninstall: on Windows cleanup records removal after a reader releases its log" {
+    if (!is_windows) return error.SkipZigTest;
+    const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const prepared = try prepareInstalledCliForWindowsUninstall(&env, cli);
+    var launcher_guard: ?LauncherDeleteGuard = try LauncherDeleteGuard.open(testing.allocator, prepared.launcher);
+    defer if (launcher_guard) |guard| guard.close();
+    const result = try runUninstall(a, prepared.exe, &prepared.map, std.fs.path.dirname(env.root).?);
+    if (result.code != 0) {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "uninstall command did not succeed");
+        return error.TestUnexpectedResult;
+    }
+
+    const log_path = (findCleanupLogPath(a, prepared.temp) catch |err| {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup log could not be located");
+        return err;
+    }) orelse {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup log was not created");
+        return error.TestUnexpectedResult;
+    };
+    {
+        const held_log = openCleanupLogForRead(log_path) catch |err| {
+            printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup log could not be held open within two seconds");
+            std.debug.print("last cleanup log open error: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        defer held_log.close(testing.io);
+        if (recordedRemoval(a, prepared.temp) != null) {
+            printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup recorded a result before the launcher delete guard was released");
+            return error.TestUnexpectedResult;
+        }
+        launcher_guard.?.close();
+        launcher_guard = null;
+        var waited: usize = 0;
+        var last_prefix_error: ?anyerror = null;
+        var last_launcher_error: ?anyerror = null;
+        while (waited < 1000) : (waited += 1) {
+            const prefix_status = cleanupPathStatus(env.prefix);
+            const launcher_status = cleanupPathStatus(prepared.launcher);
+            switch (prefix_status) {
+                .unknown => |err| last_prefix_error = err,
+                else => {},
+            }
+            switch (launcher_status) {
+                .unknown => |err| last_launcher_error = err,
+                else => {},
+            }
+            if (confirmedAbsent(prefix_status) and confirmedAbsent(launcher_status)) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+        } else {
+            printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup did not remove the install and launcher within 100 seconds");
+            if (last_prefix_error) |err| std.debug.print("last install directory access error: {s}\n", .{@errorName(err)});
+            if (last_launcher_error) |err| std.debug.print("last launcher access error: {s}\n", .{@errorName(err)});
+            return error.TestUnexpectedResult;
+        }
+        try std.Io.sleep(testing.io, .fromSeconds(2), .awake);
+    }
+
+    var waited: usize = 0;
+    while (waited < 600 and recordedRemoval(a, prepared.temp) == null) : (waited += 1) {
+        try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+    }
+    const record = recordedRemoval(a, prepared.temp) orelse {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "install and launcher were removed, but cleanup logged no result");
+        return error.TestUnexpectedResult;
+    };
+    if (!std.mem.startsWith(u8, record, "removed ")) {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup did not record a removed result");
+        return error.TestUnexpectedResult;
+    }
+    const prefix_status = cleanupPathStatus(env.prefix);
+    if (!confirmedAbsent(prefix_status)) {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup logged removed, but the install directory is not confirmed absent");
+        printCleanupStatus("install directory at final assertion", prefix_status);
+    }
+    try testing.expect(confirmedAbsent(prefix_status));
+    const launcher_status = cleanupPathStatus(prepared.launcher);
+    if (!confirmedAbsent(launcher_status)) {
+        printCleanupOutcome(result.output, a, prepared.temp, env.prefix, prepared.launcher, "cleanup logged removed, but the launcher is not confirmed absent");
+        printCleanupStatus("launcher at final assertion", launcher_status);
+    }
+    try testing.expect(confirmedAbsent(launcher_status));
 }
 
 test "uninstall: on Windows the installed CLI never deletes through a junction inside the prefix" {
@@ -2029,6 +2099,7 @@ test "uninstall: on Windows the installed CLI never deletes through a junction i
     while (waited < 1200 and recordedRemoval(a, temp) == null) : (waited += 1) try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
     const record = recordedRemoval(a, temp) orelse {
         std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ result.output, cleanupLog(a, temp) orelse "(none)" });
+        printRemainingInstall(testing.allocator, env.prefix, null);
         return error.TestUnexpectedResult;
     };
     try testing.expect(std.mem.startsWith(u8, record, "removed "));
@@ -2037,7 +2108,205 @@ test "uninstall: on Windows the installed CLI never deletes through a junction i
     try std.Io.Dir.cwd().access(testing.io, env.prefix, .{});
 }
 
+const WindowsInstalledCli = struct {
+    exe: []const u8,
+    state_file: []const u8,
+    launcher: []const u8,
+    temp: []const u8,
+    map: std.process.Environ.Map,
+};
+
+const LauncherDeleteGuard = if (is_windows) struct {
+    const win = std.os.windows;
+    const GENERIC_READ: win.DWORD = 0x8000_0000;
+    const FILE_SHARE_READ: win.DWORD = 0x1;
+    const OPEN_EXISTING: win.DWORD = 3;
+    const FILE_ATTRIBUTE_NORMAL: win.DWORD = 0x80;
+
+    handle: win.HANDLE,
+
+    fn open(gpa: std.mem.Allocator, path: []const u8) !@This() {
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(gpa, path);
+        defer gpa.free(wide);
+        const handle = CreateFileW(wide.ptr, GENERIC_READ, FILE_SHARE_READ, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+        if (handle == win.INVALID_HANDLE_VALUE) {
+            std.debug.print("could not hold launcher open: CreateFileW failed with {s}\n", .{@tagName(win.GetLastError())});
+            return error.LauncherHoldFailed;
+        }
+        return .{ .handle = handle };
+    }
+
+    fn close(self: @This()) void {
+        win.CloseHandle(self.handle);
+    }
+
+    extern "kernel32" fn CreateFileW(lpFileName: [*:0]const u16, dwDesiredAccess: win.DWORD, dwShareMode: win.DWORD, lpSecurityAttributes: ?*win.SECURITY_ATTRIBUTES, dwCreationDisposition: win.DWORD, dwFlagsAndAttributes: win.DWORD, hTemplateFile: ?win.HANDLE) callconv(.winapi) win.HANDLE;
+} else struct {
+    fn open(_: std.mem.Allocator, _: []const u8) !@This() {
+        return error.SkipZigTest;
+    }
+
+    fn close(_: @This()) void {}
+};
+
+fn prepareInstalledCliForWindowsUninstall(env: *Env, cli: []const u8) !WindowsInstalledCli {
+    const a = env.arena();
+    env.prefix = try std.fs.path.join(a, &.{ env.root, "O\u{2019}Brien \u{5B89}\u{88C5} it's", "mc" });
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    try std.Io.Dir.cwd().deleteFile(testing.io, exe);
+    try std.Io.Dir.cwd().copyFile(cli, std.Io.Dir.cwd(), exe, testing.io, .{});
+    const state_file = try std.fs.path.join(a, &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(state_file).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const launcher = try std.fs.path.join(a, &.{ env.root, "link dir", "metacodes.cmd" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(launcher).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = launcher, .data = try install.launcherBody(a, exe) });
+    const temp = try std.fs.path.join(a, &.{ env.root, "temp \u{4E34}\u{65F6}" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, temp);
+    var map: std.process.Environ.Map = .init(a);
+    for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec" }) |name| {
+        if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
+    }
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try map.put("USERPROFILE", home);
+    try map.put("TEMP", temp);
+    try map.put("TMP", temp);
+    try map.put("METACODES_LAUNCHER", launcher);
+    try map.put("METACODES_NO_PROBE", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+    return .{ .exe = exe, .state_file = state_file, .launcher = launcher, .temp = temp, .map = map };
+}
+
+fn findCleanupLogPath(a: std.mem.Allocator, temp: []const u8) !?[]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, temp, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var iterator = dir.iterate();
+    while (try iterator.next(testing.io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "metacodes-uninstall-")) return try std.fs.path.join(a, &.{ temp, entry.name });
+    }
+    return null;
+}
+
+fn openCleanupLogForRead(path: []const u8) !std.Io.File {
+    var last_error: anyerror = error.FileNotFound;
+    for (0..20) |attempt| {
+        if (std.Io.Dir.cwd().openFile(testing.io, path, .{})) |file| return file else |err| {
+            last_error = err;
+            if (attempt < 19) try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+        }
+    }
+    return last_error;
+}
+
+const CleanupPathStatus = union(enum) {
+    present,
+    absent,
+    unknown: anyerror,
+};
+
+fn cleanupPathStatus(path: []const u8) CleanupPathStatus {
+    std.Io.Dir.cwd().access(testing.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .absent,
+        else => return .{ .unknown = err },
+    };
+    return .present;
+}
+
+fn confirmedAbsent(status: CleanupPathStatus) bool {
+    return switch (status) {
+        .absent => true,
+        else => false,
+    };
+}
+
+fn printCleanupOutcome(output: []const u8, a: std.mem.Allocator, temp: []const u8, prefix: []const u8, launcher: []const u8, reason: []const u8) void {
+    std.debug.print("{s}\nuninstall output:\n{s}\ncleanup log:\n{s}\n", .{
+        reason,
+        output,
+        cleanupLog(a, temp) orelse "(none)",
+    });
+    printCleanupPathStatus("install directory", prefix);
+    printCleanupPathStatus("launcher", launcher);
+}
+
+fn printCleanupPathStatus(label: []const u8, path: []const u8) void {
+    printCleanupStatus(label, cleanupPathStatus(path));
+}
+
+fn printCleanupStatus(label: []const u8, status: CleanupPathStatus) void {
+    switch (status) {
+        .present => std.debug.print("{s}: present\n", .{label}),
+        .absent => std.debug.print("{s}: absent\n", .{label}),
+        .unknown => |err| std.debug.print("{s}: not confirmed absent ({s})\n", .{ label, @errorName(err) }),
+    }
+}
+
 const UninstallRun = struct { code: u8, output: []const u8 };
+
+const RemainingInstall = struct {
+    scratch: std.mem.Allocator,
+    seen: usize = 0,
+    unreadable: usize = 0,
+
+    fn noteUnreadable(self: *@This(), path: []const u8, err: anyerror) void {
+        self.unreadable += 1;
+        if (self.seen <= 100) std.debug.print("  {s}: unreadable ({s})\n", .{ path, @errorName(err) });
+    }
+
+    fn list(self: *@This(), dir: std.Io.Dir, relative: []const u8) void {
+        var iterator = dir.iterate();
+        while (true) {
+            const entry = iterator.next(testing.io) catch |err| {
+                self.noteUnreadable(if (relative.len == 0) "." else relative, err);
+                return;
+            } orelse break;
+            self.seen += 1;
+            const path = std.fs.path.join(self.scratch, &.{ relative, entry.name }) catch |err| {
+                self.noteUnreadable(relative, err);
+                continue;
+            };
+            defer self.scratch.free(path);
+            if (self.seen <= 100) std.debug.print("  {s} ({s})\n", .{ path, @tagName(entry.kind) });
+            if (entry.kind != .directory) continue;
+            const child = dir.openDir(testing.io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+                self.noteUnreadable(path, err);
+                continue;
+            };
+            defer child.close(testing.io);
+            self.list(child, path);
+        }
+    }
+};
+
+fn printRemainingInstall(scratch: std.mem.Allocator, prefix: []const u8, launcher: ?[]const u8) void {
+    if (std.Io.Dir.cwd().openDir(testing.io, prefix, .{ .iterate = true, .follow_symlinks = false })) |dir| {
+        defer dir.close(testing.io);
+        std.debug.print("remaining install paths:\n", .{});
+        var listing = RemainingInstall{ .scratch = scratch };
+        listing.list(dir, "");
+        if (listing.seen == 0 and listing.unreadable == 0) std.debug.print("  (empty)\n", .{});
+        if (listing.seen > 100) std.debug.print("  {d} more paths\n", .{listing.seen - 100});
+        if (listing.unreadable > 0) std.debug.print("  {d} unreadable location(s)\n", .{listing.unreadable});
+    } else |err| {
+        if (err == error.FileNotFound) {
+            std.debug.print("install directory: absent\n", .{});
+        } else {
+            std.debug.print("install directory: unreadable ({s})\n", .{@errorName(err)});
+        }
+    }
+    if (launcher) |path| {
+        if (std.Io.Dir.cwd().statFile(testing.io, path, .{ .follow_symlinks = false })) |_| {
+            std.debug.print("launcher: present\n", .{});
+        } else |err| {
+            if (err == error.FileNotFound) {
+                std.debug.print("launcher: absent\n", .{});
+            } else {
+                std.debug.print("launcher: unreadable ({s})\n", .{@errorName(err)});
+            }
+        }
+    }
+}
 
 fn runUninstall(a: std.mem.Allocator, exe: []const u8, map: *const std.process.Environ.Map, cwd: []const u8) !UninstallRun {
     const result = try std.process.run(a, testing.io, .{

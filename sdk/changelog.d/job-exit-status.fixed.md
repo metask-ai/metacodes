@@ -1,0 +1,1 @@
+- AgentCore job lists report Windows background commands that exit with negative codes as exited with their real code. POSIX signal and explicit stop statuses keep their existing values, and background completion and Monitor notices identify Windows shell crashes by NTSTATUS, including hidden Monitor results.

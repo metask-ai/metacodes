@@ -3,7 +3,10 @@ set -euo pipefail
 
 target=${1:?usage: ci_sdk_bindings.sh <zig target>}
 root=$(cd "$(dirname "$0")/.." && pwd)
-temp=${RUNNER_TEMP:-$(mktemp -d)}
+temp_root=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+if command -v cygpath >/dev/null 2>&1; then temp_root=$(cygpath -u "$temp_root"); fi
+temp=$(mktemp -d "$temp_root/sdk-bindings.XXXXXX")
+trap 'rm -rf "$temp" || true' EXIT
 cd "$root"
 
 case "$target" in

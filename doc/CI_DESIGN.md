@@ -970,6 +970,10 @@ hosted `SDK bindings (macOS) / hosted` job runs when the mode is `hosted` or
 sdk-bindings-macos`) and never waits for the pool job. On the pool an SDK
 failure also fails `Gates (macOS) / all`, and so `Gates (macOS)`; either
 way `Full PR evidence` needed both.
+Each SDK bindings invocation uses a fresh directory under `RUNNER_TEMP` and
+removes it on exit, so a previous job's temporary directory cannot collide
+with its bundle, wheel, or Node header paths. Git Bash converts the Windows
+runner path to an MSYS path before creating this directory.
 
 **The pool host keeps its own caches.** The hosted runners start empty
 and restore `main`'s caches (§5); the macOS pool job runs on a persistent
@@ -982,8 +986,9 @@ except `.zig-cache` and `control-plane/lean/.lake`, then fails unless the
 tree is clean. Both stay real directories inside the workspace, at the paths
 the hosted legs use, because tests and the kernel builds expect their
 temporary and output paths under the checkout; `~/.elan` is already in the
-host account's home. `main`'s warm run empties the Zig cache first, so it
-holds what the current tree builds and does not grow night after night.
+host account's home. `main`'s warm run restores owner access before emptying
+the Zig cache, so unreadable test directories cannot strand a later run. It
+then holds what the current tree builds and does not grow night after night.
 Zig's cache is content-addressed and Lake hash-verifies its products, so a
 stale entry is rebuilt, never trusted. A pool of single-use VMs
 ([VM_POOLS.md](VM_POOLS.md)) would start each job cold under this step and
@@ -1041,9 +1046,10 @@ at most two pool jobs; a third would start no sooner than on the hosted
 runners, hence the cap. Each round of runs queued ahead (one run per slot)
 adds its whole `timeout_minutes` to the pickup timeout, and a partial round
 counts as a whole one: with two slots, jobs 20 and 10 minutes in and one run
-queued, the queued run takes the slot freed at minute 40 and the other frees
-at minute 50, past 5 + 40. macOS waits at most 5 + 60 + 60 minutes either way,
-and the watch's own `timeout-minutes` covers that plus the pool job's limit.
+queued, the queued run takes the slot freed at minute 70 and the other frees
+at minute 80, past 5 + 70. macOS waits at most 5 + 90 + 90 minutes either way,
+and the watch's 300-minute limit covers that plus the pool job's 90-minute
+limit with 25 minutes to spare.
 A run that has waited longer than a running job's limit plus the pickup
 timeout means the pool stopped taking jobs, and the next plan goes `hosted`.
 Windows' hosted runners do not queue, so its gates never queue behind its
