@@ -72,6 +72,7 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "permissions", .class = .local },
     .{ .name = "memory", .class = .local, .takes_args = true }, // edit 走 $EDITOR(tty),终端宏
     .{ .name = "terminal-setup", .class = .local, .takes_args = true }, // 改的是本机终端的配置,只对终端前端有意义
+    .{ .name = "language", .class = .local, .takes_args = true },
     // 离线渲染测试钩子(终端专属)
     .{ .name = "task-test", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },
     .{ .name = "task-test-done", .class = .local, .colon_payload = true, .test_only = true, .repl_only = true },

@@ -105,7 +105,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     var wb = cc.web_backend.WebBackend.init(a, &journal);
     defer wb.deinit();
 
-    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/release", "/rewind" }) |line| {
+    for ([_][]const u8{ "/status", "/login", "/logout", "/teamwork", "/transcript", "/release", "/rewind", "/language" }) |line| {
         const intent = session_intent.parse(line);
         try std.testing.expect(intent == .command);
         try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
@@ -131,18 +131,23 @@ fn tuiCommandsDir(a: std.mem.Allocator) ![]u8 {
 test "parity: serve's note for an unregistered name is metacodes-tui's, word for word" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const dir_path = try tuiCommandsDir(a);
-    defer a.free(dir_path);
-    const mod_path = try std.fs.path.join(a, &.{ dir_path, "mod.rs" });
-    defer a.free(mod_path);
-    const source = try std.Io.Dir.cwd().readFileAlloc(io, mod_path, a, .limited(1 << 20));
+    const table_path = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "l10n", "en.json" });
+    defer a.free(table_path);
+    const source = try std.Io.Dir.cwd().readFileAlloc(io, table_path, a, .limited(1 << 20));
     defer a.free(source);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, source, .{});
+    defer parsed.deinit();
+    const value = parsed.value.object.get("cmd.unregistered") orelse return error.MissingUnregisteredNote;
+    const template = switch (value) {
+        .string => |text| text,
+        else => return error.InvalidUnregisteredNote,
+    };
     var buffer: [256]u8 = undefined;
     const note = session_intent.unregisteredNote(&buffer, "x");
     try std.testing.expect(std.mem.startsWith(u8, note, "/x "));
-    const rust = try std.fmt.allocPrint(a, "\"{{head}}{s}\"", .{note[2..]});
-    defer a.free(rust);
-    try std.testing.expect(std.mem.indexOf(u8, source, rust) != null);
+    const expected = try std.fmt.allocPrint(a, "{{head}}{s}", .{note[2..]});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, template);
 }
 
 test "parity: the terminal commands serve knows are the ones metacodes-tui registers" {
