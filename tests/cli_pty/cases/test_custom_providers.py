@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import socketserver
 import stat
 import threading
 
@@ -59,7 +60,14 @@ class _Case:
         self.home = case_tmpdir("cc-cli-custom-")
         self.state = os.path.join(self.home, ".metacodes")
         os.makedirs(self.state, exist_ok=True)
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Relay)
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), _Relay)
         self.server.seen = []
         self.server.keyless = False
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

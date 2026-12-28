@@ -27,6 +27,7 @@ import io
 import os
 import re
 import shutil
+import socketserver
 import subprocess
 import sys
 import tarfile
@@ -1284,7 +1285,14 @@ class ReleaseMirror:
                 if not head:
                     self.wfile.write(body)
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self.server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}/r"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

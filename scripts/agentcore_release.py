@@ -37,6 +37,7 @@ import os
 import posixpath
 import re
 import shutil
+import socketserver
 import stat
 import subprocess
 import sys
@@ -659,7 +660,14 @@ def verify_base_consumer(root: Path, archive: Path, work: Path, zig: str = "zig"
         raise CutError(f"zig fetch did not retain root {BASE_ROOT_LICENSE} for {archive.name}")
     shutil.copytree(consumer_source, consumer_dir)
     handler = functools.partial(_QuietArchiveHandler, directory=str(serve_dir))
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self) -> None:
+            socketserver.TCPServer.server_bind(self)
+            host, port = self.server_address[:2]
+            self.server_name = str(host)
+            self.server_port = int(port)
+
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

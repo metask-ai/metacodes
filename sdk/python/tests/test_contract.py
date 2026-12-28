@@ -8,12 +8,15 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
 if os.environ.get("METACODES_PY_SDK_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(ROOT / "sdk/python/src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from metacodes import _native as n  # noqa: E402
+from mock_provider import MockProvider  # noqa: E402
 
 
 def permission_cases():
@@ -98,3 +101,10 @@ class SetRouteFixtureTest(unittest.TestCase):
             n.PROVIDERS["openai"], n.OPENAI_PROTOCOL_RESPONSES, fixture["base_url"], fixture["api_key"], fixture["model"], backend._request()
         )
         self.assertEqual(json.dumps(request), json.dumps(fixture))
+
+
+class MockProviderBindTest(unittest.TestCase):
+    def test_mock_provider_bind_skips_reverse_dns_lookup(self):
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS lookup")):
+            with MockProvider([("text", "ok")]) as provider:
+                self.assertTrue(provider.base_url.startswith("http://127.0.0.1:"))
