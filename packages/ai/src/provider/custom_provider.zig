@@ -91,17 +91,28 @@ pub const DefinitionError = error{
 
 /// Parsed, validated, and owned. `profiles()` hands out `ProviderProfile`
 /// values whose slices point into this arena.
+pub const SkippedEntry = struct {
+    name: []const u8,
+    err: DefinitionError,
+};
+
 pub const Definitions = struct {
     arena: std.heap.ArenaAllocator,
     list: std.ArrayList(ProviderProfile) = .empty,
+    skipped: std.ArrayList(SkippedEntry) = .empty,
 
     pub fn deinit(self: *Definitions) void {
+        self.skipped.deinit(self.arena.child_allocator);
         self.list.deinit(self.arena.child_allocator);
         self.arena.deinit();
     }
 
     pub fn profiles(self: *const Definitions) []const ProviderProfile {
         return self.list.items;
+    }
+
+    pub fn skippedEntries(self: *const Definitions) []const SkippedEntry {
+        return self.skipped.items;
     }
 
     pub fn find(self: *const Definitions, name: []const u8) ?*const ProviderProfile {
@@ -112,12 +123,15 @@ pub const Definitions = struct {
     }
 };
 
-/// Parse the `custom_providers` object of a configuration document.
-///
-/// Takes the raw JSON text rather than a parsed tree so the caller does not
-/// have to keep one alive; everything the profiles reference is copied into the
-/// arena here.
 pub fn parse(allocator: std.mem.Allocator, text: []const u8) DefinitionError!Definitions {
+    return parseWithMode(allocator, text, false);
+}
+
+pub fn parseLenient(allocator: std.mem.Allocator, text: []const u8) DefinitionError!Definitions {
+    return parseWithMode(allocator, text, true);
+}
+
+fn parseWithMode(allocator: std.mem.Allocator, text: []const u8, lenient: bool) DefinitionError!Definitions {
     var out = Definitions{ .arena = std.heap.ArenaAllocator.init(allocator) };
     errdefer out.deinit();
 
@@ -142,9 +156,22 @@ pub fn parse(allocator: std.mem.Allocator, text: []const u8) DefinitionError!Def
     const arena = out.arena.allocator();
     var it = providers.object.iterator();
     while (it.next()) |pair| {
-        const built = try buildProfile(arena, pair.key_ptr.*, pair.value_ptr.*);
+        const built = buildProfile(arena, pair.key_ptr.*, pair.value_ptr.*) catch |err| {
+            if (err == error.OutOfMemory or !lenient) return err;
+            try out.skipped.append(allocator, .{ .name = try dupe(arena, pair.key_ptr.*), .err = err });
+            continue;
+        };
+        var duplicate = false;
         for (out.list.items) |existing| {
-            if (existing.id.eql(built.id)) return error.DuplicateProviderId;
+            if (existing.id.eql(built.id)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            if (!lenient) return error.DuplicateProviderId;
+            try out.skipped.append(allocator, .{ .name = try dupe(arena, pair.key_ptr.*), .err = error.DuplicateProviderId });
+            continue;
         }
         try out.list.append(allocator, built);
     }
@@ -1410,4 +1437,31 @@ test "a definition may say it is a subscription plan, and only with a boolean" {
     const unmarked = try patchEntry(a, text, .{ .subscription_plan = false });
     defer a.free(unmarked);
     try testing.expect(std.mem.indexOf(u8, unmarked, "\"subscription_plan\":false") != null);
+}
+
+test "parseLenient keeps valid custom providers and records invalid entries" {
+    const a = testing.allocator;
+    const text =
+        \\{"custom_providers": {
+        \\  "broken-missing-models": {"channels": [{"id":"c","base_url":"https://bad.example.com/v1","protocol":"openai_chat"}]},
+        \\  "good-a": {"channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\             "models": [{"request_model_id":"m-a"}]},
+        \\  "broken-wire": {"channels": [{"id":"c","base_url":"https://w.example.com/v1","protocol":"grpc_bidi"}],
+        \\                  "models": [{"request_model_id":"m-w"}]},
+        \\  "good-b": {"channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\             "models": [{"request_model_id":"m-b"}]}}}
+    ;
+    try testing.expectError(error.NoModels, parse(a, text));
+    var definitions = try parseLenient(a, text);
+    defer definitions.deinit();
+    try testing.expectEqual(@as(usize, 2), definitions.profiles().len);
+    try testing.expect(definitions.find("good-a") != null);
+    try testing.expect(definitions.find("good-b") != null);
+    try testing.expect(definitions.find("broken-missing-models") == null);
+    try testing.expect(definitions.find("broken-wire") == null);
+    try testing.expectEqual(@as(usize, 2), definitions.skippedEntries().len);
+    try testing.expectEqualStrings("broken-missing-models", definitions.skippedEntries()[0].name);
+    try testing.expectEqual(error.NoModels, definitions.skippedEntries()[0].err);
+    try testing.expectEqualStrings("broken-wire", definitions.skippedEntries()[1].name);
+    try testing.expectEqual(error.UnknownWire, definitions.skippedEntries()[1].err);
 }

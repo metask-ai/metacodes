@@ -7219,6 +7219,11 @@ pub const App = struct {
         var count: usize = 0;
         roots[count] = app.cwdAbs();
         count += 1;
+        const project_dir = app.project_dir_or_empty();
+        if (project_dir.len != 0 and count < roots.len) {
+            roots[count] = project_dir;
+            count += 1;
+        }
         for (app.additionalDirs()) |dir| {
             if (count == roots.len) break;
             roots[count] = dir;
