@@ -198,6 +198,14 @@ pub fn unsaved_compaction_warning(message: &str) -> Option<String> {
             "{what}：{}。{tail}",
             save_reason_permission_denied()
         ))
+    } else if rest == ": the session's directory is gone." {
+        Some(format!("{what}：{}。{tail}", save_reason_path_not_found()))
+    } else if rest == ": the path is too long." {
+        Some(format!("{what}：{}。{tail}", save_reason_path_too_long()))
+    } else if rest == ": the session's files are in use." {
+        Some(format!("{what}：{}。{tail}", save_reason_lock_busy()))
+    } else if rest == ": out of memory." {
+        Some(format!("{what}：{}。{tail}", save_reason_out_of_memory()))
     } else if rest == ": a newer version wrote the session's files." {
         Some(format!(
             "{what}：{}。{tail}",
@@ -358,13 +366,17 @@ mod tests {
         with(Lang::ZhCn, || {
             assert_eq!(
                 hook_notification(hook_msg).as_deref(),
-                Some("钩子 ./check.sh 没有跑完，这次工具没有执行。")
+                Some("钩子 `./check.sh` 没有跑完，这次工具没有执行。")
             );
             assert_eq!(hook_notification("other notice"), None);
         });
 
         let failed_disk = "The compaction was not saved in the session. The disk may be full. metacodes will try again with the next save.";
         let failed_perm = "The compaction was not saved in the session: permission denied. metacodes will try again with the next save.";
+        let failed_gone = "The compaction was not saved in the session: the session's directory is gone. metacodes will try again with the next save.";
+        let failed_long = "The compaction was not saved in the session: the path is too long. metacodes will try again with the next save.";
+        let failed_busy = "The compaction was not saved in the session: the session's files are in use. metacodes will try again with the next save.";
+        let failed_oom = "The compaction was not saved in the session: out of memory. metacodes will try again with the next save.";
         let written_fmt = "The compaction is saved in the session. The session's title and other details are not up to date yet: a newer version wrote the session's files.";
         assert_eq!(unsaved_compaction_warning(failed_disk), None);
         with(Lang::ZhCn, || {
@@ -375,6 +387,22 @@ mod tests {
             assert_eq!(
                 unsaved_compaction_warning(failed_perm).as_deref(),
                 Some("压缩结果没有存进会话：没有权限。下次保存时 metacodes 会再试一次。")
+            );
+            assert_eq!(
+                unsaved_compaction_warning(failed_gone).as_deref(),
+                Some("压缩结果没有存进会话：会话目录不见了。下次保存时 metacodes 会再试一次。")
+            );
+            assert_eq!(
+                unsaved_compaction_warning(failed_long).as_deref(),
+                Some("压缩结果没有存进会话：路径太长。下次保存时 metacodes 会再试一次。")
+            );
+            assert_eq!(
+                unsaved_compaction_warning(failed_busy).as_deref(),
+                Some("压缩结果没有存进会话：会话文件正在被占用。下次保存时 metacodes 会再试一次。")
+            );
+            assert_eq!(
+                unsaved_compaction_warning(failed_oom).as_deref(),
+                Some("压缩结果没有存进会话：内存不足。下次保存时 metacodes 会再试一次。")
             );
             assert_eq!(
                 unsaved_compaction_warning(written_fmt).as_deref(),
