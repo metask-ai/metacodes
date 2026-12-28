@@ -1,1 +1,1 @@
-- Windows: uninstall cleanup retries writing its result when the log is temporarily in use, records when cleanup starts when possible, and logs unexpected cleanup errors.
+- Windows: when another program is using the uninstall log, cleanup keeps trying for about 10 seconds to write its result. It also logs when it starts, if the log is available, and any unexpected error.
