@@ -5506,10 +5506,16 @@ POSIX signal or a Windows error status such as `0xC0000005` (an NTSTATUS value
 of error severity; ordinary negative exit codes such as `-1` do not count),
 the call's hooks run out of their shared time, its shell or program cannot
 start, PowerShell cannot parse it, its `shell` or `args` value is invalid,
-its output passes 4 KB, or the Run is stopped while it runs) blocks the call,
+its output passes 1 MiB, or the Run is stopped while it runs) blocks the call,
 unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
+`additionalContext` returned by `PostToolUse`, `PreCompact`, or `PostCompact`
+hooks (single or accumulated across multiple hooks on the same event) is
+repaired with U+FFFD if it contains invalid UTF-8 bytes and then capped at
+16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary with a
+truncation trailer stating the omitted and total repaired UTF-8 byte counts;
+`updatedInput` is not truncated.
 
 `describe` reports `run_control`: `project_rules` is `ignored` or `enforced`
 (whether a project's active rule bundle gates the Session's Runs),
