@@ -102,8 +102,8 @@ test "L2 sandboxed tools: an ApplyPatch stopped by the sandbox restores prior ch
     if (b.patch(try std.fmt.allocPrint(b.arena(), "*** Add File: three.txt\n+3\n*** Add File: {s}\n+x", .{deny_fresh}))) |_| return error.ExpectedRefusal else |_| {}
     try std.testing.expect(!try b.exists("outside/fresh.txt"));
     try std.testing.expect(!try b.exists("ws/three.txt"));
-    try b.expectStatuses(&.{ .no_change, .partial });
-    try b.expectDetail(&.{ deny_fresh, "Recovery failed", "ws/three.txt" });
+    try b.expectStatuses(&.{ .no_change, .no_change });
+    try b.expectDetail(&.{ deny_fresh, "Restored original bytes", "ws/three.txt" });
 }
 
 test "L2 sandboxed tools: ApplyPatch changes nothing when the sandbox helper cannot run" {

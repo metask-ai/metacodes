@@ -718,7 +718,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
                 publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
             }
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
-            describeStop(ctx, arena, plans.items, plan_index, pl.path, err, restored, notes.items);
+            const failed_path = if (pl.written and pl.move_from != null) pl.move_from.? else pl.path;
+            describeStop(ctx, arena, plans.items, plan_index, failed_path, err, restored, notes.items);
             return err;
         }
     }
