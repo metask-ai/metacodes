@@ -310,13 +310,31 @@ const InProcEnv = struct {
         var root_buf: [std.fs.max_path_bytes]u8 = undefined;
         self.root = try a.dupe(u8, root_buf[0..try self.tmp.dir.realPath(testing.io, &root_buf)]);
         const home_z = try a.dupeZ(u8, self.root);
-        self.guards[0] = try EnvGuard.set("HOME", home_z.ptr);
-        self.guards[1] = try EnvGuard.set("METACODES_KG_AUTOSTART", "0");
-        self.guards[2] = try EnvGuard.set("METACODES_JEV_URL", "off");
-        self.guards[3] = try EnvGuard.set("METACODES_NO_PROBE", "1");
-        self.guards[4] = try EnvGuard.set("METACODES_NO_UPDATE_CHECK", "1");
-        self.guards[5] = try EnvGuard.set("TTY_SKIP_MODEL", "1");
-        for (INPROC_SCRUBBED, 6..) |name, idx| self.guards[idx] = try EnvGuard.set(name, null);
+        var set_count: usize = 0;
+        errdefer {
+            state_root.resetForTest();
+            var i = set_count;
+            while (i > 0) {
+                i -= 1;
+                self.guards[i].restore();
+            }
+        }
+        const fixed = [_]struct { name: [*:0]const u8, value: [*:0]const u8 }{
+            .{ .name = "HOME", .value = home_z.ptr },
+            .{ .name = "METACODES_KG_AUTOSTART", .value = "0" },
+            .{ .name = "METACODES_JEV_URL", .value = "off" },
+            .{ .name = "METACODES_NO_PROBE", .value = "1" },
+            .{ .name = "METACODES_NO_UPDATE_CHECK", .value = "1" },
+            .{ .name = "TTY_SKIP_MODEL", .value = "1" },
+        };
+        for (fixed) |entry| {
+            self.guards[set_count] = try EnvGuard.set(entry.name, entry.value);
+            set_count += 1;
+        }
+        for (INPROC_SCRUBBED) |name| {
+            self.guards[set_count] = try EnvGuard.set(name, null);
+            set_count += 1;
+        }
     }
 
     fn deinit(self: *InProcEnv) void {
@@ -428,15 +446,27 @@ const HeadGateWaiter = struct {
     watch_path: []const u8,
     needle: []const u8,
     min_count: usize,
+    stop: std.atomic.Value(bool) = .init(false),
 
-    fn run(ctx: HeadGateWaiter) void {
+    fn run(ctx: *HeadGateWaiter) void {
         defer ctx.server.releaseGatedResponse();
-        ctx.server.waitUntilResponseGated() catch return;
+        var gate_tries: usize = 0;
+        while (!ctx.server.response_gate_entered.load(.acquire)) : (gate_tries += 1) {
+            if (ctx.stop.load(.acquire) or gate_tries >= 12_000) return;
+            psync.sleepMs(5);
+        }
         var tries: usize = 0;
         while (tries < 200) : (tries += 1) {
+            if (ctx.stop.load(.acquire)) return;
             if (readFileCount(ctx.watch_path, ctx.needle) >= ctx.min_count) return;
             psync.sleepMs(25);
         }
+    }
+
+    fn finish(ctx: *HeadGateWaiter, thread: std.Thread) void {
+        ctx.stop.store(true, .release);
+        ctx.server.releaseGatedResponse();
+        thread.join();
     }
 };
 
@@ -542,14 +572,16 @@ test "L2 headless.run -p and -p --json emit waiting_head and waiting_body repeat
             };
             var cap = try StdioCapture.begin(a, env.root, try std.fmt.allocPrint(a, "run-wait-{s}", .{tag}));
             defer cap.restore();
-            const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{HeadGateWaiter{
+            var waiter_ctx = HeadGateWaiter{
                 .server = slow_server,
                 .watch_path = cap.err_path,
                 .needle = WAIT_HEAD_PREFIX,
                 .min_count = 2,
-            }});
-            const code = try runner.headless.run(app, std.heap.c_allocator, "hi", null, json_output, null);
-            waiter.join();
+            };
+            const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{&waiter_ctx});
+            const run_res = runner.headless.run(app, std.heap.c_allocator, "hi", null, json_output, null);
+            waiter_ctx.finish(waiter);
+            const code = try run_res;
             const captured = try cap.readAll(a);
             try testing.expectEqual(@as(u8, 0), code);
             break :blk captured;
@@ -644,14 +676,16 @@ test "L2 headless.resumeSuspended -p and -p --json emit waiting_head and waiting
             };
             var cap = try StdioCapture.begin(a, env.root, try std.fmt.allocPrint(a, "resume-wait-{s}", .{tag}));
             defer cap.restore();
-            const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{HeadGateWaiter{
+            var waiter_ctx = HeadGateWaiter{
                 .server = slow_server,
                 .watch_path = cap.err_path,
                 .needle = WAIT_HEAD_PREFIX,
                 .min_count = 2,
-            }});
-            const code = try runner.headless.resumeSuspended(app, std.heap.c_allocator, answer_json, json_output);
-            waiter.join();
+            };
+            const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{&waiter_ctx});
+            const run_res = runner.headless.resumeSuspended(app, std.heap.c_allocator, answer_json, json_output);
+            waiter_ctx.finish(waiter);
+            const code = try run_res;
             const captured = try cap.readAll(a);
             try testing.expectEqual(@as(u8, 0), code);
             break :blk .{
@@ -695,14 +729,16 @@ test "L2 headless.run -p --json --stream-json emits wait_notice NDJSON lines for
         };
         var cap = try StdioCapture.begin(a, env.root, "stream-wait");
         defer cap.restore();
-        const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{HeadGateWaiter{
+        var waiter_ctx = HeadGateWaiter{
             .server = slow_server,
             .watch_path = cap.out_path,
             .needle = "\"kind\":\"waiting_head\"",
             .min_count = 2,
-        }});
-        const code = try runner.headless.run(app, std.heap.c_allocator, "hi", null, true, null);
-        waiter.join();
+        };
+        const waiter = try std.Thread.spawn(.{}, HeadGateWaiter.run, .{&waiter_ctx});
+        const run_res = runner.headless.run(app, std.heap.c_allocator, "hi", null, true, null);
+        waiter_ctx.finish(waiter);
+        const code = try run_res;
         const captured = try cap.readAll(a);
         try testing.expectEqual(@as(u8, 0), code);
         break :blk captured;
