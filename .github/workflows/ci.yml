@@ -667,7 +667,7 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: ReleaseSafe core gate
-        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
+        if: ((matrix.checks && env.UNITS != 'false') || (matrix.units && env.UNITS == 'false')) && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
         run: zig build test:lib -Doptimize=ReleaseSafe
       - name: Contract snapshots
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
