@@ -48,6 +48,95 @@ pub const StreamHandle = api_stream.StreamHandle;
 pub const ApiResponse = api_stream.ApiResponse;
 pub const RetryReporter = api_stream.RetryReporter;
 
+pub const WaitNoticeKind = enum {
+    waiting_head,
+    retrying_head_timeout,
+    waiting_body,
+    @"unreachable",
+    connection_dropped,
+    service_busy,
+};
+
+pub const RetryReason = enum {
+    connection_failed,
+    dns_failed,
+    head_timeout,
+    tls_failed,
+    rate_limited,
+    overloaded,
+    server_error,
+    stream_interrupted,
+};
+
+pub fn classifyRetryReason(failure: []const u8) RetryReason {
+    if (std.mem.eql(u8, failure, "UnknownHostName") or
+        std.mem.eql(u8, failure, "NameServerFailure") or
+        std.mem.eql(u8, failure, "TemporaryNameServerFailure") or
+        std.mem.eql(u8, failure, "NoAddressReturned"))
+    {
+        return .dns_failed;
+    }
+    if (std.mem.eql(u8, failure, "HeadTimeout")) return .head_timeout;
+    if (std.mem.eql(u8, failure, "TlsInitializationFailed")) return .tls_failed;
+    if (std.mem.eql(u8, failure, "RateLimited")) return .rate_limited;
+    if (std.mem.eql(u8, failure, "ServiceUnavailable")) return .overloaded;
+    if (std.mem.eql(u8, failure, "ServerError") or std.mem.eql(u8, failure, "BadGateway")) return .server_error;
+    if (std.mem.eql(u8, failure, "StreamStalled") or
+        std.mem.eql(u8, failure, "StreamIncomplete") or
+        std.mem.eql(u8, failure, "RequestFailed"))
+    {
+        return .stream_interrupted;
+    }
+    return .connection_failed;
+}
+
+pub fn isPreSendConnectFailureName(failure: []const u8) bool {
+    return std.mem.eql(u8, failure, "ConnectionRefused") or
+        std.mem.eql(u8, failure, "ConnectFailed") or
+        std.mem.eql(u8, failure, "ConnectionResetByPeer") or
+        std.mem.eql(u8, failure, "HttpConnectionClosing") or
+        std.mem.eql(u8, failure, "BrokenPipe") or
+        std.mem.eql(u8, failure, "TemporaryNameServerFailure") or
+        std.mem.eql(u8, failure, "NameServerFailure") or
+        std.mem.eql(u8, failure, "UnknownHostName") or
+        std.mem.eql(u8, failure, "NoAddressReturned") or
+        std.mem.eql(u8, failure, "NetworkUnreachable") or
+        std.mem.eql(u8, failure, "HostUnreachable") or
+        std.mem.eql(u8, failure, "AddressNotAvailable") or
+        std.mem.eql(u8, failure, "AddressUnavailable") or
+        std.mem.eql(u8, failure, "NetworkDown") or
+        std.mem.eql(u8, failure, "ConnectionTimedOut") or
+        std.mem.eql(u8, failure, "Timeout");
+}
+
+pub const WaitNotice = struct {
+    seq: u64 = 0,
+    active: bool,
+    kind: WaitNoticeKind,
+    elapsed_ms: u64 = 0,
+    remaining_delay_ms: u64 = 0,
+    attempt: u32 = 0,
+    max: u32 = 0,
+    reason: ?RetryReason = null,
+    leave_recovery_note: bool = false,
+    outage_elapsed_ms: u64 = 0,
+};
+
+pub const WaitNoticeSinkFn = *const fn (ctx: *anyopaque, notice: WaitNotice) void;
+
+pub const WaitNoticeSink = struct {
+    ctx: *anyopaque,
+    emit_fn: WaitNoticeSinkFn,
+};
+
+pub const WaitTuning = struct {
+    head_notice_ms: u64 = 20_000,
+    body_notice_ms: u64 = 60_000,
+    repeat_interval_ms: u64 = 60_000,
+    outage_debounce_ms: u64 = 2_000,
+    recovery_note_ms: u64 = 30_000,
+};
+
 /// Registry for in-flight HTTP requests that borrow an AbortSignal.
 /// Concrete transports register only after the request is initialized and
 /// unregister before destroying it. `cancel` runs the transport's shutdown
@@ -94,11 +183,41 @@ pub const RequestAbortRegistry = struct {
 
     const Phase = enum { head, whole_body, sse_body };
 
+    const WaitPhase = enum { connecting_head, backoff, body };
+
+    const WaitWatch = struct {
+        key: *anyopaque,
+        owner_thread: std.Thread.Id,
+        sink: WaitNoticeSink,
+        phase: WaitPhase = .connecting_head,
+        head_started_ms: u64,
+        attempt_connect_started_ms: u64,
+        body_last_progress_ms: u64,
+        body_wait_enabled: bool = true,
+        head_timeout_attempt: u32 = 0,
+        outage_kind: ?WaitNoticeKind = null,
+        outage_reason: ?RetryReason = null,
+        outage_started_ms: ?u64 = null,
+        backoff_end_ms: u64 = 0,
+        attempt: u32 = 1,
+        max: u32 = 0,
+        emitted_active: bool = false,
+        last_emitted_kind: ?WaitNoticeKind = null,
+        last_emitted_attempt: u32 = 0,
+        last_emit_ms: u64 = 0,
+    };
+
+    const PendingDispatch = struct {
+        sink: WaitNoticeSink,
+        notice: WaitNotice,
+    };
+
     const Slot = struct {
         /// Null = not cancellable through an AbortSignal (liveness-only slot).
         signal: ?*const AbortSignal,
-        ctx: *anyopaque,
-        shutdown_fn: ShutdownFn,
+        ctx: ?*anyopaque,
+        shutdown_fn: ?ShutdownFn,
+        wait_key: ?usize = null,
         phase: Phase = .head,
         /// 0 = no liveness monitoring for this request.
         idle_limit_ms: u64 = 0,
@@ -138,7 +257,9 @@ pub const RequestAbortRegistry = struct {
             const signal = active.signal orelse return false;
             if (!signal.isAborted()) return false;
             active.abort_shut_down = true;
-            active.shutdown_fn(active.ctx);
+            if (active.shutdown_fn) |shutdown| {
+                if (active.ctx) |ctx| shutdown(ctx);
+            }
             return true;
         }
     };
@@ -205,8 +326,24 @@ pub const RequestAbortRegistry = struct {
         }
     };
 
+    const MAX_PENDING_RECOVERIES: usize = 128;
+
     mutex: sync.Mutex = .{},
     slots: std.ArrayList(Slot) = .empty,
+    wait_watches: std.ArrayList(WaitWatch) = .empty,
+    wait_tuning: WaitTuning = .{},
+    awake_clock_ms: ?*const fn () u64 = null,
+    wait_seq: u64 = 0,
+    wait_allocator: ?std.mem.Allocator = null,
+    dispatch_thread: ?std.Thread = null,
+    dispatch_thread_id: ?std.Thread.Id = null,
+    dispatch_stop: bool = false,
+    dispatch_cond: sync.Condition = .{},
+    dispatch_idle_cond: sync.Condition = .{},
+    dispatch_in_flight_ctx: ?*anyopaque = null,
+    pending_normals: std.ArrayList(PendingDispatch) = .empty,
+    pending_recoveries: std.ArrayList(PendingDispatch) = .empty,
+    pending_recovery_head: usize = 0,
     monitor: ?std.Thread = null,
     monitor_stop: bool = false,
     /// Set by the monitor, under `mutex`, as it returns because no slot was
@@ -216,6 +353,547 @@ pub const RequestAbortRegistry = struct {
     monitor_cond: sync.Condition = .{},
     keepalive: KeepaliveEvidence = .{},
     keepalive_tuning: KeepaliveTuning = .{},
+
+    fn nowAwakeMs(self: *const RequestAbortRegistry) u64 {
+        return if (self.awake_clock_ms) |clock| clock() else awakeMs();
+    }
+
+    fn ensureDispatchLocked(self: *RequestAbortRegistry) void {
+        if (self.dispatch_thread != null or self.dispatch_stop) return;
+        self.dispatch_thread = platform_thread.spawn(.waiter, dispatchMain, .{self}) catch |err| blk: {
+            log.warn("client", "wait notice dispatcher unavailable ({s})", .{@errorName(err)});
+            break :blk null;
+        };
+    }
+
+    fn enqueueWaitNoticeLocked(self: *RequestAbortRegistry, sink: WaitNoticeSink, raw_notice: WaitNotice, sticky_recovery: bool) void {
+        self.wait_seq += 1;
+        var notice = raw_notice;
+        notice.seq = self.wait_seq;
+        const item = PendingDispatch{ .sink = sink, .notice = notice };
+        if (sticky_recovery) {
+            const queued = self.pending_recoveries.items.len - self.pending_recovery_head;
+            if (queued >= MAX_PENDING_RECOVERIES) {
+                self.pending_recovery_head += 1;
+            }
+            if (self.pending_recovery_head > 0 and
+                (self.pending_recovery_head * 2 >= self.pending_recoveries.items.len or
+                    self.pending_recoveries.items.len >= MAX_PENDING_RECOVERIES))
+            {
+                const remaining = self.pending_recoveries.items.len - self.pending_recovery_head;
+                std.mem.copyForwards(
+                    PendingDispatch,
+                    self.pending_recoveries.items[0..remaining],
+                    self.pending_recoveries.items[self.pending_recovery_head..],
+                );
+                self.pending_recoveries.items.len = remaining;
+                self.pending_recovery_head = 0;
+            }
+            if (self.wait_allocator) |alloc| {
+                self.pending_recoveries.append(alloc, item) catch {
+                    if (self.pending_recoveries.items.len > self.pending_recovery_head) {
+                        self.pending_recoveries.items[self.pending_recoveries.items.len - 1] = item;
+                    }
+                };
+            }
+        } else {
+            var replaced = false;
+            for (self.pending_normals.items) |*existing| {
+                if (existing.sink.ctx == sink.ctx) {
+                    existing.* = item;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                if (self.wait_allocator) |alloc| {
+                    self.pending_normals.append(alloc, item) catch {};
+                }
+            }
+        }
+        self.ensureDispatchLocked();
+        self.dispatch_cond.signal();
+    }
+
+    fn popNextPendingLocked(self: *RequestAbortRegistry) ?PendingDispatch {
+        var best_normal_idx: ?usize = null;
+        var best_normal_seq: u64 = std.math.maxInt(u64);
+        for (self.pending_normals.items, 0..) |item, idx| {
+            if (item.notice.seq < best_normal_seq) {
+                best_normal_seq = item.notice.seq;
+                best_normal_idx = idx;
+            }
+        }
+        const recovery_head: ?PendingDispatch = if (self.pending_recovery_head < self.pending_recoveries.items.len)
+            self.pending_recoveries.items[self.pending_recovery_head]
+        else
+            null;
+        if (recovery_head) |rec| {
+            if (best_normal_idx) |norm_idx| {
+                if (best_normal_seq < rec.notice.seq) {
+                    return self.pending_normals.swapRemove(norm_idx);
+                }
+            }
+            self.pending_recovery_head += 1;
+            if (self.pending_recovery_head == self.pending_recoveries.items.len) {
+                self.pending_recoveries.clearRetainingCapacity();
+                self.pending_recovery_head = 0;
+            }
+            return rec;
+        }
+        if (best_normal_idx) |norm_idx| {
+            return self.pending_normals.swapRemove(norm_idx);
+        }
+        return null;
+    }
+
+    fn hasPendingForSinkLocked(self: *const RequestAbortRegistry, target: *anyopaque) bool {
+        for (self.pending_normals.items) |item| {
+            if (item.sink.ctx == target) return true;
+        }
+        for (self.pending_recoveries.items[self.pending_recovery_head..]) |item| {
+            if (item.sink.ctx == target) return true;
+        }
+        return false;
+    }
+
+    fn hasAnyPendingLocked(self: *const RequestAbortRegistry) bool {
+        return self.pending_normals.items.len > 0 or
+            self.pending_recovery_head < self.pending_recoveries.items.len;
+    }
+
+    fn dropPendingForSinkLocked(self: *RequestAbortRegistry, target: *anyopaque) void {
+        var idx: usize = 0;
+        while (idx < self.pending_normals.items.len) {
+            if (self.pending_normals.items[idx].sink.ctx == target) {
+                _ = self.pending_normals.swapRemove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        var write_idx: usize = self.pending_recovery_head;
+        var read_idx: usize = self.pending_recovery_head;
+        while (read_idx < self.pending_recoveries.items.len) : (read_idx += 1) {
+            const item = self.pending_recoveries.items[read_idx];
+            if (item.sink.ctx != target) {
+                self.pending_recoveries.items[write_idx] = item;
+                write_idx += 1;
+            }
+        }
+        self.pending_recoveries.items.len = write_idx;
+        if (self.pending_recovery_head == self.pending_recoveries.items.len) {
+            self.pending_recoveries.clearRetainingCapacity();
+            self.pending_recovery_head = 0;
+        }
+    }
+
+    fn currentThreadWaitKeyLocked(self: *const RequestAbortRegistry) ?usize {
+        const tid = std.Thread.getCurrentId();
+        var idx = self.wait_watches.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const w = self.wait_watches.items[idx];
+            if (w.owner_thread == tid) return @intFromPtr(w.key);
+        }
+        return null;
+    }
+
+    fn dispatchMain(self: *RequestAbortRegistry) void {
+        self.mutex.lock();
+        self.dispatch_thread_id = std.Thread.getCurrentId();
+        while (true) {
+            if (self.popNextPendingLocked()) |item| {
+                self.dispatch_in_flight_ctx = item.sink.ctx;
+                self.mutex.unlock();
+                item.sink.emit_fn(item.sink.ctx, item.notice);
+                self.mutex.lock();
+                self.dispatch_in_flight_ctx = null;
+                self.dispatch_idle_cond.broadcast();
+                continue;
+            }
+            if (self.dispatch_stop) break;
+            self.dispatch_cond.wait(&self.mutex);
+        }
+        self.dispatch_thread_id = null;
+        self.dispatch_idle_cond.broadcast();
+        self.mutex.unlock();
+    }
+
+    pub fn beginWaitWatch(
+        self: *RequestAbortRegistry,
+        allocator: std.mem.Allocator,
+        key: *anyopaque,
+        sink: WaitNoticeSink,
+        body_wait_enabled: bool,
+    ) error{OutOfMemory}!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const alloc = self.wait_allocator orelse blk: {
+            self.wait_allocator = allocator;
+            break :blk allocator;
+        };
+        const now = self.nowAwakeMs();
+        const tid = std.Thread.getCurrentId();
+        try self.pending_normals.ensureUnusedCapacity(alloc, 1);
+        for (self.wait_watches.items) |*w| {
+            if (w.key != key) continue;
+            w.* = .{
+                .key = key,
+                .owner_thread = tid,
+                .sink = sink,
+                .phase = .connecting_head,
+                .head_started_ms = now,
+                .attempt_connect_started_ms = now,
+                .body_last_progress_ms = now,
+                .body_wait_enabled = body_wait_enabled,
+            };
+            self.ensureMonitorLocked();
+            return;
+        }
+        try self.wait_watches.append(alloc, .{
+            .key = key,
+            .owner_thread = tid,
+            .sink = sink,
+            .phase = .connecting_head,
+            .head_started_ms = now,
+            .attempt_connect_started_ms = now,
+            .body_last_progress_ms = now,
+            .body_wait_enabled = body_wait_enabled,
+        });
+        self.ensureMonitorLocked();
+    }
+
+    pub fn noteWaitRetryScheduled(
+        self: *RequestAbortRegistry,
+        key: *anyopaque,
+        reason: RetryReason,
+        next_attempt: u32,
+        max: u32,
+        delay_ms: u64,
+        pre_send_connect: bool,
+    ) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const now = self.nowAwakeMs();
+        for (self.wait_watches.items) |*w| {
+            if (w.key != key) continue;
+            if (reason == .head_timeout or w.head_timeout_attempt > 0) {
+                w.head_timeout_attempt = next_attempt;
+                w.phase = .backoff;
+                w.backoff_end_ms = now +| delay_ms;
+                w.attempt = next_attempt;
+                w.max = max;
+                const elapsed = now -| w.head_started_ms;
+                w.emitted_active = true;
+                w.last_emitted_kind = .retrying_head_timeout;
+                w.last_emitted_attempt = next_attempt;
+                w.last_emit_ms = now;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = true,
+                    .kind = .retrying_head_timeout,
+                    .elapsed_ms = elapsed,
+                    .remaining_delay_ms = delay_ms,
+                    .attempt = next_attempt,
+                    .max = max,
+                    .reason = .head_timeout,
+                }, false);
+                return;
+            }
+            const kind: WaitNoticeKind = if (pre_send_connect or reason == .connection_failed or reason == .dns_failed or reason == .tls_failed)
+                .@"unreachable"
+            else if (reason == .stream_interrupted)
+                .connection_dropped
+            else
+                .service_busy;
+            if (w.outage_started_ms == null) {
+                w.outage_started_ms = if (kind == .@"unreachable") w.attempt_connect_started_ms else now;
+            }
+            w.outage_kind = kind;
+            w.outage_reason = reason;
+            w.phase = .backoff;
+            w.backoff_end_ms = now +| delay_ms;
+            w.attempt = next_attempt;
+            w.max = max;
+            const outage_ms = now -| (w.outage_started_ms orelse now);
+            if (outage_ms >= self.wait_tuning.outage_debounce_ms) {
+                w.emitted_active = true;
+                w.last_emitted_kind = kind;
+                w.last_emitted_attempt = next_attempt;
+                w.last_emit_ms = now;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = true,
+                    .kind = kind,
+                    .elapsed_ms = outage_ms,
+                    .remaining_delay_ms = delay_ms,
+                    .attempt = next_attempt,
+                    .max = max,
+                    .reason = reason,
+                    .outage_elapsed_ms = outage_ms,
+                }, false);
+            }
+            return;
+        }
+    }
+
+    pub fn noteWaitRetryAttemptStart(
+        self: *RequestAbortRegistry,
+        key: *anyopaque,
+        attempt: u32,
+        max: u32,
+    ) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const now = self.nowAwakeMs();
+        for (self.wait_watches.items) |*w| {
+            if (w.key != key) continue;
+            w.phase = .connecting_head;
+            w.backoff_end_ms = 0;
+            w.attempt = attempt;
+            w.max = max;
+            w.attempt_connect_started_ms = now;
+            if (w.head_timeout_attempt > 0) {
+                w.head_timeout_attempt = attempt;
+                const elapsed = now -| w.head_started_ms;
+                w.emitted_active = true;
+                w.last_emitted_kind = .retrying_head_timeout;
+                w.last_emitted_attempt = attempt;
+                w.last_emit_ms = now;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = true,
+                    .kind = .retrying_head_timeout,
+                    .elapsed_ms = elapsed,
+                    .remaining_delay_ms = 0,
+                    .attempt = attempt,
+                    .max = max,
+                    .reason = .head_timeout,
+                }, false);
+            } else if (w.emitted_active) {
+                if (w.outage_kind) |kind| {
+                    const outage_ms = now -| (w.outage_started_ms orelse now);
+                    w.last_emitted_kind = kind;
+                    w.last_emitted_attempt = attempt;
+                    w.last_emit_ms = now;
+                    self.enqueueWaitNoticeLocked(w.sink, .{
+                        .active = true,
+                        .kind = kind,
+                        .elapsed_ms = outage_ms,
+                        .remaining_delay_ms = 0,
+                        .attempt = attempt,
+                        .max = max,
+                        .reason = w.outage_reason,
+                        .outage_elapsed_ms = outage_ms,
+                    }, false);
+                }
+            }
+            return;
+        }
+    }
+
+    pub fn noteWaitHeadAccepted(self: *RequestAbortRegistry, key: *anyopaque) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const now = self.nowAwakeMs();
+        for (self.wait_watches.items) |*w| {
+            if (w.key != key) continue;
+            const had_network_outage = w.outage_kind == .@"unreachable" or w.outage_kind == .connection_dropped;
+            const outage_ms: u64 = if (w.outage_started_ms) |started| now -| started else 0;
+            const leave_note = had_network_outage and outage_ms >= self.wait_tuning.recovery_note_ms;
+            if (w.emitted_active or leave_note) {
+                const kind = w.last_emitted_kind orelse w.outage_kind orelse .waiting_head;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = false,
+                    .kind = kind,
+                    .leave_recovery_note = leave_note,
+                    .outage_elapsed_ms = if (had_network_outage) outage_ms else 0,
+                }, leave_note);
+            }
+            w.head_timeout_attempt = 0;
+            w.outage_kind = null;
+            w.outage_reason = null;
+            w.outage_started_ms = null;
+            w.backoff_end_ms = 0;
+            w.emitted_active = false;
+            w.last_emitted_kind = null;
+            w.last_emitted_attempt = 0;
+            w.last_emit_ms = 0;
+            w.phase = .body;
+            w.body_last_progress_ms = now;
+            return;
+        }
+    }
+
+    pub fn noteWaitBodyProgress(self: *RequestAbortRegistry, key: *anyopaque) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const now = self.nowAwakeMs();
+        for (self.wait_watches.items) |*w| {
+            if (w.key != key) continue;
+            w.body_last_progress_ms = now;
+            if (w.emitted_active and w.last_emitted_kind == .waiting_body) {
+                w.emitted_active = false;
+                w.last_emitted_kind = null;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = false,
+                    .kind = .waiting_body,
+                }, false);
+            }
+            return;
+        }
+    }
+
+    pub fn endWaitWatch(self: *RequestAbortRegistry, key: *anyopaque) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const key_addr = @intFromPtr(key);
+        for (self.slots.items) |*active| {
+            if (active.wait_key == key_addr) active.wait_key = null;
+        }
+        const on_dispatch_thread = if (self.dispatch_thread_id) |tid|
+            tid == std.Thread.getCurrentId()
+        else
+            false;
+        var sink_ctx: ?*anyopaque = null;
+        for (self.wait_watches.items, 0..) |w, idx| {
+            if (w.key != key) continue;
+            sink_ctx = w.sink.ctx;
+            if (!on_dispatch_thread and w.emitted_active) {
+                const kind = w.last_emitted_kind orelse w.outage_kind orelse .waiting_head;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = false,
+                    .kind = kind,
+                }, false);
+            }
+            _ = self.wait_watches.swapRemove(idx);
+            break;
+        }
+        const target = sink_ctx orelse return;
+        if (on_dispatch_thread) {
+            self.dropPendingForSinkLocked(target);
+            return;
+        }
+        while (true) {
+            const has_pending = self.hasPendingForSinkLocked(target);
+            const in_flight = self.dispatch_in_flight_ctx == target;
+            if (!has_pending and !in_flight) break;
+            if (self.dispatch_thread == null) {
+                self.dropPendingForSinkLocked(target);
+                break;
+            }
+            self.dispatch_idle_cond.wait(&self.mutex);
+        }
+    }
+
+    fn tickWaitWatchesLocked(self: *RequestAbortRegistry, now: u64) void {
+        for (self.wait_watches.items) |*w| {
+            if (w.head_timeout_attempt > 0) {
+                const elapsed = now -| w.head_started_ms;
+                const rem = if (w.phase == .backoff) w.backoff_end_ms -| now else 0;
+                const due = !w.emitted_active or
+                    w.last_emitted_kind != .retrying_head_timeout or
+                    w.last_emitted_attempt != w.head_timeout_attempt or
+                    (now -| w.last_emit_ms) >= self.wait_tuning.repeat_interval_ms;
+                if (due) {
+                    w.emitted_active = true;
+                    w.last_emitted_kind = .retrying_head_timeout;
+                    w.last_emitted_attempt = w.head_timeout_attempt;
+                    w.last_emit_ms = now;
+                    self.enqueueWaitNoticeLocked(w.sink, .{
+                        .active = true,
+                        .kind = .retrying_head_timeout,
+                        .elapsed_ms = elapsed,
+                        .remaining_delay_ms = rem,
+                        .attempt = w.head_timeout_attempt,
+                        .max = w.max,
+                        .reason = .head_timeout,
+                    }, false);
+                }
+                continue;
+            }
+            if (w.outage_kind) |kind| {
+                const outage_ms = now -| (w.outage_started_ms orelse now);
+                if (outage_ms < self.wait_tuning.outage_debounce_ms) continue;
+                const rem = if (w.phase == .backoff) w.backoff_end_ms -| now else 0;
+                const due = !w.emitted_active or
+                    w.last_emitted_kind != kind or
+                    w.last_emitted_attempt != w.attempt or
+                    (now -| w.last_emit_ms) >= self.wait_tuning.repeat_interval_ms;
+                if (due) {
+                    w.emitted_active = true;
+                    w.last_emitted_kind = kind;
+                    w.last_emitted_attempt = w.attempt;
+                    w.last_emit_ms = now;
+                    self.enqueueWaitNoticeLocked(w.sink, .{
+                        .active = true,
+                        .kind = kind,
+                        .elapsed_ms = outage_ms,
+                        .remaining_delay_ms = rem,
+                        .attempt = w.attempt,
+                        .max = w.max,
+                        .reason = w.outage_reason,
+                        .outage_elapsed_ms = outage_ms,
+                    }, false);
+                }
+                continue;
+            }
+            switch (w.phase) {
+                .connecting_head => {
+                    const elapsed = now -| w.head_started_ms;
+                    if (elapsed < self.wait_tuning.head_notice_ms) continue;
+                    const due = !w.emitted_active or
+                        w.last_emitted_kind != .waiting_head or
+                        (now -| w.last_emit_ms) >= self.wait_tuning.repeat_interval_ms;
+                    if (due) {
+                        w.emitted_active = true;
+                        w.last_emitted_kind = .waiting_head;
+                        w.last_emit_ms = now;
+                        self.enqueueWaitNoticeLocked(w.sink, .{
+                            .active = true,
+                            .kind = .waiting_head,
+                            .elapsed_ms = elapsed,
+                        }, false);
+                    }
+                },
+                .body => {
+                    if (!w.body_wait_enabled) continue;
+                    const idle = now -| w.body_last_progress_ms;
+                    if (idle < self.wait_tuning.body_notice_ms) continue;
+                    const due = !w.emitted_active or
+                        w.last_emitted_kind != .waiting_body or
+                        (now -| w.last_emit_ms) >= self.wait_tuning.repeat_interval_ms;
+                    if (due) {
+                        w.emitted_active = true;
+                        w.last_emitted_kind = .waiting_body;
+                        w.last_emit_ms = now;
+                        self.enqueueWaitNoticeLocked(w.sink, .{
+                            .active = true,
+                            .kind = .waiting_body,
+                            .elapsed_ms = idle,
+                        }, false);
+                    }
+                },
+                .backoff => {},
+            }
+        }
+    }
+
+    pub fn tickWaitWatchesForTest(self: *RequestAbortRegistry, now_ms: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.tickWaitWatchesLocked(now_ms);
+    }
+
+    pub fn flushWaitDispatchForTest(self: *RequestAbortRegistry) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.dispatch_thread_id) |tid| {
+            if (tid == std.Thread.getCurrentId()) return;
+        }
+        while (self.dispatch_thread != null and
+            (self.hasAnyPendingLocked() or self.dispatch_in_flight_ctx != null))
+        {
+            self.dispatch_idle_cond.wait(&self.mutex);
+        }
+    }
 
     pub fn register(
         self: *RequestAbortRegistry,
@@ -245,6 +923,7 @@ pub const RequestAbortRegistry = struct {
             .signal = signal,
             .ctx = ctx,
             .shutdown_fn = shutdown_fn,
+            .wait_key = self.currentThreadWaitKeyLocked(),
             .idle_limit_ms = idle_limit_ms,
             .last_activity_ms = now,
             .last_transport_ms = now,
@@ -253,6 +932,17 @@ pub const RequestAbortRegistry = struct {
         // published its request in this registry.
         _ = self.slots.items[self.slots.items.len - 1].shutDownIfAborted();
         self.ensureMonitorLocked();
+    }
+
+    pub fn bindMonitoredToWaitWatch(self: *RequestAbortRegistry, ctx: *anyopaque, wait_key: *anyopaque) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const key_addr = @intFromPtr(wait_key);
+        for (self.slots.items) |*active| {
+            if (active.ctx != ctx) continue;
+            active.wait_key = key_addr;
+            return;
+        }
     }
 
     /// Spawn the monitor thread when a slot needs watching and none is
@@ -318,7 +1008,9 @@ pub const RequestAbortRegistry = struct {
         for (self.slots.items) |*active| {
             if (active.signal != signal) continue;
             active.abort_shut_down = true;
-            active.shutdown_fn(active.ctx);
+            if (active.shutdown_fn) |shutdown| {
+                if (active.ctx) |ctx| shutdown(ctx);
+            }
         }
     }
 
@@ -338,6 +1030,8 @@ pub const RequestAbortRegistry = struct {
     pub fn touch(self: *RequestAbortRegistry, ctx: *anyopaque) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        var matched_wait_key: ?usize = null;
+        var found = false;
         for (self.slots.items) |*active| {
             if (active.ctx == ctx) {
                 const now = monotonicMs();
@@ -347,8 +1041,27 @@ pub const RequestAbortRegistry = struct {
                 // The read that carried this line ended its silence with
                 // progress, not with a keepalive.
                 active.unsampled_read = false;
-                return;
+                matched_wait_key = active.wait_key;
+                found = true;
+                break;
             }
+        }
+        if (!found) return;
+        const wait_key = matched_wait_key orelse return;
+        const now_awake = self.nowAwakeMs();
+        for (self.wait_watches.items) |*w| {
+            if (@intFromPtr(w.key) != wait_key) continue;
+            if (w.phase != .body) return;
+            w.body_last_progress_ms = now_awake;
+            if (w.emitted_active and w.last_emitted_kind == .waiting_body) {
+                w.emitted_active = false;
+                w.last_emitted_kind = null;
+                self.enqueueWaitNoticeLocked(w.sink, .{
+                    .active = false,
+                    .kind = .waiting_body,
+                }, false);
+            }
+            return;
         }
     }
 
@@ -425,7 +1138,9 @@ pub const RequestAbortRegistry = struct {
                 active.stalled_limit_ms,
                 transport_idle,
             });
-            active.shutdown_fn(active.ctx);
+            if (active.shutdown_fn) |shutdown| {
+                if (active.ctx) |ctx| shutdown(ctx);
+            }
             reaped += 1;
         }
         return reaped;
@@ -464,6 +1179,7 @@ pub const RequestAbortRegistry = struct {
             // deinit signals the condition so a stop never waits a full tick.
             _ = self.monitor_cond.timedWait(&self.mutex, MONITOR_TICK_MS * std.time.ns_per_ms);
             if (self.monitor_stop) break;
+            self.tickWaitWatchesLocked(self.nowAwakeMs());
             self.mutex.unlock();
             _ = self.reapAborted();
             _ = self.reapStalled(monotonicMs());
@@ -478,6 +1194,7 @@ pub const RequestAbortRegistry = struct {
     /// Whether a slot can still stall or be aborted: not shut down yet, and
     /// monitored or cancellable through a signal.
     fn watchingLocked(self: *const RequestAbortRegistry) bool {
+        if (self.wait_watches.items.len > 0) return true;
         for (self.slots.items) |active| {
             if (active.stalled_after_ms != null or active.abort_shut_down) continue;
             if (active.idle_limit_ms != 0 or active.signal != null) return true;
@@ -485,26 +1202,56 @@ pub const RequestAbortRegistry = struct {
         return false;
     }
 
+    pub fn isOnDispatchThread(self: *RequestAbortRegistry) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return if (self.dispatch_thread_id) |tid|
+            tid == std.Thread.getCurrentId()
+        else
+            false;
+    }
+
     pub fn deinit(
         self: *RequestAbortRegistry,
         allocator: std.mem.Allocator,
     ) void {
         self.mutex.lock();
+        const on_dispatch_thread = if (self.dispatch_thread_id) |tid|
+            tid == std.Thread.getCurrentId()
+        else
+            false;
+        if (on_dispatch_thread) {
+            self.mutex.unlock();
+            @panic("RequestAbortRegistry.deinit cannot be called from wait_notice callback");
+        }
         self.monitor_stop = true;
         self.monitor_cond.broadcast();
+        self.dispatch_stop = true;
+        self.dispatch_cond.broadcast();
         const monitor = self.monitor;
         self.monitor = null;
+        const dispatch = self.dispatch_thread;
+        self.dispatch_thread = null;
         self.mutex.unlock();
         if (monitor) |thread| thread.join();
+        if (dispatch) |thread| thread.join();
         self.mutex.lock();
         defer self.mutex.unlock();
         std.debug.assert(self.slots.items.len == 0);
+        const wait_alloc = self.wait_allocator orelse allocator;
         self.slots.deinit(allocator);
+        self.wait_watches.deinit(wait_alloc);
+        self.pending_normals.deinit(wait_alloc);
+        self.pending_recoveries.deinit(wait_alloc);
     }
 };
 
 fn monotonicMs() u64 {
     return @intCast(@max(@import("metacodes-base").util.time.nowMs(), 0));
+}
+
+fn awakeMs() u64 {
+    return @intCast(@max(@import("metacodes-base").util.time.awakeNowMs(), 0));
 }
 
 /// provider+model 的能力查询(P2 落 capability 表;P0 先留枚举 + 占位)。
@@ -671,8 +1418,18 @@ pub const Provider = struct {
     /// The route to this provider's model (see `ProviderRoute`). Null for a
     /// provider that has no delegable route (synthetic, test, or sealed).
     routeFn: ?*const fn (ctx: *anyopaque) ?ProviderRoute = null,
+    waitRegistryFn: ?*const fn (ctx: *anyopaque) ?*RequestAbortRegistry = null,
+    bodyWaitEnabledFn: ?*const fn (ctx: *anyopaque) bool = null,
 
     // ── 便利转发 ──────────────────────────────────────────────────────────
+    pub inline fn waitRegistry(self: Provider) ?*RequestAbortRegistry {
+        const f = self.waitRegistryFn orelse return null;
+        return f(self.ctx);
+    }
+    pub inline fn bodyWaitEnabled(self: Provider) bool {
+        const f = self.bodyWaitEnabledFn orelse return true;
+        return f(self.ctx);
+    }
     pub inline fn route(self: Provider) ?ProviderRoute {
         const f = self.routeFn orelse return null;
         return f(self.ctx);
@@ -1269,4 +2026,589 @@ test "RequestAbortRegistry: an armed endpoint whose keepalives keep arriving is 
     try std.testing.expectEqual(@as(usize, 0), quiet_registry.reapStalled(quiet_base + 1_799_999));
     try std.testing.expectEqual(@as(usize, 1), quiet_registry.reapStalled(quiet_base + 1_800_000));
     try std.testing.expectEqual(RequestAbortRegistry.Stall.Cause.no_progress, (quiet_registry.stalled(@ptrCast(&quiet)) orelse return error.TestExpectedStall).cause);
+}
+
+test "RequestAbortRegistry wait_notice: debounce, thresholds, head_timeout non-regression, sticky recovery and monotonic seq" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const Recorder = struct {
+        mutex: sync.Mutex = .{},
+        cond: sync.Condition = .{},
+        events: std.ArrayList(WaitNotice) = .empty,
+        block_on_first: bool = false,
+        entered_first: bool = false,
+        release_first: bool = false,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.events.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, notice: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            self.events.append(self.alloc, notice) catch {};
+            if (self.block_on_first and !self.entered_first) {
+                self.entered_first = true;
+                self.cond.broadcast();
+                while (!self.release_first) self.cond.wait(&self.mutex);
+            }
+            self.mutex.unlock();
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.awake_clock_ms = Clock.read;
+
+    var rec = Recorder{ .alloc = a };
+    defer rec.deinit();
+    var watch_key: u8 = 0;
+
+    Clock.set(10_000);
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&rec), .emit_fn = Recorder.emit }, true);
+    registry.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 10, 500, true);
+    Clock.set(11_500);
+    registry.tickWaitWatchesForTest(11_500);
+    registry.noteWaitHeadAccepted(@ptrCast(&watch_key));
+    registry.flushWaitDispatchForTest();
+    rec.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 0), rec.events.items.len);
+    rec.mutex.unlock();
+
+    Clock.set(20_000);
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&rec), .emit_fn = Recorder.emit }, true);
+    Clock.set(39_999);
+    registry.tickWaitWatchesForTest(39_999);
+    registry.flushWaitDispatchForTest();
+    rec.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 0), rec.events.items.len);
+    rec.mutex.unlock();
+
+    Clock.set(40_000);
+    registry.tickWaitWatchesForTest(40_000);
+    registry.flushWaitDispatchForTest();
+    rec.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 1), rec.events.items.len);
+    try std.testing.expect(rec.events.items[0].active);
+    try std.testing.expectEqual(WaitNoticeKind.waiting_head, rec.events.items[0].kind);
+    try std.testing.expectEqual(@as(u64, 20_000), rec.events.items[0].elapsed_ms);
+    rec.mutex.unlock();
+
+    Clock.set(100_000);
+    registry.tickWaitWatchesForTest(100_000);
+    registry.flushWaitDispatchForTest();
+    rec.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 2), rec.events.items.len);
+    try std.testing.expectEqual(WaitNoticeKind.waiting_head, rec.events.items[1].kind);
+    try std.testing.expectEqual(@as(u64, 80_000), rec.events.items[1].elapsed_ms);
+    rec.mutex.unlock();
+
+    registry.noteWaitRetryScheduled(@ptrCast(&watch_key), .head_timeout, 2, 3, 1_000, false);
+    Clock.set(101_000);
+    registry.noteWaitRetryAttemptStart(@ptrCast(&watch_key), 2, 3);
+    Clock.set(125_000);
+    registry.tickWaitWatchesForTest(125_000);
+    registry.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 3, 3, 2_000, true);
+    registry.flushWaitDispatchForTest();
+    rec.mutex.lock();
+    try std.testing.expect(rec.events.items.len >= 3);
+    const last_ht = rec.events.items[rec.events.items.len - 1];
+    try std.testing.expectEqual(WaitNoticeKind.retrying_head_timeout, last_ht.kind);
+    try std.testing.expectEqual(@as(u32, 3), last_ht.attempt);
+    rec.mutex.unlock();
+
+    Clock.set(126_000);
+    registry.noteWaitHeadAccepted(@ptrCast(&watch_key));
+    registry.flushWaitDispatchForTest();
+    Clock.set(186_000);
+    registry.tickWaitWatchesForTest(186_000);
+    registry.flushWaitDispatchForTest();
+    Clock.set(246_000);
+    registry.tickWaitWatchesForTest(246_000);
+    registry.flushWaitDispatchForTest();
+    rec.mutex.lock();
+    var body_hits: usize = 0;
+    for (rec.events.items) |ev| {
+        if (ev.active and ev.kind == .waiting_body) body_hits += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), body_hits);
+    rec.mutex.unlock();
+
+    registry.noteWaitBodyProgress(@ptrCast(&watch_key));
+    registry.flushWaitDispatchForTest();
+
+    rec.mutex.lock();
+    rec.events.clearRetainingCapacity();
+    rec.block_on_first = true;
+    rec.entered_first = false;
+    rec.release_first = false;
+    rec.mutex.unlock();
+
+    Clock.set(300_000);
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&rec), .emit_fn = Recorder.emit }, true);
+    registry.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 20, 1_000, true);
+    Clock.set(302_500);
+    registry.tickWaitWatchesForTest(302_500);
+
+    rec.mutex.lock();
+    while (!rec.entered_first) rec.cond.wait(&rec.mutex);
+    rec.mutex.unlock();
+
+    Clock.set(335_000);
+    registry.noteWaitHeadAccepted(@ptrCast(&watch_key));
+    Clock.set(396_000);
+    registry.tickWaitWatchesForTest(396_000);
+
+    rec.mutex.lock();
+    rec.release_first = true;
+    rec.cond.broadcast();
+    rec.mutex.unlock();
+
+    registry.endWaitWatch(@ptrCast(&watch_key));
+    rec.mutex.lock();
+    defer rec.mutex.unlock();
+    var saw_recovery = false;
+    var prev_seq: u64 = 0;
+    for (rec.events.items) |ev| {
+        try std.testing.expect(ev.seq > prev_seq);
+        prev_seq = ev.seq;
+        if (!ev.active and ev.leave_recovery_note and ev.outage_elapsed_ms == 35_000) {
+            saw_recovery = true;
+        }
+    }
+    try std.testing.expect(saw_recovery);
+}
+
+test "RequestAbortRegistry wait_notice: wedged callback never blocks reapStalled or abort" {
+    const a = std.testing.allocator;
+    const Latch = struct {
+        mutex: sync.Mutex = .{},
+        cond: sync.Condition = .{},
+        entered: bool = false,
+        release: bool = false,
+
+        fn emit(raw: *anyopaque, _: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            self.entered = true;
+            self.cond.broadcast();
+            while (!self.release) self.cond.wait(&self.mutex);
+            self.mutex.unlock();
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.wait_tuning.head_notice_ms = 0;
+
+    var latch = Latch{};
+    var watch_key: u8 = 0;
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&latch), .emit_fn = Latch.emit }, true);
+    registry.tickWaitWatchesForTest(registry.nowAwakeMs());
+
+    latch.mutex.lock();
+    while (!latch.entered) latch.cond.wait(&latch.mutex);
+    latch.mutex.unlock();
+
+    var probe = LivenessProbe{};
+    var signal = AbortSignal.init();
+    try registry.registerMonitored(a, &signal, @ptrCast(&probe), LivenessProbe.shutdown, 100);
+    defer registry.unregister(@ptrCast(&probe));
+
+    const t0 = monotonicMs();
+    signal.abort(.user_ctrl_c);
+    registry.cancel(&signal);
+    const reaped = registry.reapStalled(t0 + 500);
+    const dt = monotonicMs() -| t0;
+    try std.testing.expect(dt < 100);
+    try std.testing.expectEqual(@as(u32, 1), probe.shutdowns.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), reaped);
+
+    latch.mutex.lock();
+    latch.release = true;
+    latch.cond.broadcast();
+    latch.mutex.unlock();
+
+    registry.endWaitWatch(@ptrCast(&watch_key));
+}
+
+test "RequestAbortRegistry wait_notice: touch only updates matching slot wait_key, never other concurrent watch" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const Recorder = struct {
+        mutex: sync.Mutex = .{},
+        events: std.ArrayList(WaitNotice) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.events.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, notice: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.events.append(self.alloc, notice) catch {};
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.awake_clock_ms = Clock.read;
+
+    var rec_a = Recorder{ .alloc = a };
+    defer rec_a.deinit();
+    var rec_b = Recorder{ .alloc = a };
+    defer rec_b.deinit();
+
+    var key_a: u8 = 0;
+    var key_b: u8 = 0;
+    var probe_a = LivenessProbe{};
+    var probe_b = LivenessProbe{};
+    var probe_unbound = LivenessProbe{};
+
+    Clock.set(10_000);
+    try registry.registerMonitored(a, null, @ptrCast(&probe_unbound), LivenessProbe.shutdown, 60_000);
+    defer registry.unregister(@ptrCast(&probe_unbound));
+
+    try registry.beginWaitWatch(a, @ptrCast(&key_a), .{ .ctx = @ptrCast(&rec_a), .emit_fn = Recorder.emit }, true);
+    try registry.registerMonitored(a, null, @ptrCast(&probe_a), LivenessProbe.shutdown, 60_000);
+    defer registry.unregister(@ptrCast(&probe_a));
+    registry.noteWaitHeadAccepted(@ptrCast(&key_a));
+
+    try registry.beginWaitWatch(a, @ptrCast(&key_b), .{ .ctx = @ptrCast(&rec_b), .emit_fn = Recorder.emit }, true);
+    try registry.registerMonitored(a, null, @ptrCast(&probe_b), LivenessProbe.shutdown, 60_000);
+    defer registry.unregister(@ptrCast(&probe_b));
+    registry.noteWaitHeadAccepted(@ptrCast(&key_b));
+
+    Clock.set(40_000);
+    registry.touch(@ptrCast(&probe_b));
+    registry.touch(@ptrCast(&probe_unbound));
+    registry.tickWaitWatchesForTest(40_000);
+    registry.flushWaitDispatchForTest();
+
+    Clock.set(70_000);
+    registry.touch(@ptrCast(&probe_b));
+    registry.touch(@ptrCast(&probe_unbound));
+    registry.tickWaitWatchesForTest(70_000);
+    registry.flushWaitDispatchForTest();
+
+    rec_a.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 1), rec_a.events.items.len);
+    try std.testing.expect(rec_a.events.items[0].active);
+    try std.testing.expectEqual(WaitNoticeKind.waiting_body, rec_a.events.items[0].kind);
+    try std.testing.expectEqual(@as(u64, 60_000), rec_a.events.items[0].elapsed_ms);
+    rec_a.mutex.unlock();
+
+    Clock.set(80_000);
+    registry.touch(@ptrCast(&probe_b));
+    registry.touch(@ptrCast(&probe_unbound));
+    registry.flushWaitDispatchForTest();
+
+    rec_a.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 1), rec_a.events.items.len);
+    rec_a.mutex.unlock();
+
+    Clock.set(90_000);
+    registry.touch(@ptrCast(&probe_a));
+    registry.flushWaitDispatchForTest();
+
+    rec_a.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 2), rec_a.events.items.len);
+    try std.testing.expect(!rec_a.events.items[1].active);
+    try std.testing.expectEqual(WaitNoticeKind.waiting_body, rec_a.events.items[1].kind);
+    rec_a.mutex.unlock();
+
+    rec_b.mutex.lock();
+    try std.testing.expectEqual(@as(usize, 0), rec_b.events.items.len);
+    rec_b.mutex.unlock();
+
+    registry.endWaitWatch(@ptrCast(&key_a));
+    registry.endWaitWatch(@ptrCast(&key_b));
+}
+
+test "RequestAbortRegistry wait_notice: per-sink isolation, multi-recovery FIFO preservation, and strict global seq order" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const Entry = struct {
+        sink_id: u8,
+        notice: WaitNotice,
+    };
+    const Shared = struct {
+        mutex: sync.Mutex = .{},
+        cond: sync.Condition = .{},
+        block_first: bool = true,
+        entered_first: bool = false,
+        release_first: bool = false,
+        entries: std.ArrayList(Entry) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.entries.deinit(self.alloc);
+        }
+    };
+    const SinkCtx = struct {
+        id: u8,
+        shared: *Shared,
+
+        fn emit(raw: *anyopaque, notice: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const s = self.shared;
+            s.mutex.lock();
+            if (s.block_first) {
+                s.block_first = false;
+                s.entered_first = true;
+                s.cond.broadcast();
+                while (!s.release_first) s.cond.wait(&s.mutex);
+            }
+            s.entries.append(s.alloc, .{ .sink_id = self.id, .notice = notice }) catch {};
+            s.mutex.unlock();
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.awake_clock_ms = Clock.read;
+
+    var shared = Shared{ .alloc = a };
+    defer shared.deinit();
+    var sink_a = SinkCtx{ .id = 1, .shared = &shared };
+    var sink_b = SinkCtx{ .id = 2, .shared = &shared };
+    var key_a: u8 = 0;
+    var key_b: u8 = 0;
+
+    Clock.set(1_000);
+    try registry.beginWaitWatch(a, @ptrCast(&key_a), .{ .ctx = @ptrCast(&sink_a), .emit_fn = SinkCtx.emit }, true);
+    try registry.beginWaitWatch(a, @ptrCast(&key_b), .{ .ctx = @ptrCast(&sink_b), .emit_fn = SinkCtx.emit }, true);
+
+    registry.noteWaitRetryScheduled(@ptrCast(&key_a), .connection_failed, 2, 20, 1_000, true);
+    Clock.set(3_500);
+    registry.tickWaitWatchesForTest(3_500);
+
+    shared.mutex.lock();
+    while (!shared.entered_first) shared.cond.wait(&shared.mutex);
+    shared.mutex.unlock();
+
+    Clock.set(22_000);
+    registry.tickWaitWatchesForTest(22_000);
+
+    Clock.set(35_000);
+    registry.noteWaitHeadAccepted(@ptrCast(&key_a));
+
+    Clock.set(96_000);
+    registry.tickWaitWatchesForTest(96_000);
+
+    registry.noteWaitRetryScheduled(@ptrCast(&key_a), .connection_failed, 2, 20, 1_000, true);
+    Clock.set(130_000);
+    registry.noteWaitHeadAccepted(@ptrCast(&key_a));
+
+    shared.mutex.lock();
+    shared.release_first = true;
+    shared.cond.broadcast();
+    shared.mutex.unlock();
+
+    registry.endWaitWatch(@ptrCast(&key_a));
+    registry.endWaitWatch(@ptrCast(&key_b));
+
+    shared.mutex.lock();
+    defer shared.mutex.unlock();
+    var prev_seq: u64 = 0;
+    var saw_b_head = false;
+    var a_recoveries: usize = 0;
+    for (shared.entries.items) |entry| {
+        try std.testing.expect(entry.notice.seq > prev_seq);
+        prev_seq = entry.notice.seq;
+        if (entry.sink_id == 2 and entry.notice.active and entry.notice.kind == .waiting_head) {
+            saw_b_head = true;
+        }
+        if (entry.sink_id == 1 and !entry.notice.active and entry.notice.leave_recovery_note) {
+            a_recoveries += 1;
+        }
+    }
+    try std.testing.expect(saw_b_head);
+    try std.testing.expectEqual(@as(usize, 2), a_recoveries);
+}
+
+test "RequestAbortRegistry wait_notice: reentrant endWaitWatch inside custom sink callback never deadlocks" {
+    const a = std.testing.allocator;
+    const ReentrantSink = struct {
+        registry: *RequestAbortRegistry,
+        watch_key: *anyopaque,
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn emit(raw: *anyopaque, _: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.registry.endWaitWatch(self.watch_key);
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.wait_tuning.head_notice_ms = 0;
+
+    var watch_key: u8 = 0;
+    var sink = ReentrantSink{
+        .registry = &registry,
+        .watch_key = @ptrCast(&watch_key),
+    };
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&sink), .emit_fn = ReentrantSink.emit }, true);
+    registry.tickWaitWatchesForTest(registry.nowAwakeMs());
+    registry.flushWaitDispatchForTest();
+
+    try std.testing.expectEqual(@as(u32, 1), sink.calls.load(.acquire));
+}
+
+test "RequestAbortRegistry wait_notice: isOnDispatchThread reports true inside callback and false outside" {
+    const a = std.testing.allocator;
+    const ProbeSink = struct {
+        registry: *RequestAbortRegistry,
+        seen_on_dispatch: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        seen_off_dispatch: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn emit(raw: *anyopaque, _: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.registry.isOnDispatchThread()) {
+                self.seen_on_dispatch.store(true, .release);
+            } else {
+                self.seen_off_dispatch.store(true, .release);
+            }
+            _ = self.calls.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.wait_tuning.head_notice_ms = 0;
+
+    try std.testing.expect(!registry.isOnDispatchThread());
+
+    var watch_key: u8 = 0;
+    var sink = ProbeSink{ .registry = &registry };
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&sink), .emit_fn = ProbeSink.emit }, true);
+    registry.tickWaitWatchesForTest(registry.nowAwakeMs());
+    registry.flushWaitDispatchForTest();
+    registry.endWaitWatch(@ptrCast(&watch_key));
+
+    try std.testing.expectEqual(@as(u32, 2), sink.calls.load(.acquire));
+    try std.testing.expect(sink.seen_on_dispatch.load(.acquire));
+    try std.testing.expect(!sink.seen_off_dispatch.load(.acquire));
+    try std.testing.expect(!registry.isOnDispatchThread());
+}
+
+test "RequestAbortRegistry wait_notice: pending_recoveries cap of 128 evicts oldest on 129th and preserves latest 128 in monotonic seq order" {
+    const a = std.testing.allocator;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const SlowSink = struct {
+        mutex: sync.Mutex = .{},
+        cond: sync.Condition = .{},
+        block_first: bool = true,
+        first_entered: bool = false,
+        release_first: bool = false,
+        events: std.ArrayList(WaitNotice) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.events.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, notice: WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            if (self.block_first) {
+                self.block_first = false;
+                self.first_entered = true;
+                self.cond.broadcast();
+                while (!self.release_first) self.cond.wait(&self.mutex);
+            }
+            self.events.append(self.alloc, notice) catch {};
+            self.mutex.unlock();
+        }
+    };
+
+    var registry = RequestAbortRegistry{};
+    defer registry.deinit(a);
+    registry.awake_clock_ms = Clock.read;
+
+    var sink = SlowSink{ .alloc = a };
+    defer sink.deinit();
+    var watch_key: u8 = 0;
+
+    Clock.set(1_000);
+    try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&sink), .emit_fn = SlowSink.emit }, true);
+    registry.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 20, 1_000, true);
+    Clock.set(3_500);
+    registry.tickWaitWatchesForTest(3_500);
+
+    sink.mutex.lock();
+    while (!sink.first_entered) sink.cond.wait(&sink.mutex);
+    sink.mutex.unlock();
+
+    var cursor: u64 = 10_000;
+    var idx: u64 = 1;
+    while (idx <= RequestAbortRegistry.MAX_PENDING_RECOVERIES + 1) : (idx += 1) {
+        Clock.set(cursor);
+        try registry.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&sink), .emit_fn = SlowSink.emit }, true);
+        registry.noteWaitRetryScheduled(@ptrCast(&watch_key), .stream_interrupted, 2, 20, 1_000, false);
+        const duration = 30_000 + idx;
+        cursor += duration;
+        Clock.set(cursor);
+        registry.noteWaitHeadAccepted(@ptrCast(&watch_key));
+        cursor += 1_000;
+    }
+
+    sink.mutex.lock();
+    sink.release_first = true;
+    sink.cond.broadcast();
+    sink.mutex.unlock();
+
+    registry.endWaitWatch(@ptrCast(&watch_key));
+
+    sink.mutex.lock();
+    defer sink.mutex.unlock();
+    var prev_seq: u64 = 0;
+    var recovery_count: usize = 0;
+    for (sink.events.items) |ev| {
+        try std.testing.expect(ev.seq > prev_seq);
+        prev_seq = ev.seq;
+        if (!ev.active and ev.leave_recovery_note) {
+            recovery_count += 1;
+            try std.testing.expectEqual(@as(u64, 30_000 + 1 + recovery_count), ev.outage_elapsed_ms);
+        }
+    }
+    try std.testing.expectEqual(RequestAbortRegistry.MAX_PENDING_RECOVERIES, recovery_count);
 }

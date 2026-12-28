@@ -183,7 +183,7 @@ pub const EvaluationBackend = struct {
     }
 
     pub fn backend(self: *EvaluationBackend) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = false };
     }
 
     /// Queue a host recall receipt before agent_loop starts. The receipt is

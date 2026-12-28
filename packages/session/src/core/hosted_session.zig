@@ -176,7 +176,7 @@ pub const HostedSession = struct {
     pub fn run(self: *HostedSession, hosted: HostedRun) anyerror!agent_loop.RunResult {
         try self.begin(hosted);
         defer self.finish();
-        const backend = ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        const backend = ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = false };
         const options = loopOptions(hosted.session, hosted.abort, hosted.options);
         return agent_loop.run(
             hosted.conversation,

@@ -20,6 +20,7 @@ const image_capability = @import("api/image_capability.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const provider_mod = @import("api/provider.zig");
 const liveness_reader = @import("api/liveness_reader.zig");
+const html_portal = @import("api/html_portal.zig");
 const sync = @import("platform").sync;
 const rng = @import("platform").rng;
 const name_lookup = @import("platform").name_lookup;
@@ -64,6 +65,7 @@ pub const StreamResult = struct {
     server_request_id_len: usize = 0,
     http_status: u16 = 0,
     retry_attempt: u32 = 0,
+    content_kind: html_portal.ContentKind = .standard,
     /// What an error frame in this stream must not repeat.
     credential: ?model_error.SecretPrint,
 };
@@ -364,7 +366,7 @@ pub fn ConnectRetryFor(comptime module: []const u8) type {
 fn noteConnectRetryEnd(err: anyerror, attempts: u32) void {
     switch (err) {
         // HTTP 状态类:失败现场(body)已记,只补尝试次数。
-        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded => last_error.noteAttempts(attempts),
+        error.Unauthorized, error.RateLimited, error.ServerError, error.BadGateway, error.ServiceUnavailable, error.HttpError, error.ContextWindowExceeded, error.UnexpectedHtmlResponse => last_error.noteAttempts(attempts),
         // 连接类:无 HTTP 响应没走 HTTP 失败报告,现场在这里补记。
         else => {
             // doRequest 已记录具体底层错误（例如 TlsInitializationFailed）；
@@ -604,7 +606,7 @@ pub fn reportHeadStall(comptime module: []const u8, rid: log.RequestId, stall: p
     const detail = std.fmt.bufPrint(&buf, "no response head for {d} ms (limit {d} ms); the client closed the connection", .{ stall.idle_ms, stall.limit_ms }) catch "StreamStalled";
     last_error.recordNamed("Response head timeout", detail);
     var message_buf: [128]u8 = undefined;
-    model_error.noteTransportFailure(.timeout, .retryable, std.fmt.bufPrint(&message_buf, "No response head within {d} ms (limit {d} ms); the client closed the connection.", .{ stall.idle_ms, stall.limit_ms }) catch "No response head in time; the client closed the connection.");
+    model_error.noteTransportFailureWithCode(.timeout, .retryable, "response_head_timeout", std.fmt.bufPrint(&message_buf, "No response head within {d} ms (limit {d} ms); the client closed the connection.", .{ stall.idle_ms, stall.limit_ms }) catch "No response head in time; the client closed the connection.");
 }
 
 /// A 3xx to a request that carries a key is the answer, not a hop
@@ -655,7 +657,7 @@ pub fn reportBodyStall(comptime module: []const u8, rid: log.RequestId, stall: p
         std.fmt.bufPrint(&buf, "no byte for {d} ms (limit {d} ms); the client closed the connection", .{ stall.idle_ms, stall.limit_ms }) catch "StreamStalled";
     last_error.recordNamed("Response body timeout", detail);
     var message_buf: [160]u8 = undefined;
-    model_error.noteStreamFailure(.timeout, .retryable, std.fmt.bufPrint(&message_buf, "No model output for {d} ms (limit {d} ms); the client closed the connection.", .{ stall.idle_ms, stall.limit_ms }) catch "No model output in time; the client closed the connection.");
+    model_error.noteStreamFailureWithCode(.timeout, .retryable, "response_body_timeout", std.fmt.bufPrint(&message_buf, "No model output for {d} ms (limit {d} ms); the client closed the connection.", .{ stall.idle_ms, stall.limit_ms }) catch "No model output in time; the client closed the connection.");
 }
 
 /// The error a provider request ends with when `std.http.Client.request`
@@ -888,6 +890,12 @@ pub fn reportStreamIncomplete(comptime module: []const u8, rid: log.RequestId) v
     model_error.noteStreamFailure(.stream_interrupted, .retryable, "The response stream ended before it reported how it stopped.");
 }
 
+pub fn reportUnexpectedHtml(comptime module: []const u8, rid: log.RequestId, status: u16) void {
+    log.warnId(module, rid, "HTTP {d} returned an HTML page instead of a model response", .{status});
+    last_error.recordNamed("Unexpected HTML response", "Received an HTML web page instead of a model response. Check whether Wi-Fi sign-in is required or a proxy intercepted the connection.");
+    model_error.noteUnexpectedHtml(status);
+}
+
 /// 重试 UI 上报回调(agent_loop 注入,把 attempt/max/delay 渲染成 "Retrying in Ns…")。
 /// state 类型擦除(指向 stdout_writer 等);headless 传 null。
 pub const RetryReporter = api_stream.RetryReporter;
@@ -1078,7 +1086,15 @@ pub const Client = struct {
             .lastContextWindowNumbersFn = &pLastContextWindowNumbers,
             .endpointIdFn = &pEndpointId,
             .routeFn = &pRoute,
+            .waitRegistryFn = &pWaitRegistry,
+            .bodyWaitEnabledFn = &pBodyWaitEnabled,
         };
+    }
+    fn pWaitRegistry(ctx: *anyopaque) ?*provider_mod.RequestAbortRegistry {
+        return &asClient(ctx).abort_registry;
+    }
+    fn pBodyWaitEnabled(ctx: *anyopaque) bool {
+        return asClient(ctx).stream_idle_timeout_ms != 0;
     }
     fn pRoute(ctx: *anyopaque) ?provider_mod.ProviderRoute {
         const client = asClient(ctx);
@@ -1118,9 +1134,11 @@ pub const Client = struct {
     fn boxHandle(allocator: std.mem.Allocator, sr: StreamResponse) !provider_mod.StreamHandle {
         // 拷贝前断言:sr 的 event_iter 未初始化(否则拷贝会把指向旧框 transfer_buf 的 reader 带进
         // 新框 → 悬挂)。send 路径返回的 sr 恒未初始化;此 assert 焊死该契约,防未来改坏。
-        std.debug.assert(!sr.iter_initialized);
+        std.debug.assert(!sr.iter_initialized and sr.reader == null);
         const heap = try allocator.create(StreamResponse);
+        errdefer allocator.destroy(heap);
         heap.* = sr;
+        try heap.checkHtmlPortal();
         return heap.heapHandle();
     }
     fn pSend(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, model_override: ?[]const u8) anyerror!ApiResponse {
@@ -1709,6 +1727,7 @@ pub const Client = struct {
         const body_idle_limit_ms = bodyIdleLimitMs(client.stream_body_idle_timeout_ms, client.stream_idle_timeout_ms, max_tokens);
         client.abort_registry.setIdleLimit(req_ptr, body_idle_limit_ms, if (streaming) .sse else .whole);
         log.debugId("client", rid, "body idle limit {d}ms (head limit {d}ms, max_tokens {d})", .{ body_idle_limit_ms, client.stream_idle_timeout_ms, max_tokens });
+        const content_kind = html_portal.classifyContentType(http_response.head.content_type, .sse_or_json);
 
         if (streaming) {
             // 所有权转给调用方：StreamResult.request 拥有 req_ptr，StreamResponse.deinit
@@ -1724,6 +1743,7 @@ pub const Client = struct {
                     .server_request_id = client.server_request_id,
                     .server_request_id_len = client.server_request_id_len,
                     .http_status = status.code,
+                    .content_kind = content_kind,
                     .credential = credentialPrint(auth.value),
                 },
             };
@@ -1737,7 +1757,24 @@ pub const Client = struct {
         var liveness_buf: [8192]u8 = undefined;
         // 非流式 body 里没有保活,每个字节都是进展。
         var liveness = liveness_reader.LivenessReader.init(raw_body_reader, &client.abort_registry, req_ptr, &liveness_buf, .bytes_are_progress);
-        const response_body = liveness.interface.allocRemaining(client.allocator, std.Io.Limit.limited(1024 * 1024)) catch |err| {
+        var portal_replay: html_portal.ReplayReader = undefined;
+        const body_reader = html_portal.inspectClassified(&portal_replay, &liveness.interface, content_kind, .sse_or_json) catch |err| {
+            if (abort) |a| if (a.isAborted()) {
+                log.warnId("client", rid, "read body failed after cancel ({s}) → Aborted", .{@errorName(err)});
+                return error.Aborted;
+            };
+            if (client.abort_registry.stalled(req_ptr)) |stall| {
+                reportBodyStall("client", rid, stall);
+                return error.StreamStalled;
+            }
+            if (err == error.UnexpectedHtmlResponse) {
+                reportUnexpectedHtml("client", rid, status.code);
+                return error.UnexpectedHtmlResponse;
+            }
+            log.errId("client", rid, "read body failed: {s}", .{@errorName(err)});
+            return error.RequestFailed;
+        };
+        const response_body = body_reader.allocRemaining(client.allocator, std.Io.Limit.limited(1024 * 1024)) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,读才失败的。
             if (abort) |a| if (a.isAborted()) {
                 log.warnId("client", rid, "read body failed after cancel ({s}) → Aborted", .{@errorName(err)});
@@ -2131,6 +2168,8 @@ pub const StreamResponse = struct {
     /// 读到字节就给注册表 touch。首次 next 时初始化,之后 self 不可移动(内含 buffer 指针)。
     liveness: liveness_reader.LivenessReader = undefined,
     liveness_buf: [8192]u8 = undefined,
+    reader: ?*std.Io.Reader = null,
+    portal_replay: html_portal.ReplayReader = undefined,
     abort: ?*const AbortSignal = null,
     done: bool = false,
     /// 本轮用户原始输入(borrowed),透传给 EventIterator 供 web_search 显示真实 query。
@@ -2263,20 +2302,42 @@ pub const StreamResponse = struct {
         registry.touchKeepalive(self.stream_result.request);
     }
 
+    fn ensureReader(self: *StreamResponse) !*std.Io.Reader {
+        if (self.reader) |existing| return existing;
+        const raw_reader = http_connection.bodyReader(&self.stream_result.response, &self.stream_result.transfer_buf);
+        const base_reader = if (self.stream_result.abort_registry) |registry| blk: {
+            self.liveness = liveness_reader.LivenessReader.init(raw_reader, registry, self.stream_result.request, &self.liveness_buf, .transport_only);
+            break :blk &self.liveness.interface;
+        } else raw_reader;
+        const checked = html_portal.inspectClassified(&self.portal_replay, base_reader, self.stream_result.content_kind, .sse_or_json) catch |err| {
+            if (self.cancelled()) return error.Aborted;
+            if (self.stalledVerdict()) |stall| {
+                reportBodyStall("stream", self.id, stall);
+                return error.StreamStalled;
+            }
+            if (err == error.UnexpectedHtmlResponse) {
+                reportUnexpectedHtml("stream", self.id, self.http_status);
+                return error.UnexpectedHtmlResponse;
+            }
+            log.warnId("stream", self.id, "portal inspect failed: {s} ({f})", .{ @errorName(err), ReadFailure.of(self.stream_result.request, &self.stream_result.response.head) });
+            return error.RequestFailed;
+        };
+        self.reader = checked;
+        return checked;
+    }
+
+    fn checkHtmlPortal(self: *StreamResponse) !void {
+        if (self.stream_result.content_kind == .standard) return;
+        _ = try self.ensureReader();
+    }
+
     /// 读下一个事件。首次调用时懒初始化 EventIterator——Response.reader 的返回是一个
     /// 指向 self.stream_result 内部字段的指针，必须在 self 稳定后才能取地址。
     pub fn next(self: *StreamResponse) !?StreamEvent {
         if (self.done) return null;
 
         if (!self.iter_initialized) {
-            const raw_reader = http_connection.bodyReader(&self.stream_result.response, &self.stream_result.transfer_buf);
-            // 字节级续命:每次 recv 到字节就 touch——tool_use 参数的 input_json_delta 串、ping、
-            // unknown 事件都不再是"沉默"。无注册表(纯测试构造)时直接用裸 reader。
-            // 传输层字节只更新"最近字节"时间戳(stall 报告用);进展由下面的钩子按非保活行续。
-            const reader = if (self.stream_result.abort_registry) |registry| blk: {
-                self.liveness = liveness_reader.LivenessReader.init(raw_reader, registry, self.stream_result.request, &self.liveness_buf, .transport_only);
-                break :blk &self.liveness.interface;
-            } else raw_reader;
+            const reader = try self.ensureReader();
             self.event_iter = if (self.abort) |a|
                 api_stream.EventIterator.initWithAbort(reader, a)
             else

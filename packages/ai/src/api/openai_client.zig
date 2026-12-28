@@ -53,6 +53,7 @@ const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
 const model_error = @import("model_error.zig");
 const liveness_reader = @import("liveness_reader.zig");
+const html_portal = @import("html_portal.zig");
 const capability = @import("capability.zig");
 const cache = @import("cache.zig");
 const request_overrides = @import("request_overrides.zig");
@@ -95,6 +96,7 @@ pub const OpenAIClient = struct {
     http_client: http.Client,
     observe_io: http_connection.ObservedIo,
     abort_registry: provider_mod.RequestAbortRegistry = .{},
+    external_abort_registry: ?*provider_mod.RequestAbortRegistry = null,
     /// 收头阶段空闲上限,见 client.zig DEFAULT_STREAM_IDLE_TIMEOUT_MS;init 时从 env 取,测试可直接改字段。
     stream_idle_timeout_ms: u64 = client_mod.DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     /// 正文阶段空闲上限的平覆盖;null = 按 max_tokens 自动(client.zig bodyIdleLimitMs)。
@@ -210,7 +212,19 @@ pub const OpenAIClient = struct {
             .retryAttemptFn = &pRetryAttempt,
             .lastContextWindowNumbersFn = &pLastContextWindowNumbers,
             .endpointIdFn = &pEndpointId,
+            .waitRegistryFn = &pWaitRegistry,
+            .bodyWaitEnabledFn = &pBodyWaitEnabled,
         };
+    }
+    fn activeAbortRegistry(self: *OpenAIClient) *provider_mod.RequestAbortRegistry {
+        return self.external_abort_registry orelse &self.abort_registry;
+    }
+
+    fn pWaitRegistry(ctx: *anyopaque) ?*provider_mod.RequestAbortRegistry {
+        return cast(ctx).activeAbortRegistry();
+    }
+    fn pBodyWaitEnabled(ctx: *anyopaque) bool {
+        return cast(ctx).stream_idle_timeout_ms != 0;
     }
     fn pLastContextWindowNumbers(ctx: *anyopaque) error_class.ContextWindowNumbers {
         return cast(ctx).last_context_window_numbers;
@@ -355,7 +369,7 @@ pub const OpenAIClient = struct {
         return error.NotImplemented;
     }
     fn pCancel(ctx: *anyopaque, signal: *const AbortSignal) void {
-        cast(ctx).abort_registry.cancel(signal);
+        cast(ctx).activeAbortRegistry().cancel(signal);
     }
     fn pSendStreamRetry(ctx: *anyopaque, messages: []const types.ApiMessage, system: ?[]const u8, tools: ?[]const json_mod.ToolDefinition, abort: ?*const AbortSignal, model_override: ?[]const u8, tool_choice: ?json_mod.ToolChoice, max_retries: u32, retry_base_ms: u64, reporter: ?provider_mod.RetryReporter, user_query: []const u8) anyerror!StreamHandle {
         _ = user_query; // OpenAI 无 server-tool web_search → 无需 query 透传
@@ -546,13 +560,14 @@ pub const OpenAIClient = struct {
         // Ask the server to keep the connection open; `keep_alive = false`
         // still closes it once the answer is read (#573).
         http_connection.keepServerOpen(req_ptr);
+        const active_registry = self.activeAbortRegistry();
         var registered = false;
         errdefer {
-            if (registered) self.abort_registry.unregister(req_ptr);
+            if (registered) active_registry.unregister(req_ptr);
             req_ptr.deinit();
         }
         // 总是登记:abort 路由(有 signal 时)+ 空闲监视(见 client.zig DEFAULT_STREAM_IDLE_TIMEOUT_MS)。
-        try self.abort_registry.registerMonitored(
+        try active_registry.registerMonitored(
             self.allocator,
             abort,
             req_ptr,
@@ -564,7 +579,7 @@ pub const OpenAIClient = struct {
         http_connection.sendBodyComplete(req_ptr, body) catch |err| {
             // 取消优先于传输层错误分类:cancel 关闭了 socket,写才失败的。
             if (client_mod.cancelled(abort)) return error.Aborted;
-            if (self.abort_registry.stalled(req_ptr)) |stall| {
+            if (active_registry.stalled(req_ptr)) |stall| {
                 client_mod.reportHeadStall("openai", rid, stall);
                 return error.HeadTimeout;
             }
@@ -576,7 +591,7 @@ pub const OpenAIClient = struct {
                 log.warnId("openai", rid, "receiveHead failed after cancel ({s}) → Aborted", .{@errorName(err)});
                 return error.Aborted;
             }
-            if (self.abort_registry.stalled(req_ptr)) |stall| {
+            if (active_registry.stalled(req_ptr)) |stall| {
                 client_mod.reportHeadStall("openai", rid, stall);
                 return error.HeadTimeout;
             }
@@ -613,9 +628,11 @@ pub const OpenAIClient = struct {
         client_mod.noteRequestAccepted();
         self.last_context_window_numbers = .{};
         // 响应头已接受 → 正文阶段上限(见 client.zig bodyIdleLimitMs);字节级续命由 LivenessReader 负责。
-        self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, generation_tokens), .sse);
+        active_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, generation_tokens), .sse);
+        const content_kind = html_portal.classifyContentType(response.head.content_type, .sse_or_json);
 
         const heap = try self.allocator.create(OpenAIStream);
+        errdefer self.allocator.destroy(heap);
         heap.* = .{
             .allocator = self.allocator,
             .image_placeholder_ids = image_placeholder_ids,
@@ -626,8 +643,9 @@ pub const OpenAIClient = struct {
             .request = req_ptr,
             .manager_client = manager,
             .response = response,
+            .content_kind = content_kind,
             .abort = abort,
-            .abort_registry = &self.abort_registry,
+            .abort_registry = active_registry,
             .id = rid,
             .credential = client_mod.credentialPrint(auth.value),
             .http_status = status.code,
@@ -635,6 +653,7 @@ pub const OpenAIClient = struct {
             .server_request_id = self.server_request_id,
             .server_request_id_len = self.server_request_id_len,
         };
+        try heap.checkHtmlPortal();
         return heap.handle();
     }
 };
@@ -702,6 +721,8 @@ const OpenAIStream = struct {
     /// 字节级活性适配器(见 liveness_reader.zig):首次 next 时包在 body reader 外;heap 分配,地址稳定。
     liveness: liveness_reader.LivenessReader = undefined,
     liveness_buf: [8192]u8 = undefined,
+    content_kind: html_portal.ContentKind = .standard,
+    portal_replay: html_portal.ReplayReader = undefined,
     abort: ?*const AbortSignal = null,
     abort_registry: ?*provider_mod.RequestAbortRegistry = null,
     id: log.RequestId,
@@ -872,20 +893,40 @@ const OpenAIStream = struct {
         return null;
     }
 
+    fn ensureReader(self: *OpenAIStream) anyerror!*std.Io.Reader {
+        if (self.reader) |existing| return existing;
+        const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
+        const base_reader = if (self.abort_registry) |registry| blk: {
+            self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
+            break :blk &self.liveness.interface;
+        } else raw;
+        const checked = html_portal.inspectClassified(&self.portal_replay, base_reader, self.content_kind, .sse_or_json) catch |err| {
+            if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
+            if (self.stalledVerdict()) |stall| {
+                client_mod.reportBodyStall("openai", self.id, stall);
+                return error.StreamStalled;
+            }
+            if (err == error.UnexpectedHtmlResponse) {
+                client_mod.reportUnexpectedHtml("openai", self.id, self.http_status);
+                return error.UnexpectedHtmlResponse;
+            }
+            log.warnId("openai", self.id, "portal inspect failed: {s} ({f})", .{ @errorName(err), client_mod.ReadFailure.of(self.request, &self.response.head) });
+            return api_stream.midStreamReadError(err);
+        };
+        self.reader = checked;
+        return checked;
+    }
+
+    fn checkHtmlPortal(self: *OpenAIStream) anyerror!void {
+        if (self.content_kind == .standard) return;
+        _ = try self.ensureReader();
+    }
+
     /// 读下一个中立事件。逐行读 SSE,翻译 OpenAI chunk → StreamEvent。
     fn next(self: *OpenAIStream) anyerror!?StreamEvent {
         if (self.takeQueued()) |ev| return ev;
         if (self.done) return null;
-        if (self.reader == null) {
-            const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
-            // 字节级续命:每次 recv 到字节就 touch——tool_calls 参数增量 chunk 不再是"沉默"。
-            // 传输层字节只记"最近字节"时间戳;进展按非保活行续(下方)。
-            self.reader = if (self.abort_registry) |registry| blk: {
-                self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
-                break :blk &self.liveness.interface;
-            } else raw;
-        }
-        const r = self.reader.?;
+        const r = try self.ensureReader();
         while (true) {
             if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
             // takeLine:快路径 takeDelimiter(借 buffer),>8KB 行走 line_overflow 慢路径。

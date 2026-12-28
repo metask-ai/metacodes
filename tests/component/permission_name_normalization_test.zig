@@ -51,7 +51,7 @@ const ToolResultCapture = struct {
     }
 
     fn backend(self: *ToolResultCapture) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn emit(raw: *anyopaque, _: cc.session_id.SessionId, event: cc.ui_event.CoreEvent) void {

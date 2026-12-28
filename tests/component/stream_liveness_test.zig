@@ -745,3 +745,1100 @@ test "L2 liveness ⑩: 正文阶段用户取消(abort + provider.cancel)→ abor
 test "L2 liveness ⑩ over TLS: 正文阶段用户取消(abort + provider.cancel)→ aborted 而非 api_error,半截文本保留,不写 last_error" {
     try livenessUserCancel(.tls);
 }
+
+test "L2 2s outage debounce suppresses short glitches and emits unreachable/connection_dropped/service_busy at threshold" {
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    if (comptime @hasDecl(Reg, "beginWaitWatch")) {
+        const State = struct {
+            var now: u64 = 1_000;
+            fn clock() u64 {
+                return now;
+            }
+        };
+        const Log = struct {
+            mutex: @import("platform").sync.Mutex = .{},
+            items: [32]cc.api_provider.WaitNotice = undefined,
+            len: usize = 0,
+            fn emit(ctx: *anyopaque, n: cc.api_provider.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.len < self.items.len) {
+                    self.items[self.len] = n;
+                    self.len += 1;
+                }
+            }
+            fn count(self: *@This()) usize {
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                return self.len;
+            }
+        };
+
+        const a = std.testing.allocator;
+        State.now = 1_000;
+        var reg = Reg{
+            .awake_clock_ms = State.clock,
+            .wait_tuning = .{
+                .head_notice_ms = 20_000,
+                .body_notice_ms = 60_000,
+                .repeat_interval_ms = 60_000,
+                .outage_debounce_ms = 2_000,
+                .recovery_note_ms = 30_000,
+            },
+        };
+        defer reg.deinit(a);
+
+        var log_buf = Log{};
+        var watch_key: u8 = 0;
+        try reg.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&log_buf), .emit_fn = Log.emit }, true);
+        State.now = 1_500;
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 64, 500, true);
+        reg.tickWaitWatchesForTest(1_900);
+        State.now = 2_200;
+        reg.noteWaitHeadAccepted(@ptrCast(&watch_key));
+        reg.endWaitWatch(@ptrCast(&watch_key));
+        try std.testing.expectEqual(@as(usize, 0), log_buf.count());
+
+        State.now = 10_000;
+        try reg.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&log_buf), .emit_fn = Log.emit }, true);
+        State.now = 10_200;
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 64, 3_000, true);
+        reg.tickWaitWatchesForTest(11_500);
+        State.now = 12_100;
+        reg.tickWaitWatchesForTest(12_100);
+        reg.flushWaitDispatchForTest();
+        State.now = 13_200;
+        reg.noteWaitRetryAttemptStart(@ptrCast(&watch_key), 2, 64);
+        reg.flushWaitDispatchForTest();
+        State.now = 13_500;
+        reg.noteWaitHeadAccepted(@ptrCast(&watch_key));
+        reg.endWaitWatch(@ptrCast(&watch_key));
+
+        var saw_unreachable = false;
+        var saw_clear = false;
+        for (log_buf.items[0..log_buf.len]) |ev| {
+            if (ev.active and ev.kind == .@"unreachable") {
+                saw_unreachable = true;
+                try std.testing.expect(ev.outage_elapsed_ms >= 2_000);
+            }
+            if (!ev.active) {
+                saw_clear = true;
+                try std.testing.expect(!ev.leave_recovery_note);
+            }
+        }
+        try std.testing.expect(saw_unreachable);
+        try std.testing.expect(saw_clear);
+
+        log_buf.len = 0;
+        State.now = 50_000;
+        try reg.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&log_buf), .emit_fn = Log.emit }, true);
+        State.now = 50_100;
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .stream_interrupted, 2, 3, 2_500, false);
+        State.now = 52_200;
+        reg.tickWaitWatchesForTest(52_200);
+        reg.flushWaitDispatchForTest();
+        State.now = 52_500;
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .rate_limited, 3, 10, 4_000, false);
+        reg.flushWaitDispatchForTest();
+        State.now = 53_000;
+        reg.noteWaitHeadAccepted(@ptrCast(&watch_key));
+        reg.endWaitWatch(@ptrCast(&watch_key));
+
+        var saw_dropped = false;
+        var saw_busy = false;
+        for (log_buf.items[0..log_buf.len]) |ev| {
+            if (ev.active and ev.kind == .connection_dropped) saw_dropped = true;
+            if (ev.active and ev.kind == .service_busy) saw_busy = true;
+        }
+        try std.testing.expect(saw_dropped and saw_busy);
+    } else return error.TestUnexpectedResult;
+}
+
+test "L2 waiting_head 20s and waiting_body 60s with 1m periodic beat, head_timeout_attempt never falls back, input_json_delta has 0 false notices" {
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    if (comptime @hasDecl(Reg, "beginWaitWatch")) {
+        const State = struct {
+            var now: u64 = 1_000;
+            fn clock() u64 {
+                return now;
+            }
+        };
+        const Log = struct {
+            mutex: @import("platform").sync.Mutex = .{},
+            items: [32]cc.api_provider.WaitNotice = undefined,
+            len: usize = 0,
+            fn emit(ctx: *anyopaque, n: cc.api_provider.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (self.len < self.items.len) {
+                    self.items[self.len] = n;
+                    self.len += 1;
+                }
+            }
+        };
+
+        const a = std.testing.allocator;
+        State.now = 1_000;
+        var reg = Reg{
+            .awake_clock_ms = State.clock,
+            .wait_tuning = .{
+                .head_notice_ms = 20_000,
+                .body_notice_ms = 60_000,
+                .repeat_interval_ms = 60_000,
+                .outage_debounce_ms = 2_000,
+                .recovery_note_ms = 30_000,
+            },
+        };
+        defer reg.deinit(a);
+
+        var log_buf = Log{};
+        var watch_key: u8 = 0;
+        try reg.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&log_buf), .emit_fn = Log.emit }, true);
+
+        State.now = 21_000;
+        reg.tickWaitWatchesForTest(21_000);
+        reg.flushWaitDispatchForTest();
+        State.now = 81_000;
+        reg.tickWaitWatchesForTest(81_000);
+        reg.flushWaitDispatchForTest();
+
+        State.now = 121_000;
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .head_timeout, 2, 3, 500, false);
+        reg.flushWaitDispatchForTest();
+        State.now = 121_500;
+        reg.noteWaitRetryAttemptStart(@ptrCast(&watch_key), 2, 3);
+        reg.flushWaitDispatchForTest();
+        State.now = 145_000;
+        reg.tickWaitWatchesForTest(145_000);
+        reg.flushWaitDispatchForTest();
+
+        State.now = 150_000;
+        reg.noteWaitHeadAccepted(@ptrCast(&watch_key));
+        reg.flushWaitDispatchForTest();
+
+        State.now = 180_000;
+        reg.noteWaitBodyProgress(@ptrCast(&watch_key));
+        State.now = 210_000;
+        reg.tickWaitWatchesForTest(210_000);
+        reg.flushWaitDispatchForTest();
+
+        State.now = 240_000;
+        reg.tickWaitWatchesForTest(240_000);
+        reg.flushWaitDispatchForTest();
+        State.now = 300_000;
+        reg.tickWaitWatchesForTest(300_000);
+        reg.flushWaitDispatchForTest();
+        State.now = 305_000;
+        reg.noteWaitBodyProgress(@ptrCast(&watch_key));
+        reg.flushWaitDispatchForTest();
+        reg.endWaitWatch(@ptrCast(&watch_key));
+
+        var head_beats: usize = 0;
+        var retry_head_seen = false;
+        var fell_back_after_head_timeout = false;
+        var body_beats: usize = 0;
+        var body_cleared = false;
+        for (log_buf.items[0..log_buf.len]) |ev| {
+            if (ev.active and ev.kind == .waiting_head) {
+                if (retry_head_seen) fell_back_after_head_timeout = true;
+                head_beats += 1;
+            }
+            if (ev.active and ev.kind == .retrying_head_timeout) {
+                retry_head_seen = true;
+                try std.testing.expectEqual(@as(u32, 2), ev.attempt);
+                try std.testing.expectEqual(@as(u32, 3), ev.max);
+            }
+            if (ev.active and ev.kind == .waiting_body) body_beats += 1;
+            if (!ev.active and ev.kind == .waiting_body) body_cleared = true;
+        }
+        try std.testing.expectEqual(@as(usize, 2), head_beats);
+        try std.testing.expect(retry_head_seen);
+        try std.testing.expect(!fell_back_after_head_timeout);
+        try std.testing.expectEqual(@as(usize, 2), body_beats);
+        try std.testing.expect(body_cleared);
+    } else return error.TestUnexpectedResult;
+}
+
+test "L2 30s awake recovery note sticky pending_recovery survives slow callback and excludes simulated 2h sleep" {
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    if (comptime @hasDecl(Reg, "beginWaitWatch")) {
+        const psync = @import("platform").sync;
+        const State = struct {
+            var awake_ms: u64 = 1_000;
+            fn readAwake() u64 {
+                return awake_ms;
+            }
+        };
+        const SlowSink = struct {
+            mutex: psync.Mutex = .{},
+            cond: psync.Condition = .{},
+            block_first: bool = true,
+            first_entered: bool = false,
+            release_first: bool = false,
+            items: [32]cc.api_provider.WaitNotice = undefined,
+            len: usize = 0,
+
+            fn emit(ctx: *anyopaque, n: cc.api_provider.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.mutex.lock();
+                if (self.block_first) {
+                    self.block_first = false;
+                    self.first_entered = true;
+                    self.cond.broadcast();
+                    while (!self.release_first) self.cond.wait(&self.mutex);
+                }
+                if (self.len < self.items.len) {
+                    self.items[self.len] = n;
+                    self.len += 1;
+                }
+                self.cond.broadcast();
+                self.mutex.unlock();
+            }
+        };
+
+        const a = std.testing.allocator;
+        State.awake_ms = 1_000;
+        var reg = Reg{
+            .awake_clock_ms = State.readAwake,
+            .wait_tuning = .{
+                .head_notice_ms = 20_000,
+                .body_notice_ms = 60_000,
+                .repeat_interval_ms = 60_000,
+                .outage_debounce_ms = 2_000,
+                .recovery_note_ms = 30_000,
+            },
+        };
+        defer reg.deinit(a);
+
+        var sink = SlowSink{};
+        var watch_key: u8 = 0;
+        try reg.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&sink), .emit_fn = SlowSink.emit }, true);
+        State.awake_ms = 4_000;
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 64, 5_000, true);
+
+        sink.mutex.lock();
+        while (!sink.first_entered) sink.cond.wait(&sink.mutex);
+        sink.mutex.unlock();
+
+        State.awake_ms = 35_000;
+        reg.noteWaitHeadAccepted(@ptrCast(&watch_key));
+        State.awake_ms = 96_000;
+        reg.tickWaitWatchesForTest(96_000);
+
+        sink.mutex.lock();
+        sink.release_first = true;
+        sink.cond.broadcast();
+        sink.mutex.unlock();
+
+        reg.endWaitWatch(@ptrCast(&watch_key));
+
+        var saw_recovery = false;
+        var prev_seq: u64 = 0;
+        for (sink.items[0..sink.len]) |ev| {
+            try std.testing.expect(ev.seq > prev_seq);
+            prev_seq = ev.seq;
+            if (!ev.active and ev.leave_recovery_note) {
+                saw_recovery = true;
+                try std.testing.expectEqual(@as(u64, 34_000), ev.outage_elapsed_ms);
+            }
+        }
+        try std.testing.expect(saw_recovery);
+    } else return error.TestUnexpectedResult;
+}
+
+test "L2 single managed dispatch thread isolates wedged callback from cancel/stall under 100ms and joins cleanly with zero leak" {
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    if (comptime @hasDecl(Reg, "beginWaitWatch")) {
+        const psync = @import("platform").sync;
+        const LatchSink = struct {
+            mutex: psync.Mutex = .{},
+            cond: psync.Condition = .{},
+            entered: bool = false,
+            released: bool = false,
+            count: usize = 0,
+            fn emit(ctx: *anyopaque, _: cc.api_provider.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.mutex.lock();
+                self.count += 1;
+                if (!self.entered) {
+                    self.entered = true;
+                    self.cond.broadcast();
+                    while (!self.released) self.cond.wait(&self.mutex);
+                }
+                self.mutex.unlock();
+            }
+        };
+        const Probe = struct {
+            shutdown_called: std.atomic.Value(bool) = .init(false),
+            fn shutdown(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.shutdown_called.store(true, .release);
+            }
+        };
+
+        const a = std.testing.allocator;
+        var reg = Reg{
+            .wait_tuning = .{
+                .head_notice_ms = 1,
+                .body_notice_ms = 60_000,
+                .repeat_interval_ms = 60_000,
+                .outage_debounce_ms = 1,
+                .recovery_note_ms = 30_000,
+            },
+        };
+        defer reg.deinit(a);
+
+        var sink = LatchSink{};
+        var watch_key: u8 = 0;
+        try reg.beginWaitWatch(a, @ptrCast(&watch_key), .{ .ctx = @ptrCast(&sink), .emit_fn = LatchSink.emit }, true);
+        reg.noteWaitRetryScheduled(@ptrCast(&watch_key), .connection_failed, 2, 64, 5_000, true);
+        reg.tickWaitWatchesForTest(@as(u64, @intCast(@max(cc.util_time.awakeNowMs(), 0))) + 10);
+
+        sink.mutex.lock();
+        while (!sink.entered) sink.cond.wait(&sink.mutex);
+        sink.mutex.unlock();
+
+        var sig = cc.util_abort.AbortSignal.init();
+        var probe = Probe{};
+        try reg.registerMonitored(a, &sig, @ptrCast(&probe), Probe.shutdown, 10_000);
+        const t0 = cc.util_time.nowMs();
+        sig.abort(.user_ctrl_c);
+        reg.cancel(&sig);
+        const cancel_ms = cc.util_time.nowMs() - t0;
+        try std.testing.expect(probe.shutdown_called.load(.acquire));
+        try std.testing.expect(cancel_ms < 100);
+        reg.unregister(@ptrCast(&probe));
+
+        sink.mutex.lock();
+        sink.released = true;
+        sink.cond.broadcast();
+        sink.mutex.unlock();
+
+        reg.endWaitWatch(@ptrCast(&watch_key));
+    } else return error.TestUnexpectedResult;
+}
+
+test "L2 TeeBackend AND-gates supports_async_wait_notice across WriterBackend, StreamJsonBackend, and lockless backends" {
+    if (comptime @hasField(cc.ui_backend.UiBackend, "supports_async_wait_notice")) {
+        const Dummy = struct {
+            fn emit(_: *anyopaque, _: cc.ui_backend.SessionId, _: cc.ui_event.CoreEvent) void {}
+            fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+                return null;
+            }
+        };
+        const UsageTotals = @typeInfo(@typeInfo(@FieldType(cc.writer_backend.WriterBackend, "usage_acc")).optional.child).pointer.child;
+        var dummy: u8 = 0;
+        var usage = UsageTotals{};
+        var wb_usage = cc.writer_backend.WriterBackend.initNullWithUsage(&usage);
+        const wb_usage_be = wb_usage.backend();
+        try std.testing.expect(wb_usage_be.supports_async_wait_notice);
+
+        var wb_null = cc.writer_backend.WriterBackend.initNull();
+        const wb_null_be = wb_null.backend();
+        try std.testing.expect(!wb_null_be.supports_async_wait_notice);
+
+        const async_be = cc.ui_backend.UiBackend{
+            .ctx = @ptrCast(&dummy),
+            .emit = Dummy.emit,
+            .poll = Dummy.poll,
+            .supports_async_wait_notice = true,
+        };
+        const lockless_be = cc.ui_backend.UiBackend{
+            .ctx = @ptrCast(&dummy),
+            .emit = Dummy.emit,
+            .poll = Dummy.poll,
+            .supports_async_wait_notice = false,
+        };
+
+        var tee_ok = cc.tee_backend.TeeBackend{ .primary = &wb_usage_be, .secondary = &async_be };
+        try std.testing.expect(tee_ok.backend().supports_async_wait_notice);
+
+        var tee_eval = cc.tee_backend.TeeBackend{ .primary = &wb_usage_be, .secondary = &lockless_be };
+        try std.testing.expect(!tee_eval.backend().supports_async_wait_notice);
+    } else return error.TestUnexpectedResult;
+}
+
+test "L2 agent_loop end-to-end input_json_delta produces 0 waiting_body, abort==null fires waiting_head, subagent emits 0 wait_notice" {
+    const a = std.testing.allocator;
+    const EventCatcher = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        wait_head_count: usize = 0,
+        wait_body_count: usize = 0,
+        wait_total: usize = 0,
+
+        fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            switch (ev) {
+                .wait_notice => |w| {
+                    self.wait_total += 1;
+                    if (w.active and w.kind == .waiting_head) self.wait_head_count += 1;
+                    if (w.active and w.kind == .waiting_body) self.wait_body_count += 1;
+                },
+                else => {},
+            }
+        }
+        fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+            return null;
+        }
+        fn backend(self: *@This()) cc.ui_backend.UiBackend {
+            return .{
+                .ctx = @ptrCast(self),
+                .emit = emit,
+                .poll = poll,
+                .supports_async_wait_notice = true,
+            };
+        }
+    };
+
+    {
+        var srv = try harness.MockServer.startCassette(&[_][]const u8{TOOL_SSE}, 80);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 5_000, 5_000);
+        defer client.deinit();
+        client.abort_registry.wait_tuning = .{
+            .head_notice_ms = 5_000,
+            .body_notice_ms = 400,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        };
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        var catcher = EventCatcher{};
+        const be = catcher.backend();
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        _ = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .abort = null,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        try std.testing.expectEqual(@as(usize, 0), catcher.wait_body_count);
+    }
+
+    {
+        var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{OK_SSE}, 0, 0);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 650, 5_000);
+        defer client.deinit();
+        client.abort_registry.wait_tuning = .{
+            .head_notice_ms = 120,
+            .body_notice_ms = 60_000,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        };
+        var conv = cc.conversation.Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "hi");
+        var perm = cc.permission.createContext(.bypass_permissions, a);
+        perm.no_interactive_prompt = true;
+        var catcher = EventCatcher{};
+        const be = catcher.backend();
+        const defs: []const cc.json_mod.ToolDefinition = &.{};
+        _ = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .abort = null,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &be, a);
+        try std.testing.expect(catcher.wait_head_count >= 1);
+
+        var sub_conv = cc.conversation.Conversation.init(a);
+        defer sub_conv.deinit();
+        try sub_conv.appendText(.user, "hi");
+        var sub_catcher = EventCatcher{};
+        const sub_be = sub_catcher.backend();
+        _ = try cc.agent_loop.run(&sub_conv, client.provider(), defs, &perm, .{
+            .max_turns = 1,
+            .abort = null,
+            .agent_depth = 1,
+            .auto_compact_threshold = std.math.maxInt(usize),
+        }, &sub_be, a);
+        try std.testing.expectEqual(@as(usize, 0), sub_catcher.wait_total);
+    }
+}
+
+test "L2 retry_notice carries next_attempt, outage_elapsed_ms, retracted_visible_output, reason and emits retry_attempt" {
+    const RetryNoticePayload = @FieldType(cc.ui_event.CoreEvent, "retry_notice");
+    if (comptime @hasField(RetryNoticePayload, "next_attempt") and
+        @hasField(RetryNoticePayload, "outage_elapsed_ms") and
+        @hasField(RetryNoticePayload, "retracted_visible_output") and
+        @hasField(RetryNoticePayload, "reason") and
+        @hasField(cc.ui_event.CoreEvent, "retry_attempt"))
+    {
+        const a = std.testing.allocator;
+        const Recorder = struct {
+            notices: std.ArrayList(RetryNoticePayload) = .empty,
+            attempts: std.ArrayList(@FieldType(cc.ui_event.CoreEvent, "retry_attempt")) = .empty,
+            alloc: std.mem.Allocator,
+
+            fn deinit(self: *@This()) void {
+                self.notices.deinit(self.alloc);
+                self.attempts.deinit(self.alloc);
+            }
+            fn emit(ctx: *anyopaque, _: cc.ui_backend.SessionId, ev: cc.ui_event.CoreEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                switch (ev) {
+                    .retry_notice => |r| self.notices.append(self.alloc, r) catch {},
+                    .retry_attempt => |r| self.attempts.append(self.alloc, r) catch {},
+                    else => {},
+                }
+            }
+            fn poll(_: *anyopaque, _: cc.ui_backend.SessionId) ?cc.ui_event.UiEvent {
+                return null;
+            }
+            fn backend(self: *@This()) cc.ui_backend.UiBackend {
+                return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = true };
+            }
+        };
+
+        const runWithPrefix = struct {
+            fn go(alloc: std.mem.Allocator, sse: []const u8, cut_len: usize) !struct { notice: RetryNoticePayload, attempts: usize } {
+                var srv = try harness.MockServer.startCassetteSilent(&[_][]const u8{ sse, OK_SSE }, 0, cut_len);
+                defer srv.stop();
+                const url = try srv.urlOwned(alloc);
+                defer alloc.free(url);
+                var io_rt = @import("platform").signal.threadedIo(alloc, .{});
+                defer io_rt.deinit();
+                var client = mkClient(alloc, io_rt.io(), url, 300, 350);
+                defer client.deinit();
+                var conv = cc.conversation.Conversation.init(alloc);
+                defer conv.deinit();
+                try conv.appendText(.user, "hi");
+                var perm = cc.permission.createContext(.bypass_permissions, alloc);
+                perm.no_interactive_prompt = true;
+                var rec = Recorder{ .alloc = alloc };
+                defer rec.deinit();
+                const be = rec.backend();
+                const defs: []const cc.json_mod.ToolDefinition = &.{};
+                const res = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+                    .max_turns = 1,
+                    .max_stream_turn_retries = 1,
+                    .stream_retry_backoff_ms = 5,
+                    .auto_compact_threshold = std.math.maxInt(usize),
+                }, &be, alloc);
+                try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, res.stop_reason);
+                if (rec.notices.items.len == 0) return error.TestUnexpectedResult;
+                return .{ .notice = rec.notices.items[0], .attempts = rec.attempts.items.len };
+            }
+        }.go;
+
+        const text_cut = try runWithPrefix(a, OK_SSE, MID_STREAM_PREFIX_WITH_TEXT);
+        try std.testing.expect(text_cut.notice.retracted_visible_output);
+        try std.testing.expectEqual(@as(u32, 2), text_cut.notice.next_attempt);
+        try std.testing.expectEqual(cc.ui_event.RetryReason.stream_interrupted, text_cut.notice.reason);
+        try std.testing.expect(text_cut.attempts >= 1);
+
+        const THINKING_PREFIX =
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n";
+        const thinking_cut = try runWithPrefix(a, THINKING_PREFIX, THINKING_PREFIX.len);
+        try std.testing.expect(thinking_cut.notice.retracted_visible_output);
+        try std.testing.expect(thinking_cut.attempts >= 1);
+
+        const TOOL_DELTA_PREFIX =
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Read\",\"input\":{}}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n";
+        const tool_cut = try runWithPrefix(a, TOOL_DELTA_PREFIX, TOOL_DELTA_PREFIX.len);
+        try std.testing.expect(!tool_cut.notice.retracted_visible_output);
+        try std.testing.expect(tool_cut.attempts >= 1);
+    } else return error.TestUnexpectedResult;
+}
+
+test "L2 concurrent requests on shared Client and RequestAbortRegistry isolate touch(request) per wait_key" {
+    const a = std.testing.allocator;
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    const psync = @import("platform").sync;
+
+    {
+        const Clock = struct {
+            var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+            fn read() u64 {
+                return now.load(.acquire);
+            }
+            fn set(ms: u64) void {
+                now.store(ms, .release);
+            }
+        };
+        const Sink = struct {
+            mutex: psync.Mutex = .{},
+            events: std.ArrayList(cc.api_provider.WaitNotice) = .empty,
+            alloc: std.mem.Allocator,
+
+            fn deinit(self: *@This()) void {
+                self.events.deinit(self.alloc);
+            }
+            fn emit(raw: *anyopaque, n: cc.api_provider.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                self.events.append(self.alloc, n) catch {};
+            }
+        };
+        const Probe = struct {
+            fn shutdown(_: *anyopaque) void {}
+        };
+
+        Clock.set(10_000);
+        var reg = Reg{
+            .awake_clock_ms = Clock.read,
+            .wait_tuning = .{
+                .head_notice_ms = 20_000,
+                .body_notice_ms = 60_000,
+                .repeat_interval_ms = 60_000,
+                .outage_debounce_ms = 2_000,
+                .recovery_note_ms = 30_000,
+            },
+        };
+        defer reg.deinit(a);
+
+        var sink_a = Sink{ .alloc = a };
+        defer sink_a.deinit();
+        var sink_b = Sink{ .alloc = a };
+        defer sink_b.deinit();
+        var key_a: u8 = 0;
+        var key_b: u8 = 0;
+        var req_a: u8 = 0;
+        var req_b: u8 = 0;
+
+        try reg.beginWaitWatch(a, @ptrCast(&key_a), .{ .ctx = @ptrCast(&sink_a), .emit_fn = Sink.emit }, true);
+        try reg.registerMonitored(a, null, @ptrCast(&req_a), Probe.shutdown, 60_000);
+        defer reg.unregister(@ptrCast(&req_a));
+        reg.noteWaitHeadAccepted(@ptrCast(&key_a));
+
+        try reg.beginWaitWatch(a, @ptrCast(&key_b), .{ .ctx = @ptrCast(&sink_b), .emit_fn = Sink.emit }, true);
+        try reg.registerMonitored(a, null, @ptrCast(&req_b), Probe.shutdown, 60_000);
+        defer reg.unregister(@ptrCast(&req_b));
+        reg.noteWaitHeadAccepted(@ptrCast(&key_b));
+
+        var t: u64 = 20_000;
+        while (t <= 60_000) : (t += 10_000) {
+            Clock.set(t);
+            reg.touch(@ptrCast(&req_b));
+            reg.tickWaitWatchesForTest(t);
+        }
+        reg.flushWaitDispatchForTest();
+
+        sink_a.mutex.lock();
+        try std.testing.expectEqual(@as(usize, 0), sink_a.events.items.len);
+        sink_a.mutex.unlock();
+
+        Clock.set(70_000);
+        reg.touch(@ptrCast(&req_b));
+        reg.tickWaitWatchesForTest(70_000);
+        reg.flushWaitDispatchForTest();
+
+        sink_a.mutex.lock();
+        try std.testing.expectEqual(@as(usize, 1), sink_a.events.items.len);
+        try std.testing.expect(sink_a.events.items[0].active);
+        try std.testing.expectEqual(cc.api_provider.WaitNoticeKind.waiting_body, sink_a.events.items[0].kind);
+        try std.testing.expectEqual(@as(u64, 60_000), sink_a.events.items[0].elapsed_ms);
+        sink_a.mutex.unlock();
+
+        Clock.set(80_000);
+        reg.touch(@ptrCast(&req_b));
+        reg.flushWaitDispatchForTest();
+
+        sink_a.mutex.lock();
+        var spurious_clear = false;
+        for (sink_a.events.items) |ev| {
+            if (!ev.active) spurious_clear = true;
+        }
+        try std.testing.expect(!spurious_clear);
+        sink_a.mutex.unlock();
+
+        sink_b.mutex.lock();
+        try std.testing.expectEqual(@as(usize, 0), sink_b.events.items.len);
+        sink_b.mutex.unlock();
+
+        reg.endWaitWatch(@ptrCast(&key_a));
+        reg.endWaitWatch(@ptrCast(&key_b));
+    }
+
+    {
+        var srv = try harness.MockServer.startCassetteTrickleSilent(&[_][]const u8{ OK_SSE, TOOL_SSE }, 40, 0, MID_STREAM_PREFIX);
+        defer srv.stop();
+        const url = try srv.urlOwned(a);
+        defer a.free(url);
+
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = mkClient(a, io_rt.io(), url, 5_000, 1_500);
+        defer client.deinit();
+        client.abort_registry.wait_tuning = .{
+            .head_notice_ms = 5_000,
+            .body_notice_ms = 250,
+            .repeat_interval_ms = 60_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        };
+
+        const Watcher = struct {
+            mutex: psync.Mutex = .{},
+            active_body_hits: usize = 0,
+            clear_body_hits: usize = 0,
+            done: std.atomic.Value(bool) = .init(false),
+
+            fn emit(raw: *anyopaque, n: cc.api_provider.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.mutex.lock();
+                defer self.mutex.unlock();
+                if (n.kind == .waiting_body) {
+                    if (n.active) {
+                        self.active_body_hits += 1;
+                    } else {
+                        self.clear_body_hits += 1;
+                    }
+                }
+            }
+        };
+
+        const freeEvent = struct {
+            fn go(alloc: std.mem.Allocator, ev: cc.api_stream.StreamEvent) void {
+                switch (ev) {
+                    .text, .thinking, .web_search_query, .reasoning_item => |b| alloc.free(b),
+                    .tool_use_start => |tu| {
+                        alloc.free(tu.id);
+                        alloc.free(tu.name);
+                        alloc.free(tu.input_json);
+                    },
+                    .web_search_result => |w| {
+                        alloc.free(w.ui_text);
+                        alloc.free(w.content_json);
+                    },
+                    .usage, .done => {},
+                }
+            }
+        }.go;
+
+        const RunnerB = struct {
+            alloc: std.mem.Allocator,
+            client: *cc.client_mod.Client,
+            start_gate: *std.atomic.Value(bool),
+            watcher_b: Watcher = .{},
+            stream_events: usize = 0,
+
+            fn run(self: *@This()) void {
+                while (!self.start_gate.load(.acquire)) {
+                    std.Thread.yield() catch {};
+                }
+                var key_b: u8 = 0;
+                self.client.abort_registry.beginWaitWatch(self.alloc, @ptrCast(&key_b), .{
+                    .ctx = @ptrCast(&self.watcher_b),
+                    .emit_fn = Watcher.emit,
+                }, true) catch return;
+                defer self.client.abort_registry.endWaitWatch(@ptrCast(&key_b));
+
+                const msgs = [_]cc.types_mod.ApiMessage{.{
+                    .role = .user,
+                    .content = &.{.{ .text = "stream b" }},
+                }};
+                var stream = self.client.sendMessageStreamFull(&msgs, null, null, null, null, null) catch return;
+                defer stream.deinit();
+                self.client.abort_registry.noteWaitHeadAccepted(@ptrCast(&key_b));
+
+                while (true) {
+                    const ev = stream.next() catch break;
+                    if (ev) |event| {
+                        freeEvent(self.alloc, event);
+                        self.stream_events += 1;
+                    } else break;
+                }
+                self.watcher_b.done.store(true, .release);
+            }
+        };
+
+        var start_gate = std.atomic.Value(bool).init(false);
+        var runner_b = RunnerB{
+            .alloc = a,
+            .client = &client,
+            .start_gate = &start_gate,
+        };
+        const thread_b = try std.Thread.spawn(.{}, RunnerB.run, .{&runner_b});
+        var thread_b_joined = false;
+        defer if (!thread_b_joined) thread_b.join();
+
+        var watcher_a = Watcher{};
+        var key_a: u8 = 0;
+        try client.abort_registry.beginWaitWatch(a, @ptrCast(&key_a), .{
+            .ctx = @ptrCast(&watcher_a),
+            .emit_fn = Watcher.emit,
+        }, true);
+
+        const msgs_a = [_]cc.types_mod.ApiMessage{.{
+            .role = .user,
+            .content = &.{.{ .text = "silent a" }},
+        }};
+        var stream_a = try client.sendMessageStreamFull(&msgs_a, null, null, null, null, null);
+        defer stream_a.deinit();
+        client.abort_registry.noteWaitHeadAccepted(@ptrCast(&key_a));
+        start_gate.store(true, .release);
+
+        var saw_stall_a = false;
+        while (true) {
+            const ev = stream_a.next() catch |err| {
+                if (err == error.StreamStalled) saw_stall_a = true;
+                break;
+            };
+            if (ev) |event| {
+                freeEvent(a, event);
+            } else break;
+        }
+
+        watcher_a.mutex.lock();
+        const active_hits_before_end = watcher_a.active_body_hits;
+        const clear_hits_before_end = watcher_a.clear_body_hits;
+        watcher_a.mutex.unlock();
+
+        client.abort_registry.endWaitWatch(@ptrCast(&key_a));
+        thread_b.join();
+        thread_b_joined = true;
+
+        try std.testing.expect(saw_stall_a);
+        try std.testing.expect(active_hits_before_end >= 1);
+        try std.testing.expectEqual(@as(usize, 0), clear_hits_before_end);
+        try std.testing.expect(runner_b.watcher_b.done.load(.acquire));
+        try std.testing.expect(runner_b.stream_events >= 1);
+        runner_b.watcher_b.mutex.lock();
+        const b_active_hits = runner_b.watcher_b.active_body_hits;
+        runner_b.watcher_b.mutex.unlock();
+        try std.testing.expectEqual(@as(usize, 0), b_active_hits);
+    }
+}
+
+test "L2 slow callback isolates per-sink pending wait_notice and delivers interleaved sinks in strict global seq order" {
+    const a = std.testing.allocator;
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    const psync = @import("platform").sync;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const Record = struct {
+        sink_id: u8,
+        notice: cc.api_provider.WaitNotice,
+    };
+    const Shared = struct {
+        mutex: psync.Mutex = .{},
+        cond: psync.Condition = .{},
+        block_first: bool = true,
+        first_entered: bool = false,
+        release_first: bool = false,
+        records: std.ArrayList(Record) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.records.deinit(self.alloc);
+        }
+    };
+    const Sink = struct {
+        id: u8,
+        shared: *Shared,
+
+        fn emit(raw: *anyopaque, n: cc.api_provider.WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const s = self.shared;
+            s.mutex.lock();
+            if (s.block_first) {
+                s.block_first = false;
+                s.first_entered = true;
+                s.cond.broadcast();
+                while (!s.release_first) s.cond.wait(&s.mutex);
+            }
+            s.records.append(s.alloc, .{ .sink_id = self.id, .notice = n }) catch {};
+            s.mutex.unlock();
+        }
+    };
+
+    Clock.set(1_000);
+    var reg = Reg{
+        .awake_clock_ms = Clock.read,
+        .wait_tuning = .{
+            .head_notice_ms = 20_000,
+            .body_notice_ms = 60_000,
+            .repeat_interval_ms = 120_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        },
+    };
+    defer reg.deinit(a);
+
+    var shared = Shared{ .alloc = a };
+    defer shared.deinit();
+    var sink_a = Sink{ .id = 1, .shared = &shared };
+    var sink_b = Sink{ .id = 2, .shared = &shared };
+    var key_a: u8 = 0;
+    var key_b: u8 = 0;
+
+    try reg.beginWaitWatch(a, @ptrCast(&key_a), .{ .ctx = @ptrCast(&sink_a), .emit_fn = Sink.emit }, true);
+    try reg.beginWaitWatch(a, @ptrCast(&key_b), .{ .ctx = @ptrCast(&sink_b), .emit_fn = Sink.emit }, true);
+
+    reg.noteWaitRetryScheduled(@ptrCast(&key_a), .connection_failed, 2, 20, 2_000, true);
+    Clock.set(3_500);
+    reg.tickWaitWatchesForTest(3_500);
+
+    shared.mutex.lock();
+    while (!shared.first_entered) shared.cond.wait(&shared.mutex);
+    shared.mutex.unlock();
+
+    Clock.set(22_000);
+    reg.tickWaitWatchesForTest(22_000);
+
+    Clock.set(35_000);
+    reg.noteWaitHeadAccepted(@ptrCast(&key_a));
+
+    Clock.set(96_000);
+    reg.tickWaitWatchesForTest(96_000);
+
+    shared.mutex.lock();
+    shared.release_first = true;
+    shared.cond.broadcast();
+    shared.mutex.unlock();
+
+    reg.endWaitWatch(@ptrCast(&key_a));
+    reg.endWaitWatch(@ptrCast(&key_b));
+
+    shared.mutex.lock();
+    defer shared.mutex.unlock();
+    var prev_seq: u64 = 0;
+    var saw_b_normal = false;
+    var saw_a_recovery = false;
+    var seq_b_normal: u64 = 0;
+    var seq_a_recovery: u64 = 0;
+    for (shared.records.items) |rec| {
+        try std.testing.expect(rec.notice.seq > prev_seq);
+        prev_seq = rec.notice.seq;
+        if (rec.sink_id == 2 and rec.notice.active and rec.notice.kind == .waiting_head) {
+            saw_b_normal = true;
+            seq_b_normal = rec.notice.seq;
+        }
+        if (rec.sink_id == 1 and !rec.notice.active and rec.notice.leave_recovery_note) {
+            saw_a_recovery = true;
+            seq_a_recovery = rec.notice.seq;
+        }
+    }
+    try std.testing.expect(saw_b_normal);
+    try std.testing.expect(saw_a_recovery);
+    try std.testing.expect(seq_b_normal < seq_a_recovery);
+}
+
+test "L2 slow callback preserves consecutive 30s leave_recovery_note events for the same sink without loss" {
+    const a = std.testing.allocator;
+    const Reg = cc.api_provider.RequestAbortRegistry;
+    const psync = @import("platform").sync;
+    const Clock = struct {
+        var now: std.atomic.Value(u64) = std.atomic.Value(u64).init(1_000);
+        fn read() u64 {
+            return now.load(.acquire);
+        }
+        fn set(ms: u64) void {
+            now.store(ms, .release);
+        }
+    };
+    const SlowSink = struct {
+        mutex: psync.Mutex = .{},
+        cond: psync.Condition = .{},
+        block_first: bool = true,
+        first_entered: bool = false,
+        release_first: bool = false,
+        events: std.ArrayList(cc.api_provider.WaitNotice) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            self.events.deinit(self.alloc);
+        }
+        fn emit(raw: *anyopaque, n: cc.api_provider.WaitNotice) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lock();
+            if (self.block_first) {
+                self.block_first = false;
+                self.first_entered = true;
+                self.cond.broadcast();
+                while (!self.release_first) self.cond.wait(&self.mutex);
+            }
+            self.events.append(self.alloc, n) catch {};
+            self.mutex.unlock();
+        }
+    };
+
+    Clock.set(1_000);
+    var reg = Reg{
+        .awake_clock_ms = Clock.read,
+        .wait_tuning = .{
+            .head_notice_ms = 20_000,
+            .body_notice_ms = 60_000,
+            .repeat_interval_ms = 120_000,
+            .outage_debounce_ms = 2_000,
+            .recovery_note_ms = 30_000,
+        },
+    };
+    defer reg.deinit(a);
+
+    var sink = SlowSink{ .alloc = a };
+    defer sink.deinit();
+    var key: u8 = 0;
+
+    try reg.beginWaitWatch(a, @ptrCast(&key), .{ .ctx = @ptrCast(&sink), .emit_fn = SlowSink.emit }, true);
+    reg.noteWaitRetryScheduled(@ptrCast(&key), .connection_failed, 2, 20, 2_000, true);
+    Clock.set(3_500);
+    reg.tickWaitWatchesForTest(3_500);
+
+    sink.mutex.lock();
+    while (!sink.first_entered) sink.cond.wait(&sink.mutex);
+    sink.mutex.unlock();
+
+    Clock.set(35_000);
+    reg.noteWaitHeadAccepted(@ptrCast(&key));
+
+    Clock.set(36_000);
+    reg.noteWaitRetryScheduled(@ptrCast(&key), .stream_interrupted, 2, 20, 2_000, false);
+    Clock.set(70_000);
+    reg.noteWaitHeadAccepted(@ptrCast(&key));
+
+    sink.mutex.lock();
+    sink.release_first = true;
+    sink.cond.broadcast();
+    sink.mutex.unlock();
+
+    reg.endWaitWatch(@ptrCast(&key));
+
+    sink.mutex.lock();
+    defer sink.mutex.unlock();
+    var prev_seq: u64 = 0;
+    var recovery_count: usize = 0;
+    var first_outage: u64 = 0;
+    var second_outage: u64 = 0;
+    for (sink.events.items) |ev| {
+        try std.testing.expect(ev.seq > prev_seq);
+        prev_seq = ev.seq;
+        if (!ev.active and ev.leave_recovery_note) {
+            recovery_count += 1;
+            if (recovery_count == 1) first_outage = ev.outage_elapsed_ms;
+            if (recovery_count == 2) second_outage = ev.outage_elapsed_ms;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), recovery_count);
+    try std.testing.expectEqual(@as(u64, 34_000), first_outage);
+    try std.testing.expectEqual(@as(u64, 34_000), second_outage);
+}

@@ -36,6 +36,7 @@ pub const HeadlessBackend = struct {
             .ctx = @ptrCast(self),
             .emit = emitThunk,
             .poll = pollThunk,
+            .supports_async_wait_notice = false,
         };
     }
 

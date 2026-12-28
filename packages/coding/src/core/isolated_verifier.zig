@@ -741,7 +741,7 @@ const Meter = struct {
     cost_usd: f64 = 0,
 
     fn backend(self: *Meter) ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn emit(ctx: *anyopaque, _: SessionId, ev: ui_backend.CoreEvent) void {

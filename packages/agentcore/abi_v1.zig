@@ -4985,7 +4985,10 @@ const AbiSession = struct {
             stream_retry_budget,
             fallback.provider(),
         );
-        self.adoptMetaskChat(&fallback);
+        const moved_url = fallback.takeMovedUrl();
+        defer if (moved_url) |url| allocator.free(url);
+        fallback.deinit();
+        if (moved_url) |url| self.adoptMetaskChat(url);
         return execution;
     }
 
@@ -5005,8 +5008,7 @@ const AbiSession = struct {
         }
     };
 
-    fn adoptMetaskChat(self: *AbiSession, fallback: *const metask_endpoint.ChatFallback) void {
-        const url = fallback.movedTo() orelse return;
+    fn adoptMetaskChat(self: *AbiSession, url: []const u8) void {
         var credential = self.core_session.credential.snapshot(allocator) catch |err| {
             core.util_log.warn("metask", "the Session stays on Messages: its credential could not be read to move it to Chat Completions: {s}", .{@errorName(err)});
             return;
@@ -6096,6 +6098,16 @@ var test_epilogue_hook: if (builtin.is_test) ?TestEpilogueHook else void = if (b
 pub fn setTestEpilogueHook(hook: ?TestEpilogueHook) void {
     if (comptime !builtin.is_test) @compileError("test epilogue hooks are unavailable in production builds");
     test_epilogue_hook = hook;
+}
+
+pub fn setTestSessionWaitTuning(handle: *wire.SessionHandle, tuning: core.api_provider.WaitTuning) void {
+    if (comptime !builtin.is_test) @compileError("test wait tuning is unavailable in production builds");
+    const session: *AbiSession = @ptrCast(@alignCast(handle));
+    if (session.core_session.provider.provider().waitRegistry()) |reg| {
+        reg.mutex.lock();
+        defer reg.mutex.unlock();
+        reg.wait_tuning = tuning;
+    }
 }
 
 pub const TestCopyHook = session_copies.TestCopyHook;
@@ -10838,6 +10850,8 @@ fn publicModelError(run_id: u64, detail: core.api_model_error.Detail.View) publi
         .retry_after_ms = detail.retry_after_ms,
         .attempts = detail.attempts,
         .truncated = detail.truncated,
+        .synthetic_message = detail.synthetic_message,
+        .elapsed_ms = detail.elapsed_ms,
     };
 }
 
@@ -13196,7 +13210,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 39), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 40), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
@@ -13983,6 +13997,7 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
         .ctx = &child_sink_marker,
         .emit = ChildSink.emit,
         .poll = ChildSink.poll,
+        .supports_async_wait_notice = false,
     };
     var child_projector = event_projection.Projector.init(
         std.testing.allocator,
@@ -16640,6 +16655,21 @@ test "RunState observation capacity does not poison the admitted run" {
         .max = 2,
         .delay_ms = 0,
     } }));
+    try std.testing.expectEqual(public_protocol.RunStatePhase.retrying, fake.run_state_projector.phase);
+    const seq_before = fake.run_state_projector.transition_seq;
+    try std.testing.expect(fake.observeRunState(.single, 2, .{ .wait_notice = .{
+        .seq = 1,
+        .active = true,
+        .kind = .waiting_head,
+        .elapsed_ms = 20_000,
+    } }));
+    try std.testing.expect(fake.observeRunState(.single, 2, .{ .retry_attempt = .{
+        .attempt = 2,
+        .max = 2,
+        .outage_elapsed_ms = 500,
+        .reason = .connection_failed,
+    } }));
+    try std.testing.expectEqual(seq_before, fake.run_state_projector.transition_seq);
     try std.testing.expectEqual(public_protocol.RunStatePhase.retrying, fake.run_state_projector.phase);
     try std.testing.expect(fake.observeRunState(.single, 2, .stream_begin));
     try std.testing.expectEqual(public_protocol.RunStatePhase.generating, fake.run_state_projector.phase);

@@ -80,7 +80,7 @@ test "L2 context recovery: HTTP overflow with numbers → learned cap, one summa
 
     var cap = Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const perm = cc.permission.createContext(.bypass_permissions, a);
     const result = try cc.agent_loop.run(
         &conv,
@@ -155,7 +155,7 @@ test "L2 context recovery: SSE overflow frame carries the numbers too" {
 
     var cap = Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const perm = cc.permission.createContext(.bypass_permissions, a);
     const result = try cc.agent_loop.run(
         &conv,
@@ -210,7 +210,7 @@ test "L2 small window: a model with a 16K window sends its sampling request" {
 
     var cap = Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const perm = cc.permission.createContext(.bypass_permissions, a);
     const result = try cc.agent_loop.run(
         &conv,
@@ -260,7 +260,7 @@ test "L2 small window: a request at the blocking limit is compacted, not stopped
 
     var cap = Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const perm = cc.permission.createContext(.bypass_permissions, a);
     const result = try cc.agent_loop.run(
         &conv,
@@ -314,7 +314,7 @@ fn runRejectedOnce(comptime model: []const u8, comptime reject_body: []const u8)
 
     var cap = Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const perm = cc.permission.createContext(.bypass_permissions, a);
     const result = try cc.agent_loop.run(
         &conv,

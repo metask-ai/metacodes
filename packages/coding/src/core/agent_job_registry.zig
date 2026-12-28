@@ -259,7 +259,7 @@ pub const JobEntry = struct {
     /// 按 id 查到——但前台 Task 同步阻塞返回 final_text,模型无法在其执行中查它;唯一可见窗口是
     /// 同批并发 Task 互查,届时读到的是对端 subagent 的真实流式输出(正确数据,非脏读)。
     pub fn backend(self: *JobEntry) @import("metacodes-guard").core.protocol.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = &emitThunk, .poll = &pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = &emitThunk, .poll = &pollThunk, .supports_async_wait_notice = false };
     }
 
     fn pollThunk(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_backend.SessionId) ?@import("metacodes-guard").core.protocol.ui_backend.UiEvent {

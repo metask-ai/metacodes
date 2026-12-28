@@ -39,14 +39,30 @@ pub const ChatFallback = struct {
     }
 
     pub fn deinit(self: *ChatFallback) void {
-        if (self.chat) |*owned| owned.deinit();
-        if (self.chat_url) |url| allocator.free(url);
-        self.* = undefined;
+        if (self.chat) |*owned| {
+            if (owned.openaiClient()) |openai_client| {
+                openai_client.external_abort_registry = null;
+            }
+            owned.deinit();
+            self.chat = null;
+        }
+        if (self.chat_url) |url| {
+            allocator.free(url);
+            self.chat_url = null;
+        }
+        self.switched.store(false, .release);
     }
 
     pub fn movedTo(self: *const ChatFallback) ?[]const u8 {
         if (!self.switched.load(.acquire)) return null;
         return self.chat_url;
+    }
+
+    pub fn takeMovedUrl(self: *ChatFallback) ?[]u8 {
+        if (!self.switched.load(.acquire)) return null;
+        const url = self.chat_url orelse return null;
+        self.chat_url = null;
+        return url;
     }
 
     pub fn provider(self: *ChatFallback) Provider {
@@ -73,6 +89,8 @@ pub const ChatFallback = struct {
             .retryAttemptFn = retryAttempt,
             .lastContextWindowNumbersFn = lastContextWindowNumbers,
             .endpointIdFn = endpointId,
+            .waitRegistryFn = waitRegistry,
+            .bodyWaitEnabledFn = bodyWaitEnabled,
         };
     }
 
@@ -91,10 +109,14 @@ pub const ChatFallback = struct {
         const root = auth.resolvedRoot(&failure) catch return false;
         if (!self.signedInCredential(root)) return false;
         const url = chatEndpoint(root, self.session.model) orelse return false;
-        self.chat = self.session.providerOnEndpoint(.openai, .chat_completions, url) catch {
+        var chat = self.session.providerOnEndpoint(.openai, .chat_completions, url) catch {
             allocator.free(url);
             return false;
         };
+        if (chat.openaiClient()) |openai_client| {
+            openai_client.external_abort_registry = self.base.waitRegistry();
+        }
+        self.chat = chat;
         self.chat_url = url;
         self.switched.store(true, .release);
         const lost_web_search = self.base.supports(.web_search) and !self.current().supports(.web_search) and offersTool(self.session, "WebSearch");
@@ -238,6 +260,15 @@ pub const ChatFallback = struct {
 
     fn endpointId(raw: *anyopaque) []const u8 {
         return cast(raw).current().endpointId();
+    }
+
+    fn waitRegistry(raw: *anyopaque) ?*core.api_provider.RequestAbortRegistry {
+        return cast(raw).base.waitRegistry();
+    }
+
+    fn bodyWaitEnabled(raw: *anyopaque) bool {
+        const self = cast(raw);
+        return self.base.bodyWaitEnabled() and self.current().bodyWaitEnabled();
     }
 };
 

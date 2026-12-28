@@ -93,6 +93,8 @@ pub const EventTag = enum {
     context_projection,
     input_adopted,
     retry_notice,
+    wait_notice,
+    retry_attempt,
     environment_fault,
     stream_done,
     output_segment_begin,

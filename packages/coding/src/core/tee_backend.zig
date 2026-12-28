@@ -19,7 +19,12 @@ pub const TeeBackend = struct {
     secondary: *const UiBackend,
 
     pub fn backend(self: *TeeBackend) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{
+            .ctx = @ptrCast(self),
+            .emit = emitThunk,
+            .poll = pollThunk,
+            .supports_async_wait_notice = self.primary.supports_async_wait_notice and self.secondary.supports_async_wait_notice,
+        };
     }
 
     fn emitThunk(ctx: *anyopaque, session: SessionId, ev: CoreEvent) void {
@@ -43,7 +48,7 @@ test "TeeBackend: emit 转发给两个后端,poll 只走 primary" {
         emit_count: u32 = 0,
         poll_count: u32 = 0,
         fn be(self: *@This()) UiBackend {
-            return .{ .ctx = @ptrCast(self), .emit = &emitFn, .poll = &pollFn };
+            return .{ .ctx = @ptrCast(self), .emit = &emitFn, .poll = &pollFn, .supports_async_wait_notice = false };
         }
         fn emitFn(c: *anyopaque, _: SessionId, _: CoreEvent) void {
             const s: *@This() = @ptrCast(@alignCast(c));

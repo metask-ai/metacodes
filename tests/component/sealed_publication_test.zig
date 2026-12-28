@@ -185,7 +185,7 @@ fn runLoop(allocator: std.mem.Allocator, fixture: *const Fixture, url: []const u
         .{ .name = "Bash", .description = "large-output Bash observed by verification", .input_schema = .{} },
     };
     var dispatcher = Dispatcher{};
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&run.sink_state), .emit = Sink.emit, .poll = Sink.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&run.sink_state), .emit = Sink.emit, .poll = Sink.poll, .supports_async_wait_notice = false };
     return cc.agent_loop.run(
         &run.conversation,
         run.client.provider(),

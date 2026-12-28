@@ -15,6 +15,7 @@ pub const Category = enum {
     connection,
     stream_interrupted,
     output_limit,
+    unexpected_html,
     unknown,
 };
 
@@ -36,4 +37,6 @@ pub const View = struct {
     retry_after_ms: ?u64,
     attempts: u32,
     truncated: bool,
+    synthetic_message: bool = true,
+    elapsed_ms: u64 = 0,
 };

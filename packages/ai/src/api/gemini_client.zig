@@ -52,6 +52,7 @@ const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
 const model_error = @import("model_error.zig");
 const liveness_reader = @import("liveness_reader.zig");
+const html_portal = @import("html_portal.zig");
 const capability = @import("capability.zig");
 const cache = @import("cache.zig");
 const request_overrides = @import("request_overrides.zig");
@@ -227,7 +228,15 @@ pub const GeminiClient = struct {
             .routeFn = &pRoute,
             .lastContextWindowNumbersFn = &pLastContextWindowNumbers,
             .endpointIdFn = &pEndpointId,
+            .waitRegistryFn = &pWaitRegistry,
+            .bodyWaitEnabledFn = &pBodyWaitEnabled,
         };
+    }
+    fn pWaitRegistry(ctx: *anyopaque) ?*provider_mod.RequestAbortRegistry {
+        return &cast(ctx).abort_registry;
+    }
+    fn pBodyWaitEnabled(ctx: *anyopaque) bool {
+        return cast(ctx).stream_idle_timeout_ms != 0;
     }
     fn pLastContextWindowNumbers(ctx: *anyopaque) error_class.ContextWindowNumbers {
         return cast(ctx).last_context_window_numbers;
@@ -528,10 +537,12 @@ pub const GeminiClient = struct {
         self.last_context_window_numbers = .{};
         // 响应头已接受 → 正文阶段上限(见 client.zig bodyIdleLimitMs);字节级续命由 LivenessReader 负责。
         self.abort_registry.setIdleLimit(req_ptr, client_mod.bodyIdleLimitMs(self.stream_body_idle_timeout_ms, self.stream_idle_timeout_ms, generation_tokens), .sse);
+        const content_kind = html_portal.classifyContentType(response.head.content_type, .sse_or_json);
         // receiveHead 成功后,req_ptr.* 是个开着连接的完整 Request。到 heap 转移所有权之前若出错
         // (create(GeminiStream) OOM),必须 deinit 它(否则泄漏 socket fd + 连接状态,非纯字节)。
         // errdefer LIFO:此 deinit 先跑、顶部 destroy 后跑 = 正确的 deinit()→destroy() 顺序。
         const heap = try self.allocator.create(GeminiStream);
+        errdefer self.allocator.destroy(heap);
         // create 成功 → 所有权转移给 GeminiStream(其 deinit 负责 req_ptr.deinit()+destroy);
         // 正常返回,两个 errdefer 都不触发。
         heap.* = .{
@@ -539,12 +550,15 @@ pub const GeminiClient = struct {
             .image_placeholder_ids = image_placeholder_ids,
             .request = req_ptr,
             .response = response,
+            .http_status = status.code,
+            .content_kind = content_kind,
             .abort = abort,
             .abort_registry = &self.abort_registry,
             .id = rid,
             .credential = client_mod.credentialPrint(auth.value),
             .signatures = &self.thought_signatures,
         };
+        try heap.checkHtmlPortal();
         return heap.handle();
     }
 };
@@ -563,6 +577,9 @@ const GeminiStream = struct {
     /// 字节级活性适配器(见 liveness_reader.zig):首次 next 时包在 body reader 外;heap 分配,地址稳定。
     liveness: liveness_reader.LivenessReader = undefined,
     liveness_buf: [8192]u8 = undefined,
+    http_status: u16 = 200,
+    content_kind: html_portal.ContentKind = .standard,
+    portal_replay: html_portal.ReplayReader = undefined,
     abort: ?*const AbortSignal = null,
     abort_registry: ?*provider_mod.RequestAbortRegistry = null,
     id: log.RequestId,
@@ -638,20 +655,40 @@ const GeminiStream = struct {
         registry.touchKeepalive(self.request);
     }
 
+    fn ensureReader(self: *GeminiStream) anyerror!*std.Io.Reader {
+        if (self.reader) |existing| return existing;
+        const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
+        const base_reader = if (self.abort_registry) |registry| blk: {
+            self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
+            break :blk &self.liveness.interface;
+        } else raw;
+        const checked = html_portal.inspectClassified(&self.portal_replay, base_reader, self.content_kind, .sse_or_json) catch |err| {
+            if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
+            if (self.stalledVerdict()) |stall| {
+                client_mod.reportBodyStall("gemini", self.id, stall);
+                return error.StreamStalled;
+            }
+            if (err == error.UnexpectedHtmlResponse) {
+                client_mod.reportUnexpectedHtml("gemini", self.id, self.http_status);
+                return error.UnexpectedHtmlResponse;
+            }
+            log.warnId("gemini", self.id, "portal inspect failed: {s} ({f})", .{ @errorName(err), client_mod.ReadFailure.of(self.request, &self.response.head) });
+            return api_stream.midStreamReadError(err);
+        };
+        self.reader = checked;
+        return checked;
+    }
+
+    fn checkHtmlPortal(self: *GeminiStream) anyerror!void {
+        if (self.content_kind == .standard) return;
+        _ = try self.ensureReader();
+    }
+
     fn next(self: *GeminiStream) anyerror!?StreamEvent {
         // 同 chunk 多 part 事件队列优先 drain(thinking/text/functionCall 按原始顺序吐出)。
         if (self.takeQueued()) |ev| return ev;
         if (self.done) return null;
-        if (self.reader == null) {
-            const raw = http_connection.bodyReader(&self.response, &self.transfer_buf);
-            // 字节级续命:每次 recv 到字节就 touch(见 liveness_reader.zig)。
-            // 传输层字节只记"最近字节"时间戳;进展按非保活行续(下方)。
-            self.reader = if (self.abort_registry) |registry| blk: {
-                self.liveness = liveness_reader.LivenessReader.init(raw, registry, self.request, &self.liveness_buf, .transport_only);
-                break :blk &self.liveness.interface;
-            } else raw;
-        }
-        const r = self.reader.?;
+        const r = try self.ensureReader();
         while (true) {
             if (self.abort) |ab| if (ab.isAborted()) return error.Aborted;
             const line_opt = api_stream.takeSseLine(self.allocator, r, &self.line_overflow) catch |err| {

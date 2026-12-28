@@ -88,6 +88,7 @@ pub const Projector = struct {
             .ctx = self,
             .emit = emit,
             .poll = poll,
+            .supports_async_wait_notice = false,
         };
     }
 
@@ -257,7 +258,7 @@ const EventProbe = struct {
     usage: usize = 0,
 
     fn backend(self: *EventProbe) UiBackend {
-        return .{ .ctx = self, .emit = emit, .poll = poll };
+        return .{ .ctx = self, .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn emit(raw: *anyopaque, _: SessionId, event: CoreEvent) void {

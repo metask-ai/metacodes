@@ -33,7 +33,7 @@ fn textSseAlloc(allocator: std.mem.Allocator, id: []const u8, text: []const u8, 
 
 const Silent = struct {
     fn backend(self: *Silent) core.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
     fn emit(_: *anyopaque, _: core.session_id.SessionId, _: core.ui_event.CoreEvent) void {}
     fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {

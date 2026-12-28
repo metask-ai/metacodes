@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { isUint8Array } = require('node:util/types');
 
-const ABI_REVISION = 39;
+const ABI_REVISION = 40;
 const AUTO_TITLE_DEFAULT = 0;
 const AUTO_TITLE_ON = 1;
 const AUTO_TITLE_OFF = 2;

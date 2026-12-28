@@ -107,7 +107,7 @@ const QueueBackend = struct {
     }
 
     fn backend(self: *QueueBackend) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 

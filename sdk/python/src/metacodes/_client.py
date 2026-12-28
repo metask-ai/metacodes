@@ -395,6 +395,8 @@ class ModelError:
     request_id: Optional[str] = None
     retry_after_ms: Optional[int] = None
     truncated: bool = False
+    synthetic_message: bool = False
+    elapsed_ms: int = 0
 
 
 @dataclass
@@ -457,6 +459,8 @@ class _RunState:
                 request_id=payload.get("request_id"),
                 retry_after_ms=payload.get("retry_after_ms"),
                 truncated=bool(payload.get("truncated", False)),
+                synthetic_message=bool(payload.get("synthetic_message", False)),
+                elapsed_ms=int(payload.get("elapsed_ms", 0) or 0),
             )
         elif tag == "usage" and isinstance(payload, dict):
             for key in self.usage:

@@ -101,7 +101,7 @@ const SegmentCapture = struct {
     }
 
     fn backend(self: *SegmentCapture) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 

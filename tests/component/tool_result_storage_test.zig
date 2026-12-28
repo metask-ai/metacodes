@@ -231,7 +231,7 @@ test "L2 runner projects after raw UI observation and recovers artifact on the n
     var dispatcher = Dispatcher{ .payload = payload };
     var capture = Capture{};
     var metrics = cc.tool_result_metrics.Metrics{};
-    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&capture), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const result = try cc.agent_loop.run(
         &conversation,
         client.provider(),

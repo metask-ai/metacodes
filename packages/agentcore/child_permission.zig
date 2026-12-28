@@ -175,6 +175,7 @@ test "fork Permission lease preserves authority but cannot publish ask UI" {
         .ctx = &marker,
         .emit = Sink.emit,
         .poll = Sink.poll,
+        .supports_async_wait_notice = false,
     };
     var projector = event_projection.Projector.init(
         std.testing.allocator,
@@ -267,7 +268,7 @@ test "issue #1598: fork Permission lease forwards tool_call_id through decideCal
         }
     };
     var marker: u8 = 0;
-    const downstream = core.protocol.ui_backend.UiBackend{ .ctx = &marker, .emit = Sink.emit, .poll = Sink.poll };
+    const downstream = core.protocol.ui_backend.UiBackend{ .ctx = &marker, .emit = Sink.emit, .poll = Sink.poll, .supports_async_wait_notice = false };
     var projector = event_projection.Projector.init(std.testing.allocator, .model_tool, &downstream);
     defer projector.deinit();
     var probe = Probe{};

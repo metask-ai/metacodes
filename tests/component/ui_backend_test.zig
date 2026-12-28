@@ -41,7 +41,7 @@ const MockBackend = struct {
     }
 
     fn backend(self: *MockBackend) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk, .supports_async_wait_notice = false };
     }
 
     fn emitThunk(ctx: *anyopaque, _: SessionId, ev: CoreEvent) void {

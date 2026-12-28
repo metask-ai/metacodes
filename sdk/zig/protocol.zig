@@ -253,6 +253,7 @@ pub const ModelErrorCategory = enum {
     connection,
     stream_interrupted,
     output_limit,
+    unexpected_html,
     unknown,
 };
 
@@ -280,6 +281,8 @@ pub const ModelError = struct {
     attempts: u32,
     /// A string field above was cut at its size limit.
     truncated: bool = false,
+    synthetic_message: bool = false,
+    elapsed_ms: u64 = 0,
 };
 
 pub const FileReferenceLocator = union(enum) {
@@ -443,6 +446,46 @@ pub const TeamworkSnapshot = struct {
     candidates: []const struct { candidate: u32, status: []const u8 },
 };
 
+pub const WaitNoticeKind = enum {
+    waiting_head,
+    retrying_head_timeout,
+    waiting_body,
+    @"unreachable",
+    connection_dropped,
+    service_busy,
+};
+
+pub const RetryReason = enum {
+    connection_failed,
+    dns_failed,
+    head_timeout,
+    tls_failed,
+    rate_limited,
+    overloaded,
+    server_error,
+    stream_interrupted,
+};
+
+pub const WaitNotice = struct {
+    seq: u64 = 0,
+    active: bool,
+    kind: WaitNoticeKind,
+    elapsed_ms: u64 = 0,
+    remaining_delay_ms: u64 = 0,
+    attempt: u32 = 0,
+    max: u32 = 0,
+    reason: ?RetryReason = null,
+    leave_recovery_note: bool = false,
+    outage_elapsed_ms: u64 = 0,
+};
+
+pub const RetryAttempt = struct {
+    attempt: u32,
+    max: u32,
+    outage_elapsed_ms: u64 = 0,
+    reason: RetryReason = .connection_failed,
+};
+
 pub const CoreEvent = union(enum) {
     text_chunk: []const u8,
     thinking_chunk: []const u8,
@@ -519,9 +562,15 @@ pub const CoreEvent = union(enum) {
     },
     retry_notice: struct {
         attempt: u32,
+        next_attempt: u32 = 0,
         max: u32,
         delay_ms: u64,
+        outage_elapsed_ms: u64 = 0,
+        retracted_visible_output: bool = false,
+        reason: RetryReason = .connection_failed,
     },
+    wait_notice: WaitNotice,
+    retry_attempt: RetryAttempt,
     /// Revision 20: an input accepted by `submit_input` was appended to the
     /// Conversation as a user record before request `turn` (1-based).
     /// `sequence` is its receipt sequence; within a Run they arrive strictly
@@ -2172,6 +2221,8 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"context_warning\":{\"current_tokens\":1,\"warning_threshold\":2,\"auto_compact_threshold\":3,\"blocking_limit\":4,\"level\":\"medium\"}}",
         "{\"auto_compact\":{\"dropped\":1,\"kept\":2,\"before_tokens\":3,\"after_tokens\":4,\"cause\":\"trigger\"}}",
         "{\"retry_notice\":{\"attempt\":1,\"max\":2,\"delay_ms\":3}}",
+        "{\"wait_notice\":{\"seq\":1,\"active\":true,\"kind\":\"waiting_head\",\"elapsed_ms\":20000,\"remaining_delay_ms\":0,\"attempt\":0,\"max\":0,\"reason\":null,\"leave_recovery_note\":false,\"outage_elapsed_ms\":0}}",
+        "{\"retry_attempt\":{\"attempt\":2,\"max\":3,\"outage_elapsed_ms\":1000,\"reason\":\"connection_failed\"}}",
         "{\"input_adopted\":{\"input_id\":18446744073709551615,\"sequence\":1,\"turn\":2}}",
         "{\"run_state\":{\"run_id\":9,\"transition_seq\":1,\"phase\":\"starting\",\"turn\":0,\"tool_calls\":0,\"in_flight_tools\":[]}}",
         "{\"model_error\":{\"run_id\":9,\"category\":\"overloaded\",\"code\":\"overloaded_error\",\"type\":\"overloaded_error\",\"message\":\"busy\",\"http_status\":529,\"request_id\":\"req-1\",\"retry\":\"retryable\",\"retry_after_ms\":1500,\"attempts\":2,\"truncated\":false}}",
@@ -2949,4 +3000,72 @@ test "#1551 a set_route request writes the web_search backend and leaves out wha
     const plain = try encodeSetRouteRequest(a, .{ .provider_kind_code = 1, .api_key = "k", .model = "m" });
     defer a.free(plain);
     try std.testing.expect(std.mem.indexOf(u8, plain, "web_search") == null);
+}
+
+test "Revision 40 decodes unexpected_html model_error, wait_notice, extended retry_notice and retry_attempt" {
+    const a = std.testing.allocator;
+    {
+        var parsed = try decodeCoreEvent(
+            a,
+            "{\"model_error\":{\"run_id\":3,\"category\":\"unexpected_html\",\"code\":\"html_response\",\"type\":null,\"message\":\"Portal page\",\"http_status\":200,\"request_id\":null,\"retry\":\"not_retryable\",\"retry_after_ms\":null,\"attempts\":1,\"truncated\":false,\"synthetic_message\":true,\"elapsed_ms\":420}}",
+        );
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |ev| {
+                try std.testing.expectEqual(ModelErrorCategory.unexpected_html, ev.model_error.category);
+                try std.testing.expect(ev.model_error.synthetic_message);
+                try std.testing.expectEqual(@as(u64, 420), ev.model_error.elapsed_ms);
+            },
+            .unknown => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        var parsed = try decodeCoreEvent(
+            a,
+            "{\"wait_notice\":{\"seq\":7,\"active\":true,\"kind\":\"unreachable\",\"elapsed_ms\":2500,\"remaining_delay_ms\":1000,\"attempt\":2,\"max\":64,\"reason\":\"connection_failed\",\"leave_recovery_note\":false,\"outage_elapsed_ms\":2500}}",
+        );
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |ev| {
+                try std.testing.expectEqual(@as(u64, 7), ev.wait_notice.seq);
+                try std.testing.expect(ev.wait_notice.active);
+                try std.testing.expectEqual(WaitNoticeKind.@"unreachable", ev.wait_notice.kind);
+                try std.testing.expectEqual(@as(?RetryReason, .connection_failed), ev.wait_notice.reason);
+                try std.testing.expectEqual(@as(u64, 2500), ev.wait_notice.outage_elapsed_ms);
+            },
+            .unknown => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        var parsed = try decodeCoreEvent(
+            a,
+            "{\"retry_notice\":{\"attempt\":1,\"next_attempt\":2,\"max\":3,\"delay_ms\":1000,\"outage_elapsed_ms\":150,\"retracted_visible_output\":true,\"reason\":\"stream_interrupted\"}}",
+        );
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |ev| {
+                try std.testing.expectEqual(@as(u32, 2), ev.retry_notice.next_attempt);
+                try std.testing.expect(ev.retry_notice.retracted_visible_output);
+                try std.testing.expectEqual(RetryReason.stream_interrupted, ev.retry_notice.reason);
+                try std.testing.expectEqual(@as(u64, 150), ev.retry_notice.outage_elapsed_ms);
+            },
+            .unknown => return error.TestUnexpectedResult,
+        }
+    }
+    {
+        var parsed = try decodeCoreEvent(
+            a,
+            "{\"retry_attempt\":{\"attempt\":2,\"max\":3,\"outage_elapsed_ms\":1150,\"reason\":\"stream_interrupted\"}}",
+        );
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |ev| {
+                try std.testing.expectEqual(@as(u32, 2), ev.retry_attempt.attempt);
+                try std.testing.expectEqual(@as(u32, 3), ev.retry_attempt.max);
+                try std.testing.expectEqual(@as(u64, 1150), ev.retry_attempt.outage_elapsed_ms);
+                try std.testing.expectEqual(RetryReason.stream_interrupted, ev.retry_attempt.reason);
+            },
+            .unknown => return error.TestUnexpectedResult,
+        }
+    }
 }

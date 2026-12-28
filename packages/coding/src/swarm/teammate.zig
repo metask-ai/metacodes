@@ -183,7 +183,7 @@ pub const TeammateEntry = struct {
     /// teammate 的 agent_loop 输出经此 backend 进 entry(镜像 JobEntry:text→output_buf,
     /// usage→tokens)。emit 在 teammate 线程调,各分支自行持锁。
     pub fn backend(self: *TeammateEntry) ui_backend_mod.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = &emitThunk, .poll = &pollThunk };
+        return .{ .ctx = @ptrCast(self), .emit = &emitThunk, .poll = &pollThunk, .supports_async_wait_notice = false };
     }
 
     fn pollThunk(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {

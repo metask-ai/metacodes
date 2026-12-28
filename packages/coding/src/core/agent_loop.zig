@@ -1262,7 +1262,7 @@ test "run refuses provider server tools it cannot represent" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Null.emit, .poll = Null.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Null.emit, .poll = Null.poll, .supports_async_wait_notice = false };
     const server_tool = [_]json_mod.ToolDefinition{.{
         .name = "web_search",
         .description = "",
@@ -3518,12 +3518,37 @@ const TurnDriver = struct {
         // 建连阶段重试(对齐 CC withRetry):瞬态网络错误/429/5xx 退避重试,UI 提示"Retrying…"。
         // 仅覆盖建连+收头(未消费流、未输出文本);进入 stream.next() 后不再重试(已输出)。
         // 门控/格式/着色全在 backend 的 .retry_notice 处理(show_retry/colorize)——此处只转发。
+        const WaitSinkCtx = struct {
+            be: *const UiBackend,
+            session: @import("metacodes-kernel").session_id.SessionId,
+
+            fn emit(raw: *anyopaque, notice: provider_mod.WaitNotice) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.be.emitEvent(self.session, .{ .wait_notice = notice });
+            }
+        };
+        var wait_sink_ctx = WaitSinkCtx{
+            .be = backend,
+            .session = sess,
+        };
+        const wait_registry: ?*provider_mod.RequestAbortRegistry = if (fast_action == null and depth == 0 and backend.supports_async_wait_notice)
+            provider.waitRegistry()
+        else
+            null;
+        var wait_watch_active = false;
+        defer if (wait_watch_active) if (wait_registry) |reg| reg.endWaitWatch(@ptrCast(&wait_sink_ctx));
+
         const RetryUi = struct {
             be: *const UiBackend,
             session: @import("metacodes-kernel").session_id.SessionId,
             boundary: ?execution_effect.Boundary,
             actor_id: @import("metacodes-kernel").session_id.SessionId,
             observer: ?RetryObserver,
+            wait_registry: ?*provider_mod.RequestAbortRegistry = null,
+            wait_key: ?*anyopaque = null,
+            outage_started_ms: ?u64 = null,
+            attempt_connect_started_ms: u64 = 0,
+            last_retry_reason: provider_mod.RetryReason = .connection_failed,
             attempt_started_ns: util_time.Nanos = 0,
             last_failure: []const u8 = "",
             request_sha256: [64]u8 = [_]u8{'0'} ** 64,
@@ -3556,6 +3581,27 @@ const TurnDriver = struct {
                 self.last_failure = failure;
             }
 
+            fn awakeMs() u64 {
+                return @intCast(@max(util_time.awakeNowMs(), 0));
+            }
+
+            fn noteOutageStart(self: *@This(), pre_send: bool) u64 {
+                const now = awakeMs();
+                if (self.outage_started_ms == null) {
+                    self.outage_started_ms = if (pre_send) self.attempt_connect_started_ms else now;
+                }
+                return now -| (self.outage_started_ms orelse now);
+            }
+
+            fn currentOutageMs(self: *const @This()) u64 {
+                const started = self.outage_started_ms orelse return 0;
+                return awakeMs() -| started;
+            }
+
+            fn clearOutage(self: *@This()) void {
+                self.outage_started_ms = null;
+            }
+
             fn failed(state: *anyopaque, attempt: u32, max: u32, delay_ms: u64) bool {
                 const self: *@This() = @ptrCast(@alignCast(state));
                 if (attempt != self.active_attempt or max == 0 or
@@ -3563,7 +3609,24 @@ const TurnDriver = struct {
                 if (!self.finishAttempt(.api_error, .unknown)) return false;
                 // TLS setup failures can tighten the generic retry ceiling.
                 self.max_attempts = max;
-                self.be.emitEvent(self.session, .{ .retry_notice = .{ .attempt = attempt, .max = max, .delay_ms = delay_ms } });
+                const reason = provider_mod.classifyRetryReason(self.last_failure);
+                const pre_send = provider_mod.isPreSendConnectFailureName(self.last_failure);
+                self.last_retry_reason = reason;
+                const outage_ms = self.noteOutageStart(pre_send);
+                if (self.wait_registry) |reg| {
+                    if (self.wait_key) |key| {
+                        reg.noteWaitRetryScheduled(key, reason, attempt + 1, max, delay_ms, pre_send);
+                    }
+                }
+                self.be.emitEvent(self.session, .{ .retry_notice = .{
+                    .attempt = attempt,
+                    .next_attempt = attempt + 1,
+                    .max = max,
+                    .delay_ms = delay_ms,
+                    .outage_elapsed_ms = outage_ms,
+                    .retracted_visible_output = false,
+                    .reason = reason,
+                } });
                 self.announce(attempt, max, self.last_failure, delay_ms);
                 return true;
             }
@@ -3584,12 +3647,24 @@ const TurnDriver = struct {
                 if (self.active_attempt != 0 or max == 0 or max > self.max_attempts_ceiling)
                     return false;
                 self.max_attempts = max;
+                if (attempt >= 2) {
+                    if (self.wait_registry) |reg| {
+                        if (self.wait_key) |key| reg.noteWaitRetryAttemptStart(key, attempt, max);
+                    }
+                    self.be.emitEvent(self.session, .{ .retry_attempt = .{
+                        .attempt = attempt,
+                        .max = max,
+                        .outage_elapsed_ms = self.currentOutageMs(),
+                        .reason = self.last_retry_reason,
+                    } });
+                }
                 return self.startAttempt(attempt);
             }
 
             fn startAttempt(self: *@This(), physical_attempt: u32) bool {
                 if (physical_attempt == 0 or physical_attempt > self.max_attempts) return false;
                 self.attempt_started_ns = util_time.nowNs();
+                self.attempt_connect_started_ms = awakeMs();
                 model_error.noteAttempt();
                 const boundary = self.boundary orelse {
                     self.active_attempt = physical_attempt;
@@ -3644,7 +3719,10 @@ const TurnDriver = struct {
             .boundary = opts.execution_boundary,
             .actor_id = opts.agent_ident orelse sess,
             .observer = opts.retry_observer,
+            .wait_registry = wait_registry,
+            .wait_key = if (wait_registry != null) @ptrCast(&wait_sink_ctx) else null,
         };
+        var resuming_retry_watch = false;
         var reporter = provider_mod.RetryReporter{
             .state = @ptrCast(&retry_ui),
             .failedFn = RetryUi.failed,
@@ -3922,6 +4000,19 @@ const TurnDriver = struct {
                 .tool_calls = total_tool_calls,
             }) };
 
+            if (!resuming_retry_watch) {
+                if (wait_registry) |reg| {
+                    reg.beginWaitWatch(
+                        allocator,
+                        @ptrCast(&wait_sink_ctx),
+                        .{ .ctx = @ptrCast(&wait_sink_ctx), .emit_fn = WaitSinkCtx.emit },
+                        provider.bodyWaitEnabled(),
+                    ) catch {};
+                    wait_watch_active = true;
+                }
+            }
+            resuming_retry_watch = false;
+
             model_error.beginSends();
             stream = provider.sendStreamRetry(
                 api_messages.items,
@@ -4102,6 +4193,8 @@ const TurnDriver = struct {
             // Every provider, not only the HTTP clients: an accepted request
             // ends what the attempts before it failed with.
             model_error.clearFailure();
+            retry_ui.clearOutage();
+            if (wait_watch_active) if (wait_registry) |reg| reg.noteWaitHeadAccepted(@ptrCast(&wait_sink_ctx));
 
             rid_for_turn = stream.requestId();
             const rid = rid_for_turn;
@@ -4527,6 +4620,7 @@ const TurnDriver = struct {
                 const discarded_segment = output_channel.last_closed;
                 const can_recover_context_error = stream_context_window_exceeded and !draft.hasSubstantiveOutput();
                 const showed_output = draft.hasVisibleOutput();
+                const retracted_visible_output = draft.text.items.len != 0 or draft.thinking.items.len != 0;
                 // The connection gave no answer at all (isSilentRetryFailure).
                 const connection_failure = isSilentRetryFailure(stream_failure);
                 // The response began a tool call: one the loop received, or
@@ -4632,12 +4726,27 @@ const TurnDriver = struct {
                             stream_cut_nudged = true;
                             try conversation.appendHostText(RESTART_AFTER_STREAM_CUT);
                         }
-                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_max, @intCast(delay_ms));
+                        const outage_ms = retry_ui.noteOutageStart(false);
+                        retry_ui.last_retry_reason = .overloaded;
+                        announceRetractedAttempt(backend, sess, discarded_segment, thinking_bytes, display_attempt, display_max, @intCast(delay_ms), outage_ms, retracted_visible_output, .overloaded);
+                        if (wait_watch_active) if (wait_registry) |reg| {
+                            reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .overloaded, display_attempt + 1, display_max, delay_ms, false);
+                        };
                         retry_ui.announce(display_attempt, display_max, streamFailureName(stream_failure), delay_ms);
                         if (!client_mod.interruptibleSleepMs(delay_ms, opts.abort)) {
                             log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                             return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
                         }
+                        if (wait_watch_active) if (wait_registry) |reg| {
+                            reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), display_attempt + 1, display_max);
+                            resuming_retry_watch = true;
+                        };
+                        backend.emitEvent(sess, .{ .retry_attempt = .{
+                            .attempt = display_attempt + 1,
+                            .max = display_max,
+                            .outage_elapsed_ms = retry_ui.currentOutageMs(),
+                            .reason = .overloaded,
+                        } });
                         continue :request_recovery;
                     }
                     const run_used: u32 = stream_turn_retries - run_stream_retries_at_request;
@@ -4665,6 +4774,8 @@ const TurnDriver = struct {
                         streamFailureName(stream_failure),
                         retry_delay_ms,
                     );
+                    const outage_ms = retry_ui.noteOutageStart(false);
+                    retry_ui.last_retry_reason = .stream_interrupted;
                     announceRetractedAttempt(
                         backend,
                         sess,
@@ -4673,11 +4784,27 @@ const TurnDriver = struct {
                         failed_streams,
                         retry_max,
                         retry_delay_ms,
+                        outage_ms,
+                        retracted_visible_output,
+                        .stream_interrupted,
                     );
+                    if (wait_watch_active) if (wait_registry) |reg| {
+                        reg.noteWaitRetryScheduled(@ptrCast(&wait_sink_ctx), .stream_interrupted, failed_streams + 1, retry_max, retry_delay_ms, false);
+                    };
                     if (!waitStreamRetryBackoff(opts.abort, retry_delay_ms)) {
                         log.warnId("agent", rid_for_turn, "aborted during stream retry backoff", .{});
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
                     }
+                    if (wait_watch_active) if (wait_registry) |reg| {
+                        reg.noteWaitRetryAttemptStart(@ptrCast(&wait_sink_ctx), failed_streams + 1, retry_max);
+                        resuming_retry_watch = true;
+                    };
+                    backend.emitEvent(sess, .{ .retry_attempt = .{
+                        .attempt = failed_streams + 1,
+                        .max = retry_max,
+                        .outage_elapsed_ms = retry_ui.currentOutageMs(),
+                        .reason = .stream_interrupted,
+                    } });
                     continue :request_recovery;
                 }
                 if (overloaded and !abort_pending) {
@@ -4715,6 +4842,10 @@ const TurnDriver = struct {
             }
 
             break :request_recovery;
+        }
+        if (wait_watch_active) {
+            wait_watch_active = false;
+            if (wait_registry) |reg| reg.endWaitWatch(@ptrCast(&wait_sink_ctx));
         }
         const rid = rid_for_turn;
 
@@ -7907,6 +8038,9 @@ fn announceRetractedAttempt(
     failed_streams: u32,
     max_streams: u32,
     delay_ms: u32,
+    outage_elapsed_ms: u64,
+    retracted_visible_output: bool,
+    reason: provider_mod.RetryReason,
 ) void {
     if (thinking_bytes != 0) if (segment) |closed| backend.emitEvent(sess, .{ .thinking_discarded = .{
         .index = closed.index,
@@ -7916,8 +8050,12 @@ fn announceRetractedAttempt(
     } });
     backend.emitEvent(sess, .{ .retry_notice = .{
         .attempt = failed_streams,
+        .next_attempt = failed_streams + 1,
         .max = max_streams,
         .delay_ms = delay_ms,
+        .outage_elapsed_ms = outage_elapsed_ms,
+        .retracted_visible_output = retracted_visible_output,
+        .reason = reason,
     } });
 }
 
@@ -8000,7 +8138,7 @@ test "emitProgress 发 CoreEvent.progress 到 backend(L1:进度=事件)" {
     };
     S.hits = 0;
     var dummy: u8 = 0;
-    const be = ui_backend.UiBackend{ .ctx = @ptrCast(&dummy), .emit = &S.emit, .poll = &S.poll };
+    const be = ui_backend.UiBackend{ .ctx = @ptrCast(&dummy), .emit = &S.emit, .poll = &S.poll, .supports_async_wait_notice = false };
     emitProgress(&be, .single, 2, "Grep", "{}", 5);
     try std.testing.expectEqual(@as(u32, 1), S.hits);
     try std.testing.expectEqual(@as(u32, 2), S.last_turn);
@@ -8441,7 +8579,7 @@ test "usage anchor suppresses false blocking-limit nuke (glm-5.2 并发工具风
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -8542,7 +8680,7 @@ test "auto-compact preflight never rewrites an already committed tool_result" {
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const outcome = try runAutoCompactIfNeeded(
         &c,
         provider,
@@ -8677,7 +8815,7 @@ test "auto-compact emits stale tool-result projection from the real microcompact
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const outcome = try runAutoCompactIfNeeded(
         &c,
         provider,
@@ -8749,7 +8887,7 @@ test "issue #430: with a compaction control no in-place tool-result reduction re
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const version = c.mutation_version;
     var recorder = compaction_control.Recorder{};
     const outcome = try runAutoCompactControlled(&c, provider, system_prompt, null, null, &.{}, null, null, null, 2, "post_tool_follow_up_threshold", false, &backend, .single, [_]u8{0} ** 12, 0, 0, null, a, null, null, null, null, null, null, recorder.control(), false);
@@ -8836,7 +8974,7 @@ test "mid-turn follow-up auto-compact emits post-tool cause and preserves tool s
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const before_active = c.activeMessages().len;
     const outcome = try runAutoCompactIfNeeded(
@@ -8910,7 +9048,7 @@ test "auto-compact does not buy a summary when fixed request overhead makes savi
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -8970,7 +9108,7 @@ test "auto-compact checks runtime request gate before provider side effect" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     const GateState = struct {
         checks: usize = 0,
         fn allows(raw: *anyopaque) bool {
@@ -9046,7 +9184,7 @@ test "auto-compact feeds realized summary overhead back into retry preview" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     var summary_reserve_tokens: usize = 0;
 
     const first = try runAutoCompactIfNeeded(
@@ -9145,7 +9283,7 @@ test "auto-compact summary carries in_progress task anchor through compaction" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -9210,7 +9348,7 @@ test "auto-compact charges its summary request to the Run's goal (issue #277)" {
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Sink.emit, .poll = Sink.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Sink.emit, .poll = Sink.poll, .supports_async_wait_notice = false };
 
     const goal = @import("metacodes-guard").core.goal;
     var state = goal.State.init(a);
@@ -9274,7 +9412,7 @@ test "a write admitted for a workspace path is refused when a directory on that 
     var pc = permission_mod.createContext(.accept_edits, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
     const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = target, .content = "planted" }, .{});
     defer a.free(input);
@@ -9308,7 +9446,7 @@ test "a write admitted through a link whose target does not exist is denied, not
     defer a.free(ghost);
 
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     for ([_]@import("metacodes-guard").permission.mode.Mode{ .default, .accept_edits, .bypass_permissions }) |mode| {
         var pc = permission_mod.createContext(mode, a);
         pc.no_interactive_prompt = true;
@@ -9345,7 +9483,7 @@ fn runAfterRootMove(
 ) !usize {
     pc.no_interactive_prompt = true;
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const host = tools_mod.HostServices{ .ctx = @ptrCast(moving), .workingRootFn = MovingRoot.current };
     const admission = writeAdmission(.{ .cwd_abs = moving.root, .resolve_relative_paths = true, .host_services = host }, pc, &backend);
     var admitted: usize = 0;
@@ -9484,7 +9622,7 @@ test "a write later in the same batch as EnterWorktree is checked again and land
         .workingRootFn = WorktreeHost.current,
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true, .host_services = host }, &pc, &backend);
     var slots: [2]tool_exec_mod.Slot = undefined;
     const checkout = try std.fs.path.join(a, &.{ ws, "checkout" });
@@ -9763,7 +9901,7 @@ test "a write admitted through a link that points inside the workspace still lan
     var pc = permission_mod.createContext(.accept_edits, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
     const input = try std.json.Stringify.valueAlloc(a, .{ .file_path = alias, .content = "new" }, .{});
     defer a.free(input);
@@ -9797,7 +9935,7 @@ test "an ApplyPatch admitted for workspace paths is refused when a directory on 
     var pc = permission_mod.createContext(.bypass_permissions, a);
     pc.match_ctx = .{ .cwd = ws, .project_root = ws, .alloc = a };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     const admission = writeAdmission(.{ .cwd_abs = ws, .resolve_relative_paths = true }, &pc, &backend);
     const patches = [_][]const u8{
         "*** Begin Patch\n*** Add File: a/tool\n+planted\n*** End Patch\n",
@@ -9829,7 +9967,7 @@ test "an ApplyPatch admitted for workspace paths is refused when a directory on 
 test "issue #430: a compaction control sees every attempt and its refusal keeps the Conversation" {
     const a = std.testing.allocator;
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
 
     // Allowed: begin, one commit check, settled as committed.
     {
@@ -9890,7 +10028,7 @@ test "issue #430: a compaction control sees every attempt and its refusal keeps 
 test "issue #430: a refused replacement and an abandoned deferral end the Run as the owner's terminal" {
     const a = std.testing.allocator;
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = NullBackend.emit, .poll = NullBackend.poll, .supports_async_wait_notice = false };
     // Every boundary maps a refusal to the failed-request stop, and only a
     // cancellation to `aborted`.
     try std.testing.expectEqual(@as(?StopReason, .api_error), compactStopReason(.refused, null));
@@ -9987,7 +10125,7 @@ test "auto-compact 触发 PreCompact + PostCompact hook(G-rest 接线,端到端)
         }
     };
     var dummy: u8 = 0;
-    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&dummy), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     // PreCompact hook 写 marker(证明压缩前触发);PostCompact hook 回 additionalContext(模拟重注入 skill)。
     var tmp = std.testing.tmpDir(.{});
@@ -10093,7 +10231,7 @@ test "previous-model compact uses old model override before smaller-window sampl
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
 
     const outcome = try runAutoCompactIfNeeded(
         &c,
@@ -10299,7 +10437,7 @@ fn expectSkippedCompactAdmission(with_history: bool, target_tokens: usize) !void
     const before = c.len();
     var capture = ContextRecoveryFixture.Capture{ .allocator = a };
     defer capture.text.deinit(a);
-    const backend = UiBackend{ .ctx = &capture, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = &capture, .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const permissions = permission_mod.createContext(.bypass_permissions, a);
     var detail: ?model_error.Detail = null;
     const result = try run(&c, provider, &.{}, &permissions, .{ .system_prompt = system, .model_error_out = &detail }, &backend, a);
@@ -10336,7 +10474,7 @@ test "context-window rejection with nothing to compact trims the oldest pair and
     var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .endpoint = "https://fake.endpoint" };
     var cap = ContextRecoveryFixture.Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     // keep_recent (default 10) exceeds the history: compaction has nothing to
     // drop, so recovery falls back to the trim.
@@ -10381,7 +10519,7 @@ test "context-window rejection forces a summary compaction, keeps the first requ
     var fp = ContextRecoveryFixture.FakeProvider{ .allocator = a, .endpoint = "https://fake.endpoint" };
     var cap = ContextRecoveryFixture.Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     const result = try run(&c, fp.provider(), &.{}, &perm, .{ .max_turns = 2, .colorize = false, .auto_compact_keep_recent = 1 }, &backend, a);
 
@@ -10423,7 +10561,7 @@ test "context-window rejection with server numbers learns the stated cap for the
     };
     var cap = ContextRecoveryFixture.Capture{ .allocator = a };
     defer cap.text.deinit(a);
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = ContextRecoveryFixture.Capture.emit, .poll = ContextRecoveryFixture.Capture.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     const result = try run(&c, fp.provider(), &.{}, &perm, .{ .max_turns = 2, .colorize = false }, &backend, a);
     try std.testing.expectEqual(StopReason.end_turn, result.stop_reason);
@@ -10460,7 +10598,7 @@ test "context warning emits once only at medium pressure" {
         }
     };
     var cap = Capture{};
-    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&cap), .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     var emitted = false;
 
     emitContextWarningIfNeeded(&backend, .single, context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, null, 147_999), &emitted);
@@ -11186,7 +11324,7 @@ test "a candidate observation reaches the boundary before the response completes
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     var driver = CandidateRun{
@@ -11241,7 +11379,7 @@ test "max_tokens_exhausted is an explicit terminal stop with or without visible 
         defer segments.deinit();
         var ledger = output_semantics.Ledger.init(a);
         defer ledger.deinit();
-        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
         const perm = permission_mod.createContext(.bypass_permissions, a);
 
         const result = try run(
@@ -11289,7 +11427,7 @@ test "max_tokens_exhausted preserves a complete tool_use instead of failing" {
     var fake = MaxTokensFake{ .allocator = a, .include_final_tool = true };
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -11321,7 +11459,7 @@ test "Options.telemetry records the Run as a span tree in the session store, too
     var fake = MaxTokensFake{ .allocator = a, .include_final_tool = true };
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     // emit_tool_cards stays false: the frontend never sees tool events, the
@@ -11386,7 +11524,7 @@ test "without Options.telemetry a Run writes no span store" {
     var fake = MaxTokensFake{ .allocator = a };
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
     _ = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false }, &backend, a);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, telemetry.store.FILE_NAME, .{}));
@@ -11403,7 +11541,7 @@ test "a stream error settles the candidate as discarded and commits nothing" {
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -11449,7 +11587,7 @@ test "a cancellation settles the candidate as aborted" {
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     var driver = CandidateRun{
@@ -11495,7 +11633,7 @@ test "a rejected tail neither commits nor starts the tool effect it named" {
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -11539,7 +11677,7 @@ test "a candidate refused at the commit question drops its assembled tool calls"
     defer recorder.deinit();
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(
@@ -11579,7 +11717,7 @@ test "the unobserved path is unchanged" {
     fake.release.store(true, .release);
     var segments = CandidateSegments{ .allocator = a };
     defer segments.deinit();
-    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
     const perm = permission_mod.createContext(.bypass_permissions, a);
 
     const result = try run(&conversation, fake.provider(), &.{}, &perm, .{
@@ -11716,7 +11854,7 @@ test "run inputs: an adoption that aborts the Run adopts nothing more and builds
         }
     };
     var probe = Probe{ .signal = &signal };
-    const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll };
+    const backend = UiBackend{ .ctx = @ptrCast(&probe), .emit = Probe.emit, .poll = Probe.poll, .supports_async_wait_notice = false };
     var state = TestProviderState{};
     const perm = permission_mod.createContext(.bypass_permissions, a);
     const result = try run(&c, testProvider(&state), &.{}, &perm, .{
@@ -12209,7 +12347,7 @@ test "issue #1731: abnormal provider stop reasons end as api_error with modelErr
             defer segments.deinit();
             var ledger = output_semantics.Ledger.init(a);
             defer ledger.deinit();
-            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
             const perm = permission_mod.createContext(.bypass_permissions, a);
             var captured_err: ?model_error.Detail = null;
 
@@ -12321,7 +12459,7 @@ test "a call whose arguments arrived cut is not prefetched before the stream say
         defer reads.deinit();
         var segments = CandidateSegments{ .allocator = a };
         defer segments.deinit();
-        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
         const perm = permission_mod.createContext(.bypass_permissions, a);
         const result = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .read_state = &reads }, &backend, a);
         try std.testing.expectEqual(StopReason.api_error, result.stop_reason);
@@ -12574,7 +12712,7 @@ const ScriptedStopRun = struct {
     fn go(self: *ScriptedStopRun, stop_reason: api_stream.StopReason, script: []const ScriptedStopFake.Ev) !RunResult {
         const a = std.testing.allocator;
         var fake = ScriptedStopFake{ .allocator = a, .script = script, .stop_reason = stop_reason, .model_name = self.model, .endpoint = self.endpoint, .every_other_reply = self.every_other_reply };
-        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+        const backend = UiBackend{ .ctx = @ptrCast(&self.segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
         const perm = permission_mod.createContext(self.permission_mode, a);
         defer self.sends = fake.sends;
         return run(&self.conversation, fake.provider(), self.tool_defs, &perm, .{ .max_turns = self.max_turns, .colorize = false, .read_state = &self.read_state, .model_error_out = &self.detail }, &backend, a);
@@ -12670,7 +12808,7 @@ test "a run that ends on an abnormal stop leaks nothing when any allocation fail
             var segments = CandidateSegments{ .allocator = std.testing.allocator };
             defer segments.deinit();
             var fake = ScriptedStopFake{ .allocator = a, .script = &script, .stop_reason = .refusal };
-            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+            const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll, .supports_async_wait_notice = false };
             const perm = permission_mod.createContext(.bypass_permissions, a);
             failing.fail_index = failing.alloc_index + fail_after;
             if (run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 1, .colorize = false, .stream_retry_backoff_ms = 0 }, &backend, a)) |result| {

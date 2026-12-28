@@ -251,7 +251,7 @@ const LoopProbe = struct {
     }
 
     fn run(self: *LoopProbe, a: std.mem.Allocator, conv: *cc.conversation.Conversation, provider: cc.api_provider.Provider) !cc.agent_loop.RunResult {
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
         const perm = cc.permission.createContext(.bypass_permissions, a);
         return cc.agent_loop.run(conv, provider, &.{}, &perm, .{
             .max_turns = 2,
@@ -663,7 +663,7 @@ const CappedRun = struct {
         });
         defer owned.deinit();
         var probe = LoopProbe{};
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&probe), .emit = LoopProbe.emit, .poll = LoopProbe.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&probe), .emit = LoopProbe.emit, .poll = LoopProbe.poll, .supports_async_wait_notice = false };
         const perm = cc.permission.createContext(.bypass_permissions, a);
         var detail: ?cc.api_model_error.Detail = null;
         const result = try cc.agent_loop.run(conv, owned.provider(), &.{}, &perm, .{
@@ -800,7 +800,7 @@ const WindowRoute = struct {
         defer conv.deinit();
         try conv.appendText(.user, prompt);
         var probe = LoopProbe{};
-        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&probe), .emit = LoopProbe.emit, .poll = LoopProbe.poll };
+        const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&probe), .emit = LoopProbe.emit, .poll = LoopProbe.poll, .supports_async_wait_notice = false };
         const perm = cc.permission.createContext(.bypass_permissions, a);
         var detail: ?cc.api_model_error.Detail = null;
         const result = try cc.agent_loop.run(&conv, owned.provider(), &.{}, &perm, .{ .max_turns = 2, .colorize = false, .system_prompt = "s" ** 40_000, .model_error_out = &detail }, &backend, a);

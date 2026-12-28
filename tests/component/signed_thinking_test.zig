@@ -452,7 +452,7 @@ const Session = struct {
         const perm = cc.permission.createContext(.bypass_permissions, self.a);
         var render = cc.writer_backend.WriterBackend.initNull();
         const be = if (self.abort_after_refusal != null)
-            cc.ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = abortOnRefusal, .poll = noUiEvent }
+            cc.ui_backend.UiBackend{ .ctx = @ptrCast(self), .emit = abortOnRefusal, .poll = noUiEvent, .supports_async_wait_notice = false }
         else
             render.backend();
         const result = try cc.agent_loop.run(&self.conversation, provider, defs, &perm, .{

@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 39 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 40 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 39u
+#define METASK_AGENTCORE_ABI_REVISION 40u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -365,6 +365,24 @@ extern "C" {
 #define METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT "teamwork_event"
 #define METASK_AGENTCORE_EVENT_TAG_REQUEST_OVERRIDES_UNSENT "request_overrides_unsent"
 #define METASK_AGENTCORE_EVENT_TAG_SESSION_TITLE_UPDATED "session_title_updated"
+/* Revision 40 bad-network and wait-state observations:
+ * - `wait_notice` and `retry_attempt` require
+ *   METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS.
+ * - `wait_notice` carries `seq`, `active`, `kind`, `elapsed_ms`,
+ *   `remaining_delay_ms`, `attempt`, `max`, `reason`,
+ *   `leave_recovery_note`, and `outage_elapsed_ms`.
+ * - `retry_attempt` carries `attempt`, `max`, `outage_elapsed_ms`, and
+ *   `reason`.
+ * - `retry_notice` adds `next_attempt`, `outage_elapsed_ms`,
+ *   `retracted_visible_output`, and `reason`.
+ * - `model_error` adds category `unexpected_html`, `synthetic_message`,
+ *   `elapsed_ms`, and structured terminal codes `html_response`,
+ *   `endpoint_redirect`, `response_head_timeout`, and
+ *   `response_body_timeout`.
+ * All duration fields are awake-clock relative milliseconds (sleep
+ * excluded); no wall-clock `*_unix_ms` timestamps are emitted. */
+#define METASK_AGENTCORE_EVENT_TAG_WAIT_NOTICE "wait_notice"
+#define METASK_AGENTCORE_EVENT_TAG_RETRY_ATTEMPT "retry_attempt"
 
 /* SessionCreateConfigV1.auto_title_code values:
  * DEFAULT (0): host did not opt in; background auto-title stays off.
@@ -1946,7 +1964,7 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 39u,
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 40u,
                                "AgentCore revision");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");

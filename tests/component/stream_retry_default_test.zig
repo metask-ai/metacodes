@@ -126,7 +126,7 @@ const EventLog = struct {
     }
 
     fn backend(self: *EventLog) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn count(self: *const EventLog, needle: []const u8) usize {

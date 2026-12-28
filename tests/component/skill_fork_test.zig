@@ -643,7 +643,7 @@ const ProjectionProbe = struct {
     usage: usize = 0,
 
     fn backend(self: *ProjectionProbe) cc.ui_backend.UiBackend {
-        return .{ .ctx = self, .emit = emit, .poll = poll };
+        return .{ .ctx = self, .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 
     fn emit(

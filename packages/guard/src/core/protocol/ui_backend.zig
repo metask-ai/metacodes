@@ -38,6 +38,8 @@ pub const UiBackend = struct {
     /// 为止(#115),流式期间不调。
     poll: *const fn (ctx: *anyopaque, session: SessionId) ?UiEvent,
 
+    supports_async_wait_notice: bool,
+
     /// 便利转发(可读性 + 给 agent_loop 接线用)。
     pub inline fn emitEvent(self: *const UiBackend, session: SessionId, ev: CoreEvent) void {
         self.emit(self.ctx, session, ev);
@@ -52,4 +54,10 @@ test "UiBackend: vtable 字段全为函数指针 + ctx" {
     // 编译期断言结构完整(thunk 接线在 tui_backend.zig / 测试 mock 中)。
     const std = @import("std");
     try std.testing.expect(@sizeOf(UiBackend) > 0);
+    inline for (@typeInfo(UiBackend).@"struct".fields) |field| {
+        if (comptime std.mem.eql(u8, field.name, "supports_async_wait_notice")) {
+            try std.testing.expect(field.type == bool);
+            try std.testing.expect(field.default_value_ptr == null);
+        }
+    }
 }

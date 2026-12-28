@@ -202,7 +202,7 @@ fn applyConstraints(arena: std.mem.Allocator, options: *core.hosted_session.RunO
 
 const Silent = struct {
     fn backend(self: *Silent) core.ui_backend.UiBackend {
-        return .{ .ctx = self, .emit = emit, .poll = poll };
+        return .{ .ctx = self, .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
     fn emit(_: *anyopaque, _: core.session_id.SessionId, _: core.ui_event.CoreEvent) void {}
     fn poll(_: *anyopaque, _: core.session_id.SessionId) ?core.ui_event.UiEvent {

@@ -78,7 +78,7 @@ fn runWithOptions(conversation: *cc.conversation.Conversation, scripts: []const 
     opts.colorize = false;
     opts.emit_tool_cards = true;
     var capture = Capture{};
-    const backend = cc.ui_backend.UiBackend{ .ctx = &capture, .emit = Capture.emit, .poll = Capture.poll };
+    const backend = cc.ui_backend.UiBackend{ .ctx = &capture, .emit = Capture.emit, .poll = Capture.poll, .supports_async_wait_notice = false };
     if (conversation.messages.items.len == 0) try conversation.appendText(.user, "run the JavaScript");
     const result = try cc.agent_loop.run(conversation, client.provider(), opts.tool_defs orelse defs, permission, opts, &backend, gpa);
     return .{ .result = result, .request = try gpa.dupe(u8, server.lastRequest().?.body()), .changes = capture.changes, .inner_results = capture.inner_results };

@@ -84,7 +84,7 @@ const NullBackend = struct {
         return null;
     }
     fn backend(self: *NullBackend) cc.ui_backend.UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll };
+        return .{ .ctx = @ptrCast(self), .emit = emit, .poll = poll, .supports_async_wait_notice = false };
     }
 };
 
