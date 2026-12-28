@@ -1530,6 +1530,47 @@ test "spawn and reap echo" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "hello") != null);
 }
 
+test "Windows negative exit from a registered background job keeps its code" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    shell_mod.test_bash_tool_override = .{ .kind = .powershell, .path = shell_mod.WINPS };
+    defer shell_mod.test_bash_tool_override = null;
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit -1", null);
+    var attempts: usize = 0;
+    while (attempts < 500) : (attempts += 1) {
+        registry.reapExited();
+        if ((registry.get(job.idSlice()) orelse return error.JobNotFound).status != .running) break;
+        util_time.sleepMs(10);
+    }
+    const ended = registry.get(job.idSlice()) orelse return error.JobNotFound;
+    try std.testing.expectEqual(JobStatus.exited, ended.status);
+    try std.testing.expectEqual(@as(?i32, -1), ended.exit_code);
+}
+
+test "POSIX external TERM and KILL retain their negative signal exit codes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    for ([_]struct { command: []const u8, signal: i32 }{
+        .{ .command = "kill -TERM $$", .signal = 15 },
+        .{ .command = "kill -KILL $$", .signal = 9 },
+    }) |case| {
+        const job = try registry.spawnBackground(case.command, null);
+        var attempts: usize = 0;
+        while (attempts < 500) : (attempts += 1) {
+            registry.reapExited();
+            if ((registry.get(job.idSlice()) orelse return error.JobNotFound).status != .running) break;
+            util_time.sleepMs(10);
+        }
+        const ended = registry.get(job.idSlice()) orelse return error.JobNotFound;
+        try std.testing.expectEqual(JobStatus.killed, ended.status);
+        try std.testing.expectEqual(@as(?i32, -case.signal), ended.exit_code);
+    }
+}
+
 test "a Bash job finds a command in the bundled tools directory after PATH" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

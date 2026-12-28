@@ -59,6 +59,30 @@ test "the note names the exit code when the command has exited, and says so when
     try std.testing.expect(std.mem.indexOf(u8, stopped, "It was stopped before it exited.") != null);
 }
 
+test "hidden output gives complete text for an external signal, a stop, and a negative exit" {
+    const a = std.testing.allocator;
+    const signal_exit: Exit = if (comptime @hasField(Exit, "signaled")) .{ .signaled = 15 } else .{ .exited = -15 };
+    const killed_exit: Exit = if (comptime @hasField(Exit, "signaled")) .{ .signaled = 9 } else .{ .exited = -9 };
+    const unknown_exit: Exit = if (comptime @hasField(Exit, "signaled")) .{ .signaled = 127 } else .{ .exited = -127 };
+    const cases = [_]struct { exit: Exit, expected: []const u8, posix_signal: bool = false }{
+        .{ .exit = signal_exit, .expected = "Output hidden: this command read a stored password. It was ended by SIGTERM. To use the password, pass it to the target program within the same command.", .posix_signal = true },
+        .{ .exit = killed_exit, .expected = "Output hidden: this command read a stored password. It was ended by SIGKILL. To use the password, pass it to the target program within the same command.", .posix_signal = true },
+        .{ .exit = unknown_exit, .expected = "Output hidden: this command read a stored password. It was ended by signal 127. To use the password, pass it to the target program within the same command.", .posix_signal = true },
+        .{ .exit = .stopped, .expected = "Output hidden: this command read a stored password. It was stopped before it exited. To use the password, pass it to the target program within the same command." },
+        .{ .exit = .{ .exited = -1 }, .expected = "Output hidden: this command read a stored password. Exit code -1. To use the password, pass it to the target program within the same command." },
+    };
+    for (cases) |case| {
+        if (@import("builtin").os.tag == .windows and case.posix_signal) continue;
+        const actual = try note(a, case.exit);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(case.expected, actual);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        try writeNote(&out.writer, case.exit);
+        try std.testing.expectEqualStrings(case.expected, out.written());
+    }
+}
+
 test "the output of security in interactive mode is hidden, and a keychain listing's is not" {
     try std.testing.expect(hides(credential_store.classify(std.testing.allocator, "cat cmds.txt | security -i")));
     try std.testing.expect(hides(credential_store.classify(std.testing.allocator, "/usr/bin/security -qi < cmds.txt")));

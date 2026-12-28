@@ -233,6 +233,39 @@ test "JobNotify renders one metadata-only event" {
     try std.testing.expect(std.mem.indexOf(u8, text, "354 bytes") != null);
 }
 
+test "JobNotify names stopped signaled and exited jobs with complete text" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { status: registry_mod.JobStatus, code: ?i32, signal: ?u8, summary: []const u8, exit_line: []const u8 }{
+        .{ .status = .killed, .code = null, .signal = null, .summary = "was killed", .exit_line = "" },
+        .{ .status = .killed, .code = -15, .signal = 15, .summary = "was ended by SIGTERM", .exit_line = "<exit-code>-15</exit-code>\n" },
+        .{ .status = .killed, .code = -9, .signal = 9, .summary = "was ended by SIGKILL", .exit_line = "<exit-code>-9</exit-code>\n" },
+        .{ .status = .exited, .code = 0, .signal = null, .summary = "exited", .exit_line = "<exit-code>0</exit-code>\n" },
+        .{ .status = .exited, .code = 1, .signal = null, .summary = "exited", .exit_line = "<exit-code>1</exit-code>\n" },
+        .{ .status = .exited, .code = -1, .signal = null, .summary = "exited", .exit_line = "<exit-code>-1</exit-code>\n" },
+        .{ .status = .exited, .code = -1073741819, .signal = null, .summary = "exited", .exit_line = "<exit-code>-1073741819</exit-code>\n" },
+    };
+    for (cases) |case| {
+        if (@import("builtin").os.tag == .windows and case.signal != null) continue;
+        var event = JobExitEvent{
+            .id = "000000000001".*,
+            .status = case.status,
+            .exit_code = case.code,
+            .started_ms = 0,
+            .ended_ms = 1000,
+            .command_preview = try a.dupe(u8, "cmd"),
+            .stdout_unread = 0,
+            .stderr_unread = 0,
+        };
+        defer event.deinit(a);
+        if (comptime @hasField(JobExitEvent, "signal")) event.signal = case.signal;
+        const actual = try render(a, &.{event});
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>000000000001</task-id>\n<status>{s}</status>\n{s}<summary>Background job `cmd` {s} after 1s. Unread output: stdout 0 bytes, stderr 0 bytes. Read it with BashOutput(job_id=\"000000000001\"); do not re-run the command.</summary>\n</task-notification>", .{ @tagName(case.status), case.exit_line, case.summary });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "JobNotify coalesces two events and escapes command preview" {
     const a = std.testing.allocator;
     var first = JobExitEvent{ .id = "000000000001".*, .status = .exited, .exit_code = 0, .started_ms = 0, .ended_ms = 1000, .command_preview = try a.dupe(u8, "echo <x> & y"), .stdout_unread = 0, .stderr_unread = 0 };
@@ -420,5 +453,29 @@ test "JobNotify monitor end notices name how the stream stopped" {
         defer a.free(text);
         try std.testing.expect(std.mem.indexOf(u8, text, case.expected) != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "<event>") == null);
+    }
+}
+
+test "Monitor complete end notices distinguish stopped signals and failed exits" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { end: monitor_stream.End, signal: ?u8, text: []const u8 }{
+        .{ .end = .killed, .signal = null, .text = "was killed." },
+        .{ .end = .killed, .signal = 15, .text = "was ended by SIGTERM." },
+        .{ .end = .killed, .signal = 9, .text = "was ended by SIGKILL." },
+        .{ .end = .stream_ended, .signal = null, .text = "stream ended." },
+        .{ .end = .{ .script_failed = 1 }, .signal = null, .text = "script failed (exit 1)." },
+        .{ .end = .{ .script_failed = -1 }, .signal = null, .text = "script failed (exit -1)." },
+        .{ .end = .{ .script_failed = -1073741819 }, .signal = null, .text = "script failed (exit -1073741819)." },
+    };
+    for (cases) |case| {
+        if (@import("builtin").os.tag == .windows and case.signal != null) continue;
+        var notice = try testNotice(a, "w", "", case.end);
+        defer notice.deinit(a);
+        if (comptime @hasField(monitor_stream.Notice, "signal")) notice.signal = case.signal;
+        const actual = try renderMonitor(a, &.{notice});
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>00000000000a</task-id>\n<summary>Monitor \"w\" {s}</summary>\n</task-notification>", .{case.text});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }

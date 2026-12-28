@@ -3839,6 +3839,7 @@ test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows"
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -1));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -2));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -196608));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0x80000003))));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xD0000005))));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 255));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 256));

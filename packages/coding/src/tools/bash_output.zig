@@ -2384,7 +2384,7 @@ test "BashOutput non-crash budget matches fixed 512-byte envelope overhead" {
         result_budget.Budget.fromModel(0),
     };
     const non_windows_codes = [_]?i32{ null, 0, 1, -1, -1073741819 };
-    const windows_codes = [_]?i32{ null, 0, 1, std.math.minInt(i32) };
+    const windows_codes = [_]?i32{ null, 0, 1, -1, std.math.minInt(i32) };
     for (budgets) |budget| {
         const expected_plain = budget.payloadAllowance(ENVELOPE_OVERHEAD_BYTES);
         const expected_guarded = budget.payloadAllowance(.of(ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw()));
@@ -2398,6 +2398,75 @@ test "BashOutput non-crash budget matches fixed 512-byte envelope overhead" {
             try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, .windows, ec)));
             try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, .windows, ec)));
         }
+    }
+}
+
+test "BashOutput reserves the optional signal field in its result budget" {
+    const overhead = if (comptime @typeInfo(@TypeOf(resultOverhead)).@"fn".params.len == 4)
+        resultOverhead(false, .macos, -15, @as(?u8, 15))
+    else
+        resultOverhead(false, .macos, -15);
+    try std.testing.expectEqual(ENVELOPE_OVERHEAD_BYTES.raw() + 24, overhead.raw());
+}
+
+test "BashOutput complete status text distinguishes stopped signals and exits" {
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit 0", null);
+    try waitForExit(&registry, job.idSlice());
+    const ctx = ToolContext{ .allocator = a, .jobs = &registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"stdout\":false,\"stderr\":false}}", .{job.idSlice()});
+    defer a.free(args);
+    const cases = [_]struct { status: job_registry.JobStatus, code: i32, signal: ?u8, field: []const u8, windows_only: bool = false, posix_only: bool = false }{
+        .{ .status = .killed, .code = -9, .signal = null, .field = "" },
+        .{ .status = .killed, .code = -15, .signal = 15, .field = ",\"signal\":\"SIGTERM\"", .posix_only = true },
+        .{ .status = .killed, .code = -9, .signal = 9, .field = ",\"signal\":\"SIGKILL\"", .posix_only = true },
+        .{ .status = .exited, .code = 0, .signal = null, .field = "" },
+        .{ .status = .exited, .code = 1, .signal = null, .field = "" },
+        .{ .status = .exited, .code = -1, .signal = null, .field = "", .windows_only = true },
+        .{ .status = .exited, .code = -1073741819, .signal = null, .field = ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit.\"", .windows_only = true },
+    };
+    for (cases) |case| {
+        if (case.windows_only and builtin.os.tag != .windows) continue;
+        if (case.posix_only and builtin.os.tag == .windows) continue;
+        registry.jobs.items[0].status = case.status;
+        registry.jobs.items[0].exit_code = case.code;
+        if (comptime @hasField(JobEntry, "signal")) registry.jobs.items[0].signal = case.signal;
+        const actual = try execute(&ctx, args);
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"status\":\"{s}\",\"exit_code\":{d}{s},\"waited_ms\":0,\"returned_on\":\"exit\"}}", .{ job.idSlice(), @tagName(case.status), case.code, case.field });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "BashOutput hidden result names a signal or stop and keeps natural exit codes" {
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit 0", null);
+    try waitForExit(&registry, job.idSlice());
+    registry.jobs.items[0].output_hidden = true;
+    const ctx = ToolContext{ .allocator = a, .jobs = &registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job.idSlice()});
+    defer a.free(args);
+    const cases = [_]struct { status: job_registry.JobStatus, code: i32, signal: ?u8, expected: []const u8 }{
+        .{ .status = .killed, .code = -15, .signal = 15, .expected = "Output hidden: this command read a stored password. It was ended by SIGTERM. To use the password, pass it to the target program within the same command." },
+        .{ .status = .killed, .code = -9, .signal = 9, .expected = "Output hidden: this command read a stored password. It was ended by SIGKILL. To use the password, pass it to the target program within the same command." },
+        .{ .status = .killed, .code = -9, .signal = null, .expected = "Output hidden: this command read a stored password. It was stopped before it exited. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = 0, .signal = null, .expected = "Output hidden: this command read a stored password. Exit code 0. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = 1, .signal = null, .expected = "Output hidden: this command read a stored password. Exit code 1. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = -1, .signal = null, .expected = "Output hidden: this command read a stored password. Exit code -1. To use the password, pass it to the target program within the same command." },
+    };
+    for (cases) |case| {
+        if (builtin.os.tag == .windows and case.signal != null) continue;
+        registry.jobs.items[0].status = case.status;
+        registry.jobs.items[0].exit_code = case.code;
+        if (comptime @hasField(JobEntry, "signal")) registry.jobs.items[0].signal = case.signal;
+        const actual = try execute(&ctx, args);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(case.expected, actual);
     }
 }
 
