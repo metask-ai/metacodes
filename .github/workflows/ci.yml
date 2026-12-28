@@ -257,7 +257,7 @@ jobs:
   # command has a step here, and that `zig build test` runs as its three parts
   # (`test:units`, `test:integration`, `test:product`), so the two cannot
   # drift apart silently. Each step names the legs it belongs to through the
-  # matrix flags `units`, `product`, `release` and `checks`; a step
+  # matrix flags `units`, `product`, `release`, `checks` and `core`; a step
   # without one is environment setup and runs on every leg. Linux has a runner
   # per flag. Hosted macOS has three, since an organization runs at most
   # five macOS jobs at once; the pool runs them as one (`gates-macos-vm`).
@@ -278,6 +278,8 @@ jobs:
             release: true
           - leg: checks
             checks: true
+          - leg: core
+            core: true
     runs-on: ubuntu-latest
     needs: [release-fast-path, scope]
     # A failed decision leaves FAST_PATH and SUITES empty: run in full rather
@@ -377,7 +379,7 @@ jobs:
       # fail-fast: inside a suite step a failed guard is reported only when
       # the whole leg has finished. So every leg runs them first (#587).
       - name: Source-level guards
-        if: (matrix.units || matrix.product || matrix.release || matrix.checks) && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        if: (matrix.units || matrix.product || matrix.release || matrix.checks || matrix.core) && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: zig build gate:static
       # Lean toolchain and build products. Key: the pinned toolchain plus every
       # Lean source, so a source change rebuilds from the previous products
@@ -483,7 +485,7 @@ jobs:
       # Only a run of every suite records them: a narrowed run's IDs would
       # read as tests that disappeared (scripts/test_ids.py).
       - name: Record the executed test IDs
-        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
+        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks || matrix.core) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
         run: mkdir -p "$RUNNER_TEMP/test-ids" && echo "METACODES_TEST_IDS_DIR=$RUNNER_TEMP/test-ids" >> "$GITHUB_ENV"
       # A version without -dev is legal only on its tagged commit, the release
       # PR, or main's run of the release merge commit; in the latter two the
@@ -664,7 +666,7 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: ReleaseSafe core gate
-        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
+        if: matrix.core && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
         run: zig build test:lib -Doptimize=ReleaseSafe
       - name: Contract snapshots
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
@@ -1006,7 +1008,7 @@ jobs:
         if: matrix.checks && env.FAST_PATH != 'true'
         run: git diff --check
       - name: Upload the executed test IDs
-        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
+        if: runner.os == 'Linux' && (matrix.units || matrix.product || matrix.checks || matrix.core) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.COMPLETE != 'false'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-ids-raw-${{ matrix.leg }}
@@ -1055,6 +1057,7 @@ jobs:
           - leg: units-checks
             units: true
             checks: true
+            core: true
           - leg: product
             product: true
           - leg: release
@@ -1102,6 +1105,7 @@ jobs:
           - leg: all
             units: true
             checks: true
+            core: true
             product: true
             release: true
     runs-on: ${{ needs.runner-plan.outputs.macos_label }}
@@ -2041,7 +2045,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        leg: [units, product, checks]
+        leg: [units, product, checks, core]
     env:
       BASE_SHA: ${{ needs.migration-baseline.outputs.base }}
       BASE_TREE: ${{ needs.migration-baseline.outputs.tree }}

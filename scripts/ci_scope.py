@@ -111,7 +111,7 @@ CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 RUST_TUI_PREFIX = "apps/cli/tui-rs/"
 CI_SCOPE_SCRIPT = "scripts/ci_scope.py"
 CI_SCOPE_TESTS = "scripts.tests.test_ci_scope"
-GATE_LEGS = ("checks", "units", "integration", "product", "release")
+GATE_LEGS = ("checks", "core", "units", "integration", "product", "release")
 BUILD_DOMAINS = {
     "build/agentcore.zig": ("checks", "units", "product", "release", "sdk", "tui_kernel"),
     "build/agentcore_bundle_sources.zig": ("checks", "units", "product", "release", "sdk", "tui_kernel"),
@@ -126,7 +126,7 @@ BUILD_DOMAINS = {
 }
 GATE_JOBS = ("gates-linux", "gates-macos", "gates-macos-vm", "windows-gates", "windows-gates-vm")
 TEST_ID_JOB = "gates-linux"
-TEST_ID_LEGS = ("units", "product", "checks")
+TEST_ID_LEGS = ("units", "product", "checks", "core")
 TEST_ID_RECORD = "METACODES_TEST_IDS_DIR="
 TEST_ID_WRITERS = ("zig build", "zig test", "unittest", "scripts.tests", "scripts/tests", TEST_ID_RECORD)
 TEST_ID_SOURCES = "tests/test_ids/linux-sources.tsv"

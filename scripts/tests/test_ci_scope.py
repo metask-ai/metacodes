@@ -77,11 +77,11 @@ RESULT_JOBS = {
     "Gates (Windows)": ["scope", "runner-plan", "windows-gates-watch", "windows-gates"],
 }
 # The leg flags a gate step may be gated on; a step without one runs on every leg.
-LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks"}
+LEG_FLAGS = {"units", "integration", "product", "release", "cross", "checks", "core"}
 # Each gate job, its runner OS and the flags its steps read there.
-GATE_JOBS = (("gates-linux", "Linux", {"units", "product", "release", "checks"}),
-             ("gates-macos", "macOS", {"units", "product", "release", "checks"}),
-             ("gates-macos-vm", "macOS", {"units", "product", "release", "checks"}),
+GATE_JOBS = (("gates-linux", "Linux", {"units", "product", "release", "checks", "core"}),
+             ("gates-macos", "macOS", {"units", "product", "release", "checks", "core"}),
+             ("gates-macos-vm", "macOS", {"units", "product", "release", "checks", "core"}),
              ("windows-gates", "Windows", {"units", "integration", "product", "release"}),
              ("windows-gates-vm", "Windows", {"units", "integration", "product", "release"}))
 TEST_PARTS = {"test:units", "test:integration", "test:product"}
@@ -460,7 +460,7 @@ class CiChangeTest(unittest.TestCase):
                 ("Native platform modules", current, current.replace(
                     "--test-runner scripts/recording_test_runner.zig", "--test-runner scripts/recording_test_runner.zig ", 1)),
                 ("Record the executed test IDs", current, current.replace(
-                    "(matrix.units || matrix.product || matrix.checks)", "(matrix.units || matrix.checks)", 1)),
+                    "(matrix.units || matrix.product || matrix.checks || matrix.core)", "(matrix.units || matrix.checks || matrix.core)", 1)),
                 *((f"Python floor on {spelling}", current, current.replace(
                     "      - name: Native platform modules\n",
                     f"      - name: Python floor on {spelling}\n"
