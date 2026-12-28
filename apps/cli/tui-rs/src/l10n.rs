@@ -185,10 +185,9 @@ pub fn unsaved_compaction_warning(message: &str) -> Option<String> {
     };
     let (what, rest) = if let Some(rest) = body.strip_prefix(english::COMPACT_UNSAVED_FAILED) {
         (compact_unsaved_failed(), rest)
-    } else if let Some(rest) = body.strip_prefix(english::COMPACT_UNSAVED_WRITTEN) {
-        (compact_unsaved_written(), rest)
     } else {
-        return None;
+        let rest = body.strip_prefix(english::COMPACT_UNSAVED_WRITTEN)?;
+        (compact_unsaved_written(), rest)
     };
     let tail = if retry { compact_unsaved_retry() } else { "" };
     if rest == ". The disk may be full." {

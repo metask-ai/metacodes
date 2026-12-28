@@ -750,7 +750,9 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             );
             code_entry.stage = LoginStage::CodeEntry;
             code_entry.verification_uri = "https://openrouter.ai/auth".into();
-            code_entry.secret = "123456".into();
+            for ch in "123456".chars() {
+                assert!(code_entry.secret.push(ch));
+            }
             let mut state = state_at(20, 10);
             state.login_dialog = Some(code_entry);
             let code_20x10 = view::overlay_lines(&state, 20).unwrap();
