@@ -1106,7 +1106,7 @@ fn stashLink(ctx: *const ToolContext, arena: std.mem.Allocator, original: *Origi
         var recovery_ctx = ctx.*;
         recovery_ctx.write_binding = .none;
         recovery_ctx.error_detail = null;
-        filesystem.renameFreshBound(&recovery_ctx, backup, original.path) catch {};
+        filesystem.renameNoOverwriteBound(&recovery_ctx, backup, original.path) catch {};
         return error.WriteError;
     }
     original.stashed = true;
@@ -1226,7 +1226,7 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
         defer ctx.allocator.free(path_z);
         if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.ExternallyModified;
         if (!sameLink(ctx, original, original.backup.?)) return error.WriteError;
-        try filesystem.renameFreshBound(ctx, original.backup.?, original.path);
+        try filesystem.renameNoOverwriteBound(ctx, original.backup.?, original.path);
         if (!matchesOriginal(ctx, original)) return error.WriteError;
         return;
     }
@@ -1258,11 +1258,11 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
             const parked_z = absolutePathZ(ctx, ctx.allocator, parked) catch null;
             defer if (parked_z) |z| ctx.allocator.free(z);
             const replaced = if (parked_z) |z| pfs.pathKindNoFollow(z.ptr) == .other else false;
-            filesystem.renameFreshBound(ctx, parked, original.path) catch {};
+            filesystem.renameNoOverwriteBound(ctx, parked, original.path) catch {};
             return if (replaced) error.ExternallyModified else error.WriteError;
         };
         if (!landed.matches(current)) {
-            filesystem.renameFreshBound(ctx, parked, original.path) catch {};
+            filesystem.renameNoOverwriteBound(ctx, parked, original.path) catch {};
             return error.ExternallyModified;
         }
         try deleteFile(ctx, parked);
@@ -2214,7 +2214,7 @@ test "landing failure refuses a symlink whose parent moved to a protected path" 
     try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
 }
 
-test "landing failure never overwrites a concurrent rename destination or uses an unsupported fallback" {
+test "strict no-overwrite rename refuses an existing destination even without renameNoReplace and succeeds when free" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2226,14 +2226,121 @@ test "landing failure never overwrites a concurrent rename destination or uses a
     defer a.free(source);
     const destination = try std.fs.path.joinZ(a, &.{ root, "destination.txt" });
     defer a.free(destination);
-    try testing.expect(!pfs.renameFresh(source.ptr, destination.ptr));
+    const free_dest = try std.fs.path.joinZ(a, &.{ root, "free.txt" });
+    defer a.free(free_dest);
+    try testing.expect(!pfs.renameNoOverwrite(source.ptr, destination.ptr));
     try expectFileHolds(tmp.dir, "source.txt", "patch\n");
     try expectFileHolds(tmp.dir, "destination.txt", "actor\n");
     pfs.rename_no_replace_unsupported_for_test = true;
     defer pfs.rename_no_replace_unsupported_for_test = false;
-    try testing.expect(!pfs.renameFresh(source.ptr, destination.ptr));
+    try testing.expect(!pfs.renameNoOverwrite(source.ptr, destination.ptr));
     try expectFileHolds(tmp.dir, "source.txt", "patch\n");
     try expectFileHolds(tmp.dir, "destination.txt", "actor\n");
+    try testing.expect(pfs.renameNoOverwrite(source.ptr, free_dest.ptr));
+    try expectFileHolds(tmp.dir, "free.txt", "patch\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "source.txt", .{}));
+    try testing.expect(pfs.renameFresh(free_dest.ptr, destination.ptr));
+    try expectFileHolds(tmp.dir, "destination.txt", "patch\n");
+}
+
+test "deleting a symlink succeeds when renameNoReplace is unsupported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    const res = try applyIn(a, root, null, "*** Begin Patch\n*** Delete File: link.txt\n*** End Patch\n");
+    defer a.free(res);
+    try testing.expect(std.mem.indexOf(u8, res, "\"success\":true") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "link.txt", .{}));
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("target.txt", names);
+}
+
+test "multi-file rollback restores modified, deleted, moved, and symlink files when renameNoReplace is unsupported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "modified.txt", .data = "before\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "deleted.txt", .data = "keep\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "move_src.txt", .data = "old\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const patch = "*** Begin Patch\n*** Update File: modified.txt\n@@\n-before\n+after\n*** Delete File: deleted.txt\n*** Update File: move_src.txt\n*** Move to: move_dst.txt\n@@\n-old\n+new\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    fail_landing_index_for_test = 4;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, applyIn(a, root, null, patch));
+    try expectFileHolds(tmp.dir, "modified.txt", "before\n");
+    try expectFileHolds(tmp.dir, "deleted.txt", "keep\n");
+    try expectFileHolds(tmp.dir, "move_src.txt", "old\n");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "move_dst.txt", .{}));
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, "link.txt", &link_buf)]);
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("deleted.txt later.txt link.txt modified.txt move_src.txt target.txt", names);
+}
+
+test "rollback refuses to overwrite a file created at a stashed symlink path when renameNoReplace is unsupported" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "target.txt", .data = "target\n" });
+    try tmp.dir.symLink(testing.io, "target.txt", "link.txt", .{});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const link_z = try std.fs.path.joinZ(a, &.{ root, "link.txt" });
+    defer a.free(link_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: link.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    pfs.rename_no_replace_unsupported_for_test = true;
+    defer pfs.rename_no_replace_unsupported_for_test = false;
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = link_z;
+    modify_bytes_for_test = "external\n";
+    modify_create_for_test = true;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    defer modify_create_for_test = false;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "link.txt", "external\n");
+    try expectFileHolds(tmp.dir, "target.txt", "target\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "link.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "metacodes-rollback") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    var link_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("target.txt", link_buf[0..try tmp.dir.readLink(testing.io, std.fs.path.basename(backup), &link_buf)]);
 }
 
 test "landing failure restores modified and deleted files and removes a creation" {

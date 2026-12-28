@@ -1574,7 +1574,25 @@ pub fn renameNoReplace(from: [*:0]const u8, to: [*:0]const u8) RenameNoReplaceEr
 pub var rename_no_replace_unsupported_for_test = false;
 
 pub fn renameFresh(from: [*:0]const u8, to: [*:0]const u8) bool {
-    renameNoReplace(from, to) catch return false;
+    renameNoReplace(from, to) catch |err| switch (err) {
+        error.Unsupported => return renameReplace(from, to) == 0,
+        else => return false,
+    };
+    return true;
+}
+
+pub fn renameNoOverwrite(from: [*:0]const u8, to: [*:0]const u8) bool {
+    renameNoReplace(from, to) catch |err| switch (err) {
+        error.Unsupported => return switch (pathKindNoFollow(to)) {
+            .missing => renameReplace(from, to) == 0,
+            .regular, .other => blk: {
+                setErrno(.EXIST);
+                break :blk false;
+            },
+            .unavailable => false,
+        },
+        else => return false,
+    };
     return true;
 }
 

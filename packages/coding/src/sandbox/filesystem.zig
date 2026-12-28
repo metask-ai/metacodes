@@ -793,6 +793,14 @@ pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) an
 }
 
 pub fn renameFreshBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    return renameNonReplacingBound(ctx, from, to, .fresh);
+}
+
+pub fn renameNoOverwriteBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    return renameNonReplacingBound(ctx, from, to, .strict_no_replace);
+}
+
+fn renameNonReplacingBound(ctx: *const ToolContext, from: []const u8, to: []const u8, how: RenameMode) anyerror!void {
     const allocator = ctx.allocator;
     const abs_from = try absolutePath(ctx, allocator, from);
     defer allocator.free(abs_from);
@@ -810,18 +818,21 @@ pub fn renameFreshBound(ctx: *const ToolContext, from: []const u8, to: []const u
     defer allocator.free(old_z);
     const new_z = try allocator.dupeZ(u8, to_entry orelse return error.WriteError);
     defer allocator.free(new_z);
-    if (!try renameEntry(ctx, old_z, new_z, .fresh)) return error.WriteError;
+    if (!try renameEntry(ctx, old_z, new_z, how)) return error.WriteError;
 }
 
-fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: enum { replacing, fresh }) error{OutOfMemory}!bool {
+const RenameMode = enum { replacing, fresh, strict_no_replace };
+
+fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: RenameMode) error{OutOfMemory}!bool {
     if (enabled(ctx)) {
-        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing } }) catch |err|
+        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing, .strict_no_replace = how == .strict_no_replace } }) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else false;
         return true;
     }
     return switch (how) {
         .replacing => pfs.renameReplace(from.ptr, to.ptr) == 0,
         .fresh => pfs.renameFresh(from.ptr, to.ptr),
+        .strict_no_replace => pfs.renameNoOverwrite(from.ptr, to.ptr),
     };
 }
 
