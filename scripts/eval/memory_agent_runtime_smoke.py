@@ -295,6 +295,7 @@ def _run_fd_auth_https_environment_regression(root: Path, metacodes: Path) -> No
             # TinyKG service there that outlives the run, and this check does
             # not use KG (scripts/eval/kgd_processes.py).
             "METACODES_KG_AUTOSTART": "0",
+            "CLAUDE_CODE_MAX_RETRIES": "2",
         }
         completed = subprocess.run(
             [
