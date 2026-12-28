@@ -944,6 +944,11 @@ pub const Session = struct {
                     if (!self.refreshing and self.bg_thread != null) self.reapFinishedThreadLocked();
                     return err;
                 }
+                if (!self.refreshing) {
+                    if (self.bg_thread != null) self.reapFinishedThreadLocked();
+                    const settled_tokens = self.tokens orelse return if (self.pending_persist_tokens != null) error.PersistFailed else error.NoTokens;
+                    return self.allocator.dupe(u8, settled_tokens.access_token) catch error.OutOfMemory;
+                }
                 must_refresh = false;
                 continue;
             }
@@ -958,6 +963,11 @@ pub const Session = struct {
                     }
                     if (!self.refreshing and self.bg_thread != null) self.reapFinishedThreadLocked();
                     return err;
+                }
+                if (!self.refreshing) {
+                    if (self.bg_thread != null) self.reapFinishedThreadLocked();
+                    const settled_tokens = self.tokens orelse return if (self.pending_persist_tokens != null) error.PersistFailed else error.NoTokens;
+                    return self.allocator.dupe(u8, settled_tokens.access_token) catch error.OutOfMemory;
                 }
                 must_refresh = false;
                 continue;
@@ -1234,7 +1244,6 @@ pub const Session = struct {
             self.mutex.lock();
             self.clearDirtyPersistLocked();
             self.installSuccessorLocked(disk);
-            self.generation +%= 1;
             self.mutex.unlock();
             stored = null;
             return;
@@ -1288,7 +1297,6 @@ pub const Session = struct {
             self.mutex.lock();
             self.clearDirtyPersistLocked();
             self.installSuccessorLocked(disk);
-            self.generation +%= 1;
             self.mutex.unlock();
             stored = null;
             return;
@@ -3662,4 +3670,111 @@ test "pending_persist_tokens flush failure on PersistFailed and OutOfMemory bloc
     const on_disk = verify.tokens orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("refresh-r1-newgw", on_disk.refresh_token);
     try testing.expectEqualStrings("https://gw-new.example", on_disk.gateway_url orelse "");
+}
+
+test "managed background refresh returns short-lived token once and renews it on next turn boundary" {
+    const a = testing.allocator;
+
+    const ShortThenLongEx = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        second_saw_short_refresh: std.atomic.Value(bool) = .init(false),
+
+        fn cloneCtx(ctx: *anyopaque, allocator: std.mem.Allocator) OAuthError!*anyopaque {
+            const ptr = allocator.create(*@This()) catch return error.OutOfMemory;
+            ptr.* = @ptrCast(@alignCast(ctx));
+            return @ptrCast(ptr);
+        }
+
+        fn destroyCtx(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+            const ptr: **@This() = @ptrCast(@alignCast(ctx));
+            allocator.destroy(ptr);
+        }
+
+        fn runImpl(self: *@This(), refresh_token: []const u8) OAuthError!RefreshOutcome {
+            const call = self.calls.fetchAdd(1, .acq_rel);
+            if (call == 0) {
+                return .{
+                    .access_token = "access-short",
+                    .refresh_token = "refresh-short",
+                    .expires_in_seconds = 60,
+                };
+            }
+            if (call == 1) {
+                if (std.mem.eql(u8, refresh_token, "refresh-short")) {
+                    self.second_saw_short_refresh.store(true, .release);
+                }
+                return .{
+                    .access_token = "access-long",
+                    .refresh_token = "refresh-long",
+                    .expires_in_seconds = 3600,
+                };
+            }
+            return error.RefreshFailed;
+        }
+
+        fn runSync(ctx: *anyopaque, _: Slug, refresh_token: []const u8, _: std.mem.Allocator) OAuthError!RefreshOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.runImpl(refresh_token);
+        }
+
+        fn runControlled(
+            ctx: *anyopaque,
+            _: Slug,
+            refresh_token: []const u8,
+            _: std.mem.Allocator,
+            control: *RefreshControl,
+        ) OAuthError!RefreshOutcome {
+            const ptr: **@This() = @ptrCast(@alignCast(ctx));
+            if (!control.markRequestSending()) return error.Aborted;
+            return ptr.*.runImpl(refresh_token);
+        }
+
+        fn exchange(self: *@This()) Exchange {
+            return .{
+                .ctx = @ptrCast(self),
+                .run = runSync,
+                .run_controlled = runControlled,
+                .clone_ctx = cloneCtx,
+                .destroy_ctx = destroyCtx,
+            };
+        }
+    };
+
+    inline for ([_]bool{ false, true }) |via_replacement| {
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp_dir.dir.realPath(std.testing.io, &root_buf)];
+        const path = try std.fs.path.join(a, &.{ root, "oauth", "openai.json" });
+        defer a.free(path);
+
+        var session = try Session.init(a, Slug.lit("openai"), path);
+        defer session.deinit();
+        try session.importOutcome(.{
+            .access_token = "access-0",
+            .refresh_token = "refresh-0",
+            .expires_in_seconds = 10,
+        }, 1_000 - 3600);
+
+        var ex: ShortThenLongEx = .{};
+        const first = try session.accessToken(1_000, ex.exchange());
+        defer secureFree(a, first);
+        try testing.expectEqualStrings("access-short", first);
+        try testing.expectEqual(@as(usize, 1), ex.calls.load(.acquire));
+
+        const second = if (via_replacement)
+            (try session.replacementAccessTokenAbortable(1_000, ex.exchange(), first, null)) orelse return error.TestUnexpectedResult
+        else
+            try session.accessToken(1_000, ex.exchange());
+        defer secureFree(a, second);
+        try testing.expectEqualStrings("access-long", second);
+        try testing.expectEqual(@as(usize, 2), ex.calls.load(.acquire));
+        try testing.expect(ex.second_saw_short_refresh.load(.acquire));
+
+        if (try session.replacementAccessTokenAbortable(1_000, ex.exchange(), second, null)) |unexpected| {
+            secureFree(a, unexpected);
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqual(@as(usize, 2), ex.calls.load(.acquire));
+    }
 }
