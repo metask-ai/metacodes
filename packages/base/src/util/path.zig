@@ -417,13 +417,15 @@ test "foldLexicalForPlatform: Windows verbatim drive path unwraps while volume, 
     defer testing.allocator.free(folded);
     try testing.expectEqualStrings("d:/work/b.txt", folded);
 
-    for ([_][]const u8{
-        "\\\\?\\Volume{0a1b2c3d}\\work\\extra\\first.txt",
-        "\\\\.\\PhysicalDrive0",
-        "\\\\?\\UNC\\srv\\share\\..\\other",
-    }) |unsafe| {
-        const out = try foldLexicalForPlatform(testing.allocator, unsafe, true);
-        defer testing.allocator.free(out);
-        try testing.expect(std.mem.startsWith(u8, out, "/?/") or std.mem.startsWith(u8, out, "/./"));
-    }
+    const vol = try foldLexicalForPlatform(testing.allocator, "\\\\?\\Volume{0a1b2c3d}\\work\\extra\\first.txt", true);
+    defer testing.allocator.free(vol);
+    try testing.expectEqualStrings("/?/Volume{0a1b2c3d}/work/extra/first.txt", vol);
+
+    const dev = try foldLexicalForPlatform(testing.allocator, "\\\\.\\PhysicalDrive0", true);
+    defer testing.allocator.free(dev);
+    try testing.expectEqualStrings("/PhysicalDrive0", dev);
+
+    const unc = try foldLexicalForPlatform(testing.allocator, "\\\\?\\UNC\\srv\\share\\..\\other", true);
+    defer testing.allocator.free(unc);
+    try testing.expectEqualStrings("/?/UNC/srv/other", unc);
 }
