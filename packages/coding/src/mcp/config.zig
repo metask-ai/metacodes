@@ -1449,3 +1449,15 @@ test "server names follow Codex's grammar" {
     try testing.expect(!validServerName("has space"));
     try testing.expect(!validServerName(""));
 }
+
+test "resolve refuses settings JSON nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"mcpServers\":{\"s\":{\"command\":\"echo\"}},\"x\":", 300, "}");
+    const resolved = try resolve(arena, .{
+        .metacodes_config = .{ .path = "/tmp/config.json", .bytes = deep },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 0), resolved.servers.len);
+    try testing.expect(resolved.problems.len > 0);
+}

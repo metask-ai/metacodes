@@ -451,3 +451,11 @@ test "the ids and aliases metacodes ships are not a custom provider's" {
     try testing.expect(builtinNamed("google") != null);
     try testing.expect(builtinNamed("my-relay") == null);
 }
+
+test "storedOrigins ignores a document nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"channels\":[{\"id\":\"openai\",\"base_url\":\"https://relay.example.com/v1\"}],\"x\":", 300, "}");
+    try testing.expectEqual(@as(usize, 0), storedOrigins(arena, deep).len);
+}

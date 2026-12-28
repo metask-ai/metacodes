@@ -1411,3 +1411,10 @@ test "a definition may say it is a subscription plan, and only with a boolean" {
     defer a.free(unmarked);
     try testing.expect(std.mem.indexOf(u8, unmarked, "\"subscription_plan\":false") != null);
 }
+
+test "patchEntry refuses an entry nested 300 levels deep" {
+    const a = testing.allocator;
+    const deep = try json_depth.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+    try testing.expectError(error.InvalidDocument, patchEntry(a, deep, .{}));
+}

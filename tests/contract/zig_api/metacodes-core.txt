@@ -4245,6 +4245,7 @@ metacodes-core.read_state.Entry.read_at_ns: i128
 metacodes-core.read_state.Entry.content_hash: u64 = 0
 metacodes-core.read_state.Entry.hinted: bool = false
 metacodes-core.read_state.Entry.seen: Seen = .whole
+metacodes-core.read_state.Entry.identity: ?[24]u8 = null
 metacodes-core.read_state.LineSpan: struct
 metacodes-core.read_state.LineSpan.first: u64
 metacodes-core.read_state.LineSpan.end: u64
@@ -4262,6 +4263,7 @@ metacodes-core.read_state.LineSet.writeUnread: fn writeUnread(self: *const LineS
 metacodes-core.read_state.ReadState: struct
 metacodes-core.read_state.ReadState.allocator: std.mem.Allocator
 metacodes-core.read_state.ReadState.map: std.StringHashMap(Entry)
+metacodes-core.read_state.ReadState.identities: std.AutoHashMap([24]u8, []const u8)
 metacodes-core.read_state.ReadState.mutex: sync.Mutex = .{}
 metacodes-core.read_state.ReadState.init: fn init(allocator: std.mem.Allocator) ReadState
 metacodes-core.read_state.ReadState.deinit: fn deinit(self: *ReadState) void

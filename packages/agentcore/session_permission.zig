@@ -5,6 +5,7 @@
 //! callback and checkpoint layers that follow.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const core = @import("core_imports.zig");
 const hard_to_undo = @import("metacodes-guard").permission.hard_to_undo;
 const credential_store = @import("metacodes-guard").permission.credential_store;
@@ -16,7 +17,7 @@ pub const MAX_SESSION_RULES: usize = 128;
 pub const MAX_AUDIT_RECORDS: usize = 64;
 pub const MAX_TOOL_CALL_ID_BYTES: usize = core.tool_args.MAX_TOOL_CALL_ID_BYTES;
 pub const DEFAULT_MAX_ARGUMENT_BYTES: usize = 1024 * 1024;
-pub const DEFAULT_MAX_JSON_DEPTH: u16 = 64;
+pub const DEFAULT_MAX_JSON_DEPTH: u16 = json_depth.max_depth;
 pub const DEFAULT_MAX_JSON_NODES: u32 = 65_536;
 pub const MAX_TOOL_IDENTITY_BYTES: usize = 512;
 pub const CHECKPOINT_STATE_REVISION: u16 = 1;

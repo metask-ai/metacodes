@@ -1,0 +1,1 @@
+Read tracking now matches files by filesystem file identity when the exact path string differs, so editing or writing the same file through another case or Unicode normalization form on a case- or normalization-insensitive volume no longer fails with `NotRead` while distinct files remain separate.

@@ -649,3 +649,22 @@ test "setSessionChoice through a symlink keeps the link and writes the choice in
     try std.testing.expect(parsed.value.object.get("unknown").?.bool);
     try std.testing.expectEqualStrings("glm-5", parsed.value.object.get("selected_model").?.string);
 }
+
+test "setSessionChoice refuses an auth.json nested 300 levels deep and leaves its bytes whole" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(path);
+    const deep = try json_depth.nested(a, "{\"api_key\":\"sk-kept\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = deep });
+
+    try std.testing.expect(std.meta.isError(setSessionChoice(a, path, "glm-5", null)));
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(1 << 16));
+    defer a.free(after);
+    try std.testing.expectEqualStrings(deep, after);
+}
