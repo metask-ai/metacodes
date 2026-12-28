@@ -1599,11 +1599,11 @@ class WorkflowTest(unittest.TestCase):
                     self.assertEqual(uses[0], layout)
                     for i in uses:
                         self.assertRegex(steps[i]["run"], r"[$%]TUI_OPTIONS\b")
-                    source = "Build the Rust terminal interface" if os_name == "Linux" else "Fetch the Rust terminal interface"
+                    source = "Build the Rust terminal interface" if os_name in ("Linux", "macOS") else "Fetch the Rust terminal interface"
                     for i in {labels.index(source), exports[0], layout}:
                         self.assertNotIn("continue-on-error", steps[i])
                         self.assertEqual(steps[i]["if"].removeprefix(f"runner.os == '{os_name}' && "), steps[layout]["if"])
-                    if os_name != "Linux":
+                    if os_name == "Windows":
                         self.assertEqual(steps[labels.index(source)]["env"], {
                             "GH_TOKEN": "${{ github.token }}", "TUI_JOB": f"Release interface ({os_name})",
                             "TUI_ARTIFACT": f"release-tui-{os_name}"})
@@ -1618,13 +1618,14 @@ class WorkflowTest(unittest.TestCase):
         job = self.jobs["release-tui"]
         rows = {row["os"]: row for row in job["strategy"]["matrix"]["include"]}
         built = {(row["rust_target"], row["cli_target"]) for row in rows.values()}
-        linux = next(s["run"] for s in self.jobs["gates-linux"]["steps"] if script in s.get("run", ""))
-        built.add(tuple(linux.split(script)[1].split()[:2]))
+        for step in self.jobs["gates-linux"]["steps"]:
+            if script in step.get("run", ""):
+                built.add(tuple(step["run"].split(script)[1].split()[:2]))
         self.assertEqual(built, {("x86_64-unknown-linux-gnu", "x86_64-linux-gnu.2.31"),
                                  ("aarch64-apple-darwin", "aarch64-macos.13.0"),
                                  ("x86_64-pc-windows-gnu", "x86_64-windows-gnu")})
         self.assertLessEqual(built, shipped)
-        self.assertEqual(set(rows), {"macOS", "Windows"})
+        self.assertEqual(set(rows), {"Windows"})
         self.assertEqual(job["name"], "Release interface (${{ matrix.os }})")
         self.assertEqual(job["needs"], ["release-fast-path", "scope"])
         self.assertEqual(job["if"], "${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' "
@@ -1633,6 +1634,13 @@ class WorkflowTest(unittest.TestCase):
         upload = job["steps"][-1]["with"]
         self.assertEqual((upload["name"], upload["if-no-files-found"], upload["overwrite"]),
                          ("release-tui-${{ matrix.os }}", "error", True))
+        for mac_job in ("gates-macos", "gates-macos-vm"):
+            names = [s.get("name") for s in self.jobs[mac_job]["steps"]]
+            self.assertNotIn("Fetch the Rust terminal interface", names)
+            self.assertTrue(any(
+                s.get("name") == "Build the Rust terminal interface" and "runner.os == 'macOS'" in s.get("if", "")
+                for s in self.jobs[mac_job]["steps"]
+            ))
 
     @unittest.skipIf(os.name == "nt", "a shell function stands in for gh")
     def test_a_release_leg_fails_when_its_interface_was_not_built_or_fetched(self) -> None:
@@ -1649,7 +1657,7 @@ class WorkflowTest(unittest.TestCase):
                 '  [ -n "$FILES" ]\n'
                 '}\n')
         both = "libmetacodes_tui.a metacodes-tui-NOTICES.md"
-        for job in ("gates-macos", "windows-gates"):
+        for job in ("windows-gates",):
             step = next(s for s in self.jobs[job]["steps"] if s.get("name") == "Fetch the Rust terminal interface")
             for states, files, passes, downloads in (
                     (["success"], both, True, 1),
@@ -1668,7 +1676,128 @@ class WorkflowTest(unittest.TestCase):
                     log = root / "states.downloads"
                     self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0, downloads)
                     exported = (root / "env").read_text(encoding="utf-8") if (root / "env").exists() else ""
-                    self.assertEqual("TUI_OPTIONS=-Dtui-lib=" in exported, passes and job == "gates-macos")
+                    self.assertFalse("TUI_OPTIONS=-Dtui-lib=" in exported)
+
+    @unittest.skipIf(os.name == "nt", "a POSIX shell runs the macOS release interface build")
+    def test_macos_release_interface_step_bootstraps_rustup_only_when_needed(self) -> None:
+        step = next(
+            s for s in self.jobs["gates-macos-vm"]["steps"]
+            if s.get("name") == "Build the Rust terminal interface" and "runner.os == 'macOS'" in s.get("if", "")
+        )
+        scenarios = (
+            ("preinstalled", True, True, True, False),
+            ("rustup_only", True, False, False, False),
+            ("missing_target", True, True, False, False),
+            ("homebrew_keg", True, True, True, True),
+            ("missing_rustup", False, False, False, False),
+        )
+        for label, has_rustup, has_toolchain, has_target, via_brew in scenarios:
+            with self.subTest(scenario=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fake_bin = root / "bin"
+                fake_home = root / "home"
+                brew_rustup_bin = root / "brew-rustup/bin"
+                toolchain_bin = root / "toolchain/bin"
+                fake_bin.mkdir()
+                fake_home.mkdir()
+                toolchain_bin.mkdir(parents=True)
+                (fake_bin / "cargo").write_text("#!/bin/sh\necho wrong-cargo\n", encoding="utf-8")
+                (fake_bin / "cargo").chmod(0o755)
+                (toolchain_bin / "cargo").write_text("#!/bin/sh\necho pinned-cargo\n", encoding="utf-8")
+                (toolchain_bin / "cargo").chmod(0o755)
+                log = root / "calls.log"
+                repo = root / "repo"
+                script = repo / "apps/cli/tui-rs/scripts/release-build.sh"
+                script.parent.mkdir(parents=True)
+                script.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'release-build %s %s %s %s\\n' \"$1\" \"$2\" \"$3\" \"$4\" >> \"$LOG\"\n"
+                    "printf 'env toolchain=%s work=%s cargo=%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$METACODES_TUI_WORK\" \"$(command -v cargo)\" >> \"$LOG\"\n"
+                    "mkdir -p \"$4\"\n"
+                    "echo lib > \"$4/libmetacodes_tui.a\"\n"
+                    "echo notices > \"$4/metacodes-tui-NOTICES.md\"\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                rustup_stub = (
+                    "#!/bin/sh\n"
+                    "printf 'rustup %s\\n' \"$*\" >> \"$LOG\"\n"
+                    "if [ \"$1\" = which ]; then\n"
+                    "  [ -f \"$STATE_DIR/toolchain\" ] || exit 1\n"
+                    "  printf '%s/cargo\\n' \"$TOOLCHAIN_BIN\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = target ]; then\n"
+                    "  [ -f \"$STATE_DIR/target\" ] && echo aarch64-apple-darwin\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = toolchain ]; then\n"
+                    "  : > \"$STATE_DIR/toolchain\"\n"
+                    "  : > \"$STATE_DIR/target\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                )
+                state_dir = root / "state"
+                state_dir.mkdir()
+                if has_toolchain:
+                    (state_dir / "toolchain").write_text("", encoding="utf-8")
+                if has_target:
+                    (state_dir / "target").write_text("", encoding="utf-8")
+                if has_rustup:
+                    rustup_dir = brew_rustup_bin if via_brew else fake_home / ".cargo/bin"
+                    rustup_dir.mkdir(parents=True)
+                    rustup_path = rustup_dir / "rustup"
+                    rustup_path.write_text(rustup_stub, encoding="utf-8")
+                    rustup_path.chmod(0o755)
+                curl_path = fake_bin / "curl"
+                curl_path.write_text(
+                    "#!/bin/sh\n"
+                    "printf 'curl\\n' >> \"$LOG\"\n"
+                    "out=''\n"
+                    "while [ \"$#\" -gt 0 ]; do\n"
+                    "  if [ \"$1\" = -o ]; then out=$2; shift 2; else shift; fi\n"
+                    "done\n"
+                    "printf 'curl-out %s\\n' \"$out\" >> \"$LOG\"\n"
+                    "cat > \"$out\" <<'EOF'\n"
+                    "#!/bin/sh\n"
+                    "printf 'rustup-init\\n' >> \"$LOG\"\n"
+                    "mkdir -p \"$HOME/.cargo/bin\"\n"
+                    "cp \"$RUSTUP_STUB\" \"$HOME/.cargo/bin/rustup\"\n"
+                    "chmod +x \"$HOME/.cargo/bin/rustup\"\n"
+                    "EOF\n",
+                    encoding="utf-8",
+                )
+                curl_path.chmod(0o755)
+                stub_copy = root / "rustup_stub.sh"
+                stub_copy.write_text(rustup_stub, encoding="utf-8")
+                stub_copy.chmod(0o755)
+                work_dir = root / "work"
+                work_dir.mkdir()
+                env = {
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "HOME": str(fake_home),
+                    "RUSTUP_BREW_BIN": str(brew_rustup_bin),
+                    "TOOLCHAIN_BIN": str(toolchain_bin),
+                    "LOG": str(log),
+                    "STATE_DIR": str(state_dir),
+                    "RUSTUP_STUB": str(stub_copy),
+                    "RELEASE_WORK_DIR": str(work_dir),
+                    "GITHUB_ENV": str(root / "github_env"),
+                    "TUI_RUST_TOOLCHAIN": "1.98.0",
+                }
+                proc = subprocess.run([*BASH, step["run"]], cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual("curl" in calls, not has_rustup)
+                self.assertEqual("rustup-init" in calls, not has_rustup)
+                if not has_rustup:
+                    self.assertIn(f"curl-out {work_dir / 'rustup-init.sh'}", calls)
+                needs_install = not (has_rustup and has_toolchain and has_target)
+                self.assertEqual(any(c.startswith("rustup toolchain install 1.98.0") for c in calls), needs_install)
+                self.assertIn(f"release-build --staticlib aarch64-apple-darwin aarch64-macos.13.0 {work_dir / 'tui'}", calls)
+                self.assertIn(f"env toolchain=1.98.0 work={work_dir / 'tui-work'} cargo={toolchain_bin / 'cargo'}", calls)
+                exported = (root / "github_env").read_text(encoding="utf-8")
+                self.assertIn(f"TUI_OPTIONS=-Dtui-lib={work_dir / 'tui/libmetacodes_tui.a'} -Dtui-notices={work_dir / 'tui/metacodes-tui-NOTICES.md'}", exported)
 
     def test_document_switches_do_not_enable_product_builds(self) -> None:
         def selected(step, references, release_docs, os_name="Linux", checks=True):
