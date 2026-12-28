@@ -398,7 +398,9 @@ mod tests {
             );
             assert_eq!(
                 unsaved_compaction_warning(failed_busy).as_deref(),
-                Some("压缩结果没有存进会话：会话文件正在被占用。下次保存时 metacodes 会再试一次。")
+                Some(
+                    "压缩结果没有存进会话：会话文件正被别的程序占用。下次保存时 metacodes 会再试一次。"
+                )
             );
             assert_eq!(
                 unsaved_compaction_warning(failed_oom).as_deref(),

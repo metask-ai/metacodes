@@ -435,7 +435,7 @@
   "route.use_env_key": "  或使用 .env 中的密钥：        /model（{names}）\n",
   "route.use_shell_key": "  或使用环境变量中的密钥：      /model（{names}）\n",
   "save.reason_disk_full": "可能是磁盘满了。",
-  "save.reason_lock_busy": "会话文件正在被占用",
+  "save.reason_lock_busy": "会话文件正被别的程序占用",
   "save.reason_out_of_memory": "内存不足",
   "save.reason_path_not_found": "会话目录不见了",
   "save.reason_path_too_long": "路径太长",
