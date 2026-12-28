@@ -7304,7 +7304,92 @@ fn parseSchema(arena: std.mem.Allocator, encoded: []const u8) !core.json.InputSc
         if (additional != .bool) return error.InvalidSchema;
         schema.additional_properties = additional.bool;
     }
+    if (schema.properties) |*props| {
+        try normalizeSchemaMap(arena, props, 0);
+    }
     return schema;
+}
+
+const MAX_SCHEMA_NORMALIZE_DEPTH: u32 = 100;
+
+fn schemaTypeIncludesArray(object: std.json.ObjectMap) bool {
+    const ty = object.get("type") orelse return false;
+    return switch (ty) {
+        .string => |s| std.mem.eql(u8, s, "array"),
+        .array => |type_list| for (type_list.items) |t| {
+            if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn isSubschemaMapKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "properties") or
+        std.mem.eql(u8, key, "patternProperties") or
+        std.mem.eql(u8, key, "$defs") or
+        std.mem.eql(u8, key, "definitions") or
+        std.mem.eql(u8, key, "dependentSchemas");
+}
+
+fn isSingleSubschemaKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "additionalProperties") or
+        std.mem.eql(u8, key, "not") or
+        std.mem.eql(u8, key, "if") or
+        std.mem.eql(u8, key, "then") or
+        std.mem.eql(u8, key, "else") or
+        std.mem.eql(u8, key, "contains") or
+        std.mem.eql(u8, key, "propertyNames") or
+        std.mem.eql(u8, key, "unevaluatedItems") or
+        std.mem.eql(u8, key, "unevaluatedProperties");
+}
+
+fn isSubschemaArrayKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "prefixItems") or
+        std.mem.eql(u8, key, "anyOf") or
+        std.mem.eql(u8, key, "oneOf") or
+        std.mem.eql(u8, key, "allOf");
+}
+
+fn normalizeSchemaMap(arena: std.mem.Allocator, map: *std.json.ObjectMap, depth: u32) error{OutOfMemory}!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .object) {
+            try normalizeSchemaObject(arena, &entry.value_ptr.object, depth + 1);
+        }
+    }
+}
+
+fn normalizeSchemaObject(arena: std.mem.Allocator, object: *std.json.ObjectMap, depth: u32) error{OutOfMemory}!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        switch (entry.value_ptr.*) {
+            .object => |*child| {
+                if (isSubschemaMapKeyword(key)) {
+                    try normalizeSchemaMap(arena, child, depth + 1);
+                } else if (isSingleSubschemaKeyword(key)) {
+                    try normalizeSchemaObject(arena, child, depth + 1);
+                }
+            },
+            .array => |*arr| {
+                if (isSubschemaArrayKeyword(key)) {
+                    for (arr.items) |*item| {
+                        if (item.* == .object) {
+                            try normalizeSchemaObject(arena, &item.object, depth + 1);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (schemaTypeIncludesArray(object.*) and object.get("items") == null) {
+        try object.put(arena, "items", .{ .object = .empty });
+    }
 }
 
 fn validateSchemaDepth(value: std.json.Value, depth: u32) !void {
@@ -21973,4 +22058,25 @@ test "issue #1622: concurrent EnterWorktree/ExitWorktree mutations cannot tear m
     joined = true;
     try std.testing.expect(!shared.reader_failed.load(.acquire));
     try std.testing.expect(shared.checks.load(.monotonic) >= 20);
+}
+
+test "parseSchema synthesizes items for host array schemas recursively" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const encoded =
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"tags\":{\"type\":\"array\"}," ++
+        "\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}}," ++
+        "\"opt\":{\"type\":[\"array\",\"null\"]}," ++
+        "\"trap\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"}}}," ++
+        "\"enum_trap\":{\"type\":\"string\",\"enum\":[\"array\"]}" ++
+        "}}";
+    const schema = try parseSchema(a, encoded);
+    const props = schema.properties.?;
+    try std.testing.expect(props.get("tags").?.object.get("items") != null);
+    try std.testing.expect(props.get("matrix").?.object.get("items").?.object.get("items") != null);
+    try std.testing.expect(props.get("opt").?.object.get("items") != null);
+    try std.testing.expect(props.get("trap").?.object.get("items") == null);
+    try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
 }

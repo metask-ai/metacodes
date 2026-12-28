@@ -2258,3 +2258,42 @@ test "Gemini finishMessage and blockReasonMessage reach the recorded failure" {
     try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"Blocked.\"}}\n\n", "SAFETY", "Blocked.");
     try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n", "SAFETY", "The model stopped before completing an answer (SAFETY).");
 }
+
+test "serializeGeminiRequest synthesizes items for external array schemas and preserves complete schemas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    const missing_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\"},\"opt\":{\"type\":[\"array\",\"null\"]}}",
+        .{},
+    )).object;
+    const tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = missing_props },
+    }};
+    const body = try serializeGeminiRequest(std.testing.allocator, &msgs, null, &tools, null, "gemini-2.5-pro", null, null);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tags\":{\"type\":\"array\",\"items\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"opt\":{\"type\":[\"array\",\"null\"],\"items\":{}}") != null);
+
+    const complete_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
+        .{},
+    )).object;
+    const complete_tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = complete_props },
+    }};
+    const complete_body = try serializeGeminiRequest(std.testing.allocator, &msgs, null, &complete_tools, null, "gemini-2.5-pro", null, null);
+    defer std.testing.allocator.free(complete_body);
+    try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
+}
