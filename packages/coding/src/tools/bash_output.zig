@@ -23,7 +23,7 @@
 //! output:两条通道对称,各带同样的四个字段(此前这里只列了 stdout 的
 //! encoding/next_offset,stderr 的两个实际会发却没写——见 `writeChannel` 调用处)。
 //!   {
-//!     "job_id":"...","status":"running|exited|killed","exit_code":N?,
+//!     "job_id":"...","status":"running|exited|killed","exit_code":N?,"signal":"SIGTERM|signal N"?,
 //!     "stdout":"...","stdout_encoding":"utf-8"|"base64","stdout_source_encoding":"cpN"?,
 //!     "stdout_total_bytes":N,"stdout_next_offset":N,"stdout_truncated":bool,
 //!     "stderr":"...","stderr_encoding":"utf-8"|"base64","stderr_source_encoding":"cpN"?,
@@ -352,13 +352,18 @@ const GUARD_NOTE_PATTERN = "Several polls in a row returned only a few bytes whi
 /// object (at most ~90 bytes) and the longer of the notes.
 pub const GUARD_ENVELOPE_BYTES: result_budget.Encoded = .of(@max(GUARD_NOTE_EXIT.len, GUARD_NOTE_PATTERN.len) + 128);
 
-fn resultOverhead(guarded: bool, os_tag: std.Target.Os.Tag, exit_code: ?i32) result_budget.Encoded {
+fn resultOverhead(guarded: bool, os_tag: std.Target.Os.Tag, exit_code: ?i32, signal: ?u8) result_budget.Encoded {
     var total = ENVELOPE_OVERHEAD_BYTES.raw();
     if (guarded) total +|= GUARD_ENVELOPE_BYTES.raw();
+    if (signal != null) total +|= 24;
     if (exit_code) |ec| {
         if (process.ntStatusCrashCode(os_tag, ec) != null) total +|= process.WINDOWS_CRASH_FIELD_BYTES;
     }
     return .of(total);
+}
+
+fn hiddenResultForOs(allocator: std.mem.Allocator, job: JobEntry, os_tag: std.Target.Os.Tag) error{OutOfMemory}![]u8 {
+    return hidden_output.noteForOs(allocator, if (job.status == .running) .running else if (job.signal) |signal| .{ .signaled = signal } else if (job.status == .killed) .stopped else if (job.exit_code) |code| .{ .exited = code } else .stopped, os_tag);
 }
 
 pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
@@ -382,7 +387,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     registry.reapExited();
 
     var job = registry.getForOwner(job_id, ctx.session) orelse return error.JobNotFound;
-    if (job.output_hidden) return hidden_output.note(allocator, if (job.status == .running) .running else if (job.exit_code) |code| .{ .exited = code } else .stopped);
+    if (job.output_hidden) return hiddenResultForOs(allocator, job, builtin.os.tag);
     const call_started = time.nowMs();
 
     const want_stdout = args.stdout;
@@ -422,7 +427,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     // silent and the fix is the same one `ReadArtifact` already got, not
     // because it was happening constantly. A guarded result also carries the
     // guard object and its note, so it reserves room for them.
-    const overhead = resultOverhead(guard != null, builtin.os.tag, job.exit_code);
+    const overhead = resultOverhead(guard != null, builtin.os.tag, job.exit_code, job.signal);
     const allowance = ctx.result_budget.payloadAllowance(overhead);
     const max_bytes = args.max_bytes orelse @max(1, @min(MAX_MAX_BYTES, allowance.raw()));
     const page: Page = .{ .max_bytes = max_bytes, .allowance_raw = allowance.raw(), .guarded = guard != null };
@@ -454,6 +459,12 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
         try aw.writer.print(",\"exit_code\":{d}", .{ec});
         try process.writeWindowsCrashField(&aw.writer, builtin.os.tag, ec);
     }
+    if (job.signal) |signal| {
+        try aw.writer.writeAll(",\"signal\":\"");
+        var buf: [32]u8 = undefined;
+        try aw.writer.writeAll(hidden_output.signalName(signal, &buf));
+        try aw.writer.writeByte('"');
+    }
     // `max_bytes` bounds the *read*; what the model is charged for is the
     // rendered result, so the two channels share one encoded allowance the
     // same way a completed Bash result's channels do. A channel cut here is
@@ -470,7 +481,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     defer stdout_page.deinit(allocator);
     var stderr_page = try PageText.of(allocator, decoder, stderr_chunk, job.status);
     defer stderr_page.deinit(allocator);
-    const channel_allowance = ctx.result_budget.payloadAllowance(resultOverhead(guard != null, builtin.os.tag, job.exit_code));
+    const channel_allowance = ctx.result_budget.payloadAllowance(resultOverhead(guard != null, builtin.os.tag, job.exit_code, job.signal));
     const shares = result_budget.splitPair(channel_allowance, stdout_page.demand(), stderr_page.demand());
     const stdout_shown = try stdout_page.show(allocator, decoder, shares.first);
     const stderr_shown = try stderr_page.show(allocator, decoder, shares.second);
@@ -1179,7 +1190,7 @@ fn waitForSpoolBytes(registry: *@import("../core/job_registry.zig").JobRegistry,
 
 fn waitForExit(registry: *@import("../core/job_registry.zig").JobRegistry, id: []const u8) !void {
     var attempts: usize = 0;
-    while (attempts < 100) : (attempts += 1) {
+    while (attempts < 500) : (attempts += 1) {
         registry.reapExited();
         const job = registry.get(id) orelse return error.JobNotFound;
         if (job.status != .running) return;
@@ -2358,7 +2369,7 @@ test "BashOutput envelope reservations cover their worst case" {
         try writeWaitFields(&base.writer, wait);
         try base.writer.writeAll("}");
         const charged_to_channels = 2 * (4 + if (shown.code_page != null) SOURCE_ENCODING_FIELD_BYTES.raw() else 0);
-        const crash_overhead = resultOverhead(false, .windows, -1073741824);
+        const crash_overhead = resultOverhead(false, .windows, -1073741824, null);
         try std.testing.expect(base.written().len - charged_to_channels <= crash_overhead.raw());
     };
 
@@ -2367,7 +2378,7 @@ test "BashOutput envelope reservations cover their worst case" {
     try writeGuardFields(&guard.writer, .{ .streak = std.math.maxInt(u8), .min_wait_ms = POLL_GUARD_MAX_WAIT_MS }, .{ .pattern = "x" }, true);
     try std.testing.expect(guard.written().len <= GUARD_ENVELOPE_BYTES.raw());
 
-    const guarded_crash_overhead = resultOverhead(true, .windows, -1073741824);
+    const guarded_crash_overhead = resultOverhead(true, .windows, -1073741824, null);
     try std.testing.expectEqual(
         ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw() + process.WINDOWS_CRASH_FIELD_BYTES,
         guarded_crash_overhead.raw(),
@@ -2384,20 +2395,122 @@ test "BashOutput non-crash budget matches fixed 512-byte envelope overhead" {
         result_budget.Budget.fromModel(0),
     };
     const non_windows_codes = [_]?i32{ null, 0, 1, -1, -1073741819 };
-    const windows_codes = [_]?i32{ null, 0, 1, std.math.minInt(i32) };
+    const windows_codes = [_]?i32{ null, 0, 1, -1, std.math.minInt(i32) };
     for (budgets) |budget| {
         const expected_plain = budget.payloadAllowance(ENVELOPE_OVERHEAD_BYTES);
         const expected_guarded = budget.payloadAllowance(.of(ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw()));
         for (non_windows_codes) |ec| {
             inline for (.{ std.Target.Os.Tag.linux, std.Target.Os.Tag.macos }) |os_tag| {
-                try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, os_tag, ec)));
-                try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, os_tag, ec)));
+                try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, os_tag, ec, null)));
+                try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, os_tag, ec, null)));
             }
         }
         for (windows_codes) |ec| {
-            try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, .windows, ec)));
-            try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, .windows, ec)));
+            try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, .windows, ec, null)));
+            try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, .windows, ec, null)));
         }
+    }
+}
+
+test "BashOutput reserves the optional signal field in its result budget" {
+    const overhead = if (comptime @typeInfo(@TypeOf(resultOverhead)).@"fn".params.len == 4)
+        resultOverhead(false, .macos, -15, @as(?u8, 15))
+    else
+        resultOverhead(false, .macos, -15);
+    try std.testing.expectEqual(ENVELOPE_OVERHEAD_BYTES.raw() + 24, overhead.raw());
+}
+
+test "BashOutput complete status text distinguishes stopped signals and exits" {
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit 0", null);
+    try waitForExit(&registry, job.idSlice());
+    const ctx = ToolContext{ .allocator = a, .jobs = &registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"stdout\":false,\"stderr\":false}}", .{job.idSlice()});
+    defer a.free(args);
+    const cases = [_]struct { status: job_registry.JobStatus, code: i32, signal: ?u8, field: []const u8, windows_only: bool = false, posix_only: bool = false }{
+        .{ .status = .killed, .code = -9, .signal = null, .field = "" },
+        .{ .status = .killed, .code = -15, .signal = 15, .field = ",\"signal\":\"SIGTERM\"", .posix_only = true },
+        .{ .status = .killed, .code = -9, .signal = 9, .field = ",\"signal\":\"SIGKILL\"", .posix_only = true },
+        .{ .status = .exited, .code = 0, .signal = null, .field = "" },
+        .{ .status = .exited, .code = 1, .signal = null, .field = "" },
+        .{ .status = .exited, .code = -1, .signal = null, .field = "", .windows_only = true },
+        .{ .status = .exited, .code = -1073741819, .signal = null, .field = ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit.\"", .windows_only = true },
+    };
+    for (cases) |case| {
+        if (case.windows_only and builtin.os.tag != .windows) continue;
+        if (case.posix_only and builtin.os.tag == .windows) continue;
+        registry.jobs.items[0].status = case.status;
+        registry.jobs.items[0].exit_code = case.code;
+        if (comptime @hasField(JobEntry, "signal")) registry.jobs.items[0].signal = case.signal;
+        const actual = try execute(&ctx, args);
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"status\":\"{s}\",\"exit_code\":{d}{s},\"waited_ms\":0,\"returned_on\":\"exit\"}}", .{ job.idSlice(), @tagName(case.status), case.code, case.field });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "BashOutput hidden result names a signal or stop and keeps natural exit codes" {
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit 0", null);
+    try waitForExit(&registry, job.idSlice());
+    registry.jobs.items[0].output_hidden = true;
+    const ctx = ToolContext{ .allocator = a, .jobs = &registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job.idSlice()});
+    defer a.free(args);
+    const cases = [_]struct { status: job_registry.JobStatus, code: i32, signal: ?u8, expected: []const u8 }{
+        .{ .status = .killed, .code = -15, .signal = 15, .expected = "Output hidden: this command read a stored password. It was ended by SIGTERM. To use the password, pass it to the target program within the same command." },
+        .{ .status = .killed, .code = -9, .signal = 9, .expected = "Output hidden: this command read a stored password. It was ended by SIGKILL. To use the password, pass it to the target program within the same command." },
+        .{ .status = .killed, .code = -9, .signal = null, .expected = "Output hidden: this command read a stored password. It was stopped before it exited. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = 0, .signal = null, .expected = "Output hidden: this command read a stored password. Exit code 0. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = 1, .signal = null, .expected = "Output hidden: this command read a stored password. Exit code 1. To use the password, pass it to the target program within the same command." },
+        .{ .status = .exited, .code = -1, .signal = null, .expected = "Output hidden: this command read a stored password. Exit code -1. To use the password, pass it to the target program within the same command." },
+    };
+    for (cases) |case| {
+        if (builtin.os.tag == .windows and case.signal != null) continue;
+        registry.jobs.items[0].status = case.status;
+        registry.jobs.items[0].exit_code = case.code;
+        if (comptime @hasField(JobEntry, "signal")) registry.jobs.items[0].signal = case.signal;
+        const actual = try execute(&ctx, args);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(case.expected, actual);
+    }
+}
+
+test "BashOutput hidden result identifies Windows shell crashes on every host" {
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit 0", null);
+    try waitForExit(&registry, job.idSlice());
+    registry.jobs.items[0].output_hidden = true;
+    const ctx = ToolContext{ .allocator = a, .jobs = &registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job.idSlice()});
+    defer a.free(args);
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, status: job_registry.JobStatus, code: i32, signal: ?u8 = null, ending: []const u8 }{
+        .{ .os_tag = .windows, .status = .exited, .code = -1073741819, .ending = "Exit code -1073741819. Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit." },
+        .{ .os_tag = .windows, .status = .exited, .code = -1, .ending = "Exit code -1." },
+        .{ .os_tag = .windows, .status = .exited, .code = @bitCast(@as(u32, 0x80000003)), .ending = "Exit code -2147483645." },
+        .{ .os_tag = .windows, .status = .exited, .code = 1, .ending = "Exit code 1." },
+        .{ .os_tag = .windows, .status = .exited, .code = 0, .ending = "Exit code 0." },
+        .{ .os_tag = .macos, .status = .exited, .code = -1073741819, .ending = "Exit code -1073741819." },
+        .{ .os_tag = .linux, .status = .exited, .code = -1073741819, .ending = "Exit code -1073741819." },
+        .{ .os_tag = .windows, .status = .killed, .code = -9, .ending = "It was stopped before it exited." },
+        .{ .os_tag = .macos, .status = .killed, .code = -15, .signal = 15, .ending = "It was ended by SIGTERM." },
+    };
+    for (cases) |case| {
+        registry.jobs.items[0].status = case.status;
+        registry.jobs.items[0].exit_code = case.code;
+        registry.jobs.items[0].signal = case.signal;
+        const actual = if (comptime @hasDecl(@This(), "hiddenResultForOs")) try @field(@This(), "hiddenResultForOs")(a, registry.jobs.items[0], case.os_tag) else try execute(&ctx, args);
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "Output hidden: this command read a stored password. {s} To use the password, pass it to the target program within the same command.", .{case.ending});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }
 

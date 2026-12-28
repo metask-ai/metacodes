@@ -8,6 +8,7 @@
 //! faithful, including the order a human arranged it in.
 
 const std = @import("std");
+const json_depth = @import("json_depth.zig");
 
 pub const Field = struct {
     key: []const u8,
@@ -63,7 +64,7 @@ pub fn mergeFields(
     const trimmed = std.mem.trim(u8, original, " \t\r\n");
     const source = if (trimmed.len == 0) "{}" else trimmed;
 
-    var parsed = std.json.parseFromSliceLeaky(
+    var parsed = json_depth.parseFromSliceLeaky(
         std.json.Value,
         scratch,
         source,
@@ -73,7 +74,7 @@ pub fn mergeFields(
 
     for (fields) |field| {
         if (field.json) |raw| {
-            const value = std.json.parseFromSliceLeaky(
+            const value = json_depth.parseFromSliceLeaky(
                 std.json.Value,
                 scratch,
                 raw,
@@ -93,7 +94,7 @@ pub fn mergeFields(
         };
         if (holder.* != .object) return error.NotAnObject;
         if (member.json) |raw| {
-            const value = std.json.parseFromSliceLeaky(
+            const value = json_depth.parseFromSliceLeaky(
                 std.json.Value,
                 scratch,
                 raw,
@@ -105,7 +106,10 @@ pub fn mergeFields(
         }
     }
 
-    return std.json.Stringify.valueAlloc(allocator, parsed, .{ .whitespace = .indent_2 });
+    return json_depth.writeAlloc(allocator, parsed, .{ .whitespace = .indent_2 }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.InvalidJson,
+    };
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
@@ -124,6 +128,17 @@ test "merge replaces one key and preserves every other writer's data" {
     try std.testing.expect(std.mem.indexOf(u8, merged, "\"kg\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, merged, "\"dark\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, merged, "claude-sonnet-4-6") == null);
+}
+
+test "merge refuses a document or a field nested 300 levels deep instead of writing it back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"theme\":\"dark\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidJson, mergeObjectFields(a, deep, &.{.{ .key = "theme", .json = "\"light\"" }}));
+    const deep_field = try json_depth.nested(a, "", 300, "");
+    defer a.free(deep_field);
+    try std.testing.expectError(error.InvalidFieldJson, mergeObjectFields(a, "{}", &.{.{ .key = "x", .json = deep_field }}));
+    try std.testing.expectError(error.InvalidFieldJson, mergeFields(a, "{}", &.{}, &.{.{ .object_key = "o", .member_key = "m", .json = deep_field }}));
 }
 
 test "merge preserves key order and appends new keys at the end" {

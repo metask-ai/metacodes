@@ -1,1 +1,1 @@
-- Fixed an issue where destroying an earlier I/O runtime while another remained active restored the process's `SIGIO` disposition to its default or ignored state, breaking request cancellation on macOS and risking hangs or process termination on Linux. The runtime now keeps a lightweight no-op `SIGIO` handler active in those cases while preserving any custom `SIGIO` handler installed by the host.
+- On macOS and Linux, request cancellation remains available when one I/O runtime closes while another is still active.

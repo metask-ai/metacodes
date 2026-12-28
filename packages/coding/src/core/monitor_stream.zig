@@ -76,6 +76,7 @@ pub const Notice = struct {
     description: []u8,
     event: []u8,
     end: ?End,
+    signal: ?u8 = null,
 
     pub fn deinit(self: *Notice, allocator: std.mem.Allocator) void {
         allocator.free(self.description);

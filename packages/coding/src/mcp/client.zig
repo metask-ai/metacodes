@@ -36,6 +36,7 @@
 //!   executed.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const protocol = @import("protocol.zig");
 const canonical = @import("canonical.zig");
 const wire = @import("wire.zig");
@@ -1139,7 +1140,7 @@ pub const McpClient = struct {
                 params = retry;
                 continue;
             }
-            return std.json.Stringify.valueAlloc(self.allocator, result, .{}) catch error.OutOfMemory;
+            return json_depth.writeAlloc(self.allocator, result, .{}) catch error.OutOfMemory;
         }
     }
 
@@ -1318,7 +1319,7 @@ pub const McpClient = struct {
             wrote = true;
             try json_util.writeJsonString(&out.writer, field.key_ptr.*);
             try out.writer.writeByte(':');
-            try std.json.Stringify.value(field.value_ptr.*, .{}, &out.writer);
+            try json_depth.write(field.value_ptr.*, .{}, &out.writer);
         }
         if (wrote) try out.writer.writeByte(',');
         try out.writer.writeAll("\"inputResponses\":");
@@ -1341,7 +1342,7 @@ pub const McpClient = struct {
                 return self.allocator.dupe(u8, "{\"action\":\"decline\"}");
         };
         const handler = self.elicit orelse return self.allocator.dupe(u8, "{\"action\":\"decline\"}");
-        const params_json = try std.json.Stringify.valueAlloc(self.allocator, params_value, .{});
+        const params_json = try json_depth.writeAlloc(self.allocator, params_value, .{});
         defer self.allocator.free(params_json);
         const content = handler.handleFn(handler.ctx, params_json, self.allocator) orelse
             return self.allocator.dupe(u8, "{\"action\":\"decline\"}");
@@ -1642,7 +1643,13 @@ pub const McpClient = struct {
             return;
         }
         if (std.mem.eql(u8, method, "elicitation/create")) {
-            var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch return;
+            var parsed = json_depth.parseFromSlice(std.json.Value, self.allocator, line, .{}) catch |err| {
+                if (err != error.JsonNestingTooDeep) return;
+                const refusal = protocol.serializeErrorResponse(self.allocator, server_id, @intFromEnum(protocol.ErrorCode.invalid_params), "elicitation request nests too deeply") catch return;
+                defer self.allocator.free(refusal);
+                self.transport.send(refusal, .{ .kind = .response }) catch {};
+                return;
+            };
             defer parsed.deinit();
             const params = if (parsed.value == .object) parsed.value.object.get("params") else null;
             // An undeclared mode (URL) is invalid params (client/elicitation.mdx).
@@ -1723,7 +1730,7 @@ pub const McpClient = struct {
             for (listed.array.items) |tool| {
                 if (self.count == limit) break;
                 if (self.count != 0) try self.tools.writer.writeByte(',');
-                try std.json.Stringify.value(tool, .{}, &self.tools.writer);
+                try json_depth.write(tool, .{}, &self.tools.writer);
                 self.count += 1;
             }
             if (self.count == limit) return null;

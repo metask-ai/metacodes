@@ -1,0 +1,3 @@
+- A tool call whose JSON arguments nest more than 100 levels deep, including arguments a PreToolUse hook rewrites, does not run. It gets an `ArgumentsTooDeep` tool error and the session goes on. `NotebookEdit` leaves a notebook that deep unchanged and returns an error.
+- Settings files, `config.json` and requests to `serve` or the daemon that nest that deep are handled like malformed JSON. A `POST /message` body that is plain text is still accepted as text.
+- An imported session keeps its records, with any value that deep replaced by an empty object or empty text. A saved session that already holds such a tool call opens and continues unchanged.

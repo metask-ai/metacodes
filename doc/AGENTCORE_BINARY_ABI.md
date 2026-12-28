@@ -556,8 +556,8 @@ scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
 in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
 prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
-`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
-`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+`CODEX_HOME`, `METACODES_HOME`, `METACODES_SESSIONS_DIR` and `METASK_HOME`
+unset, so a developer's `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
 gate observes (#1229). The Cargo steps get the developer's toolchain as an
 explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
 `.cargo` and `.rustup` under the real `HOME`, or under the account's home
@@ -4975,7 +4975,7 @@ is in progress, call `jobs->list` with `{}` for an unconditional snapshot.
 Wait for the query to return before destroying the Session.
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
-with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
+with `status` `running`, `exited`, `killed` or `failed`. A Windows shell job that exits with a negative code is `exited` with that code in `exit_code`; a POSIX shell job ended by a signal remains `killed` with its negative signal number in `exit_code`. A `scheduled` job is
 `{"kind":"scheduled","id","next_fire_unix","recurring","dynamic_wakeup"}`,
 `recurring` being its cron expression or null for a one-shot job.
 `dynamic_wakeup` is always a boolean in this library, copied from the scheduler:

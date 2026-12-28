@@ -3,6 +3,7 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 
 use super::pane::Pane;
+use super::search_bar;
 use super::sessions::padded;
 use super::theme;
 use crate::app::skills::Mode;
@@ -22,6 +23,28 @@ pub const LIST_HINT: &str = "enter/space to cycle, / to search, Esc to close";
 pub const SEARCH_HINT: &str = "type to filter · ↓/enter to select · esc to clear";
 
 pub fn lines(dialog: &SkillsDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
+    lines_for(dialog, cols, rows, true)
+}
+
+pub fn lines_for(dialog: &SkillsDialog, cols: u16, rows: u16, unicode: bool) -> Vec<Line<'static>> {
+    render(dialog, cols, rows, unicode).0
+}
+
+pub fn cursor_pos_for(
+    dialog: &SkillsDialog,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> Option<(u16, u16)> {
+    render(dialog, cols, rows, unicode).1
+}
+
+fn render(
+    dialog: &SkillsDialog,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let mut d = dialog.clone();
     let visible = list_rows(rows as usize);
     d.scroll_into_view(visible);
@@ -41,14 +64,17 @@ pub fn lines(dialog: &SkillsDialog, cols: u16, rows: u16) -> Vec<Line<'static>> 
     };
     p.dim(&format!("{count} · {hint}"));
     p.blank();
-    p.search(&d.query, PLACEHOLDER);
+    let (search_lines, search_cursor) =
+        search_bar::render(&d.query, p.lines.len(), p.cols, unicode);
+    p.lines.extend(search_lines);
+    let cursor = (d.mode == Mode::Search).then_some(search_cursor).flatten();
     if let Some(why) = &d.unbound {
         p.line(theme::warn(), &unbound_notice(why));
         p.blank();
     }
     let Some(catalog) = &d.catalog else {
         p.text(NOT_LOADED);
-        return p.lines;
+        return (p.lines, cursor);
     };
     if total == 0 {
         p.text(EMPTY);
@@ -74,7 +100,7 @@ pub fn lines(dialog: &SkillsDialog, cols: u16, rows: u16) -> Vec<Line<'static>> 
             ),
         );
     }
-    p.lines
+    (p.lines, cursor)
 }
 
 fn row(p: &mut Pane, d: &SkillsDialog, index: usize, selected: bool) {

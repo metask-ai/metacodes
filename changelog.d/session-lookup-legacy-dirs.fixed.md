@@ -1,2 +1,2 @@
-- Session resume checks earlier project directory names under the shared sessions directory before opening a session left in place, avoiding opening an outdated copy when another process has moved it.
-- `serve` falls back to earlier project directory names and the previous state directory when locating a session checkpoint that could not yet be moved, and returns `409 Conflict` without moving files when `POST /sessions/create` with `resume: false` matches a saved session there.
+- Session resume looks in earlier project directories for a session that has not moved to its current directory.
+- `serve` can open a saved session checkpoint from an earlier project or state directory. Creating a new session with the same ID there returns `409 Conflict` and leaves the files in place.

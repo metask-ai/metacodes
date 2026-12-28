@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const launch = @import("metacodes-base").app.startup;
 const pfs = @import("metacodes-internal").platform.fs;
 const state_env_mod = @import("app/state_env.zig");
@@ -77,7 +78,7 @@ fn namesAuthorization(headers: anytype) bool {
 }
 
 fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
     if (root != .object) return 0;
     const tools = root.object.get("tools") orelse return 0;
     return if (tools == .array) tools.array.items.len else 0;

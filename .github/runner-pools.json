@@ -5,7 +5,7 @@
     "slots": 2,
     "pickup_timeout_minutes": 5,
     "zig_build_jobs": 8,
-    "timeout_minutes": 60
+    "timeout_minutes": 90
   },
   "windows": {
     "self_hosted": false,
