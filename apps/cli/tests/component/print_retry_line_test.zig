@@ -654,12 +654,16 @@ test "L2 headless.resumeSuspended -p and -p --json emit waiting_head and waiting
             waiter.join();
             const captured = try cap.readAll(a);
             try testing.expectEqual(@as(u8, 0), code);
-            break :blk captured;
+            break :blk .{
+                .stdout = captured.stdout,
+                .stderr = captured.stderr,
+                .requests = slow_server.requestCount(),
+            };
         };
 
         try testing.expectEqualStrings(baseline_res.stdout, delayed_res.stdout);
         const wait_counts = try countWaitStderrLines(delayed_res.stderr);
-        errdefer std.debug.print("resume[{s}] head={d} body={d} reqs={d}\nstderr:\n{s}\n", .{ tag, wait_counts.head, wait_counts.body, slow_server.requestCount(), delayed_res.stderr });
+        errdefer std.debug.print("resume[{s}] head={d} body={d} reqs={d}\nstderr:\n{s}\n", .{ tag, wait_counts.head, wait_counts.body, delayed_res.requests, delayed_res.stderr });
         try testing.expect(wait_counts.head >= 2);
         try testing.expect(wait_counts.body >= 2);
     }
