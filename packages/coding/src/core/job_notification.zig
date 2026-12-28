@@ -270,14 +270,14 @@ test "JobNotify renders one metadata-only event" {
 
 test "JobNotify names stopped signaled and exited jobs with complete text" {
     const a = std.testing.allocator;
-    const cases = [_]struct { status: registry_mod.JobStatus, code: ?i32, signal: ?u8, summary: []const u8, exit_line: []const u8 }{
+    const cases = [_]struct { status: registry_mod.JobStatus, code: ?i32, signal: ?u8, summary: []const u8, exit_line: []const u8, crash: []const u8 = "" }{
         .{ .status = .killed, .code = null, .signal = null, .summary = "was killed", .exit_line = "" },
         .{ .status = .killed, .code = -15, .signal = 15, .summary = "was ended by SIGTERM", .exit_line = "<exit-code>-15</exit-code>\n" },
         .{ .status = .killed, .code = -9, .signal = 9, .summary = "was ended by SIGKILL", .exit_line = "<exit-code>-9</exit-code>\n" },
         .{ .status = .exited, .code = 0, .signal = null, .summary = "exited", .exit_line = "<exit-code>0</exit-code>\n" },
         .{ .status = .exited, .code = 1, .signal = null, .summary = "exited", .exit_line = "<exit-code>1</exit-code>\n" },
         .{ .status = .exited, .code = -1, .signal = null, .summary = "exited", .exit_line = "<exit-code>-1</exit-code>\n" },
-        .{ .status = .exited, .code = -1073741819, .signal = null, .summary = "exited", .exit_line = "<exit-code>-1073741819</exit-code>\n" },
+        .{ .status = .exited, .code = -1073741819, .signal = null, .summary = "exited", .exit_line = "<exit-code>-1073741819</exit-code>\n", .crash = if (builtin.os.tag == .windows) "Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit. " else "" },
     };
     for (cases) |case| {
         if (@import("builtin").os.tag == .windows and case.signal != null) continue;
@@ -295,7 +295,7 @@ test "JobNotify names stopped signaled and exited jobs with complete text" {
         if (comptime @hasField(JobExitEvent, "signal")) event.signal = case.signal;
         const actual = try render(a, &.{event});
         defer a.free(actual);
-        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>000000000001</task-id>\n<status>{s}</status>\n{s}<summary>Background job `cmd` {s} after 1s. Unread output: stdout 0 bytes, stderr 0 bytes. Read it with BashOutput(job_id=\"000000000001\"); do not re-run the command.</summary>\n</task-notification>", .{ @tagName(case.status), case.exit_line, case.summary });
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>000000000001</task-id>\n<status>{s}</status>\n{s}<summary>Background job `cmd` {s} after 1s. {s}Unread output: stdout 0 bytes, stderr 0 bytes. Read it with BashOutput(job_id=\"000000000001\"); do not re-run the command.</summary>\n</task-notification>", .{ @tagName(case.status), case.exit_line, case.summary, case.crash });
         defer a.free(expected);
         try std.testing.expectEqualStrings(expected, actual);
     }
@@ -500,7 +500,7 @@ test "Monitor complete end notices distinguish stopped signals and failed exits"
         .{ .end = .stream_ended, .signal = null, .text = "stream ended." },
         .{ .end = .{ .script_failed = 1 }, .signal = null, .text = "script failed (exit 1)." },
         .{ .end = .{ .script_failed = -1 }, .signal = null, .text = "script failed (exit -1)." },
-        .{ .end = .{ .script_failed = -1073741819 }, .signal = null, .text = "script failed (exit -1073741819)." },
+        .{ .end = .{ .script_failed = -1073741819 }, .signal = null, .text = if (builtin.os.tag == .windows) "script failed (exit -1073741819). Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit." else "script failed (exit -1073741819)." },
     };
     for (cases) |case| {
         if (@import("builtin").os.tag == .windows and case.signal != null) continue;
