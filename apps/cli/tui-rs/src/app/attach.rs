@@ -3114,7 +3114,7 @@ fn hold(state: &mut UiState, held: Held) -> Vec<Effect> {
     if !ready {
         give_back(state, held);
         if state.share.opening() {
-            show_wait_notice(state, text::OPENING_WAIT_NOTICE);
+            show_wait_notice(state, crate::l10n::share_opening_wait_notice());
         } else if state.share.viewer().is_some() {
             state.share.notice = Some(text::SYNCING_TITLE.to_string());
         }
@@ -3365,7 +3365,10 @@ fn pending_model_label(effect: &Effect) -> Option<String> {
 }
 
 fn is_wait_notice(text: &str) -> bool {
-    text == text::OPENING_WAIT_NOTICE || text == text::TAKEOVER_WAIT_NOTICE
+    text == text::OPENING_WAIT_NOTICE
+        || text == text::TAKEOVER_WAIT_NOTICE
+        || text == crate::l10n::share_opening_wait_notice()
+        || text == crate::l10n::share_takeover_wait_notice()
 }
 
 fn clear_wait_notice(share: &mut Share) {
@@ -3373,12 +3376,17 @@ fn clear_wait_notice(share: &mut Share) {
     share.notice.take_if(|n| is_wait_notice(n));
 }
 
+fn is_pending_model_notice(text: &str) -> bool {
+    text.starts_with(text::PENDING_MODEL_PREFIX)
+        || text.starts_with(crate::l10n::share_pending_model_prefix())
+}
+
 fn show_wait_notice(state: &mut UiState, msg: &str) {
     if !state
         .share
         .notice
         .as_deref()
-        .is_some_and(|n| n.starts_with(text::PENDING_MODEL_PREFIX))
+        .is_some_and(is_pending_model_notice)
     {
         state.share.notice = Some(msg.to_string());
     }
@@ -3402,18 +3410,16 @@ fn show_wait_notice(state: &mut UiState, msg: &str) {
 
 pub fn refuse_action(state: &mut UiState) -> Vec<Effect> {
     let msg = if state.share.opening() {
-        text::OPENING_WAIT_NOTICE
+        crate::l10n::share_opening_wait_notice()
     } else {
-        text::TAKEOVER_WAIT_NOTICE
+        crate::l10n::share_takeover_wait_notice()
     };
     show_wait_notice(state, msg);
     vec![Effect::Redraw]
 }
 
 fn clear_pending_model_notice(share: &mut Share) {
-    share
-        .notice
-        .take_if(|n| n.starts_with(text::PENDING_MODEL_PREFIX));
+    share.notice.take_if(|n| is_pending_model_notice(n));
 }
 
 fn discard_pending_model(share: &mut Share) {
@@ -3444,13 +3450,14 @@ fn take_pending_model(state: &mut UiState, session_id: &str) -> Vec<Effect> {
 }
 
 fn queue_pending_model(state: &mut UiState, effect: Effect) -> Vec<Effect> {
-    let label = pending_model_label(&effect).unwrap_or_else(|| "selected model".to_string());
+    let label = pending_model_label(&effect)
+        .unwrap_or_else(|| crate::l10n::share_selected_model().to_string());
     let session_id = current_target_id(&state.share);
     let waiting_takeover = state.share.viewer().is_some();
     let msg = if waiting_takeover {
-        text::model_after_takeover(&label)
+        crate::l10n::share_model_after_takeover(&label)
     } else {
-        text::model_after_open(&label)
+        crate::l10n::share_model_after_open(&label)
     };
     state.share.pending_model = Some(PendingModel { session_id, effect });
     state.share.notice = Some(msg.clone());
@@ -3701,8 +3708,8 @@ fn unsaved_exit_warning() -> String {
     });
     format!(
         "{}\n{}",
-        text::UNSAVED_WARNING,
-        text::unsaved_detail(category)
+        crate::l10n::share_unsaved_warning(),
+        crate::l10n::share_unsaved_detail(&super::sessions::shown(category))
     )
 }
 

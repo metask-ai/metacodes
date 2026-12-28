@@ -164,6 +164,50 @@ pub fn here(english: &'static str) -> &'static str {
         .map_or(english, pick)
 }
 
+pub fn hook_notification(message: &str) -> Option<String> {
+    if current() == Lang::En {
+        return None;
+    }
+    let cmd = message
+        .strip_prefix("PreToolUse hook `")?
+        .strip_suffix("` did not run to completion; the tool call was blocked.")?;
+    Some(hook_did_not_finish(cmd))
+}
+
+pub fn unsaved_compaction_warning(message: &str) -> Option<String> {
+    if current() == Lang::En {
+        return None;
+    }
+    let (body, retry) = match message.strip_suffix(" metacodes will try again with the next save.")
+    {
+        Some(rest) => (rest, true),
+        None => (message, false),
+    };
+    let (what, rest) = if let Some(rest) = body.strip_prefix(english::COMPACT_UNSAVED_FAILED) {
+        (compact_unsaved_failed(), rest)
+    } else if let Some(rest) = body.strip_prefix(english::COMPACT_UNSAVED_WRITTEN) {
+        (compact_unsaved_written(), rest)
+    } else {
+        return None;
+    };
+    let tail = if retry { compact_unsaved_retry() } else { "" };
+    if rest == ". The disk may be full." {
+        Some(format!("{what}。{}{tail}", save_reason_disk_full()))
+    } else if rest == ": permission denied." {
+        Some(format!(
+            "{what}：{}。{tail}",
+            save_reason_permission_denied()
+        ))
+    } else if rest == ": a newer version wrote the session's files." {
+        Some(format!(
+            "{what}：{}。{tail}",
+            save_reason_unsupported_format()
+        ))
+    } else {
+        None
+    }
+}
+
 fn pick(index: usize) -> &'static str {
     current().texts().get(index)
 }
@@ -304,5 +348,41 @@ mod tests {
             fill("{{{a}}} {b}{a}", &[("a", &1), ("b", &"二")]),
             "{1} 二1"
         );
+    }
+
+    #[test]
+    fn hook_and_unsaved_compaction_warnings_translate_only_outside_english() {
+        let hook_msg =
+            "PreToolUse hook `./check.sh` did not run to completion; the tool call was blocked.";
+        assert_eq!(hook_notification(hook_msg), None);
+        with(Lang::ZhCn, || {
+            assert_eq!(
+                hook_notification(hook_msg).as_deref(),
+                Some("钩子 ./check.sh 没有跑完，这次工具没有执行。")
+            );
+            assert_eq!(hook_notification("other notice"), None);
+        });
+
+        let failed_disk = "The compaction was not saved in the session. The disk may be full. metacodes will try again with the next save.";
+        let failed_perm = "The compaction was not saved in the session: permission denied. metacodes will try again with the next save.";
+        let written_fmt = "The compaction is saved in the session. The session's title and other details are not up to date yet: a newer version wrote the session's files.";
+        assert_eq!(unsaved_compaction_warning(failed_disk), None);
+        with(Lang::ZhCn, || {
+            assert_eq!(
+                unsaved_compaction_warning(failed_disk).as_deref(),
+                Some("压缩结果没有存进会话。可能是磁盘满了。下次保存时 metacodes 会再试一次。")
+            );
+            assert_eq!(
+                unsaved_compaction_warning(failed_perm).as_deref(),
+                Some("压缩结果没有存进会话：没有权限。下次保存时 metacodes 会再试一次。")
+            );
+            assert_eq!(
+                unsaved_compaction_warning(written_fmt).as_deref(),
+                Some(
+                    "压缩结果已存进会话，但会话标题和其他信息还没更新：这个会话的文件是更新的版本写的。"
+                )
+            );
+            assert_eq!(unsaved_compaction_warning("other warning"), None);
+        });
     }
 }

@@ -1918,7 +1918,8 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            let warning = Cell::new(CellKind::Warning, &lines::inert(&text));
+            let shown = crate::l10n::unsaved_compaction_warning(&text).unwrap_or(text);
+            let warning = Cell::new(CellKind::Warning, &lines::inert(&shown));
             attach::repeat_after_loading(state, &warning);
             state.transcript.push_cell(warning);
             vec![Effect::Redraw]
@@ -2124,9 +2125,11 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             }
         }
         CoreEvent::Notification(n) => {
+            let shown =
+                crate::l10n::hook_notification(&n.message).unwrap_or_else(|| n.message.clone());
             state
                 .transcript
-                .push(CellKind::Warning, &lines::inert(&n.message));
+                .push(CellKind::Warning, &lines::inert(&shown));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
