@@ -970,6 +970,10 @@ hosted `SDK bindings (macOS) / hosted` job runs when the mode is `hosted` or
 sdk-bindings-macos`) and never waits for the pool job. On the pool an SDK
 failure also fails `Gates (macOS) / all`, and so `Gates (macOS)`; either
 way `Full PR evidence` needed both.
+Each SDK bindings invocation uses a fresh directory under `RUNNER_TEMP` and
+removes it on exit, so a previous job's temporary directory cannot collide
+with its bundle, wheel, or Node header paths. Git Bash converts the Windows
+runner path to an MSYS path before creating this directory.
 
 **The pool host keeps its own caches.** The hosted runners start empty
 and restore `main`'s caches (§5); the macOS pool job runs on a persistent
