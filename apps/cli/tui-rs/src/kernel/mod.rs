@@ -669,6 +669,9 @@ pub trait Kernel {
     ) -> share::Exit {
         share::Exit::Unfinished
     }
+    fn save_unsaved(&self) -> bool {
+        false
+    }
     fn wind_down(
         &mut self,
         _clock: &share_steps::ExitClock,

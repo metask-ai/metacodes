@@ -10,6 +10,7 @@ use super::pane::Pane;
 use super::pane::Row;
 use super::pane::clipped;
 use super::readonly::wrapped;
+use super::search_bar;
 use super::theme;
 use crate::app::load_failure::NEXT_STEP;
 use crate::app::load_failure::Start;
@@ -70,6 +71,39 @@ pub fn lines_for(
     cols: u16,
     rows: u16,
 ) -> Vec<Line<'static>> {
+    lines_for_mode(picker, marks, start, cols, rows, true)
+}
+
+pub fn lines_for_mode(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> Vec<Line<'static>> {
+    render(picker, marks, start, cols, rows, unicode).0
+}
+
+pub fn cursor_pos_for(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> Option<(u16, u16)> {
+    render(picker, marks, start, cols, rows, unicode).1
+}
+
+fn render(
+    picker: &Picker,
+    marks: &HashMap<String, Option<Probed>>,
+    start: &Start,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let mut d = picker.clone();
     let failure = failure_lines(start, cols);
     let visible = list_rows((rows as usize).saturating_sub(failure.len()));
@@ -106,13 +140,17 @@ pub fn lines_for(
     ));
     let tab_refs: Vec<(Style, &str)> = tabs.iter().map(|(s, t)| (*s, t.as_str())).collect();
     p.spans(&tab_refs);
-    p.search(&d.query, crate::l10n::resume_filter_placeholder());
+    let (search_lines, mut cursor) = search_bar::render(&d.query, p.lines.len(), p.cols, unicode);
+    p.lines.extend(search_lines);
 
     if let Some(draft) = &d.renaming {
-        p.spans(&[
-            (theme::accent(), crate::l10n::resume_rename_label()),
-            (Style::default(), &draft.input),
-        ]);
+        let rename_y = p.lines.len();
+        let rename_prefix = crate::l10n::resume_rename_label();
+        let prefix_w = INDENT.len() + rename_prefix.width();
+        let room = p.cols.saturating_sub(prefix_w + 2);
+        let shown = search_bar::tail_clip(&draft.input, room, unicode);
+        p.spans(&[(theme::accent(), rename_prefix), (Style::default(), &shown)]);
+        cursor = search_bar::input_cursor(prefix_w, &shown, rename_y, p.cols);
         if let Some(hint) = &draft.hint {
             p.line(theme::warn(), hint);
         } else {
@@ -136,7 +174,7 @@ pub fn lines_for(
     if let Some(unlisted) = &d.unlisted {
         told(&mut p, theme::warn(), unlisted);
         told(&mut p, theme::dim(), crate::l10n::resume_list_again());
-        return p.lines;
+        return (p.lines, cursor);
     }
     if total == 0 {
         if !d.query.is_empty() || d.source != SourceTab::All {
@@ -144,7 +182,7 @@ pub fn lines_for(
         } else {
             p.text(crate::l10n::resume_empty());
         }
-        return p.lines;
+        return (p.lines, cursor);
     }
 
     struct RowMeta {
@@ -222,7 +260,7 @@ pub fn lines_for(
     if d.top + visible < total {
         p.dim(&crate::l10n::resume_more(&(total - d.top - visible)));
     }
-    p.lines
+    (p.lines, cursor)
 }
 
 pub(super) fn padded(text: &str, width: usize) -> String {

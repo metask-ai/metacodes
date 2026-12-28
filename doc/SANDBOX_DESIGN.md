@@ -90,10 +90,15 @@ explicit stdio actions; Linux closes inherited descriptors before `exec`.
 Neither helper receives unrelated host file or directory descriptors.
 
 The trusted Host may set `METACODES_SANDBOX_HELPER` to an absolute executable
-path. Otherwise the executor resolves the helper beside its own physical
-executable. There is no PATH search or project setting for this executable.
-An embedded Host must deploy the helper beside itself or supply that absolute
-override; the bundle manifest inventories the helper and its digest.
+path. Otherwise the executor takes the first helper that exists beside the
+physical AgentCore shared library it was loaded from, beside its own physical
+executable, or in the `bin/` next to the library's directory (the bundle
+layout). The copy beside the library comes first because it was built with that
+library.
+There is no PATH search or project setting for this executable. An embedded
+Host that links the static library must deploy the helper beside itself or
+supply that absolute override; the bundle manifest inventories the helper and
+its digest.
 
 Read (including images), Write, Edit, NotebookEdit and ApplyPatch use the
 filesystem helper when sandboxing is enabled. ApplyPatch reads every source

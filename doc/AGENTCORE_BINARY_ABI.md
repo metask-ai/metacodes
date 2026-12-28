@@ -556,8 +556,8 @@ scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
 in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
 prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
-`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
-`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+`CODEX_HOME`, `METACODES_HOME`, `METACODES_SESSIONS_DIR` and `METASK_HOME`
+unset, so a developer's `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
 gate observes (#1229). The Cargo steps get the developer's toolchain as an
 explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
 `.cargo` and `.rustup` under the real `HOME`, or under the account's home
@@ -1065,6 +1065,16 @@ a Runtime created while it is `TELEMETRY_ON` holds the process exporter until
 it is destroyed, as the CLI's App does, and its Sessions record spans only
 when they persist a transcript (`persist_transcript = 1`); an ephemeral
 Session has no directory to record into.
+
+On POSIX Hosts, when the process starts with `SIGIO` set to its default or
+ignored disposition, the library keeps a no-op `SIGIO` handler installed so
+internal I/O cancellation stays active across overlapping Runtime lifetimes.
+That handler remains installed after all Runtime instances are destroyed
+(it is not restored to default or ignored), so Hosts must not unload the
+dynamic library while the process continues running. A custom `SIGIO` handler
+installed by the Host (including one with `SA_RESTART`) is preserved as-is;
+do not set `SA_RESTART` on a Host-installed `SIGIO` handler, or cancellation
+and connect timeouts will fail to wake blocking I/O reads and writes.
 
 `SessionHostConfigV1.permission_mode_code` is the Session's default
 permission mode. The header lists each code's canonical name (`default`,
@@ -1729,9 +1739,16 @@ returns `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` without publishing a handle.
 The diagnostic says whether bubblewrap is missing or is installed and cannot
 create a sandbox, and what the user can do; show it as it is. On Linux and macOS the bundle also includes `bin/metacodes-fs-helper`, listed
 and hashed in `files`. Native file operations under an enabled sandbox use
-that helper; deploy it beside the Host executable or set the trusted Host
-environment variable `METACODES_SANDBOX_HELPER` to its absolute path. There is
-no PATH/project-config lookup and no unsandboxed file-operation fallback. The
+that helper. The trusted Host environment variable `METACODES_SANDBOX_HELPER`
+names it by absolute path; a relative value refuses the operation. Without the
+variable the library takes the first `metacodes-fs-helper` that exists in the
+directory of the loaded AgentCore shared library, the directory of the Host
+executable, and `<library dir>/../bin`, each resolved through symbolic links.
+The bundle, the Python wheel and the Node package ship it in one of those
+places, so a Host that loads the library from them deploys nothing more. A Host
+that links the static library has no library directory and keeps the helper
+beside its executable. There is
+no PATH/project-config/working-directory lookup and no unsandboxed file-operation fallback. The
 helper is an implementation dependency; its private fd-passing protocol adds
 no ABI table, struct field or negotiated capability. Windows currently cannot
 admit a sandboxed shell Session. See [sandbox execution](SANDBOX_DESIGN.md).
@@ -4776,7 +4793,7 @@ is the holder's side:
 |---|---|---|
 | `poll` | `host_wakeups`: how many loops the Host itself runs for the session | `{"request":null}` or `{"request":{"request_id","requester_product","requested_at_ms"}}` |
 | `decline` | `request_id`, `reason`: `host_queue` or `host_busy` | `{}` |
-| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` |
+| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` (optional `"turn_unsaved":true` when `reason` is `background_job` and a retry of the pending transcript save still fails) |
 | `abort_yield` | `reason` | `{}` |
 | `confirm_synced` | `content_id` | see "The sync gate" |
 
@@ -5484,10 +5501,13 @@ effect. It is `BUSY` while a background sub-agent runs. `problems` reports what 
 the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
-A `PreToolUse` hook that gives no complete verdict (it times out, the call's
-hooks run out of their shared time, its shell or program cannot start,
-PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
-passes 4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+A `PreToolUse` hook that gives no complete verdict (it times out, ends by a
+POSIX signal or a Windows error status such as `0xC0000005` (an NTSTATUS value
+of error severity; ordinary negative exit codes such as `-1` do not count),
+the call's hooks run out of their shared time, its shell or program cannot
+start, PowerShell cannot parse it, its `shell` or `args` value is invalid,
+its output passes 4 KB, or the Run is stopped while it runs) blocks the call,
+unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 

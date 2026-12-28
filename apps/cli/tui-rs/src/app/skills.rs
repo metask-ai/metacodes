@@ -95,7 +95,7 @@ pub struct SkillsDialog {
 const QUERY_MAX: usize = 64;
 
 pub fn list_rows(term_rows: usize) -> usize {
-    crate::app::help::list_rows(term_rows, 12)
+    crate::app::help::list_rows(term_rows, 13)
 }
 
 impl SkillsDialog {

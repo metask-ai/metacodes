@@ -15,7 +15,6 @@ use crate::view::theme;
 
 pub const NOT_SET_LINE: &str = "not set — /login, or configure .env";
 pub const MODEL_UNCHOSEN_LINE: &str = "not set — /model chooses one";
-
 pub fn shown_not_set_line() -> &'static str {
     crate::l10n::startup_not_set()
 }

@@ -24,10 +24,14 @@ const ROOMY_PREVIEW: usize = 24;
 const MORE_MARKS: usize = 2;
 
 pub fn lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
+    lines_and_cursor(state, width).0
+}
+
+pub fn lines_and_cursor(state: &UiState, width: u16) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     match &state.dialog {
-        Some(Dialog::Permission(d)) => permission_lines(d, width, state.height),
-        Some(Dialog::Ask(d)) => ask_lines(d, width, state.height, state.theme.unicode()),
-        None => Vec::new(),
+        Some(Dialog::Permission(d)) => (permission_lines(d, width, state.height), None),
+        Some(Dialog::Ask(d)) => ask_lines_and_cursor(d, width, state.height, state.theme.unicode()),
+        None => (Vec::new(), None),
     }
 }
 
@@ -263,7 +267,11 @@ fn note_rows(lead: Span<'static>, note: &str, room: usize) -> Vec<Line<'static>>
         .collect()
 }
 
-fn preview_box(d: &AskDialog, preview: &str, inner: usize) -> Vec<Line<'static>> {
+fn preview_box(
+    d: &AskDialog,
+    preview: &str,
+    inner: usize,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let dim = theme::dim();
     let st = d.state();
     let note = st.notes.get(st.selected).cloned().unwrap_or_default();
@@ -287,14 +295,20 @@ fn preview_box(d: &AskDialog, preview: &str, inner: usize) -> Vec<Line<'static>>
         out.push(Line::styled(format!("{head}{}┤", "─".repeat(fill)), dim));
     }
     out.push(Line::styled(format!("└{}┘", "─".repeat(inner + 2)), dim));
+    let mut cursor = None;
     if st.editing_note {
         if note.is_empty() {
+            cursor = Some((out.len(), 2));
             out.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(l10n::question_note_empty(), dim),
             ]));
         } else {
-            out.extend(note_rows(Span::raw("  "), &note, inner + PREVIEW_EDGES));
+            let rows = note_rows(Span::raw("  "), &note, inner + PREVIEW_EDGES);
+            if let Some(last) = rows.last() {
+                cursor = Some((out.len() + rows.len() - 1, line_width(last)));
+            }
+            out.extend(rows);
         }
     }
     if !note.is_empty() && !st.editing_note {
@@ -306,33 +320,42 @@ fn preview_box(d: &AskDialog, preview: &str, inner: usize) -> Vec<Line<'static>>
     } else if !st.editing_note {
         out.push(Line::styled(l10n::question_note_hint(), dim));
     }
-    out
+    (out, cursor)
 }
 
 fn beside(
     left: Vec<Line<'static>>,
     right: Vec<Line<'static>>,
     left_col: usize,
-) -> Vec<Line<'static>> {
+    left_cursor: Option<(usize, usize)>,
+    right_cursor: Option<(usize, usize)>,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let rows = left.len().max(right.len());
     let mut out = Vec::new();
+    let mut cursor = None;
     let mut left = left.into_iter();
     let mut right = right.into_iter();
-    for _ in 0..rows {
+    for row in 0..rows {
         let mut spans: Vec<Span<'static>> = Vec::new();
         let l = left.next();
         let w = l.as_ref().map(line_width).unwrap_or(0);
         if let Some(l) = l {
             spans.extend(l.spans);
         }
+        if let Some((_, cx)) = left_cursor.filter(|(cy, _)| *cy == row) {
+            cursor = Some((row, cx));
+        }
         if let Some(r) = right.next() {
             let pad = if left_col > w { left_col - w } else { 1 };
+            if let Some((_, cx)) = right_cursor.filter(|(cy, _)| *cy == row) {
+                cursor = Some((row, w + pad + cx));
+            }
             spans.push(Span::raw(" ".repeat(pad)));
             spans.extend(r.spans);
         }
         out.push(Line::from(spans));
     }
-    out
+    (out, cursor)
 }
 
 struct AskParts {
@@ -341,8 +364,10 @@ struct AskParts {
     options: Vec<Vec<Line<'static>>>,
     selected: usize,
     selected_tail: bool,
+    other_cursor: Option<(usize, usize)>,
     preview: Vec<Line<'static>>,
     preview_tail: bool,
+    preview_cursor: Option<(usize, usize)>,
     left_col: usize,
     foot: Vec<Line<'static>>,
 }
@@ -351,12 +376,21 @@ fn row_count(blocks: &[Vec<Line<'static>>]) -> usize {
     blocks.iter().map(Vec::len).sum()
 }
 
-fn kept_rows(mut rows: Vec<Line<'static>>, room: usize, tail: bool) -> Vec<Line<'static>> {
+fn kept_rows(
+    mut rows: Vec<Line<'static>>,
+    room: usize,
+    tail: bool,
+    cursor: Option<(usize, usize)>,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     if tail {
-        rows.split_off(rows.len().saturating_sub(room))
+        let dropped = rows.len().saturating_sub(room);
+        let kept = rows.split_off(dropped);
+        let cursor = cursor.and_then(|(cy, cx)| (cy >= dropped).then_some((cy - dropped, cx)));
+        (kept, cursor)
     } else {
         rows.truncate(room);
-        rows
+        let cursor = cursor.filter(|(cy, _)| *cy < room);
+        (rows, cursor)
     }
 }
 
@@ -364,8 +398,9 @@ fn options_window(
     options: Vec<Vec<Line<'static>>>,
     selected: usize,
     selected_tail: bool,
+    other_cursor: Option<(usize, usize)>,
     room: usize,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let total = options.len();
     let marks = |start: usize, end: usize| usize::from(start > 0) + usize::from(end < total);
     let fits =
@@ -383,6 +418,8 @@ fn options_window(
     } else {
         room
     };
+    let before_selected = row_count(&options[start..selected]);
+    let rel_cursor = other_cursor.map(|(cy, cx)| (before_selected + cy, cx));
     let more = |arrow: &str, n: usize| Line::styled(format!("  {arrow} {n} more"), theme::dim());
     let mut out = Vec::new();
     if marked && start > 0 {
@@ -394,37 +431,63 @@ fn options_window(
         .skip(start)
         .flatten()
         .collect();
-    out.extend(kept_rows(shown, block_room, selected_tail));
+    let (kept, cursor) = kept_rows(shown, block_room, selected_tail, rel_cursor);
+    let cursor = cursor.map(|(cy, cx)| (out.len() + cy, cx));
+    out.extend(kept);
     if marked && end < total {
         out.push(more("↓", total - end));
     }
-    out
+    (out, cursor)
 }
 
 impl AskParts {
-    fn with_preview(&self, options: Vec<Line<'static>>, room: usize) -> Vec<Line<'static>> {
+    fn with_preview(
+        &self,
+        options: Vec<Line<'static>>,
+        options_cursor: Option<(usize, usize)>,
+        room: usize,
+    ) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
         if self.preview.is_empty() {
-            return options;
+            return (options, options_cursor);
         }
-        let preview = kept_rows(self.preview.clone(), room, self.preview_tail);
-        beside(options, preview, self.left_col)
+        let (preview, preview_cursor) = kept_rows(
+            self.preview.clone(),
+            room,
+            self.preview_tail,
+            self.preview_cursor,
+        );
+        beside(
+            options,
+            preview,
+            self.left_col,
+            options_cursor,
+            preview_cursor,
+        )
     }
 
-    fn within(mut self, width: usize, limit: usize) -> Vec<Line<'static>> {
+    fn within(mut self, width: usize, limit: usize) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
         let options = row_count(&self.options).max(self.preview.len());
         let mut out = std::mem::take(&mut self.head);
         let mut question = std::mem::take(&mut self.question);
         let mut foot = std::mem::take(&mut self.foot);
+        let max_x = width.saturating_sub(1);
+        let to_pos = |base_y: usize, c: Option<(usize, usize)>| {
+            c.map(|(cy, cx)| (cx.min(max_x) as u16, (base_y + cy) as u16))
+        };
         if out.len() + question.len() + 1 + options + foot.len() <= limit {
             out.extend(question);
             out.push(Line::default());
+            let base_y = out.len();
+            let before_selected = row_count(&self.options[..self.selected]);
+            let options_cursor = self.other_cursor.map(|(cy, cx)| (before_selected + cy, cx));
             let shown = std::mem::take(&mut self.options)
                 .into_iter()
                 .flatten()
                 .collect();
-            out.extend(self.with_preview(shown, options));
+            let (body, cursor) = self.with_preview(shown, options_cursor, options);
+            out.extend(body);
             out.extend(foot);
-            return out;
+            return (out, to_pos(base_y, cursor));
         }
         if foot.len() >= limit {
             foot.remove(0);
@@ -453,23 +516,31 @@ impl AskParts {
         if spaced {
             out.push(Line::default());
         }
-        let shown = options_window(
+        let base_y = out.len();
+        let (shown, options_cursor) = options_window(
             std::mem::take(&mut self.options),
             self.selected,
             self.selected_tail,
+            self.other_cursor,
             options_room,
         );
-        out.extend(self.with_preview(shown, options_room));
+        let (body, cursor) = self.with_preview(shown, options_cursor, options_room);
+        out.extend(body);
         out.extend(foot);
-        out
+        (out, to_pos(base_y, cursor))
     }
 }
 
-fn option_blocks(d: &AskDialog, width: usize, unicode: bool) -> Vec<Vec<Line<'static>>> {
+fn option_blocks(
+    d: &AskDialog,
+    width: usize,
+    unicode: bool,
+) -> (Vec<Vec<Line<'static>>>, Option<(usize, usize)>) {
     let q = d.question();
     let st = d.state();
     let real = q.options.len();
-    (0..real + 2)
+    let mut other_cursor = None;
+    let blocks = (0..real + 2)
         .map(|idx| {
             let selected = idx == st.selected;
             let mut lead = match (selected, unicode) {
@@ -501,8 +572,9 @@ fn option_blocks(d: &AskDialog, width: usize, unicode: bool) -> Vec<Vec<Line<'st
                 st.other.as_str()
             }
             .to_string();
+            let marker = if unicode { '▏' } else { '_' };
             if idx == real && selected {
-                text.push(if unicode { '▏' } else { '_' });
+                text.push(marker);
             }
             let style = if selected {
                 theme::accent()
@@ -523,6 +595,14 @@ fn option_blocks(d: &AskDialog, width: usize, unicode: bool) -> Vec<Vec<Line<'st
                         Line::styled(format!("{lead}{row}"), style)
                     })
                     .collect();
+            if idx == real && selected {
+                if st.other.is_empty() {
+                    other_cursor = Some((0, indent));
+                } else if let Some(last) = rows.last() {
+                    let x = line_width(last).saturating_sub(1);
+                    other_cursor = Some((rows.len() - 1, x));
+                }
+            }
             if idx < real && !q.options[idx].description.is_empty() {
                 let indent = if q.multi { 2 } else { 5 };
                 let shown = truncate_with_ellipsis(&q.options[idx].description, MAX_DESC_PREVIEW);
@@ -539,13 +619,23 @@ fn option_blocks(d: &AskDialog, width: usize, unicode: bool) -> Vec<Vec<Line<'st
             }
             rows
         })
-        .collect()
+        .collect();
+    (blocks, other_cursor)
 }
 
 pub fn ask_lines(d: &AskDialog, cols: u16, rows: u16, unicode: bool) -> Vec<Line<'static>> {
+    ask_lines_and_cursor(d, cols, rows, unicode).0
+}
+
+pub fn ask_lines_and_cursor(
+    d: &AskDialog,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let width = dialog_width(cols);
     if d.on_submit() {
-        return submit_lines(d, width, unicode);
+        return (submit_lines(d, width, unicode), None);
     }
     let text_width = (cols as usize).max(1);
     let dim = theme::dim();
@@ -574,11 +664,13 @@ pub fn ask_lines(d: &AskDialog, cols: u16, rows: u16, unicode: bool) -> Vec<Line
         .map(|row| Line::styled(row, theme::accent()))
         .collect();
     let has_preview = d.has_preview();
-    let mut options = option_blocks(d, text_width, unicode);
+    let (mut options, mut other_cursor) = option_blocks(d, text_width, unicode);
     let mut preview = Vec::new();
+    let mut preview_cursor = None;
     let mut left_col = 0;
     if has_preview {
         let widest = option_blocks(d, usize::MAX, unicode)
+            .0
             .iter()
             .flatten()
             .map(line_width)
@@ -586,13 +678,13 @@ pub fn ask_lines(d: &AskDialog, cols: u16, rows: u16, unicode: bool) -> Vec<Line
             .unwrap_or(0);
         let roomy = width.saturating_sub(PREVIEW_EDGES + ROOMY_PREVIEW);
         left_col = (widest + 2).min(roomy).max(NARROWEST_OPTIONS);
-        options = option_blocks(d, text_width.min(left_col - 2), unicode);
+        (options, other_cursor) = option_blocks(d, text_width.min(left_col - 2), unicode);
         let inner = if width > left_col + 6 {
             width - left_col - PREVIEW_EDGES
         } else {
             40
         };
-        preview = preview_box(d, &q.options[st.selected].preview, inner);
+        (preview, preview_cursor) = preview_box(d, &q.options[st.selected].preview, inner);
     }
     let hint = if has_preview && st.editing_note {
         l10n::question_keys_editor()
@@ -609,14 +701,21 @@ pub fn ask_lines(d: &AskDialog, cols: u16, rows: u16, unicode: bool) -> Vec<Line
             .into_iter()
             .map(|row| Line::styled(row, dim)),
     );
+    let active_other_cursor = if has_preview && st.editing_note {
+        None
+    } else {
+        other_cursor
+    };
     let parts = AskParts {
         head,
         question,
         options,
         selected: st.selected,
         selected_tail: d.on_other(),
+        other_cursor: active_other_cursor,
         preview,
         preview_tail: st.editing_note,
+        preview_cursor,
         left_col,
         foot,
     };

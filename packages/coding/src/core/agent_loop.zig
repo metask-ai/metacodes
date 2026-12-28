@@ -2100,6 +2100,9 @@ pub fn run(
     const failure_scope = model_error.Scope.enter(&failure_capture);
     defer failure_scope.exit();
     if (opts.model_error_out) |out| out.* = null;
+    if (opts.agent_depth == 0) if (opts.kg) |kg| {
+        _ = kg.reconnectIfListening(opts.abort);
+    };
     const result = try runCaptured(conversation, provider, tool_defs, permission_ctx, opts, backend, allocator);
     if (opts.model_error_out) |out| switch (result.stop_reason) {
         .api_error => {
@@ -5267,7 +5270,10 @@ const TurnDriver = struct {
                     learning_turn_mod.groundingOf(check_gate_state.last_verdict)
                 else
                     .unchecked;
-                const store: ?*@import("../kg/client.zig").KgClient = if (opts.kg) |kg| (if (kg.ready) kg else null) else null;
+                const store: ?*@import("../kg/client.zig").KgClient = if (opts.kg) |kg| blk: {
+                    if (!kg.ready and (grounding == .passed or grounding == .failed)) _ = kg.reconnectIfListening(opts.abort);
+                    break :blk if (kg.ready) kg else null;
+                } else null;
                 const decision = learning_turn_mod.decide(grounding, store != null);
                 learning_state.grounding = grounding;
                 learning_state.decision = decision;

@@ -143,8 +143,10 @@ pub const SearchCommand = struct {
     }
 };
 
-/// Only a host environment override or the physical executable's installed
-/// sibling can select this security-sensitive executable. No PATH/config.
+/// Only a host environment override, or the installed copy beside the loaded
+/// AgentCore library, beside the physical executable, or in
+/// `<library dir>/../bin`, can select this security-sensitive executable.
+/// No PATH/config.
 pub fn helperPath(allocator: std.mem.Allocator) ![]u8 {
     const env = try platform.paths.environment(allocator);
     defer {
@@ -158,10 +160,34 @@ pub fn helperPath(allocator: std.mem.Allocator) ![]u8 {
         if (!std.fs.path.isAbsolute(value)) return error.SandboxHelperUnavailable;
         return allocator.dupe(u8, value);
     }
+    var library_buf: [std.fs.max_path_bytes]u8 = undefined;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const exe_path = platform.paths.selfExeRealPath(&exe_buf) orelse return error.SandboxHelperUnavailable;
-    const dir = std.fs.path.dirname(exe_path) orelse return error.SandboxHelperUnavailable;
-    return std.fs.path.join(allocator, &.{ dir, "metacodes-fs-helper" });
+    return installedHelper(
+        allocator,
+        platform.paths.selfLibraryRealPath(&library_buf),
+        platform.paths.selfExeRealPath(&exe_buf),
+    );
+}
+
+const HELPER_NAME = "metacodes-fs-helper";
+
+fn installedHelper(allocator: std.mem.Allocator, library: ?[]const u8, executable: ?[]const u8) error{ OutOfMemory, SandboxHelperUnavailable }![]u8 {
+    const library_dir = if (library) |path| std.fs.path.dirname(path) else null;
+    const executable_dir = if (executable) |path| std.fs.path.dirname(path) else null;
+    const bundle_root = if (library_dir) |dir| std.fs.path.dirname(dir) else null;
+    const Place = struct { dir: ?[]const u8, sub_path: []const u8 };
+    const places = [_]Place{
+        .{ .dir = library_dir, .sub_path = HELPER_NAME },
+        .{ .dir = executable_dir, .sub_path = HELPER_NAME },
+        .{ .dir = bundle_root, .sub_path = "bin" ++ std.fs.path.sep_str ++ HELPER_NAME },
+    };
+    for (places) |place| {
+        const dir = place.dir orelse continue;
+        const candidate = try std.fs.path.joinZ(allocator, &.{ dir, place.sub_path });
+        defer allocator.free(candidate);
+        if (pfs.exists(candidate.ptr)) return allocator.dupe(u8, candidate);
+    }
+    return error.SandboxHelperUnavailable;
 }
 
 pub fn openForWrite(
@@ -1565,6 +1591,35 @@ test "L2 native filesystem sandbox: missing or relative host helper fails closed
     const pz = try allocator.dupeZ(u8, parent);
     defer allocator.free(pz);
     try std.testing.expect(!pfs.exists(pz));
+}
+
+test "native filesystem sandbox: the installed helper comes from the library's directory, then the executable's, then the bundle's bin" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    for ([_][]const u8{ "bundle/lib", "bundle/bin", "host" }) |dir| try tmp.dir.createDirPath(std.testing.io, dir);
+    const library = try std.fs.path.join(allocator, &.{ root, "bundle", "lib", "agentcore" });
+    defer allocator.free(library);
+    const executable = try std.fs.path.join(allocator, &.{ root, "host", "python" });
+    defer allocator.free(executable);
+
+    try std.testing.expectError(error.SandboxHelperUnavailable, installedHelper(allocator, library, executable));
+    try std.testing.expectError(error.SandboxHelperUnavailable, installedHelper(allocator, null, null));
+    for ([_][2][]const u8{ .{ "bundle", "bin" }, .{ "host", "" }, .{ "bundle", "lib" } }) |place| {
+        const expected = try std.fs.path.join(allocator, &.{ root, place[0], place[1], HELPER_NAME });
+        defer allocator.free(expected);
+        try TestFixture.write(expected, "helper");
+        const found = try installedHelper(allocator, library, executable);
+        defer allocator.free(found);
+        try std.testing.expectEqualStrings(expected, found);
+    }
+    const beside_executable = try std.fs.path.join(allocator, &.{ root, "host", HELPER_NAME });
+    defer allocator.free(beside_executable);
+    const static_host = try installedHelper(allocator, null, executable);
+    defer allocator.free(static_host);
+    try std.testing.expectEqualStrings(beside_executable, static_host);
 }
 
 test "L2 native filesystem sandbox: a file is renamed only where the sandbox may write" {

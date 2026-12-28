@@ -356,6 +356,7 @@ pub const KgClient = struct {
     /// One host start per client per window: a service that cannot come up
     /// must not cost a start attempt on every KG call.
     pub const AUTOSTART_RETRY_MS: i64 = 30_000;
+    pub const RECONNECT_PROBE_TIMEOUT_MS: u64 = 2_000;
 
     fn tryAutostart(self: *KgClient, reason: StartReason) bool {
         const hook = self.autostart orelse return false;
@@ -365,6 +366,60 @@ pub const KgClient = struct {
         const started = hook.start(hook.ctx, reason);
         log.info("kg", "local TinyKG service autostart: {s}", .{if (started) "up" else "not started"});
         return started;
+    }
+
+    pub fn loopbackAccepting(port: u16) bool {
+        switch (net.loopbackListenState(port)) {
+            .listening => return true,
+            .not_listening => return false,
+            .unknown => {},
+        }
+        const sock = net.connectLoopback(port) catch return false;
+        net.closeSocket(sock);
+        return true;
+    }
+
+    pub fn reconnectIfListening(self: *KgClient, abort: ?*const AbortSignal) bool {
+        if (self.ready) return true;
+        if (abort) |signal| if (signal.isAborted()) return false;
+        switch (self.degraded_kind orelse return false) {
+            .unconfigured => self.reloadDaemonConfig(),
+            .daemon_unreachable => {},
+            else => return false,
+        }
+        const port = switch (self.transport) {
+            .daemon => |*daemon| daemon.loopbackPort() orelse return false,
+            else => return false,
+        };
+        const now = time.nowMs();
+        if (now <= 0 or !probeDue(now, self.last_probe_ms, self.probe_backoff_ms)) return false;
+        if (!loopbackAccepting(port)) return false;
+        const hook = self.autostart;
+        self.autostart = null;
+        defer self.autostart = hook;
+        const prev_abort = self.abort;
+        self.abort = abort;
+        defer self.abort = prev_abort;
+        const prev_timeout = self.transport.daemon.timeout_ms;
+        self.transport.daemon.timeout_ms = @min(prev_timeout, RECONNECT_PROBE_TIMEOUT_MS);
+        defer if (self.transport == .daemon) {
+            self.transport.daemon.timeout_ms = prev_timeout;
+        };
+        if (self.degraded_reason) |old| {
+            self.allocator.free(old);
+            self.degraded_reason = null;
+        }
+        self.degraded_kind = null;
+        self.ensureReady();
+        if (!self.ready) {
+            self.last_probe_ms = now;
+            self.probe_backoff_ms = nextBackoff(self.probe_backoff_ms);
+            return false;
+        }
+        self.last_probe_ms = 0;
+        self.probe_backoff_ms = 0;
+        log.info("kg", "the TinyKG service on port {d} is listening now: this session uses it from this run on (earlier runs are not backfilled)", .{port});
+        return true;
     }
 
     /// A connection the service never accepted: nothing is listening.
@@ -525,6 +580,7 @@ pub const KgClient = struct {
                 .unconfigured_kind = self.unconfigured_kind,
                 // A clone's first probe may find the service not started yet.
                 .autostart = self.autostart,
+                .autostart_last_ms = self.autostart_last_ms,
             };
         }
         // issue #30:此前这里只判 `.daemon`,于是 `.unconfigured` 客户端落到下面的

@@ -213,4 +213,5 @@ test {
     _ = @import("component/runner_add_dir_test.zig");
     _ = @import("component/runner_mcp_background_startup_test.zig");
     _ = @import("component/runner_kg_background_startup_test.zig");
+    _ = @import("component/threaded_io_sigio_test.zig");
 }

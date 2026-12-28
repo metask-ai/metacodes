@@ -7,7 +7,9 @@ artifact store, and TinyKG admission are not replaceable extensions.
 Sandbox execution has two boundaries: native filesystem/command tools use
 confined executors, while external harness workers run as a whole confined
 process tree. Linux combines bubblewrap and seccomp; macOS uses Seatbelt.
-On Linux and macOS, deploy the bundled `bin/metacodes-fs-helper` beside an embedded Host or set
+On Linux and macOS, a Host that loads the AgentCore shared library from its bundle, the Python wheel
+or the Node package uses the `metacodes-fs-helper` shipped with it. Otherwise deploy the bundled
+`bin/metacodes-fs-helper` beside the library or the embedded Host, or set
 `METACODES_SANDBOX_HELPER` to its absolute path. Enabled native file/worker
 sandboxes refuse unavailable backends rather than opening/running on the Host.
 The Zig `sandbox_exec` namespace exposes platform discovery; no C ABI fields
@@ -2867,12 +2869,20 @@ is also blocked when the hook gives no complete verdict:
 - its `shell` or `args` value is invalid;
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
+- its process ends by a POSIX signal or with a Windows error status such as
+  `0xC0000005` (an NTSTATUS value of error severity; ordinary negative exit
+  codes such as `-1` do not count);
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
   found (Claude Code applies the same rule when it falls back to PowerShell),
   or, on Windows with no `shell`, it was written for Windows as described
   above, and it exited with a code other than 0 or 2;
 - on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
   command was not found or could not run.
+
+Output captured before a signal or such a status is handled like output
+captured before a timeout: an already printed denial still blocks, while an
+incomplete decision blocks the call. A `Stop` hook that already printed a
+denial keeps its reason under the existing Stop handling.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
