@@ -34,6 +34,7 @@ pub const Entry = struct {
     /// record 覆盖时保留(不因再次 Read 重置),确保同一文件一个 session 只提一次。
     hinted: bool = false,
     seen: Seen = .whole,
+    identity: ?[24]u8 = null,
 
     fn sameContent(self: Entry, mtime_ns: i128, byte_size: u64, content_hash: u64) bool {
         if (self.byte_size != byte_size) return false;
@@ -134,6 +135,7 @@ pub const ReadState = struct {
     allocator: std.mem.Allocator,
     // path (owned, heap) → Entry
     map: std.StringHashMap(Entry),
+    identities: std.AutoHashMap([24]u8, []const u8),
     /// 并发工具执行(批1)下,Read 在其它线程也会 record。record/get 持锁。
     mutex: sync.Mutex = .{},
 
@@ -141,11 +143,13 @@ pub const ReadState = struct {
         return .{
             .allocator = allocator,
             .map = std.StringHashMap(Entry).init(allocator),
+            .identities = std.AutoHashMap([24]u8, []const u8).init(allocator),
             .mutex = .{},
         };
     }
 
     pub fn deinit(self: *ReadState) void {
+        self.identities.deinit();
         var it = self.map.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.map.deinit();
@@ -165,57 +169,59 @@ pub const ReadState = struct {
     }
 
     pub fn recordHashed(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void {
+        const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const gop = try self.map.getOrPut(path);
-        // 保留已有的 hinted(再次 Read 同文件不应重置"提示过"标记)。
-        const prev_hinted = if (gop.found_existing) gop.value_ptr.hinted else false;
-        if (!gop.found_existing) {
-            // 分配一份 owned key；getOrPut 的 key_ptr 此时还指向传入的临时 slice
-            const owned = try self.allocator.dupe(u8, path);
-            gop.key_ptr.* = owned;
-        }
-        gop.value_ptr.* = .{
-            .mtime_ns = mtime_ns,
-            .byte_size = byte_size,
-            .read_at_ns = util_time.nowNs(),
-            .content_hash = content_hash,
-            .hinted = prev_hinted,
-        };
+        try self.put(path, mtime_ns, byte_size, content_hash, .whole, identity);
     }
 
     pub fn recordLines(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, span: LineSpan, total: ?u64) !void {
+        const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const previous = self.map.get(path);
+        const key = self.lookupKeyLocked(path, identity) orelse path;
+        const previous = self.map.get(key);
         var set: LineSet = .{ .total = total };
         if (previous) |prev| if (prev.sameContent(mtime_ns, byte_size, content_hash)) switch (prev.seen) {
-            .whole => return self.put(path, mtime_ns, byte_size, content_hash, .whole),
+            .whole => return self.put(key, mtime_ns, byte_size, content_hash, .whole, identity),
             .lines => |lines| {
                 set = lines;
                 if (total != null) set.total = total;
             },
         };
         set.add(span);
-        try self.put(path, mtime_ns, byte_size, content_hash, if (set.coversAll()) .whole else .{ .lines = set });
+        try self.put(key, mtime_ns, byte_size, content_hash, if (set.coversAll()) .whole else .{ .lines = set }, identity);
     }
 
     pub fn recordEdited(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void {
+        const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const partly = if (self.map.get(path)) |prev| prev.seen == .lines else false;
-        try self.put(path, mtime_ns, byte_size, content_hash, if (partly) .{ .lines = .{ .total = null } } else .whole);
+        const key = self.lookupKeyLocked(path, identity) orelse path;
+        const partly = if (self.map.get(key)) |prev| prev.seen == .lines else false;
+        try self.put(key, mtime_ns, byte_size, content_hash, if (partly) .{ .lines = .{ .total = null } } else .whole, identity);
     }
 
-    fn put(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, seen: Seen) !void {
+    fn put(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, seen: Seen, identity: ?[24]u8) !void {
         const gop = try self.map.getOrPut(path);
         const prev_hinted = if (gop.found_existing) gop.value_ptr.hinted else false;
+        const prev_identity = if (gop.found_existing) gop.value_ptr.identity else null;
         if (!gop.found_existing) {
             const owned = self.allocator.dupe(u8, path) catch |err| {
                 self.map.removeByPtr(gop.key_ptr);
                 return err;
             };
             gop.key_ptr.* = owned;
+        }
+        if (prev_identity) |old_id| {
+            const changed = identity == null or !std.mem.eql(u8, &old_id, &identity.?);
+            if (changed) {
+                if (self.identities.get(old_id)) |mapped| {
+                    if (std.mem.eql(u8, mapped, gop.key_ptr.*)) {
+                        _ = self.identities.remove(old_id);
+                    }
+                }
+            }
         }
         gop.value_ptr.* = .{
             .mtime_ns = mtime_ns,
@@ -224,41 +230,71 @@ pub const ReadState = struct {
             .content_hash = content_hash,
             .hinted = prev_hinted,
             .seen = seen,
+            .identity = identity,
         };
+        if (identity) |new_id| {
+            try self.identities.put(new_id, gop.key_ptr.*);
+        }
+    }
+
+    fn lookupKeyLocked(self: *const ReadState, path: []const u8, identity: ?[24]u8) ?[]const u8 {
+        if (self.map.contains(path)) return path;
+        const id = identity orelse return null;
+        return self.identities.get(id);
     }
 
     /// 标记该文件本 session 已展示过提示。文件必须已 record(Read 成功后才提示)。
     /// 未找到条目时静默忽略(理论不会发生:提示总在 record 之后)。线程安全。
     pub fn markHinted(self: *ReadState, path: []const u8) void {
+        const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        if (self.map.getPtr(path)) |e| e.hinted = true;
+        const key = self.lookupKeyLocked(path, identity) orelse return;
+        if (self.map.getPtr(key)) |e| e.hinted = true;
     }
 
     /// 该文件本 session 是否已展示过提示。未读过 → false。线程安全。
     pub fn wasHinted(self: *ReadState, path: []const u8) bool {
+        const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        if (self.map.get(path)) |e| return e.hinted;
+        const key = self.lookupKeyLocked(path, identity) orelse return false;
+        if (self.map.get(key)) |e| return e.hinted;
         return false;
     }
 
     /// 查询记录;返回 null 表示未读过。线程安全。
     pub fn get(self: *ReadState, path: []const u8) ?Entry {
+        const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        return self.map.get(path);
+        const key = self.lookupKeyLocked(path, identity) orelse return null;
+        return self.map.get(key);
     }
 
     /// 清空（测试或 session 重置用）。
     pub fn clearAll(self: *ReadState) void {
         self.lock();
         defer self.unlock();
+        self.identities.clearRetainingCapacity();
         var it = self.map.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.map.clearRetainingCapacity();
     }
 };
+
+fn fileIdentityKey(path: []const u8) ?[24]u8 {
+    const fd = switch (pfs.openForReading(path) catch return null) {
+        .file => |fd| fd,
+        .special => return null,
+    };
+    defer _ = pfs.close(fd);
+    const id = (pfs.regularFileIdentity(fd) catch return null) orelse return null;
+    var key: [24]u8 = undefined;
+    std.mem.writeInt(u64, key[0..8], id.volume, .little);
+    @memcpy(key[8..24], &id.id);
+    return key;
+}
 
 /// 计算文件内容的 Wyhash(staleness 双判用)。读失败返回 0。
 pub fn hashFileContent(path: []const u8) u64 {
@@ -395,4 +431,86 @@ test "a line set that runs out of room forgets its smallest span, so it never cl
     set.add(.{ .first = 50, .end = 60 });
     try std.testing.expectEqual(@as(u8, LineSet.capacity), set.len);
     try std.testing.expectEqual(@as(u64, 50), set.items()[set.len - 1].first);
+}
+
+fn writeTestFile(path: [:0]const u8, bytes: []const u8) !void {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return error.TestUnexpectedResult;
+    defer _ = pfs.close(fd);
+    const written = pfs.write(fd, bytes);
+    if (written != @as(isize, @intCast(bytes.len))) return error.TestUnexpectedResult;
+}
+
+fn sameFilePath(a: [:0]const u8, b: [:0]const u8) bool {
+    const id_a = fileIdentityKey(a) orelse return false;
+    const id_b = fileIdentityKey(b) orelse return false;
+    return std.mem.eql(u8, &id_a, &id_b);
+}
+
+test "same file with different case matches only when the filesystem says it is the same file" {
+    var lower_buf: [512]u8 = undefined;
+    var upper_buf: [512]u8 = undefined;
+    const lower = tt.path(&lower_buf, "readstate-case-notes.txt");
+    const upper = tt.path(&upper_buf, "READSTATE-CASE-NOTES.TXT");
+    try writeTestFile(lower, "hello");
+    defer pfs.unlinkPath(lower.ptr) catch {};
+
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+    const st = try statPath(lower);
+    try rs.recordHashed(lower, st.mtime_ns, st.size, 42);
+
+    if (sameFilePath(lower, upper)) {
+        const entry = rs.get(upper) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(st.mtime_ns, entry.mtime_ns);
+        try std.testing.expectEqual(@as(u64, 42), entry.content_hash);
+    } else {
+        try writeTestFile(upper, "other");
+        defer pfs.unlinkPath(upper.ptr) catch {};
+        try std.testing.expect(rs.get(upper) == null);
+    }
+}
+
+test "same file with NFC and NFD spelling matches only when the filesystem says it is the same file" {
+    var nfc_buf: [512]u8 = undefined;
+    var nfd_buf: [512]u8 = undefined;
+    const nfc = tt.path(&nfc_buf, "readstate-caf\u{00e9}.txt");
+    const nfd = tt.path(&nfd_buf, "readstate-cafe\u{0301}.txt");
+    try writeTestFile(nfc, "coffee");
+    defer pfs.unlinkPath(nfc.ptr) catch {};
+
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+    const st = try statPath(nfc);
+    try rs.recordHashed(nfc, st.mtime_ns, st.size, 7);
+
+    if (sameFilePath(nfc, nfd)) {
+        const entry = rs.get(nfd) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(u64, 7), entry.content_hash);
+    } else {
+        try writeTestFile(nfd, "other");
+        defer pfs.unlinkPath(nfd.ptr) catch {};
+        try std.testing.expect(rs.get(nfd) == null);
+    }
+}
+
+test "missing or replaced file does not match an unrelated read entry" {
+    var a_buf: [512]u8 = undefined;
+    var b_buf: [512]u8 = undefined;
+    var missing_buf: [512]u8 = undefined;
+    const path_a = tt.path(&a_buf, "readstate-distinct-a.txt");
+    const path_b = tt.path(&b_buf, "readstate-distinct-b.txt");
+    const missing = tt.path(&missing_buf, "readstate-missing.txt");
+    try writeTestFile(path_a, "alpha");
+    defer pfs.unlinkPath(path_a.ptr) catch {};
+    try writeTestFile(path_b, "beta");
+    defer pfs.unlinkPath(path_b.ptr) catch {};
+
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+    const st_a = try statPath(path_a);
+    try rs.recordHashed(path_a, st_a.mtime_ns, st_a.size, 1);
+
+    try std.testing.expect(rs.get(path_b) == null);
+    try std.testing.expect(rs.get(missing) == null);
 }
