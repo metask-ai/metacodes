@@ -3817,16 +3817,24 @@ pub fn ntStatusCrashCode(os_tag: std.Target.Os.Tag, exit_code: i32) ?u32 {
     return null;
 }
 
-const windows_crash_field_prefix = ",\"shell_crash\":\"Shell/process exited with NTSTATUS 0x";
-const windows_crash_field_suffix = "; shell crash, not command exit.\"";
-pub const WINDOWS_CRASH_FIELD_BYTES: usize = windows_crash_field_prefix.len + 8 + windows_crash_field_suffix.len;
+const windows_crash_field_prefix = ",\"shell_crash\":\"";
+const windows_crash_field_suffix = "\"";
+const windows_crash_text_prefix = "Shell/process exited with NTSTATUS 0x";
+const windows_crash_text_suffix = "; shell crash, not command exit.";
+const windows_crash_text_bytes = windows_crash_text_prefix.len + 8 + windows_crash_text_suffix.len;
+pub const WINDOWS_CRASH_FIELD_BYTES: usize = windows_crash_field_prefix.len + windows_crash_text_bytes + windows_crash_field_suffix.len;
+
+pub fn windowsCrashText(buf: []u8, os_tag: std.Target.Os.Tag, exit_code: i32) ?[]const u8 {
+    const raw = ntStatusCrashCode(os_tag, exit_code) orelse return null;
+    return std.fmt.bufPrint(buf, windows_crash_text_prefix ++ "{X:0>8}" ++ windows_crash_text_suffix, .{raw}) catch unreachable;
+}
 
 pub fn writeWindowsCrashField(writer: *std.Io.Writer, os_tag: std.Target.Os.Tag, exit_code: i32) !void {
-    const raw = ntStatusCrashCode(os_tag, exit_code) orelse return;
-    try writer.print(
-        windows_crash_field_prefix ++ "{X:0>8}" ++ windows_crash_field_suffix,
-        .{raw},
-    );
+    var buf: [windows_crash_text_bytes]u8 = undefined;
+    const crash_text = windowsCrashText(&buf, os_tag, exit_code) orelse return;
+    try writer.writeAll(windows_crash_field_prefix);
+    try writer.writeAll(crash_text);
+    try writer.writeAll(windows_crash_field_suffix);
 }
 
 test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows" {

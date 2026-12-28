@@ -1,4 +1,5 @@
 const std = @import("std");
+const process = @import("platform").process;
 const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
 const credential_store = @import("metacodes-guard").permission.credential_store;
 
@@ -43,6 +44,19 @@ pub fn note(allocator: std.mem.Allocator, exit: Exit) error{OutOfMemory}![]u8 {
     };
 }
 
+pub fn noteForOs(allocator: std.mem.Allocator, exit: Exit, os_tag: std.Target.Os.Tag) error{OutOfMemory}![]u8 {
+    switch (exit) {
+        .exited => |code| {
+            var buf: [128]u8 = undefined;
+            if (process.windowsCrashText(&buf, os_tag, code)) |crash_text| {
+                return std.fmt.allocPrint(allocator, NOTE_PREFIX ++ " Exit code {d}. {s} " ++ NOTE_SUFFIX, .{ code, crash_text });
+            }
+        },
+        else => {},
+    }
+    return note(allocator, exit);
+}
+
 pub fn writeNote(writer: *std.Io.Writer, exit: Exit) std.Io.Writer.Error!void {
     return switch (exit) {
         .running => writer.writeAll(RUNNING),
@@ -53,6 +67,19 @@ pub fn writeNote(writer: *std.Io.Writer, exit: Exit) std.Io.Writer.Error!void {
             break :blk writer.print(SIGNALED, .{signalName(signal, &buf)});
         },
     };
+}
+
+pub fn writeNoteForOs(writer: *std.Io.Writer, exit: Exit, os_tag: std.Target.Os.Tag) std.Io.Writer.Error!void {
+    switch (exit) {
+        .exited => |code| {
+            var buf: [128]u8 = undefined;
+            if (process.windowsCrashText(&buf, os_tag, code)) |crash_text| {
+                return writer.print(NOTE_PREFIX ++ " Exit code {d}. {s} " ++ NOTE_SUFFIX, .{ code, crash_text });
+            }
+        },
+        else => {},
+    }
+    return writeNote(writer, exit);
 }
 
 pub fn wrapCommand(allocator: std.mem.Allocator, dialect: bash_readonly.Dialect, command: []const u8) error{OutOfMemory}![]u8 {

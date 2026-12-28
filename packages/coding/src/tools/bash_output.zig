@@ -362,6 +362,10 @@ fn resultOverhead(guarded: bool, os_tag: std.Target.Os.Tag, exit_code: ?i32, sig
     return .of(total);
 }
 
+fn hiddenResultForOs(allocator: std.mem.Allocator, job: JobEntry, os_tag: std.Target.Os.Tag) error{OutOfMemory}![]u8 {
+    return hidden_output.noteForOs(allocator, if (job.status == .running) .running else if (job.signal) |signal| .{ .signaled = signal } else if (job.status == .killed) .stopped else if (job.exit_code) |code| .{ .exited = code } else .stopped, os_tag);
+}
+
 pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     const allocator = ctx.allocator;
     // One parse for every field. A scraped field and a parsed one disagreed
@@ -383,7 +387,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     registry.reapExited();
 
     var job = registry.getForOwner(job_id, ctx.session) orelse return error.JobNotFound;
-    if (job.output_hidden) return hidden_output.note(allocator, if (job.status == .running) .running else if (job.signal) |signal| .{ .signaled = signal } else if (job.status == .killed) .stopped else if (job.exit_code) |code| .{ .exited = code } else .stopped);
+    if (job.output_hidden) return hiddenResultForOs(allocator, job, builtin.os.tag);
     const call_started = time.nowMs();
 
     const want_stdout = args.stdout;
