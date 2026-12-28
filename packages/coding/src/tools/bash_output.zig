@@ -2477,6 +2477,39 @@ test "BashOutput hidden result names a signal or stop and keeps natural exit cod
     }
 }
 
+test "BashOutput hidden result identifies Windows shell crashes on every host" {
+    const a = std.testing.allocator;
+    var registry = try JobRegistry.init(a);
+    defer registry.deinit();
+    const job = try registry.spawnBackground("exit 0", null);
+    try waitForExit(&registry, job.idSlice());
+    registry.jobs.items[0].output_hidden = true;
+    const ctx = ToolContext{ .allocator = a, .jobs = &registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\"}}", .{job.idSlice()});
+    defer a.free(args);
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, status: job_registry.JobStatus, code: i32, signal: ?u8 = null, ending: []const u8 }{
+        .{ .os_tag = .windows, .status = .exited, .code = -1073741819, .ending = "Exit code -1073741819. Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit." },
+        .{ .os_tag = .windows, .status = .exited, .code = -1, .ending = "Exit code -1." },
+        .{ .os_tag = .windows, .status = .exited, .code = @bitCast(@as(u32, 0x80000003)), .ending = "Exit code -2147483645." },
+        .{ .os_tag = .windows, .status = .exited, .code = 1, .ending = "Exit code 1." },
+        .{ .os_tag = .windows, .status = .exited, .code = 0, .ending = "Exit code 0." },
+        .{ .os_tag = .macos, .status = .exited, .code = -1073741819, .ending = "Exit code -1073741819." },
+        .{ .os_tag = .linux, .status = .exited, .code = -1073741819, .ending = "Exit code -1073741819." },
+        .{ .os_tag = .windows, .status = .killed, .code = -9, .ending = "It was stopped before it exited." },
+        .{ .os_tag = .macos, .status = .killed, .code = -15, .signal = 15, .ending = "It was ended by SIGTERM." },
+    };
+    for (cases) |case| {
+        registry.jobs.items[0].status = case.status;
+        registry.jobs.items[0].exit_code = case.code;
+        registry.jobs.items[0].signal = case.signal;
+        const actual = if (comptime @hasDecl(@This(), "hiddenResultForOs")) try @field(@This(), "hiddenResultForOs")(a, registry.jobs.items[0], case.os_tag) else try execute(&ctx, args);
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "Output hidden: this command read a stored password. {s} To use the password, pass it to the target program within the same command.", .{case.ending});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "BashOutput finds a pattern far past one scan budget" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

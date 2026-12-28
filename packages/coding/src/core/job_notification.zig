@@ -488,3 +488,89 @@ test "Monitor complete end notices distinguish stopped signals and failed exits"
         try std.testing.expectEqualStrings(expected, actual);
     }
 }
+
+test "completion notices identify Windows shell crashes without changing other complete text" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, status: registry_mod.JobStatus, code: ?i32, signal: ?u8 = null, ending: []const u8 }{
+        .{ .os_tag = .windows, .status = .exited, .code = -1073741819, .ending = "exited after 1s. Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit. " },
+        .{ .os_tag = .windows, .status = .exited, .code = -1, .ending = "exited after 1s. " },
+        .{ .os_tag = .windows, .status = .exited, .code = @bitCast(@as(u32, 0x80000003)), .ending = "exited after 1s. " },
+        .{ .os_tag = .windows, .status = .exited, .code = 1, .ending = "exited after 1s. " },
+        .{ .os_tag = .windows, .status = .exited, .code = 0, .ending = "exited after 1s. " },
+        .{ .os_tag = .macos, .status = .exited, .code = -1073741819, .ending = "exited after 1s. " },
+        .{ .os_tag = .linux, .status = .exited, .code = -1073741819, .ending = "exited after 1s. " },
+        .{ .os_tag = .windows, .status = .killed, .code = null, .ending = "was killed after 1s. " },
+        .{ .os_tag = .macos, .status = .killed, .code = -15, .signal = 15, .ending = "was ended by SIGTERM after 1s. " },
+    };
+    for (cases) |case| {
+        var event = JobExitEvent{
+            .id = "000000000001".*,
+            .status = case.status,
+            .exit_code = case.code,
+            .signal = case.signal,
+            .started_ms = 0,
+            .ended_ms = 1000,
+            .command_preview = try a.dupe(u8, "cmd"),
+            .stdout_unread = 0,
+            .stderr_unread = 0,
+        };
+        defer event.deinit(a);
+        const actual = if (comptime @hasDecl(@This(), "renderForOs")) try @field(@This(), "renderForOs")(a, &.{event}, case.os_tag) else try render(a, &.{event});
+        defer a.free(actual);
+        const exit_line = if (case.code) |code| try std.fmt.allocPrint(a, "<exit-code>{d}</exit-code>\n", .{code}) else try a.dupe(u8, "");
+        defer a.free(exit_line);
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>000000000001</task-id>\n<status>{s}</status>\n{s}<summary>Background job `cmd` {s}Unread output: stdout 0 bytes, stderr 0 bytes. Read it with BashOutput(job_id=\"000000000001\"); do not re-run the command.</summary>\n</task-notification>", .{ @tagName(case.status), exit_line, case.ending });
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "Monitor complete notices identify Windows shell crashes only for failed exits" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, end: monitor_stream.End, signal: ?u8 = null, ending: []const u8 }{
+        .{ .os_tag = .windows, .end = .{ .script_failed = -1073741819 }, .ending = "script failed (exit -1073741819). Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit." },
+        .{ .os_tag = .windows, .end = .{ .script_failed = -1 }, .ending = "script failed (exit -1)." },
+        .{ .os_tag = .windows, .end = .{ .script_failed = @bitCast(@as(u32, 0x80000003)) }, .ending = "script failed (exit -2147483645)." },
+        .{ .os_tag = .windows, .end = .{ .script_failed = 1 }, .ending = "script failed (exit 1)." },
+        .{ .os_tag = .windows, .end = .stream_ended, .ending = "stream ended." },
+        .{ .os_tag = .macos, .end = .{ .script_failed = -1073741819 }, .ending = "script failed (exit -1073741819)." },
+        .{ .os_tag = .linux, .end = .{ .script_failed = -1073741819 }, .ending = "script failed (exit -1073741819)." },
+        .{ .os_tag = .windows, .end = .killed, .ending = "was killed." },
+        .{ .os_tag = .macos, .end = .killed, .signal = 15, .ending = "was ended by SIGTERM." },
+    };
+    for (cases) |case| {
+        var notice = try testNotice(a, "w", "", case.end);
+        defer notice.deinit(a);
+        notice.signal = case.signal;
+        const actual = if (comptime @hasDecl(@This(), "renderMonitorForOs")) try @field(@This(), "renderMonitorForOs")(a, &.{notice}, case.os_tag) else try renderMonitor(a, &.{notice});
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>00000000000a</task-id>\n<summary>Monitor \"w\" {s}</summary>\n</task-notification>", .{case.ending});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "Monitor hidden notices identify Windows shell crashes and retain other complete text" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, exit: hidden_output.Exit, signal: ?u8 = null, ending: []const u8 }{
+        .{ .os_tag = .windows, .exit = .{ .exited = -1073741819 }, .ending = "Exit code -1073741819. Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit." },
+        .{ .os_tag = .windows, .exit = .{ .exited = -1 }, .ending = "Exit code -1." },
+        .{ .os_tag = .windows, .exit = .{ .exited = @bitCast(@as(u32, 0x80000003)) }, .ending = "Exit code -2147483645." },
+        .{ .os_tag = .windows, .exit = .{ .exited = 1 }, .ending = "Exit code 1." },
+        .{ .os_tag = .windows, .exit = .{ .exited = 0 }, .ending = "Exit code 0." },
+        .{ .os_tag = .macos, .exit = .{ .exited = -1073741819 }, .ending = "Exit code -1073741819." },
+        .{ .os_tag = .linux, .exit = .{ .exited = -1073741819 }, .ending = "Exit code -1073741819." },
+        .{ .os_tag = .windows, .exit = .stopped, .ending = "It was stopped before it exited." },
+        .{ .os_tag = .macos, .exit = .{ .signaled = 15 }, .signal = 15, .ending = "It was ended by SIGTERM." },
+    };
+    for (cases) |case| {
+        var notice = try testNotice(a, "w", "", .{ .output_hidden = case.exit });
+        defer notice.deinit(a);
+        notice.signal = case.signal;
+        const actual = if (comptime @hasDecl(@This(), "renderMonitorForOs")) try @field(@This(), "renderMonitorForOs")(a, &.{notice}, case.os_tag) else try renderMonitor(a, &.{notice});
+        defer a.free(actual);
+        const expected = try std.fmt.allocPrint(a, "<task-notification>\n<task-id>00000000000a</task-id>\n<summary>Monitor \"w\" Output hidden: this command read a stored password. {s} To use the password, pass it to the target program within the same command.</summary>\n</task-notification>", .{case.ending});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}

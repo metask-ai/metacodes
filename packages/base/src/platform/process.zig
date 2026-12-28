@@ -3873,3 +3873,20 @@ test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows"
     try writeWindowsCrashField(&aw.writer, .windows, -196608);
     try std.testing.expectEqual(@as(usize, 0), aw.written().len);
 }
+
+test "Windows crash text uses the existing NTSTATUS decision on every host" {
+    var buf: [128]u8 = undefined;
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, code: i32, expected: []const u8 }{
+        .{ .os_tag = .windows, .code = -1073741819, .expected = "Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit." },
+        .{ .os_tag = .windows, .code = -1, .expected = "" },
+        .{ .os_tag = .windows, .code = @bitCast(@as(u32, 0x80000003)), .expected = "" },
+        .{ .os_tag = .windows, .code = 0, .expected = "" },
+        .{ .os_tag = .windows, .code = 1, .expected = "" },
+        .{ .os_tag = .macos, .code = -1073741819, .expected = "" },
+        .{ .os_tag = .linux, .code = -1073741819, .expected = "" },
+    };
+    for (cases) |case| {
+        const actual: ?[]const u8 = if (comptime @hasDecl(@This(), "windowsCrashText")) @field(@This(), "windowsCrashText")(&buf, case.os_tag, case.code) else null;
+        try std.testing.expectEqualStrings(case.expected, actual orelse "");
+    }
+}

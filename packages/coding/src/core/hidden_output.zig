@@ -100,6 +100,30 @@ test "hidden output gives complete text for an external signal, a stop, and a ne
     }
 }
 
+test "hidden background output adds a crash sentence only for Windows NTSTATUS errors" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { os_tag: std.Target.Os.Tag, exit: Exit, expected: []const u8 }{
+        .{ .os_tag = .windows, .exit = .{ .exited = -1073741819 }, .expected = "Output hidden: this command read a stored password. Exit code -1073741819. Shell/process exited with NTSTATUS 0xC0000005; shell crash, not command exit. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .windows, .exit = .{ .exited = -1 }, .expected = "Output hidden: this command read a stored password. Exit code -1. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .windows, .exit = .{ .exited = @bitCast(@as(u32, 0x80000003)) }, .expected = "Output hidden: this command read a stored password. Exit code -2147483645. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .windows, .exit = .{ .exited = 1 }, .expected = "Output hidden: this command read a stored password. Exit code 1. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .windows, .exit = .{ .exited = 0 }, .expected = "Output hidden: this command read a stored password. Exit code 0. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .macos, .exit = .{ .exited = -1073741819 }, .expected = "Output hidden: this command read a stored password. Exit code -1073741819. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .linux, .exit = .{ .exited = -1073741819 }, .expected = "Output hidden: this command read a stored password. Exit code -1073741819. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .windows, .exit = .stopped, .expected = "Output hidden: this command read a stored password. It was stopped before it exited. To use the password, pass it to the target program within the same command." },
+        .{ .os_tag = .macos, .exit = .{ .signaled = 15 }, .expected = "Output hidden: this command read a stored password. It was ended by SIGTERM. To use the password, pass it to the target program within the same command." },
+    };
+    for (cases) |case| {
+        const actual = if (comptime @hasDecl(@This(), "noteForOs")) try @field(@This(), "noteForOs")(a, case.exit, case.os_tag) else try note(a, case.exit);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(case.expected, actual);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        if (comptime @hasDecl(@This(), "writeNoteForOs")) try @field(@This(), "writeNoteForOs")(&out.writer, case.exit, case.os_tag) else try writeNote(&out.writer, case.exit);
+        try std.testing.expectEqualStrings(case.expected, out.written());
+    }
+}
+
 test "the output of security in interactive mode is hidden, and a keychain listing's is not" {
     try std.testing.expect(hides(credential_store.classify(std.testing.allocator, "cat cmds.txt | security -i")));
     try std.testing.expect(hides(credential_store.classify(std.testing.allocator, "/usr/bin/security -qi < cmds.txt")));
