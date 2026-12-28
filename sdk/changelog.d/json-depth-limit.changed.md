@@ -1,6 +1,1 @@
-- **`request_json` and UI answers nested more than 100 levels deep are
-  refused:** an AgentCore Host request whose JSON nests arrays and objects more
-  than 100 levels deep is answered `STATUS_INVALID_ARGUMENT`, and a Host answer
-  to a UI request that deep is read as unreadable. Before, a value deeper than
-  256 levels could abort the process. Tool calls whose arguments nest that deep
-  now end with an `ArgumentsTooDeep` tool error instead of running.
+- An AgentCore Host request whose `request_json` nests arrays and objects more than 100 levels deep returns `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that nests that deep is treated as unreadable. A tool call whose arguments nest that deep does not run and ends with an `ArgumentsTooDeep` tool error.
