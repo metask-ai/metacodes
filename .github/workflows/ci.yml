@@ -670,7 +670,7 @@ jobs:
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: ReleaseSafe core gate
         if: ((matrix.checks && env.UNITS != 'false') || (matrix.units && env.UNITS == 'false')) && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
-        run: zig build test:lib -Doptimize=ReleaseSafe
+        run: echo "Simulated ReleaseSafe core gate failure" >&2; exit 1
       - name: Contract snapshots
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: zig build test:contract --summary all
