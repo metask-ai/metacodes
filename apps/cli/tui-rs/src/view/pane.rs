@@ -6,6 +6,13 @@ use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use super::theme;
+use crate::text::rows::Joint;
+use crate::text::rows::cells;
+use crate::text::rows::clusters;
+use crate::text::rows::wrap_words;
+use crate::text::truncate_to_width;
+
+pub use crate::text::rows::wrap_point;
 
 pub const INDENT: &str = "  ";
 pub const POINTER: &str = "❯";
@@ -100,10 +107,12 @@ impl Pane {
         let width = self.cols.saturating_sub(INDENT.len() + 1);
         let mut rest = value.trim_matches(' ');
         while !rest.is_empty() {
-            let word_end = rest.find(' ').unwrap_or(rest.len());
-            if rest[..word_end].width() > width {
-                self.lines.push(Line::raw(rest[..word_end].to_string()));
-                rest = rest[word_end..].trim_start_matches(' ');
+            let word = &rest[..rest.find(' ').unwrap_or(rest.len())];
+            if cells(word) > width && clusters(word).iter().all(|c| c.joint != Joint::Free) {
+                for row in wrap_words(word, self.width, self.width) {
+                    self.lines.push(Line::raw(word[row].to_string()));
+                }
+                rest = rest[word.len()..].trim_start_matches(' ');
                 continue;
             }
             let cut = wrap_point(rest, width);
@@ -292,31 +301,11 @@ pub fn clipped(value: &str, max_w: usize) -> (String, usize) {
     if max_w == 0 {
         return (String::new(), 0);
     }
-    let cut = wrap_point(value, max_w - 1);
-    let head = &value[..cut];
-    (format!("{head}…"), head.width() + 1)
-}
-
-pub fn wrap_point(s: &str, max_w: usize) -> usize {
-    let mut w = 0;
-    let mut last_space: Option<usize> = None;
-    for (i, ch) in s.char_indices() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > max_w {
-            if ch == ' ' && i > 0 {
-                return i;
-            }
-            if let Some(sp) = last_space
-                && sp > 0
-            {
-                return sp + 1;
-            }
-            return if i == 0 { ch.len_utf8() } else { i };
-        }
-        if ch == ' ' {
-            last_space = Some(i);
-        }
-        w += cw;
-    }
-    s.len()
+    let filled = truncate_to_width(value, max_w - 1);
+    let head = if filled.rfind(' ').is_some_and(|space| space > 0) {
+        &value[..wrap_point(value, max_w - 1)]
+    } else {
+        filled
+    };
+    (format!("{head}…"), cells(head) + 1)
 }

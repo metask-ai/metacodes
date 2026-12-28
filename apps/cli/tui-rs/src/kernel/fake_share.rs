@@ -172,6 +172,7 @@ pub struct FakeShare {
     pub release_error: Option<String>,
     pub withdrawn_while_preparing: bool,
     pub exit_hangs: bool,
+    pub save_unsaved: bool,
     pub exit_takes: Option<Duration>,
     pub goal_save_error: Option<String>,
     pub repaired_on_confirm: VecDeque<Vec<SavedMessage>>,
@@ -221,6 +222,7 @@ impl Default for FakeShare {
             release_error: None,
             withdrawn_while_preparing: false,
             exit_hangs: false,
+            save_unsaved: false,
             exit_takes: None,
             goal_save_error: None,
             repaired_on_confirm: VecDeque::new(),
@@ -720,6 +722,7 @@ impl super::fake::FakeKernel {
             .unwrap_or_default();
         self.goal = self.saved_goals.get(&id).cloned().flatten();
         self.resume_id = Some(id);
+        self.share.save_unsaved = false;
         Ok(())
     }
 
@@ -749,6 +752,7 @@ impl super::fake::FakeKernel {
             viewing: view.to_string(),
         };
         self.resume_id = Some(view.to_string());
+        self.share.save_unsaved = false;
         Ok(())
     }
 

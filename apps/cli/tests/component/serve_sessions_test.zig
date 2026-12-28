@@ -1198,6 +1198,48 @@ test "#254 create {resume:true} restores the persisted conversation; /sessions/<
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, content, "remember the word PELICAN"));
 }
 
+test "#1826 create {resume:false} returns 409 without moving session when transcript exists in legacy root" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+
+    const wanted = "00000000000000aa00001826";
+    const id = SessionId.fromSlice(wanted).?;
+    const legacy_root = try std.fmt.allocPrint(a, "{s}-legacy", .{fx.state_root});
+    defer a.free(legacy_root);
+    try core.util_fs.mkdirParents(legacy_root);
+    try core.util_state_root.setLegacySessionsRoot(legacy_root);
+    defer core.util_state_root.resetForTest();
+
+    const cwd = try core.util_fs.getCwd(a);
+    defer a.free(cwd);
+    const legacy_dir = try core.transcript.sessionDir(a, .{ .path = legacy_root }, cwd, id);
+    defer a.free(legacy_dir);
+    const shared_dir = try core.transcript.sessionDir(a, .{ .path = fx.state_root }, cwd, id);
+    defer a.free(shared_dir);
+    try core.util_fs.mkdirParents(legacy_dir);
+    const meta_path = try std.fs.path.join(a, &.{ legacy_dir, "meta.json" });
+    defer a.free(meta_path);
+    const tr_path = try std.fs.path.join(a, &.{ legacy_dir, "transcript.jsonl" });
+    defer a.free(tr_path);
+    const meta_bytes = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":1,\"title_guess\":\"legacy\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy marker\"}]}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = meta_path, .data = meta_bytes });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tr_path, .data = tr_bytes });
+
+    const response = try fx.call("POST", "/sessions/create", "{\"session_id\":\"" ++ wanted ++ "\"}");
+    defer a.free(response);
+    try expectStatus(response, "409");
+    try std.testing.expect(std.mem.indexOf(u8, response, "a transcript is persisted") != null);
+    const shared_tr = try std.fs.path.join(a, &.{ shared_dir, "transcript.jsonl" });
+    defer a.free(shared_tr);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, shared_tr, .{}));
+    const kept = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, tr_path, a, .limited(1 << 16));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(tr_bytes, kept);
+}
+
 test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and zero disk mutations on future format_version" {
     const a = std.testing.allocator;
     var fx: Fixture = undefined;

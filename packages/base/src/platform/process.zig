@@ -3811,7 +3811,9 @@ test "spawnToFiles: 子进程 stdin 是 /dev/null,不继承父进程的 fd 0(读
 pub fn ntStatusCrashCode(os_tag: std.Target.Os.Tag, exit_code: i32) ?u32 {
     if (os_tag != .windows) return null;
     const raw: u32 = @bitCast(exit_code);
-    if (raw >= 0xC0000000) return raw;
+    const ntstatus_severity_and_reserved_n_mask: u32 = 0xD0000000;
+    const ntstatus_error_severity_with_reserved_n_clear: u32 = 0xC0000000;
+    if (raw & ntstatus_severity_and_reserved_n_mask == ntstatus_error_severity_with_reserved_n_clear) return raw;
     return null;
 }
 
@@ -3830,13 +3832,25 @@ pub fn writeWindowsCrashField(writer: *std.Io.Writer, os_tag: std.Target.Os.Tag,
 test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows" {
     try std.testing.expectEqual(@as(?u32, 0xC0000005), ntStatusCrashCode(.windows, -1073741819));
     try std.testing.expectEqual(@as(?u32, 0xC0000000), ntStatusCrashCode(.windows, -1073741824));
-    try std.testing.expectEqual(@as(?u32, 0xFFFFFFFF), ntStatusCrashCode(.windows, -1));
+    try std.testing.expectEqual(@as(?u32, 0xC0000409), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xC0000409))));
+    try std.testing.expectEqual(@as(?u32, 0xC000013A), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xC000013A))));
+    try std.testing.expectEqual(@as(?u32, 0xE06D7363), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xE06D7363))));
+    try std.testing.expectEqual(@as(?u32, 0xE0434352), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xE0434352))));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -2));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, -196608));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, @bitCast(@as(u32, 0xD0000005))));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 255));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 256));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 259));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 0));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 1));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, 127));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.windows, std.math.maxInt(i32)));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.linux, -1073741819));
     try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.macos, -1073741819));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.linux, -1));
+    try std.testing.expectEqual(@as(?u32, null), ntStatusCrashCode(.macos, -196608));
     try std.testing.expectEqual(@as(usize, 94), WINDOWS_CRASH_FIELD_BYTES);
 
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -3852,5 +3866,9 @@ test "ntStatusCrashCode recognizes Windows NTSTATUS crash codes only on Windows"
     try writeWindowsCrashField(&aw.writer, .macos, -1073741819);
     try std.testing.expectEqual(@as(usize, 0), aw.written().len);
     try writeWindowsCrashField(&aw.writer, .windows, 1);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    try writeWindowsCrashField(&aw.writer, .windows, -1);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+    try writeWindowsCrashField(&aw.writer, .windows, -196608);
     try std.testing.expectEqual(@as(usize, 0), aw.written().len);
 }

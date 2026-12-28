@@ -219,7 +219,7 @@ pub struct Picker {
 }
 
 pub fn list_rows(term_rows: usize) -> usize {
-    super::help::list_rows(term_rows, 10)
+    super::help::list_rows(term_rows, 11)
 }
 
 impl Picker {

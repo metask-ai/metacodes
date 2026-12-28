@@ -556,8 +556,8 @@ scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
 in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
 prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
-`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
-`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+`CODEX_HOME`, `METACODES_HOME`, `METACODES_SESSIONS_DIR` and `METASK_HOME`
+unset, so a developer's `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
 gate observes (#1229). The Cargo steps get the developer's toolchain as an
 explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
 `.cargo` and `.rustup` under the real `HOME`, or under the account's home
@@ -4793,7 +4793,7 @@ is the holder's side:
 |---|---|---|
 | `poll` | `host_wakeups`: how many loops the Host itself runs for the session | `{"request":null}` or `{"request":{"request_id","requester_product","requested_at_ms"}}` |
 | `decline` | `request_id`, `reason`: `host_queue` or `host_busy` | `{}` |
-| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` |
+| `prepare_yield` | `request_id`, or null when the Host lets go by itself | `{"ready":true,"wakeups","content_id"}`, or `{"ready":false,"reason"}` with `run`, `compact`, `awaiting_user`, `background_job`, `share_copy_unsaved`, `retry_later` or `request_cancelled` (optional `"turn_unsaved":true` when `reason` is `background_job` and a retry of the pending transcript save still fails) |
 | `abort_yield` | `reason` | `{}` |
 | `confirm_synced` | `content_id` | see "The sync gate" |
 
@@ -5501,10 +5501,13 @@ effect. It is `BUSY` while a background sub-agent runs. `problems` reports what 
 the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
-A `PreToolUse` hook that gives no complete verdict (it times out, the call's
-hooks run out of their shared time, its shell or program cannot start,
-PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
-passes 1 MiB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+A `PreToolUse` hook that gives no complete verdict (it times out, ends by a
+POSIX signal or a Windows error status such as `0xC0000005` (an NTSTATUS value
+of error severity; ordinary negative exit codes such as `-1` do not count),
+the call's hooks run out of their shared time, its shell or program cannot
+start, PowerShell cannot parse it, its `shell` or `args` value is invalid,
+its output passes 1 MiB, or the Run is stopped while it runs) blocks the call,
+unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 
