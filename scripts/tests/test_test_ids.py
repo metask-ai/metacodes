@@ -385,6 +385,9 @@ class MigrationBaselineTest(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
             (directory / (source + '--1.tsv')).write_text(f'root\t{location}\npass\t{name}\n')
             (directory / 'revision.json').write_text(json.dumps([self.base, self.pin['tree'], leg]))
+        core_dir = raw / 'migration-raw-core'
+        core_dir.mkdir(parents=True, exist_ok=True)
+        (core_dir / 'revision.json').write_text(json.dumps([self.base, self.pin['tree'], 'core']))
         self.head = self.root / 'head' / baseline.TSV
         self.head.parent.mkdir()
         self.head.write_text(test_ids.format_ids(test_ids.collect(raw)[0]))
@@ -495,6 +498,51 @@ class MigrationBaselineTest(unittest.TestCase):
             gate = next(step for step in steps if step.get('name') == 'Layer baseline only shrinks')
             self.assertTrue(gate['if'].startswith(('true' if leg == 'checks' else 'false') + ' &&'))
             self.assertIn('zig build layer:check', gate['run'])
+            core = next(step for step in steps if step.get('name') == 'ReleaseSafe core gate')
+            self.assertTrue(core['if'].startswith(('true' if leg == 'core' else 'false') + ' &&'))
+
+    def test_replay_handles_pre_split_base_without_core_leg(self):
+        workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        include = workflow['jobs']['gates-linux']['strategy']['matrix']['include']
+        workflow['jobs']['gates-linux']['strategy']['matrix']['include'] = [row for row in include if row['leg'] != 'core']
+        steps = replay_steps(workflow, 'core')
+        self.assertEqual(len(steps), 1)
+        self.assertIn('mkdir -p "$RUNNER_TEMP/test-ids"', steps[0]['run'])
+
+    def test_attest_requires_all_four_linux_legs_on_head(self):
+        with mock.patch.dict(os.environ, GITHUB_EVENT_NAME='pull_request'):
+            raw = self.root / 'attest-raw'
+            for leg, source, location, name in [('units', 'zig-suite-0of1', 'src', 'suite.test.one'),
+                                                ('product', 'py-eval', 'tests', 'eval.A.test_one'),
+                                                ('checks', 'py-scripts-tests', 'tests', 'scripts.B.test_two'),
+                                                ('checks', 'zig-layer', 'src', 'suite.test.one')]:
+                directory = raw / ('test-ids-raw-' + leg)
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / (source + '--1.tsv')).write_text(f'root\t{location}\npass\t{name}\n')
+            meta_dir = self.root / 'attest-meta'
+            meta_dir.mkdir()
+            (meta_dir / baseline.TSV).write_text(test_ids.format_ids(test_ids.collect(raw)[0]))
+            (meta_dir / baseline.META).write_text(json.dumps(dict(commit=self.pin['merge'], tree=self.pin['head_tree'])))
+            attest_args = SimpleNamespace(raw=raw, directory=meta_dir)
+            with self.assertRaisesRegex(ValueError, 'incomplete Linux inventory'):
+                baseline.attest(attest_args)
+            Path(baseline.SOURCES).write_text(
+                'units\tzig-suite-0of1\tsrc\t1\nproduct\tpy-eval\ttests\t1\n'
+                'checks\tpy-scripts-tests\ttests\t1\npr-checks\tzig-layer\tsrc\t1\n'
+                'core\tzig-core-0of1\tsrc\t1\n'
+            )
+            self.git('add', baseline.SOURCES)
+            self.git('commit', '-qm', 'add core leg to head inventory')
+            head_sha = self.git('rev-parse', 'HEAD')
+            head_tree = self.git('rev-parse', 'HEAD^{tree}')
+            core_dir = raw / 'test-ids-raw-core'
+            core_dir.mkdir(parents=True, exist_ok=True)
+            (core_dir / 'zig-core-0of1--1.tsv').write_text('root\tsrc\npass\tcore.test.one\n')
+            (meta_dir / baseline.TSV).write_text(test_ids.format_ids(test_ids.collect(raw)[0]))
+            (meta_dir / baseline.META).write_text(json.dumps(dict(commit=head_sha, tree=head_tree)))
+            baseline.attest(attest_args)
+            attested = json.loads((meta_dir / baseline.META).read_text())
+            self.assertEqual(attested['verified_full_run'], 123)
 
 
 class ScriptSuiteInventoryTest(unittest.TestCase):
@@ -515,6 +563,8 @@ jobs:
             product: true
           - leg: checks
             checks: true
+          - leg: core
+            core: true
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       SUITES: ${{ needs.scope.outputs.suites }}

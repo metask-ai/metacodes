@@ -607,7 +607,7 @@ over its platform's share:
 
 | Job | Runners | What each one runs |
 |---|---|---|
-| `gates-linux` | `units`, `product`, `release`, `checks` | One flag each, below |
+| `gates-linux` | `units`, `product`, `release`, `checks`, `core` | One flag each, below |
 | `gates-macos` | `units-checks`, `product`, `release` | `units` and `checks` on one; one flag each on the others |
 | `gates-macos-vm` | `all`, on a pool VM (§6) | Every flag of the `gates-macos` legs in one job |
 | `windows-gates` | `units`, `integration`, `product`, `release` | One flag each |
@@ -633,7 +633,8 @@ The gate flags (Windows has no `checks` leg; its version state gate runs on
 | `integration` | Windows only: `zig build test:integration`, whose integration suite waits five minutes for the ReleaseSmall app there |
 | `product` | `zig build test:product` (the smokes, and the evaluation suite as three shards), with the pinned WorkBuddy-Bench checkout (POSIX); the native platform modules on Windows |
 | `release` | The bundle verification, the install prefix, kernel provenance and staging, the release layout, `install.sh` (`install.ps1` on Windows) and the reproducible archive; on POSIX also the footprint red lines (`scripts/perf_baseline.sh`, report-only: written to the job summary, never fails the leg); on macOS also its native ARM64 executable built for the release target and held to it (`scripts/check_binary_baseline.py`); on Windows also the version state gate and the Windows script suites |
-| `checks` | The linters (`scripts/lint.py`, Linux), the version state gate, `zig build test:lib -Doptimize=ReleaseSafe`, the contract snapshots (`zig build test:contract`, Linux; `tests/README.md`), the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
+| `checks` | The linters (`scripts/lint.py`, Linux), the version state gate, the contract snapshots (`zig build test:contract`, Linux; `tests/README.md`), the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
+| `core` | Linux only: `zig build test:lib -Doptimize=ReleaseSafe`, split off `checks` so full-scope runs overlap it with contract snapshots and linters |
 
 Before any of these, every leg on every platform runs `zig build
 gate:static`: `zig fmt --check`, the scans of `http-status:gate`,
@@ -672,7 +673,7 @@ The rules that keep the split from dropping coverage:
   Full PR evidence requires the Core and
   terminal results. Scheduled and dispatched runs exercise all three platforms.
 - **The tests that ran are recorded by ID.** On Linux the `units`,
-  `product` and `checks` legs set `METACODES_TEST_IDS_DIR` before their
+  `product`, `checks` and `core` legs set `METACODES_TEST_IDS_DIR` before their
   suites. Every Zig test binary records the tests it runs: the sharded
   suites through `scripts/sharded_test_runner.zig`, all the others, and the
   native `zig test packages/base/src/platform/platform.zig` step, through
@@ -721,7 +722,7 @@ The rules that keep the split from dropping coverage:
   including tests executed in both units and checks. A same-tree artifact is
   reusable only if its producer covered that inventory. A scheduled or manual
   main run that skipped a PR-only shard cannot supply the baseline. On a miss,
-  three independent Linux jobs replay the parent
+  four independent Linux jobs replay the parent
   revision's own test setup and recording steps while the head gates run.
   The base checkout supplies the collector. The collector
   verifies each leg, source, root and shard against
