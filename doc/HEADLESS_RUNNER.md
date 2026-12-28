@@ -177,6 +177,10 @@ waiting for response headers (20s, then every 1m) or new body content (60s,
 then every 1m) writes plain non-spinning lines (`Still waiting for a response · <elapsed>`
 or `No new content for <elapsed>`) to stderr alongside retry lines, leaving
 stdout unchanged; with `--json` alone, stdout is still the one result object.
+When `METACODES_EVAL_METADATA_FD` enables the lockless `EvaluationBackend`,
+`EvaluationBackend` intentionally keeps `supports_async_wait_notice = false`,
+so `TeeBackend`'s AND-gate disables asynchronous `wait_notice` emission to
+preserve concurrency safety for the lockless evaluation backend.
 
 ## The contract tests
 

@@ -380,7 +380,7 @@ fn forty_column_narrow_window_preserves_esc_to_stop_and_truncated_reason_within_
 }
 
 #[test]
-fn custom_max_retries_terminal_failure_formats_short_elapsed_and_attempts() {
+fn terminal_failure_formats_custom_attempt_and_duration_values() {
     let cases = [
         (
             r#"{"model_error":{"category":"connection","message":"The model request failed: ConnectionRefused.","attempts":2,"synthetic_message":true,"elapsed_ms":45000}}"#,
