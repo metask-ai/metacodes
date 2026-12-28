@@ -8,6 +8,7 @@ import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler
+from unittest import mock
 
 from scripts.eval.tests.http_fixture import BoundedThreadingHTTPServer, DEFAULT_ACCEPT_TIMEOUT
 
@@ -76,6 +77,13 @@ class BoundedHttpFixtureTest(unittest.TestCase):
         thread.join(timeout=2.0)
         self.assertFalse(thread.is_alive())
         self.assertLess(time.monotonic() - shutdown_start, 2.0)
+
+    def test_server_bind_skips_reverse_dns_lookup(self):
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS lookup")):
+            http = BoundedThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+            self.addCleanup(http.server_close)
+            self.assertEqual(http.server_name, "127.0.0.1")
+            self.assertEqual(http.server_port, http.server_address[1])
 
 
 if __name__ == "__main__":

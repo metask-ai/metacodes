@@ -7,6 +7,7 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
+import socketserver
 import subprocess
 import threading
 import time
@@ -207,11 +208,19 @@ def run_probe(
     return result.stdout
 
 
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--probe", required=True)
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     server.mode = "normal"  # type: ignore[attr-defined]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -319,7 +328,7 @@ def main() -> int:
         assert "ambiguous_write=observed" in ambiguous
         match = re.search(r"^request_id=([A-Za-z0-9_.:-]{1,128})$", ambiguous, re.MULTILINE)
         assert match is not None and match.group(1).startswith("metacodes-")
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         server.mode = "service-unavailable"  # type: ignore[attr-defined]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

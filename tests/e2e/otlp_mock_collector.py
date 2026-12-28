@@ -11,9 +11,18 @@ from __future__ import annotations
 
 import http.server
 import json
+import socketserver
 import sys
 import threading
 from pathlib import Path
+
+
+class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 LOCK = threading.Lock()
 
@@ -49,7 +58,7 @@ def main() -> int:
         raise SystemExit("usage: otlp_mock_collector.py <url-file> <out-file>")
     url_file, out = Path(sys.argv[1]), Path(sys.argv[2])
     Handler.out = out
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     pending = url_file.with_name(url_file.name + ".tmp")
     pending.write_text(f"http://127.0.0.1:{server.server_port}\n", encoding="utf-8")
     pending.replace(url_file)  # readers never see a partial line

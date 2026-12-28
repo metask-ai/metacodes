@@ -1365,8 +1365,16 @@ class SystemOneJudgeProxy:
                 except (BrokenPipeError, ConnectionResetError):
                     return
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self._server.daemon_threads = True
+        class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+
+            def server_bind(self) -> None:
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        self._server = _LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, name="memory-system-one-proxy", daemon=True)
         self._thread.start()
