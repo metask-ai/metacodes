@@ -1719,6 +1719,58 @@ class WorkflowTest(unittest.TestCase):
                     self.assertIn("env.%s != 'false'" % var, condition)
                     self.assertIn("env.FAST_PATH != 'true'", condition)
 
+    def test_git_bash_keepalive_surrounds_only_windows_unit_and_integration_suites(self) -> None:
+        start_name = "Keep Git Bash initialized for Windows tests"
+        stop_name = "Stop Git Bash keepalive after Windows tests"
+        for job, spec in self.jobs.items():
+            steps = spec.get("steps", [])
+            labels = [step_label(step) for step in steps]
+            if job not in ("windows-gates", "windows-gates-vm"):
+                self.assertNotIn(start_name, labels, job)
+                self.assertNotIn(stop_name, labels, job)
+                continue
+            self.assertEqual(labels.count(start_name), 1)
+            self.assertEqual(labels.count(stop_name), 1)
+            start = steps[labels.index(start_name)]
+            stop = steps[labels.index(stop_name)]
+            self.assertEqual(start["shell"], "pwsh")
+            self.assertTrue(start["continue-on-error"])
+            self.assertIn("::warning::", start["run"])
+            self.assertIn("AddSeconds(30)", start["run"])
+            self.assertIn("usr\\bin\\bash.exe", start["run"])
+            self.assertIn("printf ready; /usr/bin/sleep 86400; :", start["run"])
+            self.assertIn("-RedirectStandardOutput $ready -RedirectStandardError $stderr", start["run"])
+            self.assertIn("MSYS_KEEPALIVE_STDERR=$stderr", start["run"])
+            self.assertLess(start["run"].index("did not become ready within 30 seconds"),
+                            start["run"].index("Start-Sleep -Seconds 1"))
+            self.assertLess(start["run"].index("Start-Sleep -Seconds 1"),
+                            start["run"].index("Git Bash exited after reporting ready"))
+            self.assertTrue(start["run"].rstrip().endswith("exit 0"))
+            self.assertEqual(stop["shell"], "pwsh")
+            self.assertTrue(stop["continue-on-error"])
+            self.assertTrue(stop["if"].startswith("always() && "))
+            self.assertIn("still running after tests", stop["run"])
+            self.assertIn("::warning::Git Bash keepalive exited before tests finished", stop["run"])
+            self.assertLess(stop["run"].index("still running after tests"), stop["run"].index("taskkill.exe"))
+            self.assertIn("MSYS_KEEPALIVE_STDERR", stop["run"])
+            self.assertTrue(stop["run"].rstrip().endswith("exit 0"))
+            self.assertLess(labels.index(start_name), labels.index("Offline test suite (units)"))
+            self.assertLess(labels.index(start_name), labels.index("Offline test suite (integration)"))
+            self.assertLess(labels.index("Test runner events"), labels.index(stop_name))
+            self.assertGreater(labels.index(stop_name), labels.index("Offline test suite (integration)"))
+            self.assertLess(labels.index(stop_name), labels.index("Line endings after the suite"))
+            self.assertIn("failure() && matrix.units", steps[labels.index("Test runner events")]["if"])
+            for leg in spec["strategy"]["matrix"]["include"]:
+                selected = gate_step_selected(start, leg, "Windows", FAST_PATH="false", SUITES="true",
+                                              UNITS="true", INTEGRATION="true")
+                self.assertEqual(selected, leg.get("units", False) or leg.get("integration", False), (job, leg["leg"]))
+                self.assertEqual(gate_step_selected(stop, leg, "Windows"),
+                                 leg.get("units", False) or leg.get("integration", False))
+                self.assertFalse(gate_step_selected(start, leg, "Windows", FAST_PATH="true", SUITES="true",
+                                                    UNITS="true", INTEGRATION="true"))
+                self.assertFalse(gate_step_selected(start, leg, "Windows", FAST_PATH="false", SUITES="false",
+                                                    UNITS="true", INTEGRATION="true"))
+
     def test_each_required_check_is_a_result_job_over_its_legs(self) -> None:
         by_name = {}
         for job_id, spec in self.jobs.items():

@@ -1824,6 +1824,58 @@ jobs:
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
         shell: cmd
         run: python -m unittest scripts.tests.test_verify_kernel_provenance -v
+      - name: Keep Git Bash initialized for Windows tests
+        if: runner.os == 'Windows' && (matrix.units || matrix.integration) && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && (matrix.units || env.INTEGRATION != 'false')
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $process = $null
+          $base = Join-Path $env:RUNNER_TEMP "msys-keepalive-$([Guid]::NewGuid().ToString('N'))"
+          $ready = "$base.ready"
+          $stderr = "$base.stderr"
+          try {
+            $candidates = @()
+            if ($env:METACODES_GIT_BASH_PATH -and [IO.Path]::IsPathFullyQualified($env:METACODES_GIT_BASH_PATH)) {
+              $candidates += $env:METACODES_GIT_BASH_PATH
+            }
+            $candidates += 'C:\Program Files\Git\bin\bash.exe'
+            $candidates += 'C:\Program Files (x86)\Git\bin\bash.exe'
+            $git = Get-Command git.exe -ErrorAction SilentlyContinue
+            if ($git) {
+              $gitRoot = Split-Path (Split-Path $git.Source -Parent) -Parent
+              $candidates += Join-Path $gitRoot 'bin\bash.exe'
+            }
+            $selected = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if (-not $selected) { throw 'Git Bash was not found' }
+            $bash = $selected
+            if ($selected -match '[\\/]bin[\\/]bash\.exe$' -and $selected -notmatch '[\\/]usr[\\/]bin[\\/]bash\.exe$') {
+              $root = Split-Path (Split-Path $selected -Parent) -Parent
+              $bash = Join-Path $root 'usr\bin\bash.exe'
+            }
+            if (-not (Test-Path -LiteralPath $bash -PathType Leaf)) { throw 'Git Bash runtime was not found' }
+            $process = Start-Process -FilePath $bash -ArgumentList '-c', '"printf ready; /usr/bin/sleep 86400; :"' -RedirectStandardOutput $ready -RedirectStandardError $stderr -PassThru -WindowStyle Hidden
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $process.Refresh()
+              if ($process.HasExited) { throw 'Git Bash exited before it was ready' }
+              if ((Test-Path -LiteralPath $ready) -and (Get-Content -LiteralPath $ready -Raw -ErrorAction SilentlyContinue) -eq 'ready') { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if ([DateTime]::UtcNow -ge $deadline) { throw 'Git Bash did not become ready within 30 seconds' }
+            Start-Sleep -Seconds 1
+            $process.Refresh()
+            if ($process.HasExited) { throw 'Git Bash exited after reporting ready' }
+            "MSYS_KEEPALIVE_PID=$($process.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "MSYS_KEEPALIVE_READY=$ready" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "MSYS_KEEPALIVE_STDERR=$stderr" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Output "Git Bash keepalive ready: pid $($process.Id)"
+          } catch {
+            Write-Output "::warning::Git Bash keepalive could not start: $($_.Exception.Message)"
+            if ($process) { taskkill.exe /T /F /PID $process.Id *> $null }
+            Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $stderr -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
       # The repository-wide suite on the native Windows host (#53), as its
       # three parts, one per leg: the integration suite waits five minutes for
       # the ReleaseSmall app here, so it gets a runner of its own. Each part
@@ -1859,6 +1911,34 @@ jobs:
         if: matrix.integration && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.INTEGRATION != 'false'
         shell: cmd
         run: zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+      - name: Stop Git Bash keepalive after Windows tests
+        if: always() && runner.os == 'Windows' && (matrix.units || matrix.integration) && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (-not $env:MSYS_KEEPALIVE_PID) {
+            Write-Output 'Git Bash keepalive was not started'
+            exit 0
+          }
+          try {
+            $process = Get-Process -Id ([int]$env:MSYS_KEEPALIVE_PID) -ErrorAction SilentlyContinue
+            if ($process) {
+              Write-Output "Git Bash keepalive still running after tests: pid $($process.Id)"
+              taskkill.exe /T /F /PID $process.Id | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'process tree did not stop' }
+            } else {
+              Write-Output "::warning::Git Bash keepalive exited before tests finished: pid $env:MSYS_KEEPALIVE_PID"
+            }
+          } catch {
+            Write-Output "::warning::Git Bash keepalive could not stop: $($_.Exception.Message)"
+          }
+          if ($env:MSYS_KEEPALIVE_READY) {
+            Remove-Item -LiteralPath $env:MSYS_KEEPALIVE_READY -Force -ErrorAction SilentlyContinue
+          }
+          if ($env:MSYS_KEEPALIVE_STDERR) {
+            Remove-Item -LiteralPath $env:MSYS_KEEPALIVE_STDERR -Force -ErrorAction SilentlyContinue
+          }
+          exit 0
       - name: Offline test suite (product)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
         shell: cmd
