@@ -214,10 +214,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macOS
-            runner: macos-latest
-            rust_target: aarch64-apple-darwin
-            cli_target: aarch64-macos.13.0
           - os: Windows
             runner: ubuntu-latest
             rust_target: x86_64-pc-windows-gnu
@@ -226,12 +222,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: matrix.os == 'Windows'
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: matrix.os == 'Windows'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
@@ -770,34 +764,30 @@ jobs:
           tui="$RELEASE_WORK_DIR/tui"
           METACODES_TUI_WORK="$RELEASE_WORK_DIR/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib x86_64-unknown-linux-gnu x86_64-linux-gnu.2.31 "$tui"
           echo "TUI_OPTIONS=-Dtui-lib=$tui/libmetacodes_tui.a -Dtui-notices=$tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
-      - name: Fetch the Rust terminal interface
+      - name: Build the Rust terminal interface
         if: runner.os == 'macOS' && matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
-        timeout-minutes: 30
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TUI_JOB: Release interface (macOS)
-          TUI_ARTIFACT: release-tui-macOS
         run: |
           set -euo pipefail
-          while :; do
-            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == env.TUI_JOB) | .conclusion // .status') || state=unreadable
-            echo "$TUI_JOB: ${state:-not started}"
-            case "$state" in
-              success) break ;;
-              "" | unreadable | queued | in_progress | waiting | pending | requested) sleep 15 ;;
-              *) echo "::error::$TUI_JOB ended with $state; the release layout needs its interface"; exit 1 ;;
-            esac
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          for dir in "${RUSTUP_BREW_BIN:-/opt/homebrew/opt/rustup/bin}" "$cargo_bin"; do
+            if [ -d "$dir" ]; then PATH="$dir:$PATH"; fi
           done
+          export PATH
+          if ! command -v rustup >/dev/null 2>&1; then
+            rustup_init="$RELEASE_WORK_DIR/rustup-init.sh"
+            curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --retry-connrefused -fsSL https://sh.rustup.rs -o "$rustup_init"
+            sh "$rustup_init" -y --profile minimal --default-toolchain none --no-modify-path
+            PATH="$cargo_bin:$PATH"
+          fi
+          if ! rustup which --toolchain "$TUI_RUST_TOOLCHAIN" cargo >/dev/null 2>&1 || ! rustup target list --toolchain "$TUI_RUST_TOOLCHAIN" --installed | grep -qx aarch64-apple-darwin; then
+            rustup toolchain install "$TUI_RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          fi
+          toolchain_bin=$(dirname "$(rustup which --toolchain "$TUI_RUST_TOOLCHAIN" cargo)")
+          export PATH="$toolchain_bin:$PATH"
+          export RUSTUP_TOOLCHAIN="$TUI_RUST_TOOLCHAIN"
           tui="$RELEASE_WORK_DIR/tui"
-          for delay in 10 30 ""; do
-            rm -rf "$tui"
-            if gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$TUI_ARTIFACT" -D "$tui"; then break; fi
-            if [ -z "$delay" ]; then echo "::error::could not download $TUI_ARTIFACT"; exit 1; fi
-            sleep "$delay"
-          done
-          test -s "$tui/libmetacodes_tui.a"
-          test -s "$tui/metacodes-tui-NOTICES.md"
+          METACODES_TUI_WORK="$RELEASE_WORK_DIR/tui-work" apps/cli/tui-rs/scripts/release-build.sh --staticlib aarch64-apple-darwin aarch64-macos.13.0 "$tui"
           echo "TUI_OPTIONS=-Dtui-lib=$tui/libmetacodes_tui.a -Dtui-notices=$tui/metacodes-tui-NOTICES.md" >> "$GITHUB_ENV"
       - name: Release layout prefix
         if: matrix.release && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.RELEASE != 'false'
