@@ -19,7 +19,7 @@ def replay_steps(workflow, leg):
         if (condition.startswith(('matrix.release &&', "env.POOL_JOB == 'true'", "env.WARM_CACHE == 'true'"))
                 or step.get('name') in {'Version state gate and release rehearsal', 'Changelog entries are unreleased'}):
             continue
-        serialized = json.dumps(step).replace('${{ matrix.leg }}', leg)
+        serialized = json.dumps(step).replace('${{ matrix.leg }}', leg).replace('matrix.leg', f"'{leg}'")
         for flag in ('units', 'product', 'checks', 'release'):
             serialized = serialized.replace('matrix.' + flag, 'true' if matrix.get(flag) else 'false')
         step = json.loads(serialized)

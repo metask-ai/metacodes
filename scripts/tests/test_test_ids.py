@@ -492,9 +492,12 @@ class MigrationBaselineTest(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         for leg in baseline.LEGS:
             steps = replay_steps(workflow, leg)
+            self.assertNotIn('matrix.', json.dumps(steps))
             gate = next(step for step in steps if step.get('name') == 'Layer baseline only shrinks')
             self.assertTrue(gate['if'].startswith(('true' if leg == 'checks' else 'false') + ' &&'))
             self.assertIn('zig build layer:check', gate['run'])
+            cache = next(step for step in steps if step.get('name') == 'Restore the Zig cache main saved')
+            self.assertIn(f"|| '{leg}'", cache['with']['key'])
 
 
 class ScriptSuiteInventoryTest(unittest.TestCase):

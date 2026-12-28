@@ -635,6 +635,14 @@ The gate flags (Windows has no `checks` leg; its version state gate runs on
 | `release` | The bundle verification, the install prefix, kernel provenance and staging, the release layout, `install.sh` (`install.ps1` on Windows) and the reproducible archive; on POSIX also the footprint red lines (`scripts/perf_baseline.sh`, report-only: written to the job summary, never fails the leg); on macOS also its native ARM64 executable built for the release target and held to it (`scripts/check_binary_baseline.py`); on Windows also the version state gate and the Windows script suites |
 | `checks` | The linters (`scripts/lint.py`, Linux), the version state gate, `zig build test:lib -Doptimize=ReleaseSafe`, the contract snapshots (`zig build test:contract`, Linux; `tests/README.md`), the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
 
+When Linux needs the ReleaseSafe core suite but the scope sets
+`UNITS=false`, the `units` leg runs it in parallel with the contract
+snapshots on `checks`, and restores the `gates-checks` Zig cache line
+read-only so it reuses the ReleaseSafe artifacts `main`'s warm run saved
+there. Both legs still feed `Gates (Linux)`. Full runs and missing scope
+outputs keep the core suite on `checks`, where the test ID inventory
+expects it.
+
 Before any of these, every leg on every platform runs `zig build
 gate:static`: `zig fmt --check`, the scans of `http-status:gate`,
 `subsystem:boundary` and `layer:check`, the `scripts/tests/test_*_discipline.py`
@@ -895,9 +903,10 @@ The macOS pool job keeps its caches on its host instead (§6).
 
 `scripts/tests/test_ci_scope.py` (`CacheTest`) pins the wiring: nothing but
 the warm run saves; every Zig job that owns a line restores its own save key
-without the run ID and saves last, while a read-only consumer (`tui-kernel`)
-restores an existing line (`sdk`) and saves nothing; `WARM_CACHE` is true only
-for `main`'s scheduled or dispatched run.
+without the run ID (with Linux `units` reading `gates-checks` when
+`UNITS=false` and `PACKAGE_TESTS=""`) and saves last, while a read-only
+consumer (`tui-kernel`) restores an existing line (`sdk`) and saves nothing;
+`WARM_CACHE` is true only for `main`'s scheduled or dispatched run.
 
 ## 6. The macOS and Windows gates: a self-hosted runner first, hosted legs as the fallback
 

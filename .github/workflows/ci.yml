@@ -367,14 +367,16 @@ jobs:
       # for this leg. A pull request can read its base branch's caches, never
       # another pull request's, and saves none of its own. The key is the
       # prefix of what main saves (its run ID follows), so the newest wins.
-      # Each leg builds a different share of the graph and keeps its own line.
+      # Each leg builds a different share of the graph and keeps its own line,
+      # except Linux `units` when `UNITS=false` and `PACKAGE_TESTS=''`: it runs
+      # the ReleaseSafe core gate and reads the `checks` line where main warmed it.
       - name: Restore the Zig cache main saved
         if: env.WARM_CACHE != 'true' && env.POOL_JOB != 'true' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || (runner.os == 'Linux' && matrix.checks && env.RELEASE_DOCS != 'false'))
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-gates-${{ matrix.leg }}-run-
-          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-gates-${{ matrix.leg }}-run-
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-gates-${{ (runner.os == 'Linux' && matrix.units && env.UNITS == 'false' && env.PACKAGE_TESTS == '') && 'checks' || matrix.leg }}-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-gates-${{ (runner.os == 'Linux' && matrix.units && env.UNITS == 'false' && env.PACKAGE_TESTS == '') && 'checks' || matrix.leg }}-run-
       # The source-level guards (fmt, the boundary gates, the discipline
       # scans, git diff --check) take seconds, and the build runner has no
       # fail-fast: inside a suite step a failed guard is reported only when
@@ -667,7 +669,7 @@ jobs:
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL == 'false'
         run: zig build test:product-runtime -j"$ZIG_BUILD_JOBS" --test-timeout 5m -Dlean-kernels=on --summary all
       - name: ReleaseSafe core gate
-        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
+        if: ((matrix.checks && env.UNITS != 'false') || (matrix.units && env.UNITS == 'false')) && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PACKAGE_TESTS == ''
         run: zig build test:lib -Doptimize=ReleaseSafe
       - name: Contract snapshots
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'

@@ -1942,6 +1942,18 @@ class WorkflowTest(unittest.TestCase):
                 self.assertTrue(steps["Native platform modules"]["if"].endswith("&& env.PACKAGE_TESTS == ''"))
         core = next(step for step in self.jobs["gates-linux"]["steps"] if step.get("name") == "ReleaseSafe core gate")
         self.assertTrue(core["if"].endswith("&& env.PACKAGE_TESTS == ''"))
+        job = self.jobs["gates-linux"]
+        legs = job["strategy"]["matrix"]["include"]
+        self.assertEqual(core["run"], "zig build test:lib -Doptimize=ReleaseSafe")
+        for units, suites, fast, packages in itertools.product(
+                ("true", "false", "", "unknown"), ("true", "false", ""), ("true", "false", ""), ("", "test:base")):
+            env = dict(UNITS=units, SUITES=suites, FAST_PATH=fast, PACKAGE_TESTS=packages)
+            enabled = suites != "false" and fast != "true" and not packages
+            expected = "units" if units == "false" else "checks"
+            with self.subTest(**env):
+                selected = [leg["leg"] for leg in legs if gate_step_selected(core, leg, "Linux", **env)]
+                self.assertEqual(selected, [expected] if enabled else [])
+                self.assertFalse(gate_step_selected(core, {"units": True, "checks": True}, "macOS", **env))
         integration = next(step for step in self.jobs["windows-gates"]["steps"]
                            if step.get("name") == "Offline test suite (integration)")
         self.assertTrue(integration["if"].endswith("&& env.UNITS != 'false' && env.INTEGRATION != 'false'"))
@@ -2270,8 +2282,36 @@ class CacheTest(unittest.TestCase):
                     key = save["with"]["key"]
                     self.assertTrue(key.endswith(RUN_SUFFIX), key)
                     self.assertTrue(key.startswith("zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-"), key)
-                    self.assertEqual(restore["with"]["key"], key[: -len(RUN_SUFFIX)])
-                    self.assertEqual(restore["with"]["restore-keys"], restore["with"]["key"])
+                    save_prefix = key[: -len(RUN_SUFFIX)]
+                    restore_key = restore["with"]["key"]
+                    self.assertEqual(restore["with"]["restore-keys"], restore_key)
+                    if restore_key == save_prefix:
+                        pass
+                    else:
+                        self.assertIn((name, job_id), {("ci.yml", "gates-linux"), ("ci.yml", "gates-macos"), ("ci.yml", "gates-macos-vm")})
+                        self.assertEqual(save_prefix, "zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-gates-${{ matrix.leg }}-run-")
+                        expr_match = re.fullmatch(
+                            r"zig-0\.16\.0-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-gates-\$\{\{ (.+) \}\}-run-",
+                            restore_key,
+                        )
+                        self.assertIsNotNone(expr_match, restore_key)
+                        os_name = "Linux" if job_id == "gates-linux" else "macOS"
+                        for row in job["strategy"]["matrix"]["include"]:
+                            for units, packages in itertools.product(("true", "false", "", "unknown"), ("", "test:base")):
+                                values = {"runner.os": os_name, "env.UNITS": units, "env.PACKAGE_TESTS": packages,
+                                          **{f"matrix.{k}": v for k, v in row.items()}}
+                                chosen_leg = re.sub(
+                                    r"\b(?:env|matrix|runner)\.\w+",
+                                    lambda m: repr(values.get(m.group(), False)),
+                                    expr_match.group(1),
+                                )
+                                chosen_leg = eval(
+                                    chosen_leg.replace("&&", " and ").replace("||", " or "),
+                                    {"__builtins__": {}},
+                                    {},
+                                )
+                                expected_leg = "checks" if (os_name == "Linux" and row.get("units") and units == "false" and not packages) else row["leg"]
+                                self.assertEqual(chosen_leg, expected_leg, (job_id, row["leg"], units, packages))
                     # Both run wherever Zig is set up: the restore first, the save last.
                     # A job sharing the pool job's steps reads neither on the pool host.
                     pool = "env.POOL_JOB != 'true' && " if any(
