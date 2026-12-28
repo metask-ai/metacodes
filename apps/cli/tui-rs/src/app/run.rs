@@ -268,7 +268,7 @@ where
     titles.update(&mut terminal, &state)?;
     draw(&mut terminal, &state, false, &mut marks, &kernel)?;
     let mut last_frame = Instant::now();
-    let mut saved_history_gen = state.history_gen;
+    let mut history_sync = HistorySync::new(state.history_gen, &state.history);
 
     crate::term::defer_panic_message(true);
     let mut tick_at: Option<Instant> = None;
@@ -320,13 +320,13 @@ where
             };
             match pump_round(&mut pump, &mut queued, due) {
                 Round::Closed => {
-                    persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+                    persist_history(history_path.as_deref(), &state, &mut history_sync);
                     break;
                 }
                 Round::Ticked => tick_at = None,
                 Round::Open => {}
             }
-            persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+            persist_history(history_path.as_deref(), &state, &mut history_sync);
             if crate::term::take_continued() {
                 if guard.reconcile()? {
                     titles.write(&mut terminal, title::SAVE)?;
@@ -352,7 +352,7 @@ where
                 finish_terminal_job(&mut state, &job, event, &mut kernel, &mut pending);
                 follow_size(&mut state, &mut kernel, &mut pending);
             }
-            persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+            persist_history(history_path.as_deref(), &state, &mut history_sync);
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
                 titles.update(&mut terminal, &state)?;
@@ -366,7 +366,7 @@ where
             if !pending.quit && !pending.after_frame.is_empty() {
                 let fx = std::mem::take(&mut pending.after_frame);
                 apply_all(&mut state, fx, &mut kernel, &mut pending);
-                persist_history(history_path.as_deref(), &state, &mut saved_history_gen);
+                persist_history(history_path.as_deref(), &state, &mut history_sync);
             }
         }
         Ok(())
@@ -399,9 +399,7 @@ where
             }
             patience.ran_out(&rx, &clock, wait, cfg!(windows))
         });
-    if let Some(path) = &history_path {
-        let _ = crate::composer::history::save(path, &state.history);
-    }
+    persist_history(history_path.as_deref(), &state, &mut history_sync);
     let width = state.width;
     let hung_up = crate::term::ended_by() == Some(HANGUP);
     let restored = titles.write(&mut terminal, title::RESTORE);
@@ -487,17 +485,50 @@ impl Patience {
     }
 }
 
-fn persist_history(path: Option<&std::path::Path>, state: &UiState, saved_gen: &mut u64) {
-    if state.history_gen == *saved_gen {
+struct HistorySync {
+    saved_gen: u64,
+    synced: Vec<String>,
+    disabled: bool,
+}
+
+impl HistorySync {
+    fn new(saved_gen: u64, synced: &[String]) -> Self {
+        Self {
+            saved_gen,
+            synced: synced.to_vec(),
+            disabled: false,
+        }
+    }
+}
+
+fn persist_history(path: Option<&std::path::Path>, state: &UiState, sync: &mut HistorySync) {
+    if sync.disabled || state.history_gen == sync.saved_gen {
         return;
     }
     match path {
         Some(path) => {
-            if crate::composer::history::save(path, &state.history).is_ok() {
-                *saved_gen = state.history_gen;
+            let added = crate::composer::history::added_since(&sync.synced, &state.history);
+            if added.is_empty() {
+                sync.saved_gen = state.history_gen;
+                sync.synced = state.history.clone();
+                return;
+            }
+            match crate::composer::history::merge_and_save(path, added) {
+                Ok(()) => {
+                    sync.saved_gen = state.history_gen;
+                    sync.synced = state.history.clone();
+                }
+                Err(err) => {
+                    if crate::composer::history::should_stop_retrying(&err) {
+                        sync.disabled = true;
+                    }
+                }
             }
         }
-        None => *saved_gen = state.history_gen,
+        None => {
+            sync.saved_gen = state.history_gen;
+            sync.synced = state.history.clone();
+        }
     }
 }
 
