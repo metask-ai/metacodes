@@ -1010,20 +1010,18 @@ fn saveOriginalBackup(ctx: *const ToolContext, arena: std.mem.Allocator, origina
     } else |_| {}
     const temp_dir = @import("platform").paths.tempDir();
     const base = std.fs.path.basename(original.path);
-    const fallback = try std.fmt.allocPrint(arena, "{s}{c}metacodes-rollback-{s}-{x}", .{ temp_dir, std.fs.path.sep, base, random[0..] });
+    const file_name = try std.fmt.allocPrint(arena, "metacodes-rollback-{s}-{x}", .{ base, random[0..] });
+    const fallback = try std.fs.path.join(arena, &.{ temp_dir, file_name });
     try writeNewBackupFile(ctx, fallback, bytes);
     return fallback;
 }
 
 fn writeNewBackupFile(ctx: *const ToolContext, path: []const u8, bytes: []const u8) !void {
-    const abs_z = try absolutePathZ(ctx, ctx.allocator, path);
-    defer ctx.allocator.free(abs_z);
-    const fd = pfs.open(abs_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @as(c_uint, 0o600));
-    if (fd < 0) return error.BackupFailed;
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @as(c_uint, 0o600), false) catch return error.BackupFailed;
     var keep = false;
     defer {
         pfs.close(fd);
-        if (!keep) pfs.unlinkPath(abs_z.ptr) catch {};
+        if (!keep) filesystem.deleteBound(ctx, path) catch {};
     }
     if (!pfs.writeAll(fd, bytes)) return error.BackupFailed;
     pfs.fsync(fd);
@@ -1208,7 +1206,10 @@ fn restoreRename(ctx: *const ToolContext, arena: std.mem.Allocator, target: Orig
     const want_name = source.on_disk_name orelse std.fs.path.basename(source.path);
     const now_name = actualBasename(ctx, arena, target.path) orelse return error.WriteError;
     if (!std.mem.eql(u8, want_name, now_name)) {
-        filesystem.renameBound(ctx, target.path, source.path) catch return error.WriteError;
+        const source_base_len = std.fs.path.basename(source.path).len;
+        const prefix = source.path[0 .. source.path.len - source_base_len];
+        const want_path = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, want_name });
+        filesystem.renameBound(ctx, target.path, want_path) catch return error.WriteError;
     }
     if (!matchesRenameOriginal(ctx, arena, source)) return error.WriteError;
     if (ctx.read_state) |rs| {
@@ -1254,8 +1255,11 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
         const parked = original.recovery_temp orelse return error.WriteError;
         try filesystem.renameFreshBound(ctx, original.path, parked);
         const current = observeLanded(ctx, parked) orelse {
+            const parked_z = absolutePathZ(ctx, ctx.allocator, parked) catch null;
+            defer if (parked_z) |z| ctx.allocator.free(z);
+            const replaced = if (parked_z) |z| pfs.pathKindNoFollow(z.ptr) == .other else false;
             filesystem.renameFreshBound(ctx, parked, original.path) catch {};
-            return error.WriteError;
+            return if (replaced) error.ExternallyModified else error.WriteError;
         };
         if (!landed.matches(current)) {
             filesystem.renameFreshBound(ctx, parked, original.path) catch {};
@@ -2488,6 +2492,35 @@ test "landing failure restores the original letter case and bytes of a case-only
     try testing.expectEqualStrings("later.txt readme.md", names);
     try expectFileHolds(tmp.dir, "readme.md", "title\nbody\n");
     try expectFileHolds(tmp.dir, "later.txt", "later\n");
+}
+
+test "landing failure restores the exact on-disk letter case when the patch spelled a case-only rename source differently" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Readme.md", .data = "title\nbody\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("Readme.md later.txt", names);
+    try expectFileHolds(tmp.dir, "Readme.md", "title\nbody\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") == null);
 }
 
 test "failed recovery names every path that may remain changed" {
