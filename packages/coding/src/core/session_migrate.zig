@@ -4742,9 +4742,9 @@ const TargetCase = struct {
     const io = std.testing.io;
 
     fn mode(dir: std.Io.Dir, comptime path: []const u8, bits: c_uint) !void {
-        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const len = try dir.realPathFile(io, path, buf[0..std.fs.max_path_bytes]);
-        buf[len] = 0;
+        var buf: [std.fs.max_path_bytes + path.len + 2]u8 = undefined;
+        const len = try dir.realPath(io, buf[0..std.fs.max_path_bytes]);
+        _ = try std.fmt.bufPrintZ(buf[len..], std.fs.path.sep_str ++ path, .{});
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(@ptrCast(&buf), bits));
     }
 
