@@ -20,7 +20,13 @@ pub const FATAL: [libc::c_int; 8] = [
     libc::SIGTRAP,
 ];
 
-pub const ENDING: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+pub const ENDING: [libc::c_int; 5] = [
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+];
 pub const ENDING_LIMIT_S: libc::c_uint =
     crate::app::attach::EXIT_CEILING.as_secs() as libc::c_uint + 10;
 const LAST_RESORT_S: libc::c_uint = 1;
@@ -372,6 +378,42 @@ mod tests {
                 libc::sigismember(&blocked, libc::SIGALRM) == 1,
             )
         }
+    }
+
+    fn assert_external_signal_uses_graceful_exit(sig: libc::c_int) {
+        let status = end_of(|| unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            install_ending();
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut action);
+            if action.sa_sigaction != on_ending as extern "C" fn(libc::c_int) as usize {
+                return 1;
+            }
+            on_ending(sig);
+            if ended_by() != Some(sig) {
+                return 2;
+            }
+            wait_for_ending();
+            libc::alarm(0);
+            0
+        });
+        assert!(libc::WIFEXITED(status), "signal {sig}: {status}");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "signal {sig}");
+    }
+
+    #[test]
+    fn external_sigint_wakes_the_graceful_exit() {
+        assert_external_signal_uses_graceful_exit(libc::SIGINT);
+    }
+
+    #[test]
+    fn external_sigusr1_wakes_the_graceful_exit() {
+        assert_external_signal_uses_graceful_exit(libc::SIGUSR1);
+    }
+
+    #[test]
+    fn external_sigusr2_wakes_the_graceful_exit() {
+        assert_external_signal_uses_graceful_exit(libc::SIGUSR2);
     }
 
     #[test]
