@@ -2422,7 +2422,7 @@ test "L2 M1 suspected replay retry after pre-send connect failures keeps overloa
     }
 }
 
-test "L2 MC1b pre-send OAuth renewal abort interrupts hung token endpoint promptly for Anthropic and OpenAI clients" {
+test "L2 pre-send OAuth renewal abort interrupts hung token endpoint promptly for Anthropic and OpenAI clients" {
     const a = std.testing.allocator;
     var io_rt = @import("platform").signal.threadedIo(a, .{});
     defer io_rt.deinit();
@@ -2467,7 +2467,7 @@ test "L2 MC1b pre-send OAuth renewal abort interrupts hung token endpoint prompt
         var store_path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const store_path = try std.fmt.bufPrint(&store_path_buf, "{s}/oauth.json", .{root});
 
-        var session = try cc.provider_oauth.Session.init(a, cc.api_oauth_exchange.Slug.lit("mc1b"), store_path);
+        var session = try cc.provider_oauth.Session.init(a, cc.api_oauth_exchange.Slug.lit("oauth-test"), store_path);
         defer session.deinit();
         try session.importOutcome(.{
             .access_token = "expiring-access",
