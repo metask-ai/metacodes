@@ -1,0 +1,1 @@
+- Windows: uninstall cleanup retries writing its result when the log is temporarily in use, records when cleanup starts when possible, and logs unexpected cleanup errors.

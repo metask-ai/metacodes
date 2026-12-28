@@ -1271,8 +1271,11 @@ root, it also refuses while the old `<prefix>/state` still has files; move that
 state elsewhere or delete it first. On Windows it refuses while its current
 directory is inside the prefix, removes everything but its own executable and
 install record before it exits, and leaves those two, their folders, the prefix
-and the launcher to a cleanup process that starts when the CLI exits and writes
-`removed <prefix>` or `FAILED: ...` to `%TEMP%\metacodes-uninstall-<pid>.log`.
+and the launcher to a cleanup process that waits for the CLI to exit. The
+cleanup may write `started` to `%TEMP%\metacodes-uninstall-<pid>.log`, then
+retries logging a final `removed ...` or `FAILED: ...` line for about 10 seconds
+if the log is temporarily in use. If there is no final line, inspect the
+remaining files: cleanup may have finished but been unable to write the log.
 Exit 0 means removal completed or only that cleanup is left, 1 means refusal or
 failure (a file that could not be removed is named, and the install stays
 removable by running uninstall again), and 2 means a usage error.
