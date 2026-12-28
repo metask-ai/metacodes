@@ -190,3 +190,5 @@ binary writes and then runs fails to start now and then (#1304).
 error, the exit status); the picker shows only its `Failure`.
 
 Third-party code is listed in `THIRD_PARTY.md`.
+
+Temporary CI benchmark probe (arm-c-patched).
