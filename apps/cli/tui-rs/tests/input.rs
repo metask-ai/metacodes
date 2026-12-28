@@ -1049,11 +1049,30 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+const LANGUAGE_PROBE_ENV: &str = "METACODES_TEST_LANGUAGE_PROBE";
+
 #[test]
 fn every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot() {
     use metacodes_tui::commands::REGISTRY;
+    let language_only = std::env::var_os(LANGUAGE_PROBE_ENV).is_some();
     for cmd in metacodes_tui::composer::complete::TABLE {
         let name = cmd.name.strip_prefix('/').unwrap();
+        if language_only && name != "language" {
+            continue;
+        }
+        if !language_only && name == "language" {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot",
+                    "--nocapture",
+                ])
+                .env(LANGUAGE_PROBE_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "/language probe failed: {status}");
+            continue;
+        }
         let Some(registered) = REGISTRY.iter().find(|c| c.name == name) else {
             panic!("{} is listed but not registered", cmd.name);
         };
