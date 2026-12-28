@@ -81,7 +81,10 @@ fn history_is_written_to_the_state_root_on_exit_and_read_back_on_start() {
     s.send(b"third line");
     s.settle(Duration::from_millis(150));
     s.send(ENTER);
-    s.wait_for("echo", |s| s.lines().iter().any(|l| l == "❯ third line"));
+    s.wait_for("echo", |s| {
+        s.lines().iter().any(|l| l == "❯ third line") && s.draft_lines() == [""]
+    });
+    s.settle(Duration::from_millis(150));
     quit(&mut s);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
