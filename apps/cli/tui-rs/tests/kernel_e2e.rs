@@ -93,7 +93,13 @@ fn quit(s: &mut Session) {
         s.footer().contains("Press Ctrl-C again to exit")
     });
     s.send(CTRL_C);
-    assert_eq!(s.wait_exit(), 0);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
     assert!(
         !s.screen().alternate_screen(),
         "still on the alternate screen"
@@ -1074,6 +1080,9 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     assert!(provider.bodies().is_empty(), "{:?}", provider.bodies());
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    s.wait_for("exit hint cleared", |s| {
+        !s.footer().contains("Press Ctrl-C again to exit")
+    });
     quit(&mut s);
 
     let (mut s, _state) = slow_mcp_session(&provider);
@@ -1084,6 +1093,9 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     );
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    s.wait_for("exit hint cleared", |s| {
+        !s.footer().contains("Press Ctrl-C again to exit")
+    });
     let sent = std::time::Instant::now();
     quit(&mut s);
     assert!(
@@ -1261,6 +1273,9 @@ fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() 
         s.wait_for("typing still works", |s| s.draft_lines().concat() == "x");
         s.send(CTRL_C);
         s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+        s.wait_for("exit hint cleared", |s| {
+            !s.footer().contains("Press Ctrl-C again to exit")
+        });
     });
     assert!(provider.bodies().is_empty());
     drop(lease);
