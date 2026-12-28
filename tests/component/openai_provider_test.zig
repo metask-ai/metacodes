@@ -898,3 +898,44 @@ test "issue#4: deepseek reasoning_content 增量解除转义(.thinking 字节含
     try std.testing.expectEqualStrings("think\nline", thinking.items);
     try std.testing.expect(std.mem.indexOf(u8, thinking.items, "\\n") == null);
 }
+
+test "PostToolUse: 800 KiB additionalContext is truncated to 16 KiB before reaching the provider request" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ OPENAI_ECHO_TOOLCALL_SSE, OPENAI_FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = openai.OpenAIClient.init(a, io_rt.io(), "test-key", "gpt-4o", url);
+    defer client.deinit();
+
+    var dyn = cc.tools_dynamic.DynRegistry.init(a);
+    defer dyn.deinit();
+    try dyn.register("echo_tool", "Echo input", &.{}, echoInputExec, null, false);
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "run echo");
+
+    const post_cmds = [_]cc.permission_hooks.HookCommand{
+        .{ .command = "cat >/dev/null; printf '{\"additionalContext\":\"'; head -c 819200 /dev/zero | tr '\\000' x; printf '\"}'; exit 0" },
+    };
+    const post_entries = [_]cc.permission_hooks.HookEntry{.{ .matcher = "*", .commands = &post_cmds }};
+    const hookset = cc.permission_hooks.HookSet{ .pre_tool_use = &.{}, .post_tool_use = &post_entries, .allocator = a };
+
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.hooks = &hookset;
+    const tool_defs = try cc.tools.toToolDefinitionsFull(a, &dyn, null);
+    defer a.free(tool_defs);
+    var render = writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+
+    const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
+    try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
+
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(body.len < 48 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, body, "...[additionalContext truncated: omitted 802816 of 819200 bytes (16 KiB limit)]") != null);
+}

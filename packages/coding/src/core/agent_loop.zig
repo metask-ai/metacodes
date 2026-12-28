@@ -2906,7 +2906,35 @@ fn runCounted(
 const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
 
 fn imageAllowance(image_cap: usize, non_image_bytes: usize) usize {
-    return @min(image_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
+    const effective_cap = @min(image_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+    return effective_cap -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES;
+}
+
+fn formatDegradedImageNotice(
+    buf: []u8,
+    fallback: *const result_projection.UndeliveredImageFallback,
+    image_cap: usize,
+    request_cap: usize,
+) []const u8 {
+    if (fallback.degraded == 1) {
+        if (fallback.firstToolUseId()) |tid| {
+            return std.fmt.bufPrint(
+                buf,
+                "image limit: omitted image {d} of {d} (tool_use_id={s}, {s}, {d} bytes); exceeded remaining image budget of {d} bytes (request cap {d} bytes)",
+                .{ fallback.first_ordinal, fallback.total_undelivered, tid, fallback.firstMediaType(), fallback.first_bytes, image_cap, request_cap },
+            ) catch "image limit: omitted 1 image exceeding the request cap";
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "image limit: omitted image {d} of {d} ({s}, {d} bytes); exceeded remaining image budget of {d} bytes (request cap {d} bytes)",
+            .{ fallback.first_ordinal, fallback.total_undelivered, fallback.firstMediaType(), fallback.first_bytes, image_cap, request_cap },
+        ) catch "image limit: omitted 1 image exceeding the request cap";
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "image limit: omitted {d} of {d} new images ({d} bytes total, first omitted: image {d} {s}); exceeded remaining image budget of {d} bytes (request cap {d} bytes)",
+        .{ fallback.degraded, fallback.total_undelivered, fallback.bytes_before, fallback.first_ordinal, fallback.firstMediaType(), image_cap, request_cap },
+    ) catch "image limit: omitted images exceeding the request cap";
 }
 
 fn lastAssistantBytes(conversation: *const Conversation) usize {
@@ -3796,15 +3824,38 @@ const TurnDriver = struct {
                 .rsi = opts.rsi,
             }, history_images);
             defer freeApiMessages(&api_messages, allocator);
+            const effective_image_request_cap = @min(opts.image_request_bytes_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
+            var pre_non_image_bytes: usize = 0;
             const image_cap = image_cap: {
                 const est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
                 defer allocator.free(est.body);
+                pre_non_image_bytes = est.body.len;
                 driver.last_request_non_image_bytes = est.body.len;
                 break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
             };
             const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
             if (image_trim.reduction.changed()) {
                 log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+            }
+            var fallback = if (image_trim.remaining_over_cap > 0)
+                try result_projection.trimUndeliveredImageBytes(conversation, .{
+                    .image_cap = image_cap,
+                    .request_cap = opts.image_request_bytes_cap,
+                    .max_extra_placeholder_bytes = (effective_image_request_cap -| pre_non_image_bytes) / 2,
+                })
+            else
+                result_projection.UndeliveredImageFallback{};
+            if (fallback.degraded > 0) {
+                log.warn("agent", "image wire cap: degraded {d} undelivered image(s) compact={d} bytes={d}->{d} image_cap={d} request_cap={d}", .{
+                    fallback.degraded,
+                    fallback.compact_degraded,
+                    fallback.bytes_before,
+                    fallback.bytes_after,
+                    image_cap,
+                    opts.image_request_bytes_cap,
+                });
+            }
+            if (image_trim.reduction.changed() or fallback.degraded > 0) {
                 const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                     .harnessmm = harnessmm_enabled,
                     .rsi = opts.rsi,
@@ -3812,8 +3863,69 @@ const TurnDriver = struct {
                 freeApiMessages(&api_messages, allocator);
                 api_messages = rebuilt;
             }
-            if (image_trim.remaining_over_cap > 0) {
-                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
+            var final_est_bytes = pre_non_image_bytes;
+            if (history_images == .native and (image_trim.reduction.changed() or fallback.degraded > 0)) {
+                const post_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                defer allocator.free(post_est.body);
+                final_est_bytes = post_est.body.len;
+                driver.last_request_non_image_bytes = final_est_bytes;
+                const remaining_for_images = effective_image_request_cap -| final_est_bytes;
+                if (result_projection.activeImageBytes(conversation) > remaining_for_images) {
+                    const tightened = try result_projection.trimUndeliveredImageBytes(conversation, .{
+                        .image_cap = remaining_for_images,
+                        .request_cap = opts.image_request_bytes_cap,
+                        .max_extra_placeholder_bytes = 0,
+                        .max_descriptive_placeholders = 0,
+                    });
+                    if (tightened.degraded > 0) {
+                        const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
+                            .harnessmm = harnessmm_enabled,
+                            .rsi = opts.rsi,
+                        }, history_images);
+                        freeApiMessages(&api_messages, allocator);
+                        api_messages = rebuilt;
+                        const final_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
+                        defer allocator.free(final_est.body);
+                        final_est_bytes = final_est.body.len;
+                        driver.last_request_non_image_bytes = final_est_bytes;
+                        fallback.degraded +|= tightened.degraded;
+                        fallback.compact_degraded +|= tightened.compact_degraded;
+                        fallback.bytes_before +|= tightened.bytes_before;
+                        fallback.bytes_after +|= tightened.bytes_after;
+                        fallback.remaining_over_cap = tightened.remaining_over_cap;
+                        if (fallback.first_ordinal == 0) {
+                            fallback.first_ordinal = tightened.first_ordinal;
+                            fallback.first_bytes = tightened.first_bytes;
+                            fallback.first_media_type_buf = tightened.first_media_type_buf;
+                            fallback.first_media_type_len = tightened.first_media_type_len;
+                            fallback.first_tool_use_id_buf = tightened.first_tool_use_id_buf;
+                            fallback.first_tool_use_id_len = tightened.first_tool_use_id_len;
+                        }
+                    }
+                }
+            }
+            if (fallback.degraded > 0) {
+                var notice_buf: [512]u8 = undefined;
+                const notice = formatDegradedImageNotice(&notice_buf, &fallback, image_cap, opts.image_request_bytes_cap);
+                backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
+            }
+            if (history_images == .native and (image_trim.reduction.changed() or fallback.degraded > 0)) {
+                const total_after = final_est_bytes +| result_projection.activeImageBytes(conversation);
+                if (total_after > effective_image_request_cap) {
+                    log.err("agent", "request still exceeds cap after image clearing: est_bytes={d} cap={d}", .{ total_after, effective_image_request_cap });
+                    var cap_buf: [256]u8 = undefined;
+                    const cap_notice = std.fmt.bufPrint(
+                        &cap_buf,
+                        "request aborted: message history still exceeds request cap after clearing images ({d} bytes > {d} bytes)",
+                        .{ total_after, effective_image_request_cap },
+                    ) catch "request aborted: message history still exceeds request cap after clearing images";
+                    backend.emitEvent(sess, .{ .notification = .{ .message = cap_notice } });
+                    return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
+                }
+            }
+            const remaining_over_cap = if (image_trim.remaining_over_cap > 0) fallback.remaining_over_cap else 0;
+            if (remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ remaining_over_cap, image_cap });
             }
             const signed_route = conversation_mod.SignedReplays.Route.of(provider.endpointId(), opts.model_override orelse provider.model());
             if (conversation.signed_replays.stopped(signed_route) or suspected_replay != .none)
@@ -7238,6 +7350,15 @@ fn recoverDurableCapacity(args: RecoveryArgs) DurableRecovery {
     };
 }
 
+fn buildPreCompactStdin(allocator: std.mem.Allocator, trigger: []const u8, active_messages: usize, tokens: usize) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.writeAll("{\"hook_event_name\":\"PreCompact\",\"trigger\":");
+    try util_json.writeJsonString(&aw.writer, trigger);
+    try aw.writer.print(",\"active_messages\":{d},\"tokens\":{d}}}", .{ active_messages, tokens });
+    return try aw.toOwnedSlice();
+}
+
 /// 构造 PostCompact hook 的 stdin JSON(summary 是自由文本须 JSON 转义)。
 fn buildPostCompactStdin(allocator: std.mem.Allocator, trigger: []const u8, summary: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -7500,9 +7621,8 @@ fn runAutoCompactControlled(
     }
 
     if (forced or durable_pressure or request_tokens_before >= auto_threshold) {
-        // PreCompact hook(压缩前):喂 {trigger, active_msgs, tokens},side-effect(如存盘/记忆快照),非阻塞。
         if (hookset) |hs| if (hs.hasPreCompact()) {
-            const pre_json = std.fmt.allocPrint(allocator, "{{\"hook_event_name\":\"PreCompact\",\"trigger\":\"{s}\",\"active_messages\":{d},\"tokens\":{d}}}", .{ trigger_cause, conversation.activeMessages().len, request_tokens_before }) catch null;
+            const pre_json = buildPreCompactStdin(allocator, trigger_cause, conversation.activeMessages().len, request_tokens_before) catch null;
             if (pre_json) |pj| {
                 defer allocator.free(pj);
                 if (hooks_mod.runLifecycleHooks(hs.pre_compact, allocator, "PreCompact", pj)) |ac| allocator.free(ac);
@@ -13002,4 +13122,19 @@ test "a recovered call leaves both counts where they were, so alternating with i
             try std.testing.expect(fixture.wrote());
         }
     }
+}
+
+test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB" {
+    const four_mib: usize = 4 * 1024 * 1024;
+    const two_mib: usize = 2 * 1024 * 1024;
+    const thirty_two_mib: usize = 32 * 1024 * 1024;
+    try std.testing.expectEqual(
+        four_mib - two_mib - IMAGE_REQUEST_HEADROOM_BYTES,
+        imageAllowance(four_mib, two_mib),
+    );
+    try std.testing.expectEqual(
+        types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST - two_mib - IMAGE_REQUEST_HEADROOM_BYTES,
+        imageAllowance(thirty_two_mib, two_mib),
+    );
+    try std.testing.expectEqual(@as(usize, 0), imageAllowance(four_mib, four_mib));
 }

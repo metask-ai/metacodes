@@ -1420,6 +1420,203 @@ pub fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversa
     return out;
 }
 
+const MAX_PLACEHOLDER_MEDIA_TYPE_BYTES: usize = 48;
+const MAX_PLACEHOLDER_TOOL_USE_ID_BYTES: usize = 64;
+const MAX_DESCRIPTIVE_PLACEHOLDERS: usize = 16;
+const IMAGE_ESTIMATION_STUB_BYTES: usize = 7;
+const TOOL_IMAGE_ESTIMATION_STUB_BYTES: usize = 19;
+const COMPACT_USER_IMAGE_PLACEHOLDER = "[image]";
+const COMPACT_TOOL_IMAGE_PLACEHOLDER = "[image omitted]";
+const FALLBACK_STATIC_PLACEHOLDER = "[image omitted: exceeds request cap]";
+
+fn truncateUtf8ScalarBoundary(s: []const u8, max_bytes: usize) []const u8 {
+    var i: usize = 0;
+    while (i < s.len and i < max_bytes) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(s[i]) catch break;
+        if (seq_len > s.len - i or seq_len > max_bytes - i) break;
+        if (!std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) break;
+        i += seq_len;
+    }
+    return s[0..i];
+}
+
+fn jsonEscapedLen(s: []const u8) usize {
+    var total: usize = 0;
+    for (s) |b| switch (b) {
+        '"', '\\', '\n', '\r', '\t', 0x08, 0x0c => total += 2,
+        else => total += if (b < 0x20) 6 else 1,
+    };
+    return total;
+}
+
+pub const UndeliveredImageOptions = struct {
+    image_cap: usize,
+    request_cap: usize,
+    max_extra_placeholder_bytes: usize = std.math.maxInt(usize),
+    max_descriptive_placeholders: usize = MAX_DESCRIPTIVE_PLACEHOLDERS,
+};
+
+pub const UndeliveredImageFallback = struct {
+    total_undelivered: usize = 0,
+    degraded: usize = 0,
+    compact_degraded: usize = 0,
+    bytes_before: usize = 0,
+    bytes_after: usize = 0,
+    remaining_over_cap: usize = 0,
+    first_ordinal: usize = 0,
+    first_bytes: usize = 0,
+    first_media_type_buf: [MAX_PLACEHOLDER_MEDIA_TYPE_BYTES]u8 = undefined,
+    first_media_type_len: usize = 0,
+    first_tool_use_id_buf: [MAX_PLACEHOLDER_TOOL_USE_ID_BYTES]u8 = undefined,
+    first_tool_use_id_len: usize = 0,
+
+    pub fn firstMediaType(self: *const UndeliveredImageFallback) []const u8 {
+        return self.first_media_type_buf[0..self.first_media_type_len];
+    }
+
+    pub fn firstToolUseId(self: *const UndeliveredImageFallback) ?[]const u8 {
+        if (self.first_tool_use_id_len == 0) return null;
+        return self.first_tool_use_id_buf[0..self.first_tool_use_id_len];
+    }
+
+    fn recordFirst(self: *UndeliveredImageFallback, ordinal: usize, media_type: []const u8, tool_use_id: ?[]const u8, bytes: usize) void {
+        if (self.degraded != 0) return;
+        self.first_ordinal = ordinal;
+        self.first_bytes = bytes;
+        const safe_media = truncateUtf8ScalarBoundary(media_type, MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+        @memcpy(self.first_media_type_buf[0..safe_media.len], safe_media);
+        self.first_media_type_len = safe_media.len;
+        if (tool_use_id) |tid| {
+            const safe_tid = truncateUtf8ScalarBoundary(tid, MAX_PLACEHOLDER_TOOL_USE_ID_BYTES);
+            @memcpy(self.first_tool_use_id_buf[0..safe_tid.len], safe_tid);
+            self.first_tool_use_id_len = safe_tid.len;
+        }
+    }
+};
+
+pub fn activeImageBytes(conversation: *Conversation) usize {
+    conversation.lockSnapshot();
+    defer conversation.unlockSnapshot();
+    return conversation.activeImageBytesLocked(conversation.activeStart(), false);
+}
+
+pub fn trimUndeliveredImageBytes(
+    conversation: *Conversation,
+    options: UndeliveredImageOptions,
+) error{OutOfMemory}!UndeliveredImageFallback {
+    conversation.lockSnapshot();
+    defer conversation.unlockSnapshot();
+    var out = UndeliveredImageFallback{};
+    const active_start = conversation.activeStart();
+    if (conversation.activeImageBytesLocked(active_start, false) <= options.image_cap) return out;
+    var delivered_bytes: usize = 0;
+    var total_undelivered: usize = 0;
+    for (conversation.messages.items[active_start..]) |m| {
+        if (m.role != .user) continue;
+        for (m.blocks) |b| switch (b) {
+            .tool_result => |tr| if (isImageResult(tr.content)) {
+                if (tr.delivered) {
+                    delivered_bytes +|= tr.content.len;
+                } else {
+                    total_undelivered += 1;
+                }
+            },
+            .image => |img| {
+                if (m.delivered) {
+                    delivered_bytes +|= img.data.len;
+                } else {
+                    total_undelivered += 1;
+                }
+            },
+            else => {},
+        };
+    }
+    out.total_undelivered = total_undelivered;
+    var kept_bytes: usize = delivered_bytes;
+    var extra_placeholder_bytes: usize = 0;
+    var ordinal: usize = 0;
+    for (conversation.messages.items[active_start..], active_start..) |m, mi| {
+        if (m.role != .user) continue;
+        for (m.blocks, 0..) |b, bi| switch (b) {
+            .tool_result => |tr| {
+                if (tr.delivered or !isImageResult(tr.content)) continue;
+                ordinal += 1;
+                const img_bytes = tr.content.len;
+                if (kept_bytes +| img_bytes <= options.image_cap) {
+                    kept_bytes +|= img_bytes;
+                    continue;
+                }
+                const remaining = options.image_cap -| kept_bytes;
+                const extracted = json_mod.extractImageResult(tr.content);
+                const raw_media_type = if (extracted) |img| img.media_type else "image";
+                const safe_media = truncateUtf8ScalarBoundary(raw_media_type, MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+                const safe_tid = truncateUtf8ScalarBoundary(tr.tool_use_id, MAX_PLACEHOLDER_TOOL_USE_ID_BYTES);
+                var placeholder_buf: [384]u8 = undefined;
+                const descriptive = out.degraded < options.max_descriptive_placeholders;
+                const candidate = if (descriptive)
+                    std.fmt.bufPrint(
+                        &placeholder_buf,
+                        "[image {d} of {d} (tool_use_id={s}, {s}, {d} bytes) omitted: exceeds remaining image budget of {d} bytes (request cap {d} bytes)]",
+                        .{ ordinal, total_undelivered, safe_tid, safe_media, img_bytes, remaining, options.request_cap },
+                    ) catch FALLBACK_STATIC_PLACEHOLDER
+                else
+                    COMPACT_TOOL_IMAGE_PLACEHOLDER;
+                const extra = jsonEscapedLen(candidate) -| TOOL_IMAGE_ESTIMATION_STUB_BYTES;
+                const chosen = if (descriptive and extra_placeholder_bytes +| extra <= options.max_extra_placeholder_bytes) blk: {
+                    extra_placeholder_bytes +|= extra;
+                    break :blk candidate;
+                } else blk: {
+                    out.compact_degraded += 1;
+                    break :blk COMPACT_TOOL_IMAGE_PLACEHOLDER;
+                };
+                const placeholder = try conversation.allocator.dupe(u8, chosen);
+                out.recordFirst(ordinal, safe_media, safe_tid, img_bytes);
+                conversation.replaceToolResultContentLocked(mi, bi, placeholder);
+                out.degraded += 1;
+                out.bytes_before +|= img_bytes;
+                out.bytes_after +|= placeholder.len;
+            },
+            .image => |img| {
+                if (m.delivered) continue;
+                ordinal += 1;
+                const img_bytes = img.data.len;
+                if (kept_bytes +| img_bytes <= options.image_cap) {
+                    kept_bytes +|= img_bytes;
+                    continue;
+                }
+                const remaining = options.image_cap -| kept_bytes;
+                const safe_media = truncateUtf8ScalarBoundary(img.media_type, MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+                var placeholder_buf: [384]u8 = undefined;
+                const descriptive = out.degraded < options.max_descriptive_placeholders;
+                const candidate = if (descriptive)
+                    std.fmt.bufPrint(
+                        &placeholder_buf,
+                        "[image {d} of {d} ({s}, {d} bytes) omitted: exceeds remaining image budget of {d} bytes (request cap {d} bytes)]",
+                        .{ ordinal, total_undelivered, safe_media, img_bytes, remaining, options.request_cap },
+                    ) catch FALLBACK_STATIC_PLACEHOLDER
+                else
+                    COMPACT_USER_IMAGE_PLACEHOLDER;
+                const extra = jsonEscapedLen(candidate) -| IMAGE_ESTIMATION_STUB_BYTES;
+                const chosen = if (descriptive and extra_placeholder_bytes +| extra <= options.max_extra_placeholder_bytes) blk: {
+                    extra_placeholder_bytes +|= extra;
+                    break :blk candidate;
+                } else blk: {
+                    out.compact_degraded += 1;
+                    break :blk COMPACT_USER_IMAGE_PLACEHOLDER;
+                };
+                out.recordFirst(ordinal, safe_media, null, img_bytes);
+                const after = conversation.replaceUserImageLocked(mi, bi, chosen) orelse return error.OutOfMemory;
+                out.degraded += 1;
+                out.bytes_before +|= img_bytes;
+                out.bytes_after +|= after;
+            },
+            else => {},
+        };
+    }
+    out.remaining_over_cap = kept_bytes -| options.image_cap;
+    return out;
+}
+
 pub const REJECTED_IMAGE_STUB = "[image removed: the model provider rejected this image, so it is no longer sent; do not guess its contents]";
 
 pub fn dropUndeliveredImages(conversation: *Conversation) usize {
@@ -2573,4 +2770,151 @@ test "per-turn image byte cap spills the largest images into envelopes, keeps th
     // The spilled image is priced as an envelope from here on, the others at the estimate.
     try std.testing.expectEqual(2 * IMAGE_RESULT_BUDGET_BYTES + big.len, accountedTotal(&items));
     try std.testing.expect(!stats.budget_exhausted);
+}
+
+test "trimUndeliveredImageBytes keeps images that fit in order and replaces the rest with descriptive placeholders" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 3);
+    const img1 = try allocator.alloc(u8, 1000);
+    @memset(img1, 'A');
+    const img2 = try allocator.alloc(u8, 1200);
+    @memset(img2, 'B');
+    const img3 = try allocator.alloc(u8, 500);
+    @memset(img3, 'C');
+    blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
+    blocks[1] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/jpeg"), .data = img2 } };
+    blocks[2] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/webp"), .data = img3 } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 1500,
+        .request_cap = 4096,
+    });
+    try std.testing.expectEqual(@as(usize, 3), fallback.total_undelivered);
+    try std.testing.expectEqual(@as(usize, 2), fallback.degraded);
+    try std.testing.expectEqual(@as(usize, 0), fallback.compact_degraded);
+    try std.testing.expectEqual(@as(usize, 1700), fallback.bytes_before);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+    try std.testing.expectEqual(@as(usize, 2), fallback.first_ordinal);
+    try std.testing.expectEqual(@as(usize, 1200), fallback.first_bytes);
+    try std.testing.expectEqualStrings("image/jpeg", fallback.firstMediaType());
+    try std.testing.expect(fallback.firstToolUseId() == null);
+
+    const out_blocks = conv.messages.items[0].blocks;
+    try std.testing.expect(out_blocks[0] == .image);
+    try std.testing.expectEqualStrings(
+        "[image 2 of 3 (image/jpeg, 1200 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        out_blocks[1].text,
+    );
+    try std.testing.expectEqualStrings(
+        "[image 3 of 3 (image/webp, 500 bytes) omitted: exceeds remaining image budget of 500 bytes (request cap 4096 bytes)]",
+        out_blocks[2].text,
+    );
+}
+
+test "trimUndeliveredImageBytes degrades the first new image when it alone exceeds the budget" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 1);
+    const img1 = try allocator.alloc(u8, 2000);
+    @memset(img1, 'Z');
+    blocks[0] = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = img1 } };
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 1024,
+        .request_cap = 2048,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fallback.total_undelivered);
+    try std.testing.expectEqual(@as(usize, 1), fallback.degraded);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+    try std.testing.expectEqualStrings(
+        "[image 1 of 1 (image/png, 2000 bytes) omitted: exceeds remaining image budget of 1024 bytes (request cap 2048 bytes)]",
+        conv.messages.items[0].blocks[0].text,
+    );
+}
+
+test "trimUndeliveredImageBytes truncates long media_type and multibyte tool_use_id on UTF-8 boundaries" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const long_media = try allocator.alloc(u8, 300);
+    @memset(long_media, 'x');
+    const img1 = try allocator.alloc(u8, 2000);
+    @memset(img1, 'A');
+    const user_blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 1);
+    user_blocks[0] = .{ .image = .{ .media_type = long_media, .data = img1 } };
+    try conv.append(.{ .role = .user, .blocks = user_blocks });
+
+    const fallback_user = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 512,
+        .request_cap = 1024,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fallback_user.degraded);
+    try std.testing.expect(fallback_user.firstMediaType().len <= MAX_PLACEHOLDER_MEDIA_TYPE_BYTES);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fallback_user.firstMediaType()));
+    try std.testing.expect(conv.messages.items[0].blocks[0] == .text);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(conv.messages.items[0].blocks[0].text));
+
+    var conv_tool = Conversation.init(allocator);
+    defer conv_tool.deinit();
+    const tid = ("a" ** 63) ++ "\xc3\xa9tail";
+    const img_json = try testImageResult(allocator, 2048);
+    const tool_blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, 1);
+    tool_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try allocator.dupe(u8, tid),
+        .content = img_json,
+        .is_error = false,
+    } };
+    try conv_tool.append(.{ .role = .user, .blocks = tool_blocks });
+
+    const fallback_tool = try trimUndeliveredImageBytes(&conv_tool, .{
+        .image_cap = 512,
+        .request_cap = 1024,
+    });
+    try std.testing.expectEqual(@as(usize, 1), fallback_tool.degraded);
+    try std.testing.expectEqual(@as(usize, 63), fallback_tool.firstToolUseId().?.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fallback_tool.firstToolUseId().?));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(conv_tool.messages.items[0].blocks[0].tool_result.content));
+    try std.testing.expectEqualStrings("a", truncateUtf8ScalarBoundary("a\xe2\x82\xac", 3));
+    try std.testing.expectEqualStrings("a", truncateUtf8ScalarBoundary("a\xf0\x9f\x98\x80", 4));
+    try std.testing.expectEqualStrings("ab", truncateUtf8ScalarBoundary("ab\x80cd", 5));
+}
+
+test "trimUndeliveredImageBytes compacts placeholders when many images exceed slack budget" {
+    const allocator = std.testing.allocator;
+    var conv = Conversation.init(allocator);
+    defer conv.deinit();
+
+    const count: usize = 800;
+    const blocks = try allocator.alloc(@import("metacodes-kernel").message.Block, count);
+    for (blocks) |*b| {
+        const data = try allocator.alloc(u8, 64);
+        @memset(data, 'Q');
+        b.* = .{ .image = .{ .media_type = try allocator.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const fallback = try trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 0,
+        .request_cap = 64 * 1024,
+        .max_extra_placeholder_bytes = 512,
+    });
+    try std.testing.expectEqual(count, fallback.total_undelivered);
+    try std.testing.expectEqual(count, fallback.degraded);
+    try std.testing.expect(fallback.compact_degraded > 0);
+    try std.testing.expectEqual(@as(usize, 0), fallback.remaining_over_cap);
+
+    var extra_bytes: usize = 0;
+    for (conv.messages.items[0].blocks) |b| {
+        try std.testing.expect(b == .text);
+        extra_bytes += jsonEscapedLen(b.text) -| IMAGE_ESTIMATION_STUB_BYTES;
+    }
+    try std.testing.expect(extra_bytes <= 512);
 }

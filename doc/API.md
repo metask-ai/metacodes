@@ -2028,8 +2028,16 @@ loop clears the oldest already-delivered images — both image tool results
 and first-class user `.image` blocks — until the active history fits, and
 the projection spills the largest images of the current turn that would not
 fit, estimated from the last request's other bytes, into artifact envelopes.
-A Host that sets `provider_request_cap_bytes` below 16 MiB is not covered:
-the images are still held to 16 MiB less the rest of the request. A cleared user image is replaced in place
+Images are held to the lesser of `provider_request_cap_bytes` and 16 MiB,
+less the non-image request body and 128 KiB of headroom. When a turn's
+undelivered new images still exceed the remaining image budget after all
+eligible delivered images are cleared, the images that do not fit are
+replaced in place with descriptive text placeholders naming their ordinal,
+byte size, remaining budget, and request cap while request slack permits
+(up to 16 omitted images; additional images use compact placeholders), and a
+`notification` event reports the omission to the user. If the message
+history still exceeds the cap after clearing images, the request is refused
+with a notification instead of sent. A cleared user image is replaced in place
 with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
@@ -2866,7 +2874,7 @@ is also blocked when the hook gives no complete verdict:
 - its shell or its exec-form program cannot be started;
 - PowerShell cannot parse it, so none of it runs;
 - its `shell` or `args` value is invalid;
-- it writes more than 4 KB to stdout, so a verdict after that is cut off;
+- it writes more than 1 MiB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
 - its process ends by a POSIX signal or with a Windows error status such as
   `0xC0000005` (an NTSTATUS value of error severity; ordinary negative exit
@@ -2882,6 +2890,15 @@ Output captured before a signal or such a status is handled like output
 captured before a timeout: an already printed denial still blocks, while an
 incomplete decision blocks the call. A `Stop` hook that already printed a
 denial keeps its reason under the existing Stop handling.
+
+`additionalContext` returned by `PostToolUse`, `PreCompact`, or `PostCompact`
+hooks (both from a single hook and accumulated across multiple hooks on the
+same event) is repaired with U+FFFD if it contains invalid UTF-8 bytes and then
+capped at 16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary; when
+truncated, the trailer
+`\n...[additionalContext truncated: omitted <omitted> of <total> bytes (16 KiB limit)]`
+is appended, counting repaired UTF-8 bytes. `updatedInput` is not truncated
+and remains bounded only by the 1 MiB hook output capture limit.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so

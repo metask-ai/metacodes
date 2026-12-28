@@ -101,10 +101,11 @@ pub fn projectInputLenient(arena: std.mem.Allocator, value: ?std.json.Value) err
     const schema_value = value orelse return .{ .type = "object" };
     if (schema_value != .object) return .{ .type = "object" };
     const object = schema_value.object;
-    const properties: ?std.json.ObjectMap = if (object.get("properties")) |found|
+    var properties: ?std.json.ObjectMap = if (object.get("properties")) |found|
         (if (found == .object) found.object else null)
     else
         null;
+    if (properties) |*props| try normalizeSchemaMap(arena, props, 0);
     var required: []const []const u8 = &.{};
     if (object.get("required")) |found| if (found == .array) {
         const names = try arena.alloc([]const u8, found.array.items.len);
@@ -187,7 +188,7 @@ pub fn prepareTool(
         for (value.array.items, names) |item, *name| name.* = item.string;
         required = names;
     }
-    const properties: ?std.json.ObjectMap = if (root.object.get("properties")) |value|
+    var properties: ?std.json.ObjectMap = if (root.object.get("properties")) |value|
         value.object
     else
         null;
@@ -203,9 +204,11 @@ pub fn prepareTool(
         }
     else
         null;
-    if (properties) |projected|
-        if (!validProviderProjectionText(.{ .object = projected }, limits.max_schema_bytes))
+    if (properties) |*projected| {
+        if (!validProviderProjectionText(.{ .object = projected.* }, limits.max_schema_bytes))
             return finishUnavailable(&arena, .invalid_schema, "properties");
+        try normalizeSchemaMap(a, projected, 0);
+    }
     for (required) |name|
         canonical.validateText(name, limits.max_schema_bytes) catch
             return finishUnavailable(&arena, .invalid_schema, "required");
@@ -230,6 +233,88 @@ pub fn prepareTool(
 /// payload content. Provider-visible Tool schemas are a narrower trust
 /// boundary: every projected key and string must satisfy the protocol text
 /// contract before it can enter a model request.
+const MAX_SCHEMA_NORMALIZE_DEPTH: u32 = 100;
+
+fn schemaTypeIncludesArray(object: std.json.ObjectMap) bool {
+    const ty = object.get("type") orelse return false;
+    return switch (ty) {
+        .string => |s| std.mem.eql(u8, s, "array"),
+        .array => |type_list| for (type_list.items) |t| {
+            if (t == .string and std.mem.eql(u8, t.string, "array")) break true;
+        } else false,
+        else => false,
+    };
+}
+
+fn isSubschemaMapKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "properties") or
+        std.mem.eql(u8, key, "patternProperties") or
+        std.mem.eql(u8, key, "$defs") or
+        std.mem.eql(u8, key, "definitions") or
+        std.mem.eql(u8, key, "dependentSchemas");
+}
+
+fn isSingleSubschemaKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "additionalProperties") or
+        std.mem.eql(u8, key, "not") or
+        std.mem.eql(u8, key, "if") or
+        std.mem.eql(u8, key, "then") or
+        std.mem.eql(u8, key, "else") or
+        std.mem.eql(u8, key, "contains") or
+        std.mem.eql(u8, key, "propertyNames") or
+        std.mem.eql(u8, key, "unevaluatedItems") or
+        std.mem.eql(u8, key, "unevaluatedProperties");
+}
+
+fn isSubschemaArrayKeyword(key: []const u8) bool {
+    return std.mem.eql(u8, key, "items") or
+        std.mem.eql(u8, key, "prefixItems") or
+        std.mem.eql(u8, key, "anyOf") or
+        std.mem.eql(u8, key, "oneOf") or
+        std.mem.eql(u8, key, "allOf");
+}
+
+fn normalizeSchemaMap(arena: std.mem.Allocator, map: *std.json.ObjectMap, depth: u32) error{OutOfMemory}!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.* == .object) {
+            try normalizeSchemaObject(arena, &entry.value_ptr.object, depth + 1);
+        }
+    }
+}
+
+fn normalizeSchemaObject(arena: std.mem.Allocator, object: *std.json.ObjectMap, depth: u32) error{OutOfMemory}!void {
+    if (depth >= MAX_SCHEMA_NORMALIZE_DEPTH) return;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        switch (entry.value_ptr.*) {
+            .object => |*child| {
+                if (isSubschemaMapKeyword(key)) {
+                    try normalizeSchemaMap(arena, child, depth + 1);
+                } else if (isSingleSubschemaKeyword(key)) {
+                    try normalizeSchemaObject(arena, child, depth + 1);
+                }
+            },
+            .array => |*arr| {
+                if (isSubschemaArrayKeyword(key)) {
+                    for (arr.items) |*item| {
+                        if (item.* == .object) {
+                            try normalizeSchemaObject(arena, &item.object, depth + 1);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (schemaTypeIncludesArray(object.*) and object.get("items") == null) {
+        try object.put(arena, "items", .{ .object = .empty });
+    }
+}
+
 fn validProviderProjectionText(value: std.json.Value, max_bytes: usize) bool {
     switch (value) {
         .string => |text| canonical.validateText(text, max_bytes) catch return false,
@@ -603,4 +688,45 @@ test "JSON structure is budgeted before dynamic tree allocation" {
         JsonAdmission.invalid_json,
         admitJsonStructure(std.testing.allocator, "{\"a\":}", .{}),
     );
+}
+
+test "MCP schema projection synthesizes items for arrays recursively without altering literal maps or enums" {
+    const raw =
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"tags\":{\"type\":\"array\"}," ++
+        "\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}}," ++
+        "\"opt\":{\"type\":[\"array\",\"null\"]}," ++
+        "\"any\":{\"anyOf\":[{\"type\":\"array\"},{\"type\":\"string\"}]}," ++
+        "\"one\":{\"oneOf\":[{\"type\":\"array\"}]}," ++
+        "\"all\":{\"allOf\":[{\"type\":\"array\"}]}," ++
+        "\"extra\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"array\"}}," ++
+        "\"defs\":{\"type\":\"object\",\"$defs\":{\"list\":{\"type\":\"array\"}}}," ++
+        "\"trap\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"items\":{\"type\":\"number\"}}}," ++
+        "\"enum_trap\":{\"type\":\"string\",\"enum\":[\"array\"]}" ++
+        "}}";
+    const tool = testTool(raw, null);
+    var admission = try prepareTool(std.testing.allocator, "mcp__arrays", &tool, .{});
+    defer if (admission == .available) admission.available.deinit();
+    try std.testing.expect(admission == .available);
+    const props = admission.available.definition.input_schema.properties.?;
+    try std.testing.expect(props.get("tags").?.object.get("items") != null);
+    try std.testing.expect(props.get("matrix").?.object.get("items").?.object.get("items") != null);
+    try std.testing.expect(props.get("opt").?.object.get("items") != null);
+    try std.testing.expect(props.get("any").?.object.get("anyOf").?.array.items[0].object.get("items") != null);
+    try std.testing.expect(props.get("one").?.object.get("oneOf").?.array.items[0].object.get("items") != null);
+    try std.testing.expect(props.get("all").?.object.get("allOf").?.array.items[0].object.get("items") != null);
+    try std.testing.expect(props.get("extra").?.object.get("additionalProperties").?.object.get("items") != null);
+    try std.testing.expect(props.get("defs").?.object.get("$defs").?.object.get("list").?.object.get("items") != null);
+    try std.testing.expect(props.get("trap").?.object.get("items") == null);
+    try std.testing.expect(props.get("enum_trap").?.object.get("items") == null);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+    const lenient = try projectInputLenient(a, parsed);
+    try std.testing.expect(lenient.properties.?.get("tags").?.object.get("items") != null);
+    try std.testing.expect(lenient.properties.?.get("matrix").?.object.get("items").?.object.get("items") != null);
+    try std.testing.expect(lenient.properties.?.get("opt").?.object.get("items") != null);
+    try std.testing.expect(lenient.properties.?.get("trap").?.object.get("items") == null);
 }

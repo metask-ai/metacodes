@@ -578,10 +578,15 @@ fn addLegacyServers(builder: *Builder, path: []const u8, servers: std.json.Value
         try builder.problem(.metacodes_legacy, path, "", "mcp_servers is not an array", .{});
         return;
     }
-    for (servers.array.items) |item| {
-        if (item != .object) continue;
+    for (servers.array.items, 0..) |item, index| {
+        if (item != .object) {
+            const label = try std.fmt.allocPrint(builder.arena, "mcp_servers[{d}]", .{index});
+            try builder.problem(.metacodes_legacy, path, label, "mcp_servers entry is not an object", .{});
+            continue;
+        }
         const name = jsonString(item.object, &.{"name"}) orelse {
-            try builder.problem(.metacodes_legacy, path, "", "mcp_servers entry has no name", .{});
+            const label = try std.fmt.allocPrint(builder.arena, "mcp_servers[{d}]", .{index});
+            try builder.problem(.metacodes_legacy, path, label, "mcp_servers entry has no name", .{});
             continue;
         };
         if (!validServerName(name)) {
@@ -1460,4 +1465,57 @@ test "resolve refuses settings JSON nested 300 levels deep" {
     }, testContext());
     try testing.expectEqual(@as(usize, 0), resolved.servers.len);
     try testing.expect(resolved.problems.len > 0);
+}
+
+test "project .mcp.json isolates invalid server entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const resolved = try resolve(arena.allocator(), .{
+        .metacodes_config = .{ .path = "/state/config.json", .bytes = "{\"enableAllProjectMcpServers\":true}" },
+        .project_mcp_json = .{ .path = "/repo/.mcp.json", .bytes =
+        \\{"mcpServers":{
+        \\  "broken":{"args":["--flag"]},
+        \\  "good-a":{"command":"bin-a"},
+        \\  "good-b":{"type":"http","url":"https://mcp.example/b"}}}
+        },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 2), resolved.servers.len);
+    try testing.expect(findServer(resolved, "good-a") != null);
+    try testing.expect(findServer(resolved, "good-b") != null);
+    try testing.expect(findServer(resolved, "broken") == null);
+    try testing.expectEqual(@as(usize, 1), resolved.problems.len);
+    try testing.expectEqualStrings("broken", resolved.problems[0].server);
+}
+
+test "legacy mcp_servers records a problem for non-object entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const resolved = try resolve(arena.allocator(), .{
+        .metacodes_config = .{ .path = "/state/config.json", .bytes =
+        \\{"mcp_servers":[
+        \\  "not-an-object",
+        \\  {"name":"legacy-a","command":["/bin/a"]},
+        \\  {"name":"legacy-b","command":["/bin/b"]}]}
+        },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 2), resolved.servers.len);
+    try testing.expect(findServer(resolved, "legacy-a") != null);
+    try testing.expect(findServer(resolved, "legacy-b") != null);
+    try testing.expectEqual(@as(usize, 1), resolved.problems.len);
+}
+
+test "legacy mcp_servers skips command arrays with non-string element followed by a string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const resolved = try resolve(arena.allocator(), .{
+        .metacodes_config = .{ .path = "/state/config.json", .bytes =
+        \\{"mcp_servers":[
+        \\  {"name":"bad","command":["/expected/bin",7,"/other/bin"]},
+        \\  {"name":"good","command":["/good/bin"]}]}
+        },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 1), resolved.servers.len);
+    try testing.expect(findServer(resolved, "good") != null);
+    try testing.expect(findServer(resolved, "bad") == null);
+    try testing.expectEqual(@as(usize, 1), resolved.problems.len);
 }

@@ -225,7 +225,7 @@ const Loaded = struct {
         errdefer allocator.free(text);
         const host = (try catalog_mod.build(failure, root, .{ .remembered = false })).host;
         var definitions_error: ?anyerror = null;
-        const definitions = custom_provider.parse(allocator, text) catch |err| blk: {
+        const definitions = custom_provider.parseLenient(allocator, text) catch |err| blk: {
             definitions_error = err;
             break :blk null;
         };
