@@ -42,6 +42,7 @@ pub fn current(state: &UiState) -> Option<Stopping> {
 
 pub fn began(state: &mut UiState) {
     let now = state.clock;
+    state.wait_status = None;
     if let Phase::Generating(g) = &mut state.phase {
         g.stopping.get_or_insert(Stopping {
             since: now,

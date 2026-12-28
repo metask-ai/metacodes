@@ -107,7 +107,7 @@ fn ctrl_j_starts_a_new_line_and_ctrl_m_submits() {
 
 #[test]
 fn streamed_text_lands_in_one_assistant_cell_and_discarded_segments_vanish() {
-    let retry = r#"event {"retry_notice":{"attempt":1,"max":4,"delay_ms":1500}}"#;
+    let retry = r#"event {"retry_notice":{"attempt":1,"max":4,"delay_ms":1500,"retracted_visible_output":true}}"#;
     let mut d = driver("user q\nassistant 第一段\nstream ，接着\nend\n");
     d.advance(3);
     assert_eq!(last(&d), (CellKind::Assistant, "第一段，接着".into()));
@@ -124,7 +124,7 @@ fn streamed_text_lands_in_one_assistant_cell_and_discarded_segments_vanish() {
         last(&d),
         (
             CellKind::Notice,
-            "  ⎿  The reply above broke off and is discarded. Retrying in 2s… (attempt 1/4)".into()
+            "The reply above was cut off. Starting it again.".into()
         )
     );
 }
@@ -407,6 +407,8 @@ fn failed_question_then_model_switch_recalls_model_then_question_without_menu_hi
             http_status: Some(400),
             request_id: None,
             attempts: None,
+            synthetic_message: false,
+            elapsed_ms: 0,
         }),
     )));
     let mut end = RunEnd::new(RunOutcome::Failed, Some("model offline".into()));

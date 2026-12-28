@@ -14,6 +14,7 @@
 const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_paths = @import("metacodes-internal").platform.paths;
+const sync = @import("metacodes-internal").platform.sync;
 const app_mod = @import("app.zig");
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const delivery_cadence_mod = @import("metacodes-internal").core.delivery_cadence;
@@ -249,13 +250,16 @@ pub fn run(
 
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
     var wb_be = wb.backend();
+    var wait_sink = StderrWaitBackend{};
+    var wait_be = wait_sink.backend();
+    var wait_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &wait_be };
     // --stream-json:实时 NDJSON 事件流(运行中止损/定位)。tee 挂在 usage 记账
     // 的 null writer 之上;下游 eval tee 组合拿到的 `be` 已含流式腿,零感知。
     // c_allocator:emit 可能来自工具线程,App arena 非线程安全(WebUI 同则)。
     var sjb = stream_json_mod.StreamJsonBackend.init(std.heap.c_allocator, stdoutStreamSink());
     var sjb_be = sjb.backend();
     var stream_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &sjb_be };
-    var be = if (app.config.stream_json) stream_tee.backend() else wb_be;
+    var be = if (app.config.stream_json) stream_tee.backend() else wait_tee.backend();
     const run_control: ?*project_activation.RunControl = if (app.sessionDir()) |dir|
         openRunControl(app, allocator, dir) orelse return 1
     else if (rulesNeedMissingSessionDir(app, allocator))
@@ -621,13 +625,93 @@ fn pendingRequestFn(
 }
 var pending_requester_dummy: u8 = 0;
 
+var stderr_mutex: sync.Mutex = .{};
+
 var retry_line_ctx: u8 = 0;
 
 const stderr_retry_observer: agent_loop.RetryObserver = .{ .ctx = @ptrCast(&retry_line_ctx), .notifyFn = &printRetryLine };
 
+fn writeStderrLineLocked(line: []const u8) void {
+    var stack_buf: [512]u8 = undefined;
+    stderr_mutex.lock();
+    defer stderr_mutex.unlock();
+    if (line.len + 1 <= stack_buf.len) {
+        @memcpy(stack_buf[0..line.len], line);
+        stack_buf[line.len] = '\n';
+        _ = pfs.writeAll(2, stack_buf[0 .. line.len + 1]);
+        return;
+    }
+    _ = pfs.writeAll(2, line);
+    _ = pfs.writeAll(2, "\n");
+}
+
+fn formatShortDuration(buf: []u8, ms: u64) []const u8 {
+    const total_secs = ms / 1000;
+    if (total_secs < 60) {
+        return std.fmt.bufPrint(buf, "{d}s", .{total_secs}) catch buf[0..0];
+    }
+    const mins = total_secs / 60;
+    const secs = total_secs % 60;
+    if (mins < 60) {
+        if (secs == 0) return std.fmt.bufPrint(buf, "{d}m", .{mins}) catch buf[0..0];
+        return std.fmt.bufPrint(buf, "{d}m {d}s", .{ mins, secs }) catch buf[0..0];
+    }
+    const hours = mins / 60;
+    const rem_mins = mins % 60;
+    if (rem_mins == 0) return std.fmt.bufPrint(buf, "{d}h", .{hours}) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "{d}h {d}m", .{ hours, rem_mins }) catch buf[0..0];
+}
+
+fn waitNoticeLine(buf: []u8, ev: ui_backend_mod.CoreEvent) ?[]const u8 {
+    switch (ev) {
+        .wait_notice => |n| {
+            if (!n.active) return null;
+            var dur_buf: [32]u8 = undefined;
+            const dur = formatShortDuration(&dur_buf, n.elapsed_ms);
+            return switch (n.kind) {
+                .waiting_head => std.fmt.bufPrint(buf, "Still waiting for a response \xc2\xb7 {s}", .{dur}) catch null,
+                .waiting_body => std.fmt.bufPrint(buf, "No new content for {s}", .{dur}) catch null,
+                else => null,
+            };
+        },
+        else => return null,
+    }
+}
+
+const StderrWaitBackend = struct {
+    sink_ctx: ?*anyopaque = null,
+    sink_fn: *const fn (ctx: ?*anyopaque, line: []const u8) void = &writeStderrWaitLine,
+
+    fn writeStderrWaitLine(_: ?*anyopaque, line: []const u8) void {
+        writeStderrLineLocked(line);
+    }
+
+    fn backend(self: *StderrWaitBackend) ui_backend_mod.UiBackend {
+        return .{
+            .ctx = @ptrCast(self),
+            .emit = emitThunk,
+            .poll = pollThunk,
+            .supports_async_wait_notice = true,
+        };
+    }
+
+    fn emitThunk(ctx: *anyopaque, _: ui_backend_mod.SessionId, ev: ui_backend_mod.CoreEvent) void {
+        const self: *StderrWaitBackend = @ptrCast(@alignCast(ctx));
+        var buf: [160]u8 = undefined;
+        const line = waitNoticeLine(&buf, ev) orelse return;
+        self.sink_fn(self.sink_ctx, line);
+    }
+
+    fn pollThunk(_: *anyopaque, _: ui_backend_mod.SessionId) ?ui_backend_mod.UiEvent {
+        return null;
+    }
+};
+
 fn printRetryLine(_: *anyopaque, retry: agent_loop.RetryObserver.Retry) void {
     var buf: [256]u8 = undefined;
-    std.debug.print("{s}\n", .{retryLine(&buf, retry)});
+    const line = retryLine(&buf, retry);
+    if (line.len == 0) return;
+    writeStderrLineLocked(line);
 }
 
 fn retryLine(buf: []u8, retry: agent_loop.RetryObserver.Retry) []const u8 {
@@ -836,7 +920,11 @@ pub fn resumeSuspended(
     };
 
     var wb = writer_backend.WriterBackend.initNullWithUsage(&app.usage);
-    const be = wb.backend();
+    var wb_be = wb.backend();
+    var wait_sink = StderrWaitBackend{};
+    var wait_be = wait_sink.backend();
+    var wait_tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &wait_be };
+    const be = if (app.config.stream_json) wb_be else wait_tee.backend();
     var run_control = openRunControl(app, allocator, dir) orelse return 1;
     defer run_control.deinit();
     run_control.requireDetachedIdle(
@@ -1838,4 +1926,132 @@ test "headless ensureRunControlLeanFor says which other rules location it could 
     try std.testing.expect(std.mem.indexOf(u8, notice, "not enforced") == null);
     try std.testing.expect(std.mem.indexOf(u8, notice, repo_hash[0..]) != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, sub_hash[0..]) != null);
+}
+
+test "headless StderrWaitBackend emits waiting_head and waiting_body lines only and keeps stdout clean" {
+    const a = std.testing.allocator;
+    const UsageTotals = @import("metacodes-internal").core.usage.UsageTotals;
+    const sid = @import("metacodes-internal").core.session_id.SessionId.single;
+
+    const SinkCap = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn onLine(ctx: ?*anyopaque, line: []const u8) void {
+            const raw = ctx orelse return;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.buf.appendSlice(self.alloc, line) catch return;
+            self.buf.append(self.alloc, '\n') catch return;
+        }
+    };
+
+    var usage = UsageTotals{};
+    var wb = writer_backend.WriterBackend.initNullWithUsage(&usage);
+    var wb_be = wb.backend();
+    var cap = SinkCap{ .alloc = a };
+    defer cap.buf.deinit(a);
+    var wait_sink = StderrWaitBackend{ .sink_ctx = @ptrCast(&cap), .sink_fn = SinkCap.onLine };
+    var wait_be = wait_sink.backend();
+    var tee = tee_backend_mod.TeeBackend{ .primary = &wb_be, .secondary = &wait_be };
+    const be = tee.backend();
+
+    try std.testing.expect(be.supports_async_wait_notice);
+
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 1, .active = true, .kind = .waiting_head, .elapsed_ms = 20_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 2, .active = true, .kind = .waiting_head, .elapsed_ms = 80_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 3, .active = true, .kind = .waiting_body, .elapsed_ms = 60_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 4, .active = true, .kind = .waiting_body, .elapsed_ms = 120_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 5, .active = true, .kind = .@"unreachable", .elapsed_ms = 10_000, .outage_elapsed_ms = 10_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 6, .active = true, .kind = .connection_dropped, .elapsed_ms = 3_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 7, .active = true, .kind = .service_busy, .elapsed_ms = 4_000 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 8, .active = true, .kind = .retrying_head_timeout, .elapsed_ms = 120_000, .attempt = 2, .max = 3 } });
+    be.emitEvent(sid, .{ .wait_notice = .{ .seq = 9, .active = false, .kind = .waiting_head, .elapsed_ms = 80_000 } });
+    be.emitEvent(sid, .{ .usage = .{ .input_tokens = 11, .output_tokens = 4 } });
+
+    try std.testing.expectEqualStrings(
+        "Still waiting for a response \xc2\xb7 20s\n" ++
+            "Still waiting for a response \xc2\xb7 1m 20s\n" ++
+            "No new content for 1m\n" ++
+            "No new content for 2m\n",
+        cap.buf.items,
+    );
+    try std.testing.expectEqual(@as(u64, 11), usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 4), usage.output_tokens);
+}
+
+test "headless stderr_mutex serializes concurrent wait lines and retry lines without tearing" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const sid = @import("metacodes-internal").core.session_id.SessionId.single;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const err_path = try std.fs.path.join(a, &.{ root, "stderr.log" });
+    defer a.free(err_path);
+
+    const fd = pfs.openZ(err_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600) catch return error.OpenFailed;
+    defer _ = pfs.close(fd);
+    const saved_stderr = std.c.dup(2);
+    if (saved_stderr < 0) return error.DupFailed;
+    defer {
+        _ = std.c.dup2(saved_stderr, 2);
+        _ = pfs.close(saved_stderr);
+    }
+    if (std.c.dup2(fd, 2) < 0) return error.Dup2Failed;
+
+    const Worker = struct {
+        fn emitWaits(session_id: @import("metacodes-internal").core.session_id.SessionId) void {
+            var sink = StderrWaitBackend{};
+            const be = sink.backend();
+            var i: u64 = 0;
+            while (i < 40) : (i += 1) {
+                if (i % 2 == 0) {
+                    be.emitEvent(session_id, .{ .wait_notice = .{ .seq = i + 1, .active = true, .kind = .waiting_head, .elapsed_ms = 20_000 } });
+                } else {
+                    be.emitEvent(session_id, .{ .wait_notice = .{ .seq = i + 1, .active = true, .kind = .waiting_body, .elapsed_ms = 60_000 } });
+                }
+            }
+        }
+        fn emitRetries() void {
+            var dummy: u8 = 0;
+            var i: usize = 0;
+            while (i < 40) : (i += 1) {
+                printRetryLine(@ptrCast(&dummy), .{
+                    .failed_attempt = 1,
+                    .max_attempts = 3,
+                    .waited_ms = 1_500,
+                    .delay_ms = 2_000,
+                    .failure = "ServiceUnavailable",
+                });
+            }
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Worker.emitWaits, .{sid});
+    const t2 = try std.Thread.spawn(.{}, Worker.emitRetries, .{});
+    t1.join();
+    t2.join();
+
+    _ = std.c.dup2(saved_stderr, 2);
+    const captured = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, err_path, a, .limited(256 * 1024));
+    defer a.free(captured);
+
+    var head_count: usize = 0;
+    var body_count: usize = 0;
+    var retry_count: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, captured, "\n"), '\n');
+    while (it.next()) |line| {
+        if (std.mem.eql(u8, line, "Still waiting for a response \xc2\xb7 20s")) {
+            head_count += 1;
+        } else if (std.mem.eql(u8, line, "No new content for 1m")) {
+            body_count += 1;
+        } else if (std.mem.eql(u8, line, "model request attempt 1/3 failed after 1.5s: ServiceUnavailable; retrying in 2.0s")) {
+            retry_count += 1;
+        } else {
+            return error.TornStderrLine;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 20), head_count);
+    try std.testing.expectEqual(@as(usize, 20), body_count);
+    try std.testing.expectEqual(@as(usize, 40), retry_count);
 }

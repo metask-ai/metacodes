@@ -1,4 +1,6 @@
 {"type":"turn_begin","turn":1}
+{"type":"retry_notice","attempt":1,"next_attempt":2,"max":10,"delay_ms":<N>,"outage_elapsed_ms":<N>,"retracted_visible_output":false,"reason":"overloaded"}
+{"type":"retry_attempt","attempt":2,"max":10,"outage_elapsed_ms":<N>,"reason":"overloaded"}
 {"type":"output_segment_begin","index":0,"turn":1,"group":0}
 {"type":"text","text":"Hello there."}
 {"type":"usage","input_tokens":10,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}

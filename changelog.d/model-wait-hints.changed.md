@@ -1,0 +1,2 @@
+- Show live single-line waiting, disconnect, and retry status in the interactive TUI spinner line with narrow-window progressive trimming, leave a single recovery note after outages of 30 seconds or longer, and show clear terminal guidance for unreachable connections, head timeouts, and Wi-Fi login web pages.
+- Emit `wait_notice`, `retry_notice`, and `retry_attempt` events in `--stream-json` output, and write non-spinning stderr wait updates at 20s/60s and every minute thereafter in `-p` print mode without changing stdout bytes.

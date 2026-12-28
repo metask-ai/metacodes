@@ -199,6 +199,31 @@ pub const StreamJsonBackend = struct {
                 "{{\"type\":\"output_segment_end\",\"index\":{d},\"turn\":{d},\"group\":{d},\"disposition\":\"{s}\",\"bytes\":{d}}}\n",
                 .{ seg.index, seg.turn, seg.group, @tagName(seg.disposition), seg.bytes },
             ),
+            .wait_notice => |n| {
+                try w.print(
+                    "{{\"type\":\"wait_notice\",\"seq\":{d},\"active\":{},\"kind\":\"{s}\",\"elapsed_ms\":{d},\"remaining_delay_ms\":{d},\"attempt\":{d},\"max\":{d},\"reason\":",
+                    .{ n.seq, n.active, @tagName(n.kind), n.elapsed_ms, n.remaining_delay_ms, n.attempt, n.max },
+                );
+                if (n.reason) |r| {
+                    try w.print("\"{s}\"", .{@tagName(r)});
+                } else {
+                    try w.writeAll("null");
+                }
+                try w.print(
+                    ",\"leave_recovery_note\":{},\"outage_elapsed_ms\":{d}}}\n",
+                    .{ n.leave_recovery_note, n.outage_elapsed_ms },
+                );
+                self.sink.write(aw.written());
+                return;
+            },
+            .retry_notice => |r| try w.print(
+                "{{\"type\":\"retry_notice\",\"attempt\":{d},\"next_attempt\":{d},\"max\":{d},\"delay_ms\":{d},\"outage_elapsed_ms\":{d},\"retracted_visible_output\":{},\"reason\":\"{s}\"}}\n",
+                .{ r.attempt, r.next_attempt, r.max, r.delay_ms, r.outage_elapsed_ms, r.retracted_visible_output, @tagName(r.reason) },
+            ),
+            .retry_attempt => |r| try w.print(
+                "{{\"type\":\"retry_attempt\",\"attempt\":{d},\"max\":{d},\"outage_elapsed_ms\":{d},\"reason\":\"{s}\"}}\n",
+                .{ r.attempt, r.max, r.outage_elapsed_ms, @tagName(r.reason) },
+            ),
             else => return, // 渲染/roster/config 事件不入运行时间线
         }
         const line = aw.written();
@@ -776,4 +801,86 @@ test "incompleteUtf8Tail: 只悬挂合法但不完整的序列前缀" {
             );
         }
     }
+}
+
+test "StreamJsonBackend: wait_notice, retry_notice, retry_attempt serialize as strict NDJSON without corrupting pending UTF-8" {
+    const a = std.testing.allocator;
+    var cap = CaptureSink{ .allocator = a };
+    defer cap.buf.deinit(a);
+    var sjb = StreamJsonBackend.init(a, cap.sink());
+    const be = sjb.backend();
+    const sid = @import("metacodes-internal").core.session_id.SessionId.single;
+
+    be.emitEvent(sid, .{ .text_chunk = "中\xe5\x88" });
+    be.emitEvent(sid, .{ .wait_notice = .{
+        .seq = 4,
+        .active = true,
+        .kind = .waiting_body,
+        .elapsed_ms = 60_000,
+        .remaining_delay_ms = 0,
+        .attempt = 1,
+        .max = 3,
+        .reason = null,
+        .leave_recovery_note = false,
+        .outage_elapsed_ms = 0,
+    } });
+    be.emitEvent(sid, .{ .text_chunk = "\xa4" });
+    be.emitEvent(sid, .{ .retry_notice = .{
+        .attempt = 1,
+        .next_attempt = 2,
+        .max = 64,
+        .delay_ms = 1000,
+        .outage_elapsed_ms = 2500,
+        .retracted_visible_output = true,
+        .reason = .stream_interrupted,
+    } });
+    be.emitEvent(sid, .{ .retry_attempt = .{
+        .attempt = 2,
+        .max = 64,
+        .outage_elapsed_ms = 3500,
+        .reason = .stream_interrupted,
+    } });
+
+    try expectStrictNdjson(a, cap.buf.items);
+    const joined = try joinTextLines(a, cap.buf.items, "text");
+    defer a.free(joined);
+    try std.testing.expectEqualStrings("中判", joined);
+
+    var saw_wait = false;
+    var saw_retry_notice = false;
+    var saw_retry_attempt = false;
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cap.buf.items, "\n"), '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const kind_val = obj.get("type") orelse return error.MissingType;
+        if (std.mem.eql(u8, kind_val.string, "wait_notice")) {
+            saw_wait = true;
+            try std.testing.expectEqual(@as(i64, 4), (obj.get("seq") orelse return error.MissingField).integer);
+            try std.testing.expect((obj.get("active") orelse return error.MissingField).bool);
+            try std.testing.expectEqualStrings("waiting_body", (obj.get("kind") orelse return error.MissingField).string);
+            try std.testing.expectEqual(@as(i64, 60_000), (obj.get("elapsed_ms") orelse return error.MissingField).integer);
+            try std.testing.expect((obj.get("reason") orelse return error.MissingField) == .null);
+        } else if (std.mem.eql(u8, kind_val.string, "retry_notice")) {
+            saw_retry_notice = true;
+            try std.testing.expectEqual(@as(i64, 1), (obj.get("attempt") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 2), (obj.get("next_attempt") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 64), (obj.get("max") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 1000), (obj.get("delay_ms") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 2500), (obj.get("outage_elapsed_ms") orelse return error.MissingField).integer);
+            try std.testing.expect((obj.get("retracted_visible_output") orelse return error.MissingField).bool);
+            try std.testing.expectEqualStrings("stream_interrupted", (obj.get("reason") orelse return error.MissingField).string);
+        } else if (std.mem.eql(u8, kind_val.string, "retry_attempt")) {
+            saw_retry_attempt = true;
+            try std.testing.expectEqual(@as(i64, 2), (obj.get("attempt") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 64), (obj.get("max") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 3500), (obj.get("outage_elapsed_ms") orelse return error.MissingField).integer);
+            try std.testing.expectEqualStrings("stream_interrupted", (obj.get("reason") orelse return error.MissingField).string);
+        }
+    }
+    try std.testing.expect(saw_wait);
+    try std.testing.expect(saw_retry_notice);
+    try std.testing.expect(saw_retry_attempt);
 }

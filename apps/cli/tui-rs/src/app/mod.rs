@@ -69,6 +69,7 @@ use crate::kernel::event::TasksChanged;
 use crate::kernel::event::ToolResult;
 use crate::kernel::event::ToolStart;
 use crate::kernel::event::Usage;
+use crate::kernel::event::WaitNoticeKind;
 use crate::kernel::event::parse_task_list;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
@@ -451,6 +452,93 @@ impl PendingEffort {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitStatus {
+    pub seq: u64,
+    pub kind: WaitNoticeKind,
+    pub elapsed_ms: u64,
+    pub outage_elapsed_ms: u64,
+    pub remaining_delay_ms: u64,
+    pub attempt: u32,
+    pub max: u32,
+    pub last_tick: Instant,
+}
+
+pub fn format_short_duration(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins < 60 {
+        if secs == 0 {
+            return format!("{mins}m");
+        }
+        return format!("{mins}m {secs}s");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if rem_mins == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {rem_mins}m")
+    }
+}
+
+fn format_prose_duration(ms: u64) -> String {
+    if ms >= 60_000 {
+        let mins = (ms + 30_000) / 60_000;
+        if mins == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{mins} minutes")
+        }
+    } else {
+        let secs = ((ms + 500) / 1_000).max(1);
+        if secs >= 60 {
+            "1 minute".to_string()
+        } else if secs == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{secs} seconds")
+        }
+    }
+}
+
+fn bad_network_stop_notice(error: &ModelError) -> Option<String> {
+    let headline = match error.category.as_str() {
+        "connection" => {
+            let duration = format_prose_duration(error.elapsed_ms);
+            format!(
+                "Could not reach the model service for {duration}. Check your network, then send again."
+            )
+        }
+        "timeout" if error.code.as_deref() == Some("response_head_timeout") => {
+            let attempts = error.attempts.unwrap_or(1).max(1);
+            let tries = if attempts == 1 {
+                "1 try".to_string()
+            } else {
+                format!("{attempts} tries")
+            };
+            let duration = format_prose_duration(error.elapsed_ms);
+            format!(
+                "The model service did not respond ({tries}, {duration}). Try again later or switch models with /model."
+            )
+        }
+        "unexpected_html" => {
+            "Received a web page instead of a model reply. You may need to sign in to this Wi-Fi, or a proxy is in the way."
+                .to_string()
+        }
+        _ => return None,
+    };
+    Some(if error.message.is_empty() {
+        headline
+    } else {
+        format!("{headline}\n  {}", error.message)
+    })
+}
+
 pub struct UiState {
     pub transcript: Transcript,
     pub composer: Composer,
@@ -490,6 +578,8 @@ pub struct UiState {
     pub live_cards: Vec<LiveCard>,
     pub spinner_fed: bool,
     pub discarded_segment: bool,
+    pub wait_status: Option<WaitStatus>,
+    pub last_wait_seq: u64,
     pub model_error: Option<ModelError>,
     pub run_draft: Option<String>,
     pub feedback: feedback::Feedback,
@@ -620,6 +710,8 @@ impl UiState {
             live_cards: Vec::new(),
             spinner_fed: false,
             discarded_segment: false,
+            wait_status: None,
+            last_wait_seq: 0,
             model_error: None,
             run_draft: None,
             feedback: feedback::Feedback::from_env(),
@@ -908,6 +1000,8 @@ impl UiState {
         };
         self.mcp.acknowledge();
         self.newline.first_message_sent = true;
+        self.wait_status = None;
+        self.last_wait_seq = 0;
         self.phase = Phase::Generating(Generating {
             work: Work::Turn,
             started: self.clock,
@@ -922,6 +1016,8 @@ impl UiState {
     }
 
     pub fn start_compacting(&mut self) {
+        self.wait_status = None;
+        self.last_wait_seq = 0;
         self.phase = Phase::Generating(Generating {
             work: Work::Compaction,
             started: self.clock,
@@ -1450,6 +1546,18 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Focus(focused) => attach::focus(state, focused),
         Event::Share(answer) => attach::answered(state, answer),
         Event::Tick => {
+            if let Some(ws) = state.wait_status.as_mut() {
+                let dt_ms = now
+                    .saturating_duration_since(ws.last_tick)
+                    .as_millis()
+                    .min(1_500) as u64;
+                ws.last_tick = now;
+                ws.elapsed_ms = ws.elapsed_ms.saturating_add(dt_ms);
+                if ws.kind == WaitNoticeKind::Unreachable {
+                    ws.outage_elapsed_ms = ws.outage_elapsed_ms.saturating_add(dt_ms);
+                }
+                ws.remaining_delay_ms = ws.remaining_delay_ms.saturating_sub(dt_ms);
+            }
             state.viewer_debounce.note_idle();
             let mut fx = attach::tick(state);
             if state.dialog.is_some()
@@ -1939,6 +2047,7 @@ impl UiState {
 fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
     match event {
         CoreEvent::TextChunk(text) => {
+            state.wait_status = None;
             state.collapse_thinking();
             let idx = match state.segment_cell {
                 Some(idx) => idx,
@@ -1962,12 +2071,13 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
         CoreEvent::OutputSegmentEnd(end) => {
             match end.disposition {
                 Disposition::Continued => state.continue_cell = state.segment_cell,
-                Disposition::Discarded => state.discarded_segment = true,
+                Disposition::Discarded => state.discarded_segment = false,
                 _ => {}
             }
             state.close_segment();
         }
         CoreEvent::ThinkingChunk(text) => {
+            state.wait_status = None;
             let clock = state.clock;
             if let Some(g) = state.generating_mut() {
                 g.thinking
@@ -1990,6 +2100,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             }
         }
         CoreEvent::ToolStart(start) => {
+            state.wait_status = None;
             state.collapse_thinking();
             state.close_segment();
             if let Some(g) = state.generating_mut() {
@@ -2084,24 +2195,50 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.model_error = Some(error);
         }
         CoreEvent::RetryNotice(r) => {
-            let secs = r.delay_ms.div_ceil(1000);
-            if state.discarded_segment {
-                state.discarded_segment = false;
+            state.discarded_segment = false;
+            if r.retracted_visible_output {
                 state.transcript.push(
                     CellKind::Notice,
-                    &format!(
-                        "  ⎿  The reply above broke off and is discarded. Retrying in {secs}s… (attempt {}/{})",
-                        r.attempt, r.max
-                    ),
-                );
-            } else if r.attempt >= 3 {
-                state.transcript.push(
-                    CellKind::Notice,
-                    &format!("Retrying in {secs}s… (attempt {}/{})", r.attempt, r.max),
+                    "The reply above was cut off. Starting it again.",
                 );
             } else {
                 return Vec::new();
             }
+        }
+        CoreEvent::WaitNotice(notice) => {
+            if notice.seq != 0 && notice.seq < state.last_wait_seq {
+                return Vec::new();
+            }
+            if notice.seq != 0 {
+                state.last_wait_seq = notice.seq;
+            }
+            if notice.active {
+                if !state.is_generating() || stopping::current(state).is_some() {
+                    return Vec::new();
+                }
+                state.wait_status = Some(WaitStatus {
+                    seq: notice.seq,
+                    kind: notice.kind,
+                    elapsed_ms: notice.elapsed_ms,
+                    outage_elapsed_ms: notice.outage_elapsed_ms,
+                    remaining_delay_ms: notice.remaining_delay_ms,
+                    attempt: notice.attempt,
+                    max: notice.max,
+                    last_tick: state.clock,
+                });
+            } else {
+                state.wait_status = None;
+                if notice.leave_recovery_note {
+                    let outage = format_short_duration(notice.outage_elapsed_ms);
+                    state.transcript.push(
+                        CellKind::Notice,
+                        &format!("Offline for {outage}, then continued."),
+                    );
+                }
+            }
+        }
+        CoreEvent::RetryAttempt(_) => {
+            return Vec::new();
         }
         CoreEvent::Notification(n) => {
             state
@@ -2265,6 +2402,9 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
                     .unwrap_or_default();
                 return Some((CellKind::Error, left_out.notice(message)));
             }
+            if let Some(notice) = state.model_error.as_ref().and_then(bad_network_stop_notice) {
+                return Some((CellKind::Error, notice));
+            }
             let next = api_error_next(state);
             Some((
                 CellKind::Error,
@@ -2345,6 +2485,8 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     state.close_segment();
     state.continue_cell = None;
     state.discarded_segment = false;
+    state.wait_status = None;
+    state.last_wait_seq = 0;
     state.dialog = None;
     state.live_cards.clear();
     state.spinner_fed = false;

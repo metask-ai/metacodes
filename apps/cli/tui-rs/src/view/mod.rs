@@ -34,7 +34,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::NoticeTone;
 use crate::app::Phase;
 use crate::app::UiState;
+use crate::app::WaitStatus;
+use crate::app::format_short_duration;
+use crate::app::stopping;
 use crate::composer::complete;
+use crate::kernel::event::WaitNoticeKind;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
 use crate::term::newline::Reason;
@@ -760,7 +764,127 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
+fn wait_status_body(ws: &WaitStatus, frame_width: usize, width: u16) -> String {
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    match ws.kind {
+        WaitNoticeKind::WaitingHead => {
+            let elapsed = format_short_duration(ws.elapsed_ms);
+            candidates.push(format!(
+                "Still waiting for a response · {elapsed} · esc to stop"
+            ));
+            candidates.push("Still waiting for a response · esc to stop".to_string());
+        }
+        WaitNoticeKind::RetryingHeadTimeout => {
+            let elapsed = format_short_duration(ws.elapsed_ms);
+            let trying = if ws.max > 0 {
+                format!("trying again ({} of {})", ws.attempt, ws.max)
+            } else {
+                "trying again".to_string()
+            };
+            candidates.push(format!(
+                "No response after {elapsed} · {trying} · esc to stop"
+            ));
+            candidates.push(format!("No response · {trying} · esc to stop"));
+            candidates.push("No response · esc to stop".to_string());
+        }
+        WaitNoticeKind::WaitingBody => {
+            let elapsed = format_short_duration(ws.elapsed_ms);
+            candidates.push(format!("No new content for {elapsed} · esc to stop"));
+            candidates.push("No new content · esc to stop".to_string());
+        }
+        WaitNoticeKind::Unreachable => {
+            let outage = format_short_duration(ws.outage_elapsed_ms);
+            let rem_secs = ws.remaining_delay_ms.div_ceil(1000);
+            if rem_secs > 0 {
+                candidates.push(format!(
+                    "Can't reach the model service · offline {outage} · next try in {rem_secs}s · esc to stop"
+                ));
+            }
+            candidates.push(format!(
+                "Can't reach the model service · offline {outage} · esc to stop"
+            ));
+            candidates.push("Can't reach the model service · esc to stop".to_string());
+        }
+        WaitNoticeKind::ConnectionDropped => {
+            let rem_secs = ws.remaining_delay_ms.div_ceil(1000);
+            if rem_secs > 0 {
+                candidates.push(format!(
+                    "Connection dropped · next try in {rem_secs}s · esc to stop"
+                ));
+            }
+            candidates.push("Connection dropped · esc to stop".to_string());
+        }
+        WaitNoticeKind::ServiceBusy => {
+            let rem_secs = ws.remaining_delay_ms.div_ceil(1000);
+            let count = if ws.max > 0 {
+                format!(" ({} of {})", ws.attempt, ws.max)
+            } else {
+                String::new()
+            };
+            if rem_secs > 0 {
+                candidates.push(format!(
+                    "The service is busy · next try in {rem_secs}s{count} · esc to stop"
+                ));
+            }
+            if ws.max > 0 {
+                candidates.push(format!("The service is busy{count} · esc to stop"));
+            }
+            candidates.push("The service is busy · esc to stop".to_string());
+        }
+    }
+    if width == 0 {
+        return candidates.into_iter().next().unwrap_or_default();
+    }
+    let avail = (width as usize).saturating_sub(frame_width + 1);
+    for candidate in &candidates {
+        if cells(candidate) <= avail {
+            return candidate.clone();
+        }
+    }
+    let shortest = candidates.pop().unwrap_or_default();
+    fit_narrow_wait_body(&shortest, avail)
+}
+
+fn truncate_to_cells(text: &str, max: usize) -> &str {
+    let mut used = 0;
+    for (idx, g) in text.grapheme_indices(true) {
+        let w = usize::from(g.cell_width());
+        if used + w > max {
+            return &text[..idx];
+        }
+        used += w;
+    }
+    text
+}
+
+fn fit_narrow_wait_body(shortest: &str, avail: usize) -> String {
+    const SUFFIX: &str = " · esc to stop";
+    const ESC_ONLY: &str = "esc to stop";
+    const ELLIPSIS: &str = "…";
+    let suffix_w = cells(SUFFIX);
+    let ellipsis_w = cells(ELLIPSIS);
+    if let Some(reason) = shortest.strip_suffix(SUFFIX)
+        && avail > suffix_w + ellipsis_w
+    {
+        let head = truncate_to_cells(reason, avail - suffix_w - ellipsis_w).trim_end();
+        if !head.is_empty() {
+            return format!("{head}{ELLIPSIS}{SUFFIX}");
+        }
+    }
+    if avail >= suffix_w {
+        return SUFFIX.to_string();
+    }
+    if avail >= cells(ESC_ONLY) {
+        return ESC_ONLY.to_string();
+    }
+    truncate_to_cells(ESC_ONLY, avail).to_string()
+}
+
 pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
+    spinner_line_for_width(state, state.width)
+}
+
+fn spinner_line_for_width(state: &UiState, width: u16) -> Option<Line<'static>> {
     let Phase::Generating(g) = &state.phase else {
         return None;
     };
@@ -771,6 +895,15 @@ pub fn spinner_line(state: &UiState) -> Option<Line<'static>> {
     } else {
         SPINNER_FRAMES_ASCII[tick % SPINNER_FRAMES_ASCII.len()]
     };
+    if let Some(ws) = state.wait_status.as_ref()
+        && stopping::current(state).is_none()
+    {
+        let body = wait_status_body(ws, cells(frame), width);
+        return Some(Line::from(vec![
+            Span::styled(frame.to_string(), theme::accent()),
+            Span::raw(format!(" {body}")),
+        ]));
+    }
     let verb = g.waiting.unwrap_or(g.verb);
     let label = match &g.current_tool {
         Some(tool) => format!("{verb} · {tool}"),
@@ -826,7 +959,7 @@ fn generating_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
             out.push(Line::styled(format!("{lead}{row}"), theme::dim()));
         }
     }
-    if let Some(line) = spinner_line(state) {
+    if let Some(line) = spinner_line_for_width(state, width) {
         out.push(line);
     }
     for card in &state.live_cards {

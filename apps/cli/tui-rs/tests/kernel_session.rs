@@ -502,11 +502,23 @@ fn a_refused_request_ends_the_run_with_the_provider_error() {
             "{end:?}"
         );
         assert_eq!(end.stop, Some(metacodes_tui::kernel::StopReason::ApiError));
-        let seen = format!("{:?}", inbox.seen);
-        assert!(
-            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\", code: Some(\"invalid_request_error\"), retry_after_ms: None, retry: Some(\"not_retryable\"), http_status: Some(400), request_id: None, attempts: Some(1) })"),
-            "{seen}"
-        );
+        let model_error = inbox
+            .seen
+            .iter()
+            .find_map(|m| match m {
+                KernelMsg::Event(metacodes_tui::kernel::CoreEvent::ModelError(e)) => Some(e),
+                _ => None,
+            })
+            .expect("model_error event");
+        assert_eq!(model_error.category, "invalid_request");
+        assert_eq!(model_error.message, "MOCK-BAD-REQUEST");
+        assert_eq!(model_error.code.as_deref(), Some("invalid_request_error"));
+        assert_eq!(model_error.retry_after_ms, None);
+        assert_eq!(model_error.retry.as_deref(), Some("not_retryable"));
+        assert_eq!(model_error.http_status, Some(400));
+        assert_eq!(model_error.request_id, None);
+        assert_eq!(model_error.attempts, Some(1));
+        assert!(!model_error.synthetic_message);
     });
 }
 
