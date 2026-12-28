@@ -4407,3 +4407,42 @@ fn replayInterruptedAnswer(a: std.mem.Allocator) !void {
 test "an interrupted chat answer releases everything it queued when an allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, replayInterruptedAnswer, .{});
 }
+
+test "serializeOpenAIRequest synthesizes items for external array schemas and preserves complete schemas" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    const missing_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\"},\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\"}}}",
+        .{},
+    )).object;
+    const tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = missing_props },
+    }};
+    const body = try serializeOpenAIRequest(std.testing.allocator, "gemini-2.5-pro", &msgs, null, &tools, null, null);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tags\":{\"type\":\"array\",\"items\":{}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"matrix\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{}}}") != null);
+
+    const complete_props = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        a,
+        "{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}",
+        .{},
+    )).object;
+    const complete_tools = [_]json_mod.ToolDefinition{.{
+        .name = "ext_tool",
+        .description = "external",
+        .input_schema = .{ .type = "object", .properties = complete_props },
+    }};
+    const complete_body = try serializeOpenAIRequest(std.testing.allocator, "gemini-2.5-pro", &msgs, null, &complete_tools, null, null);
+    defer std.testing.allocator.free(complete_body);
+    try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
+}
