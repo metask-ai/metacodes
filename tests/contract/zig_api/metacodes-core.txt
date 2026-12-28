@@ -4416,6 +4416,7 @@ metacodes-core.job_registry.JobEntry.exit_observed: bool = false
 metacodes-core.job_registry.JobEntry.ended_ms: ?util_time.Millis = null
 metacodes-core.job_registry.JobEntry.status: JobStatus = .running
 metacodes-core.job_registry.JobEntry.exit_code: ?i32 = null
+metacodes-core.job_registry.JobEntry.signal: ?u8 = null
 metacodes-core.job_registry.JobEntry.retention: Retention = .background
 metacodes-core.job_registry.JobEntry.stdout_read_offset: u64 = 0
 metacodes-core.job_registry.JobEntry.stderr_read_offset: u64 = 0
@@ -4434,6 +4435,7 @@ metacodes-core.job_registry.JobExitEvent: struct
 metacodes-core.job_registry.JobExitEvent.id: [12]u8
 metacodes-core.job_registry.JobExitEvent.status: JobStatus
 metacodes-core.job_registry.JobExitEvent.exit_code: ?i32
+metacodes-core.job_registry.JobExitEvent.signal: ?u8 = null
 metacodes-core.job_registry.JobExitEvent.started_ms: util_time.Millis
 metacodes-core.job_registry.JobExitEvent.ended_ms: ?util_time.Millis
 metacodes-core.job_registry.JobExitEvent.command_preview: []u8
