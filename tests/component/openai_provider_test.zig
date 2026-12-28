@@ -935,7 +935,9 @@ test "PostToolUse: 800 KiB additionalContext is truncated to 16 KiB before reach
     const result = try agent_loop.run(&conv, client.provider(), tool_defs, &perm, .{ .max_turns = 4, .dyn_registry = &dyn }, &be, a);
     try std.testing.expectEqual(agent_loop.StopReason.end_turn, result.stop_reason);
 
-    const body = srv.lastRequest().?.body();
-    try std.testing.expect(body.len < 48 * 1024);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    const req1_body = srv.requestAt(0).?.body();
+    const body = srv.requestAt(1).?.body();
+    try std.testing.expect(body.len <= req1_body.len + 16 * 1024 + 4 * 1024);
     try std.testing.expect(std.mem.indexOf(u8, body, "...[additionalContext truncated: omitted 802816 of 819200 bytes (16 KiB limit)]") != null);
 }
