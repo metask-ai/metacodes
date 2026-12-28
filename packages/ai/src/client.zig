@@ -2902,6 +2902,7 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
         listener: pnet.Listener,
         stop_flag: std.atomic.Value(bool) = .init(false),
         accepted: std.atomic.Value(u32) = .init(0),
+        drained_ok: std.atomic.Value(u32) = .init(0),
         thread: std.Thread = undefined,
 
         fn run(self: *@This()) void {
@@ -2910,12 +2911,8 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
                 if (self.stop_flag.load(.acquire)) break;
                 const conn = pnet.acceptConn(self.listener.sock) orelse continue;
                 _ = self.accepted.fetchAdd(1, .acq_rel);
-                var buf: [4096]u8 = undefined;
-                if (pnet.pollReadable(conn, 2_000)) {
-                    var n = pnet.recv(conn, &buf);
-                    while (n > 0 and pnet.pollReadable(conn, 20)) {
-                        n = pnet.recv(conn, &buf);
-                    }
+                if (http_connection.drainTlsClientHelloForTest(conn)) {
+                    _ = self.drained_ok.fetchAdd(1, .acq_rel);
                 }
                 pnet.shutdownSocket(conn);
                 pnet.closeSocket(conn);
@@ -2926,6 +2923,7 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
         listener: pnet.Listener,
         stop_flag: std.atomic.Value(bool) = .init(false),
         accepted: std.atomic.Value(u32) = .init(0),
+        rst_applied: std.atomic.Value(u32) = .init(0),
         thread: std.Thread = undefined,
 
         fn run(self: *@This()) void {
@@ -2934,16 +2932,17 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
                 if (self.stop_flag.load(.acquire)) break;
                 const conn = pnet.acceptConn(self.listener.sock) orelse continue;
                 _ = self.accepted.fetchAdd(1, .acq_rel);
-                var buf: [128]u8 = undefined;
-                if (pnet.pollReadable(conn, 2_000)) {
-                    _ = pnet.recv(conn, &buf);
+                _ = http_connection.drainTlsClientHelloForTest(conn);
+                if (http_connection.setSocketLingerZeroForTest(conn)) {
+                    _ = self.rst_applied.fetchAdd(1, .acq_rel);
                 }
                 pnet.closeSocket(conn);
             }
         }
     };
+    const ExpectKind = enum { eof, rst };
     const Expect = struct {
-        fn err(client: *Client, expected: anyerror, res: anyerror!RequestResult) !void {
+        fn err(client: *Client, expected: anyerror, kind: ExpectKind, res: anyerror!RequestResult) !void {
             if (res) |val| {
                 switch (val) {
                     .full_body => |fb| client.allocator.free(fb.body),
@@ -2957,9 +2956,9 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
                 http_connection.printTlsObsDiagnostic(expected, null);
                 return error.TestExpectedError;
             } else |actual| {
-                if (actual != expected) {
-                    http_connection.printTlsObsDiagnostic(expected, actual);
-                    return error.TestUnexpectedError;
+                switch (kind) {
+                    .eof => try http_connection.expectTlsEofErrorForTest(expected, actual),
+                    .rst => try http_connection.expectTlsRstErrorForTest(expected, actual),
                 }
             }
         }
@@ -2967,23 +2966,31 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
 
     const listener = try pnet.listenLoopback(0, 8);
     var srv = EofServer{ .listener = listener };
-    srv.thread = try std.Thread.spawn(.{}, EofServer.run, .{&srv});
+    var srv_started = false;
     defer {
-        srv.stop_flag.store(true, .release);
-        pnet.shutdownSocket(srv.listener.sock);
-        srv.thread.join();
+        if (srv_started) {
+            srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(srv.listener.sock);
+            srv.thread.join();
+        }
         pnet.closeSocket(srv.listener.sock);
     }
+    srv.thread = try std.Thread.spawn(.{}, EofServer.run, .{&srv});
+    srv_started = true;
 
     const rst_listener = try pnet.listenLoopback(0, 8);
     var rst_srv = RstServer{ .listener = rst_listener };
-    rst_srv.thread = try std.Thread.spawn(.{}, RstServer.run, .{&rst_srv});
+    var rst_srv_started = false;
     defer {
-        rst_srv.stop_flag.store(true, .release);
-        pnet.shutdownSocket(rst_srv.listener.sock);
-        rst_srv.thread.join();
+        if (rst_srv_started) {
+            rst_srv.stop_flag.store(true, .release);
+            pnet.shutdownSocket(rst_srv.listener.sock);
+            rst_srv.thread.join();
+        }
         pnet.closeSocket(rst_srv.listener.sock);
     }
+    rst_srv.thread = try std.Thread.spawn(.{}, RstServer.run, .{&rst_srv});
+    rst_srv_started = true;
 
     var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
     defer io_rt.deinit();
@@ -3005,6 +3012,7 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
     try Expect.err(
         &moved_client,
         error.ConnectionResetByPeer,
+        .eof,
         moved_client.doRequest("{}", false, null, null, 1024),
     );
     try std.testing.expectEqual(@intFromPtr(&moved_client.observe_io), moved_client.observe_io.bound_self.load(.acquire));
@@ -3019,11 +3027,13 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
     try Expect.err(
         &moved_again,
         error.ConnectionResetByPeer,
+        .eof,
         moved_again.doRequest("{}", false, null, null, 1024),
     );
     try std.testing.expectEqual(@intFromPtr(&moved_again.observe_io), moved_again.observe_io.bound_self.load(.acquire));
     try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_again.observe_io)), moved_again.http_client.io.userdata);
     try std.testing.expectEqual(@as(u32, 2), srv.accepted.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), srv.drained_ok.load(.acquire));
 
     {
         var bound_before_move = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
@@ -3042,8 +3052,10 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
         try Expect.err(
             &rst_client,
             error.ConnectionResetByPeer,
+            .rst,
             rst_client.doRequest("{}", false, null, null, 1024),
         );
         try std.testing.expectEqual(@as(u32, 1), rst_srv.accepted.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), rst_srv.rst_applied.load(.acquire));
     }
 }
