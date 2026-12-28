@@ -14295,7 +14295,7 @@ metacodes-core.protocol.ui_backend.CoreEvent.context_warning: struct { current_t
 metacodes-core.protocol.ui_backend.CoreEvent.auto_compact: struct { dropped: u32, kept: u32, before_tokens: u64 = 0, after_tokens: u64 = 0, cause: []const u8 = "trigger", }
 metacodes-core.protocol.ui_backend.CoreEvent.context_projection: struct { kind: []const u8, changed_items: u32, bytes_before: u64, bytes_after: u64, active_messages: u32, cause: []const u8, }
 metacodes-core.protocol.ui_backend.CoreEvent.input_adopted: struct { input_id: u64, sequence: u32, turn: u32, }
-metacodes-core.protocol.ui_backend.CoreEvent.retry_notice: struct { attempt: u32, next_attempt: u32 = 0, max: u32, delay_ms: u64, outage_elapsed_ms: u64 = 0, retracted_visible_output: bool = false, reason: RetryReason = .connection_failed, }
+metacodes-core.protocol.ui_backend.CoreEvent.retry_notice: struct { attempt: u32, max: u32, delay_ms: u64, next_attempt: u32 = 0, outage_elapsed_ms: u64 = 0, retracted_visible_output: bool = false, reason: RetryReason = .connection_failed, }
 metacodes-core.protocol.ui_backend.CoreEvent.wait_notice: WaitNotice
 metacodes-core.protocol.ui_backend.CoreEvent.retry_attempt: struct { attempt: u32, max: u32, outage_elapsed_ms: u64 = 0, reason: RetryReason = .connection_failed, }
 metacodes-core.protocol.ui_backend.CoreEvent.environment_fault: struct { tool: []const u8, code: []const u8, detail: []const u8, count: u32, limit: u32, }

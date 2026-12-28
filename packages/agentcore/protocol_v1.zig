@@ -270,9 +270,9 @@ pub fn eventWithFlags(arena: std.mem.Allocator, value: InternalEvent, flags: u64
         } },
         .retry_notice => |v| .{ .retry_notice = .{
             .attempt = v.attempt,
-            .next_attempt = v.next_attempt,
             .max = v.max,
             .delay_ms = v.delay_ms,
+            .next_attempt = v.next_attempt,
             .outage_elapsed_ms = v.outage_elapsed_ms,
             .retracted_visible_output = v.retracted_visible_output,
             .reason = projectRetryReason(v.reason),
