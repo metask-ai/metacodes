@@ -1203,9 +1203,9 @@ writes plain non-spinning wait lines (`Still waiting for a response · <elapsed>
 or `No new content for <elapsed>`) to stderr; stdout and `--json` are unchanged.
 With `--stream-json`, stdout additionally emits `wait_notice` (`seq`, `active`,
 `kind`, `elapsed_ms`, `remaining_delay_ms`, `attempt`, `max`, `reason`,
-`leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`,
-`next_attempt`, `max`, `delay_ms`, `outage_elapsed_ms`,
-`retracted_visible_output`, `reason`), and `retry_attempt` (`attempt`, `max`,
+`leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`, `max`,
+`delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
+`reason`), and `retry_attempt` (`attempt`, `max`,
 `outage_elapsed_ms`, `reason`) NDJSON events.
 `metacodes runner` (and the AgentCore bundle's standalone `metacodes-runner`)
 takes the same print-mode options and prints the same

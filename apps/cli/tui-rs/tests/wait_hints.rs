@@ -170,7 +170,7 @@ fn twenty_retries_do_not_spam_transcript_and_thirty_second_recovery_leaves_one_n
         emit(
             &mut d,
             &format!(
-                r#"{{"retry_notice":{{"attempt":{attempt},"next_attempt":{},"max":64,"delay_ms":1000,"outage_elapsed_ms":{},"retracted_visible_output":false,"reason":"connection_failed"}}}}"#,
+                r#"{{"retry_notice":{{"attempt":{attempt},"max":64,"delay_ms":1000,"next_attempt":{},"outage_elapsed_ms":{},"retracted_visible_output":false,"reason":"connection_failed"}}}}"#,
                 attempt + 1,
                 attempt as u64 * 1000
             ),
@@ -219,7 +219,7 @@ fn cut_off_notice_appears_only_when_visible_output_was_retracted() {
     );
     emit(
         &mut d,
-        r#"{"retry_notice":{"attempt":1,"next_attempt":2,"max":3,"delay_ms":1000,"outage_elapsed_ms":1000,"retracted_visible_output":false,"reason":"stream_interrupted"}}"#,
+        r#"{"retry_notice":{"attempt":1,"max":3,"delay_ms":1000,"next_attempt":2,"outage_elapsed_ms":1000,"retracted_visible_output":false,"reason":"stream_interrupted"}}"#,
     );
     assert!(
         d.state
@@ -233,7 +233,7 @@ fn cut_off_notice_appears_only_when_visible_output_was_retracted() {
 
     emit(
         &mut d,
-        r#"{"retry_notice":{"attempt":2,"next_attempt":3,"max":3,"delay_ms":3000,"outage_elapsed_ms":4000,"retracted_visible_output":true,"reason":"stream_interrupted"}}"#,
+        r#"{"retry_notice":{"attempt":2,"max":3,"delay_ms":3000,"next_attempt":3,"outage_elapsed_ms":4000,"retracted_visible_output":true,"reason":"stream_interrupted"}}"#,
     );
     let notices: Vec<&str> = d
         .state

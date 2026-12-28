@@ -117,10 +117,10 @@ pub struct Notification {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RetryNotice {
     pub attempt: u32,
-    #[serde(default)]
-    pub next_attempt: u32,
     pub max: u32,
     pub delay_ms: u64,
+    #[serde(default)]
+    pub next_attempt: u32,
     #[serde(default)]
     pub outage_elapsed_ms: u64,
     #[serde(default)]

@@ -168,9 +168,9 @@ its turn, budget, tool-loop or stall limit), 2 when it suspended waiting for
 With `--json --stream-json`, stdout carries one NDJSON event per line, the
 same events `metacodes` prints—including `wait_notice` (`seq`, `active`,
 `kind`, `elapsed_ms`, `remaining_delay_ms`, `attempt`, `max`, `reason`,
-`leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`,
-`next_attempt`, `max`, `delay_ms`, `outage_elapsed_ms`,
-`retracted_visible_output`, `reason`), and `retry_attempt` (`attempt`, `max`,
+`leave_recovery_note`, `outage_elapsed_ms`), `retry_notice` (`attempt`, `max`,
+`delay_ms`, `next_attempt`, `outage_elapsed_ms`, `retracted_visible_output`,
+`reason`), and `retry_attempt` (`attempt`, `max`,
 `outage_elapsed_ms`, `reason`)—ending with the single `result` event;
 diagnostics go to stderr. With `-p` or `-p --json` (without `--stream-json`),
 waiting for response headers (20s, then every 1m) or new body content (60s,

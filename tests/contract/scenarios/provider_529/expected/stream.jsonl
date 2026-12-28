@@ -1,5 +1,5 @@
 {"type":"turn_begin","turn":1}
-{"type":"retry_notice","attempt":1,"next_attempt":2,"max":2,"delay_ms":<N>,"outage_elapsed_ms":<N>,"retracted_visible_output":false,"reason":"overloaded"}
+{"type":"retry_notice","attempt":1,"max":2,"delay_ms":<N>,"next_attempt":2,"outage_elapsed_ms":<N>,"retracted_visible_output":false,"reason":"overloaded"}
 {"type":"retry_attempt","attempt":2,"max":2,"outage_elapsed_ms":<N>,"reason":"overloaded"}
 {"type":"run_end","turns":0,"tool_calls":0,"stop_reason":"api_error"}
 {"type":"result","stop_reason":"api_error","turns":0,"tool_calls":0,"continuations":0,"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cost_usd":0.000000,"usage_status":"unknown","text":"","text_kind":"none","file_changes":{"schema_version":"metacodes-file-change-v1","truncated":false,"changes":[]}}

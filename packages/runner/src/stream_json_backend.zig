@@ -217,8 +217,8 @@ pub const StreamJsonBackend = struct {
                 return;
             },
             .retry_notice => |r| try w.print(
-                "{{\"type\":\"retry_notice\",\"attempt\":{d},\"next_attempt\":{d},\"max\":{d},\"delay_ms\":{d},\"outage_elapsed_ms\":{d},\"retracted_visible_output\":{},\"reason\":\"{s}\"}}\n",
-                .{ r.attempt, r.next_attempt, r.max, r.delay_ms, r.outage_elapsed_ms, r.retracted_visible_output, @tagName(r.reason) },
+                "{{\"type\":\"retry_notice\",\"attempt\":{d},\"max\":{d},\"delay_ms\":{d},\"next_attempt\":{d},\"outage_elapsed_ms\":{d},\"retracted_visible_output\":{},\"reason\":\"{s}\"}}\n",
+                .{ r.attempt, r.max, r.delay_ms, r.next_attempt, r.outage_elapsed_ms, r.retracted_visible_output, @tagName(r.reason) },
             ),
             .retry_attempt => |r| try w.print(
                 "{{\"type\":\"retry_attempt\",\"attempt\":{d},\"max\":{d},\"outage_elapsed_ms\":{d},\"reason\":\"{s}\"}}\n",
@@ -827,9 +827,9 @@ test "StreamJsonBackend: wait_notice, retry_notice, retry_attempt serialize as s
     be.emitEvent(sid, .{ .text_chunk = "\xa4" });
     be.emitEvent(sid, .{ .retry_notice = .{
         .attempt = 1,
-        .next_attempt = 2,
         .max = 64,
         .delay_ms = 1000,
+        .next_attempt = 2,
         .outage_elapsed_ms = 2500,
         .retracted_visible_output = true,
         .reason = .stream_interrupted,
@@ -865,10 +865,14 @@ test "StreamJsonBackend: wait_notice, retry_notice, retry_attempt serialize as s
             try std.testing.expect((obj.get("reason") orelse return error.MissingField) == .null);
         } else if (std.mem.eql(u8, kind_val.string, "retry_notice")) {
             saw_retry_notice = true;
+            try std.testing.expectEqualStrings(
+                "{\"type\":\"retry_notice\",\"attempt\":1,\"max\":64,\"delay_ms\":1000,\"next_attempt\":2,\"outage_elapsed_ms\":2500,\"retracted_visible_output\":true,\"reason\":\"stream_interrupted\"}",
+                line,
+            );
             try std.testing.expectEqual(@as(i64, 1), (obj.get("attempt") orelse return error.MissingField).integer);
-            try std.testing.expectEqual(@as(i64, 2), (obj.get("next_attempt") orelse return error.MissingField).integer);
             try std.testing.expectEqual(@as(i64, 64), (obj.get("max") orelse return error.MissingField).integer);
             try std.testing.expectEqual(@as(i64, 1000), (obj.get("delay_ms") orelse return error.MissingField).integer);
+            try std.testing.expectEqual(@as(i64, 2), (obj.get("next_attempt") orelse return error.MissingField).integer);
             try std.testing.expectEqual(@as(i64, 2500), (obj.get("outage_elapsed_ms") orelse return error.MissingField).integer);
             try std.testing.expect((obj.get("retracted_visible_output") orelse return error.MissingField).bool);
             try std.testing.expectEqualStrings("stream_interrupted", (obj.get("reason") orelse return error.MissingField).string);

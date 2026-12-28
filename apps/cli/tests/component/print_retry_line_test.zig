@@ -241,6 +241,10 @@ test "L2 metacodes -p --stream-json emits retry_notice and retry_attempt events 
         const kind = obj.get("type") orelse continue;
         if (std.mem.eql(u8, kind.string, "retry_notice")) {
             saw_retry_notice = true;
+            const delay_pos = std.mem.indexOf(u8, line, "\"delay_ms\":") orelse return error.MissingField;
+            const next_pos = std.mem.indexOf(u8, line, "\"next_attempt\":") orelse return error.MissingField;
+            try testing.expect(std.mem.startsWith(u8, line, "{\"type\":\"retry_notice\",\"attempt\":1,\"max\":"));
+            try testing.expect(delay_pos < next_pos);
             try testing.expectEqual(@as(i64, 1), (obj.get("attempt") orelse return error.MissingField).integer);
             try testing.expectEqual(@as(i64, 2), (obj.get("next_attempt") orelse return error.MissingField).integer);
             try testing.expectEqualStrings("overloaded", (obj.get("reason") orelse return error.MissingField).string);
