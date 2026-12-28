@@ -1029,8 +1029,7 @@ pub fn runPostToolUse(
             }
         }
     }
-    if (acc.items.len == 0) return null;
-    return acc.toOwnedSlice(alloc) catch null;
+    return finalizeAdditionalContext(alloc, &acc);
 }
 
 /// 生命周期 hook 通用 runner(Stop / PreCompact / PostCompact —— 无 tool matcher,全触发)。
@@ -1066,8 +1065,7 @@ pub fn runLifecycleHooks(
             }
         }
     }
-    if (acc.items.len == 0) return null;
-    return acc.toOwnedSlice(alloc) catch null;
+    return finalizeAdditionalContext(alloc, &acc);
 }
 
 /// 单 hook 的完整结果:block 决策 + updatedInput(owned)+ additionalContext(owned)。
@@ -1102,6 +1100,31 @@ const HookRun = union(enum) {
 };
 
 const HOOK_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
+const MAX_ADDITIONAL_CONTEXT_BYTES: usize = 16 * 1024;
+
+fn capAdditionalContext(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (std.unicode.utf8ValidateSlice(text)) {
+        return capValidUtf8AdditionalContext(alloc, text);
+    }
+    var repaired_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer repaired_writer.deinit();
+    util_json.writeUtf8Repaired(&repaired_writer.writer, text) catch return error.OutOfMemory;
+    const repaired = try repaired_writer.toOwnedSlice();
+    defer alloc.free(repaired);
+    return capValidUtf8AdditionalContext(alloc, repaired);
+}
+
+fn capValidUtf8AdditionalContext(alloc: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    if (text.len <= MAX_ADDITIONAL_CONTEXT_BYTES) return alloc.dupe(u8, text);
+    const kept = utf8Prefix(text, MAX_ADDITIONAL_CONTEXT_BYTES);
+    const omitted = text.len - kept.len;
+    return std.fmt.allocPrint(alloc, "{s}\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ kept, omitted, text.len });
+}
+
+fn finalizeAdditionalContext(alloc: std.mem.Allocator, acc: *std.ArrayList(u8)) ?[]u8 {
+    if (acc.items.len == 0) return null;
+    return capAdditionalContext(alloc, acc.items) catch null;
+}
 const STARTED_MARK = "\x1e";
 
 const POWERSHELL_EXIT_TAIL =
@@ -2855,4 +2878,85 @@ test "hooks: output larger than 4 KiB completes without being killed" {
     try testing.expect(stop_res.blocked);
     try testing.expect(stop_res.reason != null);
     try testing.expectEqual(MAX_REASON_BYTES, stop_res.reason.?.len);
+}
+
+test "hooks: output_cut_off takes precedence over signal-ended classification" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const alloc = testing.allocator;
+
+    const over_cap_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; yes X | head -c 1100000; exit 0" }};
+    const over_cap_entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &over_cap_cmds }};
+    const over_cap_set = HookSet{ .pre_tool_use = &over_cap_entries, .allocator = alloc };
+    const over_cap_res = preAtExit(&over_cap_set, alloc, null);
+    defer if (over_cap_res.modified_input) |mi| alloc.free(mi);
+    try expectLost(over_cap_res, .output_cut_off);
+    try noticeContains(over_cap_res.outcome.lost, "so its verdict was cut off; the tool call was blocked.");
+
+    const sig_cmds = [_]HookCommand{.{ .command = "cat >/dev/null; kill -TERM $$" }};
+    const sig_entries = [_]HookEntry{.{ .matcher = "Bash", .commands = &sig_cmds }};
+    const sig_set = HookSet{ .pre_tool_use = &sig_entries, .allocator = alloc };
+    const sig_res = preAtExit(&sig_set, alloc, null);
+    defer if (sig_res.modified_input) |mi| alloc.free(mi);
+    try expectLost(sig_res, .ended_unexpectedly);
+    try noticeContains(sig_res.outcome.lost, "did not run to completion; the tool call was blocked.");
+}
+
+test "hooks: additionalContext caps single and accumulated output at 16 KiB on UTF-8 boundaries" {
+    const alloc = testing.allocator;
+
+    const cjk_count: usize = 5500;
+    var cjk_buf: std.ArrayList(u8) = .empty;
+    defer cjk_buf.deinit(alloc);
+    for (0..cjk_count) |_| try cjk_buf.appendSlice(alloc, "中");
+    const capped_cjk = try capAdditionalContext(alloc, cjk_buf.items);
+    defer alloc.free(capped_cjk);
+    try testing.expect(std.unicode.utf8ValidateSlice(capped_cjk));
+    const expected_prefix_len = (MAX_ADDITIONAL_CONTEXT_BYTES / 3) * 3;
+    const expected_omitted = cjk_buf.items.len - expected_prefix_len;
+    const expected_trailer = try std.fmt.allocPrint(alloc, "\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ expected_omitted, cjk_buf.items.len });
+    defer alloc.free(expected_trailer);
+    try testing.expect(std.mem.endsWith(u8, capped_cjk, expected_trailer));
+    try testing.expectEqual(expected_prefix_len + expected_trailer.len, capped_cjk.len);
+
+    if (builtin.os.tag == .windows) return;
+    const single_cmd = "cat >/dev/null; printf '{\"additionalContext\":\"'; head -c 16384 /dev/zero | tr '\\000' k; printf '\"}'; exit 0";
+    const multi_cmds = [_]HookCommand{
+        .{ .command = single_cmd },
+        .{ .command = single_cmd },
+        .{ .command = single_cmd },
+        .{ .command = single_cmd },
+    };
+    const multi_entries = [_]HookEntry{.{ .matcher = "*", .commands = &multi_cmds }};
+    const multi_set = HookSet{ .pre_tool_use = &.{}, .post_tool_use = &multi_entries, .allocator = alloc };
+    const combined = runPostToolUse(&multi_set, alloc, "Read", "{}", "\"ok\"", null);
+    defer if (combined) |c| alloc.free(c);
+    try testing.expect(combined != null);
+    const total_raw: usize = 4 * 16384 + 3;
+    const multi_trailer = try std.fmt.allocPrint(alloc, "\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ total_raw - MAX_ADDITIONAL_CONTEXT_BYTES, total_raw });
+    defer alloc.free(multi_trailer);
+    try testing.expect(std.mem.endsWith(u8, combined.?, multi_trailer));
+    try testing.expectEqual(MAX_ADDITIONAL_CONTEXT_BYTES + multi_trailer.len, combined.?.len);
+}
+
+test "hooks: malformed UTF-8 in additionalContext is repaired before enforcing the 16 KiB cap" {
+    const alloc = testing.allocator;
+
+    const short_bad = [_]u8{0xff} ** 100;
+    const short_capped = try capAdditionalContext(alloc, &short_bad);
+    defer alloc.free(short_capped);
+    try testing.expect(std.unicode.utf8ValidateSlice(short_capped));
+    try testing.expectEqual(@as(usize, 300), short_capped.len);
+    try testing.expect(std.mem.indexOf(u8, short_capped, "additionalContext truncated") == null);
+
+    const long_bad = [_]u8{0xff} ** 17000;
+    const long_capped = try capAdditionalContext(alloc, &long_bad);
+    defer alloc.free(long_capped);
+    try testing.expect(std.unicode.utf8ValidateSlice(long_capped));
+    const expected_prefix_len = (MAX_ADDITIONAL_CONTEXT_BYTES / 3) * 3;
+    const repaired_len = long_bad.len * 3;
+    const expected_omitted = repaired_len - expected_prefix_len;
+    const expected_trailer = try std.fmt.allocPrint(alloc, "\n...[additionalContext truncated: omitted {d} of {d} bytes (16 KiB limit)]", .{ expected_omitted, repaired_len });
+    defer alloc.free(expected_trailer);
+    try testing.expect(std.mem.endsWith(u8, long_capped, expected_trailer));
+    try testing.expectEqual(expected_prefix_len + expected_trailer.len, long_capped.len);
 }

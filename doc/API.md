@@ -2876,6 +2876,15 @@ captured before a timeout: an already printed denial still blocks, while an
 incomplete decision blocks the call. A `Stop` hook that already printed a
 denial keeps its reason under the existing Stop handling.
 
+`additionalContext` returned by `PostToolUse`, `PreCompact`, or `PostCompact`
+hooks (both from a single hook and accumulated across multiple hooks on the
+same event) is repaired with U+FFFD if it contains invalid UTF-8 bytes and then
+capped at 16 KiB (16384 UTF-8 bytes) on a valid UTF-8 codepoint boundary; when
+truncated, the trailer
+`\n...[additionalContext truncated: omitted <omitted> of <total> bytes (16 KiB limit)]`
+is appended, counting repaired UTF-8 bytes. `updatedInput` is not truncated
+and remains bounded only by the 1 MiB hook output capture limit.
+
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
 a slow shell start (PowerShell on Windows) does not use it up. Each such block
