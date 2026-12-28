@@ -140,8 +140,10 @@ fn parseWithMode(allocator: std.mem.Allocator, text: []const u8, lenient: bool) 
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
-    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch.allocator(), trimmed, .{}) catch
-        return error.InvalidDocument;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, scratch.allocator(), trimmed, .{}) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidDocument,
+    };
     if (root != .object) return error.InvalidDocument;
 
     if (root.object.get("schema_version")) |value| {
