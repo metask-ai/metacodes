@@ -1,0 +1,1 @@
+- An AgentCore Host request whose `request_json` nests arrays and objects more than 100 levels deep returns `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that nests that deep is treated as unreadable. A tool call whose arguments nest that deep does not run and ends with an `ArgumentsTooDeep` tool error.

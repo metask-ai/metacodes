@@ -556,8 +556,8 @@ scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
 in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
 prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
-`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
-`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+`CODEX_HOME`, `METACODES_HOME`, `METACODES_SESSIONS_DIR` and `METASK_HOME`
+unset, so a developer's `~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
 gate observes (#1229). The Cargo steps get the developer's toolchain as an
 explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
 `.cargo` and `.rustup` under the real `HOME`, or under the account's home
@@ -4975,7 +4975,7 @@ is in progress, call `jobs->list` with `{}` for an unconditional snapshot.
 Wait for the query to return before destroying the Session.
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
-with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
+with `status` `running`, `exited`, `killed` or `failed`. A Windows shell job that exits with a negative code is `exited` with that code in `exit_code`; a POSIX shell job ended by a signal remains `killed` with its negative signal number in `exit_code`. A `scheduled` job is
 `{"kind":"scheduled","id","next_fire_unix","recurring","dynamic_wakeup"}`,
 `recurring` being its cron expression or null for a one-shot job.
 `dynamic_wakeup` is always a boolean in this library, copied from the scheduler:
@@ -5501,10 +5501,13 @@ effect. It is `BUSY` while a background sub-agent runs. `problems` reports what 
 the CLI: `PreToolUse` before a tool call, `PostToolUse` after it, `Stop` at the
 end of a Run's final turn and `PreCompact`/`PostCompact` around a compaction
 inside a Run; a Host's own `session_control->compact` runs none.
-A `PreToolUse` hook that gives no complete verdict (it times out, the call's
-hooks run out of their shared time, its shell or program cannot start,
-PowerShell cannot parse it, its `shell` or `args` value is invalid, its output
-passes 4 KB, or the Run is stopped while it runs) blocks the call, unlike Claude Code,
+A `PreToolUse` hook that gives no complete verdict (it times out, ends by a
+POSIX signal or a Windows error status such as `0xC0000005` (an NTSTATUS value
+of error severity; ordinary negative exit codes such as `-1` do not count),
+the call's hooks run out of their shared time, its shell or program cannot
+start, PowerShell cannot parse it, its `shell` or `args` value is invalid,
+its output passes 4 KB, or the Run is stopped while it runs) blocks the call,
+unlike Claude Code,
 and the Session sends a `notification` event that names the hook and the
 cause ([API.md](API.md#pretooluse-hooks-that-give-no-complete-verdict)).
 

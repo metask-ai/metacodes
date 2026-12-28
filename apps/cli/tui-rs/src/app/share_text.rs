@@ -41,8 +41,19 @@ pub const TURN_AT_RISK: &str = "Warning: this turn may not have been saved in th
 pub const HANDOFF_IN_PROGRESS: &str =
     "session is being handed over to another app; try again in a few seconds";
 pub const TITLE_PREFIX: &str = "[read-only] ";
+pub const PENDING_MODEL_PREFIX: &str = "Model queued: ";
+pub const OPENING_WAIT_NOTICE: &str = "Session is still opening. Try again once it opens.";
+pub const TAKEOVER_WAIT_NOTICE: &str = "Continue this session first, then try again.";
 pub const DRAFT_MAX: usize = 60;
 pub const NAME_MAX: usize = 32;
+
+pub fn model_after_takeover(name: &str) -> String {
+    format!("{PENDING_MODEL_PREFIX}{name} will apply after you continue this session.")
+}
+
+pub fn model_after_open(name: &str) -> String {
+    format!("{PENDING_MODEL_PREFIX}{name} will apply once the session opens.")
+}
 
 pub fn app_name(raw: &str) -> Option<String> {
     let clean = crate::term::title::sanitize(raw);

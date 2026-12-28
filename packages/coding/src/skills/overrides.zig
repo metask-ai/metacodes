@@ -16,6 +16,7 @@
 //! takes `mutex`.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const sync = @import("platform").sync;
 const json_merge = @import("metacodes-base").util.json_merge;
@@ -131,7 +132,7 @@ pub const Overrides = struct {
             error.Unreadable => return error.SettingsUnreadable,
         } orelse "";
         const trimmed = std.mem.trim(u8, existing, " \t\r\n");
-        const document = std.json.parseFromSliceLeaky(
+        const document = json_depth.parseFromSliceLeaky(
             std.json.Value,
             arena,
             if (trimmed.len == 0) "{}" else trimmed,
@@ -154,7 +155,10 @@ pub const Overrides = struct {
             }
         }
 
-        const entries_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = entries }, .{});
+        const entries_json = json_depth.writeAlloc(arena, std.json.Value{ .object = entries }, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.JsonNestingTooDeep => return error.MalformedSettings,
+        };
         const merged = json_merge.mergeObjectFields(arena, existing, &.{
             .{ .key = SETTINGS_KEY, .json = entries_json },
         }) catch |err| switch (err) {
@@ -191,7 +195,7 @@ pub const Overrides = struct {
                 return;
             },
         } orelse return;
-        const document = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        const document = json_depth.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 log.warn("skill", "{s}: not valid JSON, skillOverrides ignored", .{path});

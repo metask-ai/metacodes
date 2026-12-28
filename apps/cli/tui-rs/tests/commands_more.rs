@@ -1102,7 +1102,7 @@ fn skills_dialog_cycles_searches_and_saves_overrides() {
         rows.contains("2 skills · enter/space to cycle, / to search, Esc to close"),
         "{rows}"
     );
-    assert!(rows.contains("⌕ Search skills…"), "{rows}");
+    assert!(rows.contains("  Search:\n"), "{rows}");
     assert!(
         rows.contains("❯ ✔ on         tidy · project · < 20 tok"),
         "{rows}"

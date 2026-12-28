@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const ids = @import("ids.zig");
@@ -123,7 +124,7 @@ pub fn suggestedKeyEnv(arena: std.mem.Allocator, id: []const u8) []const u8 {
 pub fn customSection(arena: std.mem.Allocator, text: []const u8) error{InvalidDocument}!?std.json.ObjectMap {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return null;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return error.InvalidDocument;
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return error.InvalidDocument;
     if (root != .object) return error.InvalidDocument;
     const section = root.object.get(config_store.CUSTOM_PROVIDERS_KEY) orelse return null;
     if (section != .object) return error.InvalidDocument;
@@ -132,7 +133,7 @@ pub fn customSection(arena: std.mem.Allocator, text: []const u8) error{InvalidDo
 
 pub fn entryText(arena: std.mem.Allocator, section: std.json.ObjectMap, id: []const u8) ?[]const u8 {
     const value = section.get(id) orelse return null;
-    return std.json.Stringify.valueAlloc(arena, value, .{}) catch null;
+    return json_depth.writeAlloc(arena, value, .{}) catch null;
 }
 
 pub fn buildHost(gpa: std.mem.Allocator, file: *const config_store.Store) ?*provider_host.Host {
@@ -142,7 +143,7 @@ pub fn buildHost(gpa: std.mem.Allocator, file: *const config_store.Store) ?*prov
 }
 
 pub fn storedOrigins(arena: std.mem.Allocator, entry_json: []const u8) []const []const u8 {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, entry_json, .{}) catch return &.{};
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, arena, entry_json, .{}) catch return &.{};
     if (root != .object) return &.{};
     const channels = root.object.get("channels") orelse return &.{};
     if (channels != .array) return &.{};
