@@ -153,7 +153,7 @@ pub const OpenAIClient = struct {
     pub fn deinit(self: *OpenAIClient) void {
         self.token_refresh.deinit(self.allocator);
         self.abort_registry.deinit(self.allocator);
-        self.observe_io.bind(&self.http_client);
+        self.observe_io.unbind(&self.http_client);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
         self.host_capabilities.deinit();
@@ -181,7 +181,6 @@ pub const OpenAIClient = struct {
 
     // ── Provider vtable ──────────────────────────────────────────────────────
     pub fn provider(self: *OpenAIClient) provider_mod.Provider {
-        self.observe_io.bind(&self.http_client);
         return .{
             .ctx = @ptrCast(self),
             .host_capabilities = &self.host_capabilities,

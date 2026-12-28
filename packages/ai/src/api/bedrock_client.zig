@@ -121,14 +121,13 @@ pub const BedrockClient = struct {
 
     pub fn deinit(self: *BedrockClient) void {
         self.abort_registry.deinit(self.allocator);
-        self.observe_io.bind(&self.http_client);
+        self.observe_io.unbind(&self.http_client);
         self.http_client.deinit();
         if (self.catalog) |*catalog| catalog.deinit();
         self.host_capabilities.deinit();
     }
 
     pub fn provider(self: *BedrockClient) provider_mod.Provider {
-        self.observe_io.bind(&self.http_client);
         return .{
             .ctx = @ptrCast(self),
             .host_capabilities = &self.host_capabilities,

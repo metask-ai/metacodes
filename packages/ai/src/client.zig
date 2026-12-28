@@ -1024,7 +1024,7 @@ pub const Client = struct {
     pub fn deinit(client: *Client) void {
         client.token_refresh.deinit(client.allocator);
         client.abort_registry.deinit(client.allocator);
-        client.observe_io.bind(&client.http_client);
+        client.observe_io.unbind(&client.http_client);
         client.http_client.deinit();
         client.catalog.deinit();
         client.host_capabilities.deinit();
@@ -1051,7 +1051,6 @@ pub const Client = struct {
     // Client.provider() 产出一个 Provider,其 fn-ptr 转调本 Client 的现有方法,行为零变化。
     // agent_loop 后续(P1)改收 AnthropicProvider 而非 *Client,解耦到接口。
     pub fn provider(client: *Client) AnthropicProvider {
-        client.observe_io.bind(&client.http_client);
         return .{
             .ctx = @ptrCast(client),
             .host_capabilities = &client.host_capabilities,
@@ -2911,11 +2910,57 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
                 if (self.stop_flag.load(.acquire)) break;
                 const conn = pnet.acceptConn(self.listener.sock) orelse continue;
                 _ = self.accepted.fetchAdd(1, .acq_rel);
-                var buf: [512]u8 = undefined;
+                var buf: [4096]u8 = undefined;
+                if (pnet.pollReadable(conn, 2_000)) {
+                    var n = pnet.recv(conn, &buf);
+                    while (n > 0 and pnet.pollReadable(conn, 20)) {
+                        n = pnet.recv(conn, &buf);
+                    }
+                }
+                pnet.shutdownSocket(conn);
+                pnet.closeSocket(conn);
+            }
+        }
+    };
+    const RstServer = struct {
+        listener: pnet.Listener,
+        stop_flag: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            while (!self.stop_flag.load(.acquire)) {
+                if (!pnet.pollReadable(self.listener.sock, 10)) continue;
+                if (self.stop_flag.load(.acquire)) break;
+                const conn = pnet.acceptConn(self.listener.sock) orelse continue;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                var buf: [128]u8 = undefined;
                 if (pnet.pollReadable(conn, 2_000)) {
                     _ = pnet.recv(conn, &buf);
                 }
                 pnet.closeSocket(conn);
+            }
+        }
+    };
+    const Expect = struct {
+        fn err(client: *Client, expected: anyerror, res: anyerror!RequestResult) !void {
+            if (res) |val| {
+                switch (val) {
+                    .full_body => |fb| client.allocator.free(fb.body),
+                    .streaming_response => |sr| {
+                        if (sr.abort_registry) |reg| reg.unregister(sr.request);
+                        sr.request.deinit();
+                        client.allocator.destroy(sr.request);
+                        http_connection.releaseManagerClient(sr.manager_client);
+                    },
+                }
+                http_connection.printTlsObsDiagnostic(expected, null);
+                return error.TestExpectedError;
+            } else |actual| {
+                if (actual != expected) {
+                    http_connection.printTlsObsDiagnostic(expected, actual);
+                    return error.TestUnexpectedError;
+                }
             }
         }
     };
@@ -2930,6 +2975,16 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
         pnet.closeSocket(srv.listener.sock);
     }
 
+    const rst_listener = try pnet.listenLoopback(0, 8);
+    var rst_srv = RstServer{ .listener = rst_listener };
+    rst_srv.thread = try std.Thread.spawn(.{}, RstServer.run, .{&rst_srv});
+    defer {
+        rst_srv.stop_flag.store(true, .release);
+        pnet.shutdownSocket(rst_srv.listener.sock);
+        rst_srv.thread.join();
+        pnet.closeSocket(rst_srv.listener.sock);
+    }
+
     var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
     defer io_rt.deinit();
 
@@ -2938,16 +2993,21 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
 
     var old_client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
     _ = old_client.provider();
-    try std.testing.expect(old_client.observe_io.bound.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), old_client.observe_io.bound_self.load(.acquire));
+
+    old_client.observe_io.bind(&old_client.http_client);
+    try std.testing.expectEqual(@intFromPtr(&old_client.observe_io), old_client.observe_io.bound_self.load(.acquire));
     try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&old_client.observe_io)), old_client.http_client.io.userdata);
 
     var moved_client = old_client;
     @memset(@as([*]volatile u8, @ptrCast(&old_client))[0..@sizeOf(Client)], 0xaa);
     moved_client.http_client.now = std.Io.Clock.real.now(io_rt.io());
-    try std.testing.expectError(
+    try Expect.err(
+        &moved_client,
         error.ConnectionResetByPeer,
         moved_client.doRequest("{}", false, null, null, 1024),
     );
+    try std.testing.expectEqual(@intFromPtr(&moved_client.observe_io), moved_client.observe_io.bound_self.load(.acquire));
     try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_client.observe_io)), moved_client.http_client.io.userdata);
 
     var moved_again = moved_client;
@@ -2955,10 +3015,35 @@ test "Client: post-bind value move with poisoned old stack safely rebinds Observ
     defer moved_again.deinit();
 
     _ = moved_again.provider();
-    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_again.observe_io)), moved_again.http_client.io.userdata);
-    try std.testing.expectError(
+    try std.testing.expectEqual(@intFromPtr(&moved_client.observe_io), moved_again.observe_io.bound_self.load(.acquire));
+    try Expect.err(
+        &moved_again,
         error.ConnectionResetByPeer,
         moved_again.doRequest("{}", false, null, null, 1024),
     );
+    try std.testing.expectEqual(@intFromPtr(&moved_again.observe_io), moved_again.observe_io.bound_self.load(.acquire));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&moved_again.observe_io)), moved_again.http_client.io.userdata);
     try std.testing.expectEqual(@as(u32, 2), srv.accepted.load(.acquire));
+
+    {
+        var bound_before_move = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", url);
+        bound_before_move.observe_io.bind(&bound_before_move.http_client);
+        var direct_deinit_client = bound_before_move;
+        @memset(@as([*]volatile u8, @ptrCast(&bound_before_move))[0..@sizeOf(Client)], 0xaa);
+        direct_deinit_client.deinit();
+    }
+
+    {
+        var rst_url_buf: [64]u8 = undefined;
+        const rst_url = try std.fmt.bufPrint(&rst_url_buf, "https://127.0.0.1:{d}/v1/messages", .{rst_srv.listener.port});
+        var rst_client = Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), "k", "claude-3-5-haiku-20241022", rst_url);
+        defer rst_client.deinit();
+        rst_client.http_client.now = std.Io.Clock.real.now(io_rt.io());
+        try Expect.err(
+            &rst_client,
+            error.ConnectionResetByPeer,
+            rst_client.doRequest("{}", false, null, null, 1024),
+        );
+        try std.testing.expectEqual(@as(u32, 1), rst_srv.accepted.load(.acquire));
+    }
 }
