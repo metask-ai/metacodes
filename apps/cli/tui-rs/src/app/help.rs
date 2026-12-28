@@ -46,6 +46,16 @@ impl HelpDialog {
         (list_rows(term_rows, 12) / 2).max(2)
     }
 
+    pub fn visible_entries_for(term_rows: usize, term_cols: usize) -> usize {
+        if term_cols >= 80 {
+            return Self::visible_entries(term_rows);
+        }
+        let footer_rows = if term_cols <= 24 { 4 } else { 2 };
+        let limit = term_rows.saturating_sub(1).max(1);
+        let body = limit.saturating_sub(footer_rows);
+        (body / 2).max(1)
+    }
+
     pub fn count(&self) -> usize {
         match self.tab {
             Tab::General => 0,
@@ -54,6 +64,10 @@ impl HelpDialog {
     }
 
     pub fn key(&mut self, key: KeyEvent, term_rows: usize) -> Step {
+        self.key_for(key, term_rows, 80)
+    }
+
+    pub fn key_for(&mut self, key: KeyEvent, term_rows: usize, term_cols: usize) -> Step {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => Step::Done,
@@ -70,7 +84,7 @@ impl HelpDialog {
                 if self.tab == Tab::General {
                     return Step::None;
                 }
-                let visible = Self::visible_entries(term_rows);
+                let visible = Self::visible_entries_for(term_rows, term_cols);
                 self.top = self.top.min(self.count().saturating_sub(visible));
                 if self.top + visible >= self.count() {
                     return Step::None;
@@ -82,7 +96,7 @@ impl HelpDialog {
                 if self.tab == Tab::General {
                     return Step::None;
                 }
-                let visible = Self::visible_entries(term_rows);
+                let visible = Self::visible_entries_for(term_rows, term_cols);
                 self.top = self.top.min(self.count().saturating_sub(visible));
                 if self.top == 0 {
                     return Step::None;

@@ -770,17 +770,65 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             );
 
             let help = metacodes_tui::app::help::HelpDialog::new(0);
-            let help_20x10 = view::help::lines(
-                &help,
-                metacodes_tui::term::newline::Newline::ShiftEnter,
-                20,
-                10,
-            );
-            assert!(help_20x10.len() <= 9);
-            let help_text = render(help_20x10.clone());
+            let mut state = state_at(20, 10);
+            state.help_dialog = Some(help);
+            let help_general = view::overlay_lines(&state, 20).unwrap();
+            assert!(help_general.len() <= 9);
+            let help_gen_text = render(help_general.clone());
             assert!(
-                contains_wrapped(&help_20x10, l10n::help_footer()),
-                "lang={lang:?} full help footer missing at 20x10:\n{help_text}"
+                contains_wrapped(&help_general, l10n::help_footer()),
+                "lang={lang:?} full help general footer missing at 20x10:\n{help_gen_text}"
+            );
+            let first_shortcut =
+                view::shortcut_lines(metacodes_tui::term::newline::Newline::ShiftEnter, 19)
+                    .into_iter()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap();
+            let first_token = first_shortcut.split_whitespace().next().unwrap();
+            assert!(
+                help_gen_text.contains(first_token),
+                "lang={lang:?} help general shortcut missing at 20x10:\n{help_gen_text}"
+            );
+
+            let mut help_cmds = metacodes_tui::app::help::HelpDialog::new(0);
+            help_cmds.tab = metacodes_tui::app::help::Tab::Commands;
+            let cmd_names: Vec<_> = help_cmds.commands().map(|c| c.name).collect();
+            assert!(cmd_names.len() >= 2);
+            let mut state = state_at(20, 10);
+            state.help_dialog = Some(help_cmds);
+            let cmds_top0 = view::overlay_lines(&state, 20).unwrap();
+            assert!(cmds_top0.len() <= 9);
+            let cmds_top0_text = render(cmds_top0.clone());
+            assert!(
+                cmds_top0_text.contains(cmd_names[0]),
+                "lang={lang:?} first command missing at 20x10:\n{cmds_top0_text}"
+            );
+            assert!(
+                contains_wrapped(&cmds_top0, l10n::help_footer()),
+                "lang={lang:?} full help commands footer missing at 20x10:\n{cmds_top0_text}"
+            );
+
+            help_cmds.key_for(
+                crossterm::event::KeyEvent::new(
+                    crossterm::event::KeyCode::Down,
+                    crossterm::event::KeyModifiers::NONE,
+                ),
+                10,
+                20,
+            );
+            assert_eq!(help_cmds.top, 1);
+            let mut state = state_at(20, 10);
+            state.help_dialog = Some(help_cmds);
+            let cmds_top1 = view::overlay_lines(&state, 20).unwrap();
+            assert!(cmds_top1.len() <= 9);
+            let cmds_top1_text = render(cmds_top1.clone());
+            assert!(
+                cmds_top1_text.contains(cmd_names[1]),
+                "lang={lang:?} second command missing after scroll at 20x10:\n{cmds_top1_text}"
+            );
+            assert!(
+                contains_wrapped(&cmds_top1, l10n::help_footer()),
+                "lang={lang:?} full help commands footer missing after scroll at 20x10:\n{cmds_top1_text}"
             );
         });
     }

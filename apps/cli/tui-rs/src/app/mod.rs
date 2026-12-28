@@ -4057,7 +4057,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         return Vec::new();
     }
     if let Some(help) = &mut state.help_dialog {
-        return match help.key(key, state.height as usize) {
+        return match help.key_for(key, state.height as usize, state.width as usize) {
             help::Step::None => Vec::new(),
             help::Step::Redraw => vec![Effect::Redraw],
             help::Step::Done => {
