@@ -23,7 +23,7 @@
 //! output:两条通道对称,各带同样的四个字段(此前这里只列了 stdout 的
 //! encoding/next_offset,stderr 的两个实际会发却没写——见 `writeChannel` 调用处)。
 //!   {
-//!     "job_id":"...","status":"running|exited|killed","exit_code":N?,
+//!     "job_id":"...","status":"running|exited|killed","exit_code":N?,"signal":"SIGTERM|signal N"?,
 //!     "stdout":"...","stdout_encoding":"utf-8"|"base64","stdout_source_encoding":"cpN"?,
 //!     "stdout_total_bytes":N,"stdout_next_offset":N,"stdout_truncated":bool,
 //!     "stderr":"...","stderr_encoding":"utf-8"|"base64","stderr_source_encoding":"cpN"?,
@@ -352,9 +352,10 @@ const GUARD_NOTE_PATTERN = "Several polls in a row returned only a few bytes whi
 /// object (at most ~90 bytes) and the longer of the notes.
 pub const GUARD_ENVELOPE_BYTES: result_budget.Encoded = .of(@max(GUARD_NOTE_EXIT.len, GUARD_NOTE_PATTERN.len) + 128);
 
-fn resultOverhead(guarded: bool, os_tag: std.Target.Os.Tag, exit_code: ?i32) result_budget.Encoded {
+fn resultOverhead(guarded: bool, os_tag: std.Target.Os.Tag, exit_code: ?i32, signal: ?u8) result_budget.Encoded {
     var total = ENVELOPE_OVERHEAD_BYTES.raw();
     if (guarded) total +|= GUARD_ENVELOPE_BYTES.raw();
+    if (signal != null) total +|= 24;
     if (exit_code) |ec| {
         if (process.ntStatusCrashCode(os_tag, ec) != null) total +|= process.WINDOWS_CRASH_FIELD_BYTES;
     }
@@ -382,7 +383,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     registry.reapExited();
 
     var job = registry.getForOwner(job_id, ctx.session) orelse return error.JobNotFound;
-    if (job.output_hidden) return hidden_output.note(allocator, if (job.status == .running) .running else if (job.exit_code) |code| .{ .exited = code } else .stopped);
+    if (job.output_hidden) return hidden_output.note(allocator, if (job.status == .running) .running else if (job.signal) |signal| .{ .signaled = signal } else if (job.status == .killed) .stopped else if (job.exit_code) |code| .{ .exited = code } else .stopped);
     const call_started = time.nowMs();
 
     const want_stdout = args.stdout;
@@ -422,7 +423,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     // silent and the fix is the same one `ReadArtifact` already got, not
     // because it was happening constantly. A guarded result also carries the
     // guard object and its note, so it reserves room for them.
-    const overhead = resultOverhead(guard != null, builtin.os.tag, job.exit_code);
+    const overhead = resultOverhead(guard != null, builtin.os.tag, job.exit_code, job.signal);
     const allowance = ctx.result_budget.payloadAllowance(overhead);
     const max_bytes = args.max_bytes orelse @max(1, @min(MAX_MAX_BYTES, allowance.raw()));
     const page: Page = .{ .max_bytes = max_bytes, .allowance_raw = allowance.raw(), .guarded = guard != null };
@@ -454,6 +455,12 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
         try aw.writer.print(",\"exit_code\":{d}", .{ec});
         try process.writeWindowsCrashField(&aw.writer, builtin.os.tag, ec);
     }
+    if (job.signal) |signal| {
+        try aw.writer.writeAll(",\"signal\":\"");
+        var buf: [32]u8 = undefined;
+        try aw.writer.writeAll(hidden_output.signalName(signal, &buf));
+        try aw.writer.writeByte('"');
+    }
     // `max_bytes` bounds the *read*; what the model is charged for is the
     // rendered result, so the two channels share one encoded allowance the
     // same way a completed Bash result's channels do. A channel cut here is
@@ -470,7 +477,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     defer stdout_page.deinit(allocator);
     var stderr_page = try PageText.of(allocator, decoder, stderr_chunk, job.status);
     defer stderr_page.deinit(allocator);
-    const channel_allowance = ctx.result_budget.payloadAllowance(resultOverhead(guard != null, builtin.os.tag, job.exit_code));
+    const channel_allowance = ctx.result_budget.payloadAllowance(resultOverhead(guard != null, builtin.os.tag, job.exit_code, job.signal));
     const shares = result_budget.splitPair(channel_allowance, stdout_page.demand(), stderr_page.demand());
     const stdout_shown = try stdout_page.show(allocator, decoder, shares.first);
     const stderr_shown = try stderr_page.show(allocator, decoder, shares.second);
@@ -2358,7 +2365,7 @@ test "BashOutput envelope reservations cover their worst case" {
         try writeWaitFields(&base.writer, wait);
         try base.writer.writeAll("}");
         const charged_to_channels = 2 * (4 + if (shown.code_page != null) SOURCE_ENCODING_FIELD_BYTES.raw() else 0);
-        const crash_overhead = resultOverhead(false, .windows, -1073741824);
+        const crash_overhead = resultOverhead(false, .windows, -1073741824, null);
         try std.testing.expect(base.written().len - charged_to_channels <= crash_overhead.raw());
     };
 
@@ -2367,7 +2374,7 @@ test "BashOutput envelope reservations cover their worst case" {
     try writeGuardFields(&guard.writer, .{ .streak = std.math.maxInt(u8), .min_wait_ms = POLL_GUARD_MAX_WAIT_MS }, .{ .pattern = "x" }, true);
     try std.testing.expect(guard.written().len <= GUARD_ENVELOPE_BYTES.raw());
 
-    const guarded_crash_overhead = resultOverhead(true, .windows, -1073741824);
+    const guarded_crash_overhead = resultOverhead(true, .windows, -1073741824, null);
     try std.testing.expectEqual(
         ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw() + process.WINDOWS_CRASH_FIELD_BYTES,
         guarded_crash_overhead.raw(),
@@ -2390,13 +2397,13 @@ test "BashOutput non-crash budget matches fixed 512-byte envelope overhead" {
         const expected_guarded = budget.payloadAllowance(.of(ENVELOPE_OVERHEAD_BYTES.raw() + GUARD_ENVELOPE_BYTES.raw()));
         for (non_windows_codes) |ec| {
             inline for (.{ std.Target.Os.Tag.linux, std.Target.Os.Tag.macos }) |os_tag| {
-                try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, os_tag, ec)));
-                try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, os_tag, ec)));
+                try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, os_tag, ec, null)));
+                try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, os_tag, ec, null)));
             }
         }
         for (windows_codes) |ec| {
-            try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, .windows, ec)));
-            try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, .windows, ec)));
+            try std.testing.expectEqual(expected_plain, budget.payloadAllowance(resultOverhead(false, .windows, ec, null)));
+            try std.testing.expectEqual(expected_guarded, budget.payloadAllowance(resultOverhead(true, .windows, ec, null)));
         }
     }
 }

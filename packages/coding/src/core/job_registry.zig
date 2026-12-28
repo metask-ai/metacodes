@@ -126,6 +126,7 @@ pub const JobEntry = struct {
     ended_ms: ?util_time.Millis = null,
     status: JobStatus = .running,
     exit_code: ?i32 = null,
+    signal: ?u8 = null,
     retention: Retention = .background,
     /// BashOutput's implicit read positions. These are registry state rather
     /// than fields on a caller snapshot so repeated polls resume where the
@@ -163,6 +164,7 @@ pub const JobExitEvent = struct {
     id: [12]u8,
     status: JobStatus,
     exit_code: ?i32,
+    signal: ?u8 = null,
     started_ms: util_time.Millis,
     ended_ms: ?util_time.Millis,
     command_preview: []u8,
@@ -680,7 +682,8 @@ pub const JobRegistry = struct {
                 .exited => |code| {
                     process.releaseExited(j.proc);
                     j.exit_code = code;
-                    j.status = if (code < 0) .killed else .exited; // 负=被信号杀(posixExitCode)
+                    j.signal = if (@import("builtin").os.tag != .windows and code < 0) @intCast(-code) else null;
+                    j.status = if (j.signal != null) .killed else .exited;
                     j.ended_ms = util_time.nowMs();
                     log.info("job", "bg exit id={s} code={d} status={s}", .{ j.id[0..], code, @tagName(j.status) });
                 },
@@ -881,7 +884,8 @@ pub const JobRegistry = struct {
             try events.append(allocator, .{
                 .id = entry.id,
                 .status = entry.status,
-                .exit_code = if (entry.status == .exited) entry.exit_code else null,
+                .exit_code = if (entry.status == .exited or entry.signal != null) entry.exit_code else null,
+                .signal = entry.signal,
                 .started_ms = entry.started_ms,
                 .ended_ms = entry.ended_ms,
                 .command_preview = command_preview,
@@ -982,7 +986,7 @@ pub const JobRegistry = struct {
             if (batch.event.len > 0 or end != null) {
                 const description = try allocator.dupe(u8, next.description);
                 errdefer allocator.free(description);
-                try notices.append(allocator, .{ .id = entry.id, .description = description, .event = batch.event, .end = end });
+                try notices.append(allocator, .{ .id = entry.id, .description = description, .event = batch.event, .end = end, .signal = if (end != null) entry.signal else null });
                 event_owned = false;
             }
             try commits.append(allocator, .{ .index = index, .state = next, .announce = end != null, .flooding = floods });
@@ -1394,7 +1398,7 @@ fn monitorEnd(entry: *const JobEntry, state: monitor_stream.State) monitor_strea
         .expired => .{ .expired = .{ .after_ms = state.timeout_ms orelse 0, .events_delivered = state.events_delivered } },
         .too_much_output => .too_much_output,
     };
-    if (entry.output_hidden) return .{ .output_hidden = if (entry.exit_code) |code| .{ .exited = code } else .stopped };
+    if (entry.output_hidden) return .{ .output_hidden = if (entry.signal) |signal| .{ .signaled = signal } else if (entry.status == .killed) .stopped else if (entry.exit_code) |code| .{ .exited = code } else .stopped };
     if (entry.status == .exited) {
         const code = entry.exit_code orelse 0;
         return if (code == 0) .stream_ended else .{ .script_failed = code };

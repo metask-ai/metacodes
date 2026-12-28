@@ -45,8 +45,12 @@ pub fn render(allocator: std.mem.Allocator, events: []const JobExitEvent) ![]u8 
 
 fn writeEnded(writer: *std.Io.Writer, event: JobExitEvent) !void {
     var duration_buf: [32]u8 = undefined;
-    try writer.print("{s} after {s}. Unread output: stdout {d} bytes, stderr {d} bytes. Read it with BashOutput(job_id=\"{s}\"); do not re-run the command.", .{
-        if (event.status == .killed) "was killed" else "exited",
+    if (event.signal) |signal| {
+        try writer.writeAll("was ended by ");
+        var buf: [32]u8 = undefined;
+        try writer.writeAll(hidden_output.signalName(signal, &buf));
+    } else try writer.writeAll(if (event.status == .killed) "was killed" else "exited");
+    try writer.print(" after {s}. Unread output: stdout {d} bytes, stderr {d} bytes. Read it with BashOutput(job_id=\"{s}\"); do not re-run the command.", .{
         humanDuration(&duration_buf, event.started_ms, event.ended_ms),
         event.stdout_unread,
         event.stderr_unread,
@@ -100,7 +104,7 @@ pub fn renderMonitor(allocator: std.mem.Allocator, notices: []const monitor_stre
             try out.writer.writeAll("Monitor \"");
             try writeXmlEscaped(&out.writer, notice.description);
             try out.writer.writeAll("\" ");
-            try writeMonitorEnd(&out.writer, end);
+            try writeMonitorEnd(&out.writer, end, notice.signal);
         } else {
             try out.writer.writeAll("Monitor event: \"");
             try writeXmlEscaped(&out.writer, notice.description);
@@ -123,11 +127,16 @@ pub fn renderMonitor(allocator: std.mem.Allocator, notices: []const monitor_stre
     return try out.toOwnedSlice();
 }
 
-fn writeMonitorEnd(writer: *std.Io.Writer, end: monitor_stream.End) !void {
+fn writeMonitorEnd(writer: *std.Io.Writer, end: monitor_stream.End, signal: ?u8) !void {
     switch (end) {
         .stream_ended => try writer.writeAll("stream ended."),
         .script_failed => |code| try writer.print("script failed (exit {d}).", .{code}),
-        .killed => try writer.writeAll("was killed."),
+        .killed => if (signal) |number| {
+            try writer.writeAll("was ended by ");
+            var buf: [32]u8 = undefined;
+            try writer.writeAll(hidden_output.signalName(number, &buf));
+            try writer.writeByte('.');
+        } else try writer.writeAll("was killed."),
         .too_much_output => try writer.print("stopped: too much output (over the event rate limit for {d}s).", .{@divFloor(monitor_stream.OVER_BUDGET_STOP_MS, 1000)}),
         .output_hidden => |exit| try hidden_output.writeNote(writer, exit),
         .expired => |expired| {

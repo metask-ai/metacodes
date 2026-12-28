@@ -16,17 +16,30 @@ pub const Exit = union(enum) {
     running,
     exited: i32,
     stopped,
+    signaled: u8,
 };
 
 const EXITED = NOTE_PREFIX ++ " Exit code {d}. " ++ NOTE_SUFFIX;
 const RUNNING = NOTE_PREFIX ++ " It has not exited yet. " ++ NOTE_SUFFIX;
 const STOPPED = NOTE_PREFIX ++ " It was stopped before it exited. " ++ NOTE_SUFFIX;
+const SIGNALED = NOTE_PREFIX ++ " It was ended by {s}. " ++ NOTE_SUFFIX;
+
+pub fn signalName(signal: u8, buf: *[32]u8) []const u8 {
+    if (std.enums.tagName(std.c.SIG, @enumFromInt(signal))) |name| {
+        return std.fmt.bufPrint(buf, "SIG{s}", .{name}) catch unreachable;
+    }
+    return std.fmt.bufPrint(buf, "signal {d}", .{signal}) catch unreachable;
+}
 
 pub fn note(allocator: std.mem.Allocator, exit: Exit) error{OutOfMemory}![]u8 {
     return switch (exit) {
         .running => allocator.dupe(u8, RUNNING),
         .exited => |code| std.fmt.allocPrint(allocator, EXITED, .{code}),
         .stopped => allocator.dupe(u8, STOPPED),
+        .signaled => |signal| blk: {
+            var buf: [32]u8 = undefined;
+            break :blk std.fmt.allocPrint(allocator, SIGNALED, .{signalName(signal, &buf)});
+        },
     };
 }
 
@@ -35,6 +48,10 @@ pub fn writeNote(writer: *std.Io.Writer, exit: Exit) std.Io.Writer.Error!void {
         .running => writer.writeAll(RUNNING),
         .exited => |code| writer.print(EXITED, .{code}),
         .stopped => writer.writeAll(STOPPED),
+        .signaled => |signal| blk: {
+            var buf: [32]u8 = undefined;
+            break :blk writer.print(SIGNALED, .{signalName(signal, &buf)});
+        },
     };
 }
 

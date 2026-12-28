@@ -318,7 +318,8 @@ with `[N events suppressed — output rate too high]`, and a monitor that stays
 over it for 30 s is stopped. The schema gains `timeout_ms` (default 300000,
 1000 to 3600000): at that age the monitor is killed and the model gets one
 notice to re-arm it; `persistent: true` removes the timeout. Its exit gives a
-final notice (`stream ended`, `script failed (exit N)`) instead of the generic
+final notice (`stream ended`, `script failed (exit N)`, or `was ended by SIGTERM`
+for a POSIX signal) instead of the generic
 background-job exit text. Unlike job exit notifications, events carry child
 output into a user-role message, so the event text is XML-escaped, kept inside
 `<event>` and labelled as output of the monitored command, not instructions

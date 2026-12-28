@@ -1,0 +1,1 @@
+- Background jobs report externally delivered POSIX signals by name, including when output is hidden. Hidden BashOutput and Monitor results describe a user or agent stop as stopped. Windows background jobs with negative exit codes report `exited` and their real code.
