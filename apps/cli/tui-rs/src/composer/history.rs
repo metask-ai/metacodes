@@ -103,40 +103,43 @@ pub fn save(path: &Path, entries: &[String]) -> io::Result<()> {
 }
 
 pub fn merge_and_save(path: &Path, pending: &[String]) -> io::Result<()> {
-    let target = resolve_target(path)?;
-    let mode = target_mode(&target)?;
-    ensure_parent_dir(&target)?;
-    let lock_file = open_lock_file(&target)?;
-    let locked = acquire_lock_with(
-        || lock_file.try_lock(),
-        LOCK_RETRY_BUDGET,
-        LOCK_RETRY_INTERVAL,
-    )?;
-    let _guard = locked.then_some(lock_file);
-    merge_and_write_unlocked(&target, pending, mode)
+    let mut lock_file: Option<fs::File> = None;
+    merge_and_save_inner(path, pending, |target| {
+        let file = match lock_file.as_ref() {
+            Some(file) => file,
+            None => {
+                let opened = open_lock_file(target).map_err(fs::TryLockError::Error)?;
+                lock_file.insert(opened)
+            }
+        };
+        file.try_lock()
+    })
 }
 
 pub fn merge_and_save_with_lock_fn<F>(
     path: &Path,
     pending: &[String],
-    try_lock: F,
+    mut try_lock: F,
 ) -> io::Result<()>
 where
     F: FnMut() -> Result<(), fs::TryLockError>,
 {
+    merge_and_save_inner(path, pending, |_| try_lock())
+}
+
+fn merge_and_save_inner<F>(path: &Path, pending: &[String], mut try_lock: F) -> io::Result<()>
+where
+    F: FnMut(&Path) -> Result<(), fs::TryLockError>,
+{
     let target = resolve_target(path)?;
     let mode = target_mode(&target)?;
     ensure_parent_dir(&target)?;
-    let _locked = acquire_lock_with(try_lock, LOCK_RETRY_BUDGET, LOCK_RETRY_INTERVAL)?;
-    merge_and_write_unlocked(&target, pending, mode)
-}
-
-fn merge_and_write_unlocked(target: &Path, pending: &[String], mode: u32) -> io::Result<()> {
-    let mut merged = read_entries_checked(target)?;
+    let _locked = acquire_lock_with(|| try_lock(&target), LOCK_RETRY_BUDGET, LOCK_RETRY_INTERVAL)?;
+    let mut merged = read_entries_checked(&target)?;
     for entry in pending {
         append(&mut merged, entry);
     }
-    write_atomic(target, &merged, mode)
+    write_atomic(&target, &merged, mode)
 }
 
 fn resolve_target(path: &Path) -> io::Result<PathBuf> {

@@ -320,13 +320,13 @@ where
             };
             match pump_round(&mut pump, &mut queued, due) {
                 Round::Closed => {
-                    persist_history(history_path.as_deref(), &state, &mut history_sync);
+                    persist_history(history_path.as_deref(), &state, &mut history_sync, false);
                     break;
                 }
                 Round::Ticked => tick_at = None,
                 Round::Open => {}
             }
-            persist_history(history_path.as_deref(), &state, &mut history_sync);
+            persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             if crate::term::take_continued() {
                 if guard.reconcile()? {
                     titles.write(&mut terminal, title::SAVE)?;
@@ -352,7 +352,7 @@ where
                 finish_terminal_job(&mut state, &job, event, &mut kernel, &mut pending);
                 follow_size(&mut state, &mut kernel, &mut pending);
             }
-            persist_history(history_path.as_deref(), &state, &mut history_sync);
+            persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
                 titles.update(&mut terminal, &state)?;
@@ -366,7 +366,7 @@ where
             if !pending.quit && !pending.after_frame.is_empty() {
                 let fx = std::mem::take(&mut pending.after_frame);
                 apply_all(&mut state, fx, &mut kernel, &mut pending);
-                persist_history(history_path.as_deref(), &state, &mut history_sync);
+                persist_history(history_path.as_deref(), &state, &mut history_sync, false);
             }
         }
         Ok(())
@@ -399,7 +399,7 @@ where
             }
             patience.ran_out(&rx, &clock, wait, cfg!(windows))
         });
-    persist_history(history_path.as_deref(), &state, &mut history_sync);
+    persist_history(history_path.as_deref(), &state, &mut history_sync, true);
     let width = state.width;
     let hung_up = crate::term::ended_by() == Some(HANGUP);
     let restored = titles.write(&mut terminal, title::RESTORE);
@@ -487,6 +487,7 @@ impl Patience {
 
 struct HistorySync {
     saved_gen: u64,
+    attempted_gen: Option<u64>,
     synced: Vec<String>,
     disabled: bool,
 }
@@ -495,28 +496,58 @@ impl HistorySync {
     fn new(saved_gen: u64, synced: &[String]) -> Self {
         Self {
             saved_gen,
+            attempted_gen: None,
             synced: synced.to_vec(),
             disabled: false,
         }
     }
 }
 
-fn persist_history(path: Option<&std::path::Path>, state: &UiState, sync: &mut HistorySync) {
-    if sync.disabled || state.history_gen == sync.saved_gen {
+fn persist_history(
+    path: Option<&std::path::Path>,
+    state: &UiState,
+    sync: &mut HistorySync,
+    force: bool,
+) {
+    persist_history_with(
+        path,
+        state.history_gen,
+        &state.history,
+        sync,
+        force,
+        crate::composer::history::merge_and_save,
+    );
+}
+
+fn persist_history_with<F>(
+    path: Option<&std::path::Path>,
+    history_gen: u64,
+    history: &[String],
+    sync: &mut HistorySync,
+    force: bool,
+    save: F,
+) where
+    F: FnOnce(&std::path::Path, &[String]) -> io::Result<()>,
+{
+    if sync.disabled || history_gen == sync.saved_gen {
         return;
     }
+    if !force && sync.attempted_gen == Some(history_gen) {
+        return;
+    }
+    sync.attempted_gen = Some(history_gen);
     match path {
         Some(path) => {
-            let added = crate::composer::history::added_since(&sync.synced, &state.history);
+            let added = crate::composer::history::added_since(&sync.synced, history);
             if added.is_empty() {
-                sync.saved_gen = state.history_gen;
-                sync.synced = state.history.clone();
+                sync.saved_gen = history_gen;
+                sync.synced = history.to_vec();
                 return;
             }
-            match crate::composer::history::merge_and_save(path, added) {
+            match save(path, added) {
                 Ok(()) => {
-                    sync.saved_gen = state.history_gen;
-                    sync.synced = state.history.clone();
+                    sync.saved_gen = history_gen;
+                    sync.synced = history.to_vec();
                 }
                 Err(err) => {
                     if crate::composer::history::should_stop_retrying(&err) {
@@ -526,8 +557,8 @@ fn persist_history(path: Option<&std::path::Path>, state: &UiState, sync: &mut H
             }
         }
         None => {
-            sync.saved_gen = state.history_gen;
-            sync.synced = state.history.clone();
+            sync.saved_gen = history_gen;
+            sync.synced = history.to_vec();
         }
     }
 }
@@ -2439,5 +2470,48 @@ mod ticker_tests {
             );
             assert_eq!(state.share.focused, !asked);
         }
+    }
+
+    #[test]
+    fn persist_history_retries_once_per_generation_and_forces_on_exit() {
+        let dir =
+            std::env::temp_dir().join(format!("metacodes-history-sync-{}", std::process::id()));
+        let path = dir.join("history");
+        let mut sync = super::HistorySync::new(0, &[]);
+        let mut attempts = 0usize;
+        let mut saved: Vec<String> = Vec::new();
+        let mut record_call = |fail: bool, pending: &[String]| -> std::io::Result<()> {
+            attempts += 1;
+            if fail {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            } else {
+                saved.extend(pending.iter().cloned());
+                Ok(())
+            }
+        };
+
+        let first = vec!["one".to_string()];
+        for _ in 0..3 {
+            super::persist_history_with(Some(&path), 1, &first, &mut sync, false, |_, pending| {
+                record_call(true, pending)
+            });
+        }
+        assert_eq!(attempts, 1);
+        assert!(!sync.disabled);
+        assert_eq!(sync.saved_gen, 0);
+
+        let second = vec!["one".to_string(), "two".to_string()];
+        super::persist_history_with(Some(&path), 2, &second, &mut sync, false, |_, pending| {
+            record_call(true, pending)
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(sync.saved_gen, 0);
+
+        super::persist_history_with(Some(&path), 2, &second, &mut sync, true, |_, pending| {
+            record_call(false, pending)
+        });
+        assert_eq!(attempts, 3);
+        assert_eq!(sync.saved_gen, 2);
+        assert_eq!(saved, vec!["one".to_string(), "two".to_string()]);
     }
 }
