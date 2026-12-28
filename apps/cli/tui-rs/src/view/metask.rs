@@ -11,6 +11,15 @@ use crate::app::metask::Stage;
 use crate::app::metask::Standing;
 
 pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
+    kept_lines_with_focus(k, cols).0
+}
+
+pub fn kept_lines_within(k: &KeptBox, cols: u16, rows: u16) -> Vec<Line<'static>> {
+    let (lines, focus) = kept_lines_with_focus(k, cols);
+    super::pane::fit_with_footer(lines, 2, focus, 1, rows)
+}
+
+fn kept_lines_with_focus(k: &KeptBox, cols: u16) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let mut p = Pane::new(cols as usize);
     p.rule();
     p.title(crate::l10n::metask_title());
@@ -24,9 +33,11 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
         }
     }
     p.blank();
+    let opts_start = p.lines.len();
     for (i, label) in k.shown_labels().iter().enumerate() {
         p.option(Some(i + 1), k.sel == i, label, "");
     }
+    let opts_end = p.lines.len();
     p.blank();
     p.paragraph(theme::dim(), crate::l10n::metask_relogin_consequence());
     p.blank();
@@ -35,7 +46,8 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     } else {
         crate::l10n::metask_footer_keep()
     });
-    p.lines
+    let focus = (opts_end > opts_start).then_some((opts_start, opts_end));
+    (p.lines, focus)
 }
 
 const TITLE: &str = "Sign in to Metask";
@@ -45,6 +57,15 @@ pub fn lines(d: &MetaskDialog, cols: u16) -> Vec<Line<'static>> {
 }
 
 pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> {
+    lines_for_with_focus(d, cols, unicode).0
+}
+
+pub fn lines_for_within(
+    d: &MetaskDialog,
+    cols: u16,
+    rows: u16,
+    unicode: bool,
+) -> Vec<Line<'static>> {
     if d.stage == Stage::ChooseModel {
         return model_picker::lines_with(
             &d.picker,
@@ -52,12 +73,33 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
             model_picker::Options::login(TITLE, unicode),
         );
     }
+    let (lines, focus) = lines_for_with_focus(d, cols, unicode);
+    super::pane::fit_with_footer(lines, 2, focus, 1, rows)
+}
+
+fn lines_for_with_focus(
+    d: &MetaskDialog,
+    cols: u16,
+    unicode: bool,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    if d.stage == Stage::ChooseModel {
+        return (
+            model_picker::lines_with(
+                &d.picker,
+                cols,
+                model_picker::Options::login(TITLE, unicode),
+            ),
+            None,
+        );
+    }
     let mut p = Pane::new(cols as usize);
     p.rule();
     p.title(crate::l10n::metask_title());
     p.blank();
+    let mut focus = None;
     match d.stage {
         Stage::ChooseWay => {
+            let start = p.lines.len();
             p.option(
                 Some(1),
                 d.way_sel == 0,
@@ -70,6 +112,7 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
                 crate::l10n::metask_choose_device(),
                 "",
             );
+            focus = Some((start, p.lines.len()));
             p.blank();
             p.paragraph(theme::dim(), crate::l10n::login_ssh_hint());
             p.blank();
@@ -85,7 +128,12 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
                 },
             );
             p.blank();
+            let start = p.lines.len();
             transcript(&mut p, &d.transcript);
+            let end = p.lines.len();
+            if end > start {
+                focus = Some((start, end));
+            }
             p.blank();
             if d.takes_paste() {
                 pasted(&mut p, &d.address, &d.refusal);
@@ -109,7 +157,7 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
             p.footer(crate::l10n::metask_footer_retry());
         }
     }
-    p.lines
+    (p.lines, focus)
 }
 
 pub fn cursor_pos_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Option<(u16, u16)> {

@@ -87,15 +87,15 @@ fn overlay_frame(state: &UiState, width: u16) -> Option<OverlayFrame> {
         ));
     }
     if let Some(dialog) = &state.login_dialog {
-        return Some((login::lines(dialog, width), None));
+        return Some((login::lines_within(dialog, width, state.height), None));
     }
     if let Some(kept) = &state.metask_kept {
-        return Some((metask::kept_lines(kept, width), None));
+        return Some((metask::kept_lines_within(kept, width, state.height), None));
     }
     if let Some(dialog) = &state.metask_dialog {
         let unicode = state.theme.unicode();
         return Some((
-            metask::lines_for(dialog, width, unicode),
+            metask::lines_for_within(dialog, width, state.height, unicode),
             metask::cursor_pos_for(dialog, width, unicode),
         ));
     }

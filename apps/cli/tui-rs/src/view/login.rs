@@ -37,10 +37,20 @@ enum Form {
 }
 
 pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
+    lines_with_focus(d, cols).0
+}
+
+pub fn lines_within(d: &LoginDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
+    let (lines, focus) = lines_with_focus(d, cols);
+    super::pane::fit_with_footer(lines, 2, focus, 1, rows)
+}
+
+fn lines_with_focus(d: &LoginDialog, cols: u16) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
     let mut p = Pane::new(cols as usize);
     p.rule();
     p.title(crate::l10n::login_title());
     p.blank();
+    let mut focus = None;
     match d.stage {
         Stage::Choose => choose(&mut p, d),
         Stage::How => {
@@ -49,9 +59,11 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
             p.blank();
             p.paragraph(Style::default(), &crate::l10n::login_how_billing(&label));
             p.blank();
+            let start = p.lines.len();
             for (i, way) in HOW_WAYS.iter().enumerate() {
                 p.option(Some(i + 1), i == d.how_sel, how_label(*way), "");
             }
+            focus = Some((start, p.lines.len()));
             if d.how_ssh {
                 p.blank();
                 p.paragraph(theme::dim(), crate::l10n::login_ssh_hint());
@@ -59,13 +71,25 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
             p.blank();
             p.footer(crate::l10n::login_footer_continue());
         }
-        Stage::Starting => signing_in(&mut p, d),
+        Stage::Starting => {
+            let start = p.lines.len();
+            signing_in(&mut p, d);
+            let end = p.lines.len().saturating_sub(2);
+            if end > start {
+                focus = Some((start, end));
+            }
+        }
         Stage::CodeEntry => {
             let label = &d.current().provider.label;
             p.text(&crate::l10n::login_code_title(&label));
             p.blank();
             p.text(crate::l10n::login_code_step1());
+            let start = p.lines.len();
             p.url(&d.verification_uri);
+            let end = p.lines.len();
+            if end > start {
+                focus = Some((start, end));
+            }
             p.text(&crate::l10n::login_code_step2(&label));
             p.text(crate::l10n::login_code_step3());
             p.blank();
@@ -110,10 +134,17 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
             p.blank();
             p.footer(crate::l10n::login_footer_store());
         }
-        Stage::SigningIn => signing_in(&mut p, d),
+        Stage::SigningIn => {
+            let start = p.lines.len();
+            signing_in(&mut p, d);
+            let end = p.lines.len().saturating_sub(2);
+            if end > start {
+                focus = Some((start, end));
+            }
+        }
         Stage::Failed => failed(&mut p, d),
     }
-    p.lines
+    (p.lines, focus)
 }
 
 fn secret_line(what: &str, len: usize) -> String {

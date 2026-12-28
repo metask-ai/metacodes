@@ -472,3 +472,288 @@ fn unavailable_default_notice_matches_english_and_keeps_reason_in_chinese() {
         assert!(zh.contains("暂时不可用") && zh.contains("/model"));
     });
 }
+
+fn contains_wrapped(lines: &[ratatui::text::Line<'static>], needle: &str) -> bool {
+    let raw = lines
+        .iter()
+        .map(|l| l.to_string().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if needle.chars().any(is_han) {
+        let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let want: String = needle.chars().filter(|c| !c.is_whitespace()).collect();
+        compact.contains(&want)
+    } else {
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        norm(&raw).contains(&norm(needle))
+    }
+}
+
+#[test]
+fn narrow_wrap_keeps_full_login_and_metask_sentences_at_20_and_40_cols() {
+    let long_reason = "provider gateway returned 503 Service Unavailable while verifying account quota and session tokens";
+    for lang in [Lang::En, Lang::ZhCn] {
+        l10n::with(lang, || {
+            for cols in [20u16, 40u16] {
+                let mut key_grant = LoginDialog::new(
+                    vec![Choice {
+                        provider: sample_provider("openrouter", "OpenRouter", true),
+                        method: Method::KeyGrant,
+                    }],
+                    true,
+                    None,
+                );
+                key_grant.stage = LoginStage::Failed;
+                key_grant.pasting = false;
+                key_grant.failure = long_reason.into();
+                let rendered = view::login::lines(&key_grant, cols);
+                let expected = metacodes_tui::app::login::key_grant_failure_line(
+                    long_reason,
+                    "OpenRouter",
+                    "/login openrouter",
+                );
+                assert!(
+                    contains_wrapped(&rendered, &expected),
+                    "lang={lang:?} cols={cols} key_grant missing full text:\n{}",
+                    render(rendered)
+                );
+
+                let mut keyed = LoginDialog::new(
+                    vec![Choice {
+                        provider: sample_provider("zai-coding-plan", "Z.ai", false),
+                        method: Method::ApiKey,
+                    }],
+                    true,
+                    None,
+                );
+                keyed.stage = LoginStage::Failed;
+                keyed.failure = long_reason.into();
+                let rendered = view::login::lines(&keyed, cols);
+                let expected = l10n::login_key_not_stored("Z.ai", long_reason);
+                assert!(
+                    contains_wrapped(&rendered, &expected),
+                    "lang={lang:?} cols={cols} keyed missing full text:\n{}",
+                    render(rendered)
+                );
+
+                let mut oauth = LoginDialog::new(
+                    vec![Choice {
+                        provider: sample_provider("openrouter", "OpenRouter", true),
+                        method: Method::Browser,
+                    }],
+                    true,
+                    None,
+                );
+                oauth.stage = LoginStage::Failed;
+                oauth.pasting = true;
+                oauth.failure = long_reason.into();
+                let rendered = view::login::lines(&oauth, cols);
+                let expected = l10n::login_failed("OpenRouter", long_reason);
+                assert!(
+                    contains_wrapped(&rendered, &expected),
+                    "lang={lang:?} cols={cols} oauth missing full text:\n{}",
+                    render(rendered)
+                );
+
+                for standing in [Standing::Refused, Standing::ModelUnchosen] {
+                    let kept = KeptBox {
+                        standing: standing.clone(),
+                        sel: 0,
+                        args: MetaskArgs {
+                            open_browser: true,
+                            device_code: false,
+                            over_ssh: false,
+                            reauth: false,
+                        },
+                        others: String::new(),
+                    };
+                    let rendered = view::metask::kept_lines(&kept, cols);
+                    let expected = match standing {
+                        Standing::Refused => l10n::metask_kept_refused(),
+                        Standing::ModelUnchosen => l10n::metask_kept_unchosen(),
+                        _ => unreachable!(),
+                    };
+                    assert!(
+                        contains_wrapped(&rendered, expected),
+                        "lang={lang:?} cols={cols} kept {standing:?} missing full text:\n{}",
+                        render(rendered)
+                    );
+                }
+
+                let mut metask_fail = MetaskDialog::new(
+                    MetaskArgs {
+                        open_browser: true,
+                        device_code: false,
+                        over_ssh: false,
+                        reauth: false,
+                    },
+                    String::new(),
+                );
+                metask_fail.stage = MetaskStage::Failed;
+                metask_fail.failure = long_reason.into();
+                let rendered = view::metask::lines_for(&metask_fail, cols, true);
+                let expected = l10n::metask_failed(long_reason);
+                assert!(
+                    contains_wrapped(&rendered, &expected),
+                    "lang={lang:?} cols={cols} metask_failed missing full text:\n{}",
+                    render(rendered)
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
+    for lang in [Lang::En, Lang::ZhCn] {
+        l10n::with(lang, || {
+            let kept = KeptBox {
+                standing: Standing::Refused,
+                sel: 1,
+                args: MetaskArgs {
+                    open_browser: true,
+                    device_code: false,
+                    over_ssh: false,
+                    reauth: false,
+                },
+                others: String::new(),
+            };
+            let kept_20x10 = view::metask::kept_lines_within(&kept, 20, 10);
+            assert!(kept_20x10.len() <= 9);
+            let kept_text = render(kept_20x10.clone());
+            assert!(
+                kept_text.contains(
+                    kept.shown_labels()[1]
+                        .chars()
+                        .take(2)
+                        .collect::<String>()
+                        .as_str()
+                ),
+                "selected option missing at 20x10:\n{kept_text}"
+            );
+            assert!(
+                kept_text.contains(
+                    &l10n::metask_footer_keep()
+                        .chars()
+                        .take(4)
+                        .collect::<String>()
+                ),
+                "footer missing at 20x10:\n{kept_text}"
+            );
+
+            let mut metask_sign = MetaskDialog::new(
+                MetaskArgs {
+                    open_browser: false,
+                    device_code: true,
+                    over_ssh: false,
+                    reauth: false,
+                },
+                String::new(),
+            );
+            metask_sign.stage = MetaskStage::SigningIn;
+            metask_sign.transcript = "https://metask.example/device\nCode: ABCD-1234".into();
+            let sign_20x10 = view::metask::lines_for_within(&metask_sign, 20, 10, true);
+            assert!(sign_20x10.len() <= 9);
+            assert!(
+                contains_wrapped(&sign_20x10, "ABCD-1234"),
+                "device code missing at 20x10:\n{}",
+                render(sign_20x10)
+            );
+            assert!(
+                contains_wrapped(&sign_20x10, "https://metask.example/device"),
+                "url missing at 20x10:\n{}",
+                render(sign_20x10)
+            );
+            assert!(
+                render(sign_20x10.clone()).contains(
+                    &l10n::login_footer_cancel()
+                        .chars()
+                        .take(4)
+                        .collect::<String>()
+                ),
+                "footer missing at 20x10:\n{}",
+                render(sign_20x10)
+            );
+
+            let mut login_sign = LoginDialog::new(
+                vec![Choice {
+                    provider: sample_provider("openrouter", "OpenRouter", true),
+                    method: Method::DeviceCode,
+                }],
+                false,
+                None,
+            );
+            login_sign.stage = LoginStage::Starting;
+            login_sign.transcript = "https://openrouter.ai/auth\nCode: WXYZ-9876".into();
+            let login_20x10 = view::login::lines_within(&login_sign, 20, 10);
+            assert!(login_20x10.len() <= 9);
+            assert!(
+                contains_wrapped(&login_20x10, "WXYZ-9876"),
+                "login code missing at 20x10:\n{}",
+                render(login_20x10)
+            );
+            assert!(
+                contains_wrapped(&login_20x10, "https://openrouter.ai/auth"),
+                "login url missing at 20x10:\n{}",
+                render(login_20x10)
+            );
+            assert!(
+                render(login_20x10.clone()).contains(
+                    &l10n::login_footer_cancel()
+                        .chars()
+                        .take(4)
+                        .collect::<String>()
+                ),
+                "login footer missing at 20x10:\n{}",
+                render(login_20x10)
+            );
+        });
+    }
+}
+
+#[test]
+fn lines_within_leaves_80x24_unchanged() {
+    let kept = KeptBox {
+        standing: Standing::OnModel("deepseek-v4-pro".into()),
+        sel: 0,
+        args: MetaskArgs {
+            open_browser: true,
+            device_code: false,
+            over_ssh: false,
+            reauth: false,
+        },
+        others: String::new(),
+    };
+    assert_eq!(
+        render(view::metask::kept_lines_within(&kept, 80, 24)),
+        render(view::metask::kept_lines(&kept, 80))
+    );
+    let mut metask_fail = MetaskDialog::new(
+        MetaskArgs {
+            open_browser: true,
+            device_code: false,
+            over_ssh: false,
+            reauth: false,
+        },
+        String::new(),
+    );
+    metask_fail.stage = MetaskStage::Failed;
+    metask_fail.failure = "timeout".into();
+    assert_eq!(
+        render(view::metask::lines_for_within(&metask_fail, 80, 24, true)),
+        render(view::metask::lines_for(&metask_fail, 80, true))
+    );
+    let login_choose = LoginDialog::new(
+        vec![Choice {
+            provider: sample_provider("openrouter", "OpenRouter", true),
+            method: Method::KeyGrant,
+        }],
+        true,
+        None,
+    );
+    assert_eq!(
+        render(view::login::lines_within(&login_choose, 80, 24)),
+        render(view::login::lines(&login_choose, 80))
+    );
+}
