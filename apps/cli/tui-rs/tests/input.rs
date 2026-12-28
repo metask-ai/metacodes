@@ -337,6 +337,84 @@ fn history_save_refuses_readonly_file_and_marks_error_non_retryable() {
     std::fs::set_permissions(&path, perms).unwrap();
 }
 
+#[test]
+fn history_merge_and_save_readonly_does_not_create_lock_file() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["kept".to_string()]).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let err = history::merge_and_save(&path, &["new".to_string()]).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!dir.path().join(".history.lock").exists());
+
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o600);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+#[test]
+fn history_merge_and_save_times_out_promptly_when_locked_and_retries_later() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["base".to_string()]).unwrap();
+
+    let lock_path = dir.path().join(".history.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let start = std::time::Instant::now();
+    let err = history::merge_and_save(&path, &["pending".to_string()]).unwrap_err();
+    let elapsed = start.elapsed();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!history::should_stop_retrying(&err));
+    assert!(elapsed < std::time::Duration::from_secs(2));
+    assert_eq!(history::load(&path), vec!["base".to_string()]);
+
+    drop(lock_file);
+    history::merge_and_save(&path, &["pending".to_string()]).unwrap();
+    assert_eq!(
+        history::load(&path),
+        vec!["base".to_string(), "pending".to_string()]
+    );
+}
+
+#[test]
+fn history_merge_and_save_proceeds_unlocked_when_locking_is_unsupported() {
+    use metacodes_tui::composer::history;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history");
+    history::save(&path, &["existing".to_string()]).unwrap();
+
+    history::merge_and_save_with_lock_fn(&path, &["added".to_string()], || {
+        Err(std::fs::TryLockError::Error(std::io::Error::from(
+            std::io::ErrorKind::Unsupported,
+        )))
+    })
+    .unwrap();
+    assert_eq!(
+        history::load(&path),
+        vec!["existing".to_string(), "added".to_string()]
+    );
+}
+
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("src")).unwrap();

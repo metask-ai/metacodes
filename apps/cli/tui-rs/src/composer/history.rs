@@ -5,11 +5,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use crate::app::HISTORY_MAX;
 
 pub const FILE_NAME: &str = "history";
 const MAX_SYMLINK_DEPTH: usize = 40;
+const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(100);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn load(path: &Path) -> Vec<String> {
@@ -100,14 +104,39 @@ pub fn save(path: &Path, entries: &[String]) -> io::Result<()> {
 
 pub fn merge_and_save(path: &Path, pending: &[String]) -> io::Result<()> {
     let target = resolve_target(path)?;
-    ensure_parent_dir(&target)?;
-    let _lock = acquire_lock(&target)?;
     let mode = target_mode(&target)?;
-    let mut merged = read_entries_checked(&target)?;
+    ensure_parent_dir(&target)?;
+    let lock_file = open_lock_file(&target)?;
+    let locked = acquire_lock_with(
+        || lock_file.try_lock(),
+        LOCK_RETRY_BUDGET,
+        LOCK_RETRY_INTERVAL,
+    )?;
+    let _guard = locked.then_some(lock_file);
+    merge_and_write_unlocked(&target, pending, mode)
+}
+
+pub fn merge_and_save_with_lock_fn<F>(
+    path: &Path,
+    pending: &[String],
+    try_lock: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> Result<(), fs::TryLockError>,
+{
+    let target = resolve_target(path)?;
+    let mode = target_mode(&target)?;
+    ensure_parent_dir(&target)?;
+    let _locked = acquire_lock_with(try_lock, LOCK_RETRY_BUDGET, LOCK_RETRY_INTERVAL)?;
+    merge_and_write_unlocked(&target, pending, mode)
+}
+
+fn merge_and_write_unlocked(target: &Path, pending: &[String], mode: u32) -> io::Result<()> {
+    let mut merged = read_entries_checked(target)?;
     for entry in pending {
         append(&mut merged, entry);
     }
-    write_atomic(&target, &merged, mode)
+    write_atomic(target, &merged, mode)
 }
 
 fn resolve_target(path: &Path) -> io::Result<PathBuf> {
@@ -161,15 +190,36 @@ fn lock_path(target: &Path) -> PathBuf {
     }
 }
 
-fn acquire_lock(target: &Path) -> io::Result<fs::File> {
+fn open_lock_file(target: &Path) -> io::Result<fs::File> {
     let path = lock_path(target);
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(path)?;
-    file.lock()?;
-    Ok(file)
+    options.open(path)
+}
+
+fn acquire_lock_with<F>(mut try_lock: F, budget: Duration, interval: Duration) -> io::Result<bool>
+where
+    F: FnMut() -> Result<(), fs::TryLockError>,
+{
+    let deadline = Instant::now() + budget;
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(true),
+            Err(fs::TryLockError::Error(err)) if err.kind() == io::ErrorKind::Unsupported => {
+                return Ok(false);
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                std::thread::sleep(interval.min(deadline.saturating_duration_since(now)));
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
