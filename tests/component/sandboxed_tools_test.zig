@@ -15,8 +15,8 @@ test "L2 sandboxed tools: ApplyPatch removes files only where the sandbox may wr
 
     try std.testing.expectError(error.SandboxAccessDenied, b.patch(try std.fmt.allocPrint(b.arena(), "*** Delete File: {s}", .{keep})));
     try b.expectFile("outside/keep.txt", "keep\n");
-    try b.expectStatuses(&.{.failed});
-    try b.expectDetail(&.{ keep, "could not be deleted" });
+    try b.expectStatuses(&.{.no_change});
+    try b.expectDetail(&.{ keep, "Restored original bytes" });
 
     try b.tmp.dir.symLink(io, "../outside", "ws/door", .{ .is_directory = true });
     try std.testing.expectError(error.SandboxAccessDenied, b.patch("*** Delete File: door/keep.txt"));
@@ -24,9 +24,9 @@ test "L2 sandboxed tools: ApplyPatch removes files only where the sandbox may wr
 
     try std.testing.expectError(error.SandboxAccessDenied, b.patch(try std.fmt.allocPrint(b.arena(), "*** Update File: {s}\n*** Move to: moved.txt\n@@\n-keep\n+kept", .{keep})));
     try b.expectFile("outside/keep.txt", "keep\n");
-    try b.expectFile("ws/moved.txt", "kept\n");
-    try b.expectStatuses(&.{.partial});
-    try b.expectDetail(&.{ keep, try b.path("ws/moved.txt"), "still there" });
+    try std.testing.expect(!try b.exists("ws/moved.txt"));
+    try b.expectStatuses(&.{.no_change});
+    try b.expectDetail(&.{ keep, try b.path("ws/moved.txt"), "Restored original bytes" });
 }
 
 test "L2 sandboxed tools: ApplyPatch removes files, links and read-only files in the workspace" {
@@ -85,7 +85,7 @@ test "L2 sandboxed tools: ApplyPatch reads its sources through the sandbox" {
     }
 }
 
-test "L2 sandboxed tools: an ApplyPatch stopped by the sandbox names what was and was not applied" {
+test "L2 sandboxed tools: an ApplyPatch stopped by the sandbox restores prior changes and names uncertainty" {
     var b: Bench = undefined;
     try b.init();
     defer b.deinit();
@@ -93,16 +93,17 @@ test "L2 sandboxed tools: an ApplyPatch stopped by the sandbox names what was an
     const keep = try b.path("outside/keep.txt");
     const deny_fresh = try b.path("outside/fresh.txt");
     try std.testing.expectError(error.SandboxAccessDenied, b.patch(try std.fmt.allocPrint(b.arena(), "*** Add File: one.txt\n+1\n*** Delete File: {s}\n*** Add File: two.txt\n+2", .{keep})));
-    try b.expectFile("ws/one.txt", "1\n");
+    try std.testing.expect(!try b.exists("ws/one.txt"));
     try b.expectFile("outside/keep.txt", "keep\n");
     try std.testing.expect(!try b.exists("ws/two.txt"));
-    try b.expectStatuses(&.{ .applied, .failed, .rejected });
-    try b.expectDetail(&.{ "Already applied:", "ws/one.txt", keep, "Not attempted:", "ws/two.txt" });
+    try b.expectStatuses(&.{ .no_change, .no_change, .rejected });
+    try b.expectDetail(&.{ "Restored original bytes", "ws/one.txt", keep, "Not attempted:", "ws/two.txt" });
 
     if (b.patch(try std.fmt.allocPrint(b.arena(), "*** Add File: three.txt\n+3\n*** Add File: {s}\n+x", .{deny_fresh}))) |_| return error.ExpectedRefusal else |_| {}
     try std.testing.expect(!try b.exists("outside/fresh.txt"));
-    try b.expectStatuses(&.{ .applied, .partial });
-    try b.expectDetail(&.{ deny_fresh, "Already applied:", "ws/three.txt" });
+    try std.testing.expect(!try b.exists("ws/three.txt"));
+    try b.expectStatuses(&.{ .no_change, .partial });
+    try b.expectDetail(&.{ deny_fresh, "Recovery failed", "ws/three.txt" });
 }
 
 test "L2 sandboxed tools: ApplyPatch changes nothing when the sandbox helper cannot run" {
