@@ -58,6 +58,7 @@ pub struct Pane {
     pub width: usize,
     pub lines: Vec<Line<'static>>,
     pub linked: bool,
+    pub foot_len: usize,
 }
 
 pub const COPY_HINT: &str = "Ctrl+Y copies the address";
@@ -117,6 +118,7 @@ impl Pane {
             width: cols.max(1),
             lines: Vec::new(),
             linked: false,
+            foot_len: 0,
         }
     }
 
@@ -214,7 +216,14 @@ impl Pane {
         } else {
             hint.to_string()
         };
-        self.line(theme::dim().add_modifier(Modifier::ITALIC), &hint);
+        let style = theme::dim().add_modifier(Modifier::ITALIC);
+        let before = self.lines.len();
+        if self.cols >= 80 {
+            self.line(style, &hint);
+        } else {
+            self.paragraph(style, &hint);
+        }
+        self.foot_len = self.lines.len() - before;
     }
 
     pub fn linked_text(&mut self, style: Style, line: &str) {

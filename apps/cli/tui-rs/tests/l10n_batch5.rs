@@ -604,10 +604,52 @@ fn narrow_wrap_keeps_full_login_and_metask_sentences_at_20_and_40_cols() {
     }
 }
 
+fn contains_url(lines: &[ratatui::text::Line<'static>], url: &str) -> bool {
+    let joined: String = lines
+        .iter()
+        .map(|l| l.to_string().trim().to_string())
+        .collect::<Vec<_>>()
+        .join("");
+    joined.contains(url)
+}
+
+fn state_at(cols: u16, rows: u16) -> metacodes_tui::app::UiState {
+    metacodes_tui::app::UiState::new(metacodes_tui::kernel::SessionInfo::default(), cols, rows)
+}
+
 #[test]
 fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
     for lang in [Lang::En, Lang::ZhCn] {
         l10n::with(lang, || {
+            let mut login_choose = LoginDialog::new(
+                vec![
+                    Choice {
+                        provider: sample_provider("openrouter", "OpenRouter", true),
+                        method: Method::KeyGrant,
+                    },
+                    Choice {
+                        provider: sample_provider("zai-coding-plan", "Z.ai", false),
+                        method: Method::ApiKey,
+                    },
+                ],
+                true,
+                None,
+            );
+            login_choose.sel = 1;
+            let mut state = state_at(20, 10);
+            state.login_dialog = Some(login_choose);
+            let choose_20x10 = view::overlay_lines(&state, 20).unwrap();
+            assert!(choose_20x10.len() <= 9);
+            let choose_text = render(choose_20x10.clone());
+            assert!(
+                choose_text.contains("❯") && choose_text.contains("Z.ai"),
+                "lang={lang:?} selected login provider missing at 20x10:\n{choose_text}"
+            );
+            assert!(
+                contains_wrapped(&choose_20x10, l10n::login_footer_choose()),
+                "lang={lang:?} full login choose footer missing at 20x10:\n{choose_text}"
+            );
+
             let kept = KeptBox {
                 standing: Standing::Refused,
                 sel: 1,
@@ -619,27 +661,19 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
                 },
                 others: String::new(),
             };
-            let kept_20x10 = view::metask::kept_lines_within(&kept, 20, 10);
+            let mut state = state_at(20, 10);
+            let expected_label = kept.shown_labels()[1];
+            state.metask_kept = Some(kept);
+            let kept_20x10 = view::overlay_lines(&state, 20).unwrap();
             assert!(kept_20x10.len() <= 9);
             let kept_text = render(kept_20x10.clone());
             assert!(
-                kept_text.contains(
-                    kept.shown_labels()[1]
-                        .chars()
-                        .take(2)
-                        .collect::<String>()
-                        .as_str()
-                ),
-                "selected option missing at 20x10:\n{kept_text}"
+                kept_text.contains(expected_label),
+                "lang={lang:?} full selected option missing at 20x10:\n{kept_text}"
             );
             assert!(
-                kept_text.contains(
-                    &l10n::metask_footer_keep()
-                        .chars()
-                        .take(4)
-                        .collect::<String>()
-                ),
-                "footer missing at 20x10:\n{kept_text}"
+                contains_wrapped(&kept_20x10, l10n::metask_footer_keep()),
+                "lang={lang:?} full metask footer missing at 20x10:\n{kept_text}"
             );
 
             let mut metask_sign = MetaskDialog::new(
@@ -653,25 +687,22 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             );
             metask_sign.stage = MetaskStage::SigningIn;
             metask_sign.transcript = "https://metask.example/device\nCode: ABCD-1234".into();
-            let sign_20x10 = view::metask::lines_for_within(&metask_sign, 20, 10, true);
+            let mut state = state_at(20, 10);
+            state.metask_dialog = Some(metask_sign);
+            let sign_20x10 = view::overlay_lines(&state, 20).unwrap();
             assert!(sign_20x10.len() <= 9);
             let sign_text = render(sign_20x10.clone());
             assert!(
                 contains_wrapped(&sign_20x10, "ABCD-1234"),
-                "device code missing at 20x10:\n{sign_text}"
+                "lang={lang:?} device code missing at 20x10:\n{sign_text}"
             );
             assert!(
-                contains_wrapped(&sign_20x10, "https://metask.example/device"),
-                "url missing at 20x10:\n{sign_text}"
+                contains_url(&sign_20x10, "https://metask.example/device"),
+                "lang={lang:?} full url missing at 20x10:\n{sign_text}"
             );
             assert!(
-                sign_text.contains(
-                    &l10n::login_footer_cancel()
-                        .chars()
-                        .take(4)
-                        .collect::<String>()
-                ),
-                "footer missing at 20x10:\n{sign_text}"
+                contains_wrapped(&sign_20x10, l10n::login_footer_cancel()),
+                "lang={lang:?} full metask cancel footer missing at 20x10:\n{sign_text}"
             );
 
             let mut login_sign = LoginDialog::new(
@@ -684,32 +715,70 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
             );
             login_sign.stage = LoginStage::Starting;
             login_sign.transcript = "https://openrouter.ai/auth\nCode: WXYZ-9876".into();
-            let login_20x10 = view::login::lines_within(&login_sign, 20, 10);
+            let mut state = state_at(20, 10);
+            state.login_dialog = Some(login_sign);
+            let login_20x10 = view::overlay_lines(&state, 20).unwrap();
             assert!(login_20x10.len() <= 9);
             let login_text = render(login_20x10.clone());
             assert!(
                 contains_wrapped(&login_20x10, "WXYZ-9876"),
-                "login code missing at 20x10:\n{login_text}"
+                "lang={lang:?} login code missing at 20x10:\n{login_text}"
             );
             assert!(
-                contains_wrapped(&login_20x10, "https://openrouter.ai/auth"),
-                "login url missing at 20x10:\n{login_text}"
+                contains_url(&login_20x10, "https://openrouter.ai/auth"),
+                "lang={lang:?} full login url missing at 20x10:\n{login_text}"
             );
             assert!(
-                login_text.contains(
-                    &l10n::login_footer_cancel()
-                        .chars()
-                        .take(4)
-                        .collect::<String>()
-                ),
-                "login footer missing at 20x10:\n{login_text}"
+                contains_wrapped(&login_20x10, l10n::login_footer_cancel()),
+                "lang={lang:?} full login cancel footer missing at 20x10:\n{login_text}"
             );
         });
     }
 }
 
 #[test]
-fn lines_within_leaves_80x24_unchanged() {
+fn overlay_at_80x24_matches_unfitted_lines_even_for_long_errors() {
+    let huge_reason = "service unavailable while verifying quota ".repeat(60);
+    let mut login_fail = LoginDialog::new(
+        vec![Choice {
+            provider: sample_provider("openrouter", "OpenRouter", true),
+            method: Method::Browser,
+        }],
+        true,
+        None,
+    );
+    login_fail.stage = LoginStage::Failed;
+    login_fail.pasting = true;
+    login_fail.failure = huge_reason.clone();
+    let expected_login = render(view::login::lines(&login_fail, 80));
+    assert!(expected_login.lines().count() > 23);
+    let mut state = state_at(80, 24);
+    state.login_dialog = Some(login_fail);
+    assert_eq!(
+        render(view::overlay_lines(&state, 80).unwrap()),
+        expected_login
+    );
+
+    let mut metask_fail = MetaskDialog::new(
+        MetaskArgs {
+            open_browser: true,
+            device_code: false,
+            over_ssh: false,
+            reauth: false,
+        },
+        String::new(),
+    );
+    metask_fail.stage = MetaskStage::Failed;
+    metask_fail.failure = huge_reason;
+    let expected_metask = render(view::metask::lines_for(&metask_fail, 80, true));
+    assert!(expected_metask.lines().count() > 23);
+    let mut state = state_at(80, 24);
+    state.metask_dialog = Some(metask_fail);
+    assert_eq!(
+        render(view::overlay_lines(&state, 80).unwrap()),
+        expected_metask
+    );
+
     let kept = KeptBox {
         standing: Standing::OnModel("deepseek-v4-pro".into()),
         sel: 0,
@@ -721,35 +790,11 @@ fn lines_within_leaves_80x24_unchanged() {
         },
         others: String::new(),
     };
+    let expected_kept = render(view::metask::kept_lines(&kept, 80));
+    let mut state = state_at(80, 24);
+    state.metask_kept = Some(kept);
     assert_eq!(
-        render(view::metask::kept_lines_within(&kept, 80, 24)),
-        render(view::metask::kept_lines(&kept, 80))
-    );
-    let mut metask_fail = MetaskDialog::new(
-        MetaskArgs {
-            open_browser: true,
-            device_code: false,
-            over_ssh: false,
-            reauth: false,
-        },
-        String::new(),
-    );
-    metask_fail.stage = MetaskStage::Failed;
-    metask_fail.failure = "timeout".into();
-    assert_eq!(
-        render(view::metask::lines_for_within(&metask_fail, 80, 24, true)),
-        render(view::metask::lines_for(&metask_fail, 80, true))
-    );
-    let login_choose = LoginDialog::new(
-        vec![Choice {
-            provider: sample_provider("openrouter", "OpenRouter", true),
-            method: Method::KeyGrant,
-        }],
-        true,
-        None,
-    );
-    assert_eq!(
-        render(view::login::lines_within(&login_choose, 80, 24)),
-        render(view::login::lines(&login_choose, 80))
+        render(view::overlay_lines(&state, 80).unwrap()),
+        expected_kept
     );
 }

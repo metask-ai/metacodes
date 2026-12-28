@@ -41,18 +41,21 @@ pub fn lines(d: &LoginDialog, cols: u16) -> Vec<Line<'static>> {
 }
 
 pub fn lines_within(d: &LoginDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
-    let (lines, focus) = lines_with_focus(d, cols);
-    super::pane::fit_with_footer(lines, 2, focus, 1, rows)
+    let (lines, focus, foot_len) = lines_with_focus(d, cols);
+    super::pane::fit_with_footer(lines, 2, focus, foot_len, rows)
 }
 
-fn lines_with_focus(d: &LoginDialog, cols: u16) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+fn lines_with_focus(
+    d: &LoginDialog,
+    cols: u16,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>, usize) {
     let mut p = Pane::new(cols as usize);
     p.rule();
     p.title(crate::l10n::login_title());
     p.blank();
     let mut focus = None;
     match d.stage {
-        Stage::Choose => choose(&mut p, d),
+        Stage::Choose => focus = choose(&mut p, d),
         Stage::How => {
             let label = &d.current().provider.label;
             p.text(&crate::l10n::login_how_title(&label));
@@ -63,7 +66,10 @@ fn lines_with_focus(d: &LoginDialog, cols: u16) -> (Vec<Line<'static>>, Option<(
             for (i, way) in HOW_WAYS.iter().enumerate() {
                 p.option(Some(i + 1), i == d.how_sel, how_label(*way), "");
             }
-            focus = Some((start, p.lines.len()));
+            if !HOW_WAYS.is_empty() {
+                let sel_row = start + d.how_sel.min(HOW_WAYS.len() - 1);
+                focus = Some((sel_row, sel_row + 1));
+            }
             if d.how_ssh {
                 p.blank();
                 p.paragraph(theme::dim(), crate::l10n::login_ssh_hint());
@@ -74,7 +80,7 @@ fn lines_with_focus(d: &LoginDialog, cols: u16) -> (Vec<Line<'static>>, Option<(
         Stage::Starting => {
             let start = p.lines.len();
             signing_in(&mut p, d);
-            let end = p.lines.len().saturating_sub(2);
+            let end = p.lines.len().saturating_sub(p.foot_len + 1);
             if end > start {
                 focus = Some((start, end));
             }
@@ -137,14 +143,14 @@ fn lines_with_focus(d: &LoginDialog, cols: u16) -> (Vec<Line<'static>>, Option<(
         Stage::SigningIn => {
             let start = p.lines.len();
             signing_in(&mut p, d);
-            let end = p.lines.len().saturating_sub(2);
+            let end = p.lines.len().saturating_sub(p.foot_len + 1);
             if end > start {
                 focus = Some((start, end));
             }
         }
         Stage::Failed => failed(&mut p, d),
     }
-    (p.lines, focus)
+    (p.lines, focus, p.foot_len)
 }
 
 fn secret_line(what: &str, len: usize) -> String {
@@ -155,12 +161,12 @@ fn secret_line(what: &str, len: usize) -> String {
     }
 }
 
-fn choose(p: &mut Pane, d: &LoginDialog) {
+fn choose(p: &mut Pane, d: &LoginDialog) -> Option<(usize, usize)> {
     if d.choices.is_empty() {
         p.paragraph(Style::default(), crate::l10n::login_none_configured());
         p.blank();
         p.footer(crate::l10n::login_footer_close());
-        return;
+        return None;
     }
     p.paragraph(Style::default(), crate::l10n::login_intro());
     p.blank();
@@ -199,6 +205,7 @@ fn choose(p: &mut Pane, d: &LoginDialog) {
     } else {
         Form::Flowing
     };
+    let mut focus = None;
     for (i, choice) in d.choices.iter().enumerate().skip(top).take(window) {
         let number = i + 1;
         let mut row = " ".repeat(number_w - number.to_string().len());
@@ -224,6 +231,10 @@ fn choose(p: &mut Pane, d: &LoginDialog) {
         } else {
             Style::default()
         };
+        if selected {
+            let row_idx = p.lines.len();
+            focus = Some((row_idx, row_idx + 1));
+        }
         p.spans(&[
             (style, if selected { "❯ " } else { "  " }),
             (style, &row),
@@ -237,6 +248,7 @@ fn choose(p: &mut Pane, d: &LoginDialog) {
     }
     p.blank();
     p.footer(crate::l10n::login_footer_choose());
+    focus
 }
 
 fn signing_in(p: &mut Pane, d: &LoginDialog) {
