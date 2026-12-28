@@ -77,11 +77,10 @@ pub fn fit_with_footer(
         return lines;
     }
     let foot_start = lines.len() - foot_len;
-    let foot = lines.split_off(foot_start);
+    let mut foot = lines.split_off(foot_start);
     let head_len = head_len.min(lines.len());
     let mut body = lines.split_off(head_len);
     let head = lines;
-    let room = limit.saturating_sub(foot.len());
     let (start, end) = match focus {
         Some((s, e)) => {
             let s = s.saturating_sub(head_len).min(body.len());
@@ -91,6 +90,10 @@ pub fn fit_with_footer(
         None => (0, 0),
     };
     let need = end - start;
+    while foot.len() > 1 && limit.saturating_sub(foot.len()) < need {
+        foot.pop();
+    }
+    let room = limit.saturating_sub(foot.len());
     let keep_head = head_len > 0 && room >= head_len + 1 + need;
     let body_room = if keep_head { room - head_len - 1 } else { room };
     let win_start = if body.len() <= body_room {

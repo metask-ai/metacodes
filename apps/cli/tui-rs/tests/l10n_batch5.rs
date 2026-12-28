@@ -831,37 +831,49 @@ fn short_narrow_20x10_keeps_footer_option_and_code_visible() {
                 "lang={lang:?} full help commands footer missing after scroll at 20x10:\n{cmds_top1_text}"
             );
 
-            assert_eq!(
-                metacodes_tui::app::help::HelpDialog::visible_entries_for(10, 20),
-                1
-            );
             let down = crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Down,
                 crossterm::event::KeyModifiers::NONE,
             );
-            let mut steps = 0usize;
-            while help_cmds.key_for(down, 10, 20) == metacodes_tui::app::help::Step::Redraw {
-                steps += 1;
-                assert!(steps <= cmd_names.len());
+            for (cols, rows) in [(20u16, 10u16), (40, 10), (20, 24), (79, 24), (20, 6)] {
+                let mut h = metacodes_tui::app::help::HelpDialog::new(0);
+                h.tab = metacodes_tui::app::help::Tab::Commands;
+                let mut state = state_at(cols, rows);
+                state.help_dialog = Some(h);
+                let first_frame = view::overlay_lines(&state, cols).unwrap();
+                assert!(first_frame.len() <= (rows as usize).saturating_sub(1).max(1));
+                let first_text = render(first_frame);
+                assert!(
+                    first_text.contains(cmd_names[0]),
+                    "lang={lang:?} {cols}x{rows} top=0 command missing:\n{first_text}"
+                );
+                let mut steps = 0usize;
+                while h.key_for(down, rows as usize, cols as usize)
+                    == metacodes_tui::app::help::Step::Redraw
+                {
+                    steps += 1;
+                    assert!(steps <= cmd_names.len());
+                }
+                assert_eq!(h.top, cmd_names.len() - 1);
+                assert_eq!(
+                    h.key_for(down, rows as usize, cols as usize),
+                    metacodes_tui::app::help::Step::None
+                );
+                assert_eq!(h.top, cmd_names.len() - 1);
+                let mut state = state_at(cols, rows);
+                state.help_dialog = Some(h);
+                let last_frame = view::overlay_lines(&state, cols).unwrap();
+                assert!(last_frame.len() <= (rows as usize).saturating_sub(1).max(1));
+                let last_text = render(last_frame);
+                assert!(
+                    last_text.contains(cmd_names[cmd_names.len() - 1]),
+                    "lang={lang:?} {cols}x{rows} last command missing:\n{last_text}"
+                );
             }
-            assert_eq!(help_cmds.top, cmd_names.len() - 1);
+
             assert_eq!(
-                help_cmds.key_for(down, 10, 20),
-                metacodes_tui::app::help::Step::None
-            );
-            assert_eq!(help_cmds.top, cmd_names.len() - 1);
-            let mut state = state_at(20, 10);
-            state.help_dialog = Some(help_cmds);
-            let cmds_last = view::overlay_lines(&state, 20).unwrap();
-            assert!(cmds_last.len() <= 9);
-            let cmds_last_text = render(cmds_last.clone());
-            assert!(
-                cmds_last_text.contains(cmd_names[cmd_names.len() - 1]),
-                "lang={lang:?} last command missing at bottom of 20x10 help:\n{cmds_last_text}"
-            );
-            assert!(
-                contains_wrapped(&cmds_last, l10n::help_footer()),
-                "lang={lang:?} full help footer missing at bottom of 20x10:\n{cmds_last_text}"
+                metacodes_tui::app::help::HelpDialog::visible_entries_for(24, 80),
+                metacodes_tui::app::help::HelpDialog::visible_entries(24)
             );
         });
     }

@@ -82,8 +82,16 @@ fn list(
     let total = entries.len();
     p.text(heading);
     p.blank();
-    let visible = HelpDialog::visible_entries_for(rows, cols);
-    let top = help.top.min(total.saturating_sub(visible));
+    let visible = if cols < 80 {
+        rows.min(total).max(1)
+    } else {
+        HelpDialog::visible_entries(rows)
+    };
+    let top = if cols < 80 {
+        help.top.min(total.saturating_sub(1))
+    } else {
+        help.top.min(total.saturating_sub(visible))
+    };
     let focus_start = p.lines.len();
     for (shown, cmd) in entries.iter().skip(top).take(visible).enumerate() {
         let shown = shown + 1;
@@ -100,6 +108,6 @@ fn list(
         p.text(&format!("{marker}{}{sep}{}", cmd.name, cmd.hint));
         p.dim(&format!("    {}", cmd.desc.shown()));
     }
-    let focus_end = p.lines.len().min(focus_start + 2);
+    let focus_end = p.lines.len().min(focus_start + 1);
     (focus_end > focus_start).then_some((focus_start, focus_end))
 }
