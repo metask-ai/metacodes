@@ -238,69 +238,6 @@ fn path_key(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteLocation {
-    pub text: String,
-    pub outside: bool,
-}
-
-fn write_location(request: &PermissionRequest, workspace: &str) -> Option<WriteLocation> {
-    let target = request.candidate.as_ref()?.target.as_deref()?;
-    let arguments: serde_json::Value = serde_json::from_str(&request.arguments_json).ok()?;
-    let named = arguments
-        .get("file_path")
-        .or_else(|| arguments.get("path"))?
-        .as_str()?;
-    let root = std::path::Path::new(workspace);
-    let named = std::path::Path::new(named);
-    let named = if named.is_relative() && !workspace.is_empty() {
-        root.join(named)
-    } else {
-        named.to_path_buf()
-    };
-    let target_key = path_key(std::path::Path::new(target));
-    if path_key(&named) == target_key {
-        return None;
-    }
-    let outside = !workspace.is_empty() && !target_key.starts_with(&path_key(root));
-    let mut shown = String::new();
-    for c in crate::transcript::tool_card::printable_text(target).chars() {
-        if c.is_control() {
-            shown.extend(c.escape_default());
-        } else {
-            shown.push(c);
-        }
-    }
-    Some(WriteLocation {
-        text: if outside {
-            crate::l10n::permission_actual_file_outside(&shown)
-        } else {
-            crate::l10n::permission_actual_file(&shown)
-        },
-        outside,
-    })
-}
-
-fn path_key(path: &std::path::Path) -> Vec<String> {
-    path.components()
-        .filter(|c| !matches!(c, std::path::Component::CurDir))
-        .map(|c| {
-            if let std::path::Component::Prefix(prefix) = c
-                && let std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) =
-                    prefix.kind()
-            {
-                return format!("{}:", char::from(drive).to_ascii_lowercase());
-            }
-            let part = c.as_os_str().to_string_lossy();
-            if cfg!(windows) {
-                part.to_lowercase()
-            } else {
-                part.into_owned()
-            }
-        })
-        .collect()
-}
-
 pub fn permission_tool_label(tool: &crate::kernel::event::PermissionTool) -> String {
     let name = crate::transcript::tool_card::printable_text(&tool.name);
     match tool.server.as_deref() {
