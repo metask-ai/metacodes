@@ -64,7 +64,7 @@ const sample_goal = cc.core_goal.Goal{
     .updated_at_ms = 2,
 };
 
-fn samples(manifest_entries: []cc.prompt_sections.ManifestEntry) [50]CoreEvent {
+fn samples(manifest_entries: []cc.prompt_sections.ManifestEntry) [52]CoreEvent {
     return .{
         .{ .text_chunk = "hello \"wire\"\n" },
         .{ .thinking_chunk = "considering" },
@@ -116,6 +116,24 @@ fn samples(manifest_entries: []cc.prompt_sections.ManifestEntry) [50]CoreEvent {
         .{ .policy_decision = .{ .trace_id = trace, .depth = 0, .id = "tu_1", .tool = "Bash", .decision = "allow", .source = "mode", .allowed = true } },
         .{ .diag_run_end = .{ .trace_id = trace, .depth = 0, .turns = 2, .tool_calls = 3, .stop_reason_name = "end_turn" } },
         .{ .notification = .{ .message = "build finished" } },
+        .{ .wait_notice = .{
+            .seq = 1,
+            .active = true,
+            .kind = .waiting_head,
+            .elapsed_ms = 20_000,
+            .remaining_delay_ms = 0,
+            .attempt = 0,
+            .max = 0,
+            .reason = null,
+            .leave_recovery_note = false,
+            .outage_elapsed_ms = 0,
+        } },
+        .{ .retry_attempt = .{
+            .attempt = 2,
+            .max = 3,
+            .outage_elapsed_ms = 1000,
+            .reason = .connection_failed,
+        } },
     };
 }
 
@@ -304,6 +322,8 @@ const host_events = [_]cc.wire.HostEvent{
         .retry_after_ms = null,
         .attempts = 1,
         .truncated = false,
+        .synthetic_message = false,
+        .elapsed_ms = 0,
     } } },
     .{ .command_result = .{ .command = "set_model", .ok = true } },
     .{ .command_result = .{ .command = "set_reasoning_effort", .ok = false, .error_name = "AgentEffortUnsupportedProvider" } },

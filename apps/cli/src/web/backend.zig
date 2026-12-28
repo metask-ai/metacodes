@@ -62,6 +62,8 @@ fn modelErrorView(failure: sdk.protocol.ModelError) model_error.View {
         .retry_after_ms = failure.retry_after_ms,
         .attempts = failure.attempts,
         .truncated = failure.truncated,
+        .synthetic_message = failure.synthetic_message,
+        .elapsed_ms = failure.elapsed_ms,
     };
 }
 

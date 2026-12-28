@@ -247,7 +247,7 @@ pub const CoreEvent = union(enum) {
     usage: UsageDelta,                            // token 计数增量
     phase_change: Phase,                          // input ↔ generating
     auto_compact: struct { dropped, kept, before_tokens, after_tokens, cause }, // 自动压缩历史;cause 以 context_window_exceeded_ 开头的是恢复,不是压缩
-    retry_notice: struct { attempt, next_attempt, max, delay_ms, outage_elapsed_ms, retracted_visible_output, reason }, // 流式建连或同轮重发重试
+    retry_notice: struct { attempt, max, delay_ms, next_attempt, outage_elapsed_ms, retracted_visible_output, reason }, // 流式建连或同轮重发重试
     wait_notice: WaitNotice, // 内核统一等待态提示（清醒相对毫秒，异步受管投递线程）
     retry_attempt: struct { attempt, max, outage_elapsed_ms, reason }, // 退避结束发起下一次物理尝试
     input_adopted: struct { input_id, sequence, turn }, // Session 活动 Run 的 Host 输入已进对话(§3.3,#270)

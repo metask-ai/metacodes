@@ -562,9 +562,9 @@ pub const CoreEvent = union(enum) {
     },
     retry_notice: struct {
         attempt: u32,
-        next_attempt: u32 = 0,
         max: u32,
         delay_ms: u64,
+        next_attempt: u32 = 0,
         outage_elapsed_ms: u64 = 0,
         retracted_visible_output: bool = false,
         reason: RetryReason = .connection_failed,

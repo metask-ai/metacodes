@@ -100,6 +100,31 @@ fn countLines(journal: *EventJournal, needle: []const u8) !usize {
     return seen;
 }
 
+fn isJsonU64(digits: []const u8) bool {
+    if (digits.len == 0) return false;
+    if (digits.len > 1 and digits[0] == '0') return false;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+    _ = std.fmt.parseInt(u64, digits, 10) catch return false;
+    return true;
+}
+
+fn countLinesWithU64Tail(journal: *EventJournal, prefix: []const u8, suffix: []const u8) !usize {
+    const a = std.testing.allocator;
+    const lines = (try journal.waitSince(a, 0, 1)) orelse return 0;
+    defer {
+        for (lines) |line| a.free(line);
+        a.free(lines);
+    }
+    var seen: usize = 0;
+    for (lines) |line| {
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        if (!std.mem.endsWith(u8, line, suffix)) continue;
+        if (line.len <= prefix.len + suffix.len) continue;
+        if (isJsonU64(line[prefix.len .. line.len - suffix.len])) seen += 1;
+    }
+    return seen;
+}
+
 /// The id of the newest `ui_request` line.
 fn pendingRequestId(journal: *EventJournal) !u64 {
     const a = std.testing.allocator;
@@ -871,7 +896,11 @@ test "L2 #408 a hosted Run's run_done carries its model failure, and the next Ru
     try hosted.submit(.{ .text = "succeeds" });
     try waitFor(&hosted.journal, "\"type\":\"run_done\"", 2);
 
-    try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"api_error\",\"error_name\":null,\"model_error\":{\"category\":\"payment_required\",\"code\":\"insufficient_balance\",\"type\":null,\"message\":\"Top up\",\"http_status\":402,\"request_id\":\"req-hosted-1\",\"retry\":\"not_retryable\",\"retry_after_ms\":null,\"attempts\":1,\"truncated\":false}}"));
+    try std.testing.expectEqual(@as(usize, 1), try countLinesWithU64Tail(
+        &hosted.journal,
+        "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"api_error\",\"error_name\":null,\"model_error\":{\"category\":\"payment_required\",\"code\":\"insufficient_balance\",\"type\":null,\"message\":\"Top up\",\"http_status\":402,\"request_id\":\"req-hosted-1\",\"retry\":\"not_retryable\",\"retry_after_ms\":null,\"attempts\":1,\"truncated\":false,\"synthetic_message\":false,\"elapsed_ms\":",
+        "}}}",
+    ));
     try std.testing.expectEqual(@as(usize, 1), try countLines(&hosted.journal, "\"data\":{\"run_id\":2,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}"));
 }
 
