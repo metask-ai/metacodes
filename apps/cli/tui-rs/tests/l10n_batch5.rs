@@ -530,7 +530,7 @@ fn narrow_wrap_keeps_full_login_and_metask_sentences_at_20_and_40_cols() {
                 keyed.stage = LoginStage::Failed;
                 keyed.failure = long_reason.into();
                 let rendered = view::login::lines(&keyed, cols);
-                let expected = l10n::login_key_not_stored("Z.ai", long_reason);
+                let expected = l10n::login_key_not_stored(&"Z.ai", &long_reason);
                 assert!(
                     contains_wrapped(&rendered, &expected),
                     "lang={lang:?} cols={cols} keyed missing full text:\n{}",
@@ -549,7 +549,7 @@ fn narrow_wrap_keeps_full_login_and_metask_sentences_at_20_and_40_cols() {
                 oauth.pasting = true;
                 oauth.failure = long_reason.into();
                 let rendered = view::login::lines(&oauth, cols);
-                let expected = l10n::login_failed("OpenRouter", long_reason);
+                let expected = l10n::login_failed(&"OpenRouter", &long_reason);
                 assert!(
                     contains_wrapped(&rendered, &expected),
                     "lang={lang:?} cols={cols} oauth missing full text:\n{}",
@@ -593,7 +593,7 @@ fn narrow_wrap_keeps_full_login_and_metask_sentences_at_20_and_40_cols() {
                 metask_fail.stage = MetaskStage::Failed;
                 metask_fail.failure = long_reason.into();
                 let rendered = view::metask::lines_for(&metask_fail, cols, true);
-                let expected = l10n::metask_failed(long_reason);
+                let expected = l10n::metask_failed(&long_reason);
                 assert!(
                     contains_wrapped(&rendered, &expected),
                     "lang={lang:?} cols={cols} metask_failed missing full text:\n{}",

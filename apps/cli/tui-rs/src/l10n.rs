@@ -171,7 +171,7 @@ pub fn hook_notification(message: &str) -> Option<String> {
     let cmd = message
         .strip_prefix("PreToolUse hook `")?
         .strip_suffix("` did not run to completion; the tool call was blocked.")?;
-    Some(hook_did_not_finish(cmd))
+    Some(hook_did_not_finish(&cmd))
 }
 
 pub fn unsaved_compaction_warning(message: &str) -> Option<String> {
