@@ -455,17 +455,56 @@ const Original = struct {
     stashed: bool = false,
     landed: ?Landed = null,
     original_identity: ?pfs.FileIdentity = null,
+    original_sha256: ?Digest = null,
+    on_disk_name: ?[]const u8 = null,
 };
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Digest = [Sha256.digest_length]u8;
 
 const Landed = struct {
     identity: pfs.FileIdentity,
     size: u64,
     modified_ns: i128,
+    sha256: Digest,
 
-    fn eql(a: Landed, b: Landed) bool {
-        return sameIdentity(a.identity, b.identity) and a.size == b.size and a.modified_ns == b.modified_ns;
+    fn matches(a: Landed, b: Landed) bool {
+        return sameIdentity(a.identity, b.identity) and a.size == b.size and std.mem.eql(u8, &a.sha256, &b.sha256);
     }
 };
+
+const FailureNote = struct {
+    path: []const u8,
+    reason: []const u8,
+    backup_path: ?[]const u8 = null,
+    backup_failed: bool = false,
+};
+
+fn hashBytes(bytes: []const u8) Digest {
+    var digest: Digest = undefined;
+    Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+fn hashFd(fd: pfs.Fd) ?Digest {
+    if (pfs.lseek(fd, 0, .set) < 0) return null;
+    var hasher = Sha256.init(.{});
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &buf);
+        if (n < 0) {
+            if (comptime @import("builtin").os.tag != .windows) {
+                if (pfs.lastErrnoIs(.INTR)) continue;
+            }
+            return null;
+        }
+        if (n == 0) break;
+        hasher.update(buf[0..@intCast(n)]);
+    }
+    var digest: Digest = undefined;
+    hasher.final(&digest);
+    return digest;
+}
 
 fn sameIdentity(a: pfs.FileIdentity, b: pfs.FileIdentity) bool {
     return a.volume == b.volume and std.mem.eql(u8, &a.id, &b.id);
@@ -643,7 +682,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     for (plans.items) |pl| try @import("comment_check.zig").checkFile(ctx, pl.path, pl.old_content, pl.new_content);
     const originals = try arena.alloc([2]?Original, plans.items.len);
     for (plans.items, 0..) |pl, i| {
-        var target: Original = if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path);
+        var target: Original = if (pl.kind == .add) .{ .path = pl.path, .contents = null, .mode = null, .link = false } else try captureOriginal(ctx, arena, pl.path, pl.kind == .rename);
         if (pl.kind == .delete and target.link) {
             target.backup = try linkBackupPath(arena, pl.path);
             if (binding == .paths) {
@@ -652,9 +691,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             }
         }
         if (target.contents == null and pl.kind != .delete) target.recovery_temp = try linkBackupPath(arena, pl.path);
-        originals[i] = .{ target, if (pl.move_from) |from| try captureOriginal(ctx, arena, from) else null };
+        originals[i] = .{ target, if (pl.move_from) |from| try captureOriginal(ctx, arena, from, pl.kind == .rename) else null };
     }
     const restored = try arena.alloc(bool, plans.items.len);
+    var notes: std.ArrayList(FailureNote) = .empty;
     var recovery_ctx = ctx.*;
     recovery_ctx.write_binding = .none;
     recovery_ctx.error_detail = null;
@@ -666,19 +706,19 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         } else if (originals[plan_index][0].?.backup) |backup| blk: {
             _ = backup;
             break :blk stashLink(&bound_ctx, arena, &originals[plan_index][0].?);
-        } else applyOnePlan(&bound_ctx, pl, if (originals[plan_index][0].?.contents == null) &originals[plan_index][0].?.landed else null);
+        } else applyOnePlan(&bound_ctx, pl, if (pl.kind != .delete) &originals[plan_index][0].?.landed else null);
         if (landed) |_| {
             continue;
         } else |err| {
             for (0..plan_index + 1) |offset| {
                 const index = plan_index - offset;
-                restored[index] = restorePlan(&recovery_ctx, originals[index], index) catch false;
+                restored[index] = restorePlan(&recovery_ctx, arena, plans.items[index], originals[index], index, &notes) catch false;
             }
             for (plans.items[0 .. plan_index + 1], 0..) |*attempted, i| {
                 publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
             }
             for (plans.items[plan_index + 1 ..]) |*rest| publishPlanChange(ctx, arena, rest, .rejected);
-            describeStop(ctx, arena, plans.items, originals, plan_index, pl.path, err, restored);
+            describeStop(ctx, arena, plans.items, plan_index, pl.path, err, restored, notes.items);
             return err;
         }
     }
@@ -696,10 +736,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         if (cleaned) |_| {} else |err| {
             for (0..plans.items.len) |offset| {
                 const index = plans.items.len - 1 - offset;
-                restored[index] = restorePlan(&recovery_ctx, originals[index], index) catch false;
+                restored[index] = restorePlan(&recovery_ctx, arena, plans.items[index], originals[index], index, &notes) catch false;
             }
             for (plans.items, 0..) |*attempted, i| publishPlanChange(ctx, arena, attempted, if (restored[i]) .no_change else .partial);
-            describeStop(ctx, arena, plans.items, originals, plans.items.len - 1, target.backup.?, err, restored);
+            describeStop(ctx, arena, plans.items, plans.items.len - 1, target.backup.?, err, restored, notes.items);
             return err;
         }
         cleaned_backups += 1;
@@ -927,14 +967,97 @@ fn refuseTarget(ctx: *const ToolContext, comptime verb: []const u8, path: []cons
     return error.FileNotFound;
 }
 
-fn captureOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) !Original {
+fn captureOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8, record_name: bool) !Original {
     const contents = readFileArena(ctx, arena, path) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
     const path_z = try absolutePathZ(ctx, arena, path);
     const link = pfs.isSymlink(path_z.ptr);
-    return .{ .path = path, .contents = contents, .mode = if (contents != null) filesystem.permissionBits(ctx, path) else null, .link = link, .link_identity = if (link) try pfs.statNoFollowByHandle(path_z.ptr) else null, .original_identity = if (link) null else if (observeLanded(ctx, path)) |landed| landed.identity else null };
+    return .{
+        .path = path,
+        .contents = contents,
+        .mode = if (contents != null) filesystem.permissionBits(ctx, path) else null,
+        .link = link,
+        .link_identity = if (link) try pfs.statNoFollowByHandle(path_z.ptr) else null,
+        .original_identity = if (link) null else observeIdentity(ctx, path),
+        .original_sha256 = if (!link) if (contents) |bytes| hashBytes(bytes) else null else null,
+        .on_disk_name = if (record_name and !link and contents != null) actualBasename(ctx, arena, path) else null,
+    };
+}
+
+fn observeIdentity(ctx: *const ToolContext, path: []const u8) ?pfs.FileIdentity {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0, false) catch return null;
+    defer pfs.close(fd);
+    return pfs.regularFileIdentity(fd) catch null;
+}
+
+fn actualBasename(ctx: *const ToolContext, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0, false) catch return null;
+    defer pfs.close(fd);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const final = pfs.fdFinalPath(fd, &buf) orelse return null;
+    return arena.dupe(u8, std.fs.path.basename(final)) catch null;
+}
+
+fn saveOriginalBackup(ctx: *const ToolContext, arena: std.mem.Allocator, original: Original) ![]const u8 {
+    const bytes = original.contents orelse return error.NoOriginalContents;
+    var random: [16]u8 = undefined;
+    if (!@import("platform").rng.randomBytes(&random)) return error.BackupFailed;
+    const sibling = try std.fmt.allocPrint(arena, "{s}.metacodes-rollback-{x}", .{ original.path, random[0..] });
+    if (writeNewBackupFile(ctx, sibling, bytes)) {
+        return sibling;
+    } else |_| {}
+    const temp_dir = @import("platform").paths.tempDir();
+    const base = std.fs.path.basename(original.path);
+    const fallback = try std.fmt.allocPrint(arena, "{s}{c}metacodes-rollback-{s}-{x}", .{ temp_dir, std.fs.path.sep, base, random[0..] });
+    try writeNewBackupFile(ctx, fallback, bytes);
+    return fallback;
+}
+
+fn writeNewBackupFile(ctx: *const ToolContext, path: []const u8, bytes: []const u8) !void {
+    const abs_z = try absolutePathZ(ctx, ctx.allocator, path);
+    defer ctx.allocator.free(abs_z);
+    const fd = pfs.open(abs_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @as(c_uint, 0o600));
+    if (fd < 0) return error.BackupFailed;
+    var keep = false;
+    defer {
+        pfs.close(fd);
+        if (!keep) pfs.unlinkPath(abs_z.ptr) catch {};
+    }
+    if (!pfs.writeAll(fd, bytes)) return error.BackupFailed;
+    pfs.fsync(fd);
+    keep = true;
+}
+
+fn recordRecoveryFailure(
+    ctx: *const ToolContext,
+    arena: std.mem.Allocator,
+    notes: *std.ArrayList(FailureNote),
+    original: Original,
+    err: anyerror,
+) error{OutOfMemory}!void {
+    const reason = switch (err) {
+        error.ExternallyModified => if (original.contents == null)
+            "externally modified after patch created it, not deleted"
+        else
+            "externally modified after patch landed, not overwritten",
+        else => @errorName(err),
+    };
+    var note: FailureNote = .{
+        .path = original.path,
+        .reason = reason,
+    };
+    if (original.link and original.stashed) {
+        note.backup_path = original.backup;
+    } else if (!original.link and original.contents != null) {
+        if (saveOriginalBackup(ctx, arena, original)) |bp| {
+            note.backup_path = bp;
+        } else |_| {
+            note.backup_failed = true;
+        }
+    }
+    try notes.append(arena, note);
 }
 
 fn linkBackupPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
@@ -1006,22 +1129,93 @@ fn observeLanded(ctx: *const ToolContext, path: []const u8) ?Landed {
 fn observeLandedFd(fd: pfs.Fd) ?Landed {
     const info = pfs.fileInfo(fd) catch return null;
     const identity = (pfs.regularFileIdentity(fd) catch return null) orelse return null;
-    return .{ .identity = identity, .size = info.size, .modified_ns = info.modified_wall_ns };
+    const sha256 = hashFd(fd) orelse return null;
+    return .{ .identity = identity, .size = info.size, .modified_ns = info.modified_wall_ns, .sha256 = sha256 };
 }
 
-fn restorePlan(ctx: *const ToolContext, originals: [2]?Original, index: usize) !bool {
+fn matchesOriginalState(original: Original, current: Landed) bool {
+    const id = original.original_identity orelse return false;
+    const digest = original.original_sha256 orelse return false;
+    return sameIdentity(id, current.identity) and std.mem.eql(u8, &digest, &current.sha256);
+}
+
+fn restorePlan(
+    ctx: *const ToolContext,
+    arena: std.mem.Allocator,
+    plan: PlannedWrite,
+    originals: [2]?Original,
+    index: usize,
+    notes: *std.ArrayList(FailureNote),
+) !bool {
     var restored = true;
-    if (originals[1]) |source| restoreOne(ctx, source) catch {
-        if (!matchesOriginal(ctx, source)) restored = false;
+    if (plan.kind == .rename) {
+        const target = originals[0].?;
+        const source = originals[1].?;
+        if (@import("builtin").is_test and fail_recovery_index_for_test == index) {
+            restored = false;
+            try recordRecoveryFailure(ctx, arena, notes, target, error.WriteError);
+            return restored;
+        }
+        restoreRename(ctx, arena, target, source) catch |err| {
+            if (!matchesRenameOriginal(ctx, arena, source)) {
+                restored = false;
+                try recordRecoveryFailure(ctx, arena, notes, source, err);
+            }
+        };
+        return restored;
+    }
+    if (originals[1]) |source| restoreOne(ctx, source) catch |err| {
+        if (!matchesOriginal(ctx, source)) {
+            restored = false;
+            try recordRecoveryFailure(ctx, arena, notes, source, err);
+        }
     };
     if (originals[0]) |target| {
         if (@import("builtin").is_test and fail_recovery_index_for_test == index) {
             restored = false;
-        } else restoreOne(ctx, target) catch {
-            if (!matchesOriginal(ctx, target)) restored = false;
+            try recordRecoveryFailure(ctx, arena, notes, target, error.WriteError);
+        } else restoreOne(ctx, target) catch |err| {
+            if (!matchesOriginal(ctx, target)) {
+                restored = false;
+                try recordRecoveryFailure(ctx, arena, notes, target, err);
+            }
         };
     }
     return restored;
+}
+
+fn matchesRenameOriginal(ctx: *const ToolContext, arena: std.mem.Allocator, source: Original) bool {
+    if (!matchesOriginal(ctx, source)) return false;
+    if (source.on_disk_name) |want_name| {
+        const now_name = actualBasename(ctx, arena, source.path) orelse return false;
+        if (!std.mem.eql(u8, want_name, now_name)) return false;
+    }
+    return true;
+}
+
+fn restoreRename(ctx: *const ToolContext, arena: std.mem.Allocator, target: Original, source: Original) !void {
+    if (matchesRenameOriginal(ctx, arena, source)) return;
+    const current = observeLanded(ctx, target.path) orelse return error.ExternallyModified;
+    const ok_to_restore = if (target.landed) |landed|
+        landed.matches(current) or matchesOriginalState(target, current)
+    else
+        matchesOriginalState(target, current);
+    if (!ok_to_restore) return error.ExternallyModified;
+    const orig_bytes = source.contents orelse return error.WriteError;
+    if (!matchesOriginal(ctx, source)) {
+        try writeFileMkParents(ctx, orig_bytes, target.path, source.mode, null);
+    }
+    const want_name = source.on_disk_name orelse std.fs.path.basename(source.path);
+    const now_name = actualBasename(ctx, arena, target.path) orelse return error.WriteError;
+    if (!std.mem.eql(u8, want_name, now_name)) {
+        filesystem.renameBound(ctx, target.path, source.path) catch return error.WriteError;
+    }
+    if (!matchesRenameOriginal(ctx, arena, source)) return error.WriteError;
+    if (ctx.read_state) |rs| {
+        if (filesystem.statPath(ctx, source.path) catch null) |st| {
+            rs.recordEdited(source.path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, orig_bytes)) catch {};
+        }
+    }
 }
 
 fn restoreOne(ctx: *const ToolContext, original: Original) !void {
@@ -1029,7 +1223,8 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
     if (original.stashed) {
         const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
         defer ctx.allocator.free(path_z);
-        if (!sameLink(ctx, original, original.backup.?) or pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
+        if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.ExternallyModified;
+        if (!sameLink(ctx, original, original.backup.?)) return error.WriteError;
         try filesystem.renameFreshBound(ctx, original.backup.?, original.path);
         if (!matchesOriginal(ctx, original)) return error.WriteError;
         return;
@@ -1038,27 +1233,33 @@ fn restoreOne(ctx: *const ToolContext, original: Original) !void {
         if (original.link) {
             const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
             defer ctx.allocator.free(path_z);
-            if (!pfs.isSymlink(path_z.ptr)) return error.WriteError;
+            if (!pfs.isSymlink(path_z.ptr)) return error.ExternallyModified;
         } else if (observeLanded(ctx, original.path)) |current| {
-            const identity = original.original_identity orelse return error.WriteError;
-            if (!sameIdentity(identity, current.identity)) return error.WriteError;
+            const allowed = if (original.landed) |landed|
+                landed.matches(current) or matchesOriginalState(original, current)
+            else
+                matchesOriginalState(original, current);
+            if (!allowed) return error.ExternallyModified;
         } else {
             const path_z = try absolutePathZ(ctx, ctx.allocator, original.path);
             defer ctx.allocator.free(path_z);
-            if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.WriteError;
+            if (pfs.pathKindNoFollow(path_z.ptr) != .missing) return error.ExternallyModified;
         }
         try writeFileMkParents(ctx, bytes, original.path, original.mode, null);
     } else {
-        const landed = original.landed orelse return error.WriteError;
+        const landed = original.landed orelse {
+            if (targetExists(ctx, original.path) catch return error.WriteError) return error.ExternallyModified;
+            return;
+        };
         const parked = original.recovery_temp orelse return error.WriteError;
         try filesystem.renameFreshBound(ctx, original.path, parked);
         const current = observeLanded(ctx, parked) orelse {
             filesystem.renameFreshBound(ctx, parked, original.path) catch {};
             return error.WriteError;
         };
-        if (!landed.eql(current)) {
+        if (!landed.matches(current)) {
             filesystem.renameFreshBound(ctx, parked, original.path) catch {};
-            return error.WriteError;
+            return error.ExternallyModified;
         }
         try deleteFile(ctx, parked);
     }
@@ -1119,10 +1320,19 @@ fn absolutePathZ(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []
     return allocator.dupeZ(u8, absolute);
 }
 
-fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []const PlannedWrite, originals: []const [2]?Original, stopped: usize, failed_path: []const u8, err: anyerror, restored: []const bool) void {
+fn describeStop(
+    ctx: *const ToolContext,
+    arena: std.mem.Allocator,
+    plans: []const PlannedWrite,
+    stopped: usize,
+    failed_path: []const u8,
+    err: anyerror,
+    restored: []const bool,
+    notes: []const FailureNote,
+) void {
     const slot = ctx.error_detail orelse return;
     var out: std.Io.Writer.Allocating = .init(arena);
-    writeStop(&out.writer, plans, originals, stopped, failed_path, err, restored) catch return;
+    writeStop(&out.writer, plans, stopped, failed_path, err, restored, notes) catch return;
     const previous = slot.*;
     const detail = if (previous) |old|
         std.fmt.allocPrint(ctx.allocator, "{s} {s}", .{ old, out.written() }) catch return
@@ -1132,7 +1342,15 @@ fn describeStop(ctx: *const ToolContext, arena: std.mem.Allocator, plans: []cons
     slot.* = detail;
 }
 
-fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, originals: []const [2]?Original, stopped: usize, failed_path: []const u8, err: anyerror, restored: []const bool) std.Io.Writer.Error!void {
+fn writeStop(
+    w: *std.Io.Writer,
+    plans: []const PlannedWrite,
+    stopped: usize,
+    failed_path: []const u8,
+    err: anyerror,
+    restored: []const bool,
+    notes: []const FailureNote,
+) std.Io.Writer.Error!void {
     try w.print("apply_patch stopped ({s}) at '{s}'.", .{ @errorName(err), failed_path });
     try w.writeAll(" Restored original bytes and available permission bits:");
     var any_restored = false;
@@ -1143,21 +1361,16 @@ fn writeStop(w: *std.Io.Writer, plans: []const PlannedWrite, originals: []const 
     }
     if (!any_restored) try w.writeAll(" none");
     try w.writeByte('.');
-    var uncertain = false;
-    for (restored[0 .. stopped + 1]) |ok| if (!ok) {
-        uncertain = true;
-        break;
-    };
-    if (uncertain) {
+    if (notes.len > 0) {
         try w.writeAll(" Recovery failed; these paths may have changed:");
-        var first = true;
-        for (plans[0 .. stopped + 1], 0..) |pl, i| {
-            if (restored[i]) continue;
-            try w.print("{s} '{s}'", .{ if (first) "" else ",", pl.path });
-            if (pl.move_from) |from| try w.print(", '{s}'", .{from});
-            if (originals[i][0]) |target| if (target.backup) |backup| try w.print(", '{s}'", .{backup});
-            if (originals[i][0]) |target| if (target.recovery_temp) |parked| try w.print(", '{s}'", .{parked});
-            first = false;
+        for (notes, 0..) |note, i| {
+            try w.print("{s} '{s}' ({s}", .{ if (i == 0) "" else ",", note.path, note.reason });
+            if (note.backup_path) |bp| {
+                try w.print("; original saved at '{s}'", .{bp});
+            } else if (note.backup_failed) {
+                try w.writeAll("; original backup could not be saved");
+            }
+            try w.writeByte(')');
         }
         try w.writeByte('.');
     }
@@ -2044,6 +2257,236 @@ test "landing failure restores modified and deleted files and removes a creation
     try expectFileHolds(tmp.dir, "deleted.txt", "keep\n");
     if (comptime @import("builtin").os.tag != .windows) try testing.expectEqual(@as(?u32, 0o750), pfs.statMode(deleted_z.ptr, true).? & 0o7777);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "created.txt", .{}));
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+}
+
+var modify_path_for_test: ?[:0]const u8 = null;
+var modify_bytes_for_test: ?[]const u8 = null;
+var modify_create_for_test = false;
+var modify_done_for_test = false;
+var chmod_dir_for_test: ?[:0]const u8 = null;
+var chmod_dir_mode_for_test: c_uint = 0;
+
+fn testModifyInPlace() void {
+    const path = modify_path_for_test orelse return;
+    const bytes = modify_bytes_for_test orelse return;
+    const flags: pfs.O = if (modify_create_for_test)
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }
+    else
+        .{ .ACCMODE = .WRONLY, .TRUNC = true };
+    const fd = pfs.open(path.ptr, flags, @as(c_uint, 0o644));
+    if (fd < 0) return;
+    defer pfs.close(fd);
+    modify_done_for_test = pfs.writeAll(fd, bytes);
+}
+
+fn testChmodDir() void {
+    const dir = chmod_dir_for_test orelse return;
+    modify_done_for_test = pfs.chmod(dir.ptr, chmod_dir_mode_for_test) == 0;
+}
+
+fn extractSavedBackupPath(detail: []const u8) ?[]const u8 {
+    const marker = "original saved at '";
+    const start = (std.mem.indexOf(u8, detail, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, detail, start, '\'') orelse return null;
+    return detail[start..end];
+}
+
+test "landing failure refuses to overwrite an updated file modified externally in place and backs up original bytes" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "first.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const first_z = try std.fs.path.joinZ(a, &.{ root, "first.txt" });
+    defer a.free(first_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-original\n+changed!\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = first_z;
+    modify_bytes_for_test = "EXTERNAL\n";
+    modify_create_for_test = false;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "first.txt", "EXTERNAL\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "first.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("original\n", saved);
+    if (comptime @import("builtin").os.tag != .windows) {
+        try testing.expectEqual(@as(?u32, 0o600), if (pfs.statMode(backup_z.ptr, false)) |m| m & 0o7777 else null);
+    }
+}
+
+test "landing failure refuses to overwrite a path recreated externally after deletion and backs up original bytes" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "deleted.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const deleted_z = try std.fs.path.joinZ(a, &.{ root, "deleted.txt" });
+    defer a.free(deleted_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: deleted.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = deleted_z;
+    modify_bytes_for_test = "recreated\n";
+    modify_create_for_test = true;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    defer modify_create_for_test = false;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "deleted.txt", "recreated\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "deleted.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("original\n", saved);
+}
+
+test "landing failure refuses to delete a newly created file modified externally in place" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const created_z = try std.fs.path.joinZ(a, &.{ root, "created.txt" });
+    defer a.free(created_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Add File: created.txt\n+patch\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = created_z;
+    modify_bytes_for_test = "other\n";
+    modify_create_for_test = false;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "created.txt", "other\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "created.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+}
+
+test "landing failure saves original bytes to a fallback backup when the target directory is unwritable" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/deleted.txt", .data = "original\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const sub_z = try std.fs.path.joinZ(a, &.{ root, "sub" });
+    defer a.free(sub_z);
+    defer _ = pfs.chmod(sub_z.ptr, 0o700);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: sub/deleted.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    chmod_dir_for_test = sub_z;
+    chmod_dir_mode_for_test = 0o500;
+    modify_done_for_test = false;
+    defer chmod_dir_for_test = null;
+    landing_failure_hook_for_test = testChmodDir;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "Recovery failed") != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "sub/deleted.txt") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    defer pfs.unlinkPath(backup_z.ptr) catch {};
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("original\n", saved);
+    try testing.expectEqual(@as(?u32, 0o600), if (pfs.statMode(backup_z.ptr, false)) |m| m & 0o7777 else null);
+}
+
+test "landing failure restores the original letter case and bytes of a case-only rename" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    if (!try foldsCase(tmp.dir)) return error.SkipZigTest;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "readme.md", .data = "title\nbody\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: readme.md\n*** Move to: README.md\n@@\n-title\n+Title\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    const names = try entryNames(a, tmp.dir);
+    defer a.free(names);
+    try testing.expectEqualStrings("later.txt readme.md", names);
+    try expectFileHolds(tmp.dir, "readme.md", "title\nbody\n");
     try expectFileHolds(tmp.dir, "later.txt", "later\n");
 }
 
