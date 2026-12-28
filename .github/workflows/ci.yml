@@ -349,7 +349,10 @@ jobs:
           for cache in .zig-cache control-plane/lean/.lake; do
             if [ -L "$cache" ]; then rm "$cache"; fi
           done
-          if [ "$WARM_CACHE" = "true" ]; then rm -rf .zig-cache; fi
+          if [ "$WARM_CACHE" = "true" ] && [ -d .zig-cache ]; then
+            chmod -R u+rwX .zig-cache || true
+            rm -rf .zig-cache
+          fi
           git clean -ffdx -e /.zig-cache -e /control-plane/lean/.lake
           test -z "$(git status --porcelain --untracked-files=normal)"
       # setup-zig points ZIG_GLOBAL_CACHE_DIR and ZIG_LOCAL_CACHE_DIR at

@@ -986,8 +986,9 @@ except `.zig-cache` and `control-plane/lean/.lake`, then fails unless the
 tree is clean. Both stay real directories inside the workspace, at the paths
 the hosted legs use, because tests and the kernel builds expect their
 temporary and output paths under the checkout; `~/.elan` is already in the
-host account's home. `main`'s warm run empties the Zig cache first, so it
-holds what the current tree builds and does not grow night after night.
+host account's home. `main`'s warm run restores owner access before emptying
+the Zig cache, so unreadable test directories cannot strand a later run. It
+then holds what the current tree builds and does not grow night after night.
 Zig's cache is content-addressed and Lake hash-verifies its products, so a
 stale entry is rebuilt, never trusted. A pool of single-use VMs
 ([VM_POOLS.md](VM_POOLS.md)) would start each job cold under this step and
