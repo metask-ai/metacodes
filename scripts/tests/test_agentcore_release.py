@@ -2270,6 +2270,36 @@ if argv[:2] == ["release", "list"]:
             self.assertNotEqual(result.returncode, 0)
             return log.read_text(encoding="utf-8").splitlines()
 
+    @unittest.skipIf(os.name == "nt", "the local stub uses a POSIX shell")
+    def test_sdk_bindings_repeated_runs_ignore_stale_runner_temp_and_preserve_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_temp = root / "runner temp"
+            runner_temp.mkdir()
+            stale = runner_temp / "sdk-bindings.previous"
+            stale.mkdir()
+            (stale / "prior-job").write_text("preserve", encoding="utf-8")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake = bin_dir / "zig"
+            fake.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$ZIG_CALLS"\nexit 7\n', encoding="utf-8")
+            fake.chmod(0o755)
+            calls = root / "zig.calls"
+            env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                       RUNNER_TEMP=str(runner_temp), ZIG_CALLS=str(calls),
+                       HOME=str(root / "home"), METACODES_HOME=str(root / "metacodes-home"))
+            prefixes = []
+            for _ in range(2):
+                result = subprocess.run(["bash", str(ROOT / "scripts/ci_sdk_bindings.sh"), "x86_64-windows-msvc"],
+                                        env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                command = calls.read_text(encoding="utf-8").splitlines()[-1]
+                prefixes.append(Path(command.split(" --prefix ", 1)[1]))
+            self.assertNotEqual(prefixes[0], prefixes[1])
+            self.assertTrue(all(prefix.parent.parent == runner_temp for prefix in prefixes))
+            self.assertTrue(all(not prefix.parent.exists() for prefix in prefixes))
+            self.assertEqual((stale / "prior-job").read_text(encoding="utf-8"), "preserve")
+
     @unittest.skipIf(os.name == "nt", "the SDK job runs the script in bash")
     def test_the_sdk_jobs_run_the_abi_suite_on_linux_and_macos(self) -> None:
         for target in ("x86_64-linux-gnu", "aarch64-macos"):

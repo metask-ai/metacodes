@@ -25307,6 +25307,74 @@ test "L2 transcript ABI: opening a session while another process moves the saved
     try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
 }
 
+test "L2 transcript ABI: when a session stays in its legacy directory and a shared copy appears before locking, open returns BUSY and leaves the old copy untouched" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "e595e595e595e595e5950b20";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, workspace, sid);
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    try abiWriteFile(a, legacy_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", pr3b_abi_tr);
+
+    const blocker = try std.fs.path.join(arena, &.{ shared_sessions_dir, "projects" });
+    try abiWriteFile(a, shared_sessions_dir, "projects", "not a directory");
+
+    const Race = struct {
+        var blocker_path: []const u8 = "";
+        var target_dir: []const u8 = "";
+        fn appear() void {
+            const z = std.heap.c_allocator.dupeZ(u8, blocker_path) catch unreachable;
+            defer std.heap.c_allocator.free(z);
+            pfs.unlinkPath(z.ptr) catch {};
+            abiWriteFile(std.heap.c_allocator, target_dir, "meta.json", pr3b_abi_meta) catch unreachable;
+            abiWriteFile(std.heap.c_allocator, target_dir, "transcript.jsonl", pr3b_abi_tr) catch unreachable;
+        }
+    };
+    Race.blocker_path = blocker;
+    Race.target_dir = shared_dir;
+    core.session_migrate.resume_testing.once_it_stays = &Race.appear;
+    defer core.session_migrate.resume_testing.once_it_stays = null;
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const url = "http://127.0.0.1:9";
+    const first = try openTranscriptSessionTold(&fixture, shared_rt, url, workspace, 1, sid_text, "", &.{}, &session, &diagnostic);
+    const told = try fixture.take(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_BUSY, first);
+    try std.testing.expectEqualStrings("saved sessions are being moved to the shared directory; try again in a moment", told);
+    try std.testing.expect(session == null);
+    try std.testing.expectEqual(@as(usize, 3), try countCompatDirEntries(legacy_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_meta, try readSessionFileBytes(arena, legacy_dir, "meta.json"));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
+    try std.testing.expect(try core.session_lock.probe(legacy_dir) == .free);
+
+    core.session_migrate.resume_testing.once_it_stays = null;
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, workspace, 1, sid_text, "", &.{}, &session));
+    try std.testing.expect(pr3bAbiPathExists(shared_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
+}
+
 test "PR-3b B3 L2 transcript ABI: delete_session removes the migrated copy and the legacy original, answers byte for byte as before, and the session stays gone" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
@@ -42248,6 +42316,136 @@ test "L2 rev 38 hand-over: a turn that could not be saved keeps the session here
     try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o700));
     try std.testing.expect((try rig.prepared(holder, null)).get("ready").?.bool);
     try std.testing.expectEqual(@as(i64, 4), try rig.total());
+    destroyTranscriptSession(&fixture, &holder);
+    try rig.expectFree();
+}
+
+test "L2 rev 38 hand-over: a background job refused while a turn is unsaved retries saving and reports turn_unsaved" {
+    if (@import("builtin").os.tag == .windows or std.c.geteuid() == 0) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const release_file = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "bg-unsaved-release" });
+    const command = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .command = try std.fmt.allocPrint(fixture.arena(), "until [ -e '{s}' ]; do sleep 0.05; done", .{release_file}), .run_in_background = true }, .{});
+    var escaped: std.ArrayList(u8) = .empty;
+    for (command) |byte| {
+        if (byte == '"' or byte == '\\') try escaped.append(fixture.arena(), '\\');
+        try escaped.append(fixture.arena(), byte);
+    }
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        try toolUseSse(fixture.arena(), "bg-unsaved", "Bash", escaped.items),
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .runtime = rig.other, .fresh = true }, &holder);
+    try rig.run(holder, "saved");
+    const dir = try fixture.arena().dupeZ(u8, rig.dir);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o555));
+    defer _ = pfs.chmod(dir.ptr, 0o700);
+    try rig.run(holder, "not saved with background");
+    defer std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = release_file, .data = "" }) catch {};
+    try rig.expectPhase("busy", "background_job");
+    const refused = try rig.prepared(holder, null);
+    try expectFixtureShape(&fixture, refused, "session_handoff_not_ready_unsaved");
+    try std.testing.expect(!refused.get("ready").?.bool);
+    try std.testing.expectEqualStrings("background_job", refused.get("reason").?.string);
+    const unsaved = refused.get("turn_unsaved") orelse return error.MissingTurnUnsaved;
+    try std.testing.expect(unsaved.bool);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir.ptr, 0o700));
+    try rig.expectNotReady(holder, null, "background_job");
+    destroyTranscriptSession(&fixture, &holder);
+    try rig.expectFree();
+}
+
+test "L2 rev 38 hand-over: prepare_yield with a clean background job never makes setModel or run busy" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const MODEL_SWITCHES = 2000;
+    const RUNS = 40;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const release_file = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "bg-clean-release" });
+    const command = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .command = try std.fmt.allocPrint(fixture.arena(), "until [ -e '{s}' ]; do sleep 0.05; done", .{release_file}), .run_in_background = true }, .{});
+    var escaped: std.ArrayList(u8) = .empty;
+    for (command) |byte| {
+        if (byte == '"' or byte == '\\') try escaped.append(fixture.arena(), '\\');
+        try escaped.append(fixture.arena(), byte);
+    }
+    const bodies = [_][]const u8{try toolUseSse(fixture.arena(), "bg-clean", "Bash", escaped.items)} ++ [_][]const u8{FINAL_SSE} ** (RUNS + 1);
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    var rig = try ShareRig.init(&fixture, try server.urlOwned(fixture.arena()));
+    defer rig.deinit();
+    var holder: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &holder);
+    try rig.expectOpen(.{ .runtime = rig.other, .fresh = true }, &holder);
+    try rig.run(holder, "start background job");
+    defer std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = release_file, .data = "" }) catch {};
+    try rig.expectPhase("busy", "background_job");
+
+    const Poller = struct {
+        api: sdk.Api,
+        session: ?*wire.SessionHandle,
+        stop: std.atomic.Value(bool) = .init(false),
+        failed_status: u32 = wire.STATUS_OK,
+        saw_unsaved: bool = false,
+        polls: usize = 0,
+
+        fn work(self: *@This()) void {
+            const request = "{\"action\":\"prepare_yield\",\"request_id\":null}";
+            while (!self.stop.load(.acquire)) {
+                var out = std.mem.zeroes(wire.OwnedBytesV1);
+                defer self.api.bufferRelease()(&out);
+                var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+                defer self.api.bufferRelease()(&diagnostic);
+                const status = self.api.sessionControl().handoff().?(self.session, sdk.bytesView(request), &out, &diagnostic);
+                if (status != wire.STATUS_OK) {
+                    self.failed_status = status;
+                    return;
+                }
+                const answer = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else "";
+                if (std.mem.indexOf(u8, answer, "\"turn_unsaved\":true") != null) self.saw_unsaved = true;
+                self.polls += 1;
+            }
+        }
+    };
+    var poller: Poller = .{ .api = fixture.api, .session = holder };
+    const thread = try std.Thread.spawn(.{}, Poller.work, .{&poller});
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const set_model = fixture.api.sessionControl().setModel();
+    var busy_set_model: usize = 0;
+    var busy_run: usize = 0;
+    for (0..MODEL_SWITCHES) |i| {
+        const model = if (i % 2 == 0) "test-model-a" else "test-model-b";
+        const status = set_model(holder, sdk.bytesView(model), &diagnostic);
+        fixture.api.bufferRelease()(&diagnostic);
+        if (status == wire.STATUS_BUSY) {
+            busy_set_model += 1;
+        } else {
+            try std.testing.expectEqual(wire.STATUS_OK, status);
+        }
+        if (i < RUNS) {
+            const run_status = rig.runStatus(holder);
+            if (run_status == wire.STATUS_BUSY) {
+                busy_run += 1;
+            } else {
+                try std.testing.expectEqual(wire.STATUS_OK, run_status);
+                rig.next_run_id += 1;
+            }
+        }
+    }
+    poller.stop.store(true, .release);
+    thread.join();
+    try std.testing.expectEqual(wire.STATUS_OK, poller.failed_status);
+    try std.testing.expect(poller.polls > 0);
+    try std.testing.expect(!poller.saw_unsaved);
+    try std.testing.expectEqual(@as(usize, 0), busy_set_model);
+    try std.testing.expectEqual(@as(usize, 0), busy_run);
     destroyTranscriptSession(&fixture, &holder);
     try rig.expectFree();
 }

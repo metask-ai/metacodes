@@ -4416,6 +4416,7 @@ metacodes-core.job_registry.JobEntry.exit_observed: bool = false
 metacodes-core.job_registry.JobEntry.ended_ms: ?util_time.Millis = null
 metacodes-core.job_registry.JobEntry.status: JobStatus = .running
 metacodes-core.job_registry.JobEntry.exit_code: ?i32 = null
+metacodes-core.job_registry.JobEntry.signal: ?u8 = null
 metacodes-core.job_registry.JobEntry.retention: Retention = .background
 metacodes-core.job_registry.JobEntry.stdout_read_offset: u64 = 0
 metacodes-core.job_registry.JobEntry.stderr_read_offset: u64 = 0
@@ -4434,6 +4435,7 @@ metacodes-core.job_registry.JobExitEvent: struct
 metacodes-core.job_registry.JobExitEvent.id: [12]u8
 metacodes-core.job_registry.JobExitEvent.status: JobStatus
 metacodes-core.job_registry.JobExitEvent.exit_code: ?i32
+metacodes-core.job_registry.JobExitEvent.signal: ?u8 = null
 metacodes-core.job_registry.JobExitEvent.started_ms: util_time.Millis
 metacodes-core.job_registry.JobExitEvent.ended_ms: ?util_time.Millis
 metacodes-core.job_registry.JobExitEvent.command_preview: []u8
@@ -4832,12 +4834,8 @@ metacodes-core.transcript.validateCustomTitle: fn validateCustomTitle(title: []c
 metacodes-core.transcript.createdAtMsFromSessionId: fn createdAtMsFromSessionId(id: []const u8) ?i64
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
+metacodes-core.transcript.CwdHashes: const = ppaths.CwdHashes
 metacodes-core.transcript.canonicalSessionCwd: fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8
-metacodes-core.transcript.CwdHashes: struct
-metacodes-core.transcript.CwdHashes.canonical: [16]u8
-metacodes-core.transcript.CwdHashes.legacy: [2][16]u8 = @splat(@splat(0))
-metacodes-core.transcript.CwdHashes.legacy_len: usize = 0
-metacodes-core.transcript.CwdHashes.legacySlice: fn legacySlice(self: *const CwdHashes) []const [16]u8
 metacodes-core.transcript.ResolvedSessionPath: struct
 metacodes-core.transcript.ResolvedSessionPath.path: []u8
 metacodes-core.transcript.ResolvedSessionPath.cwd_hash: [16]u8
@@ -5302,6 +5300,9 @@ metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.m
 metacodes-core.session_migrate.LeftInPlace: struct
 metacodes-core.session_migrate.LeftInPlace.sessions_root: []const u8
 metacodes-core.session_migrate.LeftInPlace.shared_dir: []const u8
+metacodes-core.session_migrate.LeftInPlace.current_dir: ?[]const u8 = null
+metacodes-core.session_migrate.LeftInPlace.raw_cwd: ?[]const u8 = null
+metacodes-core.session_migrate.LeftInPlace.session_id: ?SessionId = null
 metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void
 metacodes-core.session_migrate.MutationRoots: struct
 metacodes-core.session_migrate.MutationRoots.sessions_root: []const u8
@@ -11464,7 +11465,7 @@ metacodes-core.tool_args.setErrorDetail: fn setErrorDetail( slot: ?*?[]const u8,
 metacodes-core.tool_args.extractJsonArg: fn extractJsonArg(data: []const u8, field: []const u8) ?[]const u8
 metacodes-core.tool_args.MAX_TOOL_CALL_ID_BYTES: const usize = 1024
 metacodes-core.tool_args.validToolCallId: fn validToolCallId(id: []const u8) bool
-metacodes-core.tool_args.ArgsError: const = error{ DuplicateArgumentKey, InvalidArgumentsJson, OutOfMemory, }
+metacodes-core.tool_args.ArgsError: const = error{ DuplicateArgumentKey, InvalidArgumentsJson, ArgumentsTooDeep, OutOfMemory, }
 metacodes-core.tool_args.sameArgs: fn sameArgs(scratch: std.mem.Allocator, a: []const u8, b: []const u8) error{OutOfMemory}!bool
 metacodes-core.tool_args.canonicalizeArgs: fn canonicalizeArgs(allocator: std.mem.Allocator, args: []const u8) ArgsError![]u8
 metacodes-core.tool_args.PathAlias: struct

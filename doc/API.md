@@ -318,8 +318,12 @@ with `[N events suppressed — output rate too high]`, and a monitor that stays
 over it for 30 s is stopped. The schema gains `timeout_ms` (default 300000,
 1000 to 3600000): at that age the monitor is killed and the model gets one
 notice to re-arm it; `persistent: true` removes the timeout. Its exit gives a
-final notice (`stream ended`, `script failed (exit N)`) instead of the generic
-background-job exit text. Unlike job exit notifications, events carry child
+final notice (`stream ended`, `script failed (exit N)`, or `was ended by SIGTERM`
+for a POSIX signal) instead of the generic
+background-job exit text. A Windows shell crash adds the NTSTATUS shell-crash
+sentence to the final notice, including when the command output is hidden;
+background-job completion notices use the same sentence. Unlike job exit
+notifications, events carry child
 output into a user-role message, so the event text is XML-escaped, kept inside
 `<event>` and labelled as output of the monitored command, not instructions
 from the user. With the feature off, the `Monitor` schema, description and
@@ -1271,8 +1275,11 @@ root, it also refuses while the old `<prefix>/state` still has files; move that
 state elsewhere or delete it first. On Windows it refuses while its current
 directory is inside the prefix, removes everything but its own executable and
 install record before it exits, and leaves those two, their folders, the prefix
-and the launcher to a cleanup process that starts when the CLI exits and writes
-`removed <prefix>` or `FAILED: ...` to `%TEMP%\metacodes-uninstall-<pid>.log`.
+and the launcher to a cleanup process that waits for the CLI to exit. The
+cleanup may write `started` to `%TEMP%\metacodes-uninstall-<pid>.log`, then
+retries logging a final `removed ...` or `FAILED: ...` line for about 10 seconds
+if the log is temporarily in use. If there is no final line, inspect the
+remaining files: cleanup may have finished but been unable to write the log.
 Exit 0 means removal completed or only that cleanup is left, 1 means refusal or
 failure (a file that could not be removed is named, and the install stays
 removable by running uninstall again), and 2 means a usage error.
@@ -2861,12 +2868,20 @@ is also blocked when the hook gives no complete verdict:
 - its `shell` or `args` value is invalid;
 - it writes more than 4 KB to stdout, so a verdict after that is cut off;
 - the run is stopped while it runs;
+- its process ends by a POSIX signal or with a Windows error status such as
+  `0xC0000005` (an NTSTATUS value of error severity; ordinary negative exit
+  codes such as `-1` do not count);
 - it ran in PowerShell only because neither Git Bash nor the bundled `sh` was
   found (Claude Code applies the same rule when it falls back to PowerShell),
   or, on Windows with no `shell`, it was written for Windows as described
   above, and it exited with a code other than 0 or 2;
 - on Windows with no `shell`, it ran in `sh` and exited with 126 or 127, so its
   command was not found or could not run.
+
+Output captured before a signal or such a status is handled like output
+captured before a timeout: an already printed denial still blocks, while an
+incomplete decision blocks the call. A `Stop` hook that already printed a
+denial keeps its reason under the existing Stop handling.
 
 This differs from Claude Code, which lets the call through when a hook times
 out. The time limit counts from when the shell starts the hook's command, so
@@ -3010,6 +3025,10 @@ three fields with the same checks (replies `{"ok":true}` or
   answered `400 {"error":"invalid permission_mode (...)"}`, a `model` that is
   not a non-empty string `400 {"error":"invalid model: ..."}`, and nothing is
   queued. `200 {"ok":true}` means queued.
+- A JSON body that nests arrays and objects more than 100 levels deep is
+  answered `400 {"error":"body nests arrays and objects too deeply"}` and
+  nothing is queued. A body that is not JSON stays text however many brackets
+  it holds.
 - Other fields are ignored, except `idempotency_key`: these hosts do not
   de-duplicate yet, so a message carrying one (not `null`) is refused with
   `400 {"error":"idempotency_key not supported: this host does not de-duplicate messages"}`
@@ -3711,6 +3730,24 @@ artifacts (or explicit base64 envelopes) and are never written as JSON text.
 the next request, `output_size_bytes` is the current source size, and the legacy
 `output_total_bytes` field has the cursor value for compatibility. A cursor is
 not a JSON or base64 length.
+
+### JSON nesting limit
+
+JSON that comes from outside the process is refused when it nests arrays and
+objects more than 100 levels deep, before it is parsed into a value. The limit
+stays below the 127 levels serde_json accepts by default, so every value the
+kernel admits can be read by the bundled terminal interface.
+
+- Tool-call arguments deeper than that, including the arguments a PreToolUse
+  hook rewrites them to, are not run. The model gets a tool error named
+  `ArgumentsTooDeep` (code `invalid_args`, recoverable), and the turn goes on.
+- AgentCore Host requests (`request_json`) deeper than that are refused with
+  `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that deep is read as
+  unreadable, like a malformed one.
+- `POST /message` answers `400`
+  ([Web and daemon messages](#web-and-daemon-messages-post-message-and-get-state)).
+- Settings files and `config.json` that deep are treated like files that do not
+  parse.
 
 ## Prompt-cache contract
 

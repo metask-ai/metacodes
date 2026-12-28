@@ -146,7 +146,7 @@ jobs:
   build-posix:
     name: Release (${{ matrix.os }} ${{ matrix.arch }})
     needs: release-source
-    timeout-minutes: 150
+    timeout-minutes: 180
     strategy:
       # Every platform reports its own verdict: a rehearsal needs all of them,
       # and the publish job already waits for all of them.

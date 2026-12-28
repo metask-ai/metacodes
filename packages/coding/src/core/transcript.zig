@@ -22,6 +22,7 @@
 //! 用临时文件 + renameReplace 原子替换。
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const ppaths = @import("platform").paths;
@@ -178,71 +179,12 @@ pub fn hashCwd(cwd: []const u8) [16]u8 {
     return ppaths.hashCwd(cwd);
 }
 
+pub const CwdHashes = ppaths.CwdHashes;
+const normalizeCanonicalSessionCwd = ppaths.normalizeCanonicalSessionCwd;
+
 pub fn canonicalSessionCwd(allocator: std.mem.Allocator, raw_cwd: []const u8) error{ InvalidCwd, OutOfMemory }![]u8 {
-    if (raw_cwd.len == 0 or raw_cwd.len >= std.fs.max_path_bytes) return error.InvalidCwd;
-    if (std.mem.indexOfScalar(u8, raw_cwd, 0) != null) return error.InvalidCwd;
-    if (!std.fs.path.isAbsolute(raw_cwd)) return error.InvalidCwd;
-    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
-    @memcpy(path_z[0..raw_cwd.len], raw_cwd);
-    path_z[raw_cwd.len] = 0;
-    var resolved_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const resolved_ptr = pfs.finalPath(path_z[0..raw_cwd.len :0].ptr, &resolved_buf) orelse return error.InvalidCwd;
-    return normalizeCanonicalSessionCwd(allocator, std.mem.span(resolved_ptr), @import("builtin").os.tag == .windows);
+    return ppaths.canonicalSessionCwd(allocator, raw_cwd);
 }
-
-fn normalizeCanonicalSessionCwd(allocator: std.mem.Allocator, resolved: []const u8, windows_style: bool) error{ InvalidCwd, OutOfMemory }![]u8 {
-    if (resolved.len == 0) return error.InvalidCwd;
-    var buf = if (windows_style)
-        pfs.plainWin32Path(allocator, resolved) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.UnsupportedVerbatimPath => error.InvalidCwd,
-        }
-    else
-        try allocator.dupe(u8, resolved);
-    errdefer allocator.free(buf);
-    if (!windows_style) {
-        if (buf.len > 1 and buf[buf.len - 1] == '/') {
-            var end = buf.len;
-            while (end > 1 and buf[end - 1] == '/') end -= 1;
-            buf = try allocator.realloc(buf, end);
-        }
-        return buf;
-    }
-
-    for (buf) |*ch| {
-        if (ch.* == '\\') ch.* = '/';
-    }
-    if (buf.len >= 2 and std.ascii.isAlphabetic(buf[0]) and buf[1] == ':') {
-        buf[0] = std.ascii.toUpper(buf[0]);
-    }
-    if (buf.len > 3 and buf[buf.len - 1] == '/') {
-        var end = buf.len;
-        while (end > 3 and buf[end - 1] == '/') end -= 1;
-        buf = try allocator.realloc(buf, end);
-    }
-    return buf;
-}
-
-pub const CwdHashes = struct {
-    canonical: [16]u8,
-    legacy: [2][16]u8 = @splat(@splat(0)),
-    legacy_len: usize = 0,
-
-    pub fn legacySlice(self: *const CwdHashes) []const [16]u8 {
-        return self.legacy[0..self.legacy_len];
-    }
-
-    fn addLegacy(self: *CwdHashes, h: [16]u8) void {
-        if (std.mem.eql(u8, &h, &self.canonical)) return;
-        for (self.legacy[0..self.legacy_len]) |existing| {
-            if (std.mem.eql(u8, &existing, &h)) return;
-        }
-        if (self.legacy_len < self.legacy.len) {
-            self.legacy[self.legacy_len] = h;
-            self.legacy_len += 1;
-        }
-    }
-};
 
 pub const ResolvedSessionPath = struct {
     path: []u8,
@@ -256,20 +198,7 @@ pub const ResolvedSessionPath = struct {
 };
 
 pub fn sessionCwdHash(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}![16]u8 {
-    if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
-        defer allocator.free(canon);
-        return hashCwd(canon);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCwd => {},
-    }
-    if (normalizeCanonicalSessionCwd(allocator, raw_cwd, @import("builtin").os.tag == .windows)) |norm| {
-        defer allocator.free(norm);
-        return hashCwd(norm);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCwd => return hashCwd(raw_cwd),
-    }
+    return ppaths.sessionCwdHash(allocator, raw_cwd);
 }
 
 pub fn sessionCwdHashesForStyle(
@@ -278,60 +207,11 @@ pub fn sessionCwdHashesForStyle(
     resolved_cwd: ?[]const u8,
     windows_style: bool,
 ) error{OutOfMemory}!CwdHashes {
-    const canon_owned = if (resolved_cwd) |resolved|
-        normalizeCanonicalSessionCwd(allocator, resolved, windows_style) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidCwd => null,
-        }
-    else
-        normalizeCanonicalSessionCwd(allocator, raw_cwd, windows_style) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidCwd => null,
-        };
-    defer if (canon_owned) |c| allocator.free(c);
-
-    const canonical_hash = if (canon_owned) |c| hashCwd(c) else hashCwd(raw_cwd);
-    var out: CwdHashes = .{ .canonical = canonical_hash };
-    if (raw_cwd.len > 0) {
-        out.addLegacy(hashCwd(raw_cwd));
-    }
-    if (resolved_cwd) |resolved| {
-        if (resolved.len > 0) out.addLegacy(hashCwd(resolved));
-    }
-    if (windows_style) {
-        if (canon_owned) |c| {
-            const backslash = try allocator.dupe(u8, c);
-            defer allocator.free(backslash);
-            for (backslash) |*ch| {
-                if (ch.* == '/') ch.* = '\\';
-            }
-            out.addLegacy(hashCwd(backslash));
-        }
-    }
-    return out;
+    return ppaths.sessionCwdHashesForStyle(allocator, raw_cwd, resolved_cwd, windows_style);
 }
 
 pub fn sessionCwdHashes(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!CwdHashes {
-    const is_windows = @import("builtin").os.tag == .windows;
-    const canon_opt: ?[]u8 = canonicalSessionCwd(allocator, raw_cwd) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidCwd => null,
-    };
-    defer if (canon_opt) |c| allocator.free(c);
-    if (canon_opt) |canon| {
-        var out: CwdHashes = .{ .canonical = hashCwd(canon) };
-        if (raw_cwd.len > 0) out.addLegacy(hashCwd(raw_cwd));
-        if (is_windows) {
-            const backslash = try allocator.dupe(u8, canon);
-            defer allocator.free(backslash);
-            for (backslash) |*ch| {
-                if (ch.* == '/') ch.* = '\\';
-            }
-            out.addLegacy(hashCwd(backslash));
-        }
-        return out;
-    }
-    return sessionCwdHashesForStyle(allocator, raw_cwd, null, is_windows);
+    return ppaths.sessionCwdHashes(allocator, raw_cwd);
 }
 
 pub fn projectDirForHash(allocator: std.mem.Allocator, state_root: StateRoot, cwd_hash: []const u8) error{OutOfMemory}![]u8 {
@@ -3789,12 +3669,12 @@ pub fn mergeRefreshedMeta(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const legacy = std.json.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
+    const legacy = json_depth.parseFromSliceLeaky(std.json.Value, arena, legacy_bytes, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidLegacyMeta,
     };
     if (legacy != .object) return error.InvalidLegacyMeta;
-    const shared = std.json.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
+    const shared = json_depth.parseFromSliceLeaky(std.json.Value, arena, shared_bytes, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidSharedMeta,
     };
@@ -3826,7 +3706,10 @@ pub fn mergeRefreshedMeta(
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = merged }, .{}, &out.writer) catch return error.OutOfMemory;
+    json_depth.write(std.json.Value{ .object = merged }, .{}, &out.writer) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        error.JsonNestingTooDeep => error.InvalidSharedMeta,
+    };
     out.writer.writeAll("\n") catch return error.OutOfMemory;
     if (out.written().len > MAX_META_BYTES) return error.MetaTooLarge;
     return out.toOwnedSlice() catch error.OutOfMemory;
@@ -4735,6 +4618,51 @@ test "write then load roundtrip" {
     try std.testing.expectEqualStrings("hello", conv2.messages.items[0].blocks[0].text);
     try std.testing.expectEqualStrings("hi there", conv2.messages.items[1].blocks[0].text);
     try std.testing.expectEqualStrings("follow up", conv2.messages.items[2].blocks[0].text);
+}
+
+test "a session holding values nested 300 levels deep writes, loads and keeps them byte for byte" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const tmp_home = util_fs.testing.perPidDir(&home_buf, "cc-zig-transcript-deep");
+    util_fs.testing.rmrfBestEffort(tmp_home);
+    defer util_fs.testing.rmrfBestEffort(tmp_home);
+    const deep_input = try json_depth.nested(a, "{\"command\":\"true\",\"x\":", 300, "}");
+    defer a.free(deep_input);
+    var writer = try Writer.init(a, "/dummy", .{ .path = tmp_home }, "m", genSessionId());
+    defer writer.deinit();
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "go");
+        const tu = try a.alloc(msg_mod.Block, 1);
+        tu[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Bash"), .input = try a.dupe(u8, deep_input) } };
+        try conv.append(.{ .role = .assistant, .blocks = tu });
+        const blocks = try a.alloc(msg_mod.Block, 1);
+        blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = try a.dupe(u8, deep_input), .is_error = true } };
+        try conv.append(.{ .role = .user, .blocks = blocks });
+        writer.flush(&conv);
+    }
+    var loaded = Conversation.init(a);
+    defer loaded.deinit();
+    try loadTranscript(&loaded, writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 3), loaded.messages.items.len);
+    try std.testing.expectEqualStrings(deep_input, loaded.messages.items[1].blocks[0].tool_use.input);
+    try std.testing.expectEqualStrings(deep_input, loaded.messages.items[2].blocks[0].tool_result.content);
+
+    const deep_block = try json_depth.nested(a, "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"citation\",\"source\":", 300, "}]}");
+    defer a.free(deep_block);
+    var parsed = try parseMessageLine(deep_block, a);
+    defer parsed.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), parsed.blocks.len);
+    try std.testing.expectEqualStrings(deep_block["{\"role\":\"assistant\",\"blocks\":[".len .. deep_block.len - 2], parsed.blocks[0].unknown);
+}
+
+test "mergeRefreshedMeta: a meta.json nested 300 levels deep is refused, not written back" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"title\":\"t\",\"x\":", 300, "}");
+    defer a.free(deep);
+    try std.testing.expectError(error.InvalidSharedMeta, mergeRefreshedMeta(a, "{\"title\":\"old\"}", deep, false));
+    try std.testing.expectError(error.InvalidLegacyMeta, mergeRefreshedMeta(a, deep, "{\"title\":\"new\"}", false));
 }
 
 test "delivery watermark round-trip:消息级与块级 delivered 随 transcript 持久化,缺字段默认 false" {

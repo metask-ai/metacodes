@@ -1,5 +1,6 @@
 const std = @import("std");
 const config = @import("metacodes-internal").sandbox.config;
+const json_depth = @import("metacodes-base").util.json_depth;
 const internal_path = @import("metacodes-internal").util.path;
 const paths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
@@ -37,7 +38,7 @@ pub fn turnedOn(allocator: std.mem.Allocator, places: Places) error{OutOfMemory}
         const path = maybe orelse continue;
         const text = read(allocator, path) catch continue;
         defer allocator.free(text);
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch continue;
+        var parsed = json_depth.parseFromSlice(std.json.Value, allocator, text, .{}) catch continue;
         defer parsed.deinit();
         var settings = config.parse(allocator, parsed.value) catch continue;
         if (!settings.enabled) {
@@ -92,4 +93,28 @@ test "the first settings file that turns the sandbox on counts, in the order -p 
         try testing.expectEqualStrings(try std.fs.path.resolve(arena, &.{ root, file }), try std.fs.path.resolve(arena, &.{found.path}));
         try testing.expect(found.settings.fail_if_unavailable);
     }
+}
+
+test "a settings file nested past 100 levels is skipped instead of turning the sandbox on" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    try tmp.dir.createDirPath(testing.io, "project/.claude");
+    const deep = try json_depth.nested(arena, "{\"sandbox\":{\"enabled\":true},\"extra\":", 150, "}");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "project/.claude/settings.json", .data = deep });
+    const places: Places = .{
+        .project_dir = try std.fs.path.join(arena, &.{ root, "project" }),
+    };
+    const found = try turnedOn(testing.allocator, places);
+    if (found) |entry| {
+        var settings = entry.settings;
+        settings.deinit();
+        testing.allocator.free(entry.path);
+    }
+    try testing.expect(found == null);
 }

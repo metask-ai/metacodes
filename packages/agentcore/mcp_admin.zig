@@ -1,4 +1,5 @@
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
@@ -343,7 +344,7 @@ pub fn editConfiguration(request_json: []const u8, failure: *Failure) Error![]u8
         .add => {
             const entry = request.entry orelse return invalid(failure, .missing_entry, &.{});
             if (entry != .object) return invalid(failure, .missing_entry, &.{});
-            const entry_json = std.json.Stringify.valueAlloc(arena, entry, .{}) catch return auth.outOfMemory(failure);
+            const entry_json = json_depth.writeAlloc(arena, entry, .{}) catch return auth.outOfMemory(failure);
             const reading = readEntry(arena, path, request.name, entry_json) catch return auth.outOfMemory(failure);
             if (reading.server == null and !reading.disabled) {
                 const problem: ?[]const u8 = if (reading.problems.len > 0) (std.mem.join(arena, "; ", reading.problems) catch return auth.outOfMemory(failure)) else null;

@@ -416,3 +416,15 @@ test "a background run counts once its exit is read, unless a file changed meanw
     ledger.observeTurn(testing.allocator, &.{exited});
     try testing.expect(ledger.latest("make bench") == null);
 }
+
+test "a Windows negative background exit is recorded as a failed verification" {
+    var ledger = RunLedger{};
+    defer ledger.deinit(testing.allocator);
+    const started = bashSlot("{\"command\":\"make check\"}", "{\"auto_backgrounded\":true,\"job_id\":\"j1\"}");
+    const exited = jobSlot("{\"job_id\":\"j1\",\"status\":\"exited\",\"exit_code\":-1,\"stdout\":\"failed\"}");
+    ledger.observeTurn(testing.allocator, &.{started});
+    ledger.observeTurn(testing.allocator, &.{exited});
+    const result = ledger.latest("make check").?.exited;
+    try testing.expectEqual(@as(i64, -1), result.code);
+    try testing.expectEqualStrings("failed", result.output);
+}

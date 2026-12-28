@@ -772,7 +772,7 @@ pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
     for (staging_temporary_variables) |variable| run.setEnvironmentVariable(variable, b.pathJoin(&.{ home.path, staging_temporary_dir }));
 }
 
-const removed_home_variables = [_][]const u8{ "CODEX_HOME", "METACODES_HOME" };
+const removed_home_variables = [_][]const u8{ "CODEX_HOME", "METACODES_HOME", "METACODES_SESSIONS_DIR", "METASK_HOME" };
 
 const isolated_xdg_dirs = [_]struct { []const u8, []const u8 }{
     .{ "XDG_CONFIG_HOME", ".config" },

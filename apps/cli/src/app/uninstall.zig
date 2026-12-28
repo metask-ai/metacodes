@@ -605,7 +605,7 @@ fn cleanupHeader(arena: std.mem.Allocator, self_pid: process_scan.Pid, prefix: [
     try text.writer.print("metacodes uninstall (pid {d}) removed {s} except these, which a cleanup process removes after it exits:\r\n", .{ self_pid, prefix });
     for (cleanup.files) |path| try text.writer.print("  {s}\r\n", .{path});
     for (cleanup.dirs) |path| try text.writer.print("  {s}\r\n", .{path});
-    try text.writer.writeAll("The cleanup adds a line starting with \"removed\" or \"FAILED\". If neither follows, it did not finish: delete what is left by hand.\r\n");
+    try text.writer.writeAll("The cleanup may add \"started\", then a line starting with \"removed \" or \"FAILED\". If no result follows, inspect what remains; cleanup may have finished without being able to write its result.\r\n");
     return text.written();
 }
 
@@ -617,7 +617,23 @@ fn cleanupScript(arena: std.mem.Allocator, self_pid: process_scan.Pid, cleanup: 
     try w.print("$files = {s}\n", .{try powershellArray(arena, cleanup.files)});
     try w.print("$dirs = {s}\n", .{try powershellArray(arena, cleanup.dirs)});
     try w.print("$required = {s}\n", .{try powershellArray(arena, cleanup.required)});
-    try w.print("try {{ Wait-Process -Id {d} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\n", .{self_pid});
+    try w.writeAll(
+        \\function Write-Log($line, $tries) {
+        \\  for ($writeAttempt = 0; $writeAttempt -lt $tries; $writeAttempt++) {
+        \\    try {
+        \\      Add-Content -LiteralPath $log -Encoding UTF8 -Value $line -ErrorAction Stop
+        \\      return
+        \\    } catch {
+        \\      if ($writeAttempt -eq ($tries - 1)) { throw }
+        \\      Start-Sleep -Milliseconds 250
+        \\    }
+        \\  }
+        \\}
+        \\try { Write-Log 'started' 8 } catch {}
+        \\try {
+    );
+    try w.writeAll("\n");
+    try w.print("  try {{ Wait-Process -Id {d} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{}}\n", .{self_pid});
     try w.writeAll(
         \\$failure = 'none'
         \\$left = @()
@@ -635,12 +651,16 @@ fn cleanupScript(arena: std.mem.Allocator, self_pid: process_scan.Pid, cleanup: 
         \\  Start-Sleep -Milliseconds 500
         \\}
         \\if ($left.Count -eq 0) {
-        \\  Add-Content -LiteralPath $log -Encoding UTF8 -Value ('removed ' + ($required -join '; '))
+        \\  $result = 'removed ' + ($required -join '; ')
         \\} else {
-        \\  Add-Content -LiteralPath $log -Encoding UTF8 -Value ('FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure)
+        \\  $result = 'FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure
         \\}
-        \\
+        \\} catch {
+        \\  $result = 'FAILED: ' + $_
+        \\}
+        \\try { Write-Log $result 40 } catch {}
     );
+    try w.writeAll("\n");
     return text.written();
 }
 
@@ -931,10 +951,23 @@ test "the cleanup removes what this process holds, their folders deepest first, 
     try std.testing.expect(std.mem.indexOf(u8, script, "Remove-Item -LiteralPath $file -Force") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "-Recurse") == null);
     try std.testing.expect(std.mem.indexOf(u8, script, "'FAILED: still there: '") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "function Write-Log($line, $tries) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "Add-Content -LiteralPath $log -Encoding UTF8 -Value $line -ErrorAction Stop") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, script, "Add-Content"));
+    try std.testing.expect(std.mem.indexOf(u8, script, "Start-Sleep -Milliseconds 250") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "try { Write-Log 'started' 8 } catch {}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$result = 'removed ' + ($required -join '; ')") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$result = 'FAILED: still there: ' + ($left -join '; ') + '. Last error: ' + $failure") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$result = 'FAILED: ' + $_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "}\ntry { Write-Log $result 40 } catch {}\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "try {\n  try { Wait-Process -Id 42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, script, "$left = @($required | Where-Object { Test-Path -LiteralPath $_ })") != null);
 
     const header = try cleanupHeader(arena, 42, prefix, cleanup);
     for (cleanup.files) |path| try std.testing.expect(std.mem.indexOf(u8, header, path) != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "\"FAILED\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "\"started\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "cleanup may have finished without being able to write its result") != null);
     try std.testing.expectEqual(@as(usize, 4), cleanup.required.len);
     try std.testing.expectEqualStrings(prefix, cleanup.required[3]);
 

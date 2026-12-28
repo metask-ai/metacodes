@@ -1,0 +1,3 @@
+- Questions, options, typed answers and notes wrap to the terminal width. When a dialog is taller than the screen, the selected option and keys remain visible, with a count of options above and below. A question that must be cut ends in an ellipsis.
+- Chinese and Japanese text in lists and dialogs is measured by display columns, so a session title fills its column. Paragraphs without spaces wrap within the available width.
+- `/skills` in line mode and notices about commands held until a reply ends also measure text by display columns.

@@ -34,6 +34,7 @@
 //! Claude Code; Codex values are literal, as in Codex.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const toml = @import("metacodes-base").util.toml;
 
 pub const Origin = enum {
@@ -330,7 +331,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
             }
         }
         for (documents.claude_settings) |settings| {
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, settings.bytes, .{}) catch {
+            const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena, settings.bytes, .{}) catch {
                 try builder.problem(.claude_project, settings.path, "", "settings file is not valid JSON; its MCP approvals were ignored", .{});
                 continue;
             };
@@ -422,7 +423,7 @@ fn finish(builder: *Builder) Error!Resolved {
 // ----------------------------------------------------------------------------
 
 fn parseJson(builder: *Builder, origin: Origin, document: Document) Error!?std.json.Value {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, builder.arena, document.bytes, .{}) catch |err| {
+    const root = json_depth.parseFromSliceLeaky(std.json.Value, builder.arena, document.bytes, .{}) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         try builder.problem(origin, document.path, "", "not valid JSON ({s})", .{@errorName(err)});
         return null;

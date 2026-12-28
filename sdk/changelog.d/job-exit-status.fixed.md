@@ -1,0 +1,1 @@
+- AgentCore job lists report a Windows background job that exits with a negative code as `exited` with that code in `exit_code`. Jobs ended by a POSIX signal or stopped explicitly keep their existing status values. Completion and Monitor notices show the Windows error status when a job ends with one, including when output is hidden.
