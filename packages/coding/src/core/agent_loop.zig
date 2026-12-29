@@ -5054,6 +5054,9 @@ const TurnDriver = struct {
                 const partial_bytes = assistant_text.items.len;
                 draft.clear();
                 visible_model_text_bytes = 0;
+                if (turn_stop_reason == .refusal) {
+                    _ = try conversation.markLastTurnRefused();
+                }
                 model_error.ensureAbnormalStop(
                     if (turn_stop_reason == .context_window_exceeded) .context_window else .unknown,
                     if (turn_stop_reason == .context_window_exceeded) "model_context_window_exceeded" else @tagName(turn_stop_reason),
@@ -6647,6 +6650,7 @@ fn latestUserText(conversation: *const @import("metacodes-kernel").conversation.
     var i: usize = conversation.messages.items.len;
     while (i > 0) {
         i -= 1;
+        if (conversation.isRefused(i)) continue;
         const m = conversation.messages.items[i];
         if (m.role != .user) continue;
         for (m.blocks) |b| {
@@ -6722,6 +6726,7 @@ fn buildApiMessagesWithFeatures(
         }
     }
 
+    const active_start = conversation.activeStart();
     const active = conversation.activeMessages();
     if (out.items.len == 0 and conversation.compact_boundary > 0 and active.len > 0 and active[0].role == .assistant) {
         compacted = COMPACTED_HISTORY_NOTE;
@@ -6732,8 +6737,9 @@ fn buildApiMessagesWithFeatures(
     }
     const restored_summary = compacted == null and leadsWithRestoredSummary(allocator, active);
     if (restored_summary) compacted = active[0].blocks[0].text;
-    const current_prompt = latestUserPromptIndex(active);
+    const current_prompt = latestUserPromptIndex(conversation, active_start, active);
     for (active, 0..) |m, index| {
+        if (conversation.isRefused(active_start + index)) continue;
         // A restored host instruction cannot reactivate a disabled feature.
         // Keep message positions, native calls/results and transcript bytes;
         // only omit our standalone guidance from this provider projection.
@@ -6794,10 +6800,11 @@ fn separateCompactedHistory(allocator: std.mem.Allocator, messages: []types.ApiM
     }
 }
 
-fn latestUserPromptIndex(messages: []const msg.Message) usize {
+fn latestUserPromptIndex(conversation: *const Conversation, active_start: usize, messages: []const msg.Message) usize {
     var index = messages.len;
     while (index > 0) {
         index -= 1;
+        if (conversation.isRefused(active_start + index)) continue;
         if (conversation_mod.isUserPrompt(messages[index])) return index;
     }
     return 0;
@@ -6837,7 +6844,8 @@ fn estimateNextRequestTokens(
     // turns==0 发,锚点在则它已被计入或不再发,同样不补。
     if (conversation.usageAnchor()) |anchor| {
         var total: usize = anchor.context_tokens;
-        for (conversation.messages.items[anchor.msg_count..]) |m| {
+        for (conversation.messages.items[anchor.msg_count..], anchor.msg_count..) |m, index| {
+            if (conversation.isRefused(index)) continue;
             total += estimateMessageTokens(m);
         }
         return total;

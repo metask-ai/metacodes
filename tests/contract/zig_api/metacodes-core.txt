@@ -1297,9 +1297,12 @@ metacodes-core.conversation.Conversation.mutation_version: u64 = 0
 metacodes-core.conversation.Conversation.shrink_epoch: u64 = 0
 metacodes-core.conversation.Conversation.usage_anchor: ?UsageAnchor = null
 metacodes-core.conversation.Conversation.signed_replays: SignedReplays = .{}
+metacodes-core.conversation.Conversation.refused_turns: RefusedTurns = .{}
 metacodes-core.conversation.Conversation.snapshot_mutex: sync.Mutex = .{}
 metacodes-core.conversation.Conversation.init: fn init(allocator: std.mem.Allocator) Conversation
 metacodes-core.conversation.Conversation.deinit: fn deinit(self: *Conversation) void
+metacodes-core.conversation.Conversation.isRefused: fn isRefused(self: *const Conversation, index: usize) bool
+metacodes-core.conversation.Conversation.markLastTurnRefused: fn markLastTurnRefused(self: *Conversation) error{OutOfMemory}!bool
 metacodes-core.conversation.Conversation.codeRuntime: fn codeRuntime(self: *Conversation) !*@import("code_runtime").Runtime
 metacodes-core.conversation.Conversation.activeStart: fn activeStart(self: *const Conversation) usize
 metacodes-core.conversation.Conversation.activeMessages: fn activeMessages(self: *const Conversation) []const msg.Message
