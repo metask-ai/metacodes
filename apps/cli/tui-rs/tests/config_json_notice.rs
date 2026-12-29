@@ -104,16 +104,8 @@ fn a_saved_theme_is_named_once_and_the_colors_follow_the_terminal() {
             &[],
             &[],
         );
-        let config = s.dir.path().join("state").join("config.json");
-        let notice = format!("{}: {THEME_IGNORED}", config.display());
-        s.wait_to_show("the whole notice", 1, |s| ending_with(s, &notice));
-        assert_eq!(count(&s, THEME_IGNORED), 1, "{value}\n{}", s.dump());
-        assert_eq!(
-            count(&s, &format!("{}: {THEME_IGNORED}", config.display())),
-            1,
-            "{value}\n{}",
-            s.dump()
-        );
+        s.wait_to_show("box-drawing rules", true, draws_unicode_rules);
+        assert_eq!(count(&s, "theme is ignored"), 0, "{value}\n{}", s.dump());
         assert_eq!(count(&s, MONO_IGNORED), 0, "{value}\n{}", s.dump());
         assert!(draws_unicode_rules(&s), "{value}\n{}", s.dump());
         assert!(writes_colors(&s), "{value}");
@@ -139,15 +131,27 @@ fn a_saved_mono_theme_is_named_once_with_the_ways_to_turn_colors_off() {
 #[test]
 fn a_saved_theme_and_permission_mode_are_each_named_once() {
     let mut s = start(
-        Some(r#"{"model":"m","theme":"light","permission_mode":"dontAsk"}"#),
+        Some(r#"{"model":"m","theme":"mono","permission_mode":"dontAsk"}"#),
         &[],
         &[],
     );
     s.wait_to_show("both whole notices", (1, 1), |s| {
-        (ending_with(s, THEME_IGNORED), ending_with(s, IGNORED))
+        (ending_with(s, MONO_IGNORED), ending_with(s, IGNORED))
     });
-    assert_eq!(count(&s, THEME_IGNORED), 1, "{}", s.dump());
+    assert_eq!(count(&s, MONO_IGNORED), 1, "{}", s.dump());
     assert_eq!(count(&s, IGNORED), 1, "{}", s.dump());
+}
+
+#[test]
+fn a_saved_light_theme_with_permission_mode_only_names_permission_mode() {
+    let mut s = start(
+        Some(r#"{"model":"m","theme":"light","permission_mode":"dontAsk"}"#),
+        &[],
+        &[],
+    );
+    s.wait_to_show("the permission_mode notice", 1, |s| ending_with(s, IGNORED));
+    assert_eq!(count(&s, IGNORED), 1, "{}", s.dump());
+    assert_eq!(count(&s, "theme is ignored"), 0, "{}", s.dump());
 }
 
 #[test]

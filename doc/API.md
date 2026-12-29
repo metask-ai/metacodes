@@ -1405,7 +1405,7 @@ removable by running uninstall again), and 2 means a usage error.
   --approve`, and a `/teamwork` proposal waiting for approval is rejected
   with a note. `/exit`, `exit` and the end of the input print
   `Goodbye!` once.
-- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored with one startup notice that names the file (with `mono` there, the notice names `--no-theme` and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
+- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, `/providers`, `/theme`, `/kg`, `/cost`, `/edit`, or `/memory edit auto`. A `/memory` subcommand answers its usage there; the others are plain text and go to the model as typed, with a note that they are not registered commands or skills. Its colors follow the terminal background; `--no-theme` and `NO_COLOR` turn them off, and a `theme` key in `config.json` is ignored (only `mono` and `monochrome` print a startup notice naming the file, `--no-theme`, and `NO_COLOR=1`). A cost budget stop names the input and output tokens of the session.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text
