@@ -1,0 +1,1 @@
+- Fixed AgentCore session import refusal diagnostics for newer transcript format versions so the formatted refusal message stays allocated on the failure allocator and remains valid after the import call returns.

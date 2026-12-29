@@ -1,0 +1,1 @@
+- Fixed `transcript->import_session` refusal diagnostics for newer transcript format versions so the formatted error message remains owned on the failure allocator until copied into `out_error`, without changing `ABI_REVISION`.
