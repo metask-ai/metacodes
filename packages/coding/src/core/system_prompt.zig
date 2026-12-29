@@ -200,9 +200,8 @@ fn readUnameSR(buf: *[256]u8) []const u8 {
     return out;
 }
 
-fn getShellName() []const u8 {
-    var buf: [512]u8 = undefined;
-    const sh = switch (@import("platform").paths.envRaw("SHELL", &buf)) {
+fn getShellName(buf: *[512]u8) []const u8 {
+    const sh = switch (@import("platform").paths.envRaw("SHELL", buf)) {
         .value => |v| v,
         else => return "unknown",
     };
@@ -270,8 +269,9 @@ fn buildEnvSection(allocator: std.mem.Allocator, model_identity: []const u8, cwd
         defer allocator.free(s);
         try buf.appendSlice(allocator, s);
     }
+    var sh_buf: [512]u8 = undefined;
     {
-        const s = try std.fmt.allocPrint(allocator, " - Shell: {s}\n", .{getShellName()});
+        const s = try std.fmt.allocPrint(allocator, " - Shell: {s}\n", .{getShellName(&sh_buf)});
         defer allocator.free(s);
         try buf.appendSlice(allocator, s);
     }
@@ -2054,4 +2054,22 @@ test "per-turn projections leave Host sections joined after a projected section 
     defer replaced.deinit(a);
     try testing.expectEqual(@as(?[]u8, null), try projectUsingToolsForExecution(a, replaced.text, &visible));
     try testing.expectEqual(@as(?[]u8, null), try projectDeferredToolsForExecution(a, replaced.text, &visible, &visible));
+}
+
+test "getShellName keeps caller-owned buffer alive for non-named shells" {
+    var expected_buf: [512]u8 = undefined;
+    const expected = switch (@import("platform").paths.envRaw("SHELL", &expected_buf)) {
+        .value => |v| if (std.mem.indexOf(u8, v, "zsh") != null)
+            "zsh"
+        else if (std.mem.indexOf(u8, v, "bash") != null)
+            "bash"
+        else if (std.mem.indexOf(u8, v, "fish") != null)
+            "fish"
+        else
+            v,
+        else => "unknown",
+    };
+    var buf: [512]u8 = undefined;
+    const actual = getShellName(&buf);
+    try testing.expectEqualStrings(expected, actual);
 }
