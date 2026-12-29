@@ -482,6 +482,11 @@ fn runRelease(
     running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
     outcome.running_sessions = running;
 
+    if (plan.action == .downgrade or older_than_installed) {
+        if (try install.removePrefixLeanForDowngrade(arena, io, prefix, unit_manifest, log.w)) {
+            log.detail("removed Lean component files from {s} before downgrading to {s}", .{ try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" }), plan.tag });
+        }
+    }
     try delegate(arena, io, prefix, argv.items, log);
     install.removeLegacyTui(arena, io, prefix, unit_manifest, log.w);
     outcome.sdk = sdk_root != null;
@@ -657,6 +662,12 @@ fn checkedOnly(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, self_pi
             log.note("the update would be refused until they exit{s}", .{if (is_windows) "" else ", or with --ignore-running"});
     }
     if (outcome.services.len > 0) log.note("a real run stops this install's TinyKG service (pid {any})", .{outcome.services});
+    if ((outcome.action == .downgrade or install.isOlder(outcome.to, outcome.from)) and install.hasPrefixLeanFiles(arena, io, prefix)) {
+        const libexec = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" });
+        const note = try std.fmt.allocPrint(arena, "a real downgrade removes Lean component files in {s} unless {s} pins the same Lean kernel", .{ libexec, outcome.to });
+        try appendNote(arena, &outcome, note);
+        log.note("{s}", .{note});
+    }
     return outcome;
 }
 
