@@ -504,7 +504,7 @@ pub fn renameSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session cannot be renamed",
+            renameFailureMessage(err),
             "transcript_rename_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
@@ -566,7 +566,7 @@ pub fn setArchived(core_runtime: *AgentRuntime, request_json: []const u8, failur
         else => provider.reject(
             failure,
             wire.STATUS_CORE_ERROR,
-            "the saved session archive state cannot be updated",
+            archiveFailureMessage(err),
             "transcript_archive_failed",
             &.{ .{ .key = "session_id", .value = request.session_id }, .{ .key = "cause", .value = @errorName(err) } },
         ),
@@ -742,13 +742,25 @@ pub fn exportSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     session_bundle.writeNew(allocator, &bundle, request.dest_dir) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.DestinationOccupied => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "dest_dir already holds a session file; an export never replaces one", "dest_dir_occupied", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
-        error.WriteFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, "the session files cannot be written to dest_dir", "export_unwritable", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
+        error.NoSpace, error.WriteFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, exportFailureMessage(err), "export_unwritable", &.{.{ .key = "dest_dir", .value = request.dest_dir }}),
     };
 
     var out = Writer.init();
     defer out.deinit();
     writeExported(&out, request, &bundle) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn renameFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the saved session cannot be renamed because the disk is full" else "the saved session cannot be renamed";
+}
+
+fn archiveFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the saved session archive state cannot be updated because the disk is full" else "the saved session archive state cannot be updated";
+}
+
+fn exportFailureMessage(err: anyerror) []const u8 {
+    return if (err == error.NoSpace) "the session files cannot be written to dest_dir because the disk is full" else "the session files cannot be written to dest_dir";
 }
 
 fn isExistingDir(arena: std.mem.Allocator, path: []const u8) bool {
@@ -1306,4 +1318,13 @@ test "import_session refuses a copy id that is malformed or already used, and na
     defer allocator.free(full.result.?);
     try std.testing.expectEqual(wire.STATUS_CORE_ERROR, full.status);
     try std.testing.expectEqualStrings("{\"error\":\"insufficient_space\"}", full.result.?);
+}
+
+test "rename, archive, and export failures name a full disk explicitly" {
+    try std.testing.expect(std.mem.indexOf(u8, renameFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, archiveFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exportFailureMessage(error.NoSpace), "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, renameFailureMessage(error.WriteFailed), "disk is full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, archiveFailureMessage(error.WriteFailed), "disk is full") == null);
+    try std.testing.expect(std.mem.indexOf(u8, exportFailureMessage(error.WriteFailed), "disk is full") == null);
 }

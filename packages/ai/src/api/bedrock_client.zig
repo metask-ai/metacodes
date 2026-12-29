@@ -41,6 +41,7 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 const api_stream = @import("stream.zig");
 const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
@@ -651,7 +652,7 @@ fn serializeContent(
             try util_json.serializeString(tu.name, out, allocator);
             try out.appendSlice(allocator, ",\"input\":");
             const input = std.mem.trim(u8, tu.input, " \t\r\n");
-            try out.appendSlice(allocator, if (input.len == 0) "{}" else input);
+            try out.appendSlice(allocator, if (input.len == 0 or json_depth.exceeds(input, json_depth.max_depth)) "{}" else input);
             try out.appendSlice(allocator, "}},");
         },
         .tool_result => |tr| {
@@ -1497,4 +1498,21 @@ test "BedrockStream: multi-chunk signature stays on the first block before the n
     try testing.expectEqual(@as(usize, 2), items.len);
     try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"first\",\"signature\":\"SIG-1\"}}}", items[0][REASONING_ITEM_PREFIX.len..]);
     try testing.expectEqualStrings("{\"reasoningText\":{\"text\":\"second\",\"signature\":\"SIG-2\"}}}", items[1][REASONING_ITEM_PREFIX.len..]);
+}
+
+test "Converse body replaces over-deep tool_use arguments with an empty object on replay" {
+    const a = testing.allocator;
+    const deep = try json_depth.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+    const messages = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_deep", .name = "Glob", .input = deep } }} },
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } }} },
+    };
+    var report = json_mod.SerializationReport{};
+    defer report.deinit(a);
+    const body = try serializeConverseRequest(a, testRequest("us.anthropic.claude-sonnet-4-6", &messages, null, .{}), &report);
+    defer a.free(body);
+    try testing.expect(!json_depth.exceeds(body, json_depth.max_depth));
+    try testing.expect(std.mem.indexOf(u8, body, "{\"toolUse\":{\"toolUseId\":\"tu_deep\",\"name\":\"Glob\",\"input\":{}}}") != null);
 }

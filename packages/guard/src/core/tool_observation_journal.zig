@@ -138,6 +138,8 @@ pub fn describeRefusal(buf: []u8, err: anyerror, report: *const OpenReport) ?[]c
             "The session stays closed rather than lose that evidence silently; start a new session to continue.",
         error.ProjectRulesStateRootUnavailable => "Could not resolve the state root to check active project rules; refusing to run without project-rule verification. " ++
             "Set METACODES_HOME or --state-dir and retry.",
+        error.NoSpace => "Not enough disk space to record this turn in the session journal. Free some space and try again.",
+        error.NoParentDir => "This session's directory no longer exists, so the turn could not start. Start a new session or restore the session directory.",
         else => null,
     };
 }
@@ -511,7 +513,7 @@ pub const Journal = struct {
             .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .NOFOLLOW = true },
             @as(std.c.mode_t, 0o600),
         );
-        if (fd < 0) return error.OpenFailed;
+        if (fd < 0) return classifyOpenErrno(error.OpenFailed);
         errdefer _ = pfs.close(fd);
         try pfs.makeCloseOnExec(fd);
 
@@ -837,7 +839,7 @@ pub const Journal = struct {
         // 仍可能撕裂半行——那条路径 failed=true→sealRun 拒写 run_finished,
         // 两侧审计器都因缺终止记录 fail-closed,不会当好数据读。
         try writeAll(self.fd, record);
-        try pfs.fsyncChecked(self.fd);
+        pfs.fsyncChecked(self.fd) catch return classifyWriteErrno(error.SyncFailed);
         self.file_bytes += record.len;
         self.sequence += 1;
     }
@@ -941,7 +943,7 @@ const Lease = struct {
                     util_time.sleepMs(WINDOWS_RELEASE_RETRY_MS);
                     continue;
                 }
-                return error.LeaseOpenFailed;
+                return classifyOpenErrno(error.LeaseOpenFailed);
             }
             pfs.makeCloseOnExec(fd) catch |err| {
                 _ = pfs.close(fd);
@@ -1049,7 +1051,7 @@ const Lease = struct {
         acquired_wall_ns: i128,
     ) !?pfs.Fd {
         const fd = pfs.open(staged.ptr, leaseOpenFlags(.{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }), @as(std.c.mode_t, 0o600));
-        if (fd < 0) return error.LeaseOpenFailed;
+        if (fd < 0) return classifyOpenErrno(error.LeaseOpenFailed);
         var keep = false;
         defer if (!keep) {
             _ = pfs.close(fd);
@@ -1087,7 +1089,7 @@ const Lease = struct {
         const fd = pfs.open(path, leaseOpenFlags(.{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }), @as(std.c.mode_t, 0o600));
         if (fd < 0) {
             if (pfs.lastErrnoIs(.EXIST)) return null;
-            return error.LeaseOpenFailed;
+            return classifyOpenErrno(error.LeaseOpenFailed);
         }
         pfs.tryLockExclusive(fd) catch |err| {
             // Whoever locked it first decides about it; otherwise it goes.
@@ -1191,8 +1193,8 @@ fn writeLeaseRecord(
     buf[buf.len - 1] = '\n';
     if (pfs.lseek(fd, 0, .set) < 0) return error.SeekFailed;
     try writeAll(fd, &buf);
-    pfs.setSize(fd, buf.len) catch return error.LeaseWriteFailed;
-    try pfs.fsyncChecked(fd);
+    pfs.setSize(fd, buf.len) catch return classifyWriteErrno(error.LeaseWriteFailed);
+    pfs.fsyncChecked(fd) catch return classifyWriteErrno(error.SyncFailed);
 }
 
 /// Whether `path` still names the file open at `fd`. Windows deletes no file
@@ -1202,7 +1204,7 @@ fn namesFile(path: [*:0]const u8, fd: pfs.Fd) !bool {
     const by_name = pfs.open(path, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
     if (by_name < 0) {
         if (pfs.lastErrnoIs(.NOENT)) return false;
-        return error.LeaseOpenFailed;
+        return classifyOpenErrno(error.LeaseOpenFailed);
     }
     defer _ = pfs.close(by_name);
     const named = pfs.fileInfo(by_name) catch return error.StatFailed;
@@ -1619,7 +1621,7 @@ fn planTornTailCut(fd: pfs.Fd, session_id: session_id_mod.SessionId) !TornTail {
 
 fn applyTornTailCut(fd: pfs.Fd, kept: usize) !void {
     pfs.setSize(fd, kept) catch return error.TruncateFailed;
-    try pfs.fsyncChecked(fd);
+    pfs.fsyncChecked(fd) catch return classifyWriteErrno(error.SyncFailed);
 }
 
 fn validateBytes(
@@ -2608,11 +2610,22 @@ fn dispatchIdentity(
     };
 }
 
+fn classifyOpenErrno(fallback: error{ OpenFailed, LeaseOpenFailed }) error{ NoSpace, NoParentDir, OpenFailed, LeaseOpenFailed } {
+    if (pfs.lastErrnoIsNoSpace()) return error.NoSpace;
+    if (pfs.lastErrnoIs(.NOENT) or pfs.lastErrnoIs(.NOTDIR)) return error.NoParentDir;
+    return fallback;
+}
+
+fn classifyWriteErrno(fallback: error{ WriteFailed, LeaseWriteFailed, SyncFailed }) error{ NoSpace, WriteFailed, LeaseWriteFailed, SyncFailed } {
+    if (pfs.lastErrnoIsNoSpace()) return error.NoSpace;
+    return fallback;
+}
+
 fn writeAll(fd: pfs.Fd, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const n = pfs.write(fd, bytes[offset..]);
-        if (n <= 0) return error.WriteFailed;
+        if (n <= 0) return classifyWriteErrno(error.WriteFailed);
         offset += @intCast(n);
     }
 }
@@ -2624,7 +2637,7 @@ fn fsyncDirectory(directory: []const u8) !void {
     const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0);
     if (fd < 0) return error.DirectoryOpenFailed;
     defer _ = pfs.close(fd);
-    try pfs.fsyncChecked(fd);
+    pfs.fsyncChecked(fd) catch return classifyWriteErrno(error.SyncFailed);
 }
 
 fn elapsedNs(started_ns: i128) u64 {
@@ -4482,4 +4495,35 @@ test "lease outcomes are described for the person who sent the message" {
     var clock: [32]u8 = undefined;
     try std.testing.expectEqualStrings("an unknown time", localClock(&clock, std.math.maxInt(i128)));
     try std.testing.expectEqualStrings("an unknown time", localClock(&clock, -1));
+}
+
+test "journal init distinguishes a deleted session directory and full disk from generic lease failures" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "gone");
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const gone = try std.fs.path.join(std.testing.allocator, &.{ root, "gone" });
+    defer std.testing.allocator.free(gone);
+    try tmp.dir.deleteDir(std.testing.io, "gone");
+
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234567").?;
+    try std.testing.expectError(error.NoParentDir, Journal.init(gone, sid));
+
+    pfs.setErrno(.NOSPC);
+    try std.testing.expectEqual(@as(anyerror, error.NoSpace), classifyOpenErrno(error.LeaseOpenFailed));
+    try std.testing.expectEqual(@as(anyerror, error.NoSpace), classifyOpenErrno(error.OpenFailed));
+    try std.testing.expectEqual(@as(anyerror, error.NoSpace), classifyWriteErrno(error.WriteFailed));
+    pfs.setErrno(.NOENT);
+    try std.testing.expectEqual(@as(anyerror, error.NoParentDir), classifyOpenErrno(error.LeaseOpenFailed));
+    pfs.setErrno(.IO);
+    try std.testing.expectEqual(@as(anyerror, error.LeaseOpenFailed), classifyOpenErrno(error.LeaseOpenFailed));
+    try std.testing.expectEqual(@as(anyerror, error.WriteFailed), classifyWriteErrno(error.WriteFailed));
+
+    var buf: [512]u8 = undefined;
+    const report: OpenReport = .{};
+    const no_space = describeRefusal(&buf, error.NoSpace, &report).?;
+    try std.testing.expect(std.mem.indexOf(u8, no_space, "disk space") != null);
+    const no_parent = describeRefusal(&buf, error.NoParentDir, &report).?;
+    try std.testing.expect(std.mem.indexOf(u8, no_parent, "directory no longer exists") != null);
 }

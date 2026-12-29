@@ -1104,10 +1104,39 @@ pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
     return if (ctx.cwd_abs.len != 0) ctx.cwd_abs else null;
 }
 
-pub fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+fn isSelfAnchoredFor(os_tag: std.Target.Os.Tag, path: []const u8) bool {
+    if (os_tag == .windows) {
+        return switch (std.fs.path.getWin32PathType(u8, path)) {
+            .drive_absolute, .unc_absolute, .local_device, .root_local_device => true,
+            .rooted, .relative, .drive_relative => false,
+        };
+    }
+    return std.fs.path.isAbsolutePosix(path);
+}
+
+fn resolvePathFor(os_tag: std.Target.Os.Tag, cwd_abs: []const u8, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (cwd_abs.len != 0) {
+        return if (os_tag == .windows)
+            std.fs.path.resolveWindows(allocator, &.{ cwd_abs, path })
+        else
+            std.fs.path.resolvePosix(allocator, &.{ cwd_abs, path });
+    }
+    if (isSelfAnchoredFor(os_tag, path)) {
+        return if (os_tag == .windows)
+            std.fs.path.resolveWindows(allocator, &.{path})
+        else
+            std.fs.path.resolvePosix(allocator, &.{path});
+    }
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.WriteError;
-    return std.fs.path.resolve(allocator, &.{ cwd, path });
+    const cwd = pfs.getCwd(&cwd_buf) orelse return error.WriteError;
+    return if (os_tag == .windows)
+        std.fs.path.resolveWindows(allocator, &.{ cwd, path })
+    else
+        std.fs.path.resolvePosix(allocator, &.{ cwd, path });
+}
+
+pub fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return resolvePathFor(builtin.os.tag, ctx.cwd_abs, allocator, path);
 }
 
 fn resolvePhysical(allocator: std.mem.Allocator, absolute: []const u8, follow_final_link: bool) error{OutOfMemory}!?[]u8 {
@@ -1234,9 +1263,15 @@ fn requestInternal(ctx: *const ToolContext, path: []const u8, operation: protoco
     }
     for (wrapped.argv, 0..) |arg, i| argv[i] = (try allocator.dupeZ(u8, arg)).ptr;
 
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
-    const absolute = try std.fs.path.resolve(allocator, &.{ cwd, path });
+    const absolute = if (ctx.cwd_abs.len != 0)
+        try std.fs.path.resolve(allocator, &.{ ctx.cwd_abs, path })
+    else if (isSelfAnchoredFor(builtin.os.tag, path))
+        try std.fs.path.resolve(allocator, &.{path})
+    else blk: {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
+        break :blk try std.fs.path.resolve(allocator, &.{ cwd, path });
+    };
     defer allocator.free(absolute);
     if (absolute.len >= std.fs.max_path_bytes) return refusePathTooLong(ctx, absolute, absolute.len, std.fs.max_path_bytes - 1);
     // Prepare all memory and environment before fork: the child only makes
@@ -2422,4 +2457,84 @@ test "renameBound rollback failure keeps both ENOSPC cause and temporary file pa
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "disk is full") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "ENOSPC") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "the file is now at '") != null);
+}
+
+test "absolute Read, Write, and Edit succeed when cwd_abs is empty and process cwd is deleted" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var saved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved = pfs.getCwd(&saved_buf) orelse return error.SkipZigTest;
+    const saved_z = try a.dupeZ(u8, saved);
+    defer a.free(saved_z);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "dead_cwd");
+    try tmp.dir.createDirPath(std.testing.io, "target");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dead_cwd = try std.fs.path.joinZ(a, &.{ root, "dead_cwd" });
+    defer a.free(dead_cwd);
+    const target_file = try std.fs.path.join(a, &.{ root, "target", "note.txt" });
+    defer a.free(target_file);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(dead_cwd.ptr));
+    defer _ = pfs.chdir(saved_z.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(dead_cwd.ptr));
+
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (pfs.getCwd(&probe_buf) != null) return error.SkipZigTest;
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx: ToolContext = .{ .allocator = a, .read_state = &rs };
+
+    const resolved = try absolutePath(&ctx, a, target_file);
+    defer a.free(resolved);
+    try std.testing.expectEqualStrings(target_file, resolved);
+    try std.testing.expectError(error.WriteError, absolutePath(&ctx, a, "relative.txt"));
+
+    const write_args = try std.fmt.allocPrint(a, "{{\"file_path\":{f},\"content\":\"before\\n\"}}", .{std.json.fmt(target_file, .{})});
+    defer a.free(write_args);
+    const written = try @import("../tools/write.zig").execute(&ctx, write_args);
+    defer a.free(written);
+
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":{f}}}", .{std.json.fmt(target_file, .{})});
+    defer a.free(read_args);
+    const read_out = try @import("../tools/read.zig").execute(&ctx, read_args);
+    defer a.free(read_out);
+    try std.testing.expect(std.mem.indexOf(u8, read_out, "before") != null);
+
+    const edit_args = try std.fmt.allocPrint(a, "{{\"file_path\":{f},\"old_string\":\"before\",\"new_string\":\"after\"}}", .{std.json.fmt(target_file, .{})});
+    defer a.free(edit_args);
+    const edited = try @import("../tools/edit.zig").execute(&ctx, edit_args);
+    defer a.free(edited);
+
+    try TestFixture.expectBytes(target_file, "after\n");
+}
+
+test "resolvePathFor keeps Windows cwd_abs drive for root-relative paths and only skips getCwd for self-anchored paths" {
+    const a = std.testing.allocator;
+
+    const rooted = try resolvePathFor(.windows, "D:\\workspace\\proj", a, "\\foo\\bar.txt");
+    defer a.free(rooted);
+    try std.testing.expectEqualStrings("D:\\foo\\bar.txt", rooted);
+
+    const drive_abs = try resolvePathFor(.windows, "", a, "C:\\dir\\sub\\..\\file.txt");
+    defer a.free(drive_abs);
+    try std.testing.expectEqualStrings("C:\\dir\\file.txt", drive_abs);
+
+    const unc_abs = try resolvePathFor(.windows, "", a, "\\\\server\\share\\a\\..\\b.txt");
+    defer a.free(unc_abs);
+    try std.testing.expectEqualStrings("\\\\server\\share\\b.txt", unc_abs);
+
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "\\foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "/foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "C:foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "foo\\bar"));
+    try std.testing.expect(isSelfAnchoredFor(.windows, "C:\\foo"));
+    try std.testing.expect(isSelfAnchoredFor(.windows, "\\\\server\\share\\foo"));
+    try std.testing.expect(isSelfAnchoredFor(.windows, "\\\\?\\C:\\foo"));
+    try std.testing.expect(isSelfAnchoredFor(.linux, "/tmp/foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.linux, "tmp/foo"));
 }

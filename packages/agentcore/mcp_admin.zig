@@ -704,3 +704,13 @@ fn reject(failure: *Failure, code: u32, message: []const u8, kind: RefusalKind, 
 fn invalid(failure: *Failure, kind: RefusalKind, fields: []const provider.Field) Error {
     return reject(failure, wire.STATUS_INVALID_ARGUMENT, @tagName(kind), kind, fields);
 }
+
+test "editConfiguration refuses a request with a 300-level entry" {
+    const a = std.testing.allocator;
+    const req = try json_depth.nested(a, "{\"action\":\"add\",\"name\":\"srv\",\"entry\":{\"command\":\"echo\",\"x\":", 300, "}}");
+    defer a.free(req);
+    var failure: Failure = .{ .status = 0, .message = "" };
+    try std.testing.expectError(error.Refused, editConfiguration(req, &failure));
+    defer if (failure.result) |bytes| allocator.free(bytes);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, failure.status);
+}
