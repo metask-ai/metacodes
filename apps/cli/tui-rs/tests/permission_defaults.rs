@@ -425,3 +425,119 @@ fn an_explicit_full_access_flag_starts_in_bypass_permissions_unless_settings_dis
         vec!["full access is disabled by settings: starting in default".to_string()]
     );
 }
+
+#[test]
+fn load_checked_names_the_offending_rule_when_over_64_kib() {
+    let tree = tree();
+    let big = format!("Bash(echo {})", "a".repeat(64 * 1024));
+    shared(
+        &tree,
+        &serde_json::json!({
+            "permissions": {
+                "allow": ["Read", big]
+            }
+        })
+        .to_string(),
+    );
+    let err = places(&tree).load_checked().unwrap_err();
+    let path = tree.project.join(".claude").join("settings.json");
+    assert!(err.contains(&path.display().to_string()), "{err}");
+    assert!(err.contains("permissions.allow rule #2"), "{err}");
+    assert!(err.contains("Bash(echo aaaa"), "{err}");
+    assert!(err.contains("65547 bytes"), "{err}");
+    assert!(err.contains("65536"), "{err}");
+}
+
+#[test]
+fn load_checked_names_the_1025th_rule_across_layers() {
+    let tree = tree();
+    let project_rules: Vec<String> = (1..=600).map(|i| format!("Bash(proj-{i})")).collect();
+    let user_rules: Vec<String> = (1..=425).map(|i| format!("Bash(user-{i})")).collect();
+    shared(
+        &tree,
+        &serde_json::json!({
+            "permissions": {
+                "allow": project_rules
+            }
+        })
+        .to_string(),
+    );
+    user(
+        &tree,
+        &serde_json::json!({
+            "permissions": {
+                "deny": user_rules
+            }
+        })
+        .to_string(),
+    );
+    let err = places(&tree).load_checked().unwrap_err();
+    let user_path = tree.home.join(".claude").join("settings.json");
+    assert!(err.contains(&user_path.display().to_string()), "{err}");
+    assert!(err.contains("permissions.deny rule #425"), "{err}");
+    assert!(err.contains("Bash(user-425)"), "{err}");
+    assert!(err.contains("1024"), "{err}");
+}
+
+#[test]
+fn load_checked_names_the_rule_that_exceeds_total_bytes_or_cli_limit() {
+    let root_tree = tree();
+    let chunk: Vec<String> = (1..=17)
+        .map(|i| {
+            let prefix = format!("Bash(r{i:02}-");
+            let pad = 64 * 1024 - prefix.len() - 1;
+            format!("{prefix}{})", "x".repeat(pad))
+        })
+        .collect();
+    shared(
+        &root_tree,
+        &serde_json::json!({
+            "permissions": {
+                "ask": chunk
+            }
+        })
+        .to_string(),
+    );
+    let err = places(&root_tree).load_checked().unwrap_err();
+    let path = root_tree.project.join(".claude").join("settings.json");
+    assert!(err.contains(&path.display().to_string()), "{err}");
+    assert!(err.contains("permissions.ask rule #17"), "{err}");
+    assert!(err.contains("Bash(r17-"), "{err}");
+    assert!(err.contains("1048576"), "{err}");
+
+    let cli_tree = tree();
+    let mut cli_places = places(&cli_tree);
+    cli_places
+        .cli
+        .add_allowed(&format!("Read,Bash({})", "z".repeat(64 * 1024)));
+    let cli_err = cli_places.load_checked().unwrap_err();
+    assert!(cli_err.contains("--allowedTools rule #2"), "{cli_err}");
+    assert!(cli_err.contains("Bash(zzzz"), "{cli_err}");
+    assert!(cli_err.contains("65536"), "{cli_err}");
+}
+
+#[test]
+fn load_checked_accepts_rules_at_exact_limits_and_deduplicates() {
+    let tree = tree();
+    let rules: Vec<String> = (1..=1024).map(|i| format!("Bash(ok-{i})")).collect();
+    shared(
+        &tree,
+        &serde_json::json!({
+            "permissions": {
+                "allow": rules
+            }
+        })
+        .to_string(),
+    );
+    user(
+        &tree,
+        &serde_json::json!({
+            "permissions": {
+                "allow": ["Bash(ok-1)"]
+            }
+        })
+        .to_string(),
+    );
+    let loaded = places(&tree).load_checked().expect("exact limit fits");
+    assert_eq!(loaded.allow.len(), 1024);
+}

@@ -715,6 +715,7 @@ struct Bridge {
     root_run: AtomicU64,
     moved_run: AtomicU64,
     unsaved_save: AtomicBool,
+    queued_input: AtomicBool,
 }
 
 impl Bridge {
@@ -874,6 +875,17 @@ unsafe extern "C" fn release_response(
     let _ = crate::term::catch_quietly(|| unsafe {
         let _ = sys::release_host_bytes(&mut *bytes);
     });
+}
+
+unsafe extern "C" fn on_pending_input(
+    ctx: *mut c_void,
+    _: *const raw::metask_agentcore_run_context_v1,
+) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let bridge = unsafe { &*(ctx as *const Bridge) };
+    u32::from(bridge.queued_input.load(Ordering::Acquire))
 }
 
 fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {
@@ -1066,6 +1078,7 @@ impl RealKernel {
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
             unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
         });
         let mut kernel = RealKernel {
             api,
@@ -2459,6 +2472,10 @@ impl Kernel for RealKernel {
 
     fn shell_finished(&mut self) {
         self.finish_shell();
+    }
+
+    fn set_pending_input(&mut self, pending: bool) {
+        self.bridge.queued_input.store(pending, Ordering::Release);
     }
 
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
@@ -4714,6 +4731,7 @@ impl Opener {
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
         callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        callbacks.on_pending_input = Some(on_pending_input);
         let initial_goal = match saved {
             Some(id) if cfg.persist_transcript && journal.run_control() => {
                 self.load_goal_document(id)
@@ -5138,6 +5156,7 @@ mod tests {
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
             unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
         };
         let deliver = |run_id: u64, json: &str| {
             let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
@@ -5159,6 +5178,37 @@ mod tests {
         bridge.moved_run.store(0, Ordering::SeqCst);
         bridge.end_root_run(3);
         assert_eq!(deliver(3, notice), 0, "after the Run ended");
+    }
+
+    #[test]
+    fn on_pending_input_reflects_queued_input_flag() {
+        let bridge = Bridge {
+            sink: Arc::new(|_| {}),
+            pending: Mutex::new(None),
+            session_id: Mutex::new(None),
+            aborting: AtomicBool::new(false),
+            abandoned: Mutex::new(AbandonedNotice::default()),
+            root_run: AtomicU64::new(0),
+            moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
+        };
+        let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
+        run.struct_size = size_of::<raw::metask_agentcore_run_context_v1>() as u32;
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            0
+        );
+        bridge.queued_input.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            1
+        );
+        bridge.queued_input.store(false, Ordering::Release);
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            0
+        );
     }
 
     #[test]
