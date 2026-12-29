@@ -207,6 +207,44 @@ fn a_session_picked_at_start_still_shows_the_warning() {
 }
 
 #[test]
+fn escaping_startup_picker_does_not_repeat_the_warning_on_later_resume() {
+    for prefix in ["", "sharing\n"] {
+        let script = format!(
+            "{prefix}sessions {{\"project_dir\":\"/p\",\"sessions\":[{{\"session_id\":\"{SESSION}\",\"title\":\"fix the build\",\"auto_title\":\"fix the build\",\"model\":\"m1\",\"last_modified_ns\":1,\"message_count\":2}}]}}\nsaved-session {SESSION} question from before\n{SCRIPT}"
+        );
+        let mut s = full_screen(Some(&config(&[DENY])), &script, &["--resume"]);
+        s.wait_for("the picker", |s| {
+            s.lines().iter().any(|l| l.contains("fix the build"))
+        });
+        s.send(b"\x1b");
+        s.wait_for("started new session", |s| {
+            s.lines()
+                .iter()
+                .any(|l| l.contains("Started a new session."))
+        });
+        let text = warning(&s.dir.path().join("state"), 1);
+        s.wait_to_show("the warning once after esc", 1, |s| ending_with(s, &text));
+        s.send(b"/resume");
+        s.wait_for("resume draft", |s| s.draft_lines().concat() == "/resume");
+        s.send(b"\r");
+        s.wait_for("the picker again", |s| {
+            s.lines().iter().any(|l| l.contains("fix the build"))
+        });
+        s.send(b"\r");
+        s.wait_for("resumed session", |s| {
+            s.lines().iter().any(|l| l.contains("Resumed session"))
+        });
+        s.settle(std::time::Duration::from_millis(150));
+        assert_eq!(
+            ending_with(&s, &text),
+            0,
+            "legacy rules warning repeated on later /resume\n{}",
+            s.dump()
+        );
+    }
+}
+
+#[test]
 fn a_shared_session_picked_at_start_still_shows_the_warning_once() {
     for (saved, opened) in [
         ("saved-session", "Resumed session"),

@@ -225,6 +225,7 @@ pub struct Generating {
 pub enum Work {
     Turn,
     Compaction,
+    Shell,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -403,6 +404,7 @@ pub enum Effect {
     RunFinished,
     InterviewFinished,
     CompactFinished,
+    ShellFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -837,6 +839,10 @@ impl UiState {
         matches!(&self.phase, Phase::Generating(g) if g.work == Work::Compaction)
     }
 
+    pub fn is_running_shell(&self) -> bool {
+        matches!(&self.phase, Phase::Generating(g) if g.work == Work::Shell)
+    }
+
     pub fn awaiting_post_switch_effort(&self) -> bool {
         !self.is_generating() && self.pending_effort.is_some()
     }
@@ -937,6 +943,20 @@ impl UiState {
         });
     }
 
+    pub fn start_shell(&mut self) {
+        self.phase = Phase::Generating(Generating {
+            work: Work::Shell,
+            started: self.clock,
+            verb: SHELL_VERB,
+            waiting: Some(SHELL_VERB),
+            thinking: None,
+            current_tool: None,
+            activity_reach: 0,
+            tools: Vec::new(),
+            stopping: None,
+        });
+    }
+
     fn activity_reach_now(&self) -> usize {
         self.transcript.display_lines(self.width) + usize::from(view::activity_rows(self))
     }
@@ -983,7 +1003,9 @@ impl UiState {
     }
 
     pub fn is_steerable(&self, text: &str) -> bool {
-        !self.is_compacting() && steerable(text, |name| registered(self, name))
+        !self.is_compacting()
+            && !self.is_running_shell()
+            && steerable(text, |name| registered(self, name))
     }
 
     fn collapse_thinking(&mut self) {
@@ -1762,20 +1784,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
-        Event::ShellDone(result) => {
-            let mut fx = vec![Effect::Redraw];
-            fx.extend(attach::content_changed(state));
-            match result {
-                Ok(json) => state.push_result(&shell_output_text(&json)),
-                Err(err) => {
-                    state
-                        .transcript
-                        .push(CellKind::Error, &format!("! error: {err}"));
-                }
-            }
-            state.transcript.scroll_to_bottom();
-            fx
-        }
+        Event::ShellDone(result) => shell_ended(state, result),
         Event::TaskList(json) => {
             if let Ok(entries) = parse_task_list(&json) {
                 set_tasks(state, entries);
@@ -1888,6 +1897,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             fx
         }
         KernelMsg::Compacted(outcome) => compaction_ended(state, outcome),
+        KernelMsg::ShellDone(result) => shell_ended(state, result),
         KernelMsg::OffersRefreshed { ask, listed } => {
             if !state.offers_awaited.take_answer(ask) {
                 return Vec::new();
@@ -2542,6 +2552,35 @@ fn compaction_ended(
     fx
 }
 
+fn shell_ended(state: &mut UiState, result: Result<String, String>) -> Vec<Effect> {
+    let mut fx = vec![Effect::ShellFinished, Effect::RedrawNow];
+    fx.extend(attach::content_changed(state));
+    if state.is_running_shell() {
+        state.phase = Phase::Input;
+    }
+    let interrupted = result.as_ref().is_ok_and(|json| shell_interrupted(json));
+    match result {
+        Ok(json) => state.push_result(&shell_output_text(&json)),
+        Err(err) => {
+            state
+                .transcript
+                .push(CellKind::Error, &format!("! error: {err}"));
+        }
+    }
+    state.transcript.scroll_to_bottom();
+    if state.is_generating() {
+        return fx;
+    }
+    fx.extend(deferred_until_idle(state));
+    if interrupted {
+        cancel_held_commands(state);
+    }
+    if let Some(applied) = apply_queued_effort(state) {
+        fx.extend(applied);
+    }
+    fx
+}
+
 fn finish_post_switch_turn(state: &mut UiState) -> Vec<Effect> {
     let deferred_goal = state.deferred_goal_after_run.take();
     if takes_queued(state) {
@@ -3171,6 +3210,7 @@ fn submit_input(
         let mut echo = String::new();
         crate::transcript::tool_card::append_printable(&mut echo, &text);
         state.echo_user(&echo);
+        state.start_shell();
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
     if let Some(fx) = skills::dispatch(state, &text) {
@@ -3218,6 +3258,7 @@ pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
 pub const COMPACTING_VERB: &str = "Compacting conversation";
+pub const SHELL_VERB: &str = "Running shell command";
 
 pub const LEAN_WAIT_VERB: &str = "Preparing the Lean component…";
 
@@ -3315,7 +3356,7 @@ pub fn shell_output_text(json: &str) -> String {
             .to_string()
     };
     let flag = |name: &str| inner.get(name) == Some(&serde_json::Value::Bool(true));
-    if flag("interrupted") {
+    if outer.get("interrupted") == Some(&serde_json::Value::Bool(true)) || flag("interrupted") {
         return SHELL_INTERRUPTED.to_string();
     }
     let backgrounded = flag("auto_backgrounded");
@@ -3347,6 +3388,21 @@ pub fn shell_output_text(json: &str) -> String {
 }
 
 const SHELL_INTERRUPTED: &str = "Interrupted";
+
+fn shell_interrupted(json: &str) -> bool {
+    let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    if outer.get("interrupted") == Some(&serde_json::Value::Bool(true)) {
+        return true;
+    }
+    let inner: serde_json::Value = match outer.get("result") {
+        Some(serde_json::Value::String(s)) => {
+            serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+        }
+        Some(v) => v.clone(),
+        None => outer,
+    };
+    inner.get("interrupted") == Some(&serde_json::Value::Bool(true))
+}
 
 pub fn steerable(text: &str, registered: impl FnOnce(&str) -> bool) -> bool {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));

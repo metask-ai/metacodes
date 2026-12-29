@@ -1772,3 +1772,37 @@ fn a_session_left_unbound_has_no_offer_in_use() {
         Err("MissingCredential".into()),
     );
 }
+
+#[test]
+fn logout_when_nothing_was_stored_does_not_rebind_session() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::app::reports::Purpose;
+    use metacodes_tui::kernel::Reply;
+
+    let mut d = driver("");
+    let metask_none = r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#;
+    let fx = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(metask_none.into())),
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))),
+        "unexpected rebind on no-op metask logout: {fx:?}"
+    );
+    assert_eq!(last(&d).1, "No Metask sign-in was stored.");
+
+    let provider_none = r#"{"provider":"deepseek","label":"DeepSeek","known":true,"removed":{"sign_in":false,"key":false},"accepts":{"sign_in":false,"key":true}}"#;
+    let fx = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(provider_none.into())),
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(Ask::Rebind { .. }))),
+        "unexpected rebind on no-op provider logout: {fx:?}"
+    );
+}

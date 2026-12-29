@@ -191,6 +191,46 @@ fn ctrl_g_edits_the_draft_in_the_editor_with_a_private_buffer_file() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
+#[test]
+fn dirty_external_editor_exit_still_restores_terminal_on_tui_exit() {
+    let mut s = launch(Setup {
+        editor: Some("stty raw -echo\nprintf '\\033[?1049h\\033[?1000h'\nexit 1"),
+        ..Setup::default()
+    });
+    ready(&mut s);
+    s.send(CTRL_G);
+    s.wait_for("screen taken back after dirty editor", |s| {
+        s.count(ALT_ON) >= 3 && s.lines().iter().any(|l| l.contains("metacodes v"))
+    });
+    type_draft(&mut s, "/exit");
+    s.send(ENTER);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
+    assert!(!s.screen().alternate_screen(), "{}", s.dump());
+    let after_mouse_1000 = tail_after(&s.raw, b"\x1b[?1000h");
+    assert!(
+        find(&after_mouse_1000, b"\x1b[?1000l").is_some(),
+        "mouse mode 1000 was not disabled on exit"
+    );
+    let lflag = s.termios_lflag().unwrap();
+    assert_ne!(
+        lflag & libc::ICANON,
+        0,
+        "cooked mode not restored after dirty editor"
+    );
+    assert_ne!(
+        lflag & libc::ECHO,
+        0,
+        "echo not restored after dirty editor"
+    );
+}
+
 #[test]
 fn ctrl_g_without_an_editor_leaves_the_draft_alone() {
     let mut s = launch(Setup::default());
@@ -563,6 +603,111 @@ fn esc_cr_inside_a_bracketed_paste_stays_a_line_break_in_pty() {
         ["first", "second"],
         "the paste is not sent"
     );
+    quit(&mut s);
+}
+
+#[cfg(unix)]
+#[test]
+fn unterminated_bracketed_paste_flushes_after_idle_and_allows_typing_enter_and_ctrl_c() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~unterminated paste body");
+    let flushed = s.try_wait_for(Duration::from_secs(6), |s| {
+        s.draft_lines().concat().contains("unterminated paste body")
+    });
+    assert!(
+        flushed,
+        "unterminated bracketed paste was not flushed after idle\n{}",
+        s.dump()
+    );
+    s.send(b" more");
+    s.wait_for("typed after flushed paste", |s| {
+        s.draft_lines().concat() == "unterminated paste body more"
+    });
+    s.send(ENTER);
+    s.wait_for("submitted after flushed paste", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("unterminated paste body more"))
+    });
+    s.wait_for("reply after submitted paste", |s| {
+        s.lines().iter().any(|l| l.contains("hello"))
+    });
+    s.send(CTRL_C);
+    let armed = s.try_wait_for(Duration::from_secs(2), |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    assert!(armed, "Ctrl+C was not received after paste\n{}", s.dump());
+    s.send(CTRL_C);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_breaks_out_of_unterminated_bracketed_paste_immediately_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~stuck paste");
+    s.settle(Duration::from_millis(50));
+    s.send(CTRL_C);
+    let armed = s.try_wait_for(Duration::from_secs(2), |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    assert!(
+        armed,
+        "Ctrl+C did not break out of unterminated bracketed paste\n{}",
+        s.dump()
+    );
+    s.send(CTRL_C);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn late_paste_tail_with_newline_and_end_marker_after_timeout_does_not_submit_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~first half");
+    let flushed = s.try_wait_for(Duration::from_secs(6), |s| {
+        s.draft_lines().concat().contains("first half")
+    });
+    assert!(
+        flushed,
+        "first half did not flush after idle timeout\n{}",
+        s.dump()
+    );
+    s.send(b"\rsecond line\nthird line\r\x1b[201~");
+    s.wait_for("late paste tail inserted into draft", |s| {
+        s.draft_lines().concat().contains("third line")
+    });
+    s.settle(Duration::from_millis(400));
+    let screen = s.lines().join("\n");
+    assert!(
+        !screen.contains("hello"),
+        "late paste tail triggered a message submission\n{}",
+        s.dump()
+    );
+    assert!(
+        !screen.contains("201~"),
+        "late closing marker leaked into screen\n{}",
+        s.dump()
+    );
+    let draft = s.draft_lines().join("\n");
+    assert!(draft.contains("first half"), "{draft}");
+    assert!(draft.contains("second line"), "{draft}");
+    assert!(draft.contains("third line"), "{draft}");
     quit(&mut s);
 }
 

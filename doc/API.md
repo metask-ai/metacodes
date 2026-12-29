@@ -628,8 +628,10 @@ too (#485, #527); a Metask session it replaced is then revoked at Metask
 both Metask sign-ins (`auth.json` and the session `oauth/metask.json`) and a
 Metask key
 stored with `login --provider metask`, forgets a stored default that resolves
-to Metask, drops every Metask credential the process holds (nothing is sent
-with one again), and moves a session on Metask to what `.env` chooses at
+to Metask, drops stored Metask credentials the process holds (leaving routes
+configured via `--api-key`, shell environment variables, or `.env`, and sessions
+where nothing was stored, untouched), and moves a session on a stored Metask
+sign-in to what `.env` chooses at
 level 6 of the startup order, its `METACODES_PRESET` before its provider
 (`Switched to <provider> (from .env)`, or `Switched to the preset <name>
 (from .env): <provider>` for a preset), or leaves it unbound, naming the key
@@ -1448,6 +1450,10 @@ removable by running uninstall again), and 2 means a usage error.
   `Compacting conversation…` with the seconds it has taken, the prompt keeps
   taking input, and a message typed meanwhile is sent once compaction ends.
   Esc stops it and prints `Compaction cancelled; history was not changed.`
+  Shell commands started with `!` run the same way on a worker thread while
+  the line above the prompt reads `Running shell command…`: `Esc` or `Ctrl+C`
+  interrupts the running command immediately and prints `Interrupted`,
+  cancelling held commands while keeping waiting plain messages.
   The second class keeps one choice of each kind until the reply ends: a
   later `/model` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the

@@ -1372,7 +1372,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 } else {
                     out.push(state)
                 };
-                if provider == "metask" {
+                if provider == "metask" && removed_any {
                     fx.push(Effect::Kernel(super::calls::Ask::Rebind {
                         purpose: Purpose::MetaskSignedOut,
                         provider: provider.clone(),
@@ -1381,12 +1381,14 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     }));
                 }
                 if provider != "metask" && v["known"].as_bool() != Some(false) {
-                    fx.push(Effect::Kernel(super::calls::Ask::Rebind {
-                        purpose: Purpose::LoggedOut(provider.clone()),
-                        provider: provider.clone(),
-                        model: None,
-                        effort: None,
-                    }));
+                    if removed_any {
+                        fx.push(Effect::Kernel(super::calls::Ask::Rebind {
+                            purpose: Purpose::LoggedOut(provider.clone()),
+                            provider: provider.clone(),
+                            model: None,
+                            effort: None,
+                        }));
+                    }
                     fx.push(ask(
                         Purpose::LogoutVariables(provider),
                         Slot::Providers,

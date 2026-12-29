@@ -715,6 +715,7 @@ struct Bridge {
     root_run: AtomicU64,
     moved_run: AtomicU64,
     unsaved_save: AtomicBool,
+    queued_input: AtomicBool,
 }
 
 impl Bridge {
@@ -876,6 +877,17 @@ unsafe extern "C" fn release_response(
     });
 }
 
+unsafe extern "C" fn on_pending_input(
+    ctx: *mut c_void,
+    _: *const raw::metask_agentcore_run_context_v1,
+) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let bridge = unsafe { &*(ctx as *const Bridge) };
+    u32::from(bridge.queued_input.load(Ordering::Acquire))
+}
+
 fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {
     sys::bytes_view(text.as_bytes())
 }
@@ -951,8 +963,14 @@ struct Worker {
 }
 
 const COMPACT_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+const SHELL_ABORT_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
 
 struct Compaction {
+    id: u64,
+    handle: JoinHandle<bool>,
+}
+
+struct ShellRun {
     id: u64,
     handle: JoinHandle<bool>,
 }
@@ -1004,6 +1022,7 @@ pub struct RealKernel {
     rebound_skills: Option<Result<String, String>>,
     interview: Option<JoinHandle<()>>,
     compaction: Option<Compaction>,
+    shell: Option<ShellRun>,
     once: Option<OnceRoute>,
     notices: Vec<String>,
     failure_route: Option<crate::app::next_step::Route>,
@@ -1059,6 +1078,7 @@ impl RealKernel {
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
             unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
         });
         let mut kernel = RealKernel {
             api,
@@ -1080,6 +1100,7 @@ impl RealKernel {
             rebound_skills: None,
             interview: None,
             compaction: None,
+            shell: None,
             once: None,
             notices: Vec::new(),
             failure_route: None,
@@ -1679,6 +1700,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         let mut reopen = self.reopen;
         let result = reopen.run(self);
         self.reopen = reopen;
@@ -1938,6 +1960,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         let call = self
             .api
             .teamwork()
@@ -2055,6 +2078,7 @@ impl RealKernel {
         self.join_session_job();
         self.join_worker();
         self.finish_compaction();
+        self.finish_shell();
         self.session_changes();
         let mcp_describe = self
             .follow_mcp()
@@ -2446,6 +2470,14 @@ impl Kernel for RealKernel {
         self.finish_compaction();
     }
 
+    fn shell_finished(&mut self) {
+        self.finish_shell();
+    }
+
+    fn set_pending_input(&mut self, pending: bool) {
+        self.bridge.queued_input.store(pending, Ordering::Release);
+    }
+
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         self.failure_route.clone()
     }
@@ -2639,13 +2671,16 @@ impl Kernel for RealKernel {
     }
 
     fn adopt_metask_sign_out(&mut self) -> super::MetaskSignOut {
+        use crate::route::credentials::Origin;
         use crate::route::start::METASK;
-        let on_metask = self
-            .config
-            .route
-            .as_ref()
-            .is_some_and(|r| r.provider == METASK);
-        if !on_metask {
+        let on_stored_metask = self.config.route.as_ref().is_some_and(|r| {
+            r.provider == METASK
+                && !matches!(
+                    r.origin,
+                    Origin::Flag | Origin::Environment | Origin::LocalConfig
+                )
+        });
+        if !on_stored_metask {
             return super::MetaskSignOut::Kept;
         }
         if self.is_running() {
@@ -2696,6 +2731,8 @@ impl Kernel for RealKernel {
     fn abort(&mut self) {
         if self.compaction_active() {
             self.abort_compaction();
+        } else if self.shell_active() {
+            self.abort_shell();
         } else {
             let _ = self.abort_run();
         }
@@ -2716,6 +2753,7 @@ impl Kernel for RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         self.save_goal_before_leaving();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh, Self::prepare_session)
@@ -3191,6 +3229,7 @@ impl Kernel for RealKernel {
             return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
         }
         self.join_session_job();
+        self.finish_shell();
         let call = self
             .api
             .session()
@@ -3211,6 +3250,72 @@ impl Kernel for RealKernel {
         self.persisted = true;
         self.persist_current_goal();
         Ok(buffer_text(&out))
+    }
+
+    fn start_shell(&mut self, command: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_session_job();
+        self.join_worker();
+        self.join_interview();
+        self.finish_compaction();
+        self.finish_shell();
+        let call = self
+            .api
+            .session()
+            .run_shell()
+            .ok_or_else(|| "run_shell slot missing".to_string())?;
+        self.session_changes();
+        let shell_id = self.next_run;
+        self.next_run += 1;
+        let request = if self.api.session().abort_shell().is_some() {
+            serde_json::json!({ "command": command, "operation_id": shell_id }).to_string()
+        } else {
+            serde_json::json!({ "command": command }).to_string()
+        };
+        self.running.store(true, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-shell-{shell_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        session.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let outcome = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                let succeeded = outcome.is_ok();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::ShellDone(outcome));
+                succeeded
+            });
+        match spawned {
+            Ok(handle) => {
+                self.shell = Some(ShellRun {
+                    id: shell_id,
+                    handle,
+                });
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
     }
 
     fn resume_id(&self) -> Option<String> {
@@ -3301,6 +3406,7 @@ impl Drop for RealKernel {
         }
         self.release_login();
         self.stop_compaction();
+        self.stop_shell();
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
@@ -3650,6 +3756,7 @@ impl RealKernel {
                 self.join_session_job();
                 self.join_interview();
                 self.stop_compaction();
+                self.stop_shell();
                 self.save_goal_before_leaving();
                 let created = self.create_session(Some(id), None);
                 let (fresh, journal) = match created {
@@ -4217,6 +4324,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         let call = self
             .api
             .session_control()
@@ -4329,6 +4437,47 @@ impl RealKernel {
             self.abort_compaction();
         }
         self.finish_compaction();
+    }
+
+    fn shell_active(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_some_and(|job| !job.handle.is_finished())
+    }
+
+    fn abort_shell(&mut self) {
+        let Some(job) = self.shell.as_ref() else {
+            return;
+        };
+        let Some(abort) = self.api.session().abort_shell() else {
+            return;
+        };
+        loop {
+            let mut diagnostic = self.api.owned_buffer();
+            let status = unsafe { abort(self.session, job.id, diagnostic.as_mut_ptr()) };
+            let not_yet_running = status == raw::METASK_AGENTCORE_STATUS_INVALID_STATE;
+            if !not_yet_running || job.handle.is_finished() {
+                return;
+            }
+            std::thread::sleep(SHELL_ABORT_RETRY);
+        }
+    }
+
+    fn finish_shell(&mut self) {
+        let Some(job) = self.shell.take() else {
+            return;
+        };
+        if job.handle.join().unwrap_or(false) {
+            self.persisted = true;
+            self.persist_current_goal();
+        }
+    }
+
+    fn stop_shell(&mut self) {
+        if self.shell_active() {
+            self.abort_shell();
+        }
+        self.finish_shell();
     }
 
     fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {
@@ -4585,6 +4734,7 @@ impl Opener {
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
         callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        callbacks.on_pending_input = Some(on_pending_input);
         let initial_goal = match saved {
             Some(id) if cfg.persist_transcript && journal.run_control() => {
                 self.load_goal_document(id)
@@ -5009,6 +5159,7 @@ mod tests {
             root_run: AtomicU64::new(0),
             moved_run: AtomicU64::new(0),
             unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
         };
         let deliver = |run_id: u64, json: &str| {
             let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
@@ -5030,6 +5181,37 @@ mod tests {
         bridge.moved_run.store(0, Ordering::SeqCst);
         bridge.end_root_run(3);
         assert_eq!(deliver(3, notice), 0, "after the Run ended");
+    }
+
+    #[test]
+    fn on_pending_input_reflects_queued_input_flag() {
+        let bridge = Bridge {
+            sink: Arc::new(|_| {}),
+            pending: Mutex::new(None),
+            session_id: Mutex::new(None),
+            aborting: AtomicBool::new(false),
+            abandoned: Mutex::new(AbandonedNotice::default()),
+            root_run: AtomicU64::new(0),
+            moved_run: AtomicU64::new(0),
+            unsaved_save: AtomicBool::new(false),
+            queued_input: AtomicBool::new(false),
+        };
+        let mut run: raw::metask_agentcore_run_context_v1 = unsafe { std::mem::zeroed() };
+        run.struct_size = size_of::<raw::metask_agentcore_run_context_v1>() as u32;
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            0
+        );
+        bridge.queued_input.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            1
+        );
+        bridge.queued_input.store(false, Ordering::Release);
+        assert_eq!(
+            unsafe { on_pending_input(&bridge as *const Bridge as *mut c_void, &run) },
+            0
+        );
     }
 
     #[test]

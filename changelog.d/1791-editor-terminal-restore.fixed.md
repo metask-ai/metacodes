@@ -1,0 +1,1 @@
+- Exiting the interactive terminal after an external `Ctrl+G` editor exits abnormally without restoring terminal state now restores the original startup termios settings and clears legacy mouse mode (`1000`).

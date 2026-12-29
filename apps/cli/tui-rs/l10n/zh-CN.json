@@ -550,5 +550,6 @@
   "wait.compacting": "正在压缩上下文",
   "wait.lean": "正在准备 Lean 组件…",
   "wait.mcp": "正在连接 MCP 服务",
+  "wait.shell": "正在运行 shell 命令",
   "wait.tinykg": "正在启动 TinyKG"
 }

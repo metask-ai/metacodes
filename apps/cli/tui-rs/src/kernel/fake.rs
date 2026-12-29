@@ -442,6 +442,12 @@ pub struct FakeKernel {
     pub compact_aborts: usize,
     pub ignored_aborts: usize,
     pub compact_finishes: usize,
+    pub shell_held: bool,
+    shell_running: bool,
+    shell_outcome: Option<Result<String, String>>,
+    pub shell_aborts: usize,
+    pub shell_finishes: usize,
+    pub pending_input: bool,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
@@ -564,6 +570,12 @@ impl FakeKernel {
             compact_aborts: 0,
             ignored_aborts: 0,
             compact_finishes: 0,
+            shell_held: false,
+            shell_running: false,
+            shell_outcome: None,
+            shell_aborts: 0,
+            shell_finishes: 0,
+            pending_input: false,
             goal: None,
             refuse_goal: None,
             state_root: None,
@@ -602,6 +614,15 @@ impl FakeKernel {
         }
         if let Some(outcome) = self.compact_outcome() {
             self.send(KernelMsg::Compacted(outcome));
+        }
+    }
+
+    pub fn release_shell(&mut self) {
+        if !std::mem::take(&mut self.shell_running) {
+            return;
+        }
+        if let Some(outcome) = self.shell_outcome.take() {
+            self.send(KernelMsg::ShellDone(outcome));
         }
     }
 
@@ -1090,6 +1111,19 @@ impl Kernel for FakeKernel {
             })));
             return;
         }
+        if std::mem::take(&mut self.shell_running) {
+            self.shell_aborts += 1;
+            self.shell_outcome = None;
+            let inner = serde_json::json!({"interrupted": true}).to_string();
+            let json = serde_json::json!({
+                "result": inner,
+                "message_position": 1,
+                "interrupted": true
+            })
+            .to_string();
+            self.send(KernelMsg::ShellDone(Ok(json)));
+            return;
+        }
         if self.blocked == Blocked::Stuck {
             self.ignored_aborts += 1;
             return;
@@ -1127,8 +1161,16 @@ impl Kernel for FakeKernel {
         self.compact_finishes += 1;
     }
 
+    fn shell_finished(&mut self) {
+        self.shell_finishes += 1;
+    }
+
+    fn set_pending_input(&mut self, pending: bool) {
+        self.pending_input = pending;
+    }
+
     fn new_session(&mut self) -> Result<(), String> {
-        if self.compacting {
+        if self.compacting || self.shell_running {
             return Err("Busy".to_string());
         }
         if let Some(why) = &self.refuse_new_session {
@@ -1167,7 +1209,7 @@ impl Kernel for FakeKernel {
         use super::Call;
         use super::Reply;
         self.calls.push(call.clone());
-        if (self.run_active || self.compacting) && !call.overlaps_run() {
+        if (self.run_active || self.compacting || self.shell_running) && !call.overlaps_run() {
             return Err("Busy".into());
         }
         match call {
@@ -1681,7 +1723,7 @@ impl Kernel for FakeKernel {
     }
 
     fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
-        if self.run_active || self.compacting {
+        if self.run_active || self.compacting || self.shell_running {
             return Err("Busy".to_string());
         }
         self.rule_updates.push(rules.clone());
@@ -1710,6 +1752,20 @@ impl Kernel for FakeKernel {
         };
         let inner = serde_json::json!({"stdout": stdout, "stderr": "", "exit_code": 0}).to_string();
         Ok(serde_json::json!({"result": inner, "message_position": 1}).to_string())
+    }
+
+    fn start_shell(&mut self, command: &str) -> Result<(), String> {
+        if self.run_active || self.compacting || self.shell_running {
+            return Err("Busy".to_string());
+        }
+        let outcome = self.run_shell(command);
+        if self.shell_held {
+            self.shell_running = true;
+            self.shell_outcome = Some(outcome);
+        } else {
+            self.send(KernelMsg::ShellDone(outcome));
+        }
+        Ok(())
     }
 
     fn debug_advance(&mut self) -> bool {

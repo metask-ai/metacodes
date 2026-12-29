@@ -2174,3 +2174,45 @@ fn a_resumed_session_stuck_on_an_oversized_unanswered_message_is_freed_by_rewind
     );
     assert!(saved_transcripts_with_mark(state.path()).is_empty());
 }
+
+#[test]
+#[cfg(unix)]
+fn enter_while_waiting_for_background_job_ends_wait_and_sends_message() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![
+        Step::Tool(
+            "Bash".into(),
+            json!({"command": "sleep 30", "run_in_background": true}),
+        ),
+        Step::Text("started bg".into()),
+        Step::Text("got follow up".into()),
+    ]);
+    let mut spec = kernel_spawn(&provider, state.path(), None);
+    for arg in &mut spec.args {
+        if arg == "default" {
+            *arg = "bypass".to_string();
+        }
+    }
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "start bg");
+    s.wait_for("waiting for background job", |s| {
+        screen_has(s, "waiting for background job")
+    });
+    type_line(&mut s, "next prompt");
+    let replied = s.try_wait_for(std::time::Duration::from_secs(5), |s| {
+        screen_has(s, "⏺ got follow up")
+    });
+    assert!(
+        replied,
+        "pressing Enter while waiting for background job did not end the wait\n{}",
+        s.dump()
+    );
+    s.wait_for("waiting for background job again", |s| {
+        s.status().contains("generating") && screen_has(s, "waiting for background job")
+    });
+    s.send(CTRL_C);
+    s.wait_for("idle after interrupt", |s| s.status().contains("input"));
+    quit(&mut s);
+}
