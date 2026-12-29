@@ -2125,8 +2125,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             }
         }
         CoreEvent::Notification(n) => {
-            let shown =
-                crate::l10n::hook_notification(&n.message).unwrap_or_else(|| n.message.clone());
+            let shown = crate::l10n::notification(&n.message).unwrap_or_else(|| n.message.clone());
             state
                 .transcript
                 .push(CellKind::Warning, &lines::inert(&shown));
@@ -2135,9 +2134,11 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             if unsent.message.is_empty() {
                 return Vec::new();
             }
+            let shown = crate::l10n::unsent_overrides_notice(&unsent.message)
+                .unwrap_or_else(|| unsent.message.clone());
             state
                 .transcript
-                .push(CellKind::Warning, &lines::inert(&unsent.message));
+                .push(CellKind::Warning, &lines::inert(&shown));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
@@ -2274,12 +2275,11 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         Some(stop) => stop,
         None => {
             return match end.outcome {
-                RunOutcome::Failed => Some((
-                    CellKind::Error,
-                    crate::l10n::stop_error(
-                        &end.error.clone().unwrap_or_else(|| "RunFailed".to_string()),
-                    ),
-                )),
+                RunOutcome::Failed => {
+                    let raw = end.error.clone().unwrap_or_else(|| "RunFailed".to_string());
+                    let shown = crate::l10n::run_error(&raw).unwrap_or(raw);
+                    Some((CellKind::Error, crate::l10n::stop_error(&shown)))
+                }
                 RunOutcome::Aborted => Some((
                     CellKind::Notice,
                     crate::l10n::stop_interrupted().to_string(),
