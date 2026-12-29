@@ -291,22 +291,20 @@ impl PermissionDialog {
     pub fn label(&self, choice: PermissionChoice) -> String {
         let tool = &permission_tool_label(&self.request.tool);
         match choice {
-            PermissionChoice::AllowOnce => "Yes, once".to_string(),
+            PermissionChoice::AllowOnce => crate::l10n::permission_allow_once().to_string(),
             PermissionChoice::AllowSession | PermissionChoice::AllowTool => {
                 crate::l10n::permission_allow_in_project(tool)
             }
-            PermissionChoice::DenyOnce => "No".to_string(),
+            PermissionChoice::DenyOnce => crate::l10n::permission_deny_once().to_string(),
             PermissionChoice::DenySession | PermissionChoice::DenyTool => {
-                format!("No, and deny {tool} for the rest of this session")
+                crate::l10n::permission_deny_in_session(tool)
             }
         }
     }
 
     pub fn reason_text(&self) -> Option<&'static str> {
         match self.request.reason.as_deref() {
-            Some("credential_to_file") => Some(
-                "Writes a stored password to a file or exports a keychain, so it asks in every mode.",
-            ),
+            Some("credential_to_file") => Some(crate::l10n::permission_writes_password()),
             _ => None,
         }
     }

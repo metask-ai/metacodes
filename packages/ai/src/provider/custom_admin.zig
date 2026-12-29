@@ -451,3 +451,27 @@ test "the ids and aliases metacodes ships are not a custom provider's" {
     try testing.expect(builtinNamed("google") != null);
     try testing.expect(builtinNamed("my-relay") == null);
 }
+
+test "storedOrigins ignores a document nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"channels\":[{\"id\":\"openai\",\"base_url\":\"https://relay.example.com/v1\"}],\"x\":", 300, "}");
+    try testing.expectEqual(@as(usize, 0), storedOrigins(arena, deep).len);
+}
+
+test "Check rejects colliding custom provider aliases" {
+    const colliding =
+        \\{"custom_providers": {
+        \\  "alpha": {"aliases": ["shared"],
+        \\            "channels": [{"id":"c","base_url":"https://a.example.com/v1","protocol":"openai_chat"}],
+        \\            "models": [{"request_model_id":"m-a"}]},
+        \\  "beta": {"aliases": ["shared"],
+        \\           "channels": [{"id":"c","base_url":"https://b.example.com/v1","protocol":"openai_chat"}],
+        \\           "models": [{"request_model_id":"m-b"}]}}}
+    ;
+    var check = Check.init(testing.allocator, "{}", .must_load);
+    const v = check.validator();
+    try testing.expectError(error.InvalidDocument, v.validateFn(v.ctx, colliding));
+    try testing.expectEqualStrings("custom_providers", check.failed.?.stage);
+}

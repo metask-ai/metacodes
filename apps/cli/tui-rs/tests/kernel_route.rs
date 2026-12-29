@@ -1114,10 +1114,6 @@ fn a_rebind_without_a_credential_keeps_the_previous_route() {
 }
 
 #[test]
-#[cfg_attr(
-    windows,
-    ignore = "#1781: a write target spelled with \\\\?\\ does not match an added directory"
-)]
 fn directories_added_at_start_are_editable_without_asking_in_a_new_session_too() {
     locked(|| {
         let mut boot = Boot::new().env("METASK_API_KEY", "sk-shell-metask-2222");

@@ -525,3 +525,15 @@ test "commit: a link a repository planted at the temporary path is replaced, not
     defer testing.allocator.free(local);
     try testing.expectEqual(pfs.PathStat.Kind.regular, (try pfs.statNoFollow(local)).kind);
 }
+
+test "load ignores a settings file nested 300 levels deep" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const deep = try json_depth.nested(testing.allocator, "{\"disabledSkills\":[\"x\"],\"x\":", 300, "}");
+    defer testing.allocator.free(deep);
+    try fx.write("proj/.claude/settings.local.json", deep);
+    var overrides = Overrides.init(testing.allocator);
+    defer overrides.deinit();
+    try overrides.load(fx.home, fx.project);
+    try testing.expectEqual(State.on, overrides.stateOf("x"));
+}

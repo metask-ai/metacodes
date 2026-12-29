@@ -11,12 +11,11 @@ use crate::app::dialog::MAX_FOLDED_ARG_LINES;
 use crate::app::dialog::PermissionDialog;
 use crate::app::dialog::answer_rows;
 use crate::app::dialog::content_width;
+use crate::l10n;
 use crate::text::rows::cells;
 use crate::text::rows::wrap_rows;
 use crate::text::truncate_to_width;
 
-pub const OTHER_LABEL: &str = "Type something";
-pub const CHAT_LABEL: &str = "Chat about this";
 const MAX_DESC_PREVIEW: usize = 72;
 const PREVIEW_MAXLINES: usize = 6;
 const NARROWEST_OPTIONS: usize = 34;
@@ -36,18 +35,14 @@ pub fn lines_and_cursor(state: &UiState, width: u16) -> (Vec<Line<'static>>, Opt
     }
 }
 
-fn line_word(n: usize) -> &'static str {
-    if n == 1 { "line" } else { "lines" }
-}
-
 pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
     let width = content_width(cols);
     let page = d.page(cols, rows);
     if page.too_small {
         let hint = if d.expanded {
-            "Resize to read arguments"
+            l10n::permission_too_small()
         } else {
-            "Resize or tab to read"
+            l10n::permission_too_small_tab()
         };
         return vec![Line::raw(hint)];
     }
@@ -78,23 +73,22 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
     if hidden > 0 || d.expanded {
         let hint = if page.arguments_only {
             if cols >= 19 {
-                "←/→ page · tab back".to_string()
+                l10n::permission_page_only().to_string()
             } else {
-                "←/→ Tab".to_string()
+                l10n::permission_page_only_narrow().to_string()
             }
         } else if d.expanded && hidden > 0 {
-            format!(
-                "{}–{}/{} · ←/→ page · tab to show less",
-                page.first + usize::from(!shown.is_empty()),
-                page.first + shown.len(),
-                total
+            l10n::permission_page(
+                &(page.first + usize::from(!shown.is_empty())),
+                &(page.first + shown.len()),
+                &total,
             )
         } else if !d.expanded && shown.len() < total.min(MAX_FOLDED_ARG_LINES) {
-            format!("… {hidden} more {} · tab to read", line_word(hidden))
+            l10n::permission_more_lines(hidden as u64)
         } else if !d.expanded {
-            crate::l10n::permission_show_all(total as u64)
+            l10n::permission_show_all(total as u64)
         } else {
-            "tab to show less".to_string()
+            l10n::permission_show_less().to_string()
         };
         content.push(vec![Span::styled(hint, theme::dim())]);
     }
@@ -119,7 +113,7 @@ pub fn permission_lines(d: &PermissionDialog, cols: u16, rows: u16) -> Vec<Line<
             }
         }
     }
-    draw_box(crate::l10n::permission_title(), content)
+    draw_box(l10n::permission_title(), content)
 }
 
 fn span_width(spans: &[Span<'_>]) -> usize {
@@ -208,7 +202,11 @@ pub fn nav_bar(d: &AskDialog, width: usize, unicode: bool) -> Line<'static> {
         }
     }
     spans.push(Span::styled(
-        if unicode { "✔ Submit" } else { "v Submit" }.to_string(),
+        format!(
+            "{} {}",
+            if unicode { "✔" } else { "v" },
+            l10n::question_submit_tab()
+        ),
         if on_submit { accent } else { dim },
     ));
     spans.push(Span::raw("  "));
@@ -222,15 +220,18 @@ pub fn nav_bar(d: &AskDialog, width: usize, unicode: bool) -> Line<'static> {
 fn submit_lines(d: &AskDialog, width: usize, unicode: bool) -> Vec<Line<'static>> {
     let dim = theme::dim();
     let accent = theme::accent();
-    let mut out = vec![nav_bar(d, width, unicode), Line::raw("Review your answers")];
+    let mut out = vec![
+        nav_bar(d, width, unicode),
+        Line::raw(l10n::question_review()),
+    ];
     if !d.all_answered() {
-        out.push(Line::styled(
-            "⚠ You have not answered all questions".to_string(),
-            theme::warn(),
-        ));
+        out.push(Line::styled(l10n::question_unanswered(), theme::warn()));
     }
-    out.push(Line::raw("Ready to submit your answers?"));
-    for (i, label) in ["Submit answers", "Cancel"].iter().enumerate() {
+    out.push(Line::raw(l10n::question_ready()));
+    for (i, label) in [l10n::question_submit(), l10n::question_cancel()]
+        .iter()
+        .enumerate()
+    {
         if i == d.submit_sel {
             let pointer = if unicode { "❯" } else { ">" };
             out.push(Line::styled(
@@ -242,10 +243,7 @@ fn submit_lines(d: &AskDialog, width: usize, unicode: bool) -> Vec<Line<'static>
         }
     }
     out.push(Line::styled("─".repeat(width), dim));
-    out.push(Line::styled(
-        "Enter to select · ↑/↓ to navigate · Esc to cancel".to_string(),
-        dim,
-    ));
+    out.push(Line::styled(l10n::question_keys(), dim));
     out
 }
 
@@ -289,7 +287,10 @@ fn preview_box(
         ]));
     }
     if all.len() > PREVIEW_MAXLINES {
-        let head = format!("├── ✂ ── {} lines hidden ", all.len() - PREVIEW_MAXLINES);
+        let head = format!(
+            "├── ✂ ── {} ",
+            l10n::question_preview_hidden(&(all.len() - PREVIEW_MAXLINES))
+        );
         let fill = (inner + 3).saturating_sub(head.width());
         out.push(Line::styled(format!("{head}{}┤", "─".repeat(fill)), dim));
     }
@@ -300,7 +301,7 @@ fn preview_box(
             cursor = Some((out.len(), 2));
             out.push(Line::from(vec![
                 Span::raw("  "),
-                Span::styled("Add notes on this design…".to_string(), dim),
+                Span::styled(l10n::question_note_empty(), dim),
             ]));
         } else {
             let rows = note_rows(Span::raw("  "), &note, inner + PREVIEW_EDGES);
@@ -312,12 +313,12 @@ fn preview_box(
     }
     if !note.is_empty() && !st.editing_note {
         out.extend(note_rows(
-            Span::styled("Notes: ", dim),
+            Span::styled(l10n::question_note(), dim),
             &note,
             inner + PREVIEW_EDGES,
         ));
     } else if !st.editing_note {
-        out.push(Line::styled("Notes: press n to add notes".to_string(), dim));
+        out.push(Line::styled(l10n::question_note_hint(), dim));
     }
     (out, cursor)
 }
@@ -562,11 +563,11 @@ fn option_blocks(
                 });
             }
             let mut text = if idx == real + 1 {
-                CHAT_LABEL
+                l10n::question_chat()
             } else if idx < real {
                 q.options[idx].label.as_str()
             } else if st.other.is_empty() {
-                OTHER_LABEL
+                l10n::question_own_answer()
             } else {
                 st.other.as_str()
             }
@@ -686,13 +687,13 @@ pub fn ask_lines_and_cursor(
         (preview, preview_cursor) = preview_box(d, &q.options[st.selected].preview, inner);
     }
     let hint = if has_preview && st.editing_note {
-        "ctrl+g to edit in $EDITOR · Esc to cancel"
+        l10n::question_keys_editor()
     } else if d.on_other() {
-        "Type your answer · Enter to submit · Esc to cancel"
+        l10n::question_keys_own_answer()
     } else if has_preview {
-        "Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel"
+        l10n::question_keys_notes()
     } else {
-        "Enter to select · ↑/↓ to navigate · Esc to cancel"
+        l10n::question_keys()
     };
     let mut foot = vec![Line::styled("─".repeat(width), dim)];
     foot.extend(

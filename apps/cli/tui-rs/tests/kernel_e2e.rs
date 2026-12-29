@@ -93,7 +93,13 @@ fn quit(s: &mut Session) {
         s.footer().contains("Press Ctrl-C again to exit")
     });
     s.send(CTRL_C);
-    assert_eq!(s.wait_exit(), 0);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
     assert!(
         !s.screen().alternate_screen(),
         "still on the alternate screen"
@@ -438,7 +444,6 @@ fn a_line_feed_between_two_letters_is_a_line_break_and_enter_sends_one_message()
 
 #[test]
 fn a_piped_line_ending_in_a_line_feed_is_sent_as_one_message() {
-    use std::io::Write;
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
     let work = tempfile::tempdir().expect("workspace");
@@ -466,12 +471,7 @@ fn a_piped_line_ending_in_a_line_feed_is_sent_as_one_message() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"hi\n")
-        .expect("write");
+    write_stdin(&mut child, b"hi\n");
     let out = child.wait_with_output().expect("run");
     let shown = format!(
         "{}{}",
@@ -782,7 +782,6 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
     if kernel_support::skip_below_abi_revision(36) {
         return;
     }
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let state = tempfile::tempdir().expect("state");
     let home = tempfile::tempdir().expect("home");
@@ -855,12 +854,7 @@ fn a_stored_password_never_reaches_the_output_transcript_hooks_file_changes_or_a
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"read the password\n")
-        .expect("write");
+    write_stdin(&mut child, b"read the password\n");
     let out = child.wait_with_output().expect("run");
     let shown = format!(
         "{}{}",
@@ -1074,6 +1068,9 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     assert!(provider.bodies().is_empty(), "{:?}", provider.bodies());
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    s.wait_for("exit hint cleared", |s| {
+        !s.footer().contains("Press Ctrl-C again to exit")
+    });
     quit(&mut s);
 
     let (mut s, _state) = slow_mcp_session(&provider);
@@ -1084,6 +1081,9 @@ fn slow_mcp_does_not_block_the_prompt_and_abort_cleanly() {
     );
     s.send(CTRL_C);
     s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+    s.wait_for("exit hint cleared", |s| {
+        !s.footer().contains("Press Ctrl-C again to exit")
+    });
     let sent = std::time::Instant::now();
     quit(&mut s);
     assert!(
@@ -1261,6 +1261,9 @@ fn a_held_run_lease_refuses_the_turn_with_the_holder_pid_and_the_tui_stays_up() 
         s.wait_for("typing still works", |s| s.draft_lines().concat() == "x");
         s.send(CTRL_C);
         s.wait_for("draft cleared", |s| s.draft_lines().concat().is_empty());
+        s.wait_for("exit hint cleared", |s| {
+            !s.footer().contains("Press Ctrl-C again to exit")
+        });
     });
     assert!(provider.bodies().is_empty());
     drop(lease);
@@ -1504,6 +1507,22 @@ fn has_session_id(text: &str) -> bool {
     })
 }
 
+fn write_stdin(child: &mut std::process::Child, stdin: &[u8]) {
+    use std::io::Write;
+    let mut input = child.stdin.take().expect("stdin");
+    match input.write_all(stdin) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("write: {err}"),
+    }
+    match input.flush() {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("flush: {err}"),
+    }
+    drop(input);
+}
+
 fn piped_run(
     provider: &MockProvider,
     state: &std::path::Path,
@@ -1512,7 +1531,6 @@ fn piped_run(
     extra: &[&str],
     stdin: &[u8],
 ) -> std::process::Output {
-    use std::io::Write;
     let mut args = vec![
         "--provider".to_string(),
         "anthropic".to_string(),
@@ -1538,12 +1556,7 @@ fn piped_run(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(stdin)
-        .expect("write");
+    write_stdin(&mut child, stdin);
     child.wait_with_output().expect("run")
 }
 

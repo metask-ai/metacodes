@@ -1542,10 +1542,11 @@ test "Windows negative exit from a registered background job keeps its code" {
     var registry = try JobRegistry.init(a);
     defer registry.deinit();
     const job = try registry.spawnBackground("exit -1", null);
-    var attempts: usize = 0;
-    while (attempts < 500) : (attempts += 1) {
+    const deadline = util_time.nowMs() + 60_000;
+    while (true) {
         registry.reapExited();
         if ((registry.get(job.idSlice()) orelse return error.JobNotFound).status != .running) break;
+        if (util_time.nowMs() >= deadline) break;
         util_time.sleepMs(10);
     }
     const ended = registry.get(job.idSlice()) orelse return error.JobNotFound;

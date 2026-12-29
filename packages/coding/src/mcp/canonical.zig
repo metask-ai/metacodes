@@ -5,6 +5,7 @@
 //! the bounded values defined here.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 
 pub const MODERN_VERSION = "2026-07-28";
 pub const CLASSIC_2025_11_VERSION = "2025-11-25";
@@ -379,8 +380,10 @@ pub fn encodeValue(
     // be exceeded transiently.
     var count_buffer: [256]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&count_buffer);
-    std.json.Stringify.value(value, .{}, &discarding.writer) catch
-        return error.OutOfMemory;
+    json_depth.write(value, .{}, &discarding.writer) catch |err| switch (err) {
+        error.JsonNestingTooDeep => return error.ResourceLimit,
+        else => return error.OutOfMemory,
+    };
     const encoded_len_u64 = discarding.fullCount();
     if (encoded_len_u64 > max_bytes or encoded_len_u64 > std.math.maxInt(usize))
         return error.ResourceLimit;
@@ -391,8 +394,10 @@ pub fn encodeValue(
         encoded_len,
     ) catch return error.OutOfMemory;
     defer allocating.deinit();
-    std.json.Stringify.value(value, .{}, &allocating.writer) catch
-        return error.OutOfMemory;
+    json_depth.write(value, .{}, &allocating.writer) catch |err| switch (err) {
+        error.JsonNestingTooDeep => return error.ResourceLimit,
+        else => return error.OutOfMemory,
+    };
     const encoded = allocating.toOwnedSlice() catch return error.OutOfMemory;
     std.debug.assert(encoded.len == encoded_len);
     return encoded;

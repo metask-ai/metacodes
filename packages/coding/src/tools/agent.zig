@@ -449,6 +449,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
             .desc = util_json.topLevelStringField(args, "description") orelse subagent_type_raw,
             .foreground = false,
         } });
+        if (def_opt) |d| if (d.overrides) |o| {
+            if (reg.makeProviderFor(model_override)) |owned_bg| {
+                var prov_bg = owned_bg;
+                defer prov_bg.deinit();
+                emitUnsentOverridesNotice(ctx, prov_bg.provider().unsentOverrides(o));
+            } else |_| {}
+        };
         var background_out: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer background_out.deinit();
         try background_out.writer.writeAll("{\"agent_job_id\":");
@@ -512,6 +519,9 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
     const call_prov: @import("metacodes-ai").api.provider.Provider =
         if (owned_prov) |*o| o.provider() else (ctx.provider orelse api_client.?.provider());
+    if (def_opt) |d| if (d.overrides) |o| {
+        emitUnsentOverridesNotice(ctx, call_prov.unsentOverrides(o));
+    };
     const call_anthropic: ?*@import("metacodes-ai").client.Client =
         if (owned_prov) |*o| o.webSearchClient() else api_client;
 
@@ -828,8 +838,75 @@ test "resolvePermissionMode: a mode the parent's settings disable becomes defaul
     try testing.expect(applied.refused == null);
 }
 
+const OverrideFields = @import("metacodes-ai").api.request_overrides.OverrideFields;
+
+fn formatUnsentOverridesWarning(buf: []u8, unsent: OverrideFields) ?[]const u8 {
+    if (unsent.isEmpty()) return null;
+    var pos: usize = 0;
+    const Append = struct {
+        fn slice(out: []u8, cursor: *usize, text: []const u8) bool {
+            if (cursor.* + text.len > out.len) return false;
+            @memcpy(out[cursor.* .. cursor.* + text.len], text);
+            cursor.* += text.len;
+            return true;
+        }
+    };
+    if (!Append.slice(buf, &pos, "subagent request overrides not sent on this provider/model: ")) return null;
+    var wrote_any = false;
+    inline for (comptime std.meta.tags(OverrideFields.Field)) |field| {
+        if (unsent.has(field)) {
+            if (wrote_any) {
+                if (!Append.slice(buf, &pos, ", ")) return null;
+            }
+            if (!Append.slice(buf, &pos, @tagName(field))) return null;
+            wrote_any = true;
+        }
+    }
+    return buf[0..pos];
+}
+
+pub fn emitUnsentOverridesNotice(ctx: *const ToolContext, unsent: OverrideFields) void {
+    const reporter = ctx.event_reporter orelse return;
+    var buf: [256]u8 = undefined;
+    const notice = formatUnsentOverridesWarning(&buf, unsent) orelse return;
+    _ = reporter.notify(notice);
+}
+
 test "parseUintField extracts max_turns" {
     try testing.expect(parseUintField("{\"max_turns\":42}", "max_turns").? == 42);
     try testing.expect(parseUintField("{\"max_turns\": 7 }", "max_turns").? == 7);
     try testing.expect(parseUintField("{}", "max_turns") == null);
+}
+
+test "emitUnsentOverridesNotice forwards unsent subagent fields to parent reporter" {
+    const Rec = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        calls: usize = 0,
+        fn agentFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.AgentLifecycle) void {}
+        fn tasksFn(_: *anyopaque, _: @import("metacodes-guard").core.protocol.ui_event.TasksChanged) void {}
+        fn notifyFn(raw: *anyopaque, message: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const n = @min(message.len, self.buf.len);
+            @memcpy(self.buf[0..n], message[0..n]);
+            self.len = n;
+        }
+    };
+    var rec = Rec{};
+    var ctx = ToolContext.simple(testing.allocator);
+    ctx.event_reporter = .{
+        .ctx = @ptrCast(&rec),
+        .agentFn = &Rec.agentFn,
+        .tasksFn = &Rec.tasksFn,
+        .notificationFn = &Rec.notifyFn,
+    };
+    emitUnsentOverridesNotice(&ctx, .{});
+    try testing.expectEqual(@as(usize, 0), rec.calls);
+    emitUnsentOverridesNotice(&ctx, .{ .top_p = true, .temperature = true });
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+    try testing.expectEqualStrings(
+        "subagent request overrides not sent on this provider/model: temperature, top_p",
+        rec.buf[0..rec.len],
+    );
 }

@@ -167,9 +167,9 @@ pub enum Scope {
 impl Scope {
     pub fn label(self) -> &'static str {
         match self {
-            Scope::Session => "this session",
-            Scope::Global => "from now on",
-            Scope::Once => "this turn",
+            Scope::Session => crate::l10n::picker_this_session(),
+            Scope::Global => crate::l10n::picker_from_now_on(),
+            Scope::Once => crate::l10n::picker_this_turn(),
         }
     }
 
@@ -469,9 +469,7 @@ impl Picker {
             }
             crate::kernel::ReadinessCheck::Failed(reason) => {
                 self.ready = None;
-                Err(format!(
-                    "could not tell which providers have a key: {reason}"
-                ))
+                Err(crate::l10n::picker_keys_unknown(&reason))
             }
         }
     }
@@ -916,7 +914,7 @@ impl Picker {
             return None;
         }
         let shown = control_value_label(spec, wanted);
-        Some(format!("{shown} not on this route"))
+        Some(crate::l10n::picker_not_on_route(&shown))
     }
 
     pub fn match_count(&self) -> usize {
@@ -1381,23 +1379,17 @@ pub fn level_description(spec: &Control, slot: &ControlSlot) -> Option<&'static 
         return None;
     }
     match slot.value.as_deref() {
-        None => Some("Use the model's default reasoning depth"),
-        Some(v) if v.eq_ignore_ascii_case("none") => {
-            Some("No reasoning; fastest replies, lowest cost")
-        }
+        None => Some(crate::l10n::picker_level_default()),
+        Some(v) if v.eq_ignore_ascii_case("none") => Some(crate::l10n::picker_level_none()),
         Some(v) if v.eq_ignore_ascii_case("medium") && is_thinking_switch(spec) => {
-            Some("Enable thinking before answering")
+            Some(crate::l10n::picker_level_on())
         }
-        Some(v) if v.eq_ignore_ascii_case("minimal") => {
-            Some("Briefest thinking pass for simple tasks")
-        }
-        Some(v) if v.eq_ignore_ascii_case("low") => Some("Light reasoning for everyday questions"),
-        Some(v) if v.eq_ignore_ascii_case("medium") => Some("Balanced reasoning speed and depth"),
-        Some(v) if v.eq_ignore_ascii_case("high") => Some("Deep reasoning for multi-step problems"),
-        Some(v) if v.eq_ignore_ascii_case("xhigh") => Some("Extended reasoning for hard problems"),
-        Some(v) if v.eq_ignore_ascii_case("max") => {
-            Some("Maximum reasoning depth; slowest, highest cost")
-        }
+        Some(v) if v.eq_ignore_ascii_case("minimal") => Some(crate::l10n::picker_level_minimal()),
+        Some(v) if v.eq_ignore_ascii_case("low") => Some(crate::l10n::picker_level_low()),
+        Some(v) if v.eq_ignore_ascii_case("medium") => Some(crate::l10n::picker_level_medium()),
+        Some(v) if v.eq_ignore_ascii_case("high") => Some(crate::l10n::picker_level_high()),
+        Some(v) if v.eq_ignore_ascii_case("xhigh") => Some(crate::l10n::picker_level_xhigh()),
+        Some(v) if v.eq_ignore_ascii_case("max") => Some(crate::l10n::picker_level_max()),
         Some(_) => None,
     }
 }

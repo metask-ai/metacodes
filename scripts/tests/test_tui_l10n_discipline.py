@@ -11,9 +11,19 @@ ROOT = Path(__file__).resolve().parents[2]
 CRATE = ROOT / "apps/cli/tui-rs"
 
 LITERALS = {
-    "app/dialog.rs": 5,
-    "view/dialog.rs": 22,
+    "app/dialog.rs": 1,
+    "app/gateway_list.rs": 2,
+    "app/model_picker.rs": 9,
+    "app/next_step.rs": 1,
+    "app/openrouter.rs": 0,
+    "permission_mode.rs": 6,
+    "term/clipboard.rs": 0,
+    "transcript/tool_card.rs": 54,
+    "view/dialog.rs": 0,
+    "view/model_picker.rs": 2,
+    "view/panel.rs": 0,
 }
+UNSAID = {}
 MODEL_OR_LOG = ("kernel/", "commands/macros.rs", "term/console_log.rs")
 
 CJK = "\u3400-\u9fff"
@@ -63,7 +73,7 @@ def table_problems(english: dict, chinese: dict) -> list[str]:
             problems.append(f"{key}: Chinese has one form")
             continue
         source = forms(message)[-1]
-        if set(VALUE.findall(source)) != set(VALUE.findall(translated)):
+        if set(VALUE.findall(source)) - UNSAID.get(key, set()) != set(VALUE.findall(translated)):
             problems.append(f"{key}: the values differ")
         if sorted(FIXED.findall(source)) != sorted(FIXED.findall(translated)):
             problems.append(f"{key}: a command, flag, variable or address differs")
@@ -130,7 +140,7 @@ def production_texts(source: str):
 
 
 def is_prose(text: str) -> bool:
-    bare = re.sub(r"\\u\{[0-9a-fA-F]+\}|\\.", " ", text)
+    bare = re.sub(r"\\u\{[0-9a-fA-F]+\}|\\[^\"]", " ", text).replace('\\"', '"')
     bare = re.sub(r"\{[^{}]*\}", " ", bare).strip()
     words = WORDS.findall(bare)
     if not words or re.search(r'"\s*:', bare):

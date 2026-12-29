@@ -1,0 +1,1 @@
+- The texts of the permission and question windows, tool cards, model picker, copy notices and request-failure advice moved into the interface's text tables, with a Chinese translation. English is unchanged and stays the language shown.

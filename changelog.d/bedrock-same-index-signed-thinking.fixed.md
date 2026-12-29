@@ -1,0 +1,1 @@
+- Keep consecutive signed and redacted Bedrock Converse reasoning blocks separate when they share a `contentBlockIndex` without an intervening `contentBlockStop`.

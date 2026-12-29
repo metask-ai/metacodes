@@ -851,8 +851,8 @@ impl UiState {
         }
         match self.press {
             Some(p) if self.press_active(p.kind) => match p.kind {
-                PressKind::ExitCtrlC => Some("Press Ctrl-C again to exit"),
-                PressKind::ExitCtrlD => Some("Press Ctrl-D again to exit"),
+                PressKind::ExitCtrlC => Some(crate::l10n::exit_ctrl_c()),
+                PressKind::ExitCtrlD => Some(crate::l10n::exit_ctrl_d()),
                 PressKind::ClearInput => None,
             },
             _ => None,
@@ -862,7 +862,7 @@ impl UiState {
     pub fn above_box_notice(&self) -> Option<Notice> {
         let width = usize::from(self.width);
         if self.press_active(PressKind::ClearInput) {
-            Some(Notice::dim("Esc again to clear", width))
+            Some(Notice::dim(crate::l10n::hint_clear_esc(), width))
         } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
             Some(Notice {
                 text: Cow::Owned(fit_notice(notice.forms(), width)),
@@ -873,7 +873,7 @@ impl UiState {
                 },
             })
         } else if self.paste_hint && !self.is_generating() {
-            Some(Notice::dim("Ctrl+Y to paste deleted text", width))
+            Some(Notice::dim(crate::l10n::hint_paste_y(), width))
         } else {
             let (key, reason) = self.newline.before_first_message()?;
             Some(Notice {
@@ -993,8 +993,10 @@ impl UiState {
         };
         let ms = clock.duration_since(thinking.started).as_millis() as u64;
         let secs = ((ms + 500) / 1000).max(1);
-        self.transcript
-            .push(CellKind::Thinking, &format!("✻ Thought for {secs}s"));
+        self.transcript.push(
+            CellKind::Thinking,
+            &crate::l10n::thinking_thought_for(&secs),
+        );
     }
 
     pub fn echo_user(&mut self, text: &str) {
@@ -1313,7 +1315,7 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     state.offers_wait_shown = true;
     state
         .transcript
-        .push(CellKind::ResultDim, WAITING_FOR_OFFERS);
+        .push(CellKind::ResultDim, crate::l10n::model_waiting_offers());
     state.transcript.scroll_to_bottom();
     let mut held: Vec<Effect> = fx
         .into_iter()
@@ -1721,10 +1723,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 }
                 Err(err) => {
                     state.pending_mode = None;
-                    state.transcript.push(
-                        CellKind::ResultWarn,
-                        &format!("Permission mode not changed: {err}"),
-                    );
+                    state
+                        .transcript
+                        .push(CellKind::ResultWarn, &crate::l10n::mode_not_changed(&err));
                     state.transcript.scroll_to_bottom();
                 }
             }
@@ -1917,7 +1918,8 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::Warning(text) => {
-            let warning = Cell::new(CellKind::Warning, &lines::inert(&text));
+            let shown = crate::l10n::unsaved_compaction_warning(&text).unwrap_or(text);
+            let warning = Cell::new(CellKind::Warning, &lines::inert(&shown));
             attach::repeat_after_loading(state, &warning);
             state.transcript.push_cell(warning);
             vec![Effect::Redraw]
@@ -2111,36 +2113,37 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 state.discarded_segment = false;
                 state.transcript.push(
                     CellKind::Notice,
-                    &format!(
-                        "  ⎿  The reply above broke off and is discarded. Retrying in {secs}s… (attempt {}/{})",
-                        r.attempt, r.max
-                    ),
+                    &crate::l10n::retry_broken_reply(&secs, &r.attempt, &r.max),
                 );
             } else if r.attempt >= 3 {
                 state.transcript.push(
                     CellKind::Notice,
-                    &format!("Retrying in {secs}s… (attempt {}/{})", r.attempt, r.max),
+                    &crate::l10n::retry_retrying(&secs, &r.attempt, &r.max),
                 );
             } else {
                 return Vec::new();
             }
         }
         CoreEvent::Notification(n) => {
+            let shown =
+                crate::l10n::hook_notification(&n.message).unwrap_or_else(|| n.message.clone());
             state
                 .transcript
-                .push(CellKind::Warning, &lines::inert(&n.message));
+                .push(CellKind::Warning, &lines::inert(&shown));
+        }
+        CoreEvent::RequestOverridesUnsent(unsent) => {
+            if unsent.message.is_empty() {
+                return Vec::new();
+            }
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&unsent.message));
         }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
-                format!(
-                    "[context-window recovery ({}): dropped {} oldest messages, kept {}]",
-                    c.cause, c.dropped, c.kept
-                )
+                crate::l10n::context_recovered(&c.cause, &c.dropped, &c.kept)
             } else {
-                format!(
-                    "[auto-compacted {} old messages, kept last {}; cause={}]",
-                    c.dropped, c.kept, c.cause
-                )
+                crate::l10n::context_auto_compacted(&c.dropped, &c.kept, &c.cause)
             };
             state.transcript.push(CellKind::Warning, &text);
         }
@@ -2148,28 +2151,24 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.context_tokens = w.current_tokens;
             state.transcript.push(
                 CellKind::Warning,
-                &format!(
-                    "[context warning: {}/{} tokens, auto-compact at {}, blocking at {}]",
-                    w.current_tokens,
-                    w.warning_threshold,
-                    w.auto_compact_threshold,
-                    w.blocking_limit
+                &crate::l10n::context_warning(
+                    &w.current_tokens,
+                    &w.warning_threshold,
+                    &w.auto_compact_threshold,
+                    &w.blocking_limit,
                 ),
             );
         }
         CoreEvent::EnvironmentFault(f) => {
             let detail: String = f.detail.chars().take(400).collect();
             let tail = if f.count >= f.limit {
-                " — stopping this run; fix the environment, then continue."
+                crate::l10n::env_fault_stopping()
             } else {
                 ""
             };
             state.transcript.push(
                 CellKind::Warning,
-                &format!(
-                    "⚠ environment fault {}/{} [{} · {}]: {detail}{tail}",
-                    f.count, f.limit, f.tool, f.code
-                ),
+                &crate::l10n::env_fault_line(&f.count, &f.limit, &f.tool, &f.code, &detail, &tail),
             );
         }
         CoreEvent::InputAdopted(adopted) => {
@@ -2227,9 +2226,29 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
 pub const API_ERROR_NEXT: &str =
     "Retry with /retry, or switch models or compact the context first.";
 
+fn api_error_headline(category: &str) -> &'static str {
+    match category {
+        "authentication" => crate::l10n::api_error_authentication(),
+        "permission" => crate::l10n::api_error_permission(),
+        "payment_required" => crate::l10n::api_error_payment_required(),
+        "not_found" => crate::l10n::api_error_not_found(),
+        "invalid_request" => crate::l10n::api_error_invalid_request(),
+        "context_window" => crate::l10n::api_error_context_window(),
+        "rate_limited" => crate::l10n::api_error_rate_limited(),
+        "overloaded" => crate::l10n::api_error_overloaded(),
+        "server_error" => crate::l10n::api_error_server_error(),
+        "timeout" => crate::l10n::api_error_timeout(),
+        "connection" => crate::l10n::api_error_connection(),
+        "stream_interrupted" => crate::l10n::api_error_stream_interrupted(),
+        "output_limit" => crate::l10n::api_error_output_limit(),
+        _ => crate::l10n::api_error_unknown(),
+    }
+}
+
 fn api_error_next(state: &UiState) -> String {
+    let fallback = || crate::l10n::api_error_next().to_string();
     let (Some(error), Some(route)) = (&state.model_error, &state.failure_route) else {
-        return API_ERROR_NEXT.to_string();
+        return fallback();
     };
     let env_path = state
         .state_root
@@ -2247,7 +2266,7 @@ fn api_error_next(state: &UiState) -> String {
         &env_path,
         error.retry_after_ms,
     )
-    .unwrap_or_else(|| API_ERROR_NEXT.to_string())
+    .unwrap_or_else(fallback)
 }
 
 fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
@@ -2257,27 +2276,31 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
             return match end.outcome {
                 RunOutcome::Failed => Some((
                     CellKind::Error,
-                    format!(
-                        "Error: {}",
-                        end.error.clone().unwrap_or_else(|| "RunFailed".to_string())
+                    crate::l10n::stop_error(
+                        &end.error.clone().unwrap_or_else(|| "RunFailed".to_string()),
                     ),
                 )),
-                RunOutcome::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+                RunOutcome::Aborted => Some((
+                    CellKind::Notice,
+                    crate::l10n::stop_interrupted().to_string(),
+                )),
                 RunOutcome::Completed => None,
             };
         }
     };
     match stop {
         StopReason::EndTurn | StopReason::Backgrounded => None,
-        StopReason::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+        StopReason::Aborted => Some((
+            CellKind::Notice,
+            crate::l10n::stop_interrupted().to_string(),
+        )),
         StopReason::MaxTurns => Some((
             CellKind::Warning,
-            format!(
-                "Stopped after {} turns ({} tool calls); the task may be unfinished.\nType your next step to continue, or change direction.",
-                end.turns, end.tool_calls
-            ),
+            crate::l10n::stop_max_turns(&end.turns, &end.tool_calls),
         )),
-        StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
+        StopReason::ToolLoop => {
+            Some((CellKind::Warning, crate::l10n::stop_tool_loop().to_string()))
+        }
         StopReason::ApiError => {
             if let Some(left_out) = oversize::left_out(state) {
                 let message = state
@@ -2291,30 +2314,30 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
             Some((
                 CellKind::Error,
                 match state.model_error.as_ref().filter(|e| !e.message.is_empty()) {
-                    Some(e) => format!(
-                        "API request failed; the turn stopped.\n  {}\n{next}",
-                        e.message
-                    ),
-                    None => format!(
-                        "API request failed (retries exhausted, server error, or context too long); the turn stopped.\n{next}"
-                    ),
+                    Some(e) => {
+                        let headline = if crate::l10n::current() == crate::l10n::Lang::ZhCn {
+                            api_error_headline(&e.category)
+                        } else {
+                            crate::l10n::api_error_unknown()
+                        };
+                        format!(
+                            "{headline}\n{}\n{next}",
+                            crate::l10n::api_error_origin(&e.message)
+                        )
+                    }
+                    None => format!("{}\n{next}", crate::l10n::api_error_fallback()),
                 },
             ))
         }
-        StopReason::ToolError => Some((
-            CellKind::Error,
-            "A tool failed in a way that cannot be retried; the turn stopped. See the error above."
-                .to_string(),
-        )),
+        StopReason::ToolError => {
+            Some((CellKind::Error, crate::l10n::stop_tool_error().to_string()))
+        }
         StopReason::Budget => Some((
             CellKind::Warning,
-            format!(
-                "Cost budget reached after {} tokens this session; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
-                budget_tokens(&state.usage)
-            ),
+            crate::l10n::stop_budget(&budget_tokens(&state.usage)),
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
-            Some((CellKind::Error, format!("Error: {}", stop.name())))
+            Some((CellKind::Error, crate::l10n::stop_error(&stop.name())))
         }
     }
 }
@@ -2622,7 +2645,11 @@ pub fn during_reply(state: &UiState, line: &str) -> Option<DuringReply> {
 fn hold_command(state: &mut UiState, text: String) -> Vec<Effect> {
     let local = state.next_local;
     state.next_local += 1;
-    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&text));
+    let note = format!(
+        "{} {}",
+        command_label(&text),
+        crate::l10n::hint_held_command()
+    );
     state.push_history(&text);
     state.paste_hint = false;
     state.queued.push(Queued {
@@ -2645,7 +2672,11 @@ pub fn hold_confirmed_resume(
 ) -> Vec<Effect> {
     let local = state.next_local;
     state.next_local += 1;
-    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&resume.line));
+    let note = format!(
+        "{} {}",
+        command_label(&resume.line),
+        crate::l10n::hint_held_command()
+    );
     state.queued.push(Queued {
         local,
         text: resume.line.clone(),
@@ -2677,7 +2708,7 @@ fn cancel_held_commands(state: &mut UiState) {
 }
 
 pub fn cancelled_note(text: &str) -> String {
-    format!("{} was cancelled", command_label(text))
+    crate::l10n::stop_cancelled_command(&command_label(text))
 }
 
 pub fn give_back_queued(state: &mut UiState) {
@@ -2795,7 +2826,6 @@ pub fn strip_host_context(text: &str) -> &str {
     }
 }
 
-const REPLAYED_THOUGHT: &str = "✻ Thought";
 const SHELL_RECORD_PREFIX: &str = "[shell] $ ";
 
 fn shell_record(text: &str) -> Option<(&str, &str)> {
@@ -2901,7 +2931,9 @@ fn replay_from(state: &mut UiState, messages: &[SavedMessage], start: usize, see
                             state.transcript.push(CellKind::Assistant, &text.join("\n"));
                             text.clear();
                         }
-                        state.transcript.push(CellKind::Thinking, REPLAYED_THOUGHT);
+                        state
+                            .transcript
+                            .push(CellKind::Thinking, crate::l10n::thinking_thought());
                         thought = true;
                     }
                     _ => {}
@@ -3421,7 +3453,7 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     state.close_segment();
                     state
                         .transcript
-                        .push(CellKind::Notice, &format!("Kept model as {name}"));
+                        .push(CellKind::Notice, &crate::l10n::model_kept(&name));
                     state.transcript.scroll_to_bottom();
                 }
             }
@@ -3512,13 +3544,10 @@ fn model_selected(
                         .find(|(id, v)| id == "reasoning_effort" && !v.is_empty())
                         .map(|(_, v)| reports::effort_label(state, v))
                 })
-                .map(|label| format!(" · reasoning {label}"))
+                .map(|label| crate::l10n::model_reasoning_suffix(&label))
                 .unwrap_or_default();
-            let text = format!(
-                "switched to {} {}{level}",
-                commit.display_name,
-                commit.scope.phrase()
-            );
+            let text =
+                crate::l10n::model_switched(&commit.display_name, &commit.scope.phrase(), &level);
             state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
             if let Some(PendingEffort::AfterSwitch(raw)) = state
@@ -3533,7 +3562,7 @@ fn model_selected(
             state.close_segment();
             state.transcript.push(
                 CellKind::Notice,
-                &format!("→ {} once this reply finishes", commit.display_name),
+                &crate::l10n::model_switch_queued(&commit.display_name),
             );
             state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
@@ -3548,18 +3577,13 @@ fn model_selected(
         Err(why) => {
             match &mut state.picker {
                 Some(picker) => {
-                    picker.notice = Some(format!(
-                        "previous route still active · switch failed: {why}"
-                    ));
+                    picker.notice = Some(crate::l10n::model_switch_failed_picker(&why));
                 }
                 None => {
                     state.close_segment();
                     state.transcript.push(
                         CellKind::ResultDanger,
-                        &format!(
-                            "switch to {} failed ({why}); the previous route is still active",
-                            commit.display_name
-                        ),
+                        &crate::l10n::model_switch_failed(&commit.display_name, &why),
                     );
                     state.transcript.scroll_to_bottom();
                 }
@@ -4041,7 +4065,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         return Vec::new();
     }
     if let Some(help) = &mut state.help_dialog {
-        return match help.key(key, state.height as usize) {
+        return match help.key_for(key, state.height as usize, state.width as usize) {
             help::Step::None => Vec::new(),
             help::Step::Redraw => vec![Effect::Redraw],
             help::Step::Done => {
@@ -4049,7 +4073,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 state.close_segment();
                 state
                     .transcript
-                    .push(CellKind::ResultDim, crate::view::help::DISMISSED);
+                    .push(CellKind::ResultDim, crate::l10n::help_dismissed());
                 state.transcript.scroll_to_bottom();
                 vec![Effect::Redraw]
             }

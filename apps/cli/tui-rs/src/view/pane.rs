@@ -58,10 +58,61 @@ pub struct Pane {
     pub width: usize,
     pub lines: Vec<Line<'static>>,
     pub linked: bool,
+    pub foot_len: usize,
 }
 
 pub const COPY_HINT: &str = "Ctrl+Y copies the address";
 pub const UNSHOWN_ADDRESS: &str = "(the address has characters that cannot be shown)";
+
+pub fn fit_with_footer(
+    mut lines: Vec<Line<'static>>,
+    head_len: usize,
+    focus: Option<(usize, usize)>,
+    foot_len: usize,
+    rows: u16,
+) -> Vec<Line<'static>> {
+    let limit = (rows as usize).saturating_sub(1).max(1);
+    if lines.len() <= limit || foot_len == 0 || lines.len() <= foot_len {
+        lines.truncate(limit);
+        return lines;
+    }
+    let foot_start = lines.len() - foot_len;
+    let mut foot = lines.split_off(foot_start);
+    let head_len = head_len.min(lines.len());
+    let mut body = lines.split_off(head_len);
+    let head = lines;
+    let (start, end) = match focus {
+        Some((s, e)) => {
+            let s = s.saturating_sub(head_len).min(body.len());
+            let e = e.saturating_sub(head_len).min(body.len()).max(s);
+            (s, e)
+        }
+        None => (0, 0),
+    };
+    let need = end - start;
+    while foot.len() > 1 && limit.saturating_sub(foot.len()) < need {
+        foot.pop();
+    }
+    let room = limit.saturating_sub(foot.len());
+    let keep_head = head_len > 0 && room >= head_len + 1 + need;
+    let body_room = if keep_head { room - head_len - 1 } else { room };
+    let win_start = if body.len() <= body_room {
+        0
+    } else if end > body_room {
+        end.saturating_sub(body_room).min(start)
+    } else {
+        0
+    };
+    let win_end = (win_start + body_room).min(body.len());
+    let mut out = Vec::with_capacity(limit);
+    if keep_head {
+        out.extend(head);
+        out.push(Line::raw(""));
+    }
+    out.extend(body.drain(win_start..win_end));
+    out.extend(foot);
+    out
+}
 
 impl Pane {
     pub fn new(cols: usize) -> Self {
@@ -70,6 +121,7 @@ impl Pane {
             width: cols.max(1),
             lines: Vec::new(),
             linked: false,
+            foot_len: 0,
         }
     }
 
@@ -167,7 +219,14 @@ impl Pane {
         } else {
             hint.to_string()
         };
-        self.line(theme::dim().add_modifier(Modifier::ITALIC), &hint);
+        let style = theme::dim().add_modifier(Modifier::ITALIC);
+        let before = self.lines.len();
+        if self.cols >= 80 {
+            self.line(style, &hint);
+        } else {
+            self.paragraph(style, &hint);
+        }
+        self.foot_len = self.lines.len() - before;
     }
 
     pub fn linked_text(&mut self, style: Style, line: &str) {

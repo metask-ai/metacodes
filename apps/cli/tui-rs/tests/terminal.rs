@@ -1717,6 +1717,51 @@ fn osc52_goes_out_first_and_the_first_clipboard_program_that_works_wins() {
 
 #[cfg(unix)]
 #[test]
+fn a_timed_out_clipboard_helper_does_not_prevent_the_next_helper_from_copying() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let stuck = dir.path().join("stuck-copy");
+    let next = dir.path().join("next-copy");
+    let started = dir.path().join("started");
+    let called = dir.path().join("called");
+    std::fs::write(&stuck, "#!/bin/sh\n/bin/sleep 3600\n").unwrap();
+    std::fs::write(
+        &next,
+        format!(
+            "#!/bin/sh\nprintf started > '{}'\n/bin/sleep 0.05\nprintf called > '{}'\n",
+            started.display(),
+            called.display()
+        ),
+    )
+    .unwrap();
+    for path in [&stuck, &next] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut out = Vec::new();
+    let notice = clipboard::copy_then_programs(
+        "hi",
+        &[&[stuck.to_str().unwrap()], &[next.to_str().unwrap()]],
+        TmuxClipboard::Unknown,
+        NATIVE_TIMEOUT,
+        &mut out,
+    );
+    assert_eq!(out, clipboard::osc52("hi").as_bytes());
+    assert!(started.exists(), "the next clipboard helper was not called");
+    assert!(
+        called.exists(),
+        "the next clipboard helper did not finish before its own timeout"
+    );
+    assert_eq!(std::fs::read_to_string(called).unwrap(), "called");
+    assert_eq!(
+        notice,
+        Some(CopyNotice::SystemClipboard {
+            chars: NonZeroUsize::new(2).unwrap()
+        })
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_clipboard_program_that_never_reads_or_exits_is_abandoned_at_the_injected_deadline() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
@@ -1732,7 +1777,7 @@ fn a_clipboard_program_that_never_reads_or_exits_is_abandoned_at_the_injected_de
         let mut out = Vec::new();
         let notice = clipboard::copy_then_programs(
             &text,
-            &[&[stuck.as_str()], &["/usr/bin/true"]],
+            &[&[stuck.as_str()]],
             TmuxClipboard::Unknown,
             limit,
             &mut out,

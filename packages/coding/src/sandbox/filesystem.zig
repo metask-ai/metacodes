@@ -715,6 +715,23 @@ pub fn sameTarget(ctx: *const ToolContext, known: *Known, a: []const u8, b: []co
     return !(pfs.exists(a_z.ptr) and pfs.exists(b_z.ptr));
 }
 
+pub fn sameDeletionEntry(ctx: *const ToolContext, known: *Known, a: []const u8, b: []const u8) anyerror!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const allocator = ctx.allocator;
+    const abs_a = try absolutePath(ctx, allocator, a);
+    defer allocator.free(abs_a);
+    const a_z = try allocator.dupeZ(u8, abs_a);
+    defer allocator.free(a_z);
+    if (!pfs.isSymlink(a_z.ptr)) return sameTarget(ctx, known, a, b);
+    const abs_b = try absolutePath(ctx, allocator, b);
+    defer allocator.free(abs_b);
+    const b_z = try allocator.dupeZ(u8, abs_b);
+    defer allocator.free(b_z);
+    const left = pfs.statNoFollowByHandle(a_z.ptr) catch return false;
+    const right = pfs.statNoFollowByHandle(b_z.ptr) catch return false;
+    return right.kind == .symlink and left.device == right.device and left.inode == right.inode and left.created_ns == right.created_ns;
+}
+
 fn sameFile(a: Known.File, b: Known.File) bool {
     if (a.identity) |left| if (b.identity) |right| {
         return left.volume == right.volume and std.mem.eql(u8, &left.id, &right.id);
@@ -775,15 +792,47 @@ pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) an
     return error.WriteError;
 }
 
-fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: enum { replacing, fresh }) error{OutOfMemory}!bool {
+pub fn renameFreshBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    return renameNonReplacingBound(ctx, from, to, .fresh);
+}
+
+pub fn renameNoOverwriteBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
+    return renameNonReplacingBound(ctx, from, to, .strict_no_replace);
+}
+
+fn renameNonReplacingBound(ctx: *const ToolContext, from: []const u8, to: []const u8, how: RenameMode) anyerror!void {
+    const allocator = ctx.allocator;
+    const abs_from = try absolutePath(ctx, allocator, from);
+    defer allocator.free(abs_from);
+    const abs_to = try absolutePath(ctx, allocator, to);
+    defer allocator.free(abs_to);
+    const from_entry = try resolvePhysical(allocator, abs_from, false);
+    defer if (from_entry) |entry| allocator.free(entry);
+    try expectBound(ctx, from, abs_from, false, from_entry);
+    const to_target = try resolvePhysical(allocator, abs_to, true);
+    defer if (to_target) |target| allocator.free(target);
+    try expectBound(ctx, to, abs_to, true, to_target);
+    const to_entry = try resolvePhysical(allocator, abs_to, false);
+    defer if (to_entry) |entry| allocator.free(entry);
+    const old_z = try allocator.dupeZ(u8, from_entry orelse return error.WriteError);
+    defer allocator.free(old_z);
+    const new_z = try allocator.dupeZ(u8, to_entry orelse return error.WriteError);
+    defer allocator.free(new_z);
+    if (!try renameEntry(ctx, old_z, new_z, how)) return error.WriteError;
+}
+
+const RenameMode = enum { replacing, fresh, strict_no_replace };
+
+fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: RenameMode) error{OutOfMemory}!bool {
     if (enabled(ctx)) {
-        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing } }) catch |err|
+        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing, .strict_no_replace = how == .strict_no_replace } }) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else false;
         return true;
     }
     return switch (how) {
         .replacing => pfs.renameReplace(from.ptr, to.ptr) == 0,
         .fresh => pfs.renameFresh(from.ptr, to.ptr),
+        .strict_no_replace => pfs.renameNoOverwrite(from.ptr, to.ptr),
     };
 }
 

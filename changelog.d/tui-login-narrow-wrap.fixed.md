@@ -1,0 +1,1 @@
+- In the `/login` and Metask sign-in dialogs, status and error messages wrap onto multiple lines on narrow terminals instead of truncating, and short terminals keep the footer key hints together with the active option, sign-in URL, or device code visible.

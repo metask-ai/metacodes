@@ -105,6 +105,19 @@ impl KeptBox {
         }
     }
 
+    pub fn shown_labels(&self) -> [&'static str; 3] {
+        let first = if self.standing == Standing::ModelUnchosen {
+            crate::l10n::metask_kept_choose_model()
+        } else {
+            crate::l10n::metask_kept_keep()
+        };
+        [
+            first,
+            crate::l10n::metask_kept_sign_in_again(),
+            crate::l10n::metask_kept_sign_out(),
+        ]
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Option<Option<Kept>> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let unchosen = self.standing == Standing::ModelUnchosen;

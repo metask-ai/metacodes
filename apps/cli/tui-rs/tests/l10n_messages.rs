@@ -16,6 +16,7 @@ fn a_message_becomes_a_function_that_takes_its_values() {
     .unwrap();
     for function in [
         "pub fn a_plain() -> &'static str { pick(2) }",
+        "pub mod english {\npub const A_PLAIN: &str = \"Hi\";\n}",
         "pub fn a_valued(b: &dyn std::fmt::Display, a: &dyn std::fmt::Display) -> String { fill(pick(3), &[(\"b\", b), (\"a\", a)]) }",
         "pub fn a_counted(n: u64, what: &dyn std::fmt::Display) -> String { fill(pick(usize::from(n != 1)), &[(\"n\", &n), (\"what\", what)]) }",
         "pub fn b_counted(n: u64) -> String { fill(pick(usize::from(n != 1) + 4), &[(\"n\", &n)]) }",

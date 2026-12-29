@@ -18,12 +18,10 @@ use crate::app::model_picker::declared_default;
 use crate::app::model_picker::first_enumeration;
 use crate::app::model_picker::level_description;
 use crate::app::model_picker::vendor_of;
+use crate::l10n;
 use crate::text::truncate_to_width;
 
-const TITLE: &str = "Model";
-const SEARCH_PREFIX: &str = "Search: ";
 const SEARCH_UNDERLINE: usize = 24;
-const NEXT_TURN: &str = "a change takes effect on the next turn";
 const GUTTER: usize = 12;
 const WINDOW: usize = 6;
 
@@ -66,8 +64,8 @@ fn tail_clip(text: &str, max_width: usize, unicode: bool) -> String {
 
 fn status_text(picker: &Picker) -> &'static str {
     match picker.status {
-        Status::Loading => " (loading)",
-        Status::Failed => " (catalog unavailable)",
+        Status::Loading => l10n::picker_loading_title(),
+        Status::Failed => l10n::picker_unavailable_title(),
         Status::Ready => "",
     }
 }
@@ -81,7 +79,7 @@ fn scope_spans(active: Scope, wide: bool) -> Vec<Span<'static>> {
     let dim = theme::dim();
     let accent = theme::accent();
     if wide {
-        let mut out = vec![Span::styled("apply to".to_string(), dim)];
+        let mut out = vec![Span::styled(l10n::picker_applies_to(), dim)];
         for scope in [Scope::Session, Scope::Global, Scope::Once] {
             out.push(Span::raw("  "));
             if scope == active {
@@ -93,7 +91,7 @@ fn scope_spans(active: Scope, wide: bool) -> Vec<Span<'static>> {
         out
     } else {
         vec![
-            Span::styled("apply to ".to_string(), dim),
+            Span::styled(format!("{} ", l10n::picker_applies_to()), dim),
             Span::styled(format!("[{}]", active.label()), accent),
         ]
     }
@@ -111,7 +109,7 @@ pub struct Options<'a> {
 impl Options<'static> {
     pub fn standard(replying: bool, unicode: bool) -> Self {
         Self {
-            title: TITLE,
+            title: l10n::picker_title(),
             show_scope: true,
             allow_refresh: true,
             replying,
@@ -179,16 +177,12 @@ fn search_lines(
         return (Vec::new(), None);
     }
     let limit = cols.saturating_sub(1);
-    let prefix_w = 2 + SEARCH_PREFIX.width();
+    let prefix_w = 2 + l10n::picker_search().width();
     let after_prefix = limit.saturating_sub(prefix_w);
     let badge = if picker.status == Status::Ready && !picker.filter.is_empty() && after_prefix >= 16
     {
         let count = picker.match_count();
-        let text = if count == 1 {
-            "1 match".to_string()
-        } else {
-            format!("{count} matches")
-        };
+        let text = l10n::picker_matches(count as u64);
         (after_prefix >= text.width() + 4).then_some(text)
     } else {
         None
@@ -197,7 +191,7 @@ fn search_lines(
         Some(b) => after_prefix.saturating_sub(b.width() + 2),
         None => after_prefix,
     };
-    let mut spans = vec![Span::raw("  "), Span::raw(SEARCH_PREFIX.to_string())];
+    let mut spans = vec![Span::raw("  "), Span::raw(l10n::picker_search())];
     let (used, cursor_x) = if picker.filter.is_empty() {
         (prefix_w, prefix_w)
     } else {
@@ -343,11 +337,12 @@ fn row_line(picker: &Picker, layout: &Layout, row: &Row, selected: bool) -> Line
         }
         Row::More { hidden, open, .. } => {
             let room = layout.cols.saturating_sub(1).saturating_sub(5);
-            let label = clip("All models", room);
-            let tail = format!(
-                " · {hidden} more · enter to {}",
-                if *open { "hide" } else { "show" }
-            );
+            let label = clip(l10n::picker_all_models(), room);
+            let tail = if *open {
+                l10n::picker_hide_more(hidden)
+            } else {
+                l10n::picker_show_more(hidden)
+            };
             let tail = clip(&tail, room.saturating_sub(label.width()));
             Line::from(vec![
                 marker(selected, false),
@@ -374,7 +369,7 @@ fn vendor_name(offer: &Offer) -> String {
     }
     let vendor = vendor_of(offer.key());
     if vendor.is_empty() {
-        "Other".into()
+        l10n::picker_other_vendor().into()
     } else {
         vendor.to_string()
     }
@@ -382,21 +377,28 @@ fn vendor_name(offer: &Offer) -> String {
 
 fn gutter_label(spec: &Control) -> String {
     if spec.label.eq_ignore_ascii_case("Thinking") {
-        "  Thinking  ".to_string()
+        in_gutter(l10n::picker_thinking())
     } else if spec.id == "reasoning_effort" {
-        "  Effort    ".to_string()
+        in_gutter(l10n::picker_effort())
     } else {
-        let clipped = clip(&spec.label, 9);
-        let pad = 10usize.saturating_sub(clipped.width());
-        format!("  {clipped}{}", " ".repeat(pad))
+        in_gutter(&spec.label)
     }
+}
+
+fn in_gutter(label: &str) -> String {
+    let clipped = clip(label, GUTTER - 3);
+    let pad = (GUTTER - 2).saturating_sub(clipped.width());
+    format!("  {clipped}{}", " ".repeat(pad))
 }
 
 fn not_adjustable_line(gutter: &str, cols: usize) -> Line<'static> {
     let dim = theme::dim();
     let limit = cols.saturating_sub(1);
     let label = clip(gutter, limit);
-    let rest = clip("not adjustable", limit.saturating_sub(label.width()));
+    let rest = clip(
+        l10n::picker_not_adjustable(),
+        limit.saturating_sub(label.width()),
+    );
     Line::from(vec![Span::styled(label, dim), Span::styled(rest, dim)])
 }
 
@@ -649,9 +651,9 @@ fn slider_lines_at(spec: &Control, state: &SliderState, cols: usize) -> Vec<Line
     }
     if state.model_default {
         let piece = if desc_parts.is_empty() {
-            "model default".to_string()
+            l10n::picker_model_default().to_string()
         } else {
-            " · model default".to_string()
+            format!(" · {}", l10n::picker_model_default())
         };
         desc_parts.push((piece, dim));
     }
@@ -682,7 +684,7 @@ fn control_lines(picker: &Picker, cols: usize) -> Vec<Line<'static>> {
         return Vec::new();
     };
     if offer.controls.is_empty() {
-        return vec![not_adjustable_line("  Effort    ", cols)];
+        return vec![not_adjustable_line(&in_gutter(l10n::picker_effort()), cols)];
     }
     let mut out = Vec::new();
     for spec in &offer.controls {
@@ -797,17 +799,13 @@ fn wrapped(text: &str, cols: usize) -> Vec<Line<'static>> {
     out
 }
 
-const ESC_CLEAR: &str = "esc clear";
-const ESC_FOLD: &str = "esc fold";
-const ESC_CANCEL: &str = "esc cancel";
-
 fn esc_label(picker: &Picker) -> &'static str {
     if !picker.filter.is_empty() {
-        ESC_CLEAR
+        l10n::picker_key_clear()
     } else if picker.has_open_more() {
-        ESC_FOLD
+        l10n::picker_key_fold()
     } else {
-        ESC_CANCEL
+        l10n::picker_key_cancel()
     }
 }
 
@@ -818,7 +816,6 @@ enum FooterKeys {
     Offer { slider: bool },
 }
 
-const EFFORT_KEY: &str = "←/→ effort";
 const COUNTER_ROOM: usize = 999;
 
 fn has_slider(offer: &Offer) -> bool {
@@ -837,17 +834,21 @@ fn footer_keys(
     let mut keys: Vec<Vec<Span<'static>>> = Vec::new();
     match shown {
         FooterKeys::More { open } => {
-            keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
+            keys.push(vec![Span::styled(l10n::picker_key_move(), dim)]);
             keys.push(vec![Span::styled(
-                if open { "enter hide" } else { "enter show all" }.to_string(),
+                if open {
+                    l10n::picker_key_hide()
+                } else {
+                    l10n::picker_key_show_all()
+                },
                 dim,
             )]);
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
         }
         FooterKeys::Offer { slider } => {
-            keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
+            keys.push(vec![Span::styled(l10n::picker_key_move(), dim)]);
             if !options.show_scope || cols >= 36 {
-                keys.push(vec![Span::styled("enter select".to_string(), dim)]);
+                keys.push(vec![Span::styled(l10n::picker_key_select(), dim)]);
             } else {
                 keys.push(vec![
                     Span::styled("enter ".to_string(), dim),
@@ -855,24 +856,26 @@ fn footer_keys(
                 ]);
             }
             if options.show_scope {
-                keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
+                keys.push(vec![Span::styled(l10n::picker_key_scope(), dim)]);
             }
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
             if slider {
-                keys.push(vec![Span::styled(EFFORT_KEY.to_string(), dim)]);
+                keys.push(vec![Span::styled(l10n::picker_key_effort(), dim)]);
             } else {
-                keys.push(vec![Span::raw(" ".repeat(EFFORT_KEY.width()))]);
+                keys.push(vec![Span::raw(
+                    " ".repeat(l10n::picker_key_effort().width()),
+                )]);
             }
         }
         FooterKeys::Empty => {
             if options.allow_refresh {
                 if picker.status == Status::Failed {
-                    keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
+                    keys.push(vec![Span::styled(l10n::picker_key_retry(), dim)]);
                 } else if picker.status == Status::Ready
                     && !picker.filter.is_empty()
                     && !picker.shown_list_note().is_some_and(|n| n.retryable())
                 {
-                    keys.push(vec![Span::styled("ctrl+r refresh".to_string(), dim)]);
+                    keys.push(vec![Span::styled(l10n::picker_key_refresh(), dim)]);
                 }
             }
             keys.push(vec![Span::styled(esc.to_string(), dim)]);
@@ -959,7 +962,11 @@ fn key_rows(picker: &Picker, cols: usize, total: usize, options: Options<'_>) ->
         FooterKeys::More { open: false },
         FooterKeys::Offer { slider: true },
     ] {
-        for esc in [ESC_CLEAR, ESC_FOLD, ESC_CANCEL] {
+        for esc in [
+            l10n::picker_key_clear(),
+            l10n::picker_key_fold(),
+            l10n::picker_key_cancel(),
+        ] {
             let keys = footer_keys(picker, shown, esc, scope, cols, options);
             most = most.max(key_lines(keys, cols, Some((widest, widest))).len());
         }
@@ -1062,7 +1069,7 @@ fn note_line(picker: &Picker, cols: usize, options: Options<'_>) -> Option<Line<
         .or_else(|| {
             options
                 .replying
-                .then(|| (NEXT_TURN.to_string(), theme::dim()))
+                .then(|| (l10n::picker_next_turn().to_string(), theme::dim()))
         });
     let (text, style) = note?;
     let room = cols.saturating_sub(3);
@@ -1080,25 +1087,23 @@ fn note_line(picker: &Picker, cols: usize, options: Options<'_>) -> Option<Line<
 
 fn empty_text(picker: &Picker, unicode: bool) -> String {
     match picker.status {
-        Status::Loading => if unicode {
-            "loading models…"
-        } else {
-            "loading models..."
-        }
-        .to_string(),
-        Status::Failed => "the model list could not be read".to_string(),
-        Status::Ready if picker.filter.is_empty() && picker.none_configured() => format!(
-            "no providers configured — /login, or configure {}",
-            picker.local_config.as_deref().unwrap_or(".env")
+        Status::Loading => format!(
+            "{}{}",
+            l10n::picker_loading(),
+            if unicode { "…" } else { "..." }
         ),
-        Status::Ready if picker.filter.is_empty() => "no models configured".to_string(),
+        Status::Failed => l10n::picker_unreadable().to_string(),
+        Status::Ready if picker.filter.is_empty() && picker.none_configured() => {
+            l10n::picker_no_providers(&picker.local_config.as_deref().unwrap_or(".env"))
+        }
+        Status::Ready if picker.filter.is_empty() => l10n::picker_no_models().to_string(),
         Status::Ready
             if picker.shown_list_note() == Some(crate::app::openrouter::ListNote::Downloading) =>
         {
             crate::app::openrouter::still_downloading_text()
         }
         Status::Ready if picker.gateway.asked() => crate::app::gateway_list::still_asking_text(),
-        Status::Ready => "no model matches the filter".to_string(),
+        Status::Ready => l10n::picker_no_match().to_string(),
     }
 }
 

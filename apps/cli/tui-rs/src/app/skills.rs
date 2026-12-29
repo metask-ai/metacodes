@@ -484,7 +484,7 @@ pub fn menu_rows(catalog: &BoundCatalog) -> Vec<crate::composer::complete::Slash
         })
         .map(|s| SlashCmd {
             name: intern(format!("/{}", s.name)),
-            desc: intern(s.description.clone()),
+            desc: crate::composer::complete::Desc::Raw(intern(s.description.clone())),
             hint: intern(s.hint.clone()),
             args: if s.takes_args {
                 crate::composer::complete::Args::Required

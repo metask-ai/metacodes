@@ -22,6 +22,7 @@ pub fn generate(english: &str, chinese: &str) -> Result<String, String> {
     }
     let mut names = BTreeSet::new();
     let mut functions = String::new();
+    let mut constants = String::new();
     let mut en = Texts::default();
     let mut zh = Texts::default();
     for (key, message) in &english {
@@ -60,12 +61,18 @@ pub fn generate(english: &str, chinese: &str) -> Result<String, String> {
                 }
             }
         }
+        if plain && let Message::Text(text) = message {
+            let name = name.to_uppercase();
+            writeln!(constants, "pub const {name}: &str = {:?};", unescaped(text))
+                .expect("a string grows");
+        }
         write_function(&mut functions, &name, at, &values, counted);
     }
     let mut out = String::new();
     en.write(&mut out, "EN");
     zh.write(&mut out, "ZH_CN");
     out.push_str(&functions);
+    writeln!(out, "pub mod english {{\n{constants}}}").expect("a string grows");
     Ok(out)
 }
 
