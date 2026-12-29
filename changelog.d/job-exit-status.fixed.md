@@ -1,2 +1,0 @@
-- When a signal ends a background job that metacodes did not stop, `BashOutput` and the completion and Monitor notices name the signal, including when output is hidden. When output is hidden, a job stopped by you or the agent is reported as stopped.
-- On Windows, a background job that exits with a negative code is reported as `exited` with that code. Completion and Monitor notices show the Windows error status when a job ends with one, as `BashOutput` does, including when output is hidden.

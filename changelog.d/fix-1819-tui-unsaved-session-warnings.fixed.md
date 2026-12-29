@@ -1,1 +1,0 @@
-- The terminal interface warns when `/compact` cannot save a session, when a turn remains unsaved while exiting with a background job, or when saving is still pending after exit settlement times out.

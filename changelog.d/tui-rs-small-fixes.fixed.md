@@ -1,7 +1,0 @@
-- For Write and Edit, the permission box shows the actual file when it differs from the requested path, and says when that file is outside the workspace.
-- `/resume` reports why it cannot list saved sessions, and its picker accepts the mouse wheel.
-- On Windows, escape sequences received as key presses during a paste are filtered from the input draft. An Esc key press that opens a paste still acts as a key press.
-- `/goal run` shows the remaining count only when a continuation starts.
-- A cost budget message includes cached input counts when the session used them.
-- When queued permission answers are enabled, the log identifies requests that write a stored password to a file or export a keychain.
-- The banner and `/status` show `not set — /model chooses one` when no Metask model is selected.
