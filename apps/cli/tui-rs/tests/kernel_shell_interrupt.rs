@@ -14,6 +14,12 @@ fn screen_has(s: &Session, needle: &str) -> bool {
     s.lines().iter().any(|l| l.contains(needle))
 }
 
+fn shell_result_has(s: &Session, needle: &str) -> bool {
+    s.lines()
+        .iter()
+        .any(|l| l.contains('⎿') && l.contains(needle))
+}
+
 fn kernel_spawn(provider: &MockProvider, state: &std::path::Path) -> Spawn<'static> {
     Spawn {
         program: BIN,
@@ -76,10 +82,13 @@ fn escape_interrupts_a_running_bang_shell_command() {
     s.wait_for("first frame", |s| s.status().contains("input"));
 
     enter_shell(&mut s, "sleep 20");
-    s.settle(Duration::from_millis(1500));
+    s.wait_for("shell running", |s| s.status().contains("generating"));
+    s.settle(Duration::from_millis(300));
     s.send(ESC);
 
-    let interrupted = s.try_wait_for(Duration::from_secs(5), |s| screen_has(s, "Interrupted"));
+    let interrupted = s.try_wait_for(Duration::from_secs(5), |s| {
+        shell_result_has(s, "Interrupted")
+    });
     assert!(
         interrupted,
         "expected !sleep 20 to be interrupted by Esc within 5s\n{}",
@@ -93,7 +102,9 @@ fn escape_interrupts_a_running_bang_shell_command() {
     s.wait_for("back to input", |s| s.status().contains("input"));
 
     enter_shell(&mut s, "echo after-esc");
-    s.wait_for("follow-up shell output", |s| screen_has(s, "after-esc"));
+    s.wait_for("follow-up shell output", |s| {
+        shell_result_has(s, "after-esc")
+    });
     s.wait_for("idle after follow-up", |s| s.status().contains("input"));
     quit(&mut s);
 }
@@ -108,10 +119,13 @@ fn ctrl_c_interrupts_a_running_bang_shell_command() {
     s.wait_for("first frame", |s| s.status().contains("input"));
 
     enter_shell(&mut s, "sleep 20");
-    s.settle(Duration::from_millis(1500));
+    s.wait_for("shell running", |s| s.status().contains("generating"));
+    s.settle(Duration::from_millis(300));
     s.send(CTRL_C);
 
-    let interrupted = s.try_wait_for(Duration::from_secs(5), |s| screen_has(s, "Interrupted"));
+    let interrupted = s.try_wait_for(Duration::from_secs(5), |s| {
+        shell_result_has(s, "Interrupted")
+    });
     assert!(
         interrupted,
         "expected !sleep 20 to be interrupted by Ctrl+C within 5s\n{}",
@@ -125,7 +139,9 @@ fn ctrl_c_interrupts_a_running_bang_shell_command() {
     s.wait_for("back to input", |s| s.status().contains("input"));
 
     enter_shell(&mut s, "echo after-ctrl-c");
-    s.wait_for("follow-up shell output", |s| screen_has(s, "after-ctrl-c"));
+    s.wait_for("follow-up shell output", |s| {
+        shell_result_has(s, "after-ctrl-c")
+    });
     s.wait_for("idle after follow-up", |s| s.status().contains("input"));
     quit(&mut s);
 }
