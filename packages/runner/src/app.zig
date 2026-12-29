@@ -4638,6 +4638,7 @@ pub const App = struct {
                     app.gemini_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.gemini_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.gemini_client.?.max_tokens_override = app.config.max_tokens;
+                    app.gemini_client.?.model_context = &app.model_context;
                     created_client = true;
                 },
                 .bedrock => if (app.bedrock_client == null) {

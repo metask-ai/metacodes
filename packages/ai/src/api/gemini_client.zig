@@ -30,7 +30,7 @@
 //!     inline_data part,issue #10;图像 **tool_result**(Read 工具)也已做——Gemini 3 系发
 //!     官方 multimodal functionResponse,旧世代发同级 inline_data part,见
 //!     serializeGeminiContent;图像输出/其它媒体仍未做。)
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;没声明的路由不接这个覆盖值。Host 声明和 8192 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明了 gemini 方言时,`--max-tokens` 和 run policy 的 max_tokens override 作为 `maxOutputTokens` 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 或已核实内置 profile 的输出上限按 `min(limit, window / 2)` 外发并作请求预算。没声明的路由、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 1M 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!
 //! 取舍登记:keep_alive=false(每请求新连接)——牺牲真后端连接池(省 TLS 握手)换稳定性;
 //! 流式请求被长流独占,池化收益本就小,且当前 per-job client 用法几乎不复用连接。
@@ -65,6 +65,7 @@ const error_class = @import("error_class.zig");
 const secure = @import("metacodes-base").util.secure;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const model_context_mod = @import("model_context.zig");
+const model_limits_mod = @import("model_limits.zig");
 
 const StreamEvent = api_stream.StreamEvent;
 const StreamHandle = api_stream.StreamHandle;
@@ -278,20 +279,40 @@ pub const GeminiClient = struct {
         return cast(ctx).outputBudgetFor(model).tokens;
     }
     pub fn outputBudgetFor(self: *const GeminiClient, model: []const u8) request_overrides.OutputBudget {
-        return .resolve(
-            request_overrides.geminiOutputLimitField(self.declared_dialect.vendorFor(self.model, model)),
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        const field = request_overrides.geminiOutputLimitField(vendor);
+        const builtin = self.builtinLimitsFor(model, vendor);
+        const window = self.windowForWithBuiltin(model, builtin);
+        return model_limits_mod.resolveOutputBudget(
+            field,
             self.max_tokens_override,
-            self.host_capabilities.maxTokensFor(model),
+            self.host_capabilities,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            window,
             self.max_tokens,
+            model,
+        );
+    }
+    fn builtinLimitsFor(self: *const GeminiClient, model: []const u8, vendor: ?dialect_mod.Vendor) model_limits_mod.KnownLimits {
+        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, .gemini_generate_content, model);
+    }
+    fn windowForWithBuiltin(self: *const GeminiClient, model: []const u8, builtin: model_limits_mod.KnownLimits) context_pressure.Window {
+        return model_limits_mod.resolveWindow(
+            self.host_capabilities,
+            self.model_context,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            self.context_window,
+            model,
         );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         return cast(ctx).windowFor(model).tokens();
     }
     fn windowFor(self: *const GeminiClient, model: []const u8) context_pressure.Window {
-        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return .{ .host_declared = declared };
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return .{ .estimated = w };
-        return .{ .estimated = self.context_window };
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        return self.windowForWithBuiltin(model, self.builtinLimitsFor(model, vendor));
     }
     fn pOutputReserveFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);

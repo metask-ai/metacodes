@@ -20,7 +20,7 @@
 //! **诚实登记——以下未做**:
 //!   - **非流式 pSend**:返回 error.NotImplemented → auto-compact summary 在 OpenAI 路径退化成
 //!     纯丢老消息(compact_summary.summarize catch 兜底,不崩)。
-//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;其余路由不接这个覆盖值,否则本地预算与服务端脱节。Host 声明和 4096 默认只进本地预算,从不外发;context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
+//!   - **max_tokens/context_window**:output 由 `outputBudgetFor` 一处解析。路由声明的厂商有文档字段时(`request_overrides.zig`),`--max-tokens` 和 run policy 的 max_tokens override 外发原值并作请求预算;未显式指定且无 Host 声明时,catalog 或已核实内置 profile 的输出上限按 `min(limit, window / 2)` 外发并作请求预算。其余路由、未知模型和 Host 声明只进本地预算,从不外发;context window 按 Host 声明 > ModelContext > catalog > 已核实内置 profile > 128000 兜底;窗口不是 Host 声明时,窗口水位的输出预留不超过窗口一半。
 //!   - **keep_alive=false**(每请求新连接):牺牲连接池(省 TLS 握手)换稳定性;流式池化收益小。
 //!   - thinking/o1-reasoning、prompt cache、completion(非 chat)。
 //!
@@ -66,6 +66,7 @@ const credential_mod = @import("credential_cell.zig");
 const error_class = @import("error_class.zig");
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const model_context_mod = @import("model_context.zig");
+const model_limits_mod = @import("model_limits.zig");
 const RequestProfile = @import("../provider/request_profile.zig").RequestProfile;
 const chatgpt_claims = @import("../provider/chatgpt_claims.zig");
 const reasoning_capture = api_stream.reasoning_capture;
@@ -258,20 +259,43 @@ pub const OpenAIClient = struct {
     }
     pub fn outputBudgetFor(self: *const OpenAIClient, model: []const u8) request_overrides.OutputBudget {
         const vendor = self.declared_dialect.vendorFor(self.model, model);
-        return .resolve(
-            request_overrides.openaiOutputLimitField(self.protocol, vendor, self.declared_dialect.request_profile),
+        const field = request_overrides.openaiOutputLimitField(self.protocol, vendor, self.declared_dialect.request_profile);
+        const builtin = self.builtinLimitsFor(model, vendor);
+        const window = self.windowForWithBuiltin(model, builtin);
+        return model_limits_mod.resolveOutputBudget(
+            field,
             self.max_tokens_override,
-            self.host_capabilities.maxTokensFor(model),
+            self.host_capabilities,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            window,
             self.max_tokens,
+            model,
+        );
+    }
+    fn builtinLimitsFor(self: *const OpenAIClient, model: []const u8, vendor: ?dialect_mod.Vendor) model_limits_mod.KnownLimits {
+        const wire: @import("../provider/profile.zig").Protocol.Wire = switch (self.protocol) {
+            .chat_completions => .openai_chat,
+            .responses => .openai_responses,
+        };
+        return model_limits_mod.builtinProfileLimits(vendor, self.declared_dialect.request_profile, wire, model);
+    }
+    fn windowForWithBuiltin(self: *const OpenAIClient, model: []const u8, builtin: model_limits_mod.KnownLimits) context_pressure.Window {
+        return model_limits_mod.resolveWindow(
+            self.host_capabilities,
+            self.model_context,
+            if (self.catalog) |*catalog| catalog else null,
+            builtin,
+            self.context_window,
+            model,
         );
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         return cast(ctx).windowFor(model).tokens();
     }
     fn windowFor(self: *const OpenAIClient, model: []const u8) context_pressure.Window {
-        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return .{ .host_declared = declared };
-        if (self.model_context) |mc| if (mc.windowFor(model)) |w| return .{ .estimated = w };
-        return .{ .estimated = self.context_window };
+        const vendor = self.declared_dialect.vendorFor(self.model, model);
+        return self.windowForWithBuiltin(model, self.builtinLimitsFor(model, vendor));
     }
     fn pOutputReserveFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
