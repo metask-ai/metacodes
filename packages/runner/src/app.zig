@@ -6146,6 +6146,7 @@ pub const App = struct {
         const before = app.conversation.activeMessages().len;
         const context_tokens = app.contextTokens();
         const dropped = if (context_tokens > threshold) app.conversation.compact(0) catch 0 else 0;
+        if (dropped > 0) _ = app.saveTranscript();
         const after = app.conversation.activeMessages().len;
         return .{ .dropped = dropped, .before = before, .after = after, .context_tokens = context_tokens, .threshold = threshold };
     }
