@@ -1,0 +1,1 @@
+- Preserve CRLF, mixed LF/CRLF, missing trailing newlines, and UTF-8 BOM headers when applying patches with ApplyPatch, match CRLF and BOM-prefixed first lines from plain LF patches, and support creating, updating, and clearing zero-byte files consistently with patch rollback.
