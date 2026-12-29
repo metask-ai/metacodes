@@ -172,7 +172,7 @@ export type UiAnswer = object | typeof UI_CANCELLED | typeof UI_UNRENDERABLE | n
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
-  /** Full endpoint; empty means the provider's official one. */
+  /** Full endpoint; empty means the provider's official one, or Metask's for `anthropic`. */
   baseUrl?: string;
   workspace?: string;
   workspaceHome?: string;

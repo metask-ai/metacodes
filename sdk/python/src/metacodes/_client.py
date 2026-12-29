@@ -897,7 +897,8 @@ class Session(_NativeHandle):
     """One agent conversation. Runs are synchronous and one at a time.
 
     ``provider`` is ``anthropic``, ``openai``, ``gemini`` or ``bedrock``. ``base_url`` is the
-    full endpoint (empty means the provider's official one); ``api_key``
+    full endpoint (empty means the provider's official one, or Metask's for
+    ``anthropic``); ``api_key``
     defaults to the provider's usual environment variable, then
     ``METACODES_API_KEY``. ``tools`` selects from the Runtime's tools (default:
     all of them, minus shell tools when ``shell`` is ``disabled``).

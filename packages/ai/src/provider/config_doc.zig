@@ -1430,7 +1430,7 @@ test "a pinned global selection round-trips with its resolved offer" {
         .provider_id = Slug.lit("metask"),
         .channel_id = Slug.lit("default"),
         .protocol = "anthropic_messages",
-        .endpoint_url = "https://napi.metask-ai.com/v1/messages",
+        .endpoint_url = "https://gateway.example/v1/messages",
         .request_model_id = "claude-sonnet-4-6",
     });
     var value = RuntimeSelection.pinned(offer_id, 3, .global);
@@ -1593,7 +1593,7 @@ test "session and global selections are separate keys, not one shared slot" {
         .provider_id = Slug.lit("metask"),
         .channel_id = Slug.lit("default"),
         .protocol = "anthropic_messages",
-        .endpoint_url = "https://napi.metask-ai.com/v1/messages",
+        .endpoint_url = "https://gateway.example/v1/messages",
         .request_model_id = "claude-sonnet-4-6",
     });
     const session_offer = OfferId.derive(.{

@@ -6,7 +6,7 @@
 //!
 //! ## 接入点
 //!
-//! - Provider：`packages/ai/src/provider/profiles/metask.zig`（默认 `https://napi.metask-ai.com`，
+//! - Provider：`packages/ai/src/provider/profiles/metask.zig`（默认 `https://www.metask-ai.com`，
 //!   `/v1/messages`）与 `Host.ingestMetask`（登录态网关 `https://www.metask-ai.com`，同时注册
 //!   `/v1/messages` 与 `/v1/chat/completions`）。
 //! - 只能由路由声明（`.dialect = .metask`），不参与按模型名推断。

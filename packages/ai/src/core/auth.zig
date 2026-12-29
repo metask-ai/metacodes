@@ -61,15 +61,6 @@ pub const OAUTH_CLIENT_ID = "metacodes";
 pub const METASK_OAUTH_SCOPE = "read model:invoke";
 /// The loopback path registered for `metacodes`; any port is accepted.
 pub const METASK_CALLBACK_PATH = "/auth/metask/callback";
-/// Where an OAuth sign-in kept in `auth.json` is refreshed. Since #527 the
-/// sign-in is the Metask session (`oauth/metask.json`) and nothing writes one
-/// here, so one found here came from an earlier version's browser sign-in:
-/// napi.metask-ai.com issued it to the client `metacode-cli`, and only that
-/// server can refresh it. Metask keeps that server through the move to www,
-/// so such a sign-in keeps working until the next `/login` replaces it.
-pub const LEGACY_OAUTH_TOKEN_URL = "https://napi.metask-ai.com/oauth/token";
-pub const LEGACY_OAUTH_CLIENT_ID = "metacode-cli";
-const OAUTH_REFRESH_SKEW_SECONDS: i64 = 300;
 const DEFAULT_LOGIN_PORT: u16 = 1455;
 const FALLBACK_LOGIN_PORT: u16 = 1457;
 pub const LOGIN_CALLBACK_TIMEOUT_ENV = "METACODES_LOGIN_CALLBACK_TIMEOUT_MS";
@@ -326,14 +317,14 @@ pub fn resolveCredentialWithEnvFallback(
     defer stored.deinit(allocator);
 
     if (precedence == .oauth_first) {
-        if (try credentialFromStoredOAuth(allocator, &stored, path)) |c| return c;
+        if (try credentialFromStoredOAuth(allocator, &stored)) |c| return c;
         if (cli_api_key) |k| return credentialFromApiKey(allocator, k, .cli_api_key);
         if (env_api_key) |k| return credentialFromApiKey(allocator, k, .env_api_key);
     } else {
         if (cli_api_key) |k| return credentialFromApiKey(allocator, k, .cli_api_key);
         if (env_api_key) |k| return credentialFromApiKey(allocator, k, .env_api_key);
         if (stored.api_key) |k| return credentialFromApiKey(allocator, k, .stored_api_key);
-        if (try credentialFromStoredOAuth(allocator, &stored, path)) |c| return c;
+        if (try credentialFromStoredOAuth(allocator, &stored)) |c| return c;
     }
 
     if (stored.api_key) |k| return credentialFromApiKey(allocator, k, .stored_api_key);
@@ -455,31 +446,12 @@ fn credentialFromApiKey(allocator: std.mem.Allocator, key_raw: []const u8, sourc
     return .{ .bearer_token = try allocator.dupe(u8, key), .source = source };
 }
 
-fn credentialFromStoredOAuth(
-    allocator: std.mem.Allocator,
-    stored: *StoredCredentials,
-    path: ?[]const u8,
-) !?ResolvedCredential {
-    if (stored.oauth) |*o| {
-        if (!std.ascii.eqlIgnoreCase(o.token_type, "Bearer")) return error.UnsupportedTokenType;
-        if (o.access_token.len == 0) return error.InvalidCredentials;
-        if (o.refresh_token.len == 0) return error.InvalidCredentials;
-        if (o.expires_at <= nowUnixSeconds() + OAUTH_REFRESH_SKEW_SECONDS) {
-            const save_path = path orelse return error.NoHome;
-            var refreshed: ?OAuthCredential = try refreshOAuthCredential(allocator, o);
-            errdefer if (refreshed) |*r| r.deinit(allocator);
-            try saveToPath(allocator, save_path, .{
-                .api_key = stored.api_key,
-                .oauth = refreshed.?,
-                .selected_model = stored.selected_model,
-                .reasoning_effort = stored.reasoning_effort,
-            });
-            o.deinit(allocator);
-            stored.oauth = refreshed.?;
-            refreshed = null;
-        }
-    } else return null;
-    return .{ .bearer_token = try allocator.dupe(u8, stored.oauth.?.access_token), .source = .stored_oauth };
+fn credentialFromStoredOAuth(allocator: std.mem.Allocator, stored: *const StoredCredentials) !?ResolvedCredential {
+    const oauth = stored.oauth orelse return null;
+    if (!std.ascii.eqlIgnoreCase(oauth.token_type, "Bearer")) return error.UnsupportedTokenType;
+    if (oauth.access_token.len == 0) return error.InvalidCredentials;
+    if (oauth.expires_at <= nowUnixSeconds()) return error.OAuthLoginRequired;
+    return .{ .bearer_token = try allocator.dupe(u8, oauth.access_token), .source = .stored_oauth };
 }
 
 pub fn resolveStoredOAuthBearer(allocator: std.mem.Allocator, state_root: []const u8) !?[]u8 {
@@ -493,7 +465,7 @@ pub fn resolveStoredOAuthBearer(allocator: std.mem.Allocator, state_root: []cons
         else => return err,
     };
     defer stored.deinit(allocator);
-    const credential = (try credentialFromStoredOAuth(allocator, &stored, path)) orelse return null;
+    const credential = (try credentialFromStoredOAuth(allocator, &stored)) orelse return null;
     return credential.bearer_token;
 }
 
@@ -546,7 +518,7 @@ pub fn clearDefault(allocator: std.mem.Allocator, state_root: []const u8) !void 
 }
 
 pub fn importOAuthTokenResponse(allocator: std.mem.Allocator, body: []const u8, now_seconds: i64) !StoredCredentials {
-    return .{ .oauth = try parseOAuthTokenResponse(allocator, body, now_seconds, .required, null) };
+    return .{ .oauth = try parseOAuthTokenResponse(allocator, body, now_seconds) };
 }
 
 pub const BrowserLoginOptions = struct {
@@ -1067,7 +1039,7 @@ fn exchangeAuthorizationCode(
 }
 
 fn postTokenForm(allocator: std.mem.Allocator, form: []const u8) ![]u8 {
-    const url = try oauthTokenUrl(allocator, .metask);
+    const url = try oauthTokenUrl(allocator);
     defer allocator.free(url);
     const uri = std.Uri.parse(url) catch return error.InvalidOAuthTokenUrl;
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
@@ -1099,14 +1071,10 @@ fn postTokenForm(allocator: std.mem.Allocator, form: []const u8) ![]u8 {
     return response_body;
 }
 
-const RefreshTokenPolicy = enum { required, optional_replacement };
-
 fn parseOAuthTokenResponse(
     allocator: std.mem.Allocator,
     body: []const u8,
     now_seconds: i64,
-    refresh_policy: RefreshTokenPolicy,
-    previous_refresh_token: ?[]const u8,
 ) !OAuthCredential {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
@@ -1114,13 +1082,7 @@ fn parseOAuthTokenResponse(
     const obj = parsed.value.object;
     const access = try dupNonEmptyString(allocator, obj, "access_token");
     errdefer secureFree(allocator, access);
-    const refresh = if (getString(obj, "refresh_token")) |v| blk: {
-        if (v.len == 0) return error.MalformedTokenResponse;
-        break :blk try allocator.dupe(u8, v);
-    } else switch (refresh_policy) {
-        .required => return error.MalformedTokenResponse,
-        .optional_replacement => if (previous_refresh_token) |prev| try allocator.dupe(u8, prev) else return error.MalformedTokenResponse,
-    };
+    const refresh = try dupNonEmptyString(allocator, obj, "refresh_token");
     errdefer secureFree(allocator, refresh);
     const token_type_raw = getString(obj, "token_type") orelse return error.MalformedTokenResponse;
     if (!std.ascii.eqlIgnoreCase(token_type_raw, "Bearer")) return error.UnsupportedTokenType;
@@ -1234,72 +1196,14 @@ fn checkFilePrivate(path: []const u8) !void {
     _ = pfs.close(fd);
 }
 
-fn refreshOAuthCredential(allocator: std.mem.Allocator, old: *const OAuthCredential) !OAuthCredential {
-    const body = try buildRefreshRequestBody(allocator, old.refresh_token);
-    defer secureFree(allocator, body);
-    // `auth.json`'s sign-in is an earlier version's: napi issued it.
-    const url = try oauthTokenUrl(allocator, .legacy_napi);
-    defer allocator.free(url);
-    const uri = std.Uri.parse(url) catch return error.InvalidOAuthTokenUrl;
-
-    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
-    defer io_runtime.deinit();
-    var http_client = std.http.Client{ .allocator = allocator, .io = io_runtime.io() };
-    defer http_client.deinit();
-
-    var req = http_client.request(.POST, uri, .{
-        // Only the token endpoint can answer a grant it received.
-        .redirect_behavior = no_redirects,
-        .extra_headers = &.{
-            .{ .name = "content-type", .value = "application/x-www-form-urlencoded" },
-            .{ .name = "accept", .value = "application/json" },
-        },
-    }) catch return error.OAuthRefreshFailed;
-    defer req.deinit();
-
-    http_connection.sendBodyComplete(&req, body) catch return error.OAuthRefreshFailed;
-    var redirect_buf: [4096]u8 = undefined;
-    const http_response = http_connection.receiveHead(&req, &redirect_buf) catch return error.OAuthRefreshFailed;
-    const status = ResponseStatus.capture(&http_response);
-
-    var transfer_buf: [8192]u8 = undefined;
-    const body_reader = http_connection.bodyReader(&http_response, &transfer_buf);
-    const response_body = body_reader.allocRemaining(allocator, std.Io.Limit.limited(256 * 1024)) catch return error.OAuthRefreshFailed;
-    defer secureFree(allocator, response_body);
-
-    if (!status.isOk()) {
-        return classifyOAuthEndpointError(status.code, response_body);
-    }
-    return parseOAuthTokenResponse(allocator, response_body, nowUnixSeconds(), .optional_replacement, old.refresh_token);
-}
-
-/// The OAuth servers a token request goes to: www for the browser sign-in's
-/// code exchange (#527), napi to refresh a sign-in it issued
-/// (`LEGACY_OAUTH_TOKEN_URL`).
-const TokenEndpoint = enum { metask, legacy_napi };
-
-/// `METACODE_OAUTH_TOKEN_URL` (a local server, a test's mock), else the
-/// endpoint's own.
-fn oauthTokenUrl(allocator: std.mem.Allocator, endpoint: TokenEndpoint) ![]u8 {
+/// `METACODE_OAUTH_TOKEN_URL` (a local server, a test's mock), else Metask's
+/// own.
+fn oauthTokenUrl(allocator: std.mem.Allocator) ![]u8 {
     if (try platform_paths.envUtf8(allocator, OAUTH_TOKEN_URL_ENV)) |p| {
         defer allocator.free(p);
         return allocator.dupe(u8, p);
     }
-    return allocator.dupe(u8, switch (endpoint) {
-        .metask => METASK_OAUTH_TOKEN_URL,
-        .legacy_napi => LEGACY_OAUTH_TOKEN_URL,
-    });
-}
-
-/// The refresh grant for `auth.json`'s sign-in, as the client napi issued it
-/// to (`LEGACY_OAUTH_CLIENT_ID`).
-fn buildRefreshRequestBody(allocator: std.mem.Allocator, refresh_token: []const u8) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    try appendFormField(&aw.writer, "grant_type", "refresh_token", true);
-    try appendFormField(&aw.writer, "client_id", LEGACY_OAUTH_CLIENT_ID, false);
-    try appendFormField(&aw.writer, "refresh_token", refresh_token, false);
-    return try aw.toOwnedSlice();
+    return allocator.dupe(u8, METASK_OAUTH_TOKEN_URL);
 }
 
 pub fn appendFormField(writer: *std.Io.Writer, name: []const u8, value: []const u8, first: bool) !void {
@@ -1515,20 +1419,12 @@ test "a Metask browser sign-in asks www for model access as metacodes, back on i
     try std.testing.expect(std.mem.indexOf(u8, url, "&scope=read%20model%3Ainvoke&") != null);
 }
 
-test "an auth.json sign-in from before #527 refreshes where it was issued: napi, as metacode-cli" {
-    const a = std.testing.allocator;
-    const body = try buildRefreshRequestBody(a, "old refresh/1");
-    defer a.free(body);
-    try std.testing.expectEqualStrings("grant_type=refresh_token&client_id=metacode-cli&refresh_token=old%20refresh%2F1", body);
-    // The override (a local server, a test's mock) serves both endpoints.
+test "a browser sign-in's code goes to Metask's token endpoint" {
     if (std.c.getenv(OAUTH_TOKEN_URL_ENV) != null) return error.SkipZigTest;
-    const refresh_url = try oauthTokenUrl(a, .legacy_napi);
-    defer a.free(refresh_url);
-    try std.testing.expectEqualStrings("https://napi.metask-ai.com/oauth/token", refresh_url);
-    // A new browser sign-in's code goes to www.
-    const exchange_url = try oauthTokenUrl(a, .metask);
-    defer a.free(exchange_url);
-    try std.testing.expectEqualStrings("https://www.metask-ai.com/api/oauth/token", exchange_url);
+    const a = std.testing.allocator;
+    const url = try oauthTokenUrl(a);
+    defer a.free(url);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/api/oauth/token", url);
 }
 
 test "the loopback wait returns the code a valid callback carries" {

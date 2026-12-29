@@ -348,7 +348,7 @@ test "a key route lists the Metask gateway, or the address --base-url would rout
     try testing.expectError(error.InsecureEndpoint, keyMessagesUrl(&buffer, "http://gateway.example.com"));
 }
 
-test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
+test "matchesKeyGateway matches the built-in and METASK_API_BASE_URL origins" {
     const paths = @import("platform").paths;
     const saved = if (std.c.getenv("METASK_API_BASE_URL")) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
     defer {
@@ -359,9 +359,9 @@ test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
     }
     paths.unsetEnv("METASK_API_BASE_URL");
     try testing.expectEqualStrings(metask_profile.BASE_URL, keyBaseUrl());
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/chat/completions"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/chat/completions"));
     try testing.expect(!matchesKeyGateway("https://api.openai.com/v1/chat/completions"));
     try testing.expect(!matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
     try testing.expect(!matchesKeyGateway(null));
@@ -370,7 +370,7 @@ test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
     try testing.expectEqualStrings("http://127.0.0.1:9000", keyBaseUrl());
     try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
     try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/chat/completions"));
-    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://www.metask-ai.com/v1/messages"));
     try testing.expect(!matchesKeyGateway("http://127.0.0.1:9001/v1/messages"));
 }
 

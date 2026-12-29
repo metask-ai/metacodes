@@ -470,7 +470,7 @@ test "L2 redirect: every HTTP request in src names its redirect policy" {
         return error.RedirectPolicyMissing;
     }
     // Moves with the inventory: fewer means the scan stopped seeing them.
-    try std.testing.expect(sites >= 17);
+    try std.testing.expect(sites >= 16);
 }
 
 const RequestCall = struct { options_start: usize, end: usize };
