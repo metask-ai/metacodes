@@ -93,6 +93,12 @@ pub fn runWindowObserved(
             spawned += 1;
             continue;
         }
+        var drained: usize = 0;
+        while (drained < spawned) : (drained += 1) {
+            const index = pop_completed(completion_ctx);
+            on_complete(observer_ctx, &jobs[index]);
+        }
+        spawned = 0;
         disable_queue(job);
         run(job);
         on_complete(observer_ctx, job);

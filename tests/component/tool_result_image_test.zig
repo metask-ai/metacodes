@@ -1981,3 +1981,33 @@ test "L2 image budget: projecting out an older delivered image only degrades the
     try std.testing.expect(std.mem.indexOf(u8, rec.notifications.items[0], "image 4 of 4") != null);
     try std.testing.expect(std.mem.startsWith(u8, rec.notifications.items[1], cleared_prefix));
 }
+
+test "L2 image budget: refused delivered images do not consume budget or get degraded (#1797)" {
+    const a = std.testing.allocator;
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendText(.user, "refused image turn");
+    try appendLargeImageTurn(&conv, a, "t_refused", 'R', 6_000_000);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try std.testing.expect(try conv.markLastTurnRefused());
+
+    const blocks = try a.alloc(cc.core_message.Block, 2);
+    for (blocks, "XY") |*b, fill| {
+        const data = try a.alloc(u8, 6_000_000);
+        @memset(data, fill);
+        b.* = .{ .image = .{ .media_type = try a.dupe(u8, "image/png"), .data = data } };
+    }
+    try conv.append(.{ .role = .user, .blocks = blocks });
+
+    const out = try cc.result_projection.trimUndeliveredImageBytes(&conv, .{
+        .image_cap = 10_000_000,
+        .request_cap = 16_000_000,
+        .max_extra_placeholder_bytes = 2_000_000,
+    });
+    try std.testing.expectEqual(@as(usize, 1), out.degraded);
+    try std.testing.expect(conv.messages.items[3].blocks[0] == .image);
+    try std.testing.expect(conv.messages.items[3].blocks[1] == .text);
+    try std.testing.expect(std.mem.indexOf(u8, conv.messages.items[3].blocks[1].text, "image 2 of 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conv.messages.items[2].blocks[0].tool_result.content, "image/png") != null);
+}

@@ -157,14 +157,13 @@ pub const McpSession = struct {
             // Once registration succeeds, appendAssumeCapacity cannot strand a
             // registry entry pointing at a freed binding.
             try self.bindings.ensureUnusedCapacity(self.allocator, 1);
-            try registry.registerMcpDefinitionBody(.{
+            try registry.registerMcpDefinitionBodyWithReadOnlyHint(.{
                 .name = full_name,
                 .description = desc,
                 .input_schema = input_schema,
                 .deferred = true,
                 .mcp_server = server_prefix,
-            }, executeMcpToolBody, binding, server_prefix);
-            registry.setMcpReadOnlyHint(full_name, canonical.isReadOnlyAnnotationValue(tool_v.object.get("annotations")));
+            }, executeMcpToolBody, binding, server_prefix, canonical.isReadOnlyAnnotationValue(tool_v.object.get("annotations")));
             self.bindings.appendAssumeCapacity(binding);
         }
     }

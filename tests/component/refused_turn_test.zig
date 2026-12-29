@@ -377,3 +377,110 @@ test "RefusedTurns tracks refused user turns, merges overlaps, respects retries 
     try conv.replaceUserMessage(try MessagePosition.fromOrdinal(4), &.{.{ .text = "edited" }});
     try std.testing.expect(!conv.isRefused(3));
 }
+
+test "L2 #1746: retrying a second consecutive refusal never resends the earlier refused prompt" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &root_buf);
+
+    const r1_sse = try textSseAlloc(a, "m1", "NOPE-A", "refusal");
+    defer a.free(r1_sse);
+    const r2_sse = try textSseAlloc(a, "m2", "NOPE-B", "refusal");
+    defer a.free(r2_sse);
+    const r3_sse = try textSseAlloc(a, "m3", "RETRY-B-OK", "end_turn");
+    defer a.free(r3_sse);
+
+    var server = try harness.MockServer.startCassette(&.{ r1_sse, r2_sse, r3_sse }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+    defer client.deinit();
+
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    const defs = try core.tools.toToolDefinitions(a);
+    defer a.free(defs);
+
+    const r1 = try runPrompt(a, &conversation, &client, defs, root, "REFUSED-A");
+    try std.testing.expectEqual(StopReason.api_error, r1.stop_reason);
+
+    const r2 = try runPrompt(a, &conversation, &client, defs, root, "REFUSED-B");
+    try std.testing.expectEqual(StopReason.api_error, r2.stop_reason);
+
+    try conversation.rollbackToLastUser();
+    const r3 = try rerunConversation(a, &conversation, &client, defs, root);
+    try std.testing.expectEqual(StopReason.end_turn, r3.stop_reason);
+
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expect(bodyHas(server, 0, "REFUSED-A"));
+    try std.testing.expect(!bodyHas(server, 1, "REFUSED-A"));
+    try std.testing.expect(bodyHas(server, 1, "REFUSED-B"));
+    try std.testing.expect(!bodyHas(server, 2, "REFUSED-A"));
+    try std.testing.expect(bodyHas(server, 2, "REFUSED-B"));
+}
+
+test "L2 #1746: refusal after mid-turn compaction hides the remaining active tool tail and summary" {
+    const a = std.testing.allocator;
+    const msg = core.message;
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+
+    try conv.appendText(.user, "prior");
+    try conv.appendText(.assistant, "prior reply");
+    try conv.appendText(.user, "refused prompt behind boundary");
+    const call_blocks = try a.alloc(msg.Block, 1);
+    call_blocks[0] = .{ .tool_use = .{
+        .id = try a.dupe(u8, "tc1"),
+        .name = try a.dupe(u8, "Read"),
+        .input = try a.dupe(u8, "{}"),
+    } };
+    try conv.append(.{ .role = .assistant, .blocks = call_blocks });
+    const res_blocks = try a.alloc(msg.Block, 1);
+    res_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tc1"),
+        .content = try a.dupe(u8, "tool tail"),
+    } };
+    try conv.append(.{ .role = .user, .blocks = res_blocks });
+
+    try conv.restoreCompactState(3, "REFUSED-SUMMARY-SECRET");
+
+    try std.testing.expect(try conv.markLastTurnRefused());
+    try std.testing.expect(conv.compact_summary == null);
+    try std.testing.expect(conv.isRefused(2));
+    try std.testing.expect(conv.isRefused(3));
+    try std.testing.expect(conv.isRefused(4));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &root_buf);
+
+    const followup_sse = try textSseAlloc(a, "m_after", "AFTER-COMPACT-OK", "end_turn");
+    defer a.free(followup_sse);
+    var server = try harness.MockServer.startCassette(&.{followup_sse}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "key", "model", url);
+    defer client.deinit();
+
+    const defs = try core.tools.toToolDefinitions(a);
+    defer a.free(defs);
+    const res = try runPrompt(a, &conv, &client, defs, root, "UNRELATED-AFTER-COMPACT");
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(bodyHas(server, 0, "UNRELATED-AFTER-COMPACT"));
+    try std.testing.expect(!bodyHas(server, 0, "refused prompt behind boundary"));
+    try std.testing.expect(!bodyHas(server, 0, "tc1"));
+    try std.testing.expect(!bodyHas(server, 0, "tool tail"));
+    try std.testing.expect(!bodyHas(server, 0, "REFUSED-SUMMARY-SECRET"));
+}

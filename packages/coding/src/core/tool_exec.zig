@@ -1949,8 +1949,6 @@ fn spawnJob(job: *Job) std.Thread.SpawnError!std.Thread {
     return @import("platform").thread.spawn(.full, runJob, .{job});
 }
 
-/// Spawner injection exists solely to make the resource-exhaustion fallback
-/// deterministic in tests. Production always passes `spawnJob`.
 fn disableJobCompletion(job: *Job) void {
     job.completion = null;
 }
@@ -1960,6 +1958,8 @@ fn notifyJobComplete(ctx: NotifyContext, job: *const Job) void {
     obs.notify(ctx.slotIndex(job.slot), job.slot, jobFailed(job));
 }
 
+/// Spawner injection exists solely to make the resource-exhaustion fallback
+/// deterministic in tests. Production always passes `spawnJob`.
 fn runConcurrentBatchWithSpawner(
     batch: []Slot,
     base_ctx: *const ToolContext,
@@ -2301,6 +2301,85 @@ test "thread spawn fallback observes fatal before starting the next job" {
         runConcurrentBatchWithSpawner(&slots, &ctx, a, .{ .bytes = [_]u8{'0'} ** 12 }, alwaysFailSpawn),
     );
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
+}
+
+test "observed spawn fallback drains already-spawned completions before running synchronously" {
+    const State = struct {
+        mutex: @import("platform").sync.Mutex = .{},
+        cond: @import("platform").sync.Condition = .{},
+        first_observed: bool = false,
+        fallback_saw_first: bool = false,
+        order: [2]usize = .{ 99, 99 },
+        order_len: usize = 0,
+        spawns: usize = 0,
+
+        fn dispatch(raw: *const anyopaque, tool_ctx: *const tools_mod.ToolContext, name: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (std.mem.eql(u8, name, "FallbackJob")) {
+                self.mutex.lock();
+                self.fallback_saw_first = self.first_observed;
+                self.mutex.unlock();
+                return .{ .ok = tools_mod.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "fallback")) };
+            }
+            return .{ .ok = tools_mod.ToolResultBody.initInline(try tool_ctx.allocator.dupe(u8, "spawned")) };
+        }
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+        fn metadata(_: *const anyopaque, _: []const u8) ?tools_mod.ToolMeta {
+            return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+        }
+        fn dispatcher(self: *@This()) tools_mod.ToolDispatcher {
+            return .{ .ctx = @ptrCast(self), .dispatchFn = dispatch, .metadataFn = metadata, .nameAtFn = nameAt };
+        }
+        fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const Slot, failed: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (failed or slot.content == null) return;
+            self.mutex.lock();
+            if (self.order_len < self.order.len) {
+                self.order[self.order_len] = slot_index;
+                self.order_len += 1;
+            }
+            if (slot_index == 0) self.first_observed = true;
+            self.cond.broadcast();
+            self.mutex.unlock();
+        }
+    };
+    const Spawner = struct {
+        var state_ptr: *State = undefined;
+        fn call(job: *Job) std.Thread.SpawnError!std.Thread {
+            const idx = state_ptr.spawns;
+            state_ptr.spawns += 1;
+            if (idx == 0) return spawnJob(job);
+            return error.SystemResources;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var state = State{};
+    Spawner.state_ptr = &state;
+    var ctx = tools_mod.ToolContext{ .allocator = a, .tool_dispatcher = state.dispatcher() };
+    var slots = [_]Slot{
+        .{ .decision = .run, .name = "SpawnedJob", .id = "1", .input = "{}" },
+        .{ .decision = .run, .name = "FallbackJob", .id = "2", .input = "{}" },
+    };
+    defer for (&slots) |*slot| slot.deinit(a);
+
+    try runConcurrentBatchWithSpawnerObserved(
+        &slots,
+        &ctx,
+        a,
+        .{ .bytes = [_]u8{'0'} ** 12 },
+        Spawner.call,
+        .{
+            .all_slots = &slots,
+            .observer = .{ .ctx = &state, .onCompleteFn = State.onComplete },
+        },
+    );
+    try std.testing.expect(state.fallback_saw_first);
+    try std.testing.expectEqual(@as(usize, 2), state.order_len);
+    try std.testing.expectEqual(@as(usize, 0), state.order[0]);
+    try std.testing.expectEqual(@as(usize, 1), state.order[1]);
 }
 
 test "serial host fatal stops before the next slot" {

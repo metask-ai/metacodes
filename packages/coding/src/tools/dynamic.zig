@@ -281,6 +281,17 @@ pub const DynRegistry = struct {
         ctx_ptr: ?*anyopaque,
         server_name: []const u8,
     ) !void {
+        return self.registerMcpDefinitionBodyWithReadOnlyHint(definition, execute, ctx_ptr, server_name, false);
+    }
+
+    pub fn registerMcpDefinitionBodyWithReadOnlyHint(
+        self: *DynRegistry,
+        definition: json.ToolDefinition,
+        execute: DynExecuteBodyFn,
+        ctx_ptr: ?*anyopaque,
+        server_name: []const u8,
+        read_only_hint: bool,
+    ) !void {
         if (server_name.len == 0) return error.InvalidMcpServerName;
         if (definition.server_type != null or !std.mem.eql(u8, definition.input_schema.type, "object"))
             return error.InvalidDynamicDefinition;
@@ -292,20 +303,12 @@ pub const DynRegistry = struct {
             ctx_ptr,
             true,
             server_name,
-            .{ .borrowed_input_schema = definition.input_schema, .category = .execute },
+            .{
+                .borrowed_input_schema = definition.input_schema,
+                .category = .execute,
+                .read_only_hint = read_only_hint,
+            },
         );
-    }
-
-    /// Register a definition owned by an immutable plugin snapshot. Strings
-    /// used for lookup/display are still copied; nested schema storage remains
-    /// borrowed so arbitrary JSON Schema can be advertised without a lossy
-    /// required-fields projection.
-    pub fn setMcpReadOnlyHint(self: *DynRegistry, name: []const u8, value: bool) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const entry = self.findLocked(name) orelse return;
-        if (entry.mcp_server == null) return;
-        entry.read_only_hint = value;
     }
 
     pub fn isMcpReadOnlyHint(self: *const DynRegistry, name: []const u8) bool {
@@ -313,6 +316,10 @@ pub const DynRegistry = struct {
         return entry.mcp_server != null and entry.read_only_hint;
     }
 
+    /// Register a definition owned by an immutable plugin snapshot. Strings
+    /// used for lookup/display are still copied; nested schema storage remains
+    /// borrowed so arbitrary JSON Schema can be advertised without a lossy
+    /// required-fields projection.
     pub fn registerBorrowedDefinition(
         self: *DynRegistry,
         definition: json.ToolDefinition,
@@ -360,6 +367,7 @@ pub const DynRegistry = struct {
     const Extra = struct {
         borrowed_input_schema: ?json.InputSchema = null,
         category: ?ToolCategory = null,
+        read_only_hint: bool = false,
     };
 
     fn registerImpl(
@@ -404,6 +412,7 @@ pub const DynRegistry = struct {
             .mcp_server = server_owned,
             .borrowed_input_schema = extra.borrowed_input_schema,
             .category = extra.category,
+            .read_only_hint = mcp_server != null and extra.read_only_hint,
         };
         self.entries.appendAssumeCapacity(entry);
     }

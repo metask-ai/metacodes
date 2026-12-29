@@ -208,7 +208,7 @@ const RefusedTurns = struct {
         var merged = false;
         while (self.ranges.items.len > 0) {
             const last = self.ranges.items[self.ranges.items.len - 1];
-            if (merged_start > last.end) break;
+            if (merged_start >= last.end) break;
             merged_start = @min(merged_start, last.start);
             merged_end = @max(merged_end, last.end);
             _ = self.ranges.pop();
@@ -318,10 +318,14 @@ pub const Conversation = struct {
         defer _ = self.snapshot_mutex.unlock();
         const start = self.activeStart();
         var i = self.messages.items.len;
-        while (i > start) {
+        while (i > 0) {
             i -= 1;
             if (isUserPrompt(self.messages.items[i])) {
                 try self.refused_turns.record(self.allocator, i, self.messages.items.len);
+                if (i < start) {
+                    if (self.compact_summary) |s| self.allocator.free(s);
+                    self.compact_summary = null;
+                }
                 self.mutation_version +%= 1;
                 self.usage_anchor = null;
                 return true;

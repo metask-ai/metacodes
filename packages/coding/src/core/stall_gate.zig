@@ -266,7 +266,7 @@ fn updateNormalizedInput(h: *std.hash.Wyhash, input: []const u8) void {
     var buf: [8192]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     var parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), input, .{}) catch {
-        h.update(input);
+        h.update("?");
         return;
     };
     defer parsed.deinit();
@@ -277,7 +277,7 @@ fn updateNormalizedInput(h: *std.hash.Wyhash, input: []const u8) void {
         h.update("J");
         h.update(&digest);
     } else {
-        h.update(input);
+        h.update("?");
     }
 }
 
@@ -1291,12 +1291,11 @@ test "readSlotWithContext keys read-only external MCP tools by normalized input 
     };
     var dyn = @import("../tools/dynamic.zig").DynRegistry.init(testing.allocator);
     defer dyn.deinit();
-    try dyn.registerMcpDefinitionBody(.{
+    try dyn.registerMcpDefinitionBodyWithReadOnlyHint(.{
         .name = "mcp__plc__qa_audit",
         .description = "audit",
         .input_schema = .{ .type = "object" },
-    }, DynFixture.exec, null, "plc");
-    dyn.setMcpReadOnlyHint("mcp__plc__qa_audit", true);
+    }, DynFixture.exec, null, "plc", true);
     try dyn.registerMcpDefinitionBody(.{
         .name = "mcp__plc__mutate",
         .description = "mutate",
@@ -1304,4 +1303,45 @@ test "readSlotWithContext keys read-only external MCP tools by normalized input 
     }, DynFixture.exec, null, "plc");
     try testing.expect(readSlotWithContext(&ro_1, null, &dyn).?.evidence.? != readSlotWithContext(&ro_2, null, &dyn).?.evidence.?);
     try testing.expectEqual(readSlotWithContext(&rw_1, null, &dyn).?.evidence.?, readSlotWithContext(&rw_2, null, &dyn).?.evidence.?);
+}
+
+test "queryObservationKey falls back to result-only evidence when JSON canonicalization exceeds limits" {
+    const a = testing.allocator;
+    var big_a: std.ArrayList(u8) = .empty;
+    defer big_a.deinit(a);
+    var big_b: std.ArrayList(u8) = .empty;
+    defer big_b.deinit(a);
+
+    try big_a.appendSlice(a, "{");
+    try big_b.appendSlice(a, "{ ");
+    for (0..140) |i| {
+        if (i > 0) {
+            try big_a.appendSlice(a, ",");
+            try big_b.appendSlice(a, ", ");
+        }
+        try big_a.print(a, "\"k{d}\":{d}", .{ i, i });
+        try big_b.print(a, "\"k{d}\" : {d}", .{ 139 - i, 139 - i });
+    }
+    try big_a.appendSlice(a, "}");
+    try big_b.appendSlice(a, " }");
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", big_a.items, "AVAILABLE"),
+        queryObservationKey("mcp__s__q", big_b.items, "AVAILABLE"),
+    );
+    try testing.expect(
+        queryObservationKey("mcp__s__q", big_a.items, "AVAILABLE") !=
+            queryObservationKey("mcp__s__q", big_a.items, "BUSY"),
+    );
+
+    const pad = try a.alloc(u8, 9000);
+    defer a.free(pad);
+    @memset(pad, 'x');
+    const huge_a = try std.fmt.allocPrint(a, "{{\"p\":\"{s}\"}}", .{pad});
+    defer a.free(huge_a);
+    const huge_b = try std.fmt.allocPrint(a, "{{ \"p\" : \"{s}\" }}", .{pad});
+    defer a.free(huge_b);
+    try testing.expectEqual(
+        queryObservationKey("mcp__s__q", huge_a, "AVAILABLE"),
+        queryObservationKey("mcp__s__q", huge_b, "AVAILABLE"),
+    );
 }
