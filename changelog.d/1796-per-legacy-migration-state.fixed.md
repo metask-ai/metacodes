@@ -1,0 +1,1 @@
+- Startup session migration now tracks fingerprints, signatures, and notice digests per legacy state directory in `.migration-state`, so alternating startups between two legacy directories no longer triggers full rescans or repeats migration notices.
