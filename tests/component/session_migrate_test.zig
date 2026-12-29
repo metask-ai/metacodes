@@ -876,6 +876,77 @@ test "L2 session_migrate: resuming a session deleted after lookup fails without 
     try std.testing.expect(!try pathExists(a, new_dir));
 }
 
+test "L2 session_migrate: clearing after --resume opens and persists a new session directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const state_root = try std.fmt.allocPrint(a, "{s}/state", .{base});
+    defer a.free(state_root);
+    const sessions_root = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(sessions_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const original_dir = try transcript.sessionDir(a, .{ .path = sessions_root }, cwd, sid);
+    defer a.free(original_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"resumed\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second\"}]}\n";
+    try writeFile(a, original_dir, "meta.json", meta);
+    try writeFile(a, original_dir, "transcript.jsonl", tr);
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+
+    var rotated_dir_owned: ?[]u8 = null;
+    defer if (rotated_dir_owned) |d| a.free(d);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = state_root;
+        config.sessions_root = sessions_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        const resumed = try app.resumePersistedConversation();
+        try std.testing.expectEqual(@as(usize, 2), resumed.messages);
+
+        app.clearConversation();
+        try std.testing.expect(!std.mem.eql(u8, app.session_id.asSlice(), sid.asSlice()));
+        try std.testing.expect(app.transcript_writer != null);
+        try std.testing.expect(app.transcript_meta_error == null);
+        const next_dir = app.sessionDir() orelse return error.TestUnexpectedResult;
+        rotated_dir_owned = try a.dupe(u8, next_dir);
+
+        try app.conversation.appendText(.user, "after clear");
+        app.persistTranscript();
+    }
+
+    const rotated_tr = try readFile(a, rotated_dir_owned.?, "transcript.jsonl");
+    defer a.free(rotated_tr);
+    try std.testing.expect(std.mem.indexOf(u8, rotated_tr, "after clear") != null);
+
+    const original_tr = try readFile(a, original_dir, "transcript.jsonl");
+    defer a.free(original_tr);
+    try std.testing.expectEqualStrings(tr, original_tr);
+}
+
 test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAlreadyOpen and falls back cleanly to legacy dir on migration failure" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

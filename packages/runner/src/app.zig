@@ -1444,7 +1444,7 @@ pub const App = struct {
             app.initBorrowedSessionDir() catch |err| {
                 @import("metacodes-internal").util.log.warn("transcript", "borrowed session dir failed: {s}", .{@errorName(err)});
             };
-        } else if (bound or config.session_id != null) app.initTranscriptWriter() catch |err| {
+        } else if (bound or config.session_id != null) app.initTranscriptWriter(if (config.resume_session != null) .resume_existing else .create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
 
@@ -1931,7 +1931,7 @@ pub const App = struct {
     /// a session-scoped choice and the first turn have somewhere to persist.
     fn adoptBoundRoute(app: *App, origin: route_state_mod.CredentialOrigin) void {
         app.route_state = .{ .bound = origin };
-        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter() catch |err| {
+        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter(.create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
     }
@@ -5044,7 +5044,7 @@ pub const App = struct {
         app.transcript_meta_error = null;
         app.publishSessionDir();
         // An unbound session opens its directory when a route binds (#484).
-        if (app.route_state == .bound) app.initTranscriptWriter() catch |err| {
+        if (app.route_state == .bound) app.initTranscriptWriter(.create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "rotate writer failed: {s}", .{@errorName(err)});
         };
         // R4-3:goal 属于被转走的旧会话——不清则旧 goal 记进新会话目录、用量记错账,
@@ -5184,11 +5184,13 @@ pub const App = struct {
         }
     }
 
-    fn initTranscriptWriter(app: *App) !void {
+    const TranscriptOpenMode = enum { create_or_open, resume_existing };
+
+    fn initTranscriptWriter(app: *App, mode: TranscriptOpenMode) !void {
         app.transcript_not_opened = null;
         var tries: usize = 1;
         while (true) : (tries += 1) {
-            return app.openTranscriptWriter() catch |err| {
+            return app.openTranscriptWriter(mode) catch |err| {
                 if (@as(anyerror, err) == error.MovedMeanwhile) {
                     if (tries < 3) continue;
                     app.transcript_meta_error = error.MigrationLockBusy;
@@ -5204,7 +5206,7 @@ pub const App = struct {
         std.debug.print("Another process is moving saved sessions to the shared sessions directory; waiting for it...\n", .{});
     }
 
-    fn openTranscriptWriter(app: *App) !void {
+    fn openTranscriptWriter(app: *App, mode: TranscriptOpenMode) !void {
         const sessions_dir = app.sessionsRoot();
         const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
         defer files.deinit(app.allocator);
@@ -5268,7 +5270,7 @@ pub const App = struct {
             };
             var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
-                if (app.config.resume_session != null and err == error.NoParentDir) {
+                if (mode == .resume_existing and err == error.NoParentDir) {
                     app.recordTranscriptErrorAt(dir_owned, error.TranscriptNotFound);
                     return error.TranscriptNotFound;
                 }
@@ -5276,7 +5278,7 @@ pub const App = struct {
                 return err;
             };
             fallback_dir = null;
-            if (app.config.resume_session != null and !SessionFiles.hasTranscript(opened.dir)) {
+            if (mode == .resume_existing and !SessionFiles.hasTranscript(opened.dir)) {
                 opened.deinit();
                 app.recordTranscriptError(files, error.TranscriptNotFound);
                 return error.TranscriptNotFound;
@@ -5293,7 +5295,7 @@ pub const App = struct {
                 return error.MovedMeanwhile;
             };
             break :blk opened;
-        } else if (app.config.resume_session != null) blk: {
+        } else if (mode == .resume_existing) blk: {
             if (!SessionFiles.hasTranscript(files.dir)) {
                 app.recordTranscriptError(files, error.TranscriptNotFound);
                 return error.TranscriptNotFound;
