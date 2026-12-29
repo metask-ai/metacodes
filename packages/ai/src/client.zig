@@ -23,6 +23,7 @@ const liveness_reader = @import("api/liveness_reader.zig");
 const sync = @import("platform").sync;
 const rng = @import("platform").rng;
 const name_lookup = @import("platform").name_lookup;
+const platform_paths = @import("platform").paths;
 const connection_gate = @import("api/connection_gate.zig");
 const http_connection = @import("api/http_connection.zig");
 const models_pages = @import("api/models_pages.zig");
@@ -379,11 +380,11 @@ pub fn retryAfterFromHead(head: http.Client.Response.Head) ?u64 {
 
 /// 默认重试次数(对齐 CC DEFAULT_MAX_RETRIES=10;env CLAUDE_CODE_MAX_RETRIES 覆盖)。
 pub fn defaultMaxRetries() u32 {
-    if (std.c.getenv("CLAUDE_CODE_MAX_RETRIES")) |v_c| {
-        const v = std.mem.span(v_c);
-        return std.fmt.parseInt(u32, v, 10) catch 10;
-    }
-    return 10;
+    var buf: [64]u8 = undefined;
+    return switch (platform_paths.envRaw("CLAUDE_CODE_MAX_RETRIES", &buf)) {
+        .value => |v| std.fmt.parseInt(u32, v, 10) catch 10,
+        .unset, .empty, .too_long => 10,
+    };
 }
 
 pub const RETRY_BASE_MS: u64 = 500;
@@ -414,15 +415,21 @@ pub const STREAM_BODY_IDLE_CAP_MS: u64 = 1_800_000;
 
 /// `METACODES_STREAM_IDLE_TIMEOUT_MS` 覆盖收头阶段默认空闲上限(毫秒;0 关闭;非法值用默认)。
 pub fn streamIdleTimeoutMsFromEnv() u64 {
-    const raw = std.c.getenv("METACODES_STREAM_IDLE_TIMEOUT_MS") orelse return DEFAULT_STREAM_IDLE_TIMEOUT_MS;
-    return std.fmt.parseInt(u64, std.mem.span(raw), 10) catch DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    var buf: [64]u8 = undefined;
+    return switch (platform_paths.envRaw("METACODES_STREAM_IDLE_TIMEOUT_MS", &buf)) {
+        .value => |v| std.fmt.parseInt(u64, v, 10) catch DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+        .unset, .empty, .too_long => DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    };
 }
 
 /// `METACODES_STREAM_BODY_IDLE_TIMEOUT_MS`:正文阶段的**平**上限覆盖(毫秒;0 = 正文阶段不监视)。
 /// 未设/非法 = null = 按 max_tokens 自动(`bodyIdleLimitMs`)。
 pub fn streamBodyIdleTimeoutMsFromEnv() ?u64 {
-    const raw = std.c.getenv("METACODES_STREAM_BODY_IDLE_TIMEOUT_MS") orelse return null;
-    return std.fmt.parseInt(u64, std.mem.span(raw), 10) catch null;
+    var buf: [64]u8 = undefined;
+    return switch (platform_paths.envRaw("METACODES_STREAM_BODY_IDLE_TIMEOUT_MS", &buf)) {
+        .value => |v| std.fmt.parseInt(u64, v, 10) catch null,
+        .unset, .empty, .too_long => null,
+    };
 }
 
 /// 正文阶段空闲上限:显式覆盖 > 收头上限为 0(整体关闭)→ 0 > clamp(max_tokens × 100ms, 10min, 30min)。

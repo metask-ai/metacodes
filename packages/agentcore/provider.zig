@@ -1,4 +1,5 @@
 const std = @import("std");
+const paths = @import("platform").paths;
 const json_depth = @import("metacodes-base").util.json_depth;
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
@@ -195,16 +196,12 @@ pub fn storeFailure(failure: *Failure, err: anyerror, path: []const u8) Error {
 }
 
 fn nonEmptyEnv(arena: std.mem.Allocator, name: []const u8) bool {
-    const name_z = arena.dupeZ(u8, name) catch return false;
-    const value = std.c.getenv(name_z) orelse return false;
-    return std.mem.span(value).len > 0;
+    _ = arena;
+    return paths.envIsSet(name);
 }
 
 fn envValue(arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
-    const name_z = arena.dupeZ(u8, name) catch return null;
-    const value = std.mem.span(std.c.getenv(name_z) orelse return null);
-    if (value.len == 0) return null;
-    return value;
+    return paths.envOwned(arena, name) catch null;
 }
 
 const Loaded = struct {

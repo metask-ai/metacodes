@@ -349,7 +349,9 @@ pub const Worker = struct {
     }
 
     fn listWithKey(self: *Worker, key: []const u8) void {
-        const base = if (std.c.getenv("METACODES_BASE_URL")) |raw| (if (std.mem.span(raw).len > 0) std.mem.span(raw) else client_mod.ANTHROPIC_API_URL) else client_mod.ANTHROPIC_API_URL;
+        const env_base = @import("platform").paths.envOwned(self.allocator, "METACODES_BASE_URL") catch null;
+        defer if (env_base) |owned| self.allocator.free(owned);
+        const base = env_base orelse client_mod.ANTHROPIC_API_URL;
         var client = client_mod.Client.initWithBaseUrl(self.allocator, self.io, key, "model-selection", base);
         defer client.deinit();
         const fetched: ?[]u8 = client.fetchModelsList() catch null;

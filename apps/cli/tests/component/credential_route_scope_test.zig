@@ -495,13 +495,15 @@ test "L2 credential scope: a provider's pool holds only that provider's members"
 
     var document = try core.provider_config_doc.parse(std.testing.allocator, text);
     defer document.deinit();
+    var process_env = core.provider_credential.ProcessEnv.init(std.testing.allocator);
+    defer process_env.deinit();
     var buffer: [core.provider_config_doc.MAX_POOL_CREDENTIALS]core.provider_credential.PoolEntry = undefined;
     // Both providers call their account `work`; each pool is its own.
-    const pool = App.credentialPoolFrom(&document, Slug.lit("relay-b"), &buffer, core.provider_credential.EnvLookup.empty());
+    const pool = App.credentialPoolFrom(&document, Slug.lit("relay-b"), &buffer, process_env.lookup(), core.provider_credential.EnvLookup.empty());
     try std.testing.expectEqual(@as(usize, 1), pool.len);
     try std.testing.expect(pool[0].provider_id.eqlText("relay-b"));
     try std.testing.expectEqualStrings(POOL_PERSONAL_KEY, pool[0].secret);
-    try std.testing.expectEqual(@as(usize, 0), App.credentialPoolFrom(&document, Slug.lit("deepseek"), &buffer, core.provider_credential.EnvLookup.empty()).len);
+    try std.testing.expectEqual(@as(usize, 0), App.credentialPoolFrom(&document, Slug.lit("deepseek"), &buffer, process_env.lookup(), core.provider_credential.EnvLookup.empty()).len);
 }
 
 // ── a switch that cannot bind ────────────────────────────────────────────────

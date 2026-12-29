@@ -76,9 +76,8 @@ pub const LOGIN_CALLBACK_TIMEOUT_ENV = "METACODES_LOGIN_CALLBACK_TIMEOUT_MS";
 pub const DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS: u64 = 10 * std.time.ms_per_min;
 
 pub fn sshSession() bool {
-    for ([_][*:0]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
-        const value = std.c.getenv(name) orelse continue;
-        if (std.mem.span(value).len > 0) return true;
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
+        if (platform_paths.envIsSet(name)) return true;
     }
     return false;
 }
@@ -165,8 +164,12 @@ pub const PasteBox = struct {
 };
 
 pub fn loginCallbackTimeoutMs() ?u64 {
-    const raw = std.c.getenv(LOGIN_CALLBACK_TIMEOUT_ENV) orelse return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS;
-    const value = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS;
+    var buf: [64]u8 = undefined;
+    const raw = switch (platform_paths.envRaw(LOGIN_CALLBACK_TIMEOUT_ENV, &buf)) {
+        .value => |v| v,
+        .unset, .empty, .too_long => return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS,
+    };
+    const value = std.fmt.parseInt(u64, raw, 10) catch return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS;
     return if (value == 0) null else value;
 }
 
@@ -305,7 +308,12 @@ pub fn resolveCredentialWithEnvFallback(
     precedence: AuthPrecedence,
     env_fallback_api_key: ?[]const u8,
 ) !ResolvedCredential {
-    const env_api_key = if (std.c.getenv(METASK_API_KEY_ENV)) |v| std.mem.span(v) else env_fallback_api_key;
+    const env_api_key_owned = try platform_paths.envUtf8(allocator, METASK_API_KEY_ENV);
+    defer if (env_api_key_owned) |v| {
+        std.crypto.secureZero(u8, v[0..v.len]);
+        allocator.free(v);
+    };
+    const env_api_key: ?[]const u8 = if (env_api_key_owned) |v| v else env_fallback_api_key;
     const path = authFilePath(allocator, state_root) catch |err| switch (err) {
         error.NoHome => null,
         else => return err,
@@ -369,7 +377,7 @@ pub fn resolveRuntimeCredentialWithEnvFallback(
     // instead of trying to scrub the second channel in place. A key in the
     // layer below the environment is a second channel too: a teammate this
     // process starts reads the same file.
-    if (fd_api_key != null and (std.c.getenv(METASK_API_KEY_ENV) != null or env_fallback_api_key != null)) {
+    if (fd_api_key != null and (platform_paths.envIsPresent(METASK_API_KEY_ENV) or env_fallback_api_key != null)) {
         return error.AmbiguousRuntimeCredentials;
     }
 
@@ -409,8 +417,12 @@ const RuntimeFdApiKey = struct {
 };
 
 fn takeRuntimeFdApiKey(allocator: std.mem.Allocator) !?RuntimeFdApiKey {
-    const raw = std.c.getenv(RUNTIME_API_KEY_FD_ENV) orelse return null;
-    const raw_fd = std.mem.span(raw);
+    var raw_buf: [64]u8 = undefined;
+    const raw_fd = switch (platform_paths.envRaw(RUNTIME_API_KEY_FD_ENV, &raw_buf)) {
+        .unset => return null,
+        .empty, .too_long => return error.InvalidCredentialFd,
+        .value => |v| v,
+    };
     const fd = std.fmt.parseInt(pfs.Fd, raw_fd, 10) catch return error.InvalidCredentialFd;
     if (fd < 3) return error.InvalidCredentialFd;
     errdefer _ = pfs.close(fd);
@@ -666,9 +678,15 @@ fn buildAuthorizeUrlFromEnv(
     code_challenge: []const u8,
     state: []const u8,
 ) ![]u8 {
-    const authorize_url = if (std.c.getenv(OAUTH_AUTHORIZE_URL_ENV)) |v| std.mem.span(v) else METASK_OAUTH_AUTHORIZE_URL;
-    const client_id = if (std.c.getenv(OAUTH_CLIENT_ID_ENV)) |v| std.mem.span(v) else OAUTH_CLIENT_ID;
-    const scope = if (std.c.getenv(OAUTH_SCOPE_ENV)) |v| std.mem.span(v) else METASK_OAUTH_SCOPE;
+    const authorize_url_owned = try platform_paths.envUtf8(allocator, OAUTH_AUTHORIZE_URL_ENV);
+    defer if (authorize_url_owned) |v| allocator.free(v);
+    const client_id_owned = try platform_paths.envUtf8(allocator, OAUTH_CLIENT_ID_ENV);
+    defer if (client_id_owned) |v| allocator.free(v);
+    const scope_owned = try platform_paths.envUtf8(allocator, OAUTH_SCOPE_ENV);
+    defer if (scope_owned) |v| allocator.free(v);
+    const authorize_url: []const u8 = if (authorize_url_owned) |v| v else METASK_OAUTH_AUTHORIZE_URL;
+    const client_id: []const u8 = if (client_id_owned) |v| v else OAUTH_CLIENT_ID;
+    const scope: []const u8 = if (scope_owned) |v| v else METASK_OAUTH_SCOPE;
     return buildAuthorizeUrl(allocator, authorize_url, client_id, scope, redirect_uri, code_challenge, state);
 }
 
@@ -1037,7 +1055,9 @@ fn exchangeAuthorizationCode(
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     try appendFormField(&aw.writer, "grant_type", "authorization_code", true);
-    try appendFormField(&aw.writer, "client_id", if (std.c.getenv(OAUTH_CLIENT_ID_ENV)) |v| std.mem.span(v) else OAUTH_CLIENT_ID, false);
+    const client_id_owned = try platform_paths.envUtf8(allocator, OAUTH_CLIENT_ID_ENV);
+    defer if (client_id_owned) |v| allocator.free(v);
+    try appendFormField(&aw.writer, "client_id", if (client_id_owned) |v| v else OAUTH_CLIENT_ID, false);
     try appendFormField(&aw.writer, "code", code, false);
     try appendFormField(&aw.writer, "redirect_uri", redirect_uri, false);
     try appendFormField(&aw.writer, "code_verifier", code_verifier, false);
@@ -1261,7 +1281,10 @@ const TokenEndpoint = enum { metask, legacy_napi };
 /// `METACODE_OAUTH_TOKEN_URL` (a local server, a test's mock), else the
 /// endpoint's own.
 fn oauthTokenUrl(allocator: std.mem.Allocator, endpoint: TokenEndpoint) ![]u8 {
-    if (std.c.getenv(OAUTH_TOKEN_URL_ENV)) |p| return allocator.dupe(u8, std.mem.span(p));
+    if (try platform_paths.envUtf8(allocator, OAUTH_TOKEN_URL_ENV)) |p| {
+        defer allocator.free(p);
+        return allocator.dupe(u8, p);
+    }
     return allocator.dupe(u8, switch (endpoint) {
         .metask => METASK_OAUTH_TOKEN_URL,
         .legacy_napi => LEGACY_OAUTH_TOKEN_URL,

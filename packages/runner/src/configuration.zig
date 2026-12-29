@@ -534,6 +534,9 @@ pub fn resolveProfileCredential(
     };
     defer if (stored_key) |*key| key.deinit();
 
+    var process_env = credential_mod.ProcessEnv.init(allocator);
+    defer process_env.deinit();
+
     var reference_buffer: [provider_ids_local.MAX_SLUG_LEN]u8 = undefined;
     const resolved = credential_mod.resolve(.{
         .provider_id = profile.id,
@@ -541,7 +544,7 @@ pub fn resolveProfileCredential(
         .env_aliases = profile.env_aliases,
         .cli_api_key = config.api_key,
         .stored_api_key = if (stored_key) |*key| key.entry() else null,
-        .env = credential_mod.EnvLookup.process(),
+        .env = process_env.lookup(),
         // `<state root>/.env` (#486), below the process environment.
         .env_fallback = config.credential_env_fallback orelse credential_mod.EnvLookup.empty(),
     }, &reference_buffer) catch |err| {
@@ -572,7 +575,7 @@ pub fn resolveProfileCredential(
         .stored => .saved_key,
         // The process environment wins over `.env` (#486): an alias it does
         // not set came from the file.
-        .env => if (resolved.alias_used) |name| (if (credential_mod.EnvLookup.process().get(name) != null) .environment else .local_config) else .unknown,
+        .env => if (resolved.alias_used) |name| (if (paths.envIsSet(name)) .environment else .local_config) else .unknown,
         .interactive, .unknown => .unknown,
     };
     return .{ .secret = try allocator.dupe(u8, resolved.secret), .origin = origin };
@@ -586,6 +589,8 @@ pub fn storedKeyRegion(
     var stored_key = (provider_api_key_store.load(allocator, config.state_root, profile.id) catch return null) orelse return null;
     defer stored_key.deinit();
     const region = profile.keyRegion(stored_key.page) orelse return null;
+    var process_env = provider_credential.ProcessEnv.init(allocator);
+    defer process_env.deinit();
     var reference_buffer: [provider_ids.MAX_SLUG_LEN]u8 = undefined;
     const resolved = provider_credential.resolve(.{
         .provider_id = profile.id,
@@ -593,7 +598,7 @@ pub fn storedKeyRegion(
         .env_aliases = profile.env_aliases,
         .cli_api_key = config.api_key,
         .stored_api_key = stored_key.entry(),
-        .env = provider_credential.EnvLookup.process(),
+        .env = process_env.lookup(),
         .env_fallback = config.credential_env_fallback orelse provider_credential.EnvLookup.empty(),
     }, &reference_buffer) catch return null;
     return if (resolved.ref.source == .stored) region else null;

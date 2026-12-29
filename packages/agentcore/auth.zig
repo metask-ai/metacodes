@@ -272,8 +272,7 @@ fn addressOnly(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]
 }
 
 fn nonEmptyEnv(name: [*:0]const u8) bool {
-    const value = std.c.getenv(name) orelse return false;
-    return std.mem.span(value).len > 0;
+    return platform.paths.envIsSet(std.mem.span(name));
 }
 
 fn writeSession(out: *Writer, arena: std.mem.Allocator, root: []const u8, id: Slug, with_gateway: bool) !void {

@@ -36,16 +36,14 @@ pub fn loadConfigDocument(allocator: std.mem.Allocator, state_root: []const u8) 
 /// document: that document is read by several tools and is not mode 0600.
 /// A variable the process environment leaves unset is read from
 /// `env_fallback`, the host's layer below it (`<state root>/.env`, #486).
-pub fn poolFrom(
+pub fn poolFromWithEnv(
     document: *const config_doc.Document,
     provider_id: Slug,
     buffer: []credential.PoolEntry,
+    env: credential.EnvLookup,
     env_fallback: credential.EnvLookup,
 ) []const credential.PoolEntry {
-    const env = credential.EnvLookup.process();
     var len: usize = 0;
-    // Iterated by pointer, so `slice()` reads the stored entry rather than
-    // a loop-local copy that dies at the end of the iteration.
     for (document.providers.items) |*entry| {
         if (!entry.enabled) continue;
         if (!entry.id.eql(provider_id)) continue;
@@ -60,9 +58,6 @@ pub fn poolFrom(
                 .secret = secret,
                 .priority = member.priority,
                 .account_or_plan = if (member.account_or_plan) |*label| label.slice() else null,
-                // Learned state from previous runs: a cooldown recorded
-                // here is why the next process skips the credential instead
-                // of rediscovering the same rate limit by hitting it.
                 .cooldown_until = member.cooldown_until,
                 .status = if (member.invalid) .invalid else .active,
             };
@@ -72,15 +67,15 @@ pub fn poolFrom(
     return buffer[0..len];
 }
 
-/// The configured credential pool as a binding reads it: one provider's
-/// members (`poolFrom`). The document outlives the pool: its entries
-/// borrow their account labels from it.
 pub const CredentialPool = struct {
     document: ?config_doc.Document = null,
+    process_env: ?credential.ProcessEnv = null,
     buffer: [config_doc.MAX_POOL_CREDENTIALS]credential.PoolEntry = undefined,
     len: usize = 0,
 
     pub fn load(pool: *CredentialPool, allocator: std.mem.Allocator, state_root: []const u8, provider_id: ?Slug, env_fallback: credential.EnvLookup) void {
+        if (pool.process_env) |*env| env.deinit();
+        pool.process_env = credential.ProcessEnv.init(allocator);
         pool.document = loadConfigDocument(allocator, state_root);
         pool.scopeTo(provider_id, env_fallback);
     }
@@ -89,7 +84,10 @@ pub const CredentialPool = struct {
     pub fn scopeTo(pool: *CredentialPool, provider_id: ?Slug, env_fallback: credential.EnvLookup) void {
         pool.len = 0;
         const id = provider_id orelse return;
-        if (pool.document) |*document| pool.len = poolFrom(document, id, &pool.buffer, env_fallback).len;
+        if (pool.document) |*document| {
+            const env = if (pool.process_env) |*pe| pe.lookup() else credential.EnvLookup.empty();
+            pool.len = poolFromWithEnv(document, id, &pool.buffer, env, env_fallback).len;
+        }
     }
 
     pub fn entries(pool: *const CredentialPool) []const credential.PoolEntry {
@@ -98,6 +96,7 @@ pub const CredentialPool = struct {
 
     pub fn deinit(pool: *CredentialPool) void {
         if (pool.document) |*document| document.deinit();
+        if (pool.process_env) |*env| env.deinit();
     }
 };
 
@@ -205,6 +204,7 @@ pub fn exchangeAccessToken(
 
 pub const Context = struct {
     cli_api_key: ?runtime_binding.ScopedSecret = null,
+    env: credential.EnvLookup = credential.EnvLookup.empty(),
     env_fallback: credential.EnvLookup = credential.EnvLookup.empty(),
     now_seconds: i64,
 };
@@ -221,7 +221,7 @@ pub fn sources(
         .cli_api_key = context.cli_api_key,
         .stored_oauth = oauth_entry,
         .precedence = if (oauth_entry != null) .oauth_first else .api_key_first,
-        .env = credential.EnvLookup.process(),
+        .env = context.env,
         .env_fallback = context.env_fallback,
         .now_seconds = context.now_seconds,
     };
