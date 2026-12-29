@@ -4717,3 +4717,81 @@ test "stale file after ApplyPatch becomes partially read, allows Edit, and rejec
         try expectFileHolds(tmp.dir, "STALECASE.TXT", "k4\nk2\n");
     }
 }
+
+test "alias read before delete and move onto path stays partially read via original alias" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fixed_ns: i128 = 1_700_000_000 * std.time.ns_per_s;
+    const has_case_fold = try foldsCase(tmp.dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "foo.txt", .data = "old-read\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread.txt", .data = "secret-1\nsecret-2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ext.txt", .data = "ext-read\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "unread2.txt", .data = "hidden-1\nhidden-2\n" });
+    try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
+    try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    if (has_case_fold) {
+        a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"FOO.TXT\"}"));
+        try testing.expectEqual(@as(usize, 1), rs.identities.count());
+
+        const del_args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Delete File: foo.txt\n*** End Patch\n" }, .{});
+        defer a.free(del_args);
+        a.free(try execute(&ctx, del_args));
+        try testing.expectEqual(@as(usize, 0), rs.identities.count());
+
+        const foo_upper_full = try std.fs.path.join(a, &.{ root, "FOO.TXT" });
+        defer a.free(foo_upper_full);
+        const del_entry = rs.get(foo_upper_full) orelse return error.TestExpectedEqual;
+        try testing.expect(del_entry.identity == null);
+        try testing.expectEqual(std.math.minInt(i128), del_entry.mtime_ns);
+
+        const move_args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: unread.txt\n*** Move to: foo.txt\n@@\n-secret-1\n+SECRET-1\n*** End Patch\n" }, .{});
+        defer a.free(move_args);
+        a.free(try execute(&ctx, move_args));
+        try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
+
+        const w_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "FOO.TXT", .content = "overwrite\n" }, .{});
+        defer a.free(w_foo);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_foo));
+
+        const e_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "FOO.TXT", .old_string = "SECRET-1", .new_string = "EDITED" }, .{});
+        defer a.free(e_foo);
+        a.free(try @import("edit.zig").execute(&ctx, e_foo));
+        try expectFileHolds(tmp.dir, "foo.txt", "EDITED\nsecret-2\n");
+    }
+
+    const ext_alias: []const u8 = if (has_case_fold) "EXT.TXT" else blk: {
+        if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+        tmp.dir.symLink(testing.io, "ext.txt", "ext_link.txt", .{}) catch return error.SkipZigTest;
+        break :blk "ext_link.txt";
+    };
+    const r_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = ext_alias }, .{});
+    defer a.free(r_ext);
+    a.free(try @import("read.zig").execute(&ctx, r_ext));
+    try tmp.dir.deleteFile(testing.io, "ext.txt");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "hold.txt", .data = "hold\n" });
+
+    const move_ext = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: unread2.txt\n*** Move to: ext.txt\n@@\n-hidden-1\n+HIDDEN-1\n*** End Patch\n" }, .{});
+    defer a.free(move_ext);
+    a.free(try execute(&ctx, move_ext));
+    try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
+
+    const w_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = ext_alias, .content = "overwrite\n" }, .{});
+    defer a.free(w_ext);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_ext));
+
+    const e_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = ext_alias, .old_string = "HIDDEN-1", .new_string = "EDITED" }, .{});
+    defer a.free(e_ext);
+    a.free(try @import("edit.zig").execute(&ctx, e_ext));
+    try expectFileHolds(tmp.dir, "ext.txt", "EDITED\nhidden-2\n");
+}
