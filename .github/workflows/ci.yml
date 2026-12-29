@@ -1003,7 +1003,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_agentcore_release -v
       - name: Runner plan and VM pool unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool -v
+        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor -v
       - name: Diff whitespace check
         if: matrix.checks && env.FAST_PATH != 'true'
         run: git diff --check
@@ -1181,9 +1181,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: Linux
-            runner: ubuntu-latest
-            target: x86_64-linux-gnu
           - os: Windows
             runner: windows-latest
             target: x86_64-windows-msvc
@@ -1234,6 +1231,92 @@ jobs:
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  sdk-bindings-linux:
+    name: SDK bindings (Linux) / ${{ matrix.leg }}
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.sdk != 'false' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: abi-unit
+            save_cache: false
+            need_lean: false
+          - leg: packages
+            save_cache: true
+            need_lean: false
+          - leg: rehearsal
+            save_cache: false
+            need_lean: true
+    runs-on: ubuntu-latest
+    env:
+      SDK: ${{ needs.scope.outputs.sdk }}
+    steps:
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.SDK != 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.SDK != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Restore Lean toolchain and build products
+        if: env.WARM_CACHE != 'true' && matrix.need_lean && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: matrix.need_lean && env.SDK != 'false'
+        shell: bash
+        run: bash scripts/ci/install-elan.sh
+      - name: SDK bindings (${{ matrix.leg }})
+        if: env.SDK != 'false'
+        shell: bash
+        run: scripts/ci_sdk_bindings.sh x86_64-linux-gnu ${{ matrix.leg }}
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && matrix.save_cache && env.SDK != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  sdk-bindings-linux-result:
+    name: SDK bindings (Linux)
+    needs: [scope, sdk-bindings-linux]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every Linux SDK leg passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          VERDICT: |
+            .scope.outputs as $s |
+            .scope.result == "success" and
+            ($s.sdk == "true" or $s.sdk == "false") and
+            (if $s.sdk == "false" then
+              .["sdk-bindings-linux"].result == "skipped" or .["sdk-bindings-linux"].result == "success"
+            else
+              .["sdk-bindings-linux"].result == "success"
+            end)
+        run: jq -e "$VERDICT" <<< "$NEEDS"
 
   sdk-bindings-macos:
     name: SDK bindings (macOS) / hosted
@@ -1829,11 +1912,14 @@ jobs:
       # as the AgentCore gate. --summary all: see `gates-linux`.
       - name: Offline test suite (units)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
-        shell: cmd
+        shell: pwsh
         id: windows_units
         env:
           METACODES_TEST_RUNNER_TRACE: ${{ runner.temp }}\test-runner-trace
-        run: zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Test runner events
         if: failure() && matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && steps.windows_units.outcome == 'failure'
         shell: pwsh
@@ -1847,12 +1933,18 @@ jobs:
           } else { Write-Output "No test runner events recorded" }
       - name: Offline test suite (affected packages)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
-        shell: cmd
-        run: zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        shell: pwsh
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Offline test suite (integration)
         if: matrix.integration && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.INTEGRATION != 'false'
-        shell: cmd
-        run: zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        shell: pwsh
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Offline test suite (product)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
         shell: cmd
@@ -2145,7 +2237,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-macos-result, tui-rs-linux]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, cli-pty, cli-pty-windows, sdk-bindings, sdk-bindings-linux-result, sdk-bindings-macos-result, tui-rs-linux]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -2153,7 +2245,7 @@ jobs:
       - name: Every full-suite job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: echo "$NEEDS" | jq -e 'length == 10 and all(.[]; .result == "success")' > /dev/null
+        run: echo "$NEEDS" | jq -e 'length == 11 and all(.[]; .result == "success")' > /dev/null
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2

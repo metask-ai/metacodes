@@ -262,8 +262,9 @@ scope decision; a CI file whose effect is not known takes the full scope.
   settings. Only a full run attests the recorded sources against
   `tests/test_ids/linux-sources.tsv`, so a narrowed run would pass a
   changed source and leave every later full run failing (#1056).
-  `cli-pty` runs the product leg, `sdk-bindings` the SDK
-  bindings, `tui-kernel` the TUI kernel job, `tui-rs-linux` and `tui-rs`
+  `cli-pty` runs the product leg, `sdk-bindings`, `sdk-bindings-linux` and
+  `sdk-bindings-linux-result` the SDK bindings, `tui-kernel` the TUI kernel
+  job, `tui-rs-linux` and `tui-rs`
   (which share their steps) the `TUI (Rust, …)` jobs, `merged-scopes` (nightly only)
   nothing more. Triggers,
   environment, permissions, an added or removed job, and the release fast
@@ -665,6 +666,19 @@ The gate flags (Windows has no `checks` leg; its version state gate runs on
 | `checks` | The linters (`scripts/lint.py`, Linux), the version state gate, the contract snapshots (`zig build test:contract`, Linux; `tests/README.md`), the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
 | `core` | Linux only: `zig build test:lib -Doptimize=ReleaseSafe`, split off `checks` so full-scope runs overlap it with contract snapshots and linters |
 
+On both Windows gate jobs, the full and affected-package unit steps and the
+integration step run through `scripts/ci/with-git-bash-anchor.ps1`. The wrapper
+starts the selected Git installation's `usr/bin/sleep.exe` directly, then uses
+Git Bash for a separate readiness probe before the original `cmd` test command
+runs. It checks the sleep process throughout the tests and stops that PID before
+the step ends. Git Bash selection matches the Bash tool:
+`METACODES_GIT_BASH_PATH`, the two standard installation paths, then the
+installation beside `git.exe`. An unavailable anchor warns without changing
+the test result; one that exits during tests writes an error annotation and a
+step summary, but the test command's exit code still determines the step result.
+Keeping start, test and cleanup in one step avoids the runner's process-tree
+cleanup between steps. The product and release steps do not use this wrapper.
+
 Before any of these, every leg on every platform runs `zig build
 gate:static`: `zig fmt --check`, the scans of `http-status:gate`,
 `subsystem:boundary` and `layer:check`, the `scripts/tests/test_*_discipline.py`
@@ -887,7 +901,7 @@ So one run writes and every other run reads:
 | `main`'s `schedule` run (19:00 UTC nightly) or a `workflow_dispatch` on `main` | `true` | Starts empty; each line saves what it built under `zig-0.16.0-<os>-<arch>-<line>-run-<run id>-<attempt>` | Restores; the `units` leg saves when no entry holds this hash of the Lean sources |
 | Everything else: pull requests, a legacy merge group, a dispatch on another branch | `false` | Restores the newest entry `main` saved for its line (that key without the run ID, matched as a prefix); saves nothing | Restores; saves nothing |
 
-A line is a gate leg (`gates-<leg>`), the CLI PTY job (`cli-pty`), a platform's SDK job (`sdk`), or the AgentCore Windows gate
+A line is a gate leg (`gates-<leg>`), the CLI PTY job (`cli-pty`), a platform's SDK job (`sdk`, saved on Linux by the `packages` leg of `sdk-bindings-linux`), or the AgentCore Windows gate
 (`agentcore-gate`, `agentcore-windows.yml`). `tui-kernel` keeps no cache line
 of its own (the repository sits near GitHub's 10 GB cache limit): it restores
 read-only from `sdk` (its ReleaseSafe AgentCore build shares what `sdk`
