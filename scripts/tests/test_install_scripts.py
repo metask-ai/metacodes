@@ -314,6 +314,54 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(self.alive(daemon))
         self.assertTrue(prefix.exists())
 
+    def test_uninstall_refuses_session_whose_arguments_mention_kgd_without_killing_it(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+        session = self.spawn_detached('exec -a "$1/bin/metacodes -p explain kgd" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(session))
+        self.assertTrue(self.alive(host))
+        self.assertTrue(self.alive(daemon))
+        self.assertTrue(prefix.exists())
+
+    def test_uninstall_refuses_session_under_prefix_path_containing_kgd_without_killing_it(self):
+        prefix = self.tmp / "my kgd dir" / "opt" / "metacodes"
+        record = prefix / "etc" / "metacodes"
+        record.mkdir(parents=True)
+        (record / "install.json").write_text(
+            '{\n  "schema_version": "metacodes-install-v1",\n  "version": "0.6.0",\n  "state_root": "state"\n}\n',
+            encoding="utf-8",
+        )
+        session = self.spawn_detached('exec -a "$1/bin/metacodes" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(session))
+        self.assertTrue(prefix.exists())
+
+    def test_uninstall_stops_single_engine_metacodes_kgd_service(self):
+        prefix = self.prefix("0.19.0")
+        phys = prefix.resolve()
+        script = (
+            'exec -a "$1/bin/metacodes --state-dir $1/state kgd" bash -c '
+            '\'(exec -a "$0/vendor/tinykg/tinykgd --store $0/state/kg/store.kg.v2" sleep 300) & '
+            'child=$!; trap "kill $child; exit 0" TERM; wait\' "$1"'
+        )
+        host = self.spawn_detached(script, "service", str(phys))
+        daemon = self.wait_for_child(host)
+        self.addCleanup(self.kill_quietly, daemon)
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertIn("stopped this install's TinyKG service", err)
+        self.assertFalse(self.alive(host))
+        self.assertFalse(self.alive(daemon))
+        self.assertFalse(prefix.exists())
+
     def test_uninstall_leaves_a_sibling_install_whose_name_extends_this_ones_alone(self):
         prefix = self.prefix("0.6.0")
         sibling = (self.tmp / "opt" / "metacodes-dev").resolve()

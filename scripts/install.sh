@@ -440,16 +440,30 @@ existing_launcher() { # <prefix> <dir>
 }
 
 prefix_processes() {
-  P="$1/"; export P
+  P="$1/"; SELF="$$"; export P SELF
   ps -A -o pid= -o ppid= -o command= 2>/dev/null | awk '
+    function starts_exe(cmd, exe,   n, nextc) {
+      n = length(exe)
+      if (substr(cmd, 1, n) != exe) return 0
+      if (length(cmd) == n) return 1
+      nextc = substr(cmd, n + 1, 1)
+      return nextc == " " || nextc == "\t"
+    }
     {
+      if ($1 == ENVIRON["SELF"] || $2 == ENVIRON["SELF"]) next
       command = $0
       sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
-      if (index(command, ENVIRON["P"] "bin/metacodes") == 1 && command ~ /[ \t]kgd([ \t]|$)/) host[$1] = 1
-      else if (index(command, ENVIRON["P"] "vendor/tinykg/tinykgd") == 1) daemon[$1] = $2
+      if (starts_exe(command, ENVIRON["P"] "vendor/tinykg/tinykgd")) daemon[$1] = $2
+      else if (starts_exe(command, ENVIRON["P"] "bin/metacodes") || starts_exe(command, ENVIRON["P"] "bin/metacodes-runner")) candidate[$1] = 1
       else if (index(command, ENVIRON["P"])) session[$1] = 1
     }
     END {
+      for (pid in daemon) {
+        if (daemon[pid] in candidate) host[daemon[pid]] = 1
+      }
+      for (pid in candidate) {
+        if (!(pid in host)) session[pid] = 1
+      }
       for (pid in session) print "session", pid
       for (pid in host) print "root", pid
       for (pid in daemon) print ((daemon[pid] in host) ? "child" : "root"), pid
@@ -491,8 +505,8 @@ uninstall() {
   stop_tinykg_service "$phys" "$processes"
   # The path goes to awk through its environment (exported in the
   # substitution's subshell), so awk's own command line cannot match it.
-  running=$(P="$phys/"; export P; ps -A -o pid= -o command= 2>/dev/null |
-    awk 'ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
+  running=$(P="$phys/"; SELF="$$"; export P SELF; ps -A -o pid= -o ppid= -o command= 2>/dev/null |
+    awk '$1 != ENVIRON["SELF"] && $2 != ENVIRON["SELF"] && ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
   [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
   outside_state=0
