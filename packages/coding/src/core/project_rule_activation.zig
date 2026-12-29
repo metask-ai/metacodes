@@ -505,7 +505,10 @@ pub fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLook
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const repo_root = switch (try probeRepoRoot(arena, lookup, style)) {
-        .unknown => |path| return .{ .unavailable = try allocator.dupe(u8, path) },
+        .unknown => |path| switch (try anyActiveRulesForLookup(allocator, lookup)) {
+            .absent => return .none,
+            .present, .unknown => return .{ .unavailable = try allocator.dupe(u8, path) },
+        },
         .found => |root| root,
         .none => null,
     };
@@ -541,6 +544,79 @@ pub fn lookupActiveRulesForStyle(allocator: std.mem.Allocator, lookup: RulesLook
     errdefer allocator.free(identity_root);
     const shadowed_owned: ?[]u8 = if (shadowed) |other| try allocator.dupe(u8, other) else null;
     return .{ .found = .{ .directory = directory, .identity_root = identity_root, .shadowed = shadowed_owned, .shadow_kind = shadow_kind } };
+}
+
+fn anyActiveRulesForLookup(allocator: std.mem.Allocator, lookup: RulesLookup) error{OutOfMemory}!Probe {
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const io = io_runtime.io();
+    if (nonEmptyRoot(lookup.state_root)) |state_root| {
+        switch (try probeProjectsForActiveRules(io, allocator, state_root)) {
+            .absent => {},
+            .present => return .present,
+            .unknown => return .unknown,
+        }
+    }
+    if (lookup.session_dir.len > 0) {
+        const session_parent = std.fs.path.dirname(lookup.session_dir) orelse return .unknown;
+        const beside_dir = try rules_layout.beside(allocator, session_parent);
+        defer allocator.free(beside_dir);
+        switch (probeActive(beside_dir)) {
+            .absent => {},
+            .present => return .present,
+            .unknown => return .unknown,
+        }
+        if (isCwdHash(std.fs.path.basename(session_parent))) {
+            if (std.fs.path.dirname(session_parent)) |projects_dir| {
+                switch (try probeProjectsDirForActiveRules(io, allocator, projects_dir)) {
+                    .absent => {},
+                    .present => return .present,
+                    .unknown => return .unknown,
+                }
+            }
+        }
+    } else if (nonEmptyRoot(lookup.sessions_root)) |sessions_root| {
+        switch (try probeProjectsForActiveRules(io, allocator, sessions_root)) {
+            .absent => {},
+            .present => return .present,
+            .unknown => return .unknown,
+        }
+    }
+    if (nonEmptyRoot(lookup.legacy_root)) |legacy_root| {
+        switch (try probeProjectsForActiveRules(io, allocator, legacy_root)) {
+            .absent => {},
+            .present => return .present,
+            .unknown => return .unknown,
+        }
+    }
+    return .absent;
+}
+
+fn probeProjectsForActiveRules(io: std.Io, allocator: std.mem.Allocator, root: []const u8) error{OutOfMemory}!Probe {
+    const projects = try rules_layout.projectsOf(allocator, root);
+    defer allocator.free(projects);
+    return probeProjectsDirForActiveRules(io, allocator, projects);
+}
+
+fn probeProjectsDirForActiveRules(io: std.Io, allocator: std.mem.Allocator, projects: []const u8) error{OutOfMemory}!Probe {
+    var dir = std.Io.Dir.cwd().openDir(io, projects, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .absent,
+        else => return .unknown,
+    };
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (true) {
+        const entry = (it.next(io) catch return .unknown) orelse break;
+        if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
+        const rules_dir = try rules_layout.inProjects(allocator, projects, entry.name);
+        defer allocator.free(rules_dir);
+        switch (probeActive(rules_dir)) {
+            .absent => continue,
+            .present => return .present,
+            .unknown => return .unknown,
+        }
+    }
+    return .absent;
 }
 
 const Probe = enum { absent, present, unknown };
@@ -1863,6 +1939,45 @@ test "lookupActiveRules refuses when it cannot tell whether an ancestor of cwd i
     try std.testing.expect(found == .unavailable);
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/.git", .{sub}), found.unavailable);
     try std.testing.expectError(error.ProjectRulesLookupUnavailable, RunGate.loadWithOptions(allocator, session_dir, sub, null, null, .{ .state_root = state_root, .cwd = sub }));
+}
+
+test "lookupActiveRules does not block when an ancestor of cwd is unreadable and no project rules are active" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const pfs = @import("platform").fs;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const repo = try std.fmt.allocPrintSentinel(arena, "{s}/repo", .{base}, 0);
+    const sub = try std.fmt.allocPrint(arena, "{s}/sub", .{repo});
+    const state_root = try std.fmt.allocPrint(arena, "{s}/state", .{base});
+    const sessions_root = try std.fmt.allocPrint(arena, "{s}/sessions", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(try std.fmt.allocPrint(arena, "{s}/.git", .{repo}));
+    try @import("metacodes-base").util.fs.mkdirParents(sub);
+    const sid = session_id_mod.SessionId.fromSlice("0123456789abcdef01234620").?;
+    const session_dir = try transcript.sessionDir(arena, .{ .path = sessions_root }, sub, sid);
+    try @import("metacodes-base").util.fs.mkdirParents(session_dir);
+    const projects_dir = try std.fmt.allocPrintSentinel(arena, "{s}/projects", .{state_root}, 0);
+    try @import("metacodes-base").util.fs.mkdirParents(projects_dir);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(repo.ptr, 0o600));
+    defer _ = pfs.chmod(repo.ptr, 0o755);
+    var found = try lookupActiveRules(allocator, testLookup(session_dir, state_root, sub));
+    defer found.deinit(allocator);
+    try std.testing.expect(found == .none);
+    try std.testing.expect((try RunGate.loadWithOptions(allocator, session_dir, sub, null, null, .{ .state_root = state_root, .cwd = sub })) == null);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(projects_dir.ptr, 0));
+    defer _ = pfs.chmod(projects_dir.ptr, 0o700);
+    var unreadable = try lookupActiveRules(allocator, testLookup(session_dir, state_root, sub));
+    defer unreadable.deinit(allocator);
+    try std.testing.expect(unreadable == .unavailable);
 }
 
 test "lookupActiveRules enforces the first active rules and reports a later candidate it cannot look up" {

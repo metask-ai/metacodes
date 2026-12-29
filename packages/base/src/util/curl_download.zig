@@ -149,7 +149,6 @@ pub fn buildCurlArgv(
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{
         curl_path,
-        "-q",
         "-f",
         "-sS",
         "--max-redirs",
@@ -445,11 +444,14 @@ test "buildCurlArgv passes -g and -- before url and enforces required tree_stop"
     try testing.expectEqualStrings(target_url, argv[argv.len - 1]);
 
     var has_globoff = false;
+    var has_disable_curlrc = false;
     var proto_value: ?[]const u8 = null;
     for (argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "-q")) has_disable_curlrc = true;
         if (std.mem.eql(u8, arg, "-g")) has_globoff = true;
         if (std.mem.eql(u8, arg, "--proto") and i + 1 < argv.len) proto_value = argv[i + 1];
     }
+    try testing.expect(!has_disable_curlrc);
     try testing.expect(has_globoff);
     try testing.expectEqualStrings("=https", proto_value.?);
 

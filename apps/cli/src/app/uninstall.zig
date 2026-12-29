@@ -191,7 +191,7 @@ fn runWithSharedHomes(
         }
         break :blk .removed;
     };
-    logKeptStateRoot(log, kept_state_root, kept_shared_metask);
+    logKeptStateRoot(log, kept_state_root, kept_shared_metask, owned.kept_rules);
     if (kept_state_root) |root| logSharedLean(arena, io, root, log);
     return .{
         .prefix = options.prefix,
@@ -228,6 +228,7 @@ const Owned = struct {
     trees: []const []const u8,
     dirs: []const []const u8,
     kept_unchecked: bool = false,
+    kept_rules: bool = false,
 };
 
 fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_state_root: ?[]const u8, log: update.Log) !Owned {
@@ -254,13 +255,14 @@ fn ownedPaths(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, inside_s
     try trees.append(arena, try joinRel(arena, prefix, &.{".update"}));
     try appendLeanPaths(arena, io, prefix, &files, &trees);
     var kept_unchecked = false;
+    var kept_rules = false;
     if (inside_state_root) |root| {
-        if (!samePath(root, prefix)) kept_unchecked = try appendStateRoot(arena, io, root, &files, &trees, log);
+        if (!samePath(root, prefix)) kept_unchecked = try appendStateRoot(arena, io, root, &files, &trees, &kept_rules, log);
     }
     try anchors.append(arena, try joinRel(arena, prefix, &.{ "state", "x" }));
     try anchors.appendSlice(arena, files.items);
     try anchors.appendSlice(arena, trees.items);
-    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items), .kept_unchecked = kept_unchecked };
+    return .{ .files = files.items, .trees = trees.items, .dirs = try ancestorsOf(arena, prefix, anchors.items), .kept_unchecked = kept_unchecked, .kept_rules = kept_rules };
 }
 
 const lean_kernel_name = if (is_windows) "metacodes-lean-kernel.exe" else "metacodes-lean-kernel";
@@ -299,7 +301,7 @@ fn keepUnchecked(log: update.Log, path: []const u8, err: anyerror) void {
     log.note("kept {s}: it could not be checked for project rules ({s}); remove it yourself once you have checked it", .{ path, @errorName(err) });
 }
 
-fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), log: update.Log) !bool {
+fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files: *std.ArrayList([]const u8), trees: *std.ArrayList([]const u8), kept_rules: *bool, log: update.Log) !bool {
     const projects = try std.fs.path.join(arena, &.{ root, rules_layout.projects_dir });
     var kept: std.ArrayList([]const u8) = .empty;
     var unchecked = false;
@@ -387,6 +389,7 @@ fn appendStateRoot(arena: std.mem.Allocator, io: std.Io, root: []const u8, files
     try files.appendSlice(arena, removable.items);
     try trees.appendSlice(arena, removable_dirs.items);
     for (kept.items) |rules| log.note("kept {s}: your project rules and their evidence", .{rules});
+    kept_rules.* = kept.items.len > 0;
     return unchecked;
 }
 
@@ -759,13 +762,15 @@ fn logSharedLean(arena: std.mem.Allocator, io: std.Io, root: []const u8, log: up
     log.note("kept the Lean component in {s}, which other installs may share; run metacodes lean remove to remove shared Lean cache", .{lean_dir});
 }
 
-fn logKeptStateRoot(log: update.Log, kept_state_root: ?[]const u8, kept_shared_metask: bool) void {
+fn logKeptStateRoot(log: update.Log, kept_state_root: ?[]const u8, kept_shared_metask: bool, kept_rules: bool) void {
     if (kept_state_root) |path| {
         if (kept_shared_metask) {
             log.note("kept shared metask directory {s}", .{path});
         } else {
             log.note("kept the outside state root {s}", .{path});
         }
+    } else if (kept_rules) {
+        log.note("kept the install's state root for its project rules", .{});
     } else {
         log.note("removed the install's state root with it", .{});
     }
@@ -1345,14 +1350,19 @@ test "uninstall logs a single clear kept message when preserving a shared metask
 
     {
         var shared_buf: std.Io.Writer.Allocating = .init(arena);
-        logKeptStateRoot(.{ .w = &shared_buf.writer, .label = "uninstall" }, "/shared/.metask", true);
+        logKeptStateRoot(.{ .w = &shared_buf.writer, .label = "uninstall" }, "/shared/.metask", true, false);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shared_buf.written(), "kept shared metask directory /shared/.metask"));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, shared_buf.written(), "kept the outside state root"));
 
         var outside_buf: std.Io.Writer.Allocating = .init(arena);
-        logKeptStateRoot(.{ .w = &outside_buf.writer, .label = "uninstall" }, "/opt/outside", false);
+        logKeptStateRoot(.{ .w = &outside_buf.writer, .label = "uninstall" }, "/opt/outside", false, false);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, outside_buf.written(), "kept the outside state root /opt/outside"));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, outside_buf.written(), "kept shared metask directory"));
+
+        var rules_buf: std.Io.Writer.Allocating = .init(arena);
+        logKeptStateRoot(.{ .w = &rules_buf.writer, .label = "uninstall" }, null, false, true);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rules_buf.written(), "kept the install's state root for its project rules"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rules_buf.written(), "removed the install's state root with it"));
     }
 
     if (is_windows) return;
@@ -1408,7 +1418,9 @@ test "uninstall keeps a project it cannot check for project rules and reports th
     var out: std.Io.Writer.Allocating = .init(arena);
     var files: std.ArrayList([]const u8) = .empty;
     var trees: std.ArrayList([]const u8) = .empty;
-    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, .{ .w = &out.writer, .label = "uninstall" }));
+    var kept_rules = false;
+    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, &kept_rules, .{ .w = &out.writer, .label = "uninstall" }));
+    try std.testing.expect(!kept_rules);
     try std.testing.expect(!containsPath(trees.items, root));
     try std.testing.expect(!containsPath(trees.items, sealed));
     try std.testing.expect(containsPath(trees.items, plain));
@@ -1435,7 +1447,9 @@ test "uninstall never deletes a state root it cannot list once project rules wer
     var out: std.Io.Writer.Allocating = .init(arena);
     var files: std.ArrayList([]const u8) = .empty;
     var trees: std.ArrayList([]const u8) = .empty;
-    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, .{ .w = &out.writer, .label = "uninstall" }));
+    var kept_rules = false;
+    try std.testing.expect(try appendStateRoot(arena, std.testing.io, root, &files, &trees, &kept_rules, .{ .w = &out.writer, .label = "uninstall" }));
+    try std.testing.expect(!kept_rules);
     try std.testing.expect(!containsPath(trees.items, root));
     try std.testing.expectEqual(@as(usize, 0), files.items.len);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "could not be checked for project rules") != null);

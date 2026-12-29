@@ -15,7 +15,7 @@ pub const help =
     \\Commands:
     \\  status [--json]           Show Lean kernel installation status, path, digest, and source
     \\  install [--from <path>]   Download and verify the pinned Lean kernel, or install from a local path
-    \\  remove                    Remove the installed Lean kernel without deleting project-rules/
+    \\  remove                    Remove the installed Lean kernel without deleting projects/<hash>/project-rules
     \\
     \\Options for install:
     \\  --from <path>             Install from an unpacked directory or an archive matching this build's pin
@@ -505,7 +505,7 @@ fn runRemove(
     if (removed.removed_fallback) stdout.writeAll("removed: state fallback Lean kernel\n") catch return 1;
     if (!removed.removed_prefix and !removed.removed_fallback) stdout.writeAll("removed: nothing installed\n") catch return 1;
     if (removed.prefix_read_only) stdout.writeAll("note: install prefix is read-only; prefix files were not modified\n") catch return 1;
-    stdout.writeAll("preserved: project-rules/\n") catch return 1;
+    stdout.writeAll("preserved: projects/<hash>/project-rules\n") catch return 1;
     return 0;
 }
 
@@ -670,7 +670,7 @@ test "lean_cli status, install from loopback server, remove, and project-rules p
     out.clearRetainingCapacity();
     err_out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), runWithWriters(testing.allocator, testing.io, &.{"remove"}, cfg, &out.writer, &err_out.writer));
-    try testing.expect(std.mem.indexOf(u8, out.written(), "preserved: project-rules/") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "preserved: projects/<hash>/project-rules") != null);
 
     out.clearRetainingCapacity();
     err_out.clearRetainingCapacity();

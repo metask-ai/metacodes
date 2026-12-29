@@ -3056,7 +3056,7 @@ test "standalone lean status, install without pin, and remove work offline and k
 
     const remove_out = try runCmd(a, &case, cli, &.{ "lean", "remove" });
     try testing.expectEqual(@as(i32, 0), remove_out.exit_code);
-    try expectContains(remove_out.stdout, "preserved: project-rules/");
+    try expectContains(remove_out.stdout, "preserved: projects/<hash>/project-rules");
 
     const kept = try std.Io.Dir.cwd().readFileAlloc(testing.io, rules_file, a, .limited(256));
     try testing.expectEqualStrings("{\"keep\":true}", kept);
