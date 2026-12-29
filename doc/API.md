@@ -2045,6 +2045,11 @@ loop clears the oldest already-delivered images — both image tool results
 and first-class user `.image` blocks — until the active history fits, and
 the projection spills the largest images of the current turn that would not
 fit, estimated from the last request's other bytes, into artifact envelopes.
+When earlier delivered images are replaced in place with placeholders and the
+request proceeds, the loop emits a `notification` event reporting how many
+images and bytes were replaced and the image budget (shown in the TUI,
+`--stream-json`, and plain `-p` stderr); if the request is aborted for still
+exceeding a smaller request cap, the abort notification reports the refusal.
 Images are held to the lesser of `provider_request_cap_bytes` and 16 MiB,
 less the non-image request body and 128 KiB of headroom. Only when a Host
 explicitly sets `provider_request_cap_bytes` (`provider_request_bytes_cap`)
