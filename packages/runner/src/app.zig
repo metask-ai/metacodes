@@ -5179,7 +5179,7 @@ pub const App = struct {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
                 app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy => app.transcript_meta_error = err,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy, error.TranscriptNotFound => app.transcript_meta_error = err,
             else => {},
         }
     }
@@ -5268,10 +5268,19 @@ pub const App = struct {
             };
             var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                if (app.config.resume_session != null and err == error.NoParentDir) {
+                    app.recordTranscriptErrorAt(dir_owned, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
             fallback_dir = null;
+            if (app.config.resume_session != null and !SessionFiles.hasTranscript(opened.dir)) {
+                opened.deinit();
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
             const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{
                 .sessions_root = sessions_dir,
                 .shared_dir = files.dir,
@@ -5283,6 +5292,33 @@ pub const App = struct {
                 opened.deinit();
                 return error.MovedMeanwhile;
             };
+            break :blk opened;
+        } else if (app.config.resume_session != null) blk: {
+            if (!SessionFiles.hasTranscript(files.dir)) {
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
+            files.checkWritable(app.allocator) catch |err| {
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            var dir_owned: ?[]u8 = try app.allocator.dupe(u8, files.dir);
+            errdefer if (dir_owned) |d| app.allocator.free(d);
+            var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned.?, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
+                if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                if (err == error.NoParentDir) {
+                    app.recordTranscriptError(files, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            dir_owned = null;
+            if (!SessionFiles.hasTranscript(opened.dir)) {
+                opened.deinit();
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
             break :blk opened;
         } else blk: {
             files.checkWritable(app.allocator) catch |err| {
