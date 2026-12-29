@@ -3116,6 +3116,101 @@ fn runCounted(
 
 const IMAGE_REQUEST_HEADROOM_BYTES: usize = 128 * 1024;
 
+fn wireImageBytes(api_messages: []const types.ApiMessage) usize {
+    var total: usize = 0;
+    for (api_messages) |m| {
+        if (m.role != .user) continue;
+        for (m.content) |part| switch (part) {
+            .tool_result => |tr| if (json_mod.extractImageResult(tr.content) != null) {
+                total +|= tr.content.len;
+            },
+            .image => |img| total +|= img.data.len,
+            else => {},
+        };
+    }
+    return total;
+}
+
+fn replaceToolImageOnWire(allocator: std.mem.Allocator, api_messages: []types.ApiMessage, tool_use_id: []const u8, content: []const u8) !bool {
+    for (api_messages) |*m| {
+        if (m.role != .user) continue;
+        for (m.content, 0..) |part, i| {
+            if (part != .tool_result) continue;
+            if (part.tool_result.content.ptr == content.ptr and std.mem.eql(u8, part.tool_result.tool_use_id, tool_use_id)) {
+                const mutable = try allocator.dupe(types.ApiContent, m.content);
+                mutable[i].tool_result.content = conversation_mod.TOOL_RESULT_CLEARED_STUB;
+                allocator.free(m.content);
+                m.content = mutable;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn replaceUserImageOnWire(allocator: std.mem.Allocator, api_messages: []types.ApiMessage, data: []const u8) !bool {
+    for (api_messages) |*m| {
+        if (m.role != .user) continue;
+        for (m.content, 0..) |part, i| {
+            if (part != .image) continue;
+            if (part.image.data.ptr == data.ptr) {
+                const mutable = try allocator.dupe(types.ApiContent, m.content);
+                mutable[i] = .{ .text = conversation_mod.USER_IMAGE_CLEARED_STUB };
+                allocator.free(m.content);
+                m.content = mutable;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn projectDeliveredImages(
+    allocator: std.mem.Allocator,
+    conversation: *const Conversation,
+    api_messages: []types.ApiMessage,
+    cap: usize,
+) !Conversation.ImageTrim {
+    var out = Conversation.ImageTrim{};
+    var total = wireImageBytes(api_messages);
+    if (total <= cap) return out;
+    const active_start = conversation.activeStart();
+    var mi = active_start;
+    while (mi < conversation.messages.items.len and total > cap) : (mi += 1) {
+        const m = conversation.messages.items[mi];
+        if (m.role != .user) continue;
+        for (m.blocks) |b| {
+            if (total <= cap) break;
+            switch (b) {
+                .tool_result => |tr| {
+                    if (!tr.delivered or json_mod.extractImageResult(tr.content) == null) continue;
+                    if (result_projection.hasRecoverableArtifact(tr.content)) continue;
+                    if (try replaceToolImageOnWire(allocator, api_messages, tr.tool_use_id, tr.content)) {
+                        const before = tr.content.len;
+                        out.reduction.cleared += 1;
+                        out.reduction.bytes_before += before;
+                        out.reduction.bytes_after += conversation_mod.TOOL_RESULT_CLEARED_STUB.len;
+                        total -|= before;
+                    }
+                },
+                .image => |img| {
+                    if (!m.delivered) continue;
+                    if (try replaceUserImageOnWire(allocator, api_messages, img.data)) {
+                        const before = img.data.len;
+                        out.reduction.cleared += 1;
+                        out.reduction.bytes_before += before;
+                        out.reduction.bytes_after += conversation_mod.USER_IMAGE_CLEARED_STUB.len;
+                        total -|= before;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    out.remaining_over_cap = total -| cap;
+    return out;
+}
+
 fn imageAllowance(image_cap: usize, request_cap: usize, non_image_bytes: usize) usize {
     const effective_request_cap = @min(request_cap, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST);
     return @min(image_cap, effective_request_cap -| non_image_bytes -| IMAGE_REQUEST_HEADROOM_BYTES);
@@ -4065,17 +4160,17 @@ const TurnDriver = struct {
                 driver.last_request_non_image_bytes = est.body.len;
                 break :image_cap if (history_images == .native) imageAllowance(opts.image_request_bytes_cap, opts.provider_request_bytes_cap, est.body.len) else opts.image_request_bytes_cap;
             };
-            const request_image_cap = if (history_images == .native and explicit_small_request_cap)
+            const request_image_cap = if (history_images == .native)
                 imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, opts.provider_request_bytes_cap, pre_non_image_bytes)
             else
                 types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST;
-            const image_trim = result_projection.trimDeliveredImageBytes(conversation, image_cap);
+            var image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
             if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
+                log.info("agent", "image wire cap: projected out {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, image_cap });
             }
-            var fallback = if (history_images == .native and explicit_small_request_cap and result_projection.activeImageBytes(conversation) > request_image_cap)
+            var fallback = if (history_images == .native and wireImageBytes(api_messages.items) > request_image_cap)
                 try result_projection.trimUndeliveredImageBytes(conversation, .{
-                    .image_cap = request_image_cap,
+                    .image_cap = request_image_cap +| image_trim.reduction.bytes_before,
                     .request_cap = effective_request_cap,
                     .max_extra_placeholder_bytes = (effective_request_cap -| pre_non_image_bytes) / 2,
                 })
@@ -4090,25 +4185,24 @@ const TurnDriver = struct {
                     request_image_cap,
                     effective_request_cap,
                 });
-            }
-            if (image_trim.reduction.changed() or fallback.degraded > 0) {
                 const rebuilt = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                     .harnessmm = harnessmm_enabled,
                     .rsi = opts.rsi,
                 }, history_images);
                 freeApiMessages(&api_messages, allocator);
                 api_messages = rebuilt;
+                image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
             }
             var final_est_bytes = pre_non_image_bytes;
-            if (history_images == .native and explicit_small_request_cap and (image_trim.reduction.changed() or fallback.degraded > 0)) {
+            if (history_images == .native and (explicit_small_request_cap or fallback.degraded > 0) and (image_trim.reduction.changed() or fallback.degraded > 0)) {
                 const post_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
                 defer allocator.free(post_est.body);
                 final_est_bytes = post_est.body.len;
                 driver.last_request_non_image_bytes = final_est_bytes;
                 const remaining_for_images = effective_request_cap -| final_est_bytes;
-                if (result_projection.activeImageBytes(conversation) > remaining_for_images) {
+                if (wireImageBytes(api_messages.items) > remaining_for_images) {
                     const tightened = try result_projection.trimUndeliveredImageBytes(conversation, .{
-                        .image_cap = remaining_for_images,
+                        .image_cap = remaining_for_images +| image_trim.reduction.bytes_before,
                         .request_cap = effective_request_cap,
                         .max_extra_placeholder_bytes = 0,
                         .max_descriptive_placeholders = 0,
@@ -4120,6 +4214,7 @@ const TurnDriver = struct {
                         }, history_images);
                         freeApiMessages(&api_messages, allocator);
                         api_messages = rebuilt;
+                        image_trim = try projectDeliveredImages(allocator, conversation, api_messages.items, image_cap);
                         const final_est = try serializeForEstimation(allocator, provider, api_messages.items, effective_system_prompt, provider_tool_defs, opts.model_override);
                         defer allocator.free(final_est.body);
                         final_est_bytes = final_est.body.len;
@@ -4146,7 +4241,7 @@ const TurnDriver = struct {
                 backend.emitEvent(sess, .{ .notification = .{ .message = notice } });
             }
             if (history_images == .native and explicit_small_request_cap and (image_trim.reduction.changed() or fallback.degraded > 0)) {
-                const total_after = final_est_bytes +| result_projection.activeImageBytes(conversation);
+                const total_after = final_est_bytes +| wireImageBytes(api_messages.items);
                 if (total_after > effective_request_cap) {
                     log.err("agent", "request still exceeds cap after image clearing: est_bytes={d} cap={d}", .{ total_after, effective_request_cap });
                     var cap_buf: [256]u8 = undefined;
@@ -4164,10 +4259,8 @@ const TurnDriver = struct {
                 const cleared_notice = formatClearedDeliveredImagesNotice(&cleared_buf, image_trim.reduction, image_cap);
                 backend.emitEvent(sess, .{ .notification = .{ .message = cleared_notice } });
             }
-            if (explicit_small_request_cap) {
-                if (fallback.remaining_over_cap > 0) {
-                    log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ fallback.remaining_over_cap, request_image_cap });
-                }
+            if (fallback.remaining_over_cap > 0) {
+                log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ fallback.remaining_over_cap, request_image_cap });
             } else if (image_trim.remaining_over_cap > 0) {
                 log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, image_cap });
             }
