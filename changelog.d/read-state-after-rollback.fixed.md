@@ -1,0 +1,1 @@
+- Keep read tracking accurate when a multi-file patch rolls back or succeeds: rolling back a failed patch no longer marks unread files as read, preserves existing partial read ranges and file identities across recreated or case-aliased files without splitting entries, and updating or moving an unread or partially read file no longer marks it as read in full.

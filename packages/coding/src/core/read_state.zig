@@ -203,6 +203,47 @@ pub const ReadState = struct {
         try self.put(key, mtime_ns, byte_size, content_hash, if (partly) .{ .lines = .{ .total = null } } else .whole, identity);
     }
 
+    fn unbindIdentityLocked(self: *ReadState, maybe_id: ?[24]u8, restored_key: ?[24]u8, owned_key: []const u8) void {
+        const old_id = maybe_id orelse return;
+        const changed = if (restored_key) |rk| !std.mem.eql(u8, &old_id, &rk) else true;
+        if (!changed) return;
+        if (self.identities.get(old_id)) |mapped| {
+            if (std.mem.eql(u8, mapped, owned_key)) {
+                _ = self.identities.remove(old_id);
+            }
+        }
+    }
+
+    pub fn restoreAfterRollback(
+        self: *ReadState,
+        path: []const u8,
+        before_identity: ?pfs.FileIdentity,
+        mtime_ns: i128,
+        byte_size: u64,
+        content_hash: u64,
+        restored_identity: ?pfs.FileIdentity,
+    ) !void {
+        const before_key: ?[24]u8 = if (before_identity) |id| encodeIdentity(id) else null;
+        const restored_key: ?[24]u8 = if (restored_identity) |id| encodeIdentity(id) else null;
+        self.lock();
+        defer self.unlock();
+        const existing_key = self.lookupKeyLocked(path, before_key) orelse
+            (if (before_key == null) if (restored_key) |rk| self.identities.get(rk) else null else null) orelse
+            return;
+        const map_entry = self.map.getEntry(existing_key) orelse return;
+        const owned_key = map_entry.key_ptr.*;
+        const entry = map_entry.value_ptr;
+        if (restored_key) |new_id| {
+            try self.identities.put(new_id, owned_key);
+        }
+        self.unbindIdentityLocked(entry.identity, restored_key, owned_key);
+        self.unbindIdentityLocked(before_key, restored_key, owned_key);
+        entry.mtime_ns = mtime_ns;
+        entry.byte_size = byte_size;
+        entry.content_hash = content_hash;
+        entry.identity = restored_key;
+    }
+
     fn put(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, seen: Seen, identity: ?[24]u8) !void {
         const gop = try self.map.getOrPut(path);
         const prev_hinted = if (gop.found_existing) gop.value_ptr.hinted else false;
@@ -284,6 +325,13 @@ pub const ReadState = struct {
     }
 };
 
+fn encodeIdentity(id: pfs.FileIdentity) [24]u8 {
+    var key: [24]u8 = undefined;
+    std.mem.writeInt(u64, key[0..8], id.volume, .little);
+    @memcpy(key[8..24], &id.id);
+    return key;
+}
+
 fn fileIdentityKey(path: []const u8) ?[24]u8 {
     const fd = switch (pfs.openForReading(path) catch return null) {
         .file => |fd| fd,
@@ -291,10 +339,7 @@ fn fileIdentityKey(path: []const u8) ?[24]u8 {
     };
     defer _ = pfs.close(fd);
     const id = (pfs.regularFileIdentity(fd) catch return null) orelse return null;
-    var key: [24]u8 = undefined;
-    std.mem.writeInt(u64, key[0..8], id.volume, .little);
-    @memcpy(key[8..24], &id.id);
-    return key;
+    return encodeIdentity(id);
 }
 
 /// 计算文件内容的 Wyhash(staleness 双判用)。读失败返回 0。
@@ -549,4 +594,60 @@ test "recordHashed and recordEdited reuse one entry across case aliases" {
     try std.testing.expectEqual(@as(u64, 33), rs.get(upper).?.content_hash);
     try std.testing.expectEqual(@as(u64, 33), rs.get(lower).?.content_hash);
     try std.testing.expect(rs.wasHinted(lower));
+}
+
+fn readFileIdentity(path: [:0]const u8) ?pfs.FileIdentity {
+    const fd = switch (pfs.openForReading(path) catch return null) {
+        .file => |fd| fd,
+        .special => return null,
+    };
+    defer _ = pfs.close(fd);
+    return (pfs.regularFileIdentity(fd) catch return null) orelse return null;
+}
+
+test "restoreAfterRollback ignores unread files and preserves partial spans across identity change" {
+    var lower_buf: [512]u8 = undefined;
+    var upper_buf: [512]u8 = undefined;
+    const lower = tt.path(&lower_buf, "readstate-rollback-notes.txt");
+    const upper = tt.path(&upper_buf, "READSTATE-ROLLBACK-NOTES.TXT");
+    try writeTestFile(lower, "l1\nl2\nl3\nl4\nl5\n");
+    defer pfs.unlinkPath(lower.ptr) catch {};
+
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+
+    const id_before = readFileIdentity(lower);
+    const st_before = try statPath(lower);
+    try rs.restoreAfterRollback(lower, id_before, st_before.mtime_ns, st_before.size, 111, id_before);
+    try std.testing.expectEqual(@as(usize, 0), rs.map.count());
+    try std.testing.expectEqual(@as(usize, 0), rs.identities.count());
+
+    try rs.recordLines(lower, st_before.mtime_ns, st_before.size, 111, .{ .first = 1, .end = 3 }, 5);
+    rs.markHinted(lower);
+
+    try pfs.unlinkPath(lower.ptr);
+    try writeTestFile(lower, "l1\nl2\nl3\nl4\nl5\n");
+    const id_after = readFileIdentity(lower);
+    const st_after = try statPath(lower);
+    const restore_path = if (sameFilePath(lower, upper)) upper else lower;
+    try rs.restoreAfterRollback(restore_path, id_before, st_after.mtime_ns, st_after.size, 111, id_after);
+
+    try std.testing.expectEqual(@as(usize, 1), rs.map.count());
+    if (id_after != null) {
+        try std.testing.expectEqual(@as(usize, 1), rs.identities.count());
+    }
+    const entry = rs.get(restore_path) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(st_after.mtime_ns, entry.mtime_ns);
+    try std.testing.expectEqual(st_after.size, entry.byte_size);
+    try std.testing.expectEqual(@as(u64, 111), entry.content_hash);
+    try std.testing.expect(entry.hinted);
+    switch (entry.seen) {
+        .whole => return error.TestExpectedEqual,
+        .lines => |lines| {
+            try std.testing.expectEqual(@as(?u64, 5), lines.total);
+            try std.testing.expectEqual(@as(u8, 1), lines.len);
+            try std.testing.expectEqual(@as(u64, 1), lines.items()[0].first);
+            try std.testing.expectEqual(@as(u64, 3), lines.items()[0].end);
+        },
+    }
 }
