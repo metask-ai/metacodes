@@ -397,6 +397,15 @@ pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build
     return b.addTest(recorded);
 }
 
+fn compileInTurn(b: *std.Build, compiles: []const *std.Build.Step.Compile) void {
+    const host = b.graph.host.result;
+    if (host.os.tag != .linux or host.cpu.arch != .aarch64) return;
+    for (compiles[0 .. compiles.len - 1], compiles[1..]) |earlier, later| {
+        if ((later.root_module.optimize orelse .Debug) == .Debug) continue;
+        later.step.dependOn(&earlier.step);
+    }
+}
+
 /// A nested `zig build` is part of the caller's build graph, so it must honor
 /// the caller-selected local and global caches instead of creating an implicit
 /// second cache under the consumer fixture.
@@ -3194,6 +3203,12 @@ pub fn build(b: *std.Build) void {
         .name = "agentcore-dns-abort",
         .root_module = agentcore_dns_abort_mod,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
+    });
+    compileInTurn(b, &.{
+        agentcore_dns_abort_test,
+        dispatcher_metadata_test,
+        agentcore_outputs.agentcore_abi_test,
+        agentcore_outputs.agentcore_contract_test,
     });
     const agentcore_dns_abort_run = addTestRunArtifact(b, agentcore_dns_abort_test);
     agentcore.isolateHome(agentcore_dns_abort_run, "agentcore-dns-abort");
