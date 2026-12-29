@@ -686,6 +686,124 @@ class InstallShTest(unittest.TestCase):
             self.assertTrue((prefix / "state").is_symlink())
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
+    def test_uninstall_fallback_refuses_ambiguous_state_root_and_resolves_symlinked_prefixes(self):
+        with self.subTest("empty state_root is refused"):
+            prefix = self.write_install_record(self.tmp / "opt" / "empty-state-root", state_root="")
+            (prefix / "config.json").write_text("{}", encoding="utf-8")
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("empty state_root", err)
+            self.assertEqual((prefix / "config.json").read_text(encoding="utf-8"), "{}")
+
+        for label, bad_state in (
+            ("dot state_root", "."),
+            ("parent state_root", ".."),
+        ):
+            with self.subTest(label):
+                prefix = self.write_install_record(self.tmp / "opt" / f"bad-{label.replace(' ', '-')}", state_root=bad_state)
+                (prefix / "config.json").write_text("{}", encoding="utf-8")
+                code, err, _ = self.install(None, prefix, "--uninstall")
+                self.assertNotEqual(code, 0, err)
+                self.assertIn("equals or contains the install prefix", err)
+                self.assertEqual((prefix / "config.json").read_text(encoding="utf-8"), "{}")
+
+        with self.subTest("absolute state_root equal to prefix through symlinked parent is refused"):
+            real_parent = self.tmp / "real-parent-eq"
+            real_parent.mkdir()
+            link_parent = self.tmp / "link-parent-eq"
+            link_parent.symlink_to(real_parent, target_is_directory=True)
+            prefix = self.write_install_record(real_parent / "mc", state_root=f"{link_parent}/mc//")
+            (prefix / "config.json").write_text("{}", encoding="utf-8")
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("equals or contains the install prefix", err)
+            self.assertEqual((prefix / "config.json").read_text(encoding="utf-8"), "{}")
+
+        with self.subTest("relative --prefix and extra slashes through symlinked parent still enforce shared metask overlap"):
+            real_parent = self.tmp / "real-parent-rel"
+            real_parent.mkdir()
+            link_parent = self.tmp / "link-parent-rel"
+            link_parent.symlink_to(real_parent, target_is_directory=True)
+            shared = self.tmp / "shared-via-symlink"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(real_parent / "mc", state_root=f"{link_parent}/mc/state")
+            (prefix / "state").symlink_to(shared, target_is_directory=True)
+
+            rel_run = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", "./mc", "--uninstall"],
+                cwd=str(link_parent),
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "METASK_HOME": str(shared),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(rel_run.returncode, 0, rel_run.stderr)
+            self.assertIn("overlaps the shared metask directory", rel_run.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+            slash_run = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", f"{link_parent}/mc//", "--uninstall"],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "METASK_HOME": str(shared),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(slash_run.returncode, 0, slash_run.stderr)
+            self.assertIn("overlaps the shared metask directory", slash_run.stderr)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest("relative --prefix with non-physical absolute inside state_root removes clean install"):
+            real_parent = self.tmp / "real-parent-clean"
+            real_parent.mkdir()
+            link_parent = self.tmp / "link-parent-clean"
+            link_parent.symlink_to(real_parent, target_is_directory=True)
+            prefix = self.write_install_record(real_parent / "mc", state_root=f"{link_parent}/mc/state")
+            (prefix / "state").mkdir()
+            (prefix / "state" / "config.json").write_text("{}", encoding="utf-8")
+
+            clean_run = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--no-sdk", "--prefix", "./mc", "--uninstall"],
+                cwd=str(link_parent),
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(clean_run.returncode, 0, clean_run.stderr)
+            self.assertFalse(prefix.exists())
+
+        with self.subTest("relative HOME fails closed"):
+            prefix = self.write_install_record(self.tmp / "opt" / "rel-home")
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"HOME": "rel/home"})
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("HOME (rel/home) is not a valid absolute path", err)
+            self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
+
     def run_without_home(self, home, *options, shell="/bin/sh"):
         argv_file = self.tmp / "argv"
         if argv_file.exists():

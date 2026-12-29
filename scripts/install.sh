@@ -609,7 +609,7 @@ uninstall() {
   record="$prefix/etc/metacodes/install.json"
   grep -q '"schema_version": *"metacodes-install-v1"' "$record" 2>/dev/null ||
     die "$prefix holds no metacodes install record ($record); not removing it"
-  phys=$(cd "$prefix" && pwd -P)
+  phys=$(cd -- "$prefix" && pwd -P)
   [ "$phys" != "/" ] || die "refusing to remove filesystem root /"
   if [ ! -L "$phys/bin" ] && [ ! -L "$phys/bin/metacodes" ] && [ -f "$phys/bin/metacodes" ] && [ -x "$phys/bin/metacodes" ]; then
     if uninstall_help=$("$phys/bin/metacodes" uninstall --help 2>&1 </dev/null); then
@@ -649,36 +649,50 @@ uninstall() {
   canon_default_metask=""
   if [ -n "${HOME:-}" ]; then
     case "$HOME" in
-      /*)
-        canon_default_metask=$(resolve_physical_strict "$HOME/.metask") ||
-          die "refused to uninstall $phys: could not safely verify overlap with the shared metask directory"
-        if paths_overlap "$phys" "$canon_default_metask"; then
-          die "refused to uninstall $phys: it overlaps the shared metask directory"
-        fi
-        ;;
+      /*) ;;
+      *) die "refused to uninstall: HOME ($HOME) is not a valid absolute path and cannot be verified safely" ;;
     esac
+    canon_default_metask=$(resolve_physical_strict "$HOME/.metask") ||
+      die "refused to uninstall $phys: could not safely verify overlap with the shared metask directory"
+    if paths_overlap "$phys" "$canon_default_metask"; then
+      die "refused to uninstall $phys: it overlaps the shared metask directory"
+    fi
   fi
   processes=$(prefix_processes "$phys")
   sessions=$(printf '%s\n' "$processes" | awk '$1 == "session" {print $2}' | tr '\n' ' ')
   [ -z "$sessions" ] || die "processes still run from $phys (pids: $sessions); stop them first (open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
-  prefix_trimmed=${prefix%/}
+  [ -n "$recorded" ] || die "refused to uninstall $phys: install record has an empty state_root; inspect and remove $phys manually"
   case "$recorded" in
-    "$prefix_trimmed"/*) resolved_state=$(normalize_posix_path "$phys/${recorded#"$prefix_trimmed"/}") ;;
-    /*) resolved_state=$(normalize_posix_path "$recorded") ;;
-    "") resolved_state="" ;;
-    *) resolved_state=$(normalize_posix_path "$phys/$recorded") ;;
+    /*) state_norm=$(normalize_posix_path "$recorded") ;;
+    *) state_norm=$(normalize_posix_path "$phys/$recorded") ;;
   esac
+  if [ "$state_norm" = "/" ]; then
+    state_entry_phys="/"
+  else
+    state_parent=$(dirname "$state_norm")
+    state_leaf=$(basename "$state_norm")
+    state_parent_phys=$(resolve_physical_strict "$state_parent") ||
+      die "refused to uninstall $phys: could not safely resolve state_root ($recorded)"
+    if [ "$state_parent_phys" = "/" ]; then
+      state_entry_phys="/$state_leaf"
+    else
+      state_entry_phys="$state_parent_phys/$state_leaf"
+    fi
+  fi
+  canon_state=$(resolve_physical_strict "$state_norm") ||
+    die "refused to uninstall $phys: could not safely resolve state_root ($recorded)"
+  if path_inside "$state_entry_phys" "$phys" || path_inside "$canon_state" "$phys"; then
+    die "refused to uninstall $phys: state_root ($recorded) equals or contains the install prefix; inspect and remove $phys manually"
+  fi
   outside_state=0
   inside_state=""
-  if [ -n "$resolved_state" ] && [ "$resolved_state" != "$phys" ] && path_inside "$phys" "$resolved_state"; then
-    inside_state=$resolved_state
+  if path_inside "$phys" "$state_entry_phys" || path_inside "$phys" "$canon_state"; then
+    inside_state=$state_entry_phys
   else
     outside_state=1
   fi
-  if [ -n "$inside_state" ] && { [ -e "$inside_state" ] || [ -L "$inside_state" ]; }; then
-    canon_state=$(resolve_physical_strict "$inside_state") ||
-      die "refused to uninstall $phys: could not safely verify whether $inside_state overlaps the shared metask directory"
+  if [ -n "$inside_state" ]; then
     for shared_home in "$canon_metask_home" "$canon_default_metask"; do
       [ -n "$shared_home" ] || continue
       if paths_overlap "$canon_state" "$shared_home"; then
