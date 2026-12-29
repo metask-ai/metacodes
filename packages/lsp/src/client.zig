@@ -198,7 +198,8 @@ pub const Client = struct {
         if (params != .object) return;
         const uri = (params.object.get("uri") orelse return);
         if (uri != .string) return;
-        const path = uriToPath(uri.string);
+        const path = uriToPath(self.allocator, uri.string) catch return;
+        defer self.allocator.free(path);
         const version: i64 = if (params.object.get("version")) |v| (if (v == .integer) v.integer else -1) else -1;
 
         // 解析诊断数组 → DiagSet(arena owned)。
@@ -574,21 +575,132 @@ fn codeToStr(v: ?std.json.Value) []const u8 {
     return "";
 }
 
-/// file:// URI → 本地路径(简化:剥 "file://" 前缀;不处理 % 编码,LSP server 一般不编码常规路径)。
-///
-/// **POSIX 形状,Windows 未支持**(与 `pathToUri` 成对,登记在 `lsp.zig` 的 Windows 状态表)。
-fn uriToPath(uri: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, uri, "file://")) return uri["file://".len..];
-    return uri;
+fn isUriUnreserved(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~';
 }
 
-/// 本地绝对路径 → file:// URI(owned)。简化不做 % 编码。
-///
-/// **POSIX 形状,Windows 未支持**:`C:\proj\a.zig` 会出成 `file://C:\proj\a.zig`,而 LSP
-/// 规范要的是 `file:///c%3A/proj/a.zig`(盘符前多一个斜杠 + `:` 百分号编码 + 反斜杠转正斜杠)。
-/// 改这里必须同时改 `uriToPath` 并补往返测试。见 `lsp.zig` 的 Windows 状态表。
-fn pathToUri(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
-    return std.fmt.allocPrint(alloc, "file://{s}", .{path});
+fn isWindowsSlash(c: u8) bool {
+    return c == '\\' or c == '/';
+}
+
+fn appendPercentEncoded(out: *std.ArrayList(u8), alloc: std.mem.Allocator, bytes: []const u8, map_backslash: bool) !void {
+    const hex = "0123456789ABCDEF";
+    for (bytes) |raw| {
+        const c = if (map_backslash and raw == '\\') '/' else raw;
+        if (isUriUnreserved(c) or c == '/') {
+            try out.append(alloc, c);
+        } else {
+            try out.appendSlice(alloc, &.{ '%', hex[c >> 4], hex[c & 0x0F] });
+        }
+    }
+}
+
+fn percentDecodeAlloc(alloc: std.mem.Allocator, raw: []const u8, map_slash_to_backslash: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '%' and i + 2 < raw.len) {
+            const hi = std.fmt.charToDigit(raw[i + 1], 16) catch null;
+            const lo = std.fmt.charToDigit(raw[i + 2], 16) catch null;
+            if (hi != null and lo != null) {
+                const b = (hi.? << 4) | lo.?;
+                try out.append(alloc, if (map_slash_to_backslash and b == '/') '\\' else b);
+                i += 3;
+                continue;
+            }
+        }
+        try out.append(alloc, if (map_slash_to_backslash and raw[i] == '/') '\\' else raw[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn isWindowsDrivePrefix(path: []const u8) bool {
+    return path.len >= 2 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and
+        (path.len == 2 or isWindowsSlash(path[2]));
+}
+
+fn hasUncVerbatimPrefix(path: []const u8) bool {
+    return path.len >= 8 and isWindowsSlash(path[0]) and isWindowsSlash(path[1]) and path[2] == '?' and
+        isWindowsSlash(path[3]) and std.ascii.eqlIgnoreCase(path[4..7], "UNC") and isWindowsSlash(path[7]);
+}
+
+fn hasDriveVerbatimPrefix(path: []const u8) bool {
+    return path.len >= 6 and isWindowsSlash(path[0]) and isWindowsSlash(path[1]) and path[2] == '?' and
+        isWindowsSlash(path[3]) and isWindowsDrivePrefix(path[4..]);
+}
+
+pub fn uriToPath(alloc: std.mem.Allocator, uri: []const u8) ![]u8 {
+    if (!std.mem.startsWith(u8, uri, "file://")) return alloc.dupe(u8, uri);
+    const rest = uri["file://".len..];
+    var authority: []const u8 = "";
+    var raw_path: []const u8 = rest;
+    if (rest.len > 0 and rest[0] != '/') {
+        if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+            authority = rest[0..slash];
+            raw_path = rest[slash..];
+        } else {
+            authority = rest;
+            raw_path = "";
+        }
+    }
+    const decoded = try percentDecodeAlloc(alloc, raw_path, false);
+    errdefer alloc.free(decoded);
+    if (authority.len > 0 and !std.ascii.eqlIgnoreCase(authority, "localhost")) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.appendSlice(alloc, "\\\\");
+        try out.appendSlice(alloc, authority);
+        for (decoded) |c| try out.append(alloc, if (c == '/') '\\' else c);
+        alloc.free(decoded);
+        return out.toOwnedSlice(alloc);
+    }
+    if (decoded.len >= 3 and decoded[0] == '/' and std.ascii.isAlphabetic(decoded[1]) and decoded[2] == ':' and
+        (decoded.len == 3 or decoded[3] == '/'))
+    {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        try out.append(alloc, std.ascii.toUpper(decoded[1]));
+        try out.append(alloc, ':');
+        for (decoded[3..]) |c| try out.append(alloc, if (c == '/') '\\' else c);
+        alloc.free(decoded);
+        return out.toOwnedSlice(alloc);
+    }
+    return decoded;
+}
+
+pub fn pathToUri(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (hasUncVerbatimPrefix(path)) {
+        try out.appendSlice(alloc, "file://");
+        try appendPercentEncoded(&out, alloc, path[8..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    if (hasDriveVerbatimPrefix(path)) {
+        const drive = path[4..];
+        try out.appendSlice(alloc, "file:///");
+        try out.append(alloc, std.ascii.toLower(drive[0]));
+        try out.appendSlice(alloc, "%3A");
+        try appendPercentEncoded(&out, alloc, drive[2..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    if (path.len >= 2 and isWindowsSlash(path[0]) and isWindowsSlash(path[1])) {
+        try out.appendSlice(alloc, "file://");
+        try appendPercentEncoded(&out, alloc, path[2..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    if (isWindowsDrivePrefix(path)) {
+        try out.appendSlice(alloc, "file:///");
+        try out.append(alloc, std.ascii.toLower(path[0]));
+        try out.appendSlice(alloc, "%3A");
+        try appendPercentEncoded(&out, alloc, path[2..], true);
+        return out.toOwnedSlice(alloc);
+    }
+    try out.appendSlice(alloc, "file://");
+    try appendPercentEncoded(&out, alloc, path, false);
+    return out.toOwnedSlice(alloc);
 }
 
 fn languageIdForPath(path: []const u8) []const u8 {
@@ -938,4 +1050,39 @@ test "Client: an abort still ends a wait at its next poll slice (#741)" {
     const answer = cl.sendRequest("mock/unanswered", null, 10 * WAIT_POLL_MS);
     try testing.expectError(error.Timeout, answer);
     try abort.expectEnded(request_started);
+}
+
+test "pathToUri and uriToPath handle POSIX, Windows drive, UNC, and verbatim paths" {
+    const a = testing.allocator;
+    const cases = [_]struct { input: []const u8, uri: []const u8, roundtrip: []const u8 }{
+        .{ .input = "/tmp/proj/a.zig", .uri = "file:///tmp/proj/a.zig", .roundtrip = "/tmp/proj/a.zig" },
+        .{ .input = "/tmp/my proj/a#1.zig", .uri = "file:///tmp/my%20proj/a%231.zig", .roundtrip = "/tmp/my proj/a#1.zig" },
+        .{ .input = "C:\\proj\\a.zig", .uri = "file:///c%3A/proj/a.zig", .roundtrip = "C:\\proj\\a.zig" },
+        .{ .input = "c:/proj/my file.zig", .uri = "file:///c%3A/proj/my%20file.zig", .roundtrip = "C:\\proj\\my file.zig" },
+        .{ .input = "\\\\?\\C:\\proj\\a.zig", .uri = "file:///c%3A/proj/a.zig", .roundtrip = "C:\\proj\\a.zig" },
+        .{ .input = "\\\\server\\share\\dir\\a.zig", .uri = "file://server/share/dir/a.zig", .roundtrip = "\\\\server\\share\\dir\\a.zig" },
+        .{ .input = "\\\\?\\UNC\\server\\share\\dir\\my file.zig", .uri = "file://server/share/dir/my%20file.zig", .roundtrip = "\\\\server\\share\\dir\\my file.zig" },
+        .{ .input = "//server/share/a.zig", .uri = "file://server/share/a.zig", .roundtrip = "\\\\server\\share\\a.zig" },
+        .{ .input = "C:", .uri = "file:///c%3A", .roundtrip = "C:" },
+    };
+    for (cases) |c| {
+        const uri = try pathToUri(a, c.input);
+        defer a.free(uri);
+        try testing.expectEqualStrings(c.uri, uri);
+        const decoded = try uriToPath(a, uri);
+        defer a.free(decoded);
+        try testing.expectEqualStrings(c.roundtrip, decoded);
+    }
+    const local_drive = try uriToPath(a, "file://localhost/c%3a/proj/a.zig");
+    defer a.free(local_drive);
+    try testing.expectEqualStrings("C:\\proj\\a.zig", local_drive);
+    const local_posix = try uriToPath(a, "file://localhost/tmp/a.zig");
+    defer a.free(local_posix);
+    try testing.expectEqualStrings("/tmp/a.zig", local_posix);
+    const raw_drive = try uriToPath(a, "file:///C:/proj/a.zig");
+    defer a.free(raw_drive);
+    try testing.expectEqualStrings("C:\\proj\\a.zig", raw_drive);
+    const passthrough = try uriToPath(a, "untitled:buffer-1");
+    defer a.free(passthrough);
+    try testing.expectEqualStrings("untitled:buffer-1", passthrough);
 }

@@ -74,6 +74,7 @@ const ClientEntry = struct {
 pub const Service = struct {
     allocator: std.mem.Allocator,
     cwd: []const u8, // owned;git workspace 门用
+    retired_cwds: std.ArrayList([]const u8) = .empty,
     abort: ?transport.AbortCheck = null, // M2:透传给每个 client 的等待,Ctrl+C 可中断
     waits: DiagnosticsWaits = .{},
 
@@ -132,9 +133,21 @@ pub const Service = struct {
     };
 
     /// 该文件是否应启动 LSP:git workspace 内 + 有对应 server。
+    pub fn setCwd(self: *Service, new_cwd: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, new_cwd);
+        errdefer self.allocator.free(owned);
+        self.lock();
+        defer self.unlock();
+        try self.retired_cwds.append(self.allocator, self.cwd);
+        self.cwd = owned;
+    }
+
     fn resolve(self: *Service, path: []const u8, git_buf: []u8, root_buf: []u8) Resolution {
         const def = servers.findServerForFile(path) orelse return .no_server;
-        const wsr = workspace.resolveWorkspaceForFile(path, self.cwd, git_buf);
+        self.lock();
+        const cwd = self.cwd;
+        self.unlock();
+        const wsr = workspace.resolveWorkspaceForFile(path, cwd, git_buf);
         if (!wsr.gated_in) return .outside_workspace; // 不在 git 仓 → 不启动
         const server_root = servers.resolveServerRoot(def, path, wsr.root, root_buf) orelse
             return .outside_workspace;
@@ -221,12 +234,12 @@ pub const Service = struct {
             return null;
         };
         // initialize(root → file:// URI)。失败 → shutdown + broken。
-        var uri_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-        const root_uri = std.fmt.bufPrint(&uri_buf, "file://{s}", .{root}) catch {
+        const root_uri = client_mod.pathToUri(self.allocator, root) catch {
             cl.shutdown();
             self.markBroken(key);
             return null;
         };
+        defer self.allocator.free(root_uri);
         cl.initialize(root_uri) catch {
             cl.shutdown();
             self.markBroken(key);
@@ -449,6 +462,8 @@ pub const Service = struct {
             e.value_ptr.deinit();
         }
         self.baselines.deinit();
+        for (self.retired_cwds.items) |old| self.allocator.free(old);
+        self.retired_cwds.deinit(self.allocator);
         self.allocator.free(self.cwd);
         const a = self.allocator;
         a.destroy(self);
@@ -635,4 +650,17 @@ test "Service e2e: 真 zls documentSymbol 抽 struct/function 符号(需装 zls)
     }
     try testing.expect(found_point);
     try testing.expect(found_add);
+}
+
+test "Service.setCwd updates workspace root and frees retired roots on shutdown" {
+    const a = testing.allocator;
+    var svc = try Service.create(a, "/tmp/old-root", null);
+    defer svc.shutdown();
+    try svc.setCwd("/tmp/new-worktree");
+    svc.lock();
+    const current = svc.cwd;
+    const retired = svc.retired_cwds.items.len;
+    svc.unlock();
+    try testing.expectEqualStrings("/tmp/new-worktree", current);
+    try testing.expectEqual(@as(usize, 1), retired);
 }

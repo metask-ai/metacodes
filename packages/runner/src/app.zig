@@ -6489,6 +6489,11 @@ pub const App = struct {
         app.permission_ctx.match_ctx.cwd = app.cwdAbs();
         app.permission_ctx.match_ctx.project_root = app.project_dir orelse app.cwdAbs();
         if (cwd) |owned| {
+            if (app.lsp_service) |svc| {
+                svc.setCwd(owned) catch |err| {
+                    @import("metacodes-internal").util.log.warn("lsp", "root update after entering the teammate worktree failed: {s}", .{@errorName(err)});
+                };
+            }
             if (app.buildSystemPrompt(owned)) |sp| {
                 if (app.system_prompt) |old| app.retireWorkspaceString(old);
                 app.system_prompt = sp;
@@ -6497,6 +6502,12 @@ pub const App = struct {
             }
             if (old_cwd) |old| app.retireWorkspaceString(old);
             app.root_missing_warned = false;
+        }
+        if (cwd != null or project_dir != null) {
+            if (app.buildUserContext()) |rebuilt| {
+                if (app.user_context) |old| app.retireWorkspaceString(old);
+                app.user_context = rebuilt;
+            }
         }
         if (project_dir != null) if (old_project_dir) |old| app.retireWorkspaceString(old);
     }

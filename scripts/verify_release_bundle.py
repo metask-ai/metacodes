@@ -41,6 +41,7 @@ import json
 import os
 import posixpath
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -402,6 +403,71 @@ def evaluate_doctor_report(report: object, prefix: Path, manifest: dict) -> None
             raise BundleError(f"doctor does not accept the {name} staging receipt (provenance={check.get('provenance')!r}); the bundle ships one that must describe this binary")
 
 
+def is_pe_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open("rb") as handle:
+        dos = handle.read(64)
+        if len(dos) < 64 or dos[:2] != b"MZ":
+            return False
+        pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+        handle.seek(pe_offset)
+        return handle.read(4) == b"PE\0\0"
+
+
+def check_windows_authenticode(prefix: Path, manifest: dict, *, require: bool = False) -> None:
+    pe_files = []
+    for entry in manifest["files"]:
+        rel = entry["path"]
+        if rel.lower().endswith((".exe", ".dll")):
+            candidate = prefix / rel
+            if is_pe_file(candidate):
+                pe_files.append((rel, candidate))
+    if not pe_files:
+        return
+    if os.name == "nt":
+        ps = shutil.which("pwsh") or shutil.which("powershell")
+        if ps is None:
+            if require:
+                raise BundleError("PowerShell is unavailable to verify Windows Authenticode signatures")
+            return
+        for rel, candidate in pe_files:
+            escaped = str(candidate).replace("'", "''")
+            proc = subprocess.run(
+                [ps, "-NoProfile", "-Command", f"(Get-AuthenticodeSignature -LiteralPath '{escaped}').Status"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            status = proc.stdout.strip()
+            if proc.returncode != 0 or not status:
+                raise BundleError(f"Authenticode check failed for {rel}: {proc.stderr.strip() or proc.stdout.strip() or 'unknown error'}")
+            if status == "Valid":
+                continue
+            if status == "NotSigned" and not require:
+                continue
+            raise BundleError(f"invalid Authenticode signature on {rel}: {status}")
+        return
+    osslsigncode = shutil.which("osslsigncode")
+    if osslsigncode is None:
+        if require:
+            raise BundleError("cannot verify Windows Authenticode signatures on this host: osslsigncode is not installed")
+        return
+    for rel, candidate in pe_files:
+        proc = subprocess.run(
+            [osslsigncode, "verify", "-in", str(candidate)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            continue
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if not require and "No signature found" in combined:
+            continue
+        raise BundleError(f"invalid Authenticode signature on {rel}: {combined.strip()}")
+
+
 def check_build_strip(prefix: Path, manifest: dict) -> None:
     findings = _check_build_strip_findings(prefix, manifest)
     if findings:
@@ -432,7 +498,7 @@ def check_tui_layout(prefix: Path, manifest: dict) -> None:
         raise BundleError(f"invalid build.tui value: {tui!r}")
 
 
-def verify(prefix: Path, native: bool) -> list[str]:
+def verify(prefix: Path, native: bool, *, require_authenticode: bool = False) -> list[str]:
     """Every finding, in check order; an empty list is a verified bundle."""
     findings: list[str] = []
     try:
@@ -444,6 +510,7 @@ def verify(prefix: Path, native: bool) -> list[str]:
         ("check 1 (lean_kernel)", check_lean_on_demand),
         ("check 1 (tui)", check_tui_layout),
         ("check 1 (build.strip)", check_build_strip),
+        ("check 1 (authenticode)", lambda p, m: check_windows_authenticode(p, m, require=require_authenticode)),
         ("check 7 (licences)", check_licenses),
     ):
         try:
@@ -1016,6 +1083,7 @@ def main() -> int:
     parser.add_argument("--native", action="store_true", help="also run the executables (native target only)")
     parser.add_argument("--lean-archive", type=Path, help="verify a standalone Lean kernel archive (.tar.xz/.tar.gz/.zip)")
     parser.add_argument("--skip-codesign", action="store_true", help="skip macOS codesign --verify --strict on --lean-archive")
+    parser.add_argument("--require-authenticode", action="store_true", help="require valid Authenticode signatures on Windows PE binaries")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -1029,7 +1097,7 @@ def main() -> int:
         return 1 if findings else 0
     if args.prefix is None:
         parser.error("prefix is required unless --self-test or --lean-archive is given")
-    findings = verify(args.prefix, args.native)
+    findings = verify(args.prefix, args.native, require_authenticode=args.require_authenticode)
     for finding in findings:
         print(finding)
     if not findings:

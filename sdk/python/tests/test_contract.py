@@ -108,3 +108,38 @@ class MockProviderBindTest(unittest.TestCase):
         with mock.patch("socket.getfqdn", side_effect=AssertionError("unexpected reverse DNS lookup")):
             with MockProvider([("text", "ok")]) as provider:
                 self.assertTrue(provider.base_url.startswith("http://127.0.0.1:"))
+
+
+class AgentCoreErrorRefusalTest(unittest.TestCase):
+    def test_ambiguous_session_error_lists_candidates(self):
+        err = n.AgentCoreError(
+            "transcript.resolve_session_id",
+            4,
+            "multiple sessions matched",
+            {
+                "error": "ambiguous_session",
+                "query": "fix",
+                "total": 4,
+                "candidates": [
+                    {"session_id": "s-1", "display_label": "Fix login", "match_reason": "title_prefix"},
+                    {"session_id": "s-2", "title": "Fix cache", "match_reason": "id_prefix"},
+                ],
+                "truncated_count": 2,
+            },
+        )
+        msg = str(err)
+        self.assertIn("s-1 (Fix login, title_prefix)", msg)
+        self.assertIn("s-2 (Fix cache, id_prefix)", msg)
+        self.assertIn("(+2 more)", msg)
+        self.assertEqual(err.refusal["error"], "ambiguous_session")
+
+    def test_no_matching_session_error_reports_query_and_total(self):
+        err = n.AgentCoreError(
+            "transcript.resolve_session_id",
+            4,
+            "",
+            {"error": "no_matching_session", "query": "missing", "total": 3},
+        )
+        msg = str(err)
+        self.assertIn("query='missing'", msg)
+        self.assertIn("total=3", msg)

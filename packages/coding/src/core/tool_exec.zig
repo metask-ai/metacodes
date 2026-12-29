@@ -1591,6 +1591,9 @@ const SlotDispatch = struct {
                 runJob(&job);
                 if (job.fatal) return error.HostToolFatal;
                 if (job.out_of_memory) return error.OutOfMemory;
+                if (self.ctx.preview.task_verification) {
+                    if (self.ctx.tasks) |store| store.verification_runs.observeCompletedSlot(store.allocator, slot.*);
+                }
             }
         }
         observeSuccessfulExecutions(batch, self.ctx);
