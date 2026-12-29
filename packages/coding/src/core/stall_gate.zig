@@ -51,6 +51,7 @@
 
 const std = @import("std");
 const msg = @import("metacodes-kernel").message;
+const tools_mod = @import("../tools.zig");
 const tool_exec = @import("tool_exec.zig");
 const verification_progress = @import("verification_progress.zig");
 const delivery_cadence = @import("delivery_cadence.zig");
@@ -120,6 +121,7 @@ pub const Key = u64;
 const CALL_DOMAIN = "C";
 const ACTION_DOMAIN = "A";
 const OBSERVATION_DOMAIN = "O";
+const QUERY_OBSERVATION_DOMAIN = "Q";
 
 /// Numeric result fields that describe the host's own handling of a call
 /// rather than anything about the world. Their digits are left out of the key;
@@ -158,8 +160,7 @@ pub fn actionKey(name: []const u8, input: []const u8) Key {
     return h.final();
 }
 
-pub fn observationKey(name: []const u8, content: []const u8) Key {
-    var h = keyed(OBSERVATION_DOMAIN, name);
+fn updateNormalizedObservation(h: *std.hash.Wyhash, content: []const u8) void {
     var rest = content;
     while (rest.len > 0) {
         var at: ?usize = null;
@@ -175,37 +176,69 @@ pub fn observationKey(name: []const u8, content: []const u8) Key {
             h.update(rest);
             break;
         };
-        // Keep the field name, drop its digits.
         var end = start + field_len;
         while (end < rest.len and std.ascii.isDigit(rest[end])) end += 1;
         h.update(rest[0 .. start + field_len]);
         rest = rest[end..];
     }
+}
+
+pub fn observationKey(name: []const u8, content: []const u8) Key {
+    var h = keyed(OBSERVATION_DOMAIN, name);
+    updateNormalizedObservation(&h, content);
     return h.final();
 }
 
-/// One counted slot as the policy sees it (Lean `Slot`).
+pub fn queryObservationKey(name: []const u8, input: []const u8, content: []const u8) Key {
+    var h = keyed(QUERY_OBSERVATION_DOMAIN, name);
+    h.update(input);
+    h.update(&.{0});
+    updateNormalizedObservation(&h, content);
+    return h.final();
+}
+
+fn isPollingOrControlReadTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "BashOutput") or
+        std.mem.eql(u8, name, "TaskOutput") or
+        std.mem.eql(u8, name, "KillShell");
+}
+
+pub fn isReadOnlyQueryTool(name: []const u8, dispatcher: ?tools_mod.ToolDispatcher) bool {
+    if (isPollingOrControlReadTool(name)) return false;
+    if (dispatcher) |d| {
+        if (d.metadata(name)) |meta| {
+            return meta.category == .read and (meta.kind == .builtin or meta.kind == .host);
+        }
+    }
+    if (tools_mod.getTool(name)) |entry| {
+        return entry.category == .read;
+    }
+    return false;
+}
+
 pub const Reading = struct {
     call: Key,
-    /// null: the call failed. There is no non-error result to count.
     evidence: ?Key,
-    /// Borrowed; copied into the stretch for the report.
     name: []const u8,
 };
 
-/// The sensor's view of one executed slot; null when it never ran. Same
-/// "started" rule as the delivery-cadence and check-gate sensors.
-pub fn readSlot(slot: *const tool_exec.Slot) ?Reading {
+pub fn readSlotWithDispatcher(slot: *const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) ?Reading {
     if (slot.decision != .run or slot.pending) return null;
     const realized = verification_progress.isRealizedMutation(slot.effect, slot.effect_valid) or
         delivery_cadence.State.fileChangesRealized(slot.*);
     const call = callKey(slot.name, slot.input);
-    // A realized change counts by its action even when the tool also reported
-    // an error (a partial apply): the world did change.
     if (realized) return .{ .call = call, .evidence = actionKey(slot.name, slot.input), .name = slot.name };
     const content = slot.content orelse return null;
     if (slot.is_error) return .{ .call = call, .evidence = null, .name = slot.name };
-    return .{ .call = call, .evidence = observationKey(slot.name, content), .name = slot.name };
+    const evidence = if (isReadOnlyQueryTool(slot.name, dispatcher))
+        queryObservationKey(slot.name, slot.input, content)
+    else
+        observationKey(slot.name, content);
+    return .{ .call = call, .evidence = evidence, .name = slot.name };
+}
+
+pub fn readSlot(slot: *const tool_exec.Slot) ?Reading {
+    return readSlotWithDispatcher(slot, null);
 }
 
 pub const ToolName = struct {
@@ -424,12 +457,14 @@ pub const State = struct {
         self.forgotten +|= self.memory.forgetInvisible(messages, active_start);
     }
 
-    /// Observe one executed batch (before its content moves into the
-    /// conversation). Lean mirror: `observe`.
     pub fn observeSlots(self: *State, slots: []const tool_exec.Slot) Tag {
+        return self.observeSlotsWithDispatcher(slots, null);
+    }
+
+    pub fn observeSlotsWithDispatcher(self: *State, slots: []const tool_exec.Slot, dispatcher: ?tools_mod.ToolDispatcher) Tag {
         var scan = RoundScan{};
         for (slots, 0..) |*slot, index| {
-            if (readSlot(slot)) |reading| self.scanOne(&scan, reading, index);
+            if (readSlotWithDispatcher(slot, dispatcher)) |reading| self.scanOne(&scan, reading, index);
         }
         return self.closeRound(scan);
     }
@@ -802,4 +837,63 @@ test "renderStopNotice names the cause, the evidence and how to continue" {
     const stale = try renderStopNotice(testing.allocator, .{ .cause = .stale, .stale_rounds = 8, .tool = .{}, .repeats = 1, .round = 9 });
     defer testing.allocator.free(stale);
     try testing.expect(std.mem.indexOf(u8, stale, "8 轮") != null);
+}
+
+test "readSlotWithDispatcher: keys read-only builtin and host queries by input while keeping polling and execute tools result-only" {
+    const FakeDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "host_lookup")) {
+                return .{ .kind = .host, .category = .read, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_exec")) {
+                return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = FakeDispatcher.dispatch,
+        .metadataFn = FakeDispatcher.metadata,
+        .nameAtFn = FakeDispatcher.nameAt,
+    };
+
+    var content_a = "No matches found".*;
+    var content_b = "No matches found".*;
+    const grep_a = tool_exec.Slot{ .decision = .run, .name = "Grep", .id = "1", .input = "{\"pattern\":\"alpha\"}", .content = &content_a };
+    const grep_b = tool_exec.Slot{ .decision = .run, .name = "Grep", .id = "2", .input = "{\"pattern\":\"beta\"}", .content = &content_b };
+    try testing.expect(readSlotWithDispatcher(&grep_a, null).?.evidence.? != readSlotWithDispatcher(&grep_b, null).?.evidence.?);
+    try testing.expectEqual(readSlotWithDispatcher(&grep_a, null).?.evidence.?, readSlotWithDispatcher(&grep_a, null).?.evidence.?);
+
+    var avail_a = "AVAILABLE".*;
+    var avail_b = "AVAILABLE".*;
+    const host_ro_a = tool_exec.Slot{ .decision = .run, .name = "host_lookup", .id = "3", .input = "{\"ref\":\"s1\"}", .content = &avail_a };
+    const host_ro_b = tool_exec.Slot{ .decision = .run, .name = "host_lookup", .id = "4", .input = "{\"ref\":\"s2\"}", .content = &avail_b };
+    try testing.expect(readSlotWithDispatcher(&host_ro_a, dispatcher).?.evidence.? != readSlotWithDispatcher(&host_ro_b, dispatcher).?.evidence.?);
+
+    const host_ex_a = tool_exec.Slot{ .decision = .run, .name = "host_exec", .id = "5", .input = "{\"x\":1}", .content = &avail_a };
+    const host_ex_b = tool_exec.Slot{ .decision = .run, .name = "host_exec", .id = "6", .input = "{\"x\":2}", .content = &avail_b };
+    try testing.expectEqual(readSlotWithDispatcher(&host_ex_a, dispatcher).?.evidence.?, readSlotWithDispatcher(&host_ex_b, dispatcher).?.evidence.?);
+
+    var poll_a = "{\"status\":\"running\",\"waited_ms\":1000}".*;
+    var poll_b = "{\"status\":\"running\",\"waited_ms\":2000}".*;
+    const bo_a = tool_exec.Slot{ .decision = .run, .name = "BashOutput", .id = "7", .input = "{\"job_id\":\"j1\",\"wait_ms\":1000}", .content = &poll_a };
+    const bo_b = tool_exec.Slot{ .decision = .run, .name = "BashOutput", .id = "8", .input = "{\"job_id\":\"j1\",\"wait_ms\":2000}", .content = &poll_b };
+    try testing.expectEqual(readSlotWithDispatcher(&bo_a, null).?.evidence.?, readSlotWithDispatcher(&bo_b, null).?.evidence.?);
+
+    var bash_out_a = "ok".*;
+    var bash_out_b = "ok".*;
+    const bash_a = tool_exec.Slot{ .decision = .run, .name = "Bash", .id = "9", .input = "{\"command\":\"echo ok #1\"}", .content = &bash_out_a };
+    const bash_b = tool_exec.Slot{ .decision = .run, .name = "Bash", .id = "10", .input = "{\"command\":\"echo ok #2\"}", .content = &bash_out_b };
+    try testing.expectEqual(readSlotWithDispatcher(&bash_a, null).?.evidence.?, readSlotWithDispatcher(&bash_b, null).?.evidence.?);
 }

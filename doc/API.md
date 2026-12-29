@@ -3422,7 +3422,9 @@ leaving every Host to rebuild them:
   typed `source = session_host.cron_source` (`session_host`) and
   `kind = session_host.cron_kind` (`cron_fired`), in the order the jobs were
   created. The Run's user message is the prompt byte for byte; the typing
-  reaches the provider only through a submission template. A job never fires
+  reaches the provider only through a submission template. Five-field cron
+  expressions are evaluated in the process's local time zone (falling back to
+  UTC when the platform cannot determine a local time zone). A job never fires
   during a Run or ahead of queued work, and its jobs close with the Session
   (they are not persisted, as in the CLI).
 - A Host sees and stops a Session's cron jobs without a Run (#493).

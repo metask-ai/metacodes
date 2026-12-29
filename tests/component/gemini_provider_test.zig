@@ -434,3 +434,35 @@ test "Gemini functionCall id 跨请求唯一(掺 RequestId,防跨轮碰撞)" {
     // 两个请求各自的首个 functionCall:旧实现同为 "call_1",新实现必须不同。
     try std.testing.expect(!std.mem.eql(u8, ids[0], ids[1]));
 }
+
+test "L2 Gemini base_url ending in /v1beta does not duplicate /v1beta in request path" {
+    const a = std.testing.allocator;
+    const suffixes = [_][]const u8{ "/v1beta", "/v1beta/", "/V1BETA/" };
+    for (suffixes) |suffix| {
+        var srv = try harness.MockServer.startCassette(&[_][]const u8{GEMINI_TEXT_SSE}, 0);
+        defer srv.stop();
+        const origin = try srv.urlOwned(a);
+        defer a.free(origin);
+        const base = try std.fmt.allocPrint(a, "{s}{s}", .{ origin, suffix });
+        defer a.free(base);
+
+        var io_rt = @import("platform").signal.threadedIo(a, .{});
+        defer io_rt.deinit();
+        var client = gemini.GeminiClient.init(a, io_rt.io(), "test-key", "gemini-2.5-flash", base);
+        defer client.deinit();
+
+        const p = client.provider();
+        const msgs = [_]cc.types_mod.ApiMessage{
+            .{ .role = .user, .content = &[_]cc.types_mod.ApiContent{.{ .text = "hi" }} },
+        };
+        var handle = try p.sendStream(&msgs, null, null, null, null, null, "");
+        defer handle.deinit();
+        while (try handle.next()) |ev| switch (ev) {
+            .text => |t| a.free(t),
+            else => {},
+        };
+
+        const cap = srv.lastRequest().?;
+        try std.testing.expect(std.mem.startsWith(u8, cap.raw, "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse HTTP/1.1\r\n"));
+    }
+}

@@ -1129,7 +1129,7 @@ Session 加入宿主调度的 team。lead 的 `SpawnTeammate` 不起线程,只�
 "Teams"。
 
 `RuntimeConfig.enable_cron`(issue #445)把 cron 工具(`CronCreate`/`CronDelete`/`CronList`/`ScheduleWakeup`)
-放进目录;选了它们的 Session 自带 `CronRegistry`(不落盘)。到期 prompt 由 Host 在空闲时经
+放进目录;选了它们的 Session 自带 `CronRegistry`(不落盘,5 字段 cron 表达式按进程本地时区计算,无法获取本地时区时回退到 UTC)。到期 prompt 由 Host 在空闲时经
 `AgentSession.takeDueCronPrompts` 取走;`SessionHost` 的 driver 把每条变成一个
 `cron_fired` Run,只取队列 `max_queued` 容得下的条数,其余仍到期留待下次;Host 经
 `Snapshot.cron_jobs` 看任务、经 `cancel_cron_job`/`cancel_all_cron_jobs` 命令删任务

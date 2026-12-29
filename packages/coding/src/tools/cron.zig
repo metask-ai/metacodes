@@ -284,3 +284,44 @@ test "CronCreate: a cron expression is recurring by default" {
     try testing.expectEqual(@as(usize, 2), reg.count());
     for (reg.jobs.items) |j| try testing.expect(j.recurring);
 }
+
+test "CronCreate: evaluates cron expression in local timezone rather than UTC" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const paths = @import("platform").paths;
+    const util_time = @import("metacodes-base").util.time;
+    var saved_buf: [256]u8 = undefined;
+    const saved: ?[:0]const u8 = if (std.c.getenv("TZ")) |raw|
+        std.fmt.bufPrintZ(&saved_buf, "{s}", .{std.mem.span(raw)}) catch return error.SkipZigTest
+    else
+        null;
+    defer {
+        if (saved) |value| paths.setEnv("TZ", value.ptr) else paths.unsetEnv("TZ");
+        _ = @import("platform").timezone.boundedLocal(0);
+    }
+
+    paths.setEnv("TZ", "CST-8");
+    const a = testing.allocator;
+    var reg = CronRegistry.init(a);
+    defer reg.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cron_registry = &reg;
+
+    const now = util_time.nowUnix();
+    const target_unix = ((@divFloor(now, 60)) + 1) * 60 + 3600;
+    const local_secs = @mod(target_unix + 8 * 3600, 86400);
+    const target_hour: u32 = @intCast(@divFloor(local_secs, 3600));
+    const target_minute: u32 = @intCast(@mod(@divFloor(local_secs, 60), 60));
+
+    var args_buf: [128]u8 = undefined;
+    const args = try std.fmt.bufPrint(
+        &args_buf,
+        "{{\"cron\":\"{d} {d} * * *\",\"prompt\":\"local check\"}}",
+        .{ target_minute, target_hour },
+    );
+    const out = try createExecute(&ctx, args);
+    defer a.free(out);
+    try testing.expectEqual(@as(usize, 1), reg.count());
+    const delta = reg.jobs.items[0].next_fire_unix - now;
+    try testing.expect(delta >= 3480 and delta <= 3720);
+}

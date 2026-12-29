@@ -5794,7 +5794,7 @@ const TurnDriver = struct {
         // so a re-read of a cleared result counts as news.
         if (!in_learning_pass) if (stall_state) |state| {
             state.forgetInvisible(conversation.messages.items, conversation.activeStart());
-            _ = state.observeSlots(observed_slots);
+            _ = state.observeSlotsWithDispatcher(observed_slots, opts.tool_dispatcher);
         };
         // 文件修改证据先于一切分支落地:fatal 同样可能发生在盘已改之后,先投再上抛。
         drainFileChanges(slots.items, &base_ctx, backend, sess, opts.file_change_journal, allocator);

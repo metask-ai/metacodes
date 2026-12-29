@@ -1,0 +1,1 @@
+- **Cron local time zone evaluation:** Evaluate 5-field `CronCreate` schedules in the process's local time zone (using `platform.timezone`, falling back to UTC only when the platform cannot determine a local time zone) instead of always evaluating in UTC, and document the time-zone rule in `doc/API.md`, `doc/AGENTCORE_BINARY_ABI.md`, and `doc/CORE_REFERENCE.md`.
