@@ -172,10 +172,16 @@ fn unsent_overrides_match_zig_producers_and_localize_only_in_chinese() {
 #[test]
 fn image_limit_and_request_aborted_notices_match_zig_and_localize_only_in_chinese() {
     let agent_loop = repo_file("packages/coding/src/core/agent_loop.zig");
+    let omitted_count = agent_loop.matches("\"image limit: omitted ").count();
+    let replaced_count = agent_loop.matches("\"image limit: replaced ").count();
+    assert_eq!(
+        omitted_count, 6,
+        "agent_loop.zig changed number of image limit omitted literals"
+    );
     assert_eq!(
         agent_loop.matches("\"image limit:").count(),
-        6,
-        "agent_loop.zig changed number of image limit literals"
+        omitted_count + replaced_count,
+        "agent_loop.zig added an unexpected image limit literal"
     );
     assert_eq!(
         agent_loop.matches("\"request aborted:").count(),
@@ -473,5 +479,48 @@ fn project_rule_lean_refusals_match_zig_and_localize_only_in_chinese() {
     assert_eq!(
         l10n::with(Lang::ZhCn, || emit_run_error(unknown_error)),
         format!("出错：{unknown_error}")
+    );
+}
+
+#[test]
+fn replaced_earlier_image_notices_localize_only_in_chinese() {
+    let cases: [(&str, &[&str]); 4] = [
+        (
+            "image limit: replaced 1 earlier image in conversation history with a placeholder (4096 bytes) to fit the 4224-byte image budget",
+            &["1", "4096", "4224"],
+        ),
+        (
+            "image limit: replaced 1 earlier image in conversation history with a placeholder to fit the image budget",
+            &["1"],
+        ),
+        (
+            "image limit: replaced 3 earlier images in conversation history with placeholders (123456 bytes total) to fit the 16777216-byte image budget",
+            &["3", "123456", "16777216"],
+        ),
+        (
+            "image limit: replaced earlier images in conversation history with placeholders to fit the image budget",
+            &[],
+        ),
+    ];
+
+    for (msg, keep) in cases {
+        let en = l10n::with(Lang::En, || emit_notification(msg));
+        assert_eq!(en, msg);
+        let zh = l10n::with(Lang::ZhCn, || emit_notification(msg));
+        assert_ne!(zh, msg, "zh-CN fell back to English for {msg:?}");
+        assert!(zh.chars().any(is_han), "zh-CN missing Chinese: {zh:?}");
+        assert!(
+            zh.contains("替换为占位文本"),
+            "missing expected phrasing: {zh:?}"
+        );
+        for token in keep {
+            assert!(zh.contains(token), "token {token:?} lost in {zh:?}");
+        }
+    }
+
+    let near_miss = "image limit: replaced 2 earlier images with something else (500 bytes)";
+    assert_eq!(
+        l10n::with(Lang::ZhCn, || emit_notification(near_miss)),
+        near_miss
     );
 }
