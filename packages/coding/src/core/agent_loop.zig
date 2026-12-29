@@ -3140,6 +3140,25 @@ fn formatDegradedImageNotice(
     ) catch "image limit: omitted images exceeding the request cap";
 }
 
+fn formatClearedDeliveredImagesNotice(
+    buf: []u8,
+    reduction: Conversation.ToolResultReduction,
+    image_cap: usize,
+) []const u8 {
+    if (reduction.cleared == 1) {
+        return std.fmt.bufPrint(
+            buf,
+            "image limit: replaced 1 earlier image in conversation history with a placeholder ({d} bytes) to fit the {d}-byte image budget",
+            .{ reduction.bytes_before, image_cap },
+        ) catch "image limit: replaced 1 earlier image in conversation history with a placeholder to fit the image budget";
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "image limit: replaced {d} earlier images in conversation history with placeholders ({d} bytes total) to fit the {d}-byte image budget",
+        .{ reduction.cleared, reduction.bytes_before, image_cap },
+    ) catch "image limit: replaced earlier images in conversation history with placeholders to fit the image budget";
+}
+
 fn lastAssistantBytes(conversation: *const Conversation) usize {
     var index = conversation.messages.items.len;
     while (index > conversation.activeStart()) {
@@ -4130,6 +4149,11 @@ const TurnDriver = struct {
                     backend.emitEvent(sess, .{ .notification = .{ .message = cap_notice } });
                     return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };
                 }
+            }
+            if (image_trim.reduction.cleared > 0) {
+                var cleared_buf: [256]u8 = undefined;
+                const cleared_notice = formatClearedDeliveredImagesNotice(&cleared_buf, image_trim.reduction, image_cap);
+                backend.emitEvent(sess, .{ .notification = .{ .message = cleared_notice } });
             }
             if (explicit_small_request_cap) {
                 if (fallback.remaining_over_cap > 0) {
@@ -13397,4 +13421,37 @@ test "pre-permission path length check rejects overlong path containing dot-dot 
     defer a.free(rejected);
     try std.testing.expect(std.mem.indexOf(u8, rejected, "\"code\":\"invalid_args\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, rejected, "path is too long") != null);
+}
+
+test "formatClearedDeliveredImagesNotice formats singular, plural, and fallback notices" {
+    var buf: [256]u8 = undefined;
+    const one = formatClearedDeliveredImagesNotice(&buf, .{
+        .cleared = 1,
+        .bytes_before = 4096,
+        .bytes_after = 148,
+    }, 4224);
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 1 earlier image in conversation history with a placeholder (4096 bytes) to fit the 4224-byte image budget",
+        one,
+    );
+
+    const many = formatClearedDeliveredImagesNotice(&buf, .{
+        .cleared = 3,
+        .bytes_before = 123456,
+        .bytes_after = 444,
+    }, 16_777_216);
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 3 earlier images in conversation history with placeholders (123456 bytes total) to fit the 16777216-byte image budget",
+        many,
+    );
+
+    var tiny: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "image limit: replaced 1 earlier image in conversation history with a placeholder to fit the image budget",
+        formatClearedDeliveredImagesNotice(&tiny, .{ .cleared = 1, .bytes_before = 4096 }, 4224),
+    );
+    try std.testing.expectEqualStrings(
+        "image limit: replaced earlier images in conversation history with placeholders to fit the image budget",
+        formatClearedDeliveredImagesNotice(&tiny, .{ .cleared = 2, .bytes_before = 8192 }, 4224),
+    );
 }
