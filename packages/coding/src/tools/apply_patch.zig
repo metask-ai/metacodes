@@ -3545,3 +3545,230 @@ test "execute: moves, device files and repeated sections behave the same while t
         @field(@This(), name)(&sandbox) catch |err| if (err != error.SkipZigTest) return err;
     }
 }
+
+test "deriveNewContents and execute: CRLF file matches LF patch and keeps CRLF endings" {
+    const a = testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const patch = "*** Begin Patch\n*** Update File: crlf.txt\n@@\n alpha\n-beta\n+BETA\n+delta\n gamma\n*** End Patch\n";
+    const hunks = try parseOnly(arena, patch);
+    var detail: ?[]const u8 = null;
+    const out = try deriveNewContents(arena, "alpha\r\nbeta\r\ngamma\r\n", hunks.items[0].update_file.chunks.items, "crlf.txt", &detail);
+    try testing.expectEqualStrings("alpha\r\nBETA\r\ndelta\r\ngamma\r\n", out);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "crlf.txt", .data = "alpha\r\nbeta\r\ngamma\r\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try expectApplied(a, root, null, patch);
+    try expectFileHolds(tmp.dir, "crlf.txt", "alpha\r\nBETA\r\ndelta\r\ngamma\r\n");
+}
+
+test "deriveNewContents: files without trailing newline never gain one" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const mid_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n-second\n+SECOND\n third\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nSECOND\nthird", try deriveNewContents(arena, "first\nsecond\nthird", mid_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    const last_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n-last\n+LAST\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nLAST", try deriveNewContents(arena, "first\nlast", last_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    const multi_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n-last\n+new1\n+new2\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nnew1\nnew2", try deriveNewContents(arena, "first\nlast", multi_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    const append_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: f.txt\n@@\n first\n last\n+appended\n*** End Patch\n");
+    try testing.expectEqualStrings("first\nlast\nappended", try deriveNewContents(arena, "first\nlast", append_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+
+    try testing.expectEqualStrings("first\r\nLAST", try deriveNewContents(arena, "first\r\nlast", last_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+    try testing.expectEqualStrings("first\r\nlast\r\nappended", try deriveNewContents(arena, "first\r\nlast", append_hunks.items[0].update_file.chunks.items, "f.txt", &detail));
+}
+
+test "deriveNewContents and execute: UTF-8 BOM file matches without BOM and preserves BOM" {
+    const a = testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const first_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: bom.txt\n@@\n-first\n+FIRST\n second\n*** End Patch\n");
+    try testing.expectEqualStrings("\xEF\xBB\xBFFIRST\nsecond\nthird\n", try deriveNewContents(arena, "\xEF\xBB\xBFfirst\nsecond\nthird\n", first_hunks.items[0].update_file.chunks.items, "bom.txt", &detail));
+
+    const second_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: bom.txt\n@@\n first\n-second\n+SECOND\n third\n*** End Patch\n");
+    try testing.expectEqualStrings("\xEF\xBB\xBFfirst\nSECOND\nthird\n", try deriveNewContents(arena, "\xEF\xBB\xBFfirst\nsecond\nthird\n", second_hunks.items[0].update_file.chunks.items, "bom.txt", &detail));
+
+    const bom_patch = "*** Begin Patch\n*** Update File: bom.txt\n@@\n-\xEF\xBB\xBFfirst\n+\xEF\xBB\xBFFIRST\n second\n*** End Patch\n";
+    const bom_hunks = try parseOnly(arena, bom_patch);
+    try testing.expectEqualStrings("\xEF\xBB\xBFFIRST\nsecond\nthird\n", try deriveNewContents(arena, "\xEF\xBB\xBFfirst\nsecond\nthird\n", bom_hunks.items[0].update_file.chunks.items, "bom.txt", &detail));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bom.txt", .data = "\xEF\xBB\xBFfirst\nsecond\nthird\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try expectApplied(a, root, null, "*** Begin Patch\n*** Update File: bom.txt\n@@\n-first\n+FIRST\n second\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "bom.txt", "\xEF\xBB\xBFFIRST\nsecond\nthird\n");
+}
+
+test "deriveNewContents: mixed LF and CRLF file preserves each untouched line ending" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const mixed = "line1\r\nline2\nline3\r\nline4\n";
+    const h2 = try parseOnly(arena, "*** Begin Patch\n*** Update File: mixed.txt\n@@\n line1\n-line2\n+LINE2\n line3\n*** End Patch\n");
+    try testing.expectEqualStrings("line1\r\nLINE2\nline3\r\nline4\n", try deriveNewContents(arena, mixed, h2.items[0].update_file.chunks.items, "mixed.txt", &detail));
+
+    const h3 = try parseOnly(arena, "*** Begin Patch\n*** Update File: mixed.txt\n@@\n line2\n-line3\n+LINE3\n line4\n*** End Patch\n");
+    try testing.expectEqualStrings("line1\r\nline2\nLINE3\r\nline4\n", try deriveNewContents(arena, mixed, h3.items[0].update_file.chunks.items, "mixed.txt", &detail));
+}
+
+test "execute and deriveNewContents: empty file create, update, clear, and single blank line" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty_update.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "clear_me.txt", .data = "only\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "clear_bom_crlf.txt", .data = "\xEF\xBB\xBFonly\r\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    try expectApplied(a, root, null, "*** Begin Patch\n*** Add File: empty_new.txt\n*** Add File: after_empty.txt\n+ok\n*** Update File: empty_update.txt\n@@\n+hello\n+world\n*** Update File: clear_me.txt\n@@\n-only\n*** Update File: clear_bom_crlf.txt\n@@\n-only\n*** End Patch\n");
+    try expectFileHolds(tmp.dir, "empty_new.txt", "");
+    try expectFileHolds(tmp.dir, "after_empty.txt", "ok\n");
+    try expectFileHolds(tmp.dir, "empty_update.txt", "hello\nworld\n");
+    try expectFileHolds(tmp.dir, "clear_me.txt", "");
+    try expectFileHolds(tmp.dir, "clear_bom_crlf.txt", "");
+
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+    const add_to_blank = try parseOnly(arena, "*** Begin Patch\n*** Update File: blank.txt\n@@\n+second\n*** End Patch\n");
+    try testing.expectEqualStrings("\nsecond\n", try deriveNewContents(arena, "\n", add_to_blank.items[0].update_file.chunks.items, "blank.txt", &detail));
+    const del_blank = try parseOnly(arena, "*** Begin Patch\n*** Update File: blank.txt\n@@\n-\n*** End Patch\n");
+    try testing.expectEqualStrings("", try deriveNewContents(arena, "\n", del_blank.items[0].update_file.chunks.items, "blank.txt", &detail));
+}
+
+test "landing failure rollback restores special format files byte-for-byte" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bom_crlf_orig = "\xEF\xBB\xBFalpha\r\nbeta\r\n";
+    const mixed_nonl_orig = "one\r\ntwo\nthree";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bom_crlf.txt", .data = bom_crlf_orig });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mixed_nonl.txt", .data = mixed_nonl_orig });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty_existing.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const patch = "*** Begin Patch\n*** Update File: bom_crlf.txt\n@@\n-alpha\n+ALPHA\n beta\n*** Update File: mixed_nonl.txt\n@@\n one\n-two\n+TWO\n three\n*** Update File: empty_existing.txt\n@@\n+filled\n*** Add File: empty_added.txt\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 4;
+    defer fail_landing_index_for_test = null;
+    try testing.expectError(error.WriteError, execute(&.{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true }, args));
+
+    const want_bom_sha = hashBytes(bom_crlf_orig);
+    const want_mixed_sha = hashBytes(mixed_nonl_orig);
+    const want_empty_sha = hashBytes("");
+    for ([_]struct { name: []const u8, bytes: []const u8, sha: Digest }{
+        .{ .name = "bom_crlf.txt", .bytes = bom_crlf_orig, .sha = want_bom_sha },
+        .{ .name = "mixed_nonl.txt", .bytes = mixed_nonl_orig, .sha = want_mixed_sha },
+        .{ .name = "empty_existing.txt", .bytes = "", .sha = want_empty_sha },
+    }) |item| {
+        const z = try std.fs.path.joinZ(a, &.{ root, item.name });
+        defer a.free(z);
+        const got = try readWhole(a, z);
+        defer a.free(got);
+        try testing.expectEqualStrings(item.bytes, got);
+        const got_sha = hashBytes(got);
+        try testing.expectEqualSlices(u8, &item.sha, &got_sha);
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "empty_added.txt", .{}));
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+}
+
+test "landing failure refuses to overwrite an externally modified empty file and saves a 0-byte backup" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "empty_ext.txt", .data = "" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "later.txt", .data = "later\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const ext_z = try std.fs.path.joinZ(a, &.{ root, "empty_ext.txt" });
+    defer a.free(ext_z);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |value| a.free(value);
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.error_detail = &detail;
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = "*** Begin Patch\n*** Update File: empty_ext.txt\n@@\n+from-patch\n*** Update File: later.txt\n@@\n-later\n+changed\n*** End Patch\n" }, .{});
+    defer a.free(args);
+    fail_landing_index_for_test = 1;
+    defer fail_landing_index_for_test = null;
+    modify_path_for_test = ext_z;
+    modify_bytes_for_test = "external\n";
+    modify_create_for_test = false;
+    modify_done_for_test = false;
+    defer modify_path_for_test = null;
+    defer modify_bytes_for_test = null;
+    landing_failure_hook_for_test = testModifyInPlace;
+    defer landing_failure_hook_for_test = null;
+    try testing.expectError(error.WriteError, execute(&ctx, args));
+    try testing.expect(modify_done_for_test);
+    try expectFileHolds(tmp.dir, "empty_ext.txt", "external\n");
+    try expectFileHolds(tmp.dir, "later.txt", "later\n");
+    try testing.expect(detail != null);
+    try testing.expect(std.mem.indexOf(u8, detail.?, "externally modified") != null);
+    const backup = extractSavedBackupPath(detail.?) orelse return error.TestUnexpectedResult;
+    const backup_z = try a.dupeZ(u8, backup);
+    defer a.free(backup_z);
+    const saved = try readWhole(a, backup_z);
+    defer a.free(saved);
+    try testing.expectEqualStrings("", saved);
+}
+
+test "deriveNewContents and execute: CRLF-authored patch does not introduce extra CR bytes" {
+    const a = testing.allocator;
+    var arena_inst = std.heap.ArenaAllocator.init(a);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const crlf_patch = "*** Begin Patch\r\n*** Update File: target.txt\r\n@@\r\n alpha\r\n-beta\r\n+BETA\r\n \r\n gamma\r\n*** End Patch\r\n";
+    const hunks = try parseOnly(arena, crlf_patch);
+    const lf_out = try deriveNewContents(arena, "alpha\nbeta\n\ngamma\n", hunks.items[0].update_file.chunks.items, "target.txt", &detail);
+    try testing.expectEqualStrings("alpha\nBETA\n\ngamma\n", lf_out);
+    try testing.expect(std.mem.indexOfScalar(u8, lf_out, '\r') == null);
+
+    const crlf_out = try deriveNewContents(arena, "alpha\r\nbeta\r\n\r\ngamma\r\n", hunks.items[0].update_file.chunks.items, "target.txt", &detail);
+    try testing.expectEqualStrings("alpha\r\nBETA\r\n\r\ngamma\r\n", crlf_out);
+    try testing.expect(std.mem.indexOf(u8, crlf_out, "\r\r\n") == null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    try expectApplied(a, root, null, "*** Begin Patch\r\n*** Add File: added.txt\r\n+one\r\n+two\r\n*** End Patch\r\n");
+    try expectFileHolds(tmp.dir, "added.txt", "one\ntwo\n");
+}
+
+test "deriveNewContents: mixed LF and CRLF 1:1 tie uses the first line ending" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var detail: ?[]const u8 = null;
+
+    const append_hunks = try parseOnly(arena, "*** Begin Patch\n*** Update File: tie.txt\n@@\n+d\n*** End Patch\n");
+    try testing.expectEqualStrings("a\r\nb\nc\r\nd", try deriveNewContents(arena, "a\r\nb\nc", append_hunks.items[0].update_file.chunks.items, "tie.txt", &detail));
+    try testing.expectEqualStrings("a\nb\r\nc\nd", try deriveNewContents(arena, "a\nb\r\nc", append_hunks.items[0].update_file.chunks.items, "tie.txt", &detail));
+}
