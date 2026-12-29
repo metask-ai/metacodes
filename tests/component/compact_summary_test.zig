@@ -353,21 +353,32 @@ test "L2 compact retry rechecks request gate and preserves usage from failed att
             };
         }
     };
-    const GateCtx = struct {
+    const BudgetProbe = struct {
+        budget: cc.evaluation_backend.EvaluationBudget = .{},
+        abort: *cc.abort.AbortSignal,
         calls: usize = 0,
 
         fn allows(ctx: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.budget.allowsAnotherRequest();
+        }
+        fn allowsRequest(ctx: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
-            return self.calls == 1;
+            if (self.calls == 1) {
+                self.budget.max_metered_tokens = bound.max_input_tokens + bound.max_output_tokens + 50;
+            }
+            if (self.budget.allowsRequest(bound)) return true;
+            self.abort.abort(.evaluation_budget);
+            return false;
         }
     };
 
     var fake_provider = FakeProvider{};
-    var gate_ctx = GateCtx{};
     var input = try msg.textMessage(.user, "earlier history", std.testing.allocator);
     defer input.deinit(std.testing.allocator);
     var abort = cc.abort.AbortSignal.init();
+    var probe = BudgetProbe{ .abort = &abort };
     var usage: cc.api_stream.UsageDelta = .{};
     const result = cc.compact_summary.summarizeAbortableWithGate(
         std.testing.allocator,
@@ -376,12 +387,13 @@ test "L2 compact retry rechecks request gate and preserves usage from failed att
         null,
         &abort,
         &usage,
-        .{ .ctx = &gate_ctx, .allows_fn = GateCtx.allows },
+        .{ .ctx = &probe, .allows_fn = BudgetProbe.allows, .allows_request_fn = BudgetProbe.allowsRequest },
     );
     try std.testing.expectError(error.RequestBudgetDenied, result);
     try std.testing.expectEqual(@as(usize, 1), fake_provider.calls);
     try std.testing.expectEqual(@as(u32, 1), fake_provider.last_max_retries);
-    try std.testing.expectEqual(@as(usize, 2), gate_ctx.calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
     try std.testing.expectEqual(@as(u64, 120), usage.input_tokens);
     try std.testing.expectEqual(@as(u64, 30), usage.output_tokens);
+    try std.testing.expectEqual(@as(u64, 0), probe.budget.used_metered_tokens);
 }

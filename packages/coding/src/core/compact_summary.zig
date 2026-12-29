@@ -357,7 +357,11 @@ fn attemptSummaryWithRetry(
         stream_attempt += 1;
         if (abort.isAborted()) return .{ .failed = .cancelled };
         if (gate) |request_gate| {
-            if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return .{ .failed = .budget };
+            const pending_input = usage_out.input_tokens +| usage_out.cache_read_input_tokens +| usage_out.cache_creation_input_tokens;
+            if (!request_gate.allowsRequest(.{
+                .max_input_tokens = reserve +| pending_input,
+                .max_output_tokens = provider.maxTokensFor(model_override) +| usage_out.output_tokens,
+            })) return .{ .failed = .budget };
         }
         var stream = provider.sendStreamRetry(
             &api_msgs,
@@ -1214,7 +1218,7 @@ test "compact summary retries disconnect, 429, and 500 across streaming and non-
         .failed => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(@as(u32, 3), stream_fake.connect_calls);
-    try std.testing.expectEqual(SUMMARY_MAX_ATTEMPTS, stream_fake.seen_max_retries);
+    try std.testing.expectEqual(@as(u32, 1), stream_fake.seen_max_retries);
     try std.testing.expectEqual(@as(u64, 1), stream_fake.seen_base_ms);
 
     var forward_fake = RetryFake{ .allocator = a };
@@ -1223,7 +1227,7 @@ test "compact summary retries disconnect, 429, and 500 across streaming and non-
         .summary => |s| a.free(s),
         .failed => return error.TestUnexpectedResult,
     }
-    try std.testing.expectEqual(SUMMARY_MAX_ATTEMPTS, forward_fake.seen_max_retries);
+    try std.testing.expectEqual(@as(u32, 1), forward_fake.seen_max_retries);
     try std.testing.expectEqual(SUMMARY_RETRY_BASE_MS, forward_fake.seen_base_ms);
 
     var connect_exhausted = RetryFake{
@@ -1232,7 +1236,7 @@ test "compact summary retries disconnect, 429, and 500 across streaming and non-
     };
     const failed_res = attemptSummaryWithRetry(a, connect_exhausted.provider(), &.{input}, null, &abort, &usage, null, SUMMARY_MAX_ATTEMPTS, 1);
     try std.testing.expect(failed_res == .failed);
-    try std.testing.expectEqual(@as(u32, 1), connect_exhausted.connect_calls);
+    try std.testing.expectEqual(@as(u32, 3), connect_exhausted.connect_calls);
 
     for ([_]anyerror{ error.RateLimited, error.ServerError, error.ConnectionResetByPeer }) |transient| {
         var whole_fake = RetryFake{

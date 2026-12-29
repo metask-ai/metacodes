@@ -296,6 +296,7 @@ pub fn parseProxySpec(allocator: std.mem.Allocator, raw: []const u8) Error!Parse
     defer if (with_scheme) |buf| allocator.free(buf);
     const uri_text = with_scheme orelse trimmed;
     const uri = std.Uri.parse(uri_text) catch return error.InvalidProxyUrl;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.UnsupportedProxyScheme;
     const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.UnsupportedProxyScheme;
     if (protocol != .plain) return error.UnsupportedProxyScheme;
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
@@ -516,6 +517,7 @@ test "parseProxySpec handles http, schemeless, percent-encoded auth, large creds
     try std.testing.expectError(error.InvalidProxyUrl, parseProxySpec(std.testing.allocator, huge_url));
 
     try std.testing.expectError(error.UnsupportedProxyScheme, parseProxySpec(std.testing.allocator, "https://proxy.internal:8443"));
+    try std.testing.expectError(error.UnsupportedProxyScheme, parseProxySpec(std.testing.allocator, "ws://proxy.internal:8080"));
     try std.testing.expectError(error.UnsupportedProxyScheme, parseProxySpec(std.testing.allocator, "socks5://127.0.0.1:1080"));
     try std.testing.expectError(error.InvalidProxyUrl, parseProxySpec(std.testing.allocator, "   "));
     try std.testing.expectError(error.InvalidProxyUrl, parseProxySpec(std.testing.allocator, "http://"));
