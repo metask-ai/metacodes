@@ -84,18 +84,28 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     else
         DEFAULT_LIMIT_LINES;
     if (offset_1based == 0) return error.InvalidOffset;
+    if (has_limit and limit == 0) {
+        if (ctx.error_detail) |slot| slot.* = allocator.dupe(u8, "limit must be 1 or more: pass a positive limit or leave it out.") catch null;
+        return error.InvalidLimit;
+    }
+    try filesystem.checkPathLength(ctx, path);
 
     const fd = filesystem.openRead(ctx, path) catch |err| {
-        if (err == error.NotRegularFile) return err;
+        if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
         if (filesystem.enabled(ctx) and err != error.FileNotFound) return err;
-        // 缓存失效优雅提示:tool-results 落盘缓存被 TTL/LRU 清理后,transcript 里的旧 path → 打不开。
-        // 返回可操作提示(而非裸 FileNotFound),消除"文件被清了 vs 路径错了"的神秘失败。
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, path);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, path, true);
         if (std.mem.indexOf(u8, path, "/.metacodes/tool-results/") != null) {
             return try allocator.dupe(u8, "{\"error\":\"This cached tool-result file no longer exists (expired by cache TTL or evicted by size limit). Re-run the original tool to regenerate its output.\"}");
         }
         return error.FileNotFound;
     };
     defer _ = pfs.close(fd);
+    if (!filesystem.enabled(ctx)) {
+        if (pfs.fileInfo(fd)) |info| {
+            if (info.is_dir) return filesystem.refuseDirectory(ctx, path, true);
+        } else |_| {}
+    }
 
     // 在读之前 fstat 一次拿 mtime/size，供 ReadState 记录用（must-read-first/staleness 校验）
     const st = read_state.statFd(fd) catch null;
@@ -147,19 +157,18 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const full = try common.readAllFromFd(fd, allocator);
     defer allocator.free(full);
 
-    // 切片 [offset .. offset+limit) 行（1-based，offset=1 表示第一行）
     var line_start: usize = 0;
     var line_idx: usize = 1;
     while (line_idx < offset_1based and line_start < full.len) : (line_idx += 1) {
         const nl = std.mem.indexOfScalarPos(u8, full, line_start, '\n') orelse {
-            // 不足 offset 行 → 返回空
-            return try emptyBodyOrOutlineNote(allocator, outline_gap);
+            return try outOfRangeOrOutlineNote(allocator, outline_gap, offset_1based, wholeLines(full, true));
         };
         line_start = nl + 1;
     }
-    // 空文件/区间越界:内容为空。要过 outline 却没能力时,这里同样得交代——否则
-    // 空串就成了另一种"能力缺失伪装成没内容"。
-    if (line_start >= full.len) return try emptyBodyOrOutlineNote(allocator, outline_gap);
+    if (line_start >= full.len) {
+        if (full.len == 0 and offset_1based == 1) return try emptyBodyOrOutlineNote(allocator, outline_gap);
+        return try outOfRangeOrOutlineNote(allocator, outline_gap, offset_1based, wholeLines(full, true));
+    }
 
     // 取 limit 行
     var end: usize = line_start;
@@ -252,6 +261,17 @@ fn capToLastLine(content: []const u8, max: usize) CapResult {
 }
 
 /// 内容为空时的返回值:没有待说明的 outline 缺失 → 空串(旧行为);有 → 只回一句说明。
+fn outOfRangeOrOutlineNote(allocator: std.mem.Allocator, gap: ?symbol_provider.Unavailable, offset: usize, total_lines: usize) ![]u8 {
+    const msg = if (total_lines == 0)
+        try std.fmt.allocPrint(allocator, "[offset {d} is out of range: file has 0 lines (empty file). Call Read with offset=1.]", .{offset})
+    else
+        try std.fmt.allocPrint(allocator, "[offset {d} is out of range: file has {d} lines. Call Read with offset between 1 and {d}.]", .{ offset, total_lines, total_lines });
+    const u = gap orelse return msg;
+    defer allocator.free(msg);
+    var why_buf: [symbol_provider.capability.WHY_BUF]u8 = undefined;
+    return try std.fmt.allocPrint(allocator, "{s}\n<system-reminder>Outline was requested but is unavailable: {s}. The file (or the requested range) is empty.</system-reminder>", .{ msg, u.why(&why_buf) });
+}
+
 fn emptyBodyOrOutlineNote(allocator: std.mem.Allocator, gap: ?symbol_provider.Unavailable) ![]u8 {
     const u = gap orelse return try allocator.dupe(u8, "");
     var why_buf: [symbol_provider.capability.WHY_BUF]u8 = undefined;
@@ -338,8 +358,11 @@ fn readRangeStreaming(
         }
         if (capped) break;
     }
-    // offset 超文件行数 → 空(与 fast path 一致)。
-    if (out.items.len == 0) return try allocator.dupe(u8, "");
+    if (out.items.len == 0) {
+        const total_lines = line_no - 1 + @intFromBool(at_eof and st.size > 0 and last_byte != '\n');
+        if (st.size == 0 and offset_1based == 1) return try allocator.dupe(u8, "");
+        return try outOfRangeOrOutlineNote(allocator, null, offset_1based, total_lines);
+    }
     // 字节封顶可能停在半行——对齐 fast path 的 capToLastLine:有完整行则裁回最后一个 '\n'(半行不
     // 伪装成完整行、续读行号精确);无 '\n'(单行超 cap)保留,交 renderWithLineNumbers 的 MAX_LINE_BYTES。
     if (capped) {
@@ -818,11 +841,25 @@ test "ReadTool read /etc/hosts via legacy path" {
 }
 
 test "ReadTool offset beyond file returns empty" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // POSIX 专属:读 /etc/hosts 系统文件 / inline shell 执行
-    const ctx = testCtx();
-    const r = try execute(&ctx, "{\"file_path\":\"/etc/hosts\",\"offset\":1000}");
-    defer std.testing.allocator.free(r);
-    try std.testing.expect(r.len == 0);
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "three.txt", .data = "a\nb\nc\n" });
+    const path = try tmpFilePath(a, tmp.dir, "three.txt");
+    defer a.free(path);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    const args = try readArgs(a, path, 1000, null);
+    defer a.free(args);
+    const r = try execute(&ctx, args);
+    defer a.free(r);
+    try std.testing.expectEqualStrings(
+        "[offset 1000 is out of range: file has 3 lines. Call Read with offset between 1 and 3.]",
+        r,
+    );
+    try std.testing.expect(rs.get(path) == null);
 }
 
 test "ReadTool offset=0 is invalid" {
@@ -1115,7 +1152,9 @@ test "Read 流式:≥10MB 大范围触发 100KB 封顶 → 裁到完整行 + 精
 
 test "Read 流式:offset 超文件行数 → 空" {
     const a = std.testing.allocator;
-    const ctx = testCtx();
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1125,19 +1164,22 @@ test "Read 流式:offset 超文件行数 → 空" {
     const path = try std.fmt.bufPrintZ(&path_buf, "{s}/read-stream-eof.txt", .{root});
     const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     try std.testing.expect(fd >= 0);
-    // ~11MB 文件,offset 远超行数。
     var buf: [64 * 1024]u8 = undefined;
     @memset(&buf, 'a');
     buf[buf.len - 1] = '\n';
     var w: usize = 0;
-    while (w < 176) : (w += 1) _ = pfs.write(fd, &buf); // ~11MB,~176 行(每行 64KB)
+    while (w < 176) : (w += 1) _ = pfs.write(fd, &buf);
     _ = pfs.close(fd);
 
     const args = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"offset\":9999999,\"limit\":5}}", .{path});
     defer a.free(args);
     const r = try execute(&ctx, args);
     defer a.free(r);
-    try std.testing.expectEqualStrings("", r);
+    try std.testing.expectEqualStrings(
+        "[offset 9999999 is out of range: file has 176 lines. Call Read with offset between 1 and 176.]",
+        r,
+    );
+    try std.testing.expect(rs.get(path) == null);
 }
 
 /// hint 的门禁自 issue #17 起包含"那个 server 的二进制真的装了",所以断言必须**跟着机器变**:
@@ -1507,4 +1549,90 @@ test "Read of a FIFO with no writer returns an error at once" {
     defer a.free(args);
     try std.testing.expectError(error.NotRegularFile, execute(&ctx, args));
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}
+
+test "Read limit zero returns InvalidLimit without recording read state" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "one\ntwo\n" });
+    const path = try tmpFilePath(a, tmp.dir, "a.txt");
+    defer a.free(path);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+    const args = try readArgs(a, path, 1, 0);
+    defer a.free(args);
+    try std.testing.expectError(error.InvalidLimit, execute(&ctx, args));
+    try std.testing.expectEqualStrings(
+        "limit must be 1 or more: pass a positive limit or leave it out.",
+        detail.?,
+    );
+    try std.testing.expect(rs.get(path) == null);
+}
+
+test "Read empty file at offset 1 returns empty string and offset greater than 1 reports 0 lines" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.txt", .data = "" });
+    const path = try tmpFilePath(a, tmp.dir, "empty.txt");
+    defer a.free(path);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    const args_one = try readArgs(a, path, null, null);
+    defer a.free(args_one);
+    const r_one = try execute(&ctx, args_one);
+    defer a.free(r_one);
+    try std.testing.expectEqualStrings("", r_one);
+    const args_past = try readArgs(a, path, 5, null);
+    defer a.free(args_past);
+    const r_past = try execute(&ctx, args_past);
+    defer a.free(r_past);
+    try std.testing.expectEqualStrings(
+        "[offset 5 is out of range: file has 0 lines (empty file). Call Read with offset=1.]",
+        r_past,
+    );
+    try std.testing.expect(rs.get(path) == null);
+}
+
+test "Read of a directory reports directory error" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "subdir");
+    const path = try tmpFilePath(a, tmp.dir, "subdir");
+    defer a.free(path);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .error_detail = &detail };
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    try std.testing.expectError(error.IsADirectory, execute(&ctx, args));
+    const expected = try std.fmt.allocPrint(a, "'{s}' is a directory, not a file: list it, then Read a file in it.", .{path});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, detail.?);
+}
+
+test "Read reports NameTooLong for an overlong filename component" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const long_name = "a" ** 300;
+    const path = try std.fs.path.join(a, &.{ root, long_name });
+    defer a.free(path);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx = ToolContext{ .allocator = a, .error_detail = &detail };
+    const args = try readArgs(a, path, null, null);
+    defer a.free(args);
+    try std.testing.expectError(error.NameTooLong, execute(&ctx, args));
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "ENAMETOOLONG") != null);
 }

@@ -34,6 +34,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     });
     defer allocator.free(path);
 
+    try filesystem.checkPathLength(ctx, path);
     try filesystem.expectRegularOrMissing(ctx, path);
     // must-read-first 校验：若挂了 ReadState（正式 agent 路径），文件存在但没读过 → 拒绝
     // 两个例外：1) 文件不存在（即将创建）；2) ReadState 未挂（单测/dev 路径）
@@ -90,13 +91,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         .{ .ACCMODE = .RDWR, .CREAT = true };
     // Parent creation happens only after the helper is confined.
     const fd = filesystem.openForReplace(ctx, "Write", path, write_flags, 0o666, true) catch |err| {
+        if (err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
-        // EACCES/EROFS 与其他 open 失败对模型是不同的可行动作:权限失败应换目标
-        // 路径或报告权限问题,而不是盲目重试。带 errno 的富 detail 走 error_detail
-        // 通道(与 edit.zig setDetail 同款),无通道时退回裸 WriteError。
-        // errno 先读再分配(allocPrint 可能改它);按名查表,没命名的值不裸转枚举(#121)。
         const errno_raw = pfs.lastErrno();
         const errno_tag = pfs.errnoTag(errno_raw);
+        if (errno_tag == .NAMETOOLONG) return filesystem.refuseNameTooLong(ctx, path);
+        if (errno_tag == .ISDIR) return filesystem.refuseDirectory(ctx, path, false);
+        if (filesystem.formatWriteErrnoDetail(ctx, path, errno_raw)) return error.WriteError;
         if (ctx.error_detail) |slot| {
             slot.* = if (errno_tag) |tag| switch (tag) {
                 .ACCES, .ROFS => std.fmt.allocPrint(
@@ -163,17 +164,14 @@ fn describePartlyRead(ctx: *const ToolContext, path: []const u8, lines: read_sta
 /// to replace its content. This is evidence of the tool's observation, not a claim that the
 /// path stayed unchanged across the unavoidable open/read/write interval.
 fn captureBeforeContent(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) !observation.BeforeContent {
-    const fd = filesystem.openRead(ctx, path) catch |err| {
-        if (err == error.NotRegularFile) return err;
+    const fd = filesystem.openReadForWrite(ctx, path) catch |err| {
+        if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
         if (filesystem.enabled(ctx)) return switch (err) {
             error.FileNotFound => .missing,
-            // A denied read supplies no before evidence, but must not grant
-            // write access: the separate confined writable open decides it.
             error.SandboxAccessDenied => .unknown,
             else => err,
         };
-        // openZ 在没调 CRT 就拒绝(路径过长)时也写了 errno,所以这里读到的总是本次 open 的原因;
-        // 整数比较,不裸转枚举(#121)。
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, path);
         return if (pfs.lastErrnoIs(.NOENT)) .missing else .unknown;
     };
     defer _ = pfs.close(fd);
@@ -1136,5 +1134,57 @@ test "Write to a FIFO returns an error at once, whether or not reads are tracked
         const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = tracked, .error_detail = &detail };
         try std.testing.expectError(error.NotRegularFile, execute(&ctx, "{\"file_path\":\"pipe.txt\",\"content\":\"x\"}"));
         try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+    }
+}
+
+test "Write to an existing directory reports directory error before NotRead" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.createDirPath(std.testing.io, "adir");
+    const dir_path = try std.fs.path.join(a, &.{ root, "adir" });
+    defer a.free(dir_path);
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    for ([_]?*read_state.ReadState{ &rs, null }) |tracked| {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .read_state = tracked, .error_detail = &detail };
+        try std.testing.expectError(error.IsADirectory, execute(&ctx, "{\"file_path\":\"adir\",\"content\":\"x\"}"));
+        const expected = try std.fmt.allocPrint(a, "'{s}' is a directory, not a file: pass the path of a file in it.", .{dir_path});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, detail.?);
+    }
+}
+
+test "Write reports NameTooLong for an overlong filename and PathTooLong for an overlong path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    {
+        const long_name = "b" ** 300;
+        const args = try writeArgsFor(a, long_name, "x");
+        defer a.free(args);
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
+        try std.testing.expectError(error.NameTooLong, execute(&ctx, args));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "ENAMETOOLONG") != null);
+    }
+    {
+        const long_rel = "c" ** (std.fs.max_path_bytes + 64);
+        const args = try writeArgsFor(a, long_rel, "x");
+        defer a.free(args);
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .resolve_relative_paths = true, .error_detail = &detail };
+        try std.testing.expectError(error.PathTooLong, execute(&ctx, args));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "path is too long") != null);
     }
 }

@@ -260,17 +260,32 @@ const MAX_NOTEBOOK_SIZE: usize = 50 * 1024 * 1024;
 
 /// 走轴A统一入口 readAllFromFdCapped(消除各工具本地裸读绕过守卫)。
 fn readFile(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const fd = filesystem.openRead(ctx, path) catch |err| {
-        if (err == error.NotRegularFile or filesystem.enabled(ctx)) return err;
+    try filesystem.checkPathLength(ctx, path);
+    try filesystem.expectRegularOrMissing(ctx, path);
+    const fd = filesystem.openReadForWrite(ctx, path) catch |err| {
+        if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong or filesystem.enabled(ctx)) return err;
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, path);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, path, false);
         return error.FileNotFound;
     };
     defer _ = pfs.close(fd);
+    if (!filesystem.enabled(ctx)) {
+        if (pfs.fileInfo(fd)) |info| {
+            if (info.is_dir) return filesystem.refuseDirectory(ctx, path, false);
+        } else |_| {}
+    }
     return try @import("metacodes-guard").tools.common.readAllFromFdCapped(fd, allocator, MAX_NOTEBOOK_SIZE);
 }
 
 fn writeFile(ctx: *const ToolContext, path: []const u8, content: []const u8) !void {
+    try filesystem.checkPathLength(ctx, path);
     const fd = filesystem.openForReplace(ctx, "NotebookEdit", path, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false) catch |err| {
+        if (err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
         if (filesystem.enabled(ctx) or err == error.PermissionDenied) return err;
+        const errno_raw = pfs.lastErrno();
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, path);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, path, false);
+        _ = filesystem.formatWriteErrnoDetail(ctx, path, errno_raw);
         return error.WriteError;
     };
     defer _ = pfs.close(fd);
