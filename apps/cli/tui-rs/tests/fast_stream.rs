@@ -175,7 +175,18 @@ fn line_mode_output(path: &std::path::Path, limit: Duration) -> String {
         .unwrap();
     {
         use std::io::Write;
-        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        match stdin.write_all(b"go\n") {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(err) => panic!("write: {err}"),
+        }
+        match stdin.flush() {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(err) => panic!("flush: {err}"),
+        }
+        drop(stdin);
     }
     let mut stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
