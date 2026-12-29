@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 import struct
 import tarfile
@@ -301,15 +302,17 @@ class VerifyReleaseBundleTest(unittest.TestCase):
             coordinate = "metacodes-lean-kernel-0.2.0-x86_64-windows-gnu"
             archive = Path(tmp) / f"{coordinate}.zip"
             _write_zip(archive, _lean_members(coordinate, _pe(), is_windows=True))
-            with mock.patch.object(vrb.os, "name", "posix"), mock.patch.object(vrb.shutil, "which", return_value=None):
+            with mock.patch.object(vrb, "os", wraps=os) as mock_os, mock.patch.object(vrb.shutil, "which", return_value=None):
+                mock_os.name = "posix"
                 self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=False), [])
                 findings = vrb.verify_lean_archive(archive, require_authenticode=True)
                 self.assertTrue(any("osslsigncode is not installed" in item for item in findings), findings)
             with (
-                mock.patch.object(vrb.os, "name", "posix"),
+                mock.patch.object(vrb, "os", wraps=os) as mock_os,
                 mock.patch.object(vrb.shutil, "which", return_value="/usr/bin/osslsigncode"),
                 mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Succeeded", "")),
             ):
+                mock_os.name = "posix"
                 self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=True), [])
 
 
