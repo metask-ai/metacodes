@@ -437,6 +437,14 @@ test('MCP resource and worktree builtins reach the provider tool surface', { ski
   assert.deepEqual(provider.requests[0].tools.map((tool) => tool.name).sort(), [...tools, 'ReadArtifact'].sort());
 });
 
+test('updatePermissionRules synchronously rejects null, arrays and strings with TypeError', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  for (const rules of [null, [], 'Write']) {
+    assert.throws(() => session.updatePermissionRules(rules), TypeError, JSON.stringify(rules));
+  }
+});
+
 test('permission rules replace the policy between Runs and cannot change mid-Run', { skip }, async (t) => {
   const root = workspace(t);
   const target = path.join(root, 'note.txt');

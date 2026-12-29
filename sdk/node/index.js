@@ -1082,7 +1082,7 @@ class Session {
   }
 
   updatePermissionRules(rules) {
-    if (!rules || typeof rules !== 'object' || Array.isArray(rules)) throw invalidArgument('permission rules');
+    if (!rules || typeof rules !== 'object' || Array.isArray(rules)) throw new TypeError('permission rules must be an object');
     if ((this._active && !this._active.started) || this._compactId !== null) {
       throw new AgentCoreError('session_control.update_permission_rules', 3, 'BUSY');
     }
