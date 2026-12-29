@@ -340,18 +340,107 @@ const ApplyError = error{
     OutOfMemory,
 };
 
-/// 把一个文件的所有 chunk 应用到 original,产出新内容(arena owned)。context 定位失败即报错。
-fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []const Chunk, path: []const u8, detail: *?[]const u8) ApplyError![]u8 {
-    // split '\n',去掉末尾因结尾换行产生的空元素。
-    var lines = std.ArrayList([]const u8).empty;
-    {
-        var it = std.mem.splitScalar(u8, original, '\n');
-        while (it.next()) |ln| try lines.append(arena, ln);
-    }
-    const had_trailing_nl = lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0;
-    if (had_trailing_nl) _ = lines.pop();
+const UTF8_BOM = "\xEF\xBB\xBF";
 
-    const Replacement = struct { start: usize, old_len: usize, new_lines: []const []const u8, order: usize };
+const Line = struct {
+    text: []const u8,
+    ending: []const u8,
+};
+
+fn splitLines(arena: std.mem.Allocator, body: []const u8) error{OutOfMemory}!std.ArrayList(Line) {
+    var lines = std.ArrayList(Line).empty;
+    var pos: usize = 0;
+    while (pos < body.len) {
+        const nl = std.mem.indexOfScalarPos(u8, body, pos, '\n') orelse {
+            try lines.append(arena, .{ .text = body[pos..], .ending = "" });
+            break;
+        };
+        if (nl > pos and body[nl - 1] == '\r') {
+            try lines.append(arena, .{ .text = body[pos .. nl - 1], .ending = "\r\n" });
+        } else {
+            try lines.append(arena, .{ .text = body[pos..nl], .ending = "\n" });
+        }
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+fn detectFileEnding(lines: []const Line) []const u8 {
+    var crlf_count: usize = 0;
+    var lf_count: usize = 0;
+    var first: ?[]const u8 = null;
+    for (lines) |ln| {
+        if (ln.ending.len == 0) continue;
+        if (first == null) first = ln.ending;
+        if (std.mem.eql(u8, ln.ending, "\r\n")) {
+            crlf_count += 1;
+        } else {
+            lf_count += 1;
+        }
+    }
+    if (crlf_count > lf_count) return "\r\n";
+    if (lf_count > crlf_count) return "\n";
+    return first orelse "\n";
+}
+
+fn chunkAddedEnding(
+    lines: []const Line,
+    idx: usize,
+    pattern_len: usize,
+    new_old_indices: []const ?usize,
+    file_ending: []const u8,
+) []const u8 {
+    for (0..pattern_len) |k| {
+        const line_ending = lines[idx + k].ending;
+        if (line_ending.len == 0) continue;
+        var kept = false;
+        for (new_old_indices) |oi| {
+            if (oi != null and oi.? == k) {
+                kept = true;
+                break;
+            }
+        }
+        if (!kept) return line_ending;
+    }
+    for (0..pattern_len) |k| {
+        if (lines[idx + k].ending.len > 0) return lines[idx + k].ending;
+    }
+    if (idx > 0 and lines[idx - 1].ending.len > 0) return lines[idx - 1].ending;
+    if (idx + pattern_len < lines.len and lines[idx + pattern_len].ending.len > 0) return lines[idx + pattern_len].ending;
+    return file_ending;
+}
+
+fn seekWithOptionalBom(
+    arena: std.mem.Allocator,
+    line_texts: []const []const u8,
+    pattern: []const []const u8,
+    start: usize,
+    eof: bool,
+    has_bom: bool,
+) error{OutOfMemory}!?usize {
+    if (seek(arena, line_texts, pattern, start, eof)) |idx| return idx;
+    if (has_bom and start == 0 and pattern.len > 0 and std.mem.startsWith(u8, pattern[0], UTF8_BOM)) {
+        const stripped = try arena.dupe([]const u8, pattern);
+        stripped[0] = pattern[0][UTF8_BOM.len..];
+        if (seek(arena, line_texts, stripped, 0, eof)) |idx| {
+            if (idx == 0) return idx;
+        }
+    }
+    return null;
+}
+
+fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []const Chunk, path: []const u8, detail: *?[]const u8) ApplyError![]u8 {
+    const has_bom = std.mem.startsWith(u8, original, UTF8_BOM);
+    const body = if (has_bom) original[UTF8_BOM.len..] else original;
+    const lines = try splitLines(arena, body);
+    const had_trailing_nl = lines.items.len > 0 and lines.items[lines.items.len - 1].ending.len > 0;
+    const preserve_no_trailing_nl = lines.items.len > 0 and !had_trailing_nl;
+    const file_ending = detectFileEnding(lines.items);
+
+    const line_texts = try arena.alloc([]const u8, lines.items.len);
+    for (lines.items, line_texts) |ln, *text| text.* = ln.text;
+
+    const Replacement = struct { start: usize, old_len: usize, new_lines: []const Line, order: usize };
     var repls = std.ArrayList(Replacement).empty;
     var order_ctr: usize = 0;
 
@@ -360,36 +449,52 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
         // change_context 先定位并前移 index(仅影响 old_lines 匹配起点;纯新增仍 append 到 EOF)。
         if (chunk.change_context) |ctx_str| {
             const pat = [_][]const u8{ctx_str};
-            const idx = seek(arena, lines.items, &pat, line_index, false) orelse {
+            const idx = (try seekWithOptionalBom(arena, line_texts, &pat, line_index, false, has_bom)) orelse {
                 detail.* = std.fmt.allocPrint(arena, "Failed to find context '{s}' in {s}", .{ ctx_str, path }) catch null;
                 return error.ContextNotFound;
             };
             line_index = idx + 1;
         }
         if (chunk.old_lines.items.len == 0) {
-            // 纯新增(无 old_lines):追加到**文件末尾**(对齐 codex compute_replacements)。
-            // lines 已剥掉结尾换行产生的空元素,故 lines.items.len 即 EOF 插入点。
-            try repls.append(arena, .{ .start = lines.items.len, .old_len = 0, .new_lines = chunk.new_lines.items, .order = order_ctr });
+            const added_ending = if (lines.items.len > 0 and lines.items[lines.items.len - 1].ending.len > 0)
+                lines.items[lines.items.len - 1].ending
+            else
+                file_ending;
+            const added = try arena.alloc(Line, chunk.new_lines.items.len);
+            for (chunk.new_lines.items, added) |patch_line, *line| {
+                line.* = .{ .text = patch_line, .ending = added_ending };
+            }
+            try repls.append(arena, .{ .start = lines.items.len, .old_len = 0, .new_lines = added, .order = order_ctr });
             order_ctr += 1;
             continue;
         }
-        // 定位 old_lines。若首次失败且 pattern 末尾是空串(代表文件末尾换行,split 时被剥),
-        // 去掉该末尾空串重试(对齐 codex:end-of-file 修改的可靠定位)。
         var pattern = chunk.old_lines.items;
         var new_slice = chunk.new_lines.items;
-        var found = seek(arena, lines.items, pattern, line_index, chunk.is_end_of_file);
+        var found = try seekWithOptionalBom(arena, line_texts, pattern, line_index, chunk.is_end_of_file, has_bom);
         if (found == null and pattern.len > 0 and pattern[pattern.len - 1].len == 0) {
             pattern = pattern[0 .. pattern.len - 1];
             if (new_slice.len > 0 and new_slice[new_slice.len - 1].len == 0) new_slice = new_slice[0 .. new_slice.len - 1];
-            found = seek(arena, lines.items, pattern, line_index, chunk.is_end_of_file);
+            found = try seekWithOptionalBom(arena, line_texts, pattern, line_index, chunk.is_end_of_file, has_bom);
         }
         const idx = found orelse {
             detail.* = std.fmt.allocPrint(arena, "Failed to find expected lines in {s}", .{path}) catch null;
             return error.OldLinesNotFound;
         };
-        const kept = try arena.alloc([]const u8, new_slice.len);
-        for (new_slice, chunk.new_line_old_index.items[0..new_slice.len], kept) |patch_line, old_index, *line| {
-            line.* = if (old_index) |k| (if (k < pattern.len) lines.items[idx + k] else patch_line) else patch_line;
+        const old_indices = chunk.new_line_old_index.items[0..new_slice.len];
+        const added_ending = chunkAddedEnding(lines.items, idx, pattern.len, old_indices, file_ending);
+        const kept = try arena.alloc(Line, new_slice.len);
+        for (new_slice, old_indices, kept, 0..) |patch_line, old_index, *line, j| {
+            if (old_index) |k| {
+                if (k < pattern.len) {
+                    line.* = lines.items[idx + k];
+                    continue;
+                }
+            }
+            const text = if (has_bom and idx == 0 and j == 0 and std.mem.startsWith(u8, patch_line, UTF8_BOM))
+                patch_line[UTF8_BOM.len..]
+            else
+                patch_line;
+            line.* = .{ .text = text, .ending = added_ending };
         }
         try repls.append(arena, .{ .start = idx, .old_len = pattern.len, .new_lines = kept, .order = order_ctr });
         order_ctr += 1;
@@ -406,7 +511,7 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
             return a.order < b.order;
         }
     }.lt);
-    var result = std.ArrayList([]const u8).empty;
+    var result = std.ArrayList(Line).empty;
     try result.appendSlice(arena, lines.items);
     var k: usize = repls.items.len;
     while (k > 0) : (k -= 1) {
@@ -414,13 +519,16 @@ fn deriveNewContents(arena: std.mem.Allocator, original: []const u8, chunks: []c
         result.replaceRange(arena, r.start, r.old_len, r.new_lines) catch return error.OutOfMemory;
     }
 
-    // join '\n' + 结尾换行。
+    if (result.items.len == 0) return arena.dupe(u8, "");
+
     var buf = std.ArrayList(u8).empty;
+    if (has_bom) try buf.appendSlice(arena, UTF8_BOM);
     for (result.items, 0..) |ln, i| {
-        if (i > 0) try buf.append(arena, '\n');
-        try buf.appendSlice(arena, ln);
+        try buf.appendSlice(arena, ln.text);
+        const is_last = i + 1 == result.items.len;
+        if (is_last and preserve_no_trailing_nl) continue;
+        try buf.appendSlice(arena, if (ln.ending.len > 0) ln.ending else file_ending);
     }
-    try buf.append(arena, '\n'); // 保证结尾换行
     return buf.toOwnedSlice(arena);
 }
 
