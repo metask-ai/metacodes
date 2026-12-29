@@ -8,6 +8,7 @@ const platform_term = @import("metacodes-internal").platform.terminal;
 pub const std_options = launch.std_options;
 
 pub fn main(init: std.process.Init) !void {
+    @import("metacodes-base").app.invocation.markKgServiceCapable();
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
     launch.initializeProcess(argv, build_options.release_layout, runner_cli.printHelp);

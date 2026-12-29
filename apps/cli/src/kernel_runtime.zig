@@ -27,7 +27,8 @@ pub const StartError = error{ UnsupportedAbi, RuntimeRefused };
 
 pub fn ownServiceExecutable(buf: []u8) []const u8 {
     const own = @import("platform").paths.selfExeRealPath(buf) orelse return "";
-    return if (@import("metacodes-base").util.product_executable.isProductExecutable(own)) own else "";
+    if (@import("metacodes-base").app.invocation.isKgServiceCapable() or @import("metacodes-base").util.product_executable.isProductExecutable(own)) return own;
+    return "";
 }
 
 const max_builtin_tools = 128;
