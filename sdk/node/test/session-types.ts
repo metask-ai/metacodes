@@ -1,6 +1,6 @@
 import {
   AgentCoreError, CheckpointLimits, CompactResult, DurableBudgetProfile, ImportProgress, Runtime, Session,
-} from '..';
+} from '../index';
 
 export function submit(session: Session, input: string): number {
   return session.submit(input, 42n);
@@ -25,18 +25,19 @@ export async function sessionControls(runtime: Runtime, session: Session, durabl
 }
 
 export async function copySession(runtime: Runtime, sessionId: string, cwd: string, destDir: string) {
-  const exported = await runtime.exportSession({ sessionId, cwd, destDir });
-  const size: bigint = exported.files.reduce((sum, file) => sum + file.bytes, 0n);
-  const path = exported.destDir + '/transcript.jsonl';
-  const copyId = 'session-copy';
-  const reading = runtime.importSession({ cwd, path, copyId, source: 'metacodes', reportId: 'abc' });
-  const progress: ImportProgress = runtime.importProgress({ copyId });
-  const remaining = progress.state === 'running' && progress.bytesTotal !== null
-    ? progress.bytesTotal - progress.bytesDone : null;
+  const exported = await runtime.exportSession({ session_id: sessionId, cwd, dest_dir: destDir });
+  const size: number = exported.files.reduce((sum, file) => sum + file.bytes, 0);
+  const path = exported.dest_dir + '/transcript.jsonl';
+  const copy_id = 'session-copy';
+  const reading = runtime.importSession({ cwd, path, copy_id, source: 'metacodes', report_id: 'abc' });
+  const progress: ImportProgress = runtime.importProgress({ copy_id });
+  const remaining: number | null = progress.state === 'running' && progress.bytes_total !== null
+    ? progress.bytes_total - progress.bytes_done : null;
   try {
     const imported = await reading;
-    const copy = runtime.session('mock-model', { workspace: cwd, savedSessionId: imported.sessionId, runJournalMode: 'durable_workspace' });
-    return { copy, remaining, size, missing: imported.toolResults?.missing };
+    const copy = runtime.session('mock-model', { workspace: cwd, savedSessionId: imported.session_id, runJournalMode: 'durable_workspace' });
+    const missing: number | undefined = imported.tool_results?.missing;
+    return { copy, remaining, size, missing };
   } catch (error) {
     if (error instanceof AgentCoreError) return error.refusal;
     throw error;

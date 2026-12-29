@@ -2220,6 +2220,27 @@ ${script}`], {
   return { home, stderr: result.stderr };
 }
 
+test('transcript transfers and progress pass through unknown JSON fields and numbers', { skip }, async (t) => {
+  const runtime = new metacodes.Runtime({ tools: [] });
+  t.after(() => runtime.close());
+  const request = { copy_id: 'copy', extra_option: { nested_value: 3.5 } };
+  const response = '{"state":"running","bytes_done":7,"extra_field":[{"value_ns":1000000000000000001,"ratio":0.5}]}';
+  function reply(handle, json) {
+    assert.equal(handle, runtime._handle);
+    assert.deepEqual(JSON.parse(json), request);
+    return response;
+  }
+  runtime._native = Object.create(runtime._native, {
+    runtimeTranscriptExportSession: { value: async (...args) => reply(...args) },
+    runtimeTranscriptImportSession: { value: async (...args) => reply(...args) },
+    runtimeTranscriptImportProgress: { value: reply },
+  });
+  const expected = JSON.parse(response);
+  assert.deepEqual(runtime.importProgress(request), expected);
+  assert.deepEqual(await runtime.exportSession(request), expected);
+  assert.deepEqual(await runtime.importSession(request), expected);
+});
+
 test('a masked export imports into another state directory, reports progress and reopens with history', { skip, timeout: TIMEOUT }, (t) => {
   const cwd = workspace(t);
   const destDir = workspace(t);
@@ -2242,18 +2263,18 @@ test('a masked export imports into another state directory, reports progress and
       const result = await session.run('original question ' + 'word '.repeat(400000));
       assert.equal(result.transcriptOutcome, 'written');
       session.close();
-      const request = { cwd, sessionId, destDir };
+      const request = { cwd, session_id: sessionId, dest_dir: destDir };
       const writing = runtime.exportSession(request);
       assert.throws(() => runtime.close(), { code: 'BUSY' });
       const exported = await writing;
-      assert.equal(exported.sessionId, sessionId);
-      assert.equal(exported.destDir, destDir);
+      assert.equal(exported.session_id, sessionId);
+      assert.equal(exported.dest_dir, destDir);
       assert.ok(exported.files.some((file) => file.name === 'transcript.jsonl'));
       for (const file of exported.files) {
-        assert.equal(file.maskedLines, 0n);
-        assert.equal(file.bytes, require('node:fs').statSync(require('node:path').join(destDir, file.name), { bigint: true }).size);
+        assert.equal(file.masked_lines, 0);
+        assert.equal(file.bytes, require('node:fs').statSync(require('node:path').join(destDir, file.name)).size);
       }
-      assert.equal(exported.totalBytes, exported.files.reduce((sum, file) => sum + file.bytes, 0n));
+      assert.equal(exported.total_bytes, exported.files.reduce((sum, file) => sum + file.bytes, 0));
       await assert.rejects(runtime.exportSession(request), invalid('dest_dir_occupied'));
       runtime.close();
       await provider.close();
@@ -2261,37 +2282,40 @@ test('a masked export imports into another state directory, reports progress and
   runtimeChild(t, shared + `
     (async () => {
       assert.deepEqual(runtime.listSessions({ cwd }).sessions, []);
-      assert.throws(() => runtime.importProgress({ copyId: 'two words' }), invalid('invalid_copy_id'));
+      assert.throws(() => runtime.importProgress({ copy_id: 'two words' }), invalid('invalid_copy_id'));
       const path = require('node:path').join(destDir, 'transcript.jsonl');
-      const copyId = 'copy-1';
-      const request = { cwd, source: 'metacodes', path, copyId, reportId: 'report-123' };
+      const copy_id = 'copy-1';
+      const request = { cwd, source: 'metacodes', path, copy_id, report_id: 'report-123' };
       await assert.rejects(runtime.importSession({ ...request, path: 'relative' }), invalid('invalid_path'));
       let finished = false;
       const loading = runtime.importSession(request).finally(() => { finished = true; });
       assert.throws(() => runtime.close(), { code: 'BUSY' });
       let progress;
       do {
-        progress = runtime.importProgress({ copyId });
+        progress = runtime.importProgress({ copy_id });
         if (progress.state === 'running') break;
         await new Promise((resolve) => setImmediate(resolve));
       } while (!finished);
       const imported = await loading;
       assert.equal(progress.state, 'running');
-      assert.equal(typeof progress.filesDone, 'bigint');
-      assert.equal(typeof progress.bytesDone, 'bigint');
-      assert.equal(runtime.importProgress({ copyId: 'other' }).state, 'none');
-      assert.deepEqual(runtime.importProgress({ copyId }), { state: 'none' });
-      assert.equal(imported.messageCount, 2n);
-      assert.equal(imported.formatVersion, 1);
-      assert.equal(typeof imported.createdAtMs, 'bigint');
-      assert.ok(imported.lastModifiedNs > BigInt(Number.MAX_SAFE_INTEGER));
-      assert.equal(imported.toolResults.bytes, 0n);
+      assert.equal(typeof progress.files_done, 'number');
+      assert.equal(typeof progress.bytes_done, 'number');
+      assert.ok(progress.files_total === null || typeof progress.files_total === 'number');
+      assert.ok(progress.bytes_total === null || typeof progress.bytes_total === 'number');
+      assert.equal(runtime.importProgress({ copy_id: 'other' }).state, 'none');
+      assert.deepEqual(runtime.importProgress({ copy_id }), { state: 'none' });
+      assert.equal(imported.message_count, 2);
+      assert.equal(imported.format_version, 1);
+      assert.equal(typeof imported.created_at_ms, 'number');
+      assert.equal(typeof imported.last_modified_ns, 'number');
+      assert.ok(imported.last_modified_ns > Number.MAX_SAFE_INTEGER);
+      assert.equal(imported.tool_results.bytes, 0);
       assert.ok(imported.title.startsWith('[report-123]'));
       const provider = await startMockProvider([['text', 'continued']]);
       const reopened = runtime.session('mock-model', {
-        apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: cwd, savedSessionId: imported.sessionId, autoTitle: false, modelCapabilities,
+        apiKey: 'test-key', baseUrl: provider.baseUrl, workspace: cwd, savedSessionId: imported.session_id, autoTitle: false, modelCapabilities,
       });
-      const saved = runtime.readMessages({ cwd, session_id: imported.sessionId });
+      const saved = runtime.readMessages({ cwd, session_id: imported.session_id });
       assert.match(JSON.stringify(saved.messages), /remember this answer/);
       assert.equal((await reopened.run('continue')).text, 'continued');
       const history = JSON.stringify(provider.requests[0].messages);

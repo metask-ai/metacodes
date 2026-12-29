@@ -346,49 +346,50 @@ export interface RuntimeSettings {
   logStderr?: 'allowed' | 'suppressed';
 }
 
-export interface ExportSessionResult {
-  sessionId: string;
-  destDir: string;
-  totalBytes: bigint;
-  files: { name: string; bytes: bigint; maskedLines: bigint }[];
+export interface ExportSessionResult extends Record<string, unknown> {
+  session_id: string;
+  dest_dir: string;
+  total_bytes: number;
+  files: { name: string; bytes: number; masked_lines: number }[];
 }
 
 export interface CopyCounts {
-  referenced: bigint;
-  copied: bigint;
-  missing: bigint;
-  failed: bigint;
+  referenced: number;
+  copied: number;
+  missing: number;
+  failed: number;
 }
 
-export type ImportSessionRequest = { cwd: string; path: string; copyId?: string } & (
-  | { source: 'metacodes'; reportId?: string }
-  | { source: 'claude-code' | 'codex' | 'workbuddy' | 'dsh'; reportId?: never }
+export type ImportSessionRequest = Record<string, unknown> & { cwd: string; path: string; copy_id?: string } & (
+  | { source: 'metacodes'; report_id?: string }
+  | { source: 'claude-code' | 'codex' | 'workbuddy' | 'dsh'; report_id?: never }
 );
 
-export interface ImportSessionResult {
-  sessionId: string;
-  displayLabel: string;
+export interface ImportSessionResult extends Record<string, unknown> {
+  session_id: string;
+  display_label: string;
   title: string;
-  titleGuess: string;
-  autoTitle: string;
-  customTitle: string;
-  titleSource: 'user' | 'auto' | 'guess';
+  title_guess: string;
+  auto_title: string;
+  custom_title: string;
+  title_source: 'user' | 'auto' | 'guess';
   model: string;
-  createdAtMs: bigint;
-  lastModifiedNs: bigint;
-  messageCount: bigint;
-  byteSize: bigint;
+  created_at_ms: number;
+  last_modified_ns: number;
+  message_count: number;
+  byte_size: number;
   archived: boolean;
-  formatVersion: number;
-  writerProduct: string;
-  creatorProduct: string;
-  kernelVersion: string;
-  toolResults: (CopyCounts & { bytes: bigint; images?: CopyCounts }) | null;
+  format_version: number;
+  writer_product: string;
+  creator_product: string;
+  kernel_version: string;
+  tool_results: (CopyCounts & { bytes: number; images?: CopyCounts }) | null;
 }
 
-export type ImportProgress =
+export type ImportProgress = Record<string, unknown> & (
   | { state: 'none' }
-  | { state: 'running'; filesDone: bigint; filesTotal: bigint | null; bytesDone: bigint; bytesTotal: bigint | null };
+  | { state: 'running'; files_done: number; files_total: number | null; bytes_done: number; bytes_total: number | null }
+);
 
 export class Runtime {
   constructor(options?: {
@@ -407,9 +408,9 @@ export class Runtime {
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;
   readMessages(request: Record<string, unknown>): Record<string, unknown>;
-  exportSession(request: { cwd: string; sessionId: string; destDir: string }): Promise<ExportSessionResult>;
+  exportSession(request: Record<string, unknown> & { cwd: string; session_id: string; dest_dir: string }): Promise<ExportSessionResult>;
   importSession(request: ImportSessionRequest): Promise<ImportSessionResult>;
-  importProgress(request: { copyId: string }): ImportProgress;
+  importProgress(request: Record<string, unknown> & { copy_id: string }): ImportProgress;
   resolveSessionId(request: Record<string, unknown>): Record<string, unknown>;
   renameSession(request: Record<string, unknown>): Record<string, unknown>;
   setArchived(request: Record<string, unknown>): Record<string, unknown>;

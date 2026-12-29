@@ -117,11 +117,13 @@ with it, and `runtime.readMessages()` reads one
 (`transcript->read_messages`).
 
 Node can move a saved session with
-`await runtime.exportSession({ cwd, sessionId, destDir })` and
-`await runtime.importSession({ cwd, source: 'metacodes', path, copyId })`.
+`await runtime.exportSession({ cwd, session_id, dest_dir })` and
+`await runtime.importSession({ cwd, source: 'metacodes', path, copy_id })`.
 Give import the absolute path to the exported `transcript.jsonl`. It returns
-a new `sessionId`. During import, `runtime.importProgress({ copyId })`
-synchronously reports the copy's state and file and byte counts.
+a new `session_id`. During import, `runtime.importProgress({ copy_id })`
+synchronously reports the copy's state and file and byte counts. Like
+`listSessions()`, these methods preserve the ABI's JSON field names and
+parse numbers as JavaScript `number` values.
 
 Between Runs, `await session.compact()` summarizes older messages above the
 manual threshold. `session.abortCompact()` cancels an in-flight summary.

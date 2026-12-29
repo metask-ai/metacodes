@@ -448,17 +448,6 @@ function uint64(name, value) {
   return value;
 }
 
-function transcriptResult(json) {
-  const exact = json.replace(/"(?:[^"\\]|\\.)*"|(-?\d+)/g, (token, integer) => integer ? '{"$integer":"' + integer + '"}' : token);
-  return JSON.parse(exact, (key, value) => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
-    if (Object.hasOwn(value, '$integer')) return key === 'format_version' ? Number(value.$integer) : BigInt(value.$integer);
-    return Object.fromEntries(Object.entries(value).map(([name, field]) => [
-      name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), field,
-    ]));
-  });
-}
-
 function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
   return {
     transcriptOutcome: TRANSCRIPT_OUTCOMES[transcriptOutcomeCode] || String(transcriptOutcomeCode),
@@ -556,19 +545,19 @@ class Runtime {
     return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
   }
 
-  async exportSession({ cwd, sessionId, destDir } = {}) {
-    const request = toJson({ cwd, session_id: sessionId, dest_dir: destDir }, 'exportSession request');
-    return transcriptResult(await coreCall('transcript.export_session', this._native.runtimeTranscriptExportSession, this._handle, request));
+  async exportSession(request) {
+    return JSON.parse(await coreCall('transcript.export_session', this._native.runtimeTranscriptExportSession,
+      this._handle, toJson(request, 'exportSession request')));
   }
 
-  async importSession({ cwd, source, path, copyId, reportId } = {}) {
-    const request = toJson({ cwd, source, path, copy_id: copyId, report_id: reportId }, 'importSession request');
-    return transcriptResult(await coreCall('transcript.import_session', this._native.runtimeTranscriptImportSession, this._handle, request));
+  async importSession(request) {
+    return JSON.parse(await coreCall('transcript.import_session', this._native.runtimeTranscriptImportSession,
+      this._handle, toJson(request, 'importSession request')));
   }
 
-  importProgress({ copyId } = {}) {
-    const request = toJson({ copy_id: copyId }, 'importProgress request');
-    return transcriptResult(coreCall('transcript.import_progress', this._native.runtimeTranscriptImportProgress, this._handle, request));
+  importProgress(request) {
+    return JSON.parse(coreCall('transcript.import_progress', this._native.runtimeTranscriptImportProgress,
+      this._handle, toJson(request, 'importProgress request')));
   }
 
   resolveSessionId(request) {

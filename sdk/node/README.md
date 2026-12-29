@@ -447,32 +447,37 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cwd = path.resolve('.');
-const sessionId = runtime.listSessions({ cwd }).sessions[0].session_id;
-const destDir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-'));
-const { totalBytes, files } = await runtime.exportSession({ cwd, sessionId, destDir });
-const copyId = 'copy-1';
+const { session_id } = runtime.listSessions({ cwd }).sessions[0];
+const dest_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conversation-'));
+const { total_bytes, files } = await runtime.exportSession({ cwd, session_id, dest_dir });
+const copy_id = 'copy-1';
 const copying = runtime.importSession({
-  cwd, source: 'metacodes', path: path.join(destDir, 'transcript.jsonl'), copyId,
+  cwd, source: 'metacodes', path: path.join(dest_dir, 'transcript.jsonl'), copy_id,
 });
-const progress = runtime.importProgress({ copyId });
+const progress = runtime.importProgress({ copy_id });
 const imported = await copying;
-const copy = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: imported.sessionId });
+const copy = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: imported.session_id });
 ```
+
+Like `listSessions()` and `readMessages()`, these three methods pass the
+request through as JSON and return the parsed JSON with its original field
+names. JSON numbers are JavaScript `number` values. Large integers such as
+`last_modified_ns` can lose precision beyond `Number.MAX_SAFE_INTEGER`.
 
 Export writes the last saved transcript and available metadata and spans,
 masking known secret patterns. Use an existing absolute directory. Export
-refuses to replace files. Each file reports `name`, `bytes` and `maskedLines`.
+refuses to replace files. Each file reports `name`, `bytes` and `masked_lines`.
 Import takes an absolute file path and creates a new saved session. For
-`'metacodes'`, an optional `reportId` prefixes the title and `toolResults`
+`'metacodes'`, an optional `report_id` prefixes the title and `tool_results`
 reports the copy counts. The other sources are `'claude-code'`, `'codex'`,
 `'workbuddy'` and `'dsh'`. To import under another state root, start the
 destination Runtime in another process with its own settings.
 
-Both operations return Promises. Pass an optional `copyId` of 1–64 visible
+Both operations return Promises. Pass an optional `copy_id` of 1–64 visible
 ASCII characters to check progress synchronously on the importing Runtime.
-While copying, `state` is `'running'` with `filesDone`, `filesTotal`,
-`bytesDone` and `bytesTotal`. Counts and sizes are `bigint`, with `null`
-for unknown totals. Before registration and after completion the state is
+While copying, `state` is `'running'` with `files_done`, `files_total`,
+`bytes_done` and `bytes_total`. Unknown totals are `null`.
+Before registration and after completion the state is
 `'none'`. A library without the optional progress slot reports `UNSUPPORTED`.
 Wait for the Promises before closing the Runtime. A refused request carries
 the library's JSON in `error.refusal`.
