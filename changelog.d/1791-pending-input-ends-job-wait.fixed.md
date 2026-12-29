@@ -1,0 +1,1 @@
+- Pressing `Enter` to send a message while the interactive terminal is waiting for a background job now notifies the kernel via `on_pending_input`, ending the wait immediately and sending the queued message.

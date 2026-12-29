@@ -572,6 +572,7 @@ pub trait Kernel {
     fn interview_finished(&mut self) {}
     fn compact_finished(&mut self) {}
     fn shell_finished(&mut self) {}
+    fn set_pending_input(&mut self, _pending: bool) {}
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }
