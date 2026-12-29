@@ -149,6 +149,10 @@ pub const RunLedger = struct {
         return self.runs.items[index].state;
     }
 
+    pub fn observeCompletedSlot(self: *RunLedger, gpa: std.mem.Allocator, slot: tool_exec.Slot) void {
+        if (self.editsWork(gpa, slot)) self.forgetAll(gpa);
+    }
+
     pub fn observeTurn(self: *RunLedger, gpa: std.mem.Allocator, slots: []const tool_exec.Slot) void {
         var edits: usize = 0;
         var editor: ?usize = null;
@@ -275,6 +279,32 @@ fn exitOf(gpa: std.mem.Allocator, content: []const u8) !?Exit {
     const stdout = try util_json.unescapeString(util_json.topLevelStringField(content, "stdout") orelse "", gpa);
     defer gpa.free(stdout);
     return .{ .code = code, .output = try gpa.dupe(u8, tail(stdout)) };
+}
+
+pub fn sanitizeOutput(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    while (i < text.len) {
+        const b = text[i];
+        if (b == 0x1B and i + 1 < text.len and text[i + 1] == '[') {
+            i += 2;
+            while (i < text.len and (text[i] < 0x40 or text[i] > 0x7E)) i += 1;
+            if (i < text.len) i += 1;
+            continue;
+        }
+        if (b == 0x1B) {
+            i += 1;
+            continue;
+        }
+        if ((b < 0x20 and b != '\n' and b != '\t') or b == 0x7F) {
+            try out.append(gpa, ' ');
+        } else {
+            try out.append(gpa, b);
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(gpa);
 }
 
 fn tail(text: []const u8) []const u8 {
@@ -427,4 +457,20 @@ test "a Windows negative background exit is recorded as a failed verification" {
     const result = ledger.latest("make check").?.exited;
     try testing.expectEqual(@as(i64, -1), result.code);
     try testing.expectEqualStrings("failed", result.output);
+}
+
+test "observeCompletedSlot invalidates stale verification runs inside the same batch" {
+    var ledger = RunLedger{};
+    defer ledger.deinit(testing.allocator);
+    const passed = bashSlot("{\"command\":\"make test\"}", "{\"stdout\":\"ok\\n\",\"stderr\":\"\",\"exit_code\":0}");
+    ledger.observeTurn(testing.allocator, &.{passed});
+    try testing.expect(ledger.latest("make test") != null);
+    ledger.observeCompletedSlot(testing.allocator, editSlot());
+    try testing.expect(ledger.latest("make test") == null);
+}
+
+test "sanitizeOutput strips ANSI escapes and control bytes while keeping text and newlines" {
+    const cleaned = try sanitizeOutput(testing.allocator, "\x1b[31mFAIL\x1b[0m\r\nline\x00two\tok\x7f");
+    defer testing.allocator.free(cleaned);
+    try testing.expectEqualStrings("FAIL \nline two\tok ", cleaned);
 }

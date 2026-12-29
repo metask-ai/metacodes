@@ -315,15 +315,21 @@ pub const RuntimeConfig = struct {
 };
 
 pub fn fromEnvironment(comptime Config: type, allocator: std.mem.Allocator) !?Config {
-    const raw_fd = std.c.getenv("METACODES_EVAL_METADATA_FD") orelse {
-        // A path-based evaluation channel can be replaced by the agent it
-        // is measuring. Refuse the legacy env instead of producing evidence
-        // that looks execution-grounded but is forgeable from a tool call.
-        if (platform_paths.envIsPresent("METACODES_EVAL_METADATA"))
-            return error.InsecureEvaluationMetadataChannel;
-        return null;
+    var raw_fd_buf: [64]u8 = undefined;
+    const raw_fd = switch (platform_paths.envRaw("METACODES_EVAL_METADATA_FD", &raw_fd_buf)) {
+        .value => |v| v,
+        .empty => "",
+        .too_long => return error.InvalidEvaluationArtifactFd,
+        .unset => {
+            // A path-based evaluation channel can be replaced by the agent it
+            // is measuring. Refuse the legacy env instead of producing evidence
+            // that looks execution-grounded but is forgeable from a tool call.
+            if (platform_paths.envIsPresent("METACODES_EVAL_METADATA"))
+                return error.InsecureEvaluationMetadataChannel;
+            return null;
+        },
     };
-    const metadata_fd = try parseInheritedFd(std.mem.span(raw_fd));
+    const metadata_fd = try parseInheritedFd(raw_fd);
     try pfs.makeCloseOnExec(metadata_fd);
     defer pfs.close(metadata_fd);
     const bytes = try readFdAlloc(allocator, metadata_fd, 1024 * 1024);
@@ -331,9 +337,14 @@ pub fn fromEnvironment(comptime Config: type, allocator: std.mem.Allocator) !?Co
     var config = try fromBytes(Config, allocator, bytes);
     errdefer config.deinit();
 
-    const raw_events_fd = std.c.getenv("METACODES_EVAL_FD") orelse
-        return error.MissingEvaluationArtifactFd;
-    const events_fd = try parseInheritedFd(std.mem.span(raw_events_fd));
+    var raw_events_fd_buf: [64]u8 = undefined;
+    const raw_events_fd = switch (platform_paths.envRaw("METACODES_EVAL_FD", &raw_events_fd_buf)) {
+        .value => |v| v,
+        .empty => "",
+        .too_long => return error.InvalidEvaluationArtifactFd,
+        .unset => return error.MissingEvaluationArtifactFd,
+    };
+    const events_fd = try parseInheritedFd(raw_events_fd);
     errdefer pfs.close(events_fd);
     if (events_fd == metadata_fd) return error.InvalidEvaluationArtifactFd;
     try pfs.makeCloseOnExec(events_fd);

@@ -281,8 +281,12 @@ pub fn providerAttemptLimit(evaluation_gated: bool) u32 {
 /// 能在短对话里触发真实压缩+投影(否则 glm 262K 窗口下要灌 ~200K token 才够)。
 /// 生产默认不设此 env → null → 走正常 formula+floor,行为不变。非法/0/空 → null(坏 env 不改行为)。
 pub fn forcedAutoCompactThreshold() ?usize {
-    const raw = std.c.getenv("METACODES_FORCE_COMPACT_AT") orelse return null;
-    return parseForcedAutoCompactThreshold(std.mem.span(raw));
+    var buf: [64]u8 = undefined;
+    const raw = switch (@import("platform").paths.envRaw("METACODES_FORCE_COMPACT_AT", &buf)) {
+        .value => |v| v,
+        else => return null,
+    };
+    return parseForcedAutoCompactThreshold(raw);
 }
 
 /// 纯解析(可单测,不碰 env):非法/0/空 → null。
@@ -296,8 +300,12 @@ fn parseForcedAutoCompactThreshold(raw: []const u8) ?usize {
 /// 消息才有可丢的;调小它让"大的早期消息 + 几轮小追问"就能触发真实 summary 压缩(e2e 用)。
 /// 生产默认不设 → null → 用正常 keep_recent。非法/0/空 → null。
 pub fn forcedAutoCompactKeep() ?usize {
-    const raw = std.c.getenv("METACODES_FORCE_COMPACT_KEEP") orelse return null;
-    return parseForcedAutoCompactThreshold(std.mem.span(raw)); // 同款解析:非法/0/空 → null
+    var buf: [64]u8 = undefined;
+    const raw = switch (@import("platform").paths.envRaw("METACODES_FORCE_COMPACT_KEEP", &buf)) {
+        .value => |v| v,
+        else => return null,
+    };
+    return parseForcedAutoCompactThreshold(raw);
 }
 
 /// L3 挂起信息:stop_reason==.suspended 时非空,带出挂起点供调用方落盘 + 恢复。

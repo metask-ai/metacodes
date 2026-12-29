@@ -427,9 +427,7 @@ fn probeKey(arena: std.mem.Allocator, root: []const u8, request: keys.Request) ?
 }
 
 fn shellKey(arena: std.mem.Allocator, name: []const u8) ?keys.Probe {
-    const raw = std.c.getenv(arena.dupeZ(u8, name) catch return null) orelse return null;
-    const value = std.mem.span(raw);
-    if (value.len == 0) return null;
+    const value = (@import("metacodes-internal").platform.paths.envOwnedZ(arena, name) catch return null) orelse return null;
     return .{ .variable = .{ .source = .{ .name = name, .local = false }, .secret = value } };
 }
 

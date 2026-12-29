@@ -1080,8 +1080,8 @@ pub const App = struct {
             .startup_notice = options.startup_notice,
             .startup_alert = options.startup_alert,
             .command_name = options.command_name,
-            .openrouter_background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null,
-            .metask_session_list = .{ .background = options.models_cache and std.c.getenv("METACODES_NO_PROBE") == null },
+            .openrouter_background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE"),
+            .metask_session_list = .{ .background = options.models_cache and !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") },
             // 本会话身份(路由 + transcript 目录)。`--session <id>` 显式指定(subprocess resume 复用
             // 挂起 session 的目录,task#20);否则 gen 新的。非法/非 24-char id 回退 gen。
             .session_id = if (config.session_id) |s|
@@ -1415,7 +1415,7 @@ pub const App = struct {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (no model is set up)", .{});
             } else if (namedByStartAlias(app.allocator, config.provider_profile)) {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped ({s} is an alias that starts on the compiled list)", .{config.provider_profile.?});
-            } else if ((std.c.getenv("METACODES_NO_PROBE") == null or options.metask_start_listing == .kept) and !metask_session_active) {
+            } else if ((!@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") or options.metask_start_listing == .kept) and !metask_session_active) {
                 // The account's key list waits for the `/models` key menu (ensureApiKeyCatalog).
                 app.api_key_catalog_load = .deferred;
                 app.loadModelCatalog(options.models_cache, options.metask_start_listing);
@@ -3232,7 +3232,7 @@ pub const App = struct {
             .live => |live| return app.adoptStartModels(live.body),
             .kept => |body| {
                 app.adoptStartModels(body);
-                if (!use_cache or std.c.getenv("METACODES_NO_PROBE") != null) return;
+                if (!use_cache or @import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE")) return;
                 const auth = app.routeAuthHeader() orelse return;
                 defer app.freeRouteAuthHeader(auth);
                 const header: std.http.Header = .{ .name = auth.name, .value = auth.value };
@@ -3317,7 +3317,7 @@ pub const App = struct {
             app.syncClientCatalogs();
             return;
         }
-        if (std.c.getenv("METACODES_NO_PROBE") != null or api_key.len == 0) return;
+        if (@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") or api_key.len == 0) return;
         const resolved_url = messages_url orelse return;
         const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = resolved_url, .api_key = api_key } };
         if (use_cache) {
@@ -6489,6 +6489,11 @@ pub const App = struct {
         app.permission_ctx.match_ctx.cwd = app.cwdAbs();
         app.permission_ctx.match_ctx.project_root = app.project_dir orelse app.cwdAbs();
         if (cwd) |owned| {
+            if (app.lsp_service) |svc| {
+                svc.setCwd(owned) catch |err| {
+                    @import("metacodes-internal").util.log.warn("lsp", "root update after entering the teammate worktree failed: {s}", .{@errorName(err)});
+                };
+            }
             if (app.buildSystemPrompt(owned)) |sp| {
                 if (app.system_prompt) |old| app.retireWorkspaceString(old);
                 app.system_prompt = sp;
@@ -6497,6 +6502,12 @@ pub const App = struct {
             }
             if (old_cwd) |old| app.retireWorkspaceString(old);
             app.root_missing_warned = false;
+        }
+        if (cwd != null or project_dir != null) {
+            if (app.buildUserContext()) |rebuilt| {
+                if (app.user_context) |old| app.retireWorkspaceString(old);
+                app.user_context = rebuilt;
+            }
         }
         if (project_dir != null) if (old_project_dir) |old| app.retireWorkspaceString(old);
     }

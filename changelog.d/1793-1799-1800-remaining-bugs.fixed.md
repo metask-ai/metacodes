@@ -1,0 +1,4 @@
+- Fixed Windows drive, UNC, and verbatim-prefix `file://` URI conversion and round-trip decoding in `packages/lsp`, shared by `service.getOrSpawn` (#1793).
+- Updated `user_context` and `lsp_service` workspace root when a process teammate switches into a worktree (#1799).
+- Invalidated `task_verification` runs immediately after mutating slots in a sequential batch, sanitized verification output before appending it to TinyKG closure evidence, synced KG task mirror edits before status transitions, and omitted `verification` from KG error messages while the preview flag is off (#1799).
+- Added RFC 3161 `signtool` timestamp flags (`/tr`, `/td SHA256`) to `scripts/build-lean-kernel.sh`, added an opt-in-enforced Windows PE Authenticode verification check to `scripts/verify_release_bundle.py`, and included candidate session IDs in Python `AgentCoreError` messages for `resolve_session_id` refusals (#1800).

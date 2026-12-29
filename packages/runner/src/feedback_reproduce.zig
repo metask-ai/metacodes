@@ -264,8 +264,8 @@ fn isExistingFile(io: std.Io, path: []const u8) bool {
 }
 
 fn download(arena: std.mem.Allocator, io: std.Io, work: []const u8, id: []const u8) ![]const u8 {
-    const token_raw = std.c.getenv(feedback.token_env) orelse return error.MissingToken;
-    const token = std.mem.trim(u8, std.mem.span(token_raw), " \t\r\n");
+    const token_owned = try @import("metacodes-internal").platform.paths.envUtf8(arena, feedback.token_env);
+    const token = std.mem.trim(u8, token_owned orelse return error.MissingToken, " \t\r\n");
     if (token.len == 0) return error.MissingToken;
     const endpoint = try feedback.Endpoint.fromEnv();
     std.debug.print("Downloading {s} from {s}…\n", .{ id, endpoint.origin });

@@ -1187,7 +1187,7 @@ jobs:
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
-    steps: &sdk-steps
+    steps:
       - name: Change scope
         env:
           REASON: ${{ needs.scope.outputs.reason }}
@@ -1319,10 +1319,10 @@ jobs:
         run: jq -e "$VERDICT" <<< "$NEEDS"
 
   sdk-bindings-macos:
-    name: SDK bindings (macOS) / hosted
+    name: SDK bindings (macOS) / ${{ matrix.leg }}
     needs: [scope, runner-plan, gates-macos-watch]
     if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -1330,10 +1330,61 @@ jobs:
           - os: macOS
             runner: macos-latest
             target: aarch64-macos
+            leg: agentcore-test
+            save_cache: false
+            need_lean: false
+          - os: macOS
+            runner: macos-latest
+            target: aarch64-macos
+            leg: packages-rehearsal
+            save_cache: true
+            need_lean: true
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
-    steps: *sdk-steps
+    steps:
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.SDK != 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.SDK != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Restore Lean toolchain and build products
+        if: env.WARM_CACHE != 'true' && matrix.need_lean && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: matrix.need_lean && env.SDK != 'false'
+        shell: bash
+        run: bash scripts/ci/install-elan.sh
+      - name: SDK bindings (${{ matrix.leg }})
+        if: env.SDK != 'false'
+        shell: bash
+        run: scripts/ci_sdk_bindings.sh ${{ matrix.target }} ${{ matrix.leg }}
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && matrix.save_cache && env.SDK != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   sdk-bindings-macos-result:
     name: SDK bindings (macOS)

@@ -262,8 +262,9 @@ scope decision; a CI file whose effect is not known takes the full scope.
   settings. Only a full run attests the recorded sources against
   `tests/test_ids/linux-sources.tsv`, so a narrowed run would pass a
   changed source and leave every later full run failing (#1056).
-  `cli-pty` runs the product leg, `sdk-bindings`, `sdk-bindings-linux` and
-  `sdk-bindings-linux-result` the SDK bindings, `tui-kernel` the TUI kernel
+  `cli-pty` runs the product leg, `sdk-bindings`, `sdk-bindings-linux`,
+  `sdk-bindings-linux-result`, `sdk-bindings-macos` and
+  `sdk-bindings-macos-result` the SDK bindings, `tui-kernel` the TUI kernel
   job, `tui-rs-linux` and `tui-rs`
   (which share their steps) the `TUI (Rust, …)` jobs, `merged-scopes` (nightly only)
   nothing more. Triggers,
@@ -790,7 +791,8 @@ What it costs:
   is scarce.
 - **Concurrency.** The organization runs at most 60 hosted jobs and five
   macOS jobs at once. A run uses about thirty jobs, up to six of them on
-  macOS (three gate legs, `SDK bindings (macOS) / hosted` and, when the
+  macOS (three gate legs, two `SDK bindings (macOS)` hosted legs,
+  `agentcore-test` and `packages-rehearsal`, and, when the
   change selects them, `TUI kernel (macOS)` and `TUI (Rust, macOS)`, which
   until #1239 ran in a workflow of its own and so counted against the same
   limit), so macOS groups the flags
@@ -901,7 +903,7 @@ So one run writes and every other run reads:
 | `main`'s `schedule` run (19:00 UTC nightly) or a `workflow_dispatch` on `main` | `true` | Starts empty; each line saves what it built under `zig-0.16.0-<os>-<arch>-<line>-run-<run id>-<attempt>` | Restores; the `units` leg saves when no entry holds this hash of the Lean sources |
 | Everything else: pull requests, a legacy merge group, a dispatch on another branch | `false` | Restores the newest entry `main` saved for its line (that key without the run ID, matched as a prefix); saves nothing | Restores; saves nothing |
 
-A line is a gate leg (`gates-<leg>`), the CLI PTY job (`cli-pty`), a platform's SDK job (`sdk`, saved on Linux by the `packages` leg of `sdk-bindings-linux`), or the AgentCore Windows gate
+A line is a gate leg (`gates-<leg>`), the CLI PTY job (`cli-pty`), a platform's SDK job (`sdk`, saved on Linux by the `packages` leg of `sdk-bindings-linux` and on macOS by the `packages-rehearsal` leg of `sdk-bindings-macos`), or the AgentCore Windows gate
 (`agentcore-gate`, `agentcore-windows.yml`). `tui-kernel` keeps no cache line
 of its own (the repository sits near GitHub's 10 GB cache limit): it restores
 read-only from `sdk` (its ReleaseSafe AgentCore build shares what `sdk`
@@ -1008,8 +1010,12 @@ gates did: on 2026-12-02 `SDK bindings (macOS)` queued 30 minutes to 1 hour
 when the plan sends the macOS gates to the pool (`self-hosted`), the pool job
 also runs `scripts/ci_sdk_bindings.sh aarch64-macos` after them (step `SDK
 bindings on the pool host`, `SDK_ON_POOL`), on the host's own Zig cache; the
-hosted `SDK bindings (macOS) / hosted` job runs when the mode is `hosted` or
-`both`, or the watch fell back. `SDK bindings (macOS)` is a result job like
+hosted `SDK bindings (macOS)` job runs as two parallel legs (`agentcore-test`
+and `packages-rehearsal`, `timeout-minutes: 60`) when the mode is `hosted` or
+`both`, or the watch fell back, splitting `zig build agentcore:test` from
+bundle/package tests and release rehearsal. Only `packages-rehearsal` restores
+Lean and saves the macOS `sdk` Zig cache line on `WARM_CACHE == 'true'`.
+`SDK bindings (macOS)` is a result job like
 `Gates (macOS)` (`ci_pool_plan.py verdict --platform macos --hosted-job
 sdk-bindings-macos`) and never waits for the pool job. On the pool an SDK
 failure also fails `Gates (macOS) / all`, and so `Gates (macOS)`; either

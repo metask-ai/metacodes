@@ -3456,6 +3456,8 @@ test "uninstall: removes the Lean kernel and, with the state root inside the pre
         try testing.expect(!present(gone));
     }
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "your project rules and their evidence") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "kept the install's state root for its project rules") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "removed the install's state root with it") == null);
 }
 
 test "update: --check on a downgrade previews Lean removal without touching disk, and --allow-downgrade removes leftover Lean files while keeping non-Lean files" {

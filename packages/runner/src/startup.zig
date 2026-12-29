@@ -148,15 +148,15 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // The web surface's bind address and token (#252/#253): environment
     // fallbacks and the non-loopback refusal, before anything starts.
     if (resolveWebSurface(&config, .{
-        .bind = if (std.c.getenv("METACODES_WEB_BIND")) |c| std.mem.span(c) else null,
-        .token = if (std.c.getenv("METACODES_WEB_TOKEN")) |c| std.mem.span(c) else null,
+        .bind = try platform_paths.envUtf8(allocator, "METACODES_WEB_BIND"),
+        .token = try platform_paths.envUtf8(allocator, "METACODES_WEB_TOKEN"),
     }, allocator)) |refusal| {
         std.debug.print("error: {s}\n", .{refusal});
         platform_term.exitProcess(2);
     }
     // The learning turn's print-mode environment and its verdict-source rule.
     if (resolveLearningTurn(&config, .{
-        .mode = if (std.c.getenv(learning_turn.MODE_ENV)) |c| std.mem.span(c) else null,
+        .mode = try platform_paths.envUtf8(allocator, learning_turn.MODE_ENV),
         .host_check_armed = host_check.endOfRunArmedFromEnv(),
     }, allocator)) |refusal| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
@@ -164,7 +164,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     // The isolated verifier's print-mode environment and its pinned-check rule.
     if (resolveVerifier(&config, .{
-        .mode = if (std.c.getenv(isolated_verifier.MODE_ENV)) |c| std.mem.span(c) else null,
+        .mode = try platform_paths.envUtf8(allocator, isolated_verifier.MODE_ENV),
         .host_check_armed = host_check.endOfRunArmedFromEnv(),
     }, allocator)) |refusal| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
@@ -212,7 +212,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
             std.debug.print("error: --teammate-key-fd is only for a teammate process\n", .{});
             platform_term.exitProcess(2);
         }
-        if (config.api_key != null or std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) {
+        if (config.api_key != null or platform_paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV)) {
             std.debug.print("error: --teammate-key-fd cannot be combined with --api-key or METACODES_API_KEY_FD\n", .{});
             platform_term.exitProcess(2);
         }
@@ -289,14 +289,17 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const command_line_base_url = config.base_url;
     // --- env fallback:base_url / record_dir(CLI flag 优先,env 兜底)---
     if (config.base_url == null) {
-        if (std.c.getenv("METACODES_BASE_URL")) |c| config.base_url = std.mem.span(c);
+        if (switch (platform_paths.envInterned("METACODES_BASE_URL")) {
+            .value => |v| v,
+            .table_full => |last| last,
+            .unset => null,
+        }) |c| config.base_url = c;
     }
     applyAuthPrecedenceEnv(&config);
     if (config.record_dir == null) {
         if (try platform_paths.envOwned(allocator, "METACODES_RECORD_DIR")) |c| config.record_dir = c;
     }
-    if (std.c.getenv("METACODES_LONG_HORIZON_ARM")) |c| {
-        const value = std.mem.span(c);
+    if (try platform_paths.envUtf8(allocator, "METACODES_LONG_HORIZON_ARM")) |value| {
         config.long_horizon_arm = types.LongHorizonArm.parse(value) orelse {
             std.debug.print("error: invalid METACODES_LONG_HORIZON_ARM '{s}'\n", .{value});
             platform_term.exitProcess(2);
@@ -511,8 +514,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // --- OpenAI wire 协议:CLI --openai-protocol 优先,env METACODES_OPENAI_PROTOCOL 兜底(同 auth_precedence 约定)。
     // 词表 responses | chat | chat_completions;词表外 fail-closed(不许静默落默认端点)。
     // **绝不从 base_url/model 推断**——协议选择是显式配置。
-    if (std.c.getenv("METACODES_OPENAI_PROTOCOL")) |c| {
-        const value = std.mem.span(c);
+    if (try platform_paths.envUtf8(allocator, "METACODES_OPENAI_PROTOCOL")) |value| {
         const from_env = types.OpenAIProtocol.parse(value) orelse {
             std.debug.print("error: invalid METACODES_OPENAI_PROTOCOL '{s}'\n", .{value});
             platform_term.exitProcess(2);
@@ -1155,7 +1157,7 @@ pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, m
     return routing.applyStoredDefault(config, allocator, metask, invokedCommand);
 }
 fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login) ?startup_view.MetaskKey {
-    if (std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) return .descriptor;
+    if (platform_paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV)) return .descriptor;
     if (login.unreadable) return .unreadable;
     if (oauth_first and login.browser) return .browser;
     if (login.shell_key) return .shell;
@@ -1390,8 +1392,12 @@ fn presetNotice(
 }
 
 fn keepRuntimeKeyFdFromChildren() void {
-    const raw = std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) orelse return;
-    const fd = std.fmt.parseInt(pfs.Fd, std.mem.span(raw), 10) catch return;
+    var fd_buf: [64]u8 = undefined;
+    const raw = switch (platform_paths.envRaw(auth.RUNTIME_API_KEY_FD_ENV, &fd_buf)) {
+        .value => |v| v,
+        else => return,
+    };
+    const fd = std.fmt.parseInt(pfs.Fd, raw, 10) catch return;
     if (fd < 3) return;
     pfs.makeCloseOnExec(fd) catch {};
 }
@@ -1857,7 +1863,7 @@ fn listMetaskAtStart(
         break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages };
     };
     var why: []const u8 = listing_not_kept;
-    if (!honors_no_probe or std.c.getenv("METACODES_NO_PROBE") == null) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
+    if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
         .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
             metask_listing.keep(allocator, config.state_root, route, body);
             return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };

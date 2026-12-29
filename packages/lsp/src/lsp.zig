@@ -17,7 +17,7 @@
 //! | PATH 解析 server 二进制(`servers.which`) | ✅ 已平台正确化,下沉到 `platform.exe_lookup`(`;` 切 / `\` 拼 / `PATHEXT` 试探) |
 //! | 子进程 spawn / pipe / poll / terminate(`transport` → `platform.process`) | ✅ 已有真 Windows 实现(CreatePipe + CreateProcessW + PeekNamedPipe + TerminateProcess) |
 //! | `workspace.isInsideWorkspace` 的边界判定 | ❌ 只认 `'/'` 作分隔符,`C:\proj` + `\src\a.zig` 判定为**不在 workspace 内** → 整个 LSP 门被关掉 |
-//! | `client.pathToUri` 产的 `file://` URI | ❌ 出 `file://C:\proj\a.zig`,LSP 规范要的是 `file:///c%3A/proj/a.zig`(盘符 + 百分号编码 + 正斜杠) |
+//! | `client.pathToUri` / `uriToPath` 产的 `file://` URI | ✅ 已支持盘符(`file:///c%3A/...`)、UNC(`file://server/share/...`)、verbatim 前缀与百分号编解码,并有往返单测(`service.getOrSpawn` 共用) |
 //! | npm 装出的 `.cmd` / `.bat` server 垫片 | ❌ `CreateProcess` 不能直接执行批处理,必须 `cmd.exe /c` 转发(`typescript-language-server` 在 Windows 上正是这个形态) |
 //!
 //! 后两条不是"没做完",是**两件独立的事**:URI 要连同 `uriToPath` 一起改并做往返测试;

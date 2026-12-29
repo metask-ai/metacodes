@@ -291,8 +291,11 @@ pub fn productExecutable(path: []const u8) bool {
 }
 
 fn enabled() bool {
-    const raw = std.c.getenv(ENV_DISABLE) orelse return true;
-    return !disables(std.mem.span(raw));
+    var buf: [32]u8 = undefined;
+    return switch (@import("platform").paths.envRaw(ENV_DISABLE, &buf)) {
+        .value => |v| !disables(v),
+        else => true,
+    };
 }
 
 fn disables(value: []const u8) bool {
@@ -300,8 +303,7 @@ fn disables(value: []const u8) bool {
 }
 
 fn envSet(name: [*:0]const u8) bool {
-    const raw = std.c.getenv(name) orelse return false;
-    return std.mem.span(raw).len != 0;
+    return @import("platform").paths.envIsSet(std.mem.span(name));
 }
 
 fn fileExists(a: std.mem.Allocator, path: []const u8) bool {
@@ -505,20 +507,17 @@ fn startAttempted(kind: StarterKind) !bool {
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
 
-    var saved: [5]?[]u8 = undefined;
+    var saved: [5]?[:0]u8 = undefined;
     const names = [_][*:0]const u8{ ENV_DISABLE, "METACODES_KG_URL", "METACODES_KG_API_KEY", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_CONFIG" };
     const values = [_]?[*:0]const u8{ "1", "", "", "", null };
     for (names, values, &saved) |name, value, *slot| {
-        slot.* = if (std.c.getenv(name)) |raw| try a.dupe(u8, std.mem.span(raw)) else null;
+        slot.* = try platform.paths.envUtf8(a, std.mem.span(name));
         if (value) |text| platform.paths.setEnv(name, text) else if (slot.* != null) platform.paths.unsetEnv(name);
     }
     defer for (names, values, saved) |name, value, previous| {
         if (previous) |text| {
             defer a.free(text);
-            if (a.dupeZ(u8, text)) |z| {
-                defer a.free(z);
-                platform.paths.setEnv(name, z.ptr);
-            } else |_| {}
+            platform.paths.setEnv(name, text.ptr);
         } else if (value != null) platform.paths.unsetEnv(name);
     };
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-target=${1:?usage: ci_sdk_bindings.sh <zig target> [all|abi-unit|packages|rehearsal]}
+target=${1:?usage: ci_sdk_bindings.sh <zig target> [all|abi-unit|agentcore-test|packages|rehearsal|packages-rehearsal]}
 mode=${2:-all}
 case "$mode" in
-  all|abi-unit|packages|rehearsal) ;;
-  *) echo "unknown mode: $mode (expected all, abi-unit, packages, or rehearsal)" >&2; exit 2 ;;
+  all|abi-unit|agentcore-test|packages|rehearsal|packages-rehearsal) ;;
+  *) echo "unknown mode: $mode (expected all, abi-unit, agentcore-test, packages, rehearsal, or packages-rehearsal)" >&2; exit 2 ;;
 esac
 case "$target:$mode" in
   *windows*:all) ;;
@@ -43,6 +43,12 @@ case "$target" in
         zig build agentcore:test -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
         echo "::endgroup::"
         ;;
+      agentcore-test)
+        echo "::group::AgentCore ABI tests"
+        zig build agentcore:test -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
+        echo "::endgroup::"
+        exit 0
+        ;;
       abi-unit)
         echo "::group::AgentCore ABI unit and symbol tests"
         zig build test:agentcore -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
@@ -54,12 +60,12 @@ case "$target" in
         zig build agentcore:abi-contract -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
         echo "::endgroup::"
         ;;
-      rehearsal) ;;
+      rehearsal|packages-rehearsal) ;;
     esac
     ;;
 esac
 
-if [ "$mode" = all ] || [ "$mode" = packages ]; then
+if [ "$mode" = all ] || [ "$mode" = packages ] || [ "$mode" = packages-rehearsal ]; then
   echo "::group::Build the AgentCore bundle"
   zig build agentcore:bundle -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$temp/sdk"
   bundle=$(ls -d "$temp"/sdk/agentcore/*/ | head -n 1)
@@ -101,7 +107,7 @@ if [ "$mode" = all ] || [ "$mode" = packages ]; then
   echo "::endgroup::"
 fi
 
-if [ "$mode" = all ] || [ "$mode" = rehearsal ]; then
+if [ "$mode" = all ] || [ "$mode" = rehearsal ] || [ "$mode" = packages-rehearsal ]; then
   case "$target" in
     *windows*) ;;
     *)

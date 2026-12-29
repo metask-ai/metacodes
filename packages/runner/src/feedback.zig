@@ -54,8 +54,12 @@ pub fn client(model: ?[]const u8, provider: ?[]const u8) Client {
 }
 
 fn terminalName() ?[]const u8 {
-    for ([_][*:0]const u8{ "TERM_PROGRAM", "TERM" }) |name| {
-        if (std.c.getenv(name)) |raw| if (nonEmpty(std.mem.span(raw))) |value| return value;
+    for ([_][]const u8{ "TERM_PROGRAM", "TERM" }) |name| {
+        switch (platform.paths.envInterned(name)) {
+            .value => |raw| if (nonEmpty(raw)) |value| return value,
+            .table_full => |last| if (nonEmpty(last)) |value| return value,
+            .unset => {},
+        }
     }
     return null;
 }
@@ -124,7 +128,11 @@ pub const Endpoint = struct {
     origin: []const u8,
 
     pub fn fromEnv() error{InvalidFeedbackUrl}!Endpoint {
-        const raw = if (std.c.getenv(origin_env)) |value| std.mem.span(value) else default_origin;
+        const raw = switch (platform.paths.envInterned(origin_env)) {
+            .value => |value| value,
+            .table_full => |last| last orelse default_origin,
+            .unset => default_origin,
+        };
         return parse(raw);
     }
 
@@ -146,8 +154,11 @@ pub const Endpoint = struct {
 };
 
 pub fn errorReportsEnabled() bool {
-    const raw = std.c.getenv(error_reports_env) orelse return true;
-    const value = std.mem.span(raw);
+    var buf: [32]u8 = undefined;
+    const value = switch (platform.paths.envRaw(error_reports_env, &buf)) {
+        .value => |v| v,
+        else => return true,
+    };
     for ([_][]const u8{ "off", "0", "false", "no" }) |off| {
         if (std.ascii.eqlIgnoreCase(value, off)) return false;
     }

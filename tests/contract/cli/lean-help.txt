@@ -6,7 +6,7 @@ usage: metacodes lean <status|install|remove> [options]
 Commands:
   status [--json]           Show Lean kernel installation status, path, digest, and source
   install [--from <path>]   Download and verify the pinned Lean kernel, or install from a local path
-  remove                    Remove the installed Lean kernel without deleting project-rules/
+  remove                    Remove the installed Lean kernel without deleting projects/<hash>/project-rules
 
 Options for install:
   --from <path>             Install from an unpacked directory or an archive matching this build's pin

@@ -439,7 +439,7 @@ pub fn resolveSources(
     var sources: Sources = .{
         .primary_base = default_primary_base,
         .primary_is_loopback = false,
-        .primary_redirect_prefix = null,
+        .primary_redirect_prefix = try originPrefix(arena, default_primary_base),
         .fallback_base = default_fallback_base,
         .fallback_is_loopback = false,
         .fallback_redirect_prefix = default_github_redirect_prefix,
@@ -451,7 +451,7 @@ pub fn resolveSources(
         const loopback = release_source.isLoopbackUrl(duped) catch return error.InvalidUrl;
         sources.primary_base = duped;
         sources.primary_is_loopback = loopback;
-        sources.primary_redirect_prefix = null;
+        sources.primary_redirect_prefix = try originPrefix(arena, duped);
     }
 
     if (raw_fallback) |raw| {
@@ -2401,7 +2401,7 @@ test "resolveSources validates both primary and fallback bases with checkBase" {
     try testing.expectEqualStrings(default_primary_base, defaults.primary_base);
     try testing.expectEqualStrings(default_fallback_base, defaults.fallback_base);
     try testing.expectEqualStrings(default_github_redirect_prefix, defaults.fallback_redirect_prefix.?);
-    try testing.expect(defaults.primary_redirect_prefix == null);
+    try testing.expectEqualStrings("https://downloads.metask-ai.com/", defaults.primary_redirect_prefix.?);
 
     try testing.expectError(error.InsecureUrl, resolveSources(arena, "http://example.com/lean", null, false));
     try testing.expectError(error.InsecureUrl, resolveSources(arena, null, "http://example.com/fb", false));
@@ -2413,13 +2413,13 @@ test "resolveSources validates both primary and fallback bases with checkBase" {
     const custom_https = try resolveSources(arena, "https://mirror.example/lean/", "https://fb.example/releases/", false);
     try testing.expectEqualStrings("https://mirror.example/lean", custom_https.primary_base);
     try testing.expectEqualStrings("https://fb.example/releases", custom_https.fallback_base);
-    try testing.expect(custom_https.primary_redirect_prefix == null);
+    try testing.expectEqualStrings("https://mirror.example/", custom_https.primary_redirect_prefix.?);
     try testing.expect(custom_https.fallback_redirect_prefix == null);
 
     const loopback = try resolveSources(arena, "http://127.0.0.1:9001/", "http://127.0.0.1:9001/fb/", false);
     try testing.expect(loopback.primary_is_loopback);
     try testing.expect(loopback.fallback_is_loopback);
-    try testing.expect(loopback.primary_redirect_prefix == null);
+    try testing.expectEqualStrings("http://127.0.0.1:9001/", loopback.primary_redirect_prefix.?);
     try testing.expectEqualStrings("http://127.0.0.1:9001/", loopback.fallback_redirect_prefix.?);
 }
 
@@ -2745,6 +2745,69 @@ test "ensureInstalled switches from failing primary to fallback and enforces red
         .use_env_overrides = false,
         .inject_fallback_path = false,
     }));
+}
+
+test "ensureInstalled follows a same-origin redirect on primary and rejects a cross-origin primary redirect" {
+    try requireCurl();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bundle = try buildTestBundle(arena, "0.19.0", "fake-lean-primary-redir-v1", true, null);
+    var srv: FakeServer = .{ .listener = undefined };
+    try srv.start();
+    defer srv.deinit();
+
+    const redir_target = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/asset/ok", .{srv.listener.port});
+    const routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .redirect, .location = redir_target },
+        .{ .prefix = "/asset/ok", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    srv.routes = &routes;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const prefix = try std.fs.path.join(arena, &.{ root, "prefix" });
+    const state = try std.fs.path.join(arena, &.{ root, "state" });
+    const primary = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.listener.port});
+    const fallback = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/fb", .{srv.listener.port});
+
+    var out = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer out.deinit(testing.allocator);
+    try testing.expect(!out.used_fallback_source);
+    try testing.expectEqual(@as(u8, 2), out.hops);
+    try testing.expectEqual(@as(u32, 1), srv.primary_requests.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), srv.fallback_requests.load(.monotonic));
+    try testing.expectEqual(@as(u32, 1), srv.asset_requests.load(.monotonic));
+
+    const bad_routes = [_]Route{
+        .{ .prefix = "/v0.19.0/", .mode = .redirect, .location = "https://other.example/evil.tar.gz" },
+        .{ .prefix = "/fb/0.19.0/", .mode = .serve_bytes, .bytes = bundle.archive_bytes },
+    };
+    srv.routes = &bad_routes;
+    const prefix2 = try std.fs.path.join(arena, &.{ root, "prefix2" });
+    var fb_out = try ensureInstalled(testing.allocator, testing.io, .{
+        .prefix_dir = prefix2,
+        .state_root = state,
+        .pin = bundle.pin,
+        .primary_base_override = primary,
+        .fallback_base_override = fallback,
+        .use_env_overrides = false,
+        .inject_fallback_path = false,
+    });
+    defer fb_out.deinit(testing.allocator);
+    try testing.expect(fb_out.used_fallback_source);
+    try testing.expectEqual(@as(u32, 1), srv.fallback_requests.load(.monotonic));
 }
 
 test "ensureInstalled enforces total timeout and AbortSignal cancellation" {

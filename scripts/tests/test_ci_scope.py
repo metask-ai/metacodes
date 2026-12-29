@@ -2071,6 +2071,28 @@ class WorkflowTest(unittest.TestCase):
                 )
                 self.assertEqual(ran.returncode == 0, expect_ok, ran.stdout + ran.stderr)
 
+    def test_macos_sdk_bindings_split_into_two_parallel_legs(self) -> None:
+        legs = self.jobs["sdk-bindings-macos"]
+        self.assertEqual(legs["name"], "SDK bindings (macOS) / ${{ matrix.leg }}")
+        self.assertEqual(legs["timeout-minutes"], 60)
+        rows = legs["strategy"]["matrix"]["include"]
+        self.assertEqual([row["leg"] for row in rows], ["agentcore-test", "packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["save_cache"]], ["packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["need_lean"]], ["packages-rehearsal"])
+        self.assertTrue(all(row["target"] == "aarch64-macos" for row in rows))
+        lean_restore = next(s for s in legs["steps"] if s.get("name") == "Restore Lean toolchain and build products")
+        lean_install = next(s for s in legs["steps"] if s.get("name") == "Install pinned elan")
+        save = next(s for s in legs["steps"] if s.get("name") == "Save the Zig cache for pull requests")
+        self.assertIn("matrix.need_lean", lean_restore["if"])
+        self.assertIn("matrix.need_lean", lean_install["if"])
+        self.assertIn("matrix.save_cache", save["if"])
+        run_step = next(s for s in legs["steps"] if s.get("name") == "SDK bindings (${{ matrix.leg }})")
+        self.assertEqual(run_step["run"], "scripts/ci_sdk_bindings.sh ${{ matrix.target }} ${{ matrix.leg }}")
+        result = self.jobs["sdk-bindings-macos-result"]
+        self.assertEqual(result["name"], "SDK bindings (macOS)")
+        self.assertEqual(result["needs"], ["scope", "runner-plan", "gates-macos-watch", "sdk-bindings-macos"])
+        self.assertEqual(result["if"], "${{ always() }}")
+
     def test_the_selection_outputs_reach_the_suite_steps(self) -> None:
         for name in ("sdk", "units", "integration", "product", "release",
                      "packages", "package_tests", "test_selection", "script_tests", "complete"):

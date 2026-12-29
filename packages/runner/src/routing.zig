@@ -94,7 +94,7 @@ pub const StartKey = enum {
     runtime_descriptor,
 
     pub fn at(decision: startup_view.Decision) StartKey {
-        return if (decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) .runtime_descriptor else .from_config;
+        return if (decision == .named and @import("metacodes-internal").platform.paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV)) .runtime_descriptor else .from_config;
     }
 };
 
@@ -227,7 +227,7 @@ pub fn storedPinOutlook(arena: std.mem.Allocator, config: types.Config, metask_s
         host.ingestMetask(list.gateway, list.body, .messages_and_chat) catch {};
         if (routeLabel(arena, host, selection)) |label| return .{ .kept = label };
     };
-    const openrouter = std.c.getenv("METACODES_NO_PROBE") == null and
+    const openrouter = !@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE") and
         openrouter_catalog.keptAge(arena, config.state_root) == .none and openRouterKeyPresent(arena, config, command_name);
     if (!metask_session and !openrouter) return .unavailable;
     return .{ .looks_up = .{ .metask = metask_session, .openrouter = openrouter } };
@@ -546,7 +546,7 @@ pub const MissingListing = union(enum) {
 pub const MISSING_LISTING_WAIT_MS: u64 = 30_000;
 
 pub fn fetchMissingOpenRouterListing(allocator: std.mem.Allocator, config: types.Config, command_name: configuration.CommandName) MissingListing {
-    if (std.c.getenv("METACODES_NO_PROBE") != null) return .skipped;
+    if (@import("metacodes-internal").platform.paths.envIsPresent("METACODES_NO_PROBE")) return .skipped;
     if (openrouter_catalog.keptAge(allocator, config.state_root) != .none) return .skipped;
     const credential = configuration.resolveProviderScopedCredentialReporting(allocator, config, "openrouter", .keys_only, command_name) catch return .skipped;
     defer {
@@ -731,8 +731,12 @@ pub fn storedPin(arena: std.mem.Allocator, target: provider_selection.SelectionT
 /// `oauth-first`.
 pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
     if (config.auth_precedence_explicit) return;
-    if (std.c.getenv("METACODES_AUTH_PRECEDENCE")) |c| {
-        if (auth.parsePrecedence(std.mem.span(c))) |p| config.auth_precedence = p;
+    var buf: [64]u8 = undefined;
+    if (switch (@import("metacodes-internal").platform.paths.envRaw("METACODES_AUTH_PRECEDENCE", &buf)) {
+        .value => |v| v,
+        else => null,
+    }) |c| {
+        if (auth.parsePrecedence(c)) |p| config.auth_precedence = p;
     }
 }
 
@@ -753,7 +757,7 @@ pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config
     // A level above the stored default decides: the default is not judged.
     const above_default = named or presets.named == .found or presets.directory_preset == .found;
     const metask_key_requested = config.api_key != null or
-        (config.auth_precedence == .api_key_first and (std.c.getenv("METASK_API_KEY") != null or local_metask_key != null));
+        (config.auth_precedence == .api_key_first and (@import("metacodes-internal").platform.paths.envIsPresent("METASK_API_KEY") or local_metask_key != null));
     return .{
         .named = named,
         .preset = presets.named,
@@ -765,7 +769,7 @@ pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config
         .local_preset = presets.local_preset,
         .local = local.choice(),
         .global_default = presets.global_default,
-        .metask_key_handed = config.api_key != null or std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null,
+        .metask_key_handed = config.api_key != null or @import("metacodes-internal").platform.paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV),
     };
 }
 
@@ -777,7 +781,11 @@ pub const StartupInputs = struct {
 pub fn prepareStartup(arena: std.mem.Allocator, config: *types.Config, local: *const state_env_mod.Loaded, purpose: enum { run, status }) StartupInputs {
     config.credential_env_fallback = local.lookup();
     if (config.provider_profile == null) {
-        if (std.c.getenv(state_env_mod.provider_variable)) |c| config.provider_profile = std.mem.span(c);
+        if (switch (@import("metacodes-internal").platform.paths.envInterned(state_env_mod.provider_variable)) {
+            .value => |v| v,
+            .table_full => |last| last,
+            .unset => null,
+        }) |c| config.provider_profile = c;
     }
     if (!config.model_explicit) if (nonEmptyEnv(state_env_mod.model_variable)) |model| {
         config.model = model;
@@ -933,7 +941,7 @@ pub fn skippedDefaultNotice(arena: std.mem.Allocator, label: []const u8, instead
 /// (`metaskSessionStored`) is level 5 too, after these (#499, #527).
 pub fn metaskSignInPresent(allocator: std.mem.Allocator, config: types.Config, file_key: ?[]const u8) bool {
     if (config.api_key != null) return true;
-    if (std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) return true;
+    if (@import("metacodes-internal").platform.paths.envIsPresent(auth.RUNTIME_API_KEY_FD_ENV)) return true;
     if (file_key != null or nonEmptyEnv(auth.METASK_API_KEY_ENV) != null) return true;
     const path = auth.authFilePath(allocator, config.state_root) catch return false;
     defer allocator.free(path);
@@ -1088,8 +1096,11 @@ pub fn localPresetOnMetask(allocator: std.mem.Allocator, presets: *const presets
 
 /// An environment variable's value, with an empty one treated as unset.
 pub fn nonEmptyEnv(name: [*:0]const u8) ?[]const u8 {
-    const raw = std.c.getenv(name) orelse return null;
-    const value = std.mem.span(raw);
+    const value = switch (@import("metacodes-internal").platform.paths.envInterned(std.mem.span(name))) {
+        .value => |v| v,
+        .table_full => |last| last orelse return null,
+        .unset => return null,
+    };
     return if (value.len == 0) null else value;
 }
 
