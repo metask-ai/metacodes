@@ -481,7 +481,7 @@ fn load_checked_names_the_1025th_rule_across_layers() {
 
 #[test]
 fn load_checked_names_the_rule_that_exceeds_total_bytes_or_cli_limit() {
-    let tree = tree();
+    let root_tree = tree();
     let chunk: Vec<String> = (1..=17)
         .map(|i| {
             let prefix = format!("Bash(r{i:02}-");
@@ -490,7 +490,7 @@ fn load_checked_names_the_rule_that_exceeds_total_bytes_or_cli_limit() {
         })
         .collect();
     shared(
-        &tree,
+        &root_tree,
         &serde_json::json!({
             "permissions": {
                 "ask": chunk
@@ -498,8 +498,8 @@ fn load_checked_names_the_rule_that_exceeds_total_bytes_or_cli_limit() {
         })
         .to_string(),
     );
-    let err = places(&tree).load_checked().unwrap_err();
-    let path = tree.project.join(".claude").join("settings.json");
+    let err = places(&root_tree).load_checked().unwrap_err();
+    let path = root_tree.project.join(".claude").join("settings.json");
     assert!(err.contains(&path.display().to_string()), "{err}");
     assert!(err.contains("permissions.ask rule #17"), "{err}");
     assert!(err.contains("Bash(r17-"), "{err}");
