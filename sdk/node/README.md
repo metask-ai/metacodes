@@ -56,6 +56,12 @@ UTC from −840 to 840, or `'off'` to omit the runtime's `currentDate` block.
 The offset must be zero or omitted in the other modes. A host `currentDate`
 block overrides `'system'` and conflicts with `'utc_offset'`.
 
+For ids, time options, `runJournalMode`, `limits` and `durableBudget`, the SDK
+reports a wrong type as `TypeError` and an integer that cannot fit its ABI
+field as `RangeError`. An unknown mode string raises `Error`. Values that fit
+the field still go to the library. For example, `runId: 0n` rejects the Run
+with `AgentCoreError` and code `INVALID_ARGUMENT`.
+
 Events and `result.modelError` are JSON from the library, so the Run id in them
 is a number: `BigInt(result.modelError.run_id) === result.runId`.
 

@@ -434,17 +434,15 @@ function coreCall(operation, fn, handle, ...args) {
   }
 }
 
-function invalidArgument(name) {
-  return new AgentCoreError(name, 1, 'INVALID_ARGUMENT', 'invalid ' + name);
-}
-
 function enumCode(values, name, value) {
-  if (typeof value !== 'string' || !Object.hasOwn(values, value)) throw invalidArgument(name);
+  if (typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+  if (!Object.hasOwn(values, value)) throw new Error(`${name} must be one of ${Object.keys(values).join(', ')}`);
   return values[value];
 }
 
 function uint64(name, value) {
-  if (typeof value !== 'bigint' || value < 0n || value >= 2n ** 64n) throw invalidArgument(name);
+  if (typeof value !== 'bigint') throw new TypeError(`${name} must be a bigint`);
+  if (value < 0n || value >= 2n ** 64n) throw new RangeError(`${name} must fit in a uint64`);
   return value;
 }
 
@@ -907,8 +905,9 @@ class Session {
     try {
       if (runId !== undefined) uint64('runId', runId);
       timeContextCode = enumCode(TIME_CONTEXTS, 'timeContext', timeContext);
+      if (typeof utcOffsetMinutes !== 'number') throw new TypeError('utcOffsetMinutes must be a number');
       if (!Number.isInteger(utcOffsetMinutes) || utcOffsetMinutes < -2147483648 || utcOffsetMinutes > 2147483647) {
-        throw invalidArgument('utcOffsetMinutes');
+        throw new RangeError('utcOffsetMinutes must fit in an int32');
       }
       input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
       blocks = copyContextBlocks(contextBlocks);

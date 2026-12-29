@@ -167,9 +167,20 @@ static int get_property_u32(napi_env env, napi_value object, const char *name, u
     return napi_get_value_uint32(env, value, out) == napi_ok;
 }
 
-static bool get_u64(napi_env env, napi_value value, uint64_t *out) {
+static bool get_u64(napi_env env, napi_value value, const char *name, uint64_t *out) {
     bool lossless = false;
-    return napi_get_value_bigint_uint64(env, value, out, &lossless) == napi_ok && lossless;
+    char message[96];
+    if (!value || napi_get_value_bigint_uint64(env, value, out, &lossless) != napi_ok) {
+        snprintf(message, sizeof(message), "%s must be a bigint", name);
+        napi_throw_type_error(env, NULL, message);
+        return false;
+    }
+    if (!lossless) {
+        snprintf(message, sizeof(message), "%s must fit in a uint64", name);
+        napi_throw_range_error(env, NULL, message);
+        return false;
+    }
+    return true;
 }
 
 static bool get_property_u64(napi_env env, napi_value object, const char *name, uint64_t *out) {
@@ -177,8 +188,22 @@ static bool get_property_u64(napi_env env, napi_value object, const char *name, 
     napi_valuetype type;
     if (napi_get_named_property(env, object, name, &value) != napi_ok ||
         napi_typeof(env, value, &type) != napi_ok) return false;
-    if (type == napi_undefined || get_u64(env, value, out)) return true;
-    throw_status(env, name, METASK_AGENTCORE_STATUS_INVALID_ARGUMENT, NULL);
+    return type == napi_undefined || get_u64(env, value, name, out);
+}
+
+static bool get_optional_object(napi_env env, napi_value object, const char *name, napi_value *out) {
+    napi_valuetype type;
+    bool array = false;
+    if (napi_get_named_property(env, object, name, out) != napi_ok ||
+        napi_typeof(env, *out, &type) != napi_ok) return false;
+    if (type == napi_undefined) {
+        *out = NULL;
+        return true;
+    }
+    if (type == napi_object && napi_is_array(env, *out, &array) == napi_ok && !array) return true;
+    char message[96];
+    snprintf(message, sizeof(message), "%s must be an object", name);
+    napi_throw_type_error(env, NULL, message);
     return false;
 }
 
@@ -1462,20 +1487,19 @@ static bool get_checkpoint_limits(napi_env env, napi_value cfg, metask_agentcore
     };
     napi_value value, chunk;
     napi_valuetype type;
-    if (napi_get_named_property(env, cfg, "limits", &value) != napi_ok ||
-        napi_typeof(env, value, &type) != napi_ok) return false;
-    if (type == napi_undefined) return true;
-    if (type != napi_object) {
-        throw_status(env, "limits", METASK_AGENTCORE_STATUS_INVALID_ARGUMENT, NULL);
-        return false;
-    }
+    if (!get_optional_object(env, cfg, "limits", &value)) return false;
+    if (!value) return true;
     if (napi_get_named_property(env, value, "chunkBytes", &chunk) != napi_ok ||
         napi_typeof(env, chunk, &type) != napi_ok) return false;
     if (type != napi_undefined) {
         double bytes;
+        if (type != napi_number) {
+            napi_throw_type_error(env, NULL, "chunkBytes must be a number");
+            return false;
+        }
         if (napi_get_value_double(env, chunk, &bytes) != napi_ok ||
             napi_get_value_uint32(env, chunk, &limits->chunk_bytes) != napi_ok || bytes != limits->chunk_bytes) {
-            throw_status(env, "chunkBytes", METASK_AGENTCORE_STATUS_INVALID_ARGUMENT, NULL);
+            napi_throw_range_error(env, NULL, "chunkBytes must fit in a uint32");
             return false;
         }
     }
@@ -1488,14 +1512,8 @@ static bool get_checkpoint_limits(napi_env env, napi_value cfg, metask_agentcore
 
 static bool get_durable_budget(napi_env env, napi_value cfg, metask_agentcore_durable_budget_profile_v1 *budget) {
     napi_value value;
-    napi_valuetype type;
-    if (napi_get_named_property(env, cfg, "durableBudget", &value) != napi_ok ||
-        napi_typeof(env, value, &type) != napi_ok) return false;
-    if (type == napi_undefined) return true;
-    if (type != napi_object) {
-        throw_status(env, "durableBudget", METASK_AGENTCORE_STATUS_INVALID_ARGUMENT, NULL);
-        return false;
-    }
+    if (!get_optional_object(env, cfg, "durableBudget", &value)) return false;
+    if (!value) return true;
     budget->struct_size = sizeof(*budget);
     return get_property_u64(env, value, "hardBytes", &budget->hard_bytes) &&
            get_property_u64(env, value, "softBytes", &budget->soft_bytes) &&
@@ -1834,7 +1852,7 @@ static napi_value session_run(napi_env env, napi_callback_info info) {
     uint32_t input_kind = METASK_AGENTCORE_RUN_INPUT_TEXT;
     run_payload_t payload = {0};
     bool parts = false;
-    if (argc < 13 || !get_u64(env, argv[1], &run_id) ||
+    if (argc < 13 || !get_u64(env, argv[1], "runId", &run_id) ||
         napi_get_value_uint32(env, argv[11], &session->time_context_code) != napi_ok ||
         napi_get_value_int32(env, argv[12], &session->utc_offset_minutes) != napi_ok ||
         napi_get_value_uint32(env, argv[3], &max_turns) != napi_ok ||
@@ -1919,7 +1937,8 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     if (session == NULL) return NULL;
     uint64_t run_id = 0;
     uint32_t reason = 0;
-    if (argc < 3 || !get_u64(env, argv[1], &run_id) || !run_id ||
+    if (argc >= 3 && !get_u64(env, argv[1], "runId", &run_id)) return NULL;
+    if (argc < 3 || !run_id ||
         napi_get_value_uint32(env, argv[2], &reason) != napi_ok) {
         napi_throw_type_error(env, NULL, "expected (session, runId, reason)");
         return NULL;
@@ -2158,10 +2177,7 @@ static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
     session_t *session = get_session(env, argv[0]);
     if (!session) return NULL;
     uint64_t id;
-    if (argc < 2 || !get_u64(env, argv[1], &id)) {
-        throw_status(env, "session_control.abort_compact", METASK_AGENTCORE_STATUS_INVALID_ARGUMENT, NULL);
-        return NULL;
-    }
+    if (!get_u64(env, argc < 2 ? NULL : argv[1], "operationId", &id)) return NULL;
     metask_agentcore_owned_bytes_v1 diagnostic = {0};
     uint32_t status = g_api->session_control->abort_compact(session->handle, id, &diagnostic);
     session_work_t *work = session->compact_work;
@@ -2194,10 +2210,7 @@ static napi_value start_session_work(napi_env env, napi_callback_info info, cons
             throw_status(env, operation, METASK_AGENTCORE_STATUS_BUSY, NULL);
             goto fail;
         }
-        if (argc < 2 || !get_u64(env, argv[1], &work->operation_id)) {
-            throw_status(env, operation, METASK_AGENTCORE_STATUS_INVALID_ARGUMENT, NULL);
-            goto fail;
-        }
+        if (!get_u64(env, argc < 2 ? NULL : argv[1], "operationId", &work->operation_id)) goto fail;
         work->compact.struct_size = sizeof(work->compact);
     }
     if (napi_create_string_utf8(env, operation, NAPI_AUTO_LENGTH, &name) != napi_ok ||
@@ -2250,10 +2263,11 @@ static napi_value session_submit(napi_env env, napi_callback_info info) {
     uint64_t run_id = 0;
     uint64_t input_id = 0;
     owned_t text;
-    if (argc < 4 || !get_u64(env, argv[1], &run_id) || !get_u64(env, argv[2], &input_id)) {
+    if (argc < 4) {
         napi_throw_type_error(env, NULL, "expected (session, runId, inputId, text)");
         return NULL;
     }
+    if (!get_u64(env, argv[1], "runId", &run_id) || !get_u64(env, argv[2], "inputId", &input_id)) return NULL;
     if (!get_string(env, argv[3], &text)) return NULL;
     metask_agentcore_submitted_input_v1 input;
     memset(&input, 0, sizeof(input));

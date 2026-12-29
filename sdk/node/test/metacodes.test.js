@@ -1033,17 +1033,22 @@ test('submit accepts exact input ids and the library rejects a duplicate within 
   const run = session.run('start');
   await started;
   const id = 2n ** 64n - 1n;
+  let result;
   try {
     assert.equal(session.submit('one', id), 1);
+    assert.throws(() => session.submit('zero', 0n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
     assert.throws(() => session.submit('duplicate', id), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
-    assert.throws(() => session.submit('overflow', id + 1n), { code: 'INVALID_ARGUMENT' });
+    assert.throws(() => session.submit('wrong type', 1), TypeError);
+    assert.throws(() => session.submit('overflow', id + 1n), RangeError);
+    assert.throws(() => session.submit('negative', -1n), RangeError);
     assert.equal(session.submit('two', id - 1n), 2);
     assert.equal(session.submit('three', 1n), 3);
     assert.equal(session.submit('four'), 4);
   } finally {
     release();
+    result = await run;
   }
-  assert.equal((await run).inputAdopted, 4);
+  assert.equal(result.inputAdopted, 4);
   assert.doesNotMatch(JSON.stringify(provider.requests[1].messages), /duplicate|overflow/);
 });
 
@@ -2350,7 +2355,18 @@ test('the durable budget bounds input and durable_workspace writes the Run journ
       };
       const host = { baseUrl: provider.baseUrl, apiKey: 'test-key', durableBudget, runJournalMode: 'durable_workspace' };
       const invalid = { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' };
-      assert.throws(() => runtime.session('mock-model', { ...host, runJournalMode: 'unknown' }), invalid);
+      assert.throws(() => runtime.session('mock-model', { ...host, runJournalMode: 5 }), TypeError);
+      assert.throws(() => runtime.session('mock-model', { ...host, runJournalMode: 'unknown' }),
+        { name: 'Error', message: /runJournalMode must be one of/ });
+      for (const value of [null, [], 5]) {
+        assert.throws(() => runtime.session('mock-model', { ...host, durableBudget: value }), TypeError);
+      }
+      for (const field of Object.keys(durableBudget)) {
+        const create = (value) => runtime.session('mock-model', { ...host, durableBudget: { ...durableBudget, [field]: value } });
+        assert.throws(() => create(1), TypeError, field);
+        assert.throws(() => create(-1n), RangeError, field);
+        assert.throws(() => create(2n ** 64n), RangeError, field);
+      }
       assert.throws(() => runtime.session('mock-model', { ...host, durableBudget: { ...durableBudget, softBytes: 0n } }), invalid);
       const session = runtime.session('mock-model', host);
       const journal = path.join('state', 'agentcore', 'sessions', session.describe().session_id, 'tool-observations.jsonl');
@@ -2379,8 +2395,8 @@ test('checkpoint limits apply to both exports and restore without truncating int
   const refused = { name: 'AgentCoreError', code: 'RESOURCE_LIMIT' };
   for (const name of ['exportState', 'exportCheckpoint']) {
     assert.throws(() => session[name]({ limits }), refused);
-    assert.throws(() => session[name]({ limits: { chunkBytes: 0 } }), { code: 'INVALID_ARGUMENT' });
-    assert.throws(() => session[name]({ limits: { hardBytes: 2n ** 64n + 4096n } }), { code: 'INVALID_ARGUMENT' });
+    assert.throws(() => session[name]({ limits: { chunkBytes: 0 } }), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+    assert.throws(() => session[name]({ limits: { hardBytes: 2n ** 64n + 4096n } }), RangeError);
     assert.throws(() => session[name]({ limits: { hardBytes: 2n ** 32n + 4096n } }), refused);
   }
   const { data } = session.exportCheckpoint({ limits: { chunkBytes: 64, maxMessages: 2n } });
@@ -2389,6 +2405,27 @@ test('checkpoint limits apply to both exports and restore without truncating int
   assert.throws(() => runtime.restoreSession({ ...host, limits }), refused);
   const restored = runtime.restoreSession({ ...host, limits: { maxMessages: 2n, chunkBytes: 32 } });
   assert.equal(restored.describe().conversation.message_count, 2);
+});
+
+test('checkpoint limits distinguish type and range errors on export and restore', { skip }, async (t) => {
+  const { runtime, session } = open(t, { tools: [] }, await withProvider(t, []), workspace(t));
+  const { data } = session.exportState();
+  for (const apply of [
+    (limits) => session.exportState({ limits }),
+    (limits) => session.exportCheckpoint({ limits }),
+    (limits) => runtime.restoreSession({ checkpoint: data, limits, apiKey: 'test-key' }),
+  ]) {
+    for (const value of [null, [], 5]) assert.throws(() => apply(value), TypeError);
+    for (const field of ['hardBytes', 'maxSectionBytes', 'maxStringBytes', 'maxMessages', 'maxBlocksPerMessage']) {
+      assert.throws(() => apply({ [field]: 1 }), TypeError, field);
+      assert.throws(() => apply({ [field]: -1n }), RangeError, field);
+      assert.throws(() => apply({ [field]: 2n ** 64n }), RangeError, field);
+    }
+    assert.throws(() => apply({ chunkBytes: 1n }), TypeError);
+    for (const chunkBytes of [-1, 1.5, NaN, Infinity, 2 ** 32]) {
+      assert.throws(() => apply({ chunkBytes }), RangeError);
+    }
+  }
 });
 
 test('stateDir and the log settings of the first Runtime hold for the process', { skip, timeout: TIMEOUT }, (t) => {
@@ -2500,10 +2537,20 @@ test('Run ids, time context and offset reach the provider on normal and constrai
   const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   const runId = 2n ** 60n + 7n;
+  for (const options of [{ runId: 123 }, { timeContext: 5 }, { utcOffsetMinutes: 1n }]) {
+    await assert.rejects(session.run('invalid', options), TypeError);
+  }
   for (const options of [
-    { runId: 0n }, { runId: 2n ** 64n }, { runId: -1n }, { runId: 123 },
+    { runId: 2n ** 64n }, { runId: -1n }, { utcOffsetMinutes: 1.5 },
+    { utcOffsetMinutes: -(2 ** 31) - 1 }, { utcOffsetMinutes: 2 ** 31 },
+  ]) {
+    await assert.rejects(session.run('invalid', options), RangeError);
+  }
+  await assert.rejects(session.run('invalid', { timeContext: 'unknown' }),
+    { name: 'Error', message: /timeContext must be one of/ });
+  for (const options of [
+    { runId: 0n },
     { timeContext: 'utc_offset', utcOffsetMinutes: -841 }, { timeContext: 'off', utcOffsetMinutes: 15 },
-    { timeContext: 'utc_offset', utcOffsetMinutes: 2 ** 32 },
     { timeContext: 'utc_offset', contextBlocks: [{ label: 'currentDate', text: 'today' }] },
   ]) await assert.rejects(session.run('invalid', options), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
   const first = await session.stream('hello', { runId, timeContext: 'off' }).result;
@@ -2526,6 +2573,17 @@ async function compactFixture(t, summary) {
   for (let i = 0; i < 5; i++) await session.run('recent context');
   return { runtime, session, root, provider };
 }
+
+test('compact ids distinguish type and range errors before reaching the library', { skip }, async (t) => {
+  const { session } = open(t, { tools: [] }, await withProvider(t, []), workspace(t));
+  await assert.rejects(session.compact(7), TypeError);
+  assert.throws(() => session.abortCompact('a'), TypeError);
+  for (const id of [-1n, 2n ** 64n]) {
+    await assert.rejects(session.compact(id), RangeError);
+    assert.throws(() => session.abortCompact(id), RangeError);
+  }
+  assert.equal((await session.compact()).outcome, 'no_change');
+});
 
 test('manual compact keeps a summary in the next request and resumes its id after restore', { skip, timeout: TIMEOUT }, async (t) => {
   const { runtime, session, root, provider } = await compactFixture(t, ['text', '<summary>kept the totals</summary>']);
