@@ -1084,7 +1084,8 @@ prints the kernel's `state` (one of the doctor states but
 `expected_sha256`, `provenance`, `auto_download` and `archive_pin`, one
 `key: value` line each; `--json` prints one object with those keys plus
 `legacy_env` and `config_error`. It exits 0 whatever the state. `lean install
-[--from <path>]` downloads the Lean archive this build pins, verifies it and
+[--from <path>]` downloads the Lean archive this build pins (writing progress
+lines to stderr while transferring), verifies it and
 installs it; `--from` installs from an unpacked directory or a local archive
 that matches the pin (`.tar.xz` on Linux and macOS, `.zip` on Windows,
 `.tar.gz` only when the build pins it). A build without an archive pin (a
@@ -1246,7 +1247,13 @@ install; a development install is replaced by the release (doc/UPDATE_DESIGN.md 
   downloaded one or any project on the machine has active project rules
   (`metacodes lean status --json` reports `active_rules`), unless
   `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2
-  bundles are removed and do not count as a downloaded one. A failed download
+  bundles are removed and do not count as a downloaded one. After a downgrade
+  (`--allow-downgrade`) succeeds, any leftover Lean component files under
+  `<prefix>/libexec/metacodes/` whose digest does not match the target
+  release's pin (and transient installer leftovers) are removed so older
+  releases do not retain stale Lean binaries (`--check` notes this beforehand
+  without changing disk); a failed downgrade leaves the existing Lean install
+  intact. A failed download
   is a `warning:` line naming `metacodes lean install [--from <archive>]`; the
   update still exits 0. Otherwise no Lean request is made. `metacodes install
   --upgrade` does the same and takes `--skip-lean` too.

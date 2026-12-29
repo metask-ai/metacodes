@@ -122,7 +122,9 @@ run from an extracted release unit or one staged from source (`release:verify`):
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
-   does not. The state root is never touched;
+   does not (summarizing the removed count in one line by default, and listing
+   each removed path under `--verbose` or a development checkout install). The
+   state root is never touched;
 4. with `--sdk`, replaces `<prefix>/sdk/agentcore/` with the AgentCore bundle,
    each file verified against that bundle's manifest. With `--no-sdk` it
    removes the `<prefix>/sdk/agentcore/` an earlier install left, but only

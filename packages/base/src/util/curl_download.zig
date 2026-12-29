@@ -364,8 +364,13 @@ pub const ProgressBridge = struct {
     fn tick(ctx: ?*const anyopaque, _: u64, _: []const u8) void {
         const self: *const ProgressBridge = @ptrCast(@alignCast(ctx.?));
         const cb = self.cb orelse return;
-        const st = std.Io.Dir.cwd().statFile(self.io, self.dest, .{}) catch return;
-        cb(self.user_ctx, st.size, self.max_bytes);
+        const size: u64 = if (std.Io.Dir.cwd().statFile(self.io, self.dest, .{})) |st|
+            st.size
+        else |err| switch (err) {
+            error.FileNotFound => 0,
+            else => return,
+        };
+        cb(self.user_ctx, size, self.max_bytes);
     }
 };
 
@@ -915,4 +920,42 @@ test "downloadToFile enforces wall-clock timeout and removes partial" {
     try testing.expect(time.nowMs() - started < 4_000);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
+}
+
+test "ProgressBridge.tick reports zero bytes before partial file exists" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const missing = try std.fs.path.join(arena_state.allocator(), &.{ root, "missing.partial" });
+
+    const State = struct {
+        calls: usize = 0,
+        received: u64 = 999,
+        total: u64 = 0,
+
+        fn onProgress(ctx: ?*const anyopaque, received: u64, total: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            self.calls += 1;
+            self.received = received;
+            self.total = total;
+        }
+    };
+
+    var state: State = .{};
+    const bridge: ProgressBridge = .{
+        .io = testing.io,
+        .dest = missing,
+        .max_bytes = 4096,
+        .user_ctx = @ptrCast(&state),
+        .cb = State.onProgress,
+    };
+    ProgressBridge.tick(@ptrCast(&bridge), 0, "");
+    try testing.expectEqual(@as(usize, 1), state.calls);
+    try testing.expectEqual(@as(u64, 0), state.received);
+    try testing.expectEqual(@as(u64, 4096), state.total);
 }
