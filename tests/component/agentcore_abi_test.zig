@@ -25375,6 +25375,67 @@ test "L2 transcript ABI: when a session stays in its legacy directory and a shar
     try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
 }
 
+test "L2 transcript ABI: opening via a symlink workspace finds and migrates a session saved under the unresolved symlink path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    const real_work = try std.fs.path.join(arena, &.{ fixture.settings.root, "real-work" });
+    const link_work = try std.fs.path.join(arena, &.{ fixture.settings.root, "link-work" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+    try core.util_fs.mkdirParents(real_work);
+    try std.Io.Dir.cwd().symLink(std.testing.io, real_work, link_work, .{ .is_directory = true });
+
+    const symlink_hash = core.transcript.hashCwd(link_work);
+    const sid_shared_text = "e595e595e595e595e5950b21";
+    const sid_legacy_text = "e595e595e595e595e5950b22";
+    const sid_shared = core.session_id.SessionId.fromSlice(sid_shared_text).?;
+    const sid_legacy = core.session_id.SessionId.fromSlice(sid_legacy_text).?;
+
+    const shared_unresolved_dir = try core.transcript.sessionDirForHash(arena, .{ .path = shared_sessions_dir }, symlink_hash[0..], sid_shared);
+    const shared_canonical_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, real_work, sid_shared);
+    const legacy_unresolved_dir = try core.transcript.sessionDirForHash(arena, .{ .path = legacy_state_dir }, symlink_hash[0..], sid_legacy);
+    const legacy_canonical_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, real_work, sid_legacy);
+    try abiWriteFile(a, shared_unresolved_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, shared_unresolved_dir, "transcript.jsonl", pr3b_abi_tr);
+    try abiWriteFile(a, legacy_unresolved_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_unresolved_dir, "transcript.jsonl", pr3b_abi_tr);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, link_work);
+    const listed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 2), listed.get("sessions").?.array.items.len);
+
+    const url = "http://127.0.0.1:9";
+    var session1: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session1);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, link_work, 1, sid_shared_text, "", &.{}, &session1));
+    try std.testing.expect(pr3bAbiPathExists(shared_canonical_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, shared_canonical_dir, "transcript.jsonl"));
+
+    var session2: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session2);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, link_work, 1, sid_legacy_text, "", &.{}, &session2));
+    try std.testing.expect(pr3bAbiPathExists(legacy_canonical_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_canonical_dir, "transcript.jsonl"));
+}
+
 test "PR-3b B3 L2 transcript ABI: delete_session removes the migrated copy and the legacy original, answers byte for byte as before, and the session stays gone" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
