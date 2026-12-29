@@ -718,9 +718,20 @@ pub fn unsetEnv(name: [*:0]const u8) void {
 ///
 /// 凭证等安全边界不能沿用 `unsetEnv` 的 best-effort 语义：若删除失败，调用方必须
 /// fail closed，而不是继续启动会继承父环境的工具子进程。
+fn win32DeleteWideEnv(wname: [*:0]const u16) bool {
+    SetLastError(0);
+    return SetEnvironmentVariableW(wname, null) != 0 or std.os.windows.GetLastError() == .ENVVAR_NOT_FOUND;
+}
+
 pub fn unsetEnvChecked(name: [*:0]const u8) bool {
+    const slice = std.mem.span(name);
+    if (slice.len == 0 or std.mem.indexOfScalar(u8, slice, '=') != null) return false;
     if (is_windows) {
-        return _putenv_s(name, "") == 0; // 空值 = 删除
+        var wname: [256:0]u16 = undefined;
+        const wname_ptr = encodeWideName(slice, &wname) orelse return false;
+        const wide_ok = win32DeleteWideEnv(wname_ptr);
+        const crt_ok = _putenv_s(name, "") == 0;
+        return wide_ok and crt_ok;
     } else {
         return unsetenv(name) == 0;
     }
@@ -1237,18 +1248,24 @@ pub const ENV_NAME_MAX = 255;
 pub const ENV_VALUE_MAX = 1023;
 
 pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "=\x00") != null) return error.InvalidName;
     if (name.len > ENV_NAME_MAX) return error.NameTooLong;
-    if (value) |v| if (v.len > ENV_VALUE_MAX) return error.ValueTooLong;
+    if (value) |v| {
+        if (std.mem.indexOfScalar(u8, v, 0) != null) return error.InvalidValue;
+        if (v.len > ENV_VALUE_MAX) return error.ValueTooLong;
+    }
+    var zname: [ENV_NAME_MAX:0]u8 = undefined;
+    @memcpy(zname[0..name.len], name);
+    zname[name.len] = 0;
     if (!is_windows) {
-        var zname: [ENV_NAME_MAX:0]u8 = undefined;
-        @memcpy(zname[0..name.len], name);
-        zname[name.len] = 0;
         if (value) |v| {
             var zvalue: [ENV_VALUE_MAX:0]u8 = undefined;
             @memcpy(zvalue[0..v.len], v);
             zvalue[v.len] = 0;
-            setEnv(zname[0..name.len :0].ptr, zvalue[0..v.len :0].ptr);
-        } else unsetEnv(zname[0..name.len :0].ptr);
+            if (setenv(zname[0..name.len :0].ptr, zvalue[0..v.len :0].ptr, 1) != 0) return error.SetEnvFailed;
+        } else {
+            if (!unsetEnvChecked(zname[0..name.len :0].ptr)) return error.SetEnvFailed;
+        }
         return;
     }
     var wname: [ENV_NAME_MAX:0]u16 = undefined;
@@ -1258,8 +1275,12 @@ pub fn setEnvUtf8(name: []const u8, value: ?[]const u8) !void {
         var wval: [ENV_VALUE_MAX:0]u16 = undefined;
         const wv = try std.unicode.utf8ToUtf16Le(&wval, v);
         wval[wv] = 0;
-        _ = SetEnvironmentVariableW(&wname, &wval);
-    } else _ = SetEnvironmentVariableW(&wname, null);
+        if (SetEnvironmentVariableW(&wname, &wval) == 0) return error.SetEnvFailed;
+    } else {
+        const wide_ok = win32DeleteWideEnv(&wname);
+        const crt_ok = _putenv_s(zname[0..name.len :0].ptr, "") == 0;
+        if (!wide_ok or !crt_ok) return error.SetEnvFailed;
+    }
 }
 
 test "W-P0-05 envOwnedZ: a set variable comes back as UTF-8, an empty or unset one as null" {
@@ -1632,4 +1653,50 @@ test "readWideEnvWith handles overlong UTF-16 and retries when value grows betwe
     const bounded = try readWideEnvWith(std.testing.failing_allocator, &small, 256, &bounded_mock, GrowingMock.fetch);
     try std.testing.expect(bounded == .too_long);
     try std.testing.expectEqual(@as(usize, 1), bounded_mock.calls);
+}
+
+test "setEnvUtf8 rejects invalid names and values and checks unset across PEB and CRT" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidName, setEnvUtf8("", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8("BAD=NAME", "x"));
+    try std.testing.expectError(error.InvalidName, setEnvUtf8("BAD\x00NAME", "x"));
+    try std.testing.expectError(error.InvalidValue, setEnvUtf8("METACODES_TEST_ENV_NUL", "a\x00b"));
+    try std.testing.expect(!unsetEnvChecked(""));
+    try std.testing.expect(!unsetEnvChecked("BAD=NAME"));
+
+    const name = "METACODES_TEST_ENV_UNSET_SYNC";
+    defer setEnvUtf8(name, null) catch {};
+    try setEnvUtf8(name, "中文-值");
+    try std.testing.expect(envIsSet(name));
+    try std.testing.expect(unsetEnvChecked(name));
+    try std.testing.expect(!envIsPresent(name));
+    try std.testing.expect((try envUtf8(a, name)) == null);
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+
+    setEnv(name, "crt-value");
+    try std.testing.expect(envIsPresent(name));
+    if (is_windows) try std.testing.expect(std.c.getenv(name) != null);
+    try setEnvUtf8(name, null);
+    try std.testing.expect(!envIsPresent(name));
+    try std.testing.expect((try envUtf8(a, name)) == null);
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+
+    setEnv(name, "crt-value-2");
+    if (is_windows) try std.testing.expect(std.c.getenv(name) != null);
+    try std.testing.expect(unsetEnvChecked(name));
+    try std.testing.expect(!envIsPresent(name));
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
+
+    try std.testing.expect(unsetEnvChecked(name));
+    try setEnvUtf8(name, null);
+
+    try setEnvUtf8(name, "");
+    try std.testing.expect(envIsPresent(name));
+    try std.testing.expect(!envIsSet(name));
+    const empty = (try envUtf8(a, name)) orelse return error.TestUnexpectedResult;
+    defer a.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try std.testing.expect(unsetEnvChecked(name));
+    try std.testing.expect(!envIsPresent(name));
+    if (is_windows) try std.testing.expect(std.c.getenv(name) == null);
 }
