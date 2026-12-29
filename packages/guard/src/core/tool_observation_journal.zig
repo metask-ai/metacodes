@@ -577,8 +577,26 @@ pub const Journal = struct {
             torn = try planTornTailCut(fd, session_id);
             break :blk torn.?.summary;
         };
+        if (summary.open_run == null) switch (lease.prior) {
+            .record => |state| if (state == .publication_pending) return error.RunPublicationPending,
+            // An older metacodes kept its marker past a Run's terminal record
+            // only when publication failed (or it died in the instant between),
+            // and it made that marker just before the Run started. An empty
+            // lease made after the last Run closed is a leftover of an owner
+            // that died before writing anything, and keeps nothing pending.
+            // Comparing with the start leaves the Run's whole length as margin
+            // for coarse file clocks; a tie is not taken as kept.
+            .legacy => |modified| if (summary.last_closed_run_started_wall_ns) |started| {
+                if (modified < started) return error.RunPublicationPending;
+            },
+            .created, .unreadable => {},
+        };
         if (!rotated_on_open and options.abandoned_run == .record_abandoned and summary.open_run == null and summary.bytes >= rotateThresholdBytes()) {
-            if (lease.prior == .record and lease.prior.record == .publication_pending) return error.RunPublicationPending;
+            if (torn) |cut| {
+                try applyTornTailCut(fd, cut.kept);
+                if (options.report) |report| report.discarded_tail = cut.tail;
+                torn = null;
+            }
             try rotateOversizedJournal(session_dir, @ptrCast(path.ptr), run_id, &fd);
             summary = ValidationSummary{
                 .records = 0,
@@ -592,19 +610,6 @@ pub const Journal = struct {
             if (options.report) |report| report.unfinished = open_run;
             if (options.abandoned_run == .fail_closed) return error.UnfinishedRun;
             abandon = lease.prior.evidence();
-        } else switch (lease.prior) {
-            .record => |state| if (state == .publication_pending) return error.RunPublicationPending,
-            // An older metacodes kept its marker past a Run's terminal record
-            // only when publication failed (or it died in the instant between),
-            // and it made that marker just before the Run started. An empty
-            // lease made after the last Run closed is a leftover of an owner
-            // that died before writing anything, and keeps nothing pending.
-            // Comparing with the start leaves the Run's whole length as margin
-            // for coarse file clocks; a tie is not taken as kept.
-            .legacy => |modified| if (summary.last_closed_run_started_wall_ns) |started| {
-                if (modified < started) return error.RunPublicationPending;
-            },
-            .created, .unreadable => {},
         }
 
         // Taking the Run: from here a crash leaves a lease naming this process,

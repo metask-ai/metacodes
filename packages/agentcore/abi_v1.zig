@@ -6614,17 +6614,13 @@ fn noteMkdirFailure(path: []const u8) void {
     var projects_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const projects_z = std.fmt.bufPrintZ(&projects_buf, "{s}/projects", .{std.mem.trimEnd(u8, path, "/\\")}) catch null;
     if (projects_z) |pz| {
-        const fd = pfs.open(pz.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
-        if (fd >= 0) {
-            defer _ = pfs.close(fd);
-            if (pfs.fileInfo(fd)) |info| {
-                if (!info.is_dir) {
-                    const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s}: path is occupied by a non-directory file (MkdirFailed)", .{pz}) catch return;
-                    last_mkdir_diag_len = msg.len;
-                    return;
-                }
-            } else |_| {}
-        }
+        if (pfs.statNoFollow(pz.ptr)) |st| {
+            if (st.kind != .directory) {
+                const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s}: path is occupied by a non-directory file (MkdirFailed)", .{pz}) catch return;
+                last_mkdir_diag_len = msg.len;
+                return;
+            }
+        } else |_| {}
     }
     const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s} (MkdirFailed)", .{path}) catch return;
     last_mkdir_diag_len = msg.len;
