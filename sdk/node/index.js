@@ -16,15 +16,18 @@ const SYNC_GATE_ON = 1;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
+  'ReadArtifact', 'ApplyPatch', 'NotebookEdit', 'Monitor', 'PushNotification', 'CodeMap', 'FindSymbol',
+  'KgRemember', 'KgRecall', 'KgContext', 'FormalAuditTask',
+  'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup',
   'WebSearch', 'WebFetch', 'AskUserQuestion',
   'ListMcpResourcesTool', 'ReadMcpResourceTool',
   'EnterWorktree', 'ExitWorktree',
   'ToolSearch', 'CallTool',
   'Agent', 'Task', 'TaskBatch',
-  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop',
+  'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet', 'TaskStop', 'TaskOutput',
 ];
 const DEFAULT_TOOLS = ['Read'];
-const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell'];
+const SHELL_TOOLS = ['Bash', 'BashOutput', 'KillShell', 'Monitor'];
 // The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
 const DEFAULT_MAX_TURNS = 400;
 const MAX_TURNS = 1000;
@@ -48,8 +51,12 @@ const LOG_LEVELS = { from_environment: 0, debug: 1, info: 2, warn: 3, error: 4 }
 const LOG_STDERR = { allowed: 0, suppressed: 1 };
 const PROMPT_OPS = { add: 1, replace: 2, remove: 3 };
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
+const RUN_JOURNAL_MODES = { ephemeral: 0, durable_workspace: 1 };
+const TIME_CONTEXTS = { system: 0, utc_offset: 1, off: 2 };
+const COMPACT_OUTCOMES = { 1: 'compacted', 2: 'no_change', 3: 'degraded', 4: 'aborted' };
 const OPENAI_PROTOCOL_RESPONSES = 1;
 const RESTORE_OPTIONS = [
+  'durableBudget', 'runJournalMode', 'limits',
   'provider', 'apiKey', 'baseUrl', 'workspace', 'workspaceHome',
   'diagnosticEvents', 'extendedEvents', 'backgroundHostTools', 'hasPendingInput', 'tools', 'permissionMode',
   'shell', 'openaiProtocol', 'allow', 'ask', 'deny', 'modelCapabilities', 'webSearch', 'onEvent', 'onUiRequest',
@@ -410,6 +417,56 @@ class AgentCoreError extends Error {
   }
 }
 
+function coreCall(operation, fn, handle, ...args) {
+  if (!handle) throw new AgentCoreError(operation, 6, 'INVALID_STATE', 'handle is closed');
+  function fail(error) {
+    const status = error.status ?? ({ BUSY: 3, INVALID_STATE: 6 })[error.code];
+    if (!status) throw error;
+    const failure = new AgentCoreError(operation, status, error.code, error.diagnostic ?? error.message);
+    if (error.refusal) failure.refusal = error.refusal;
+    throw failure;
+  }
+  try {
+    const result = fn(handle, ...args);
+    return result instanceof Promise ? result.catch(fail) : result;
+  } catch (error) {
+    fail(error);
+  }
+}
+
+function invalidArgument(name) {
+  return new AgentCoreError(name, 1, 'INVALID_ARGUMENT', 'invalid ' + name);
+}
+
+function enumCode(values, name, value) {
+  if (typeof value !== 'string' || !Object.hasOwn(values, value)) throw invalidArgument(name);
+  return values[value];
+}
+
+function uint64(name, value) {
+  if (typeof value !== 'bigint' || value < 0n || value >= 2n ** 64n) throw invalidArgument(name);
+  return value;
+}
+
+function transcriptResult(json) {
+  const exact = json.replace(/"(?:[^"\\]|\\.)*"|(-?\d+)/g, (token, integer) => integer ? '{"$integer":"' + integer + '"}' : token);
+  return JSON.parse(exact, (key, value) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+    if (Object.hasOwn(value, '$integer')) return key === 'format_version' ? Number(value.$integer) : BigInt(value.$integer);
+    return Object.fromEntries(Object.entries(value).map(([name, field]) => [
+      name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase()), field,
+    ]));
+  });
+}
+
+function transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }) {
+  return {
+    transcriptOutcome: TRANSCRIPT_OUTCOMES[transcriptOutcomeCode] || String(transcriptOutcomeCode),
+    transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, transcriptErrorCode)
+      ? TRANSCRIPT_ERRORS[transcriptErrorCode] : String(transcriptErrorCode),
+  };
+}
+
 class Runtime {
   /**
    * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, settings?: object, sessionsDir?: string}} [options]
@@ -499,6 +556,21 @@ class Runtime {
     return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
   }
 
+  async exportSession({ cwd, sessionId, destDir } = {}) {
+    const request = toJson({ cwd, session_id: sessionId, dest_dir: destDir }, 'exportSession request');
+    return transcriptResult(await coreCall('transcript.export_session', this._native.runtimeTranscriptExportSession, this._handle, request));
+  }
+
+  async importSession({ cwd, source, path, copyId, reportId } = {}) {
+    const request = toJson({ cwd, source, path, copy_id: copyId, report_id: reportId }, 'importSession request');
+    return transcriptResult(await coreCall('transcript.import_session', this._native.runtimeTranscriptImportSession, this._handle, request));
+  }
+
+  importProgress({ copyId } = {}) {
+    const request = toJson({ copy_id: copyId }, 'importProgress request');
+    return transcriptResult(coreCall('transcript.import_progress', this._native.runtimeTranscriptImportProgress, this._handle, request));
+  }
+
   resolveSessionId(request) {
     return JSON.parse(this._native.runtimeTranscriptResolveSessionId(this._handle, toJson(request, 'resolveSessionId request')));
   }
@@ -549,6 +621,9 @@ class Session {
       diagnosticEvents = false,
       extendedEvents = false,
       backgroundHostTools = true,
+      durableBudget,
+      runJournalMode = 'ephemeral',
+      limits,
       hasPendingInput,
       tools,
       permissionMode = 'default',
@@ -620,13 +695,15 @@ class Session {
     this._onEvent = onEvent;
     this._onUiRequest = onUiRequest;
     this._nextRunId = 1n;
-    this._nextInputId = 1;
+    this._nextInputId = 1n;
+    this._nextCompactId = 1n;
+    this._compactId = null;
     this._active = null;
     this._waiting = new Set();
     this._constraintCallbacks = new Map();
     this._nextConstraintId = 1;
     const output = { restoreReport: null };
-    this._handle = this._native.sessionCreate(
+    this._handle = coreCall(checkpoint ? 'session.restore' : 'session.create', this._native.sessionCreate,
       runtime._handle,
       {
         provider: PROVIDERS[provider],
@@ -647,6 +724,9 @@ class Session {
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
         checkpoint,
+        limits,
+        durableBudget,
+        runJournalMode: enumCode(RUN_JOURNAL_MODES, 'runJournalMode', runJournalMode),
         tools: selected,
         allow,
         ask,
@@ -663,6 +743,7 @@ class Session {
         const restored = this._native.sessionDescribe(this._handle);
         this.model = JSON.parse(restored).model;
         this._nextRunId = BigInt(/"last_run_id":\s*(\d+)/.exec(restored)[1]) + 1n;
+        this._nextCompactId = BigInt(/"last_compact_id":\s*(\d+)/.exec(restored)[1]) + 1n;
       }
       if (runtime.hostTools.length) this._sessionId = this.describe().session_id;
       if (backend) {
@@ -785,6 +866,7 @@ class Session {
     const active = this._active;
     this._active = null;
     if (!active) return;
+    if (outcome.status === 0 && active.runId >= this._nextRunId) this._nextRunId = active.runId + 1n;
     if (active.error) return active.reject(active.error);
     if (outcome.status !== 0) {
       return active.reject(new AgentCoreError('session.run_input', outcome.status, outcome.statusName, outcome.diagnostic));
@@ -800,10 +882,7 @@ class Session {
       inputAccepted: outcome.inputAccepted,
       inputAdopted: outcome.inputAdopted,
       modelError: active.state.modelError,
-      transcriptOutcome: TRANSCRIPT_OUTCOMES[outcome.transcriptOutcomeCode] || String(outcome.transcriptOutcomeCode),
-      transcriptError: Object.hasOwn(TRANSCRIPT_ERRORS, outcome.transcriptErrorCode)
-        ? TRANSCRIPT_ERRORS[outcome.transcriptErrorCode]
-        : String(outcome.transcriptErrorCode),
+      ...transcriptStatus(outcome),
       checkpointOutcome: CHECKPOINT_OUTCOMES[outcome.checkpointOutcomeCode] || String(outcome.checkpointOutcomeCode),
       compactionRecommended: outcome.compactionRecommended,
       durableUsageBytes: outcome.durableUsageBytes,
@@ -828,11 +907,20 @@ class Session {
     return this._runInput('', RUN_INPUT_CONTINUE_HISTORY, options).result;
   }
 
-  _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [] } = {}) {
+  _runInput(prompt, kindCode, {
+    runId, timeContext = 'system', utcOffsetMinutes = 0,
+    maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate, contextBlocks = [],
+  } = {}) {
     const refuse = (error) => ({ run: null, result: Promise.reject(error) });
     let input;
     let blocks;
+    let timeContextCode;
     try {
+      if (runId !== undefined) uint64('runId', runId);
+      timeContextCode = enumCode(TIME_CONTEXTS, 'timeContext', timeContext);
+      if (!Number.isInteger(utcOffsetMinutes) || utcOffsetMinutes < -2147483648 || utcOffsetMinutes > 2147483647) {
+        throw invalidArgument('utcOffsetMinutes');
+      }
       input = Array.isArray(prompt) ? inputParts(prompt) : String(prompt);
       blocks = copyContextBlocks(contextBlocks);
     } catch (error) {
@@ -845,7 +933,8 @@ class Session {
     }
     if (!this._handle) return refuse(new Error('session is closed'));
     if (this._active) return refuse(new Error('a Run is already active on this session'));
-    if (this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
+    if (this._compactId !== null) return refuse(new AgentCoreError('session.run_input', 3, 'BUSY'));
+    if (runId === undefined && this._nextRunId >= 2n ** 64n) return refuse(new RangeError('the session has used its last Run id'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
       return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
@@ -857,7 +946,8 @@ class Session {
     let run = null;
     const result = new Promise((resolve, reject) => {
       const record = {
-        runId: this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
+        runId: runId ?? this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
+        timeContextCode, utcOffsetMinutes, inputIds: new Set(),
         abortRequested: false, started: false, waiting: new Set(),
       };
       let json;
@@ -898,7 +988,8 @@ class Session {
     }
     record.started = true;
     try {
-      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0, blocks);
+      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0,
+        blocks, record.timeContextCode, record.utcOffsetMinutes);
     } catch (error) {
       if (token) this._constraintCallbacks.delete(token);
       this._active = null;
@@ -968,9 +1059,45 @@ class Session {
   }
 
   /** Hand the active Run more user text; returns its acceptance sequence. */
-  submit(text) {
+  submit(text, inputId) {
     if (!this._active) throw new Error('no active Run');
-    return this._native.sessionSubmit(this._handle, this._active.runId, this._nextInputId++, String(text));
+    if (inputId === undefined) {
+      while (this._active.inputIds.has(this._nextInputId)) this._nextInputId++;
+      inputId = this._nextInputId++;
+    }
+    const sequence = coreCall('session.submit_input', this._native.sessionSubmit,
+      this._handle, this._active.runId, uint64('inputId', inputId), String(text));
+    this._active.inputIds.add(inputId);
+    return sequence;
+  }
+
+  async compact(operationId = this._nextCompactId) {
+    if (this._active || this._compactId !== null) throw new AgentCoreError('session_control.compact', 3, 'BUSY');
+    this._compactId = uint64('operationId', operationId);
+    try {
+      const result = await coreCall('session_control.compact', this._native.sessionCompact, this._handle, operationId);
+      if (operationId >= this._nextCompactId) this._nextCompactId = operationId + 1n;
+      const { outcomeCode, transcriptOutcomeCode, transcriptErrorCode, ...fields } = result;
+      return {
+        ...fields,
+        outcome: COMPACT_OUTCOMES[outcomeCode] || String(outcomeCode),
+        ...transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }),
+      };
+    } finally {
+      this._compactId = null;
+    }
+  }
+
+  abortCompact(operationId = this._compactId ?? this._nextCompactId - 1n) {
+    coreCall('session_control.abort_compact', this._native.sessionAbortCompact, this._handle, uint64('operationId', operationId));
+  }
+
+  updatePermissionRules(rules) {
+    if (!rules || typeof rules !== 'object' || Array.isArray(rules)) throw invalidArgument('permission rules');
+    if ((this._active && !this._active.started) || this._compactId !== null) {
+      throw new AgentCoreError('session_control.update_permission_rules', 3, 'BUSY');
+    }
+    coreCall('session_control.update_permission_rules', this._native.sessionUpdatePermissionRules, this._handle, rules);
   }
 
   /**
@@ -1027,14 +1154,14 @@ class Session {
     return JSON.parse(this._native.sessionListTasks(this._handle));
   }
 
-  exportCheckpoint() {
-    if (this._active) throw busyError();
-    return this._native.sessionExportCheckpoint(this._handle);
+  exportCheckpoint(options = {}) {
+    if (this._active || this._compactId !== null) throw busyError();
+    return coreCall('session.export_checkpoint', this._native.sessionExportCheckpoint, this._handle, options);
   }
 
-  exportState() {
-    if (this._active) throw busyError();
-    return this._native.sessionExportState(this._handle);
+  exportState(options = {}) {
+    if (this._active || this._compactId !== null) throw busyError();
+    return coreCall('session.export_state', this._native.sessionExportState, this._handle, options);
   }
 
   setModel(model) {
