@@ -1084,7 +1084,8 @@ prints the kernel's `state` (one of the doctor states but
 `expected_sha256`, `provenance`, `auto_download` and `archive_pin`, one
 `key: value` line each; `--json` prints one object with those keys plus
 `legacy_env` and `config_error`. It exits 0 whatever the state. `lean install
-[--from <path>]` downloads the Lean archive this build pins, verifies it and
+[--from <path>]` downloads the Lean archive this build pins (writing progress
+lines to stderr while transferring), verifies it and
 installs it; `--from` installs from an unpacked directory or a local archive
 that matches the pin (`.tar.xz` on Linux and macOS, `.zip` on Windows,
 `.tar.gz` only when the build pins it). A build without an archive pin (a
