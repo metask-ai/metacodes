@@ -566,8 +566,10 @@ test "L2: a configured pool entry's account label outlives the read that produce
     // caller that freed the document too early would produce.
     var document = try store.load();
     defer document.deinit();
+    var process_env = core.provider_credential.ProcessEnv.init(a);
+    defer process_env.deinit();
     var buffer: [core.provider_config_doc.MAX_POOL_CREDENTIALS]core.provider_credential.PoolEntry = undefined;
-    const pool = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, core.provider_credential.EnvLookup.empty());
+    const pool = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, process_env.lookup(), core.provider_credential.EnvLookup.empty());
     try std.testing.expectEqual(@as(usize, 1), pool.len);
 
     // Everything the entry borrows must still read correctly while the document
@@ -605,16 +607,18 @@ test "L2: a pool credential's variable is read from the state root's .env when t
     defer layer.deinit();
 
     unsetEnvZ("METACODES_POOL_FILE_KEY");
+    var process_env = core.provider_credential.ProcessEnv.init(a);
+    defer process_env.deinit();
     var buffer: [core.provider_config_doc.MAX_POOL_CREDENTIALS]core.provider_credential.PoolEntry = undefined;
-    const from_file = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, layer.lookup());
+    const from_file = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, process_env.lookup(), layer.lookup());
     try std.testing.expectEqual(@as(usize, 1), from_file.len);
     try std.testing.expectEqualStrings("sk-pool-from-file", from_file[0].secret);
     // Without the layer the member has no secret and is left out.
-    try std.testing.expectEqual(@as(usize, 0), app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, core.provider_credential.EnvLookup.empty()).len);
+    try std.testing.expectEqual(@as(usize, 0), app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, process_env.lookup(), core.provider_credential.EnvLookup.empty()).len);
 
     setEnvZ("METACODES_POOL_FILE_KEY", "sk-pool-from-env");
     defer unsetEnvZ("METACODES_POOL_FILE_KEY");
-    const from_env = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, layer.lookup());
+    const from_env = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, process_env.lookup(), layer.lookup());
     try std.testing.expectEqualStrings("sk-pool-from-env", from_env[0].secret);
 }
 

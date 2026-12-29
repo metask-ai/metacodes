@@ -1,5 +1,6 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
+const platform_paths = @import("platform").paths;
 const util_json = @import("util/json.zig");
 const util_time = @import("util/time.zig");
 const pricing = @import("util/pricing.zig");
@@ -318,7 +319,7 @@ pub fn fromEnvironment(comptime Config: type, allocator: std.mem.Allocator) !?Co
         // A path-based evaluation channel can be replaced by the agent it
         // is measuring. Refuse the legacy env instead of producing evidence
         // that looks execution-grounded but is forgeable from a tool call.
-        if (std.c.getenv("METACODES_EVAL_METADATA") != null)
+        if (platform_paths.envIsPresent("METACODES_EVAL_METADATA"))
             return error.InsecureEvaluationMetadataChannel;
         return null;
     };

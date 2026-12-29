@@ -67,9 +67,8 @@ pub const LOGIN_CALLBACK_TIMEOUT_ENV = "METACODES_LOGIN_CALLBACK_TIMEOUT_MS";
 pub const DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS: u64 = 10 * std.time.ms_per_min;
 
 pub fn sshSession() bool {
-    for ([_][*:0]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
-        const value = std.c.getenv(name) orelse continue;
-        if (std.mem.span(value).len > 0) return true;
+    for ([_][]const u8{ "SSH_CONNECTION", "SSH_TTY" }) |name| {
+        if (platform_paths.envIsSet(name)) return true;
     }
     return false;
 }
@@ -156,8 +155,12 @@ pub const PasteBox = struct {
 };
 
 pub fn loginCallbackTimeoutMs() ?u64 {
-    const raw = std.c.getenv(LOGIN_CALLBACK_TIMEOUT_ENV) orelse return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS;
-    const value = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS;
+    var buf: [64]u8 = undefined;
+    const raw = switch (platform_paths.envRaw(LOGIN_CALLBACK_TIMEOUT_ENV, &buf)) {
+        .value => |v| v,
+        .unset, .empty, .too_long => return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS,
+    };
+    const value = std.fmt.parseInt(u64, raw, 10) catch return DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS;
     return if (value == 0) null else value;
 }
 
@@ -296,7 +299,12 @@ pub fn resolveCredentialWithEnvFallback(
     precedence: AuthPrecedence,
     env_fallback_api_key: ?[]const u8,
 ) !ResolvedCredential {
-    const env_api_key = if (std.c.getenv(METASK_API_KEY_ENV)) |v| std.mem.span(v) else env_fallback_api_key;
+    const env_api_key_owned = try platform_paths.envUtf8(allocator, METASK_API_KEY_ENV);
+    defer if (env_api_key_owned) |v| {
+        std.crypto.secureZero(u8, v[0..v.len]);
+        allocator.free(v);
+    };
+    const env_api_key: ?[]const u8 = if (env_api_key_owned) |v| v else env_fallback_api_key;
     const path = authFilePath(allocator, state_root) catch |err| switch (err) {
         error.NoHome => null,
         else => return err,
@@ -360,7 +368,7 @@ pub fn resolveRuntimeCredentialWithEnvFallback(
     // instead of trying to scrub the second channel in place. A key in the
     // layer below the environment is a second channel too: a teammate this
     // process starts reads the same file.
-    if (fd_api_key != null and (std.c.getenv(METASK_API_KEY_ENV) != null or env_fallback_api_key != null)) {
+    if (fd_api_key != null and (platform_paths.envIsPresent(METASK_API_KEY_ENV) or env_fallback_api_key != null)) {
         return error.AmbiguousRuntimeCredentials;
     }
 
@@ -400,8 +408,12 @@ const RuntimeFdApiKey = struct {
 };
 
 fn takeRuntimeFdApiKey(allocator: std.mem.Allocator) !?RuntimeFdApiKey {
-    const raw = std.c.getenv(RUNTIME_API_KEY_FD_ENV) orelse return null;
-    const raw_fd = std.mem.span(raw);
+    var raw_buf: [64]u8 = undefined;
+    const raw_fd = switch (platform_paths.envRaw(RUNTIME_API_KEY_FD_ENV, &raw_buf)) {
+        .unset => return null,
+        .empty, .too_long => return error.InvalidCredentialFd,
+        .value => |v| v,
+    };
     const fd = std.fmt.parseInt(pfs.Fd, raw_fd, 10) catch return error.InvalidCredentialFd;
     if (fd < 3) return error.InvalidCredentialFd;
     errdefer _ = pfs.close(fd);
@@ -638,9 +650,15 @@ fn buildAuthorizeUrlFromEnv(
     code_challenge: []const u8,
     state: []const u8,
 ) ![]u8 {
-    const authorize_url = if (std.c.getenv(OAUTH_AUTHORIZE_URL_ENV)) |v| std.mem.span(v) else METASK_OAUTH_AUTHORIZE_URL;
-    const client_id = if (std.c.getenv(OAUTH_CLIENT_ID_ENV)) |v| std.mem.span(v) else OAUTH_CLIENT_ID;
-    const scope = if (std.c.getenv(OAUTH_SCOPE_ENV)) |v| std.mem.span(v) else METASK_OAUTH_SCOPE;
+    const authorize_url_owned = try platform_paths.envUtf8(allocator, OAUTH_AUTHORIZE_URL_ENV);
+    defer if (authorize_url_owned) |v| allocator.free(v);
+    const client_id_owned = try platform_paths.envUtf8(allocator, OAUTH_CLIENT_ID_ENV);
+    defer if (client_id_owned) |v| allocator.free(v);
+    const scope_owned = try platform_paths.envUtf8(allocator, OAUTH_SCOPE_ENV);
+    defer if (scope_owned) |v| allocator.free(v);
+    const authorize_url: []const u8 = if (authorize_url_owned) |v| v else METASK_OAUTH_AUTHORIZE_URL;
+    const client_id: []const u8 = if (client_id_owned) |v| v else OAUTH_CLIENT_ID;
+    const scope: []const u8 = if (scope_owned) |v| v else METASK_OAUTH_SCOPE;
     return buildAuthorizeUrl(allocator, authorize_url, client_id, scope, redirect_uri, code_challenge, state);
 }
 
@@ -1009,7 +1027,9 @@ fn exchangeAuthorizationCode(
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     try appendFormField(&aw.writer, "grant_type", "authorization_code", true);
-    try appendFormField(&aw.writer, "client_id", if (std.c.getenv(OAUTH_CLIENT_ID_ENV)) |v| std.mem.span(v) else OAUTH_CLIENT_ID, false);
+    const client_id_owned = try platform_paths.envUtf8(allocator, OAUTH_CLIENT_ID_ENV);
+    defer if (client_id_owned) |v| allocator.free(v);
+    try appendFormField(&aw.writer, "client_id", if (client_id_owned) |v| v else OAUTH_CLIENT_ID, false);
     try appendFormField(&aw.writer, "code", code, false);
     try appendFormField(&aw.writer, "redirect_uri", redirect_uri, false);
     try appendFormField(&aw.writer, "code_verifier", code_verifier, false);
@@ -1179,7 +1199,11 @@ fn checkFilePrivate(path: []const u8) !void {
 /// `METACODE_OAUTH_TOKEN_URL` (a local server, a test's mock), else Metask's
 /// own.
 fn oauthTokenUrl(allocator: std.mem.Allocator) ![]u8 {
-    return allocator.dupe(u8, if (std.c.getenv(OAUTH_TOKEN_URL_ENV)) |p| std.mem.span(p) else METASK_OAUTH_TOKEN_URL);
+    if (try platform_paths.envUtf8(allocator, OAUTH_TOKEN_URL_ENV)) |p| {
+        defer allocator.free(p);
+        return allocator.dupe(u8, p);
+    }
+    return allocator.dupe(u8, METASK_OAUTH_TOKEN_URL);
 }
 
 pub fn appendFormField(writer: *std.Io.Writer, name: []const u8, value: []const u8, first: bool) !void {
@@ -1546,4 +1570,54 @@ test "the loopback wait is not pinned by a client that connects and stalls" {
     const t = try std.Thread.spawn(.{}, Worker.run, .{ server.port, &signal });
     defer t.join();
     try std.testing.expectError(error.Aborted, server.waitForAuthorizationCode(std.testing.allocator, "s", &signal));
+}
+
+test "buildAuthorizeUrlFromEnv sees runtime wide-char non-ASCII client id and scope" {
+    const a = std.testing.allocator;
+    const client_id = "客户端-甲";
+    const scope = "读取 空间";
+
+    const saved_url = try platform_paths.envUtf8(a, OAUTH_AUTHORIZE_URL_ENV);
+    defer {
+        defer if (saved_url) |v| a.free(v);
+        platform_paths.setEnvUtf8(OAUTH_AUTHORIZE_URL_ENV, saved_url) catch {};
+        if (saved_url == null) platform_paths.unsetEnv(OAUTH_AUTHORIZE_URL_ENV);
+    }
+    const saved_client = try platform_paths.envUtf8(a, OAUTH_CLIENT_ID_ENV);
+    defer {
+        defer if (saved_client) |v| a.free(v);
+        platform_paths.setEnvUtf8(OAUTH_CLIENT_ID_ENV, saved_client) catch {};
+        if (saved_client == null) platform_paths.unsetEnv(OAUTH_CLIENT_ID_ENV);
+    }
+    const saved_scope = try platform_paths.envUtf8(a, OAUTH_SCOPE_ENV);
+    defer {
+        defer if (saved_scope) |v| a.free(v);
+        platform_paths.setEnvUtf8(OAUTH_SCOPE_ENV, saved_scope) catch {};
+        if (saved_scope == null) platform_paths.unsetEnv(OAUTH_SCOPE_ENV);
+    }
+
+    platform_paths.unsetEnv(OAUTH_AUTHORIZE_URL_ENV);
+    platform_paths.unsetEnv(OAUTH_CLIENT_ID_ENV);
+    platform_paths.unsetEnv(OAUTH_SCOPE_ENV);
+    try platform_paths.setEnvUtf8(OAUTH_AUTHORIZE_URL_ENV, null);
+    try platform_paths.setEnvUtf8(OAUTH_CLIENT_ID_ENV, client_id);
+    try platform_paths.setEnvUtf8(OAUTH_SCOPE_ENV, scope);
+
+    const url = try buildAuthorizeUrlFromEnv(a, "http://127.0.0.1:1455/cb", "challenge-1", "state-1");
+    defer a.free(url);
+
+    var expected_client: std.Io.Writer.Allocating = .init(a);
+    defer expected_client.deinit();
+    try appendFormField(&expected_client.writer, "client_id", client_id, false);
+    const client_slice = try expected_client.toOwnedSlice();
+    defer a.free(client_slice);
+
+    var expected_scope: std.Io.Writer.Allocating = .init(a);
+    defer expected_scope.deinit();
+    try appendFormField(&expected_scope.writer, "scope", scope, false);
+    const scope_slice = try expected_scope.toOwnedSlice();
+    defer a.free(scope_slice);
+
+    try std.testing.expect(std.mem.indexOf(u8, url, client_slice) != null);
+    try std.testing.expect(std.mem.indexOf(u8, url, scope_slice) != null);
 }

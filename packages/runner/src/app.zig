@@ -2036,8 +2036,10 @@ pub const App = struct {
             break :blk pfs.exists(path.ptr);
         };
         const host: ?*provider_host_mod.Host = app.providerHost() catch null;
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
         const keys: []const []const u8 = if (host) |found|
-            try route_state_mod.environmentKeys(arena, found.registry.profiles.items, provider_credential_mod.EnvLookup.process())
+            try route_state_mod.environmentKeys(arena, found.registry.profiles.items, process_env.lookup())
         else
             &.{};
         const missing: ?route_state_mod.MissingProvider = switch (reason) {
@@ -2108,9 +2110,8 @@ pub const App = struct {
             // where the key came from.
             .env => blk: {
                 const profile = host.registry.findById(binding.provider_id) orelse break :blk .unknown;
-                const env = provider_credential_mod.EnvLookup.process();
                 for (profile.env_aliases) |alias| {
-                    if (env.get(alias.name) != null) break :blk .environment;
+                    if (platform_paths.envIsSet(alias.name)) break :blk .environment;
                 }
                 break :blk .local_config;
             },
@@ -2604,7 +2605,7 @@ pub const App = struct {
         }
         return .{
             .session = session,
-            .key_in_shell = provider_credential_mod.EnvLookup.process().get("METASK_API_KEY") != null,
+            .key_in_shell = platform_paths.envIsSet("METASK_API_KEY"),
             .key_in_local_config = app.localConfigHasMetaskKey(),
         };
     }
@@ -2720,9 +2721,8 @@ pub const App = struct {
             };
         }
         const profile = host.registry.findById(provider_id) orelse return result;
-        const env = provider_credential_mod.EnvLookup.process();
         for (profile.env_aliases) |alias| {
-            if (env.get(alias.name) != null) {
+            if (platform_paths.envIsSet(alias.name)) {
                 result.shell_variable = alias.name;
             } else if (app.credentialEnvFallback().get(alias.name) != null) {
                 result.local_variable = alias.name;
@@ -3809,13 +3809,15 @@ pub const App = struct {
         const profile = host.registry.findById(provider_id) orelse return null;
         var stored = app.loadStoredKey(provider_id, .quiet);
         defer stored.deinit();
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
         var reference: [provider_ids_mod.MAX_SLUG_LEN]u8 = undefined;
         const resolved = provider_credential_mod.resolve(.{
             .provider_id = profile.id,
             .accepted_kinds = profile.accepted_credential_kinds,
             .env_aliases = profile.env_aliases,
             .stored_api_key = stored.entry(),
-            .env = provider_credential_mod.EnvLookup.process(),
+            .env = process_env.lookup(),
             .env_fallback = app.credentialEnvFallback(),
         }, &reference) catch return null;
         return app.allocator.dupe(u8, resolved.secret) catch null;
@@ -3894,7 +3896,7 @@ pub const App = struct {
         return app.config.credential_env_fallback orelse provider_credential_mod.EnvLookup.empty();
     }
 
-    pub const credentialPoolFrom = selection_credentials.poolFrom;
+    pub const credentialPoolFrom = selection_credentials.poolFromWithEnv;
 
     /// The profile a selection resolves to, if it is still in the catalog.
     fn resolvedProfileFor(
@@ -4103,6 +4105,8 @@ pub const App = struct {
         var pool: CredentialPool = .{};
         app.loadCredentialPool(&pool, null);
         defer pool.deinit();
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
         for (offers, 0..) |summary, first| {
             const provider_id = summary.provider_id;
             // Each provider once, from its first offer.
@@ -4118,7 +4122,7 @@ pub const App = struct {
                 (if (app.oauthLoginStored(built)) .{ .kind = oauthKindOf(built), .secret = "stored login" } else null)
             else
                 null;
-            const sources = app.credentialSources(provider_id, &pool, &stored, oauth, now);
+            const sources = app.credentialSources(provider_id, &pool, &stored, oauth, process_env.lookup(), now);
             const key_region = storedKeyRegion(profile, &stored);
             var any_ready = false;
             var origin: model_listing_mod.ProviderNote.Origin = .unknown;
@@ -4211,6 +4215,7 @@ pub const App = struct {
         pool: *const CredentialPool,
         stored: *const StoredKey,
         oauth: ?provider_credential_mod.StoredEntry,
+        process_env: provider_credential_mod.EnvLookup,
         now: i64,
     ) provider_binding_mod.CredentialSources {
         return selection_credentials.sources(pool, stored, oauth, .{
@@ -4223,6 +4228,7 @@ pub const App = struct {
             // `--api-key`, and only for the provider the session started
             // on (`cliApiKey`).
             .cli_api_key = (if (provider_id) |id| app.metaskKeyFor(id) else null) orelse cliApiKey(app.config),
+            .env = process_env,
             .env_fallback = app.credentialEnvFallback(),
             .now_seconds = now,
         });
@@ -4489,6 +4495,8 @@ pub const App = struct {
         defer pool.deinit();
         var stored_key = app.loadStoredKey(committed_provider, .warn);
         defer stored_key.deinit();
+        var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+        defer process_env.deinit();
 
         const binding = try provider_binding_mod.bind(
             &host.registry,
@@ -4497,7 +4505,7 @@ pub const App = struct {
             app.credentialSources(committed_provider, &pool, &stored_key, if (oauth_token) |value| .{
                 .kind = oauth_kind,
                 .secret = value,
-            } else null, now),
+            } else null, process_env.lookup(), now),
             &reference_buffer,
         );
 
@@ -5699,8 +5707,10 @@ pub const App = struct {
             // A built-in provider (OpenRouter) is not a configured catalog's
             // to replace; the host says so once (`Host.shadowedNotice`).
             if (host.isBuiltinId(provider_id)) continue;
+            var process_env = provider_credential_mod.ProcessEnv.init(app.allocator);
+            defer process_env.deinit();
             const bearer = if (stringField(entry.object.get("credential_env"))) |name|
-                provider_credential_mod.EnvLookup.process().get(name) orelse app.credentialEnvFallback().get(name)
+                process_env.lookup().get(name) orelse app.credentialEnvFallback().get(name)
             else
                 null;
 

@@ -415,8 +415,7 @@ test "a key check passes only on the provider's own answer" {
 /// Only https or plain http to a loopback address is accepted: the check
 /// carries the key.
 pub fn keyCheckOverride() ?[]const u8 {
-    const raw = std.c.getenv("METACODES_KEY_CHECK_URL") orelse return null;
-    const url = std.mem.span(raw);
+    const url = auth.overrideFromEnv("METACODES_KEY_CHECK_URL") orelse return null;
     return if (keyCheckUrlAccepted(url)) url else null;
 }
 

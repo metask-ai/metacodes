@@ -2158,6 +2158,10 @@ const S_IFCHR: u32 = 0o020000;
 const S_IFBLK: u32 = 0o060000;
 const S_IFIFO: u32 = 0o010000;
 
+pub fn isDirMode(mode: u32) bool {
+    return (mode & S_IFMT) == S_IFDIR;
+}
+
 pub const SpecialFile = enum {
     character_device,
     block_device,
