@@ -8323,3 +8323,44 @@ fn stringField(value: ?std.json.Value) ?[]const u8 {
         else => null,
     };
 }
+
+test "refreshConfiguredCatalogs ignores config.json nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = try json_depth.nested(a, "{\"provider_catalogs\":{\"example\":{\"models_url\":\"http://127.0.0.1:1/models\"}},\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = deep });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const prev = try platform_paths.envOwnedZ(a, provider_config_store.CONFIG_PATH_ENV);
+    defer {
+        platform_paths.setEnvUtf8(provider_config_store.CONFIG_PATH_ENV, if (prev) |p| @as([]const u8, p) else null) catch {};
+        if (prev) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8(provider_config_store.CONFIG_PATH_ENV, null);
+
+    var app: App = undefined;
+    app.allocator = a;
+    app.config = .{ .state_root = root };
+    var result: provider_commands.Refresh = .{};
+    try app.refreshConfiguredCatalogs(&result);
+    try std.testing.expectEqual(@as(usize, 0), result.count);
+    try std.testing.expect(result.last_error == null);
+}
+
+test "loadPermissionRules refuses config.json nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = try json_depth.nested(a, "{\"permission_rules\":[{\"match\":{\"tool\":\"Bash\"},\"decision\":\"deny\"}],\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = deep });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var app: App = undefined;
+    app.allocator = a;
+    app.config = .{ .state_root = root };
+    try std.testing.expectError(error.JsonNestingTooDeep, app.loadPermissionRules());
+}

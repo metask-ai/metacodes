@@ -47,6 +47,7 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 const api_stream = @import("stream.zig");
 const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
@@ -1383,7 +1384,7 @@ fn serializeGeminiContent(allocator: std.mem.Allocator, out: *std.ArrayList(u8),
             try util_json.serializeString(tu.name, out, allocator);
             try out.appendSlice(allocator, ",\"args\":");
             // tu.input 是 JSON 字符串(args 对象);直接内联(已是合法 JSON 对象)。
-            try out.appendSlice(allocator, if (tu.input.len > 0) tu.input else "{}");
+            try out.appendSlice(allocator, if (tu.input.len > 0 and !json_depth.exceeds(tu.input, json_depth.max_depth)) tu.input else "{}");
             try out.append(allocator, '}');
             const known = if (signatures) |store| store.get(tu.id) else null;
             const signature: ?[]const u8 = known orelse
@@ -2296,4 +2297,19 @@ test "serializeGeminiRequest synthesizes items for external array schemas and pr
     const complete_body = try serializeGeminiRequest(std.testing.allocator, &msgs, null, &complete_tools, null, "gemini-2.5-pro", null, null);
     defer std.testing.allocator.free(complete_body);
     try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
+}
+
+test "serializeGeminiRequest replaces over-deep tool_use arguments with an empty object on replay" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_deep", .name = "Bash", .input = deep } }} },
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } }} },
+    };
+    const body = try serializeGeminiRequest(a, &msgs, null, null, null, "gemini-2.5-pro", null, null);
+    defer a.free(body);
+    try std.testing.expect(!json_depth.exceeds(body, json_depth.max_depth));
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"functionCall\":{\"name\":\"Bash\",\"args\":{}}") != null);
 }

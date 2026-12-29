@@ -48,6 +48,7 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const json_mod = @import("../json.zig");
 const util_json = @import("metacodes-base").util.json;
+const json_depth = @import("metacodes-base").util.json_depth;
 const api_stream = @import("stream.zig");
 const provider_mod = @import("provider.zig");
 const client_mod = @import("../client.zig");
@@ -2137,7 +2138,7 @@ fn serializeOpenAIMessage(
                 try out.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
                 try util_json.serializeString(tu.name, out, allocator);
                 try out.appendSlice(allocator, ",\"arguments\":");
-                try util_json.serializeString(tu.input, out, allocator);
+                try util_json.serializeString(if (json_depth.exceeds(tu.input, json_depth.max_depth)) "{}" else tu.input, out, allocator);
                 try out.appendSlice(allocator, "}}");
             },
             else => {},
@@ -2465,7 +2466,7 @@ fn serializeResponsesInputItems(
             try util_json.serializeString(tu.name, out, allocator);
             // arguments 是装在 string 里的 JSON 文档(serializeString 加回一层转义)。
             try out.appendSlice(allocator, ",\"arguments\":");
-            try util_json.serializeString(tu.input, out, allocator);
+            try util_json.serializeString(if (json_depth.exceeds(tu.input, json_depth.max_depth)) "{}" else tu.input, out, allocator);
             try out.append(allocator, '}');
         },
         .tool_result => |tr| {
@@ -4445,4 +4446,24 @@ test "serializeOpenAIRequest synthesizes items for external array schemas and pr
     const complete_body = try serializeOpenAIRequest(std.testing.allocator, "gemini-2.5-pro", &msgs, null, &complete_tools, null, null);
     defer std.testing.allocator.free(complete_body);
     try std.testing.expect(std.mem.indexOf(u8, complete_body, "\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}") != null);
+}
+
+test "serializeOpenAIRequest and Responses replace over-deep tool_use arguments with an empty object on replay" {
+    const a = std.testing.allocator;
+    const deep = try json_depth.nested(a, "{\"x\":", 300, "}");
+    defer a.free(deep);
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+        .{ .role = .assistant, .content = &[_]types.ApiContent{.{ .tool_use = .{ .id = "tu_deep", .name = "Bash", .input = deep } }} },
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .tool_result = .{ .tool_use_id = "tu_deep", .content = "ArgumentsTooDeep", .is_error = true } }} },
+    };
+    const chat_body = try serializeOpenAIRequest(a, "gpt-5", &msgs, null, null, null, null);
+    defer a.free(chat_body);
+    try std.testing.expect(std.mem.indexOf(u8, chat_body, "\"arguments\":\"{}\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chat_body, "[[[[[") == null);
+
+    const resp_body = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{}, dialect_mod.defaultDialect());
+    defer a.free(resp_body);
+    try std.testing.expect(std.mem.indexOf(u8, resp_body, "\"arguments\":\"{}\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_body, "[[[[[") == null);
 }

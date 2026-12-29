@@ -652,3 +652,11 @@ fn printProviderCredentialHelp(
         },
     }
 }
+
+test "countTools ignores a tools document nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"tools\":[{\"name\":\"t\"}],\"x\":", 300, "}");
+    try std.testing.expectEqual(@as(usize, 0), countTools(arena, deep));
+}
