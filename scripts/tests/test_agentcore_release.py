@@ -2013,6 +2013,70 @@ class RehearseTest(Tree):
             ran_bad = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "bogus"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(ran_bad.returncode, 2)
 
+            log.unlink()
+            ran_agentcore_test = subprocess.run(["bash", str(script), "aarch64-macos", "agentcore-test"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_agentcore_test.returncode, 0, ran_agentcore_test.stderr)
+            agentcore_test_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(agentcore_test_lines), 1)
+            self.assertIn("zig build agentcore:test -Dtarget=aarch64-macos -Doptimize=ReleaseSafe", agentcore_test_lines[0])
+
+            log.unlink()
+            ran_pkg_reh = subprocess.run(["bash", str(script), "aarch64-macos", "packages-rehearsal"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_pkg_reh.returncode, 9, ran_pkg_reh.stderr)
+            pkg_reh_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pkg_reh_lines), 1)
+            self.assertIn("zig build agentcore:bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe", pkg_reh_lines[0])
+
+            fake_repo = root / "repo"
+            fake_scripts = fake_repo / "scripts"
+            fake_scripts.mkdir(parents=True)
+            fake_script = fake_scripts / "ci_sdk_bindings.sh"
+            shutil.copyfile(script, fake_script)
+            fake_script.chmod(0o755)
+            log_path = root / "pkg_reh.log"
+            fake_wheel = fake_scripts / "ci_python_wheel.sh"
+            fake_wheel.write_text(f"#!/bin/sh\nprintf 'wheel %s\\n' \"$*\" >> '{log_path}'\nexit 0\n", encoding="utf-8")
+            fake_wheel.chmod(0o755)
+            fake_py.write_text(
+                f"#!/bin/sh\nprintf 'python3 %s\\n' \"$*\" >> '{log_path}'\n"
+                "case \"$*\" in *manifest.json*) echo lib/libmetask_agentcore.dylib ;; esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o755)
+            fake_zig.write_text(
+                f"#!/bin/sh\nprintf 'zig %s\\n' \"$*\" >> '{log_path}'\n"
+                "if [ \"$2\" = agentcore:bundle ]; then\n"
+                "  prev=''\n"
+                "  for a in \"$@\"; do\n"
+                "    if [ \"$prev\" = --prefix ]; then mkdir -p \"$a/agentcore/aarch64-macos/lib\"; fi\n"
+                "    prev=$a\n"
+                "  done\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_zig.chmod(0o755)
+            fake_node = bin_dir / "node"
+            fake_node.write_text(f"#!/bin/sh\nprintf 'node %s\\n' \"$*\" >> '{log_path}'\nexit 0\n", encoding="utf-8")
+            fake_node.chmod(0o755)
+            env_reh = {**env, "GITHUB_ACTIONS": "false"}
+            ran_full_pkg_reh = subprocess.run(["bash", str(fake_script), "aarch64-macos", "packages-rehearsal"], env=env_reh, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_full_pkg_reh.returncode, 0, ran_full_pkg_reh.stderr)
+            full_lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any("agentcore:test" in line or "agentcore:abi-contract" in line for line in full_lines), full_lines)
+            self.assertTrue(any("zig build agentcore:bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe" in line for line in full_lines), full_lines)
+            self.assertTrue(any("python3 -m unittest discover -s sdk/python/tests -v" in line for line in full_lines), full_lines)
+            self.assertTrue(any("python3 sdk/python/build_wheel.py --bundle " in line for line in full_lines), full_lines)
+            self.assertTrue(any(line.startswith("wheel ") for line in full_lines), full_lines)
+            self.assertTrue(any("node --test sdk/node/test/metacodes.test.js" in line for line in full_lines), full_lines)
+            self.assertTrue(any("python3 scripts/agentcore_release.py rehearse --target aarch64-macos --work " in line for line in full_lines), full_lines)
+
+            ran_win_test = subprocess.run(["bash", str(script), "x86_64-windows-msvc", "agentcore-test"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_win_test.returncode, 2)
+            ran_win_pkg_reh = subprocess.run(["bash", str(script), "x86_64-windows-msvc", "packages-rehearsal"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_win_pkg_reh.returncode, 2)
+
     def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
         self.release_built()
         rc.apply_version(self.root, "0.10.1-dev")

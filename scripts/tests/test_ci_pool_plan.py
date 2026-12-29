@@ -661,7 +661,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(sorted(hosted["needs"]), ["gates-macos-watch", "runner-plan", "scope"])
         self.assertEqual(hosted["if"], "${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' "
                                        "|| needs.gates-macos-watch.outputs.fallback == 'true') }}")
-        self.assertEqual(hosted["steps"], self.jobs["sdk-bindings"]["steps"])
+        self.assertEqual(hosted["timeout-minutes"], 60)
+        rows = hosted["strategy"]["matrix"]["include"]
+        self.assertEqual([row["leg"] for row in rows], ["agentcore-test", "packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["save_cache"]], ["packages-rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["need_lean"]], ["packages-rehearsal"])
+        self.assertTrue(all(row["os"] == "macOS" and row["target"] == "aarch64-macos" for row in rows))
+        run_step = next(s for s in hosted["steps"] if s.get("name") == "SDK bindings (${{ matrix.leg }})")
+        self.assertEqual(run_step["run"], "scripts/ci_sdk_bindings.sh ${{ matrix.target }} ${{ matrix.leg }}")
         self.assertNotIn("macOS", {row["os"] for row in self.jobs["sdk-bindings"]["strategy"]["matrix"]["include"]})
         result = self.jobs["sdk-bindings-macos-result"]
         self.assertEqual(result["name"], "SDK bindings (macOS)")
