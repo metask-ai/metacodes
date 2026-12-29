@@ -164,6 +164,13 @@ fn buildImageUserMessage(
     return .{ .role = .user, .blocks = try blocks.toOwnedSlice(allocator) };
 }
 
+fn describeIoFailure(err: anyerror) []const u8 {
+    if (err == error.NoSpace) return "not enough disk space; free some space and try again";
+    if (err == error.NoParentDir) return "the session directory does not exist";
+    if (err == error.MigrationLockBusy) return @import("metacodes-internal").core.session_migrate.moving_elsewhere;
+    return @errorName(err);
+}
+
 fn saveTurn(app: *app_mod.App) void {
     const unsaved = @import("metacodes-internal").core.transcript.unsavedTurn(app.saveTranscript()) orelse return;
     std.debug.print("warning: {s}\n", .{unsaved});
@@ -196,8 +203,7 @@ pub fn run(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), describeIoFailure(err) });
         return 1;
     }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
@@ -432,7 +438,7 @@ pub fn run(
         // --stream-json:run 报错提前返回没走到 diag_run_end 收口,悬挂的半个字符也要落地(U+FFFD)。
         if (app.config.stream_json) sjb.flush();
         if (run_control) |control| try control.finishRun(@errorName(err));
-        std.debug.print("error: {s}\n", .{@errorName(err)});
+        std.debug.print("error: {s}\n", .{describeIoFailure(err)});
         return 1;
     };
     // --stream-json:正常路径 diag_run_end 已触发同一收口;这里幂等兜底,保证 result 行
@@ -794,8 +800,7 @@ pub fn resumeSuspended(
         return 1;
     }
     if (app.transcript_meta_error) |err| {
-        const reason = if (err == error.MigrationLockBusy) @import("metacodes-internal").core.session_migrate.moving_elsewhere else @errorName(err);
-        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), reason });
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), describeIoFailure(err) });
         return 1;
     }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);
@@ -2147,4 +2152,10 @@ test "headless ensureRunControlLeanFor says which other rules location it could 
     try std.testing.expect(std.mem.indexOf(u8, notice, "not enforced") == null);
     try std.testing.expect(std.mem.indexOf(u8, notice, repo_hash[0..]) != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, sub_hash[0..]) != null);
+}
+
+test "headless I/O failure formatter explains full disk and missing directory" {
+    try std.testing.expect(std.mem.indexOf(u8, describeIoFailure(error.NoSpace), "disk space") != null);
+    try std.testing.expect(std.mem.indexOf(u8, describeIoFailure(error.NoParentDir), "directory does not exist") != null);
+    try std.testing.expectEqualStrings("OutOfMemory", describeIoFailure(error.OutOfMemory));
 }

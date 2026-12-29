@@ -6609,7 +6609,15 @@ fn fail(status: u32, message: []const u8, out_error: ?*wire.OwnedBytesV1) u32 {
 
 fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     var buf: [192]u8 = undefined;
-    const message = std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), @errorName(err) }) catch "AgentCore operation failed";
+    const detail: []const u8 = switch (err) {
+        error.NoSpace => "not enough disk space; free some space and try again (NoSpace)",
+        error.NoParentDir => "the session directory no longer exists (NoParentDir)",
+        else => @errorName(err),
+    };
+    const message = if (status == wire.STATUS_CORE_ERROR and (err == error.NoSpace or err == error.NoParentDir))
+        detail
+    else
+        std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), detail }) catch "AgentCore operation failed";
     return fail(status, message, out_error);
 }
 
@@ -16963,6 +16971,36 @@ test "a Session stopped after a turn did not fit on the disk says so, then and o
         try std.testing.expectEqual(did_not_fit, std.mem.eql(u8, fake.poisonedBy(), STOPPED_BY_FULL_DISK));
         try std.testing.expect(fake.facade_poisoned.load(.acquire));
     }
+}
+
+test "failError and reconcileRunFailure name full disk and missing session directory clearly" {
+    var no_space_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&no_space_diag);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, failError(wire.STATUS_CORE_ERROR, error.NoSpace, &no_space_diag));
+    const no_space_text = no_space_diag.ptr.?[0..@intCast(no_space_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, no_space_text, "not enough disk space") != null);
+    try std.testing.expect(!std.mem.eql(u8, no_space_text, "AgentCore error: NoSpace"));
+
+    var fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = undefined,
+        .run_state_projector = run_state.Projector.init(std.testing.allocator),
+        .last_transcript_outcome = .written,
+    };
+    defer fake.run_state_projector.deinit();
+    fake.run_state_projector.begin(41);
+    var missing_dir_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&missing_dir_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_CORE_ERROR,
+        fake.reconcileRunFailure(.single, 41, wire.STATUS_CORE_ERROR, error.NoParentDir, true, &missing_dir_diag),
+    );
+    const missing_dir_text = missing_dir_diag.ptr.?[0..@intCast(missing_dir_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "session directory no longer exists") != null);
+    try std.testing.expect(!std.mem.startsWith(u8, missing_dir_text, STOPPED_BY_FULL_DISK));
+    try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "LeaseOpenFailed") == null);
 }
 
 test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors only" {

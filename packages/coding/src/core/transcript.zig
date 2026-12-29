@@ -1923,7 +1923,7 @@ fn replaceMetaFile(session_dir: []const u8, original: []const u8, repaired: []co
 
 fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return errnoOpenError();
     var close_needed = true;
     defer {
         if (close_needed) _ = pfs.close(fd);
@@ -1931,10 +1931,10 @@ fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     var written: usize = 0;
     while (written < bytes.len) {
         const n = pfs.write(fd, bytes[written..]);
-        if (n <= 0) return error.WriteFailed;
+        if (n <= 0) return errnoWriteError();
         written += @intCast(n);
     }
-    try pfs.fsyncChecked(fd);
+    pfs.fsyncChecked(fd) catch return errnoSyncError();
     _ = pfs.close(fd);
     close_needed = false;
 }

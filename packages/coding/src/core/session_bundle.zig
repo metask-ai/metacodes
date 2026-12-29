@@ -129,7 +129,7 @@ pub fn collect(gpa: std.mem.Allocator, session_dir: []const u8) CollectError!Bun
     return .{ .files = try files.toOwnedSlice(gpa) };
 }
 
-pub const WriteError = error{ DestinationOccupied, WriteFailed, OutOfMemory };
+pub const WriteError = error{ DestinationOccupied, NoSpace, WriteFailed, OutOfMemory };
 
 fn removeWritten(gpa: std.mem.Allocator, dest_dir: []const u8, files: []const File) void {
     for (files) |file| {
@@ -141,17 +141,20 @@ fn removeWritten(gpa: std.mem.Allocator, dest_dir: []const u8, files: []const Fi
 
 fn writeNewFile(path: [*:0]const u8, bytes: []const u8) WriteError!void {
     const fd = pfs.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600);
-    if (fd < 0) return if (pfs.lastErrnoIs(.EXIST)) error.DestinationOccupied else error.WriteFailed;
+    if (fd < 0) {
+        if (pfs.lastErrnoIs(.EXIST)) return error.DestinationOccupied;
+        return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
+    }
     errdefer pfs.unlinkPath(path) catch {};
     {
         defer pfs.close(fd);
         var written: usize = 0;
         while (written < bytes.len) {
             const n = pfs.write(fd, bytes[written..]);
-            if (n <= 0) return error.WriteFailed;
+            if (n <= 0) return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
             written += @intCast(n);
         }
-        pfs.fsyncChecked(fd) catch return error.WriteFailed;
+        pfs.fsyncChecked(fd) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
     }
 }
 
