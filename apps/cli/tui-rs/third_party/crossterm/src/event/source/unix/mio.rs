@@ -788,7 +788,7 @@ mod tests {
         assert!(parser.paste_idle_wait().unwrap() > Duration::from_secs(2));
         parser.advance(b"\x1B[201~", false);
         assert_eq!(
-            parser.collect::<Vec<_>>(),
+            parser.by_ref().collect::<Vec<_>>(),
             [InternalEvent::Event(Event::Paste("part1part2".to_string()))]
         );
         assert_eq!(parser.paste_idle_wait(), None);
