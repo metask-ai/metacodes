@@ -134,7 +134,7 @@ fn sendResponse(socket: c_int, fd: ?c_int, errno: c_int) !void {
 
 fn isAllowlistedErrno(errno: c_int) bool {
     const tag = pfs.errnoTag(errno) orelse return false;
-    return tag == .NOENT or tag == .NOSPC or tag == dquot or tag == .ISDIR or tag == .NAMETOOLONG;
+    return tag == .NOENT or tag == .PERM or tag == .NOSPC or tag == dquot or tag == .ISDIR or tag == .NAMETOOLONG;
 }
 
 const dquot: std.c.E = if (@hasField(std.c.E, "DQUOT")) .DQUOT else .NOSPC;
@@ -259,4 +259,38 @@ fn serveRename(from_len: u32, to_len: u32, bits: u32, mode: u32) !void {
     if (renamed) return sendResponse(0, null, 0);
     const failed = pfs.lastErrno();
     return sendResponse(0, null, if (failed != 0) failed else @intFromEnum(std.c.E.ACCES));
+}
+
+test "receiveResponse preserves PERM and allowlisted errnos while mapping unlisted errnos to ACCES" {
+    if (comptime !supported) return error.SkipZigTest;
+    const Case = struct {
+        wire_errno: c_int,
+        want_err: anyerror,
+        want_errno: std.c.E,
+    };
+    const cases = [_]Case{
+        .{ .wire_errno = @intFromEnum(std.c.E.PERM), .want_err = error.SandboxAccessDenied, .want_errno = .PERM },
+        .{ .wire_errno = @intFromEnum(std.c.E.ACCES), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = @intFromEnum(std.c.E.NOENT), .want_err = error.FileNotFound, .want_errno = .NOENT },
+        .{ .wire_errno = @intFromEnum(std.c.E.NOSPC), .want_err = error.SandboxAccessDenied, .want_errno = .NOSPC },
+        .{ .wire_errno = @intFromEnum(dquot), .want_err = error.SandboxAccessDenied, .want_errno = dquot },
+        .{ .wire_errno = @intFromEnum(std.c.E.ISDIR), .want_err = error.SandboxAccessDenied, .want_errno = .ISDIR },
+        .{ .wire_errno = @intFromEnum(std.c.E.NAMETOOLONG), .want_err = error.SandboxAccessDenied, .want_errno = .NAMETOOLONG },
+        .{ .wire_errno = @intFromEnum(std.c.E.IO), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = @intFromEnum(std.c.E.INVAL), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = @intFromEnum(std.c.E.ROFS), .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+        .{ .wire_errno = 99999, .want_err = error.SandboxAccessDenied, .want_errno = .ACCES },
+    };
+    for (cases) |case| {
+        var pair: [2]c_int = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+        defer _ = std.c.close(pair[0]);
+        defer _ = std.c.close(pair[1]);
+        try sendResponse(pair[1], null, case.wire_errno);
+        pfs.setErrno(.SUCCESS);
+        try std.testing.expectError(case.want_err, receiveResponse(pair[0], .open));
+        try std.testing.expect(pfs.lastErrnoIs(case.want_errno));
+        if (case.want_errno == .PERM) try std.testing.expect(!pfs.lastErrnoIs(.ACCES));
+        if (case.want_errno == .ACCES) try std.testing.expect(!pfs.lastErrnoIs(.PERM));
+    }
 }
