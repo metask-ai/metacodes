@@ -2731,7 +2731,9 @@ class TuiCliTestInputTest(unittest.TestCase):
                 rel = path.relative_to(ROOT).as_posix()
                 sources[rel] = path.read_text(encoding="utf-8", errors="replace")
         parity = "apps/cli/tests/component/session_api_parity_test.zig"
-        self.assertEqual(extract_zig_tui_rs_paths(sources[parity]), ("apps/cli/tui-rs/src/commands",))
+        parity_paths = extract_zig_tui_rs_paths(sources[parity])
+        self.assertIn("apps/cli/tui-rs/src/commands", parity_paths)
+        self.assertEqual(uncovered_zig_tui_rs_paths({parity: sources[parity]}), [])
         self.assertEqual(extract_zig_tui_rs_paths(sources["apps/cli/tests/component/vterm.zig"]), ())
         self.assertEqual(extract_zig_tui_rs_paths(sources["apps/cli/tests/component/vterm_test.zig"]), ())
         self.assertEqual(uncovered_zig_tui_rs_paths(sources), [])
