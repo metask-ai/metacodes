@@ -1840,6 +1840,7 @@ fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbo
 
 #[test]
 fn logout_when_not_signed_in_keeps_cli_and_env_route() {
+    use metacodes_tui::kernel::MetaskSignOut;
     locked(|| {
         let mut boot = Boot::new();
         let origin = boot.provider.origin();
