@@ -239,7 +239,7 @@ class SandboxRoutesDisciplineTest(unittest.TestCase):
         self.assertEqual({tool for tool, route in routes.items() if route in ("confined", "partly")}, set(sources))
         for tool, source in sources.items():
             body = "\n".join(line for _, line in production_lines((ROOT / f"packages/coding/src/tools/{source}.zig").read_text(encoding="utf-8")))
-            self.assertRegex(body, r"\bfilesystem\.(?:open|openRead|openForWrite|wrapArgv|wrapGit)\s*\(|\bwrapAsShellString\s*\(", tool)
+            self.assertRegex(body, r"\bfilesystem\.(?:open|openRead|openReadForWrite|openForWrite|openForReplace|wrapArgv|wrapGit)\s*\(|\bwrapAsShellString\s*\(", tool)
 
     def test_git_on_a_workspace_is_confined_or_listed(self) -> None:
         found = self.unconfined(uses_of=ROOT)
