@@ -314,6 +314,54 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(self.alive(daemon))
         self.assertTrue(prefix.exists())
 
+    def test_uninstall_refuses_session_whose_arguments_mention_kgd_without_killing_it(self):
+        prefix = self.prefix("0.6.0")
+        host, daemon = self.tinykg_service(prefix)
+        session = self.spawn_detached('exec -a "$1/bin/metacodes -p explain kgd" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(session))
+        self.assertTrue(self.alive(host))
+        self.assertTrue(self.alive(daemon))
+        self.assertTrue(prefix.exists())
+
+    def test_uninstall_refuses_session_under_prefix_path_containing_kgd_without_killing_it(self):
+        prefix = self.tmp / "my kgd dir" / "opt" / "metacodes"
+        record = prefix / "etc" / "metacodes"
+        record.mkdir(parents=True)
+        (record / "install.json").write_text(
+            '{\n  "schema_version": "metacodes-install-v1",\n  "version": "0.6.0",\n  "state_root": "state"\n}\n',
+            encoding="utf-8",
+        )
+        session = self.spawn_detached('exec -a "$1/bin/metacodes" sleep 300', "session", str(prefix.resolve()))
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(f"pids: {session}", err)
+        self.assertTrue(self.alive(session))
+        self.assertTrue(prefix.exists())
+
+    def test_uninstall_stops_single_engine_metacodes_kgd_service(self):
+        prefix = self.prefix("0.19.0")
+        phys = prefix.resolve()
+        script = (
+            'exec -a "$1/bin/metacodes --state-dir $1/state kgd" bash -c '
+            '\'(exec -a "$0/vendor/tinykg/tinykgd --store $0/state/kg/store.kg.v2" sleep 300) & '
+            'child=$!; trap "kill $child; exit 0" TERM; wait\' "$1"'
+        )
+        host = self.spawn_detached(script, "service", str(phys))
+        daemon = self.wait_for_child(host)
+        self.addCleanup(self.kill_quietly, daemon)
+
+        code, err, _ = self.install(None, prefix, "--uninstall")
+        self.assertEqual(code, 0, err)
+        self.assertIn("stopped this install's TinyKG service", err)
+        self.assertFalse(self.alive(host))
+        self.assertFalse(self.alive(daemon))
+        self.assertFalse(prefix.exists())
+
     def test_uninstall_leaves_a_sibling_install_whose_name_extends_this_ones_alone(self):
         prefix = self.prefix("0.6.0")
         sibling = (self.tmp / "opt" / "metacodes-dev").resolve()
@@ -330,6 +378,251 @@ class InstallShTest(unittest.TestCase):
         self.assertTrue(self.alive(daemon))
         self.assertTrue(self.alive(session))
         self.assertTrue(sibling.is_dir())
+
+    def write_install_record(self, prefix, version="0.19.0", state_root="state"):
+        record = prefix / "etc" / "metacodes"
+        record.mkdir(parents=True, exist_ok=True)
+        (record / "install.json").write_text(
+            f'{{\n  "schema_version": "metacodes-install-v1",\n  "version": "{version}",\n  "state_root": "{state_root}"\n}}\n',
+            encoding="utf-8",
+        )
+        return prefix
+
+    def test_uninstall_delegates_to_installed_metacodes_uninstall_and_preserves_output_and_exit_code(self):
+        with self.subTest("delegates stdout, stderr, exit 0, and METACODES_LAUNCHER"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-ok")
+            trace = self.tmp / "delegate-ok.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                "  exit 0\n"
+                "fi\n"
+                'printf \'%s\\n\' "argv:$*" "launcher:${METACODES_LAUNCHER:-}" > "$TRACE_FILE"\n'
+                'echo "uninstall-stdout"\n'
+                'echo "uninstall-stderr" >&2\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+            link_dir = self.tmp / "links"
+            link_dir.mkdir()
+            launcher = link_dir / "metacodes"
+            launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            completed = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--prefix", str(prefix), "--link", str(link_dir), "--uninstall"],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "TRACE_FILE": str(trace),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stdout, "uninstall-stdout\n")
+            self.assertEqual(completed.stderr, "uninstall-stderr\n")
+            self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), ["argv:uninstall", f"launcher:{launcher}"])
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("preserves non-zero exit code and clears METACODES_LAUNCHER with --no-link"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-fail")
+            trace = self.tmp / "delegate-fail.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                "  exit 0\n"
+                "fi\n"
+                'printf \'%s\\n\' "argv:$*" "launcher:${METACODES_LAUNCHER:-}" > "$TRACE_FILE"\n'
+                'echo "err-out"\n'
+                'echo "err-msg" >&2\n'
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+
+            completed = subprocess.run(
+                ["/bin/sh", str(INSTALL_SH), "--no-link", "--prefix", str(prefix), "--uninstall"],
+                env={
+                    "PATH": os.environ.get("PATH", os.defpath),
+                    "HOME": str(self.tmp / "home"),
+                    "METACODES_LAUNCHER": "/stale/launcher",
+                    "TRACE_FILE": str(trace),
+                    "LC_ALL": "en_US.UTF-8",
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            self.assertEqual(completed.stdout, "err-out\n")
+            self.assertEqual(completed.stderr, "err-msg\n")
+            self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), ["argv:uninstall", "launcher:"])
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("does not delegate through a symlinked bin/metacodes"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-symlink")
+            outside = self.tmp / "outside-exe"
+            trace = self.tmp / "delegate-symlink.trace"
+            outside.write_text(
+                "#!/bin/sh\n"
+                'echo called > "$TRACE_FILE"\n'
+                'echo "usage: metacodes uninstall"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            outside.chmod(0o755)
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "bin" / "metacodes").symlink_to(outside)
+
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"TRACE_FILE": str(trace)})
+            self.assertEqual(code, 0, err)
+            self.assertFalse(trace.exists())
+            self.assertFalse(prefix.exists())
+
+    def test_uninstall_fallback_refuses_project_rules_and_session_data_and_gives_manual_guidance(self):
+        with self.subTest("old binary without uninstall refuses when project-rules exist"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-rules", version="0.10.0")
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text('#!/bin/sh\necho "usage: metacodes [options]"\nexit 0\n', encoding="utf-8")
+            exe.chmod(0o755)
+            rule = prefix / "state" / "projects" / "0123456789abcdef" / "project-rules" / "rule.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_text("rule", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("project-rules", err)
+            self.assertIn("manually", err)
+            self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("broken binary refuses when project session transcripts exist"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-transcript")
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            exe.chmod(0o755)
+            transcript = prefix / "state" / "projects" / "0123456789abcdef" / "sess-1" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}\n", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("session data", err)
+            self.assertIn("manually", err)
+            self.assertEqual(transcript.read_text(encoding="utf-8"), "{}\n")
+
+        with self.subTest("missing binary refuses when sessions directory has data"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-sessions")
+            marker = prefix / "state" / "sessions" / "keep.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn("session data", err)
+            self.assertIn("manually", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest("unreadable directory fails closed"):
+            if os.geteuid() != 0:
+                prefix = self.write_install_record(self.tmp / "opt" / "fallback-unreadable")
+                sealed = prefix / "state" / "projects" / "0123456789abcdef"
+                rule = sealed / "project-rules" / "rule.md"
+                rule.parent.mkdir(parents=True)
+                rule.write_text("rule", encoding="utf-8")
+                sealed.chmod(0o000)
+                self.addCleanup(lambda: sealed.exists() and sealed.chmod(0o755))
+
+                code, err, _ = self.install(None, prefix, "--uninstall")
+                if sealed.exists():
+                    sealed.chmod(0o755)
+                self.assertNotEqual(code, 0, err)
+                self.assertIn("cannot inspect", err)
+                self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
+                self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("clean old binary install without rules or sessions removes cleanly"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-clean", version="0.10.0")
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text('#!/bin/sh\necho "usage: metacodes [options]"\nexit 0\n', encoding="utf-8")
+            exe.chmod(0o755)
+            (prefix / "state" / "projects").mkdir(parents=True)
+            (prefix / "state" / "config.json").write_text("{}", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertEqual(code, 0, err)
+            self.assertFalse(prefix.exists())
+
+    def test_uninstall_fallback_refuses_prefix_or_state_overlapping_shared_metask(self):
+        with self.subTest("prefix contains METASK_HOME"):
+            prefix = self.write_install_record(self.tmp / "opt" / "contains-metask")
+            shared = prefix / "state" / ".metask"
+            marker = shared / "sessions" / "keep.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
+            self.assertNotEqual(code, 0, err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest("prefix inside METASK_HOME"):
+            shared = self.tmp / "shared-metask"
+            marker = shared / "sessions" / "keep.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(shared / "install")
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
+            self.assertNotEqual(code, 0, err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("prefix inside default HOME/.metask"):
+            default_metask = self.tmp / "home" / ".metask"
+            marker = default_metask / "sessions" / "keep.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(default_metask / "install")
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+            self.assertTrue(prefix.is_dir())
+
+        with self.subTest("invalid or dangling METASK_HOME fails closed"):
+            prefix = self.write_install_record(self.tmp / "opt" / "bad-metask")
+            dangling = self.tmp / "dangling-metask"
+            dangling.symlink_to(self.tmp / "never-created")
+            for bad in ("rel/metask", str(dangling)):
+                code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": bad})
+                self.assertNotEqual(code, 0, err)
+                self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
+
+        with self.subTest("symlinked state pointing to METASK_HOME is refused"):
+            shared = self.tmp / "external-metask"
+            marker = shared / "sessions" / "keep.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+            prefix = self.write_install_record(self.tmp / "opt" / "linked-state")
+            (prefix / "state").symlink_to(shared, target_is_directory=True)
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
+            self.assertNotEqual(code, 0, err)
+            self.assertTrue((prefix / "state").is_symlink())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
     def run_without_home(self, home, *options, shell="/bin/sh"):
         argv_file = self.tmp / "argv"
