@@ -25375,6 +25375,201 @@ test "L2 transcript ABI: when a session stays in its legacy directory and a shar
     try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_dir, "transcript.jsonl"));
 }
 
+test "L2 transcript ABI: opening via a symlink workspace finds and migrates a session saved under the unresolved symlink path" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    const real_work = try std.fs.path.join(arena, &.{ fixture.settings.root, "real-work" });
+    const link_work = try std.fs.path.join(arena, &.{ fixture.settings.root, "link-work" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+    try core.util_fs.mkdirParents(real_work);
+    try std.Io.Dir.cwd().symLink(std.testing.io, real_work, link_work, .{ .is_directory = true });
+
+    const symlink_hash = core.transcript.hashCwd(link_work);
+    const sid_shared_text = "e595e595e595e595e5950b21";
+    const sid_legacy_text = "e595e595e595e595e5950b22";
+    const sid_shared = core.session_id.SessionId.fromSlice(sid_shared_text).?;
+    const sid_legacy = core.session_id.SessionId.fromSlice(sid_legacy_text).?;
+
+    const shared_unresolved_dir = try core.transcript.sessionDirForHash(arena, .{ .path = shared_sessions_dir }, symlink_hash[0..], sid_shared);
+    const shared_canonical_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, real_work, sid_shared);
+    const legacy_unresolved_dir = try core.transcript.sessionDirForHash(arena, .{ .path = legacy_state_dir }, symlink_hash[0..], sid_legacy);
+    const legacy_canonical_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, real_work, sid_legacy);
+    try abiWriteFile(a, shared_unresolved_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, shared_unresolved_dir, "transcript.jsonl", pr3b_abi_tr);
+    try abiWriteFile(a, legacy_unresolved_dir, "meta.json", pr3b_abi_meta);
+    try abiWriteFile(a, legacy_unresolved_dir, "transcript.jsonl", pr3b_abi_tr);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    const transcript = fixture.api.transcript();
+    const cwd_json = try quoted(&fixture, link_work);
+    const listed = try expectProviderOk(&fixture, try pr3bRuntimeJson(&fixture, shared_rt, transcript.listSessions(), try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{cwd_json})));
+    try std.testing.expectEqual(@as(usize, 2), listed.get("sessions").?.array.items.len);
+
+    const url = "http://127.0.0.1:9";
+    var session1: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session1);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, link_work, 1, sid_shared_text, "", &.{}, &session1));
+    try std.testing.expect(pr3bAbiPathExists(shared_canonical_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, shared_canonical_dir, "transcript.jsonl"));
+
+    var session2: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session2);
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, link_work, 1, sid_legacy_text, "", &.{}, &session2));
+    try std.testing.expect(pr3bAbiPathExists(legacy_canonical_dir));
+    try std.testing.expectEqualStrings(pr3b_abi_tr, try readSessionFileBytes(arena, legacy_canonical_dir, "transcript.jsonl"));
+}
+
+test "L2 transcript ABI: restoring a checkpoint confirms left-in-place before locking and migrates symlink-path sessions" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+
+    const legacy_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "legacy-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    const real_work = try std.fs.path.join(arena, &.{ fixture.settings.root, "real-work" });
+    try core.util_fs.mkdirParents(legacy_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+    try core.util_fs.mkdirParents(real_work);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    defer {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+    }
+    const shared_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, legacy_state_dir, shared_sessions_dir, "metacodes", &.{});
+    defer destroyRuntimeHandle(fixture.api, shared_rt);
+    try core.util_state_root.setLegacySessionsRoot(legacy_state_dir);
+
+    const sid_text = "e595e595e595e595e5950b23";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const shared_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, real_work, sid);
+    const legacy_dir = try core.transcript.sessionDir(arena, .{ .path = legacy_state_dir }, real_work, sid);
+
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    {
+        var session: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &session);
+        try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSessionWithIds(&fixture, shared_rt, url, real_work, 1, "", sid_text, &.{}, &session));
+        try runTranscriptText(&fixture, session, 1, "checkpoint seed");
+        try exportInitializationCheckpoint(&fixture, session, &checkpoint);
+    }
+
+    const saved_meta = try readSessionFileBytes(arena, shared_dir, "meta.json");
+    const saved_tr = try readSessionFileBytes(arena, shared_dir, "transcript.jsonl");
+    try abiWriteFile(a, legacy_dir, "meta.json", saved_meta);
+    try abiWriteFile(a, legacy_dir, "transcript.jsonl", saved_tr);
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, try std.fs.path.join(arena, &.{ shared_sessions_dir, "projects" }));
+
+    const blocker = try std.fs.path.join(arena, &.{ shared_sessions_dir, "projects" });
+    try abiWriteFile(a, shared_sessions_dir, "projects", "not a directory");
+
+    const Race = struct {
+        var blocker_path: []const u8 = "";
+        var target_dir: []const u8 = "";
+        var meta_bytes: []const u8 = "";
+        var tr_bytes: []const u8 = "";
+        fn appear() void {
+            const z = std.heap.c_allocator.dupeZ(u8, blocker_path) catch unreachable;
+            defer std.heap.c_allocator.free(z);
+            pfs.unlinkPath(z.ptr) catch {};
+            abiWriteFile(std.heap.c_allocator, target_dir, "meta.json", meta_bytes) catch unreachable;
+            abiWriteFile(std.heap.c_allocator, target_dir, "transcript.jsonl", tr_bytes) catch unreachable;
+        }
+    };
+    Race.blocker_path = blocker;
+    Race.target_dir = shared_dir;
+    Race.meta_bytes = saved_meta;
+    Race.tr_bytes = saved_tr;
+    core.session_migrate.resume_testing.once_it_stays = &Race.appear;
+    defer core.session_migrate.resume_testing.once_it_stays = null;
+
+    const initialize = fixture.api.sessionControl().initialize().?;
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var limits = publicCheckpointLimits();
+    {
+        var host_config = initializationHost(url, real_work);
+        var source = checkpoint.source();
+        var restore_cfg = std.mem.zeroes(wire.SessionRestoreConfigV1);
+        restore_cfg.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+        restore_cfg.host = &host_config;
+        restore_cfg.source = &source;
+        restore_cfg.limits = &limits;
+        var init_cfg = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        init_cfg.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        init_cfg.restore_config = &restore_cfg;
+        init_cfg.restore_transcript = 1;
+        var report = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&report);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        var restored: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &restored);
+        const status = initialize(shared_rt, &init_cfg, &callbacks, &restored, &report, &diagnostic);
+        const told = try fixture.take(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_BUSY, status);
+        try std.testing.expectEqualStrings(core.session_migrate.moving_elsewhere, told);
+        try std.testing.expect(restored == null);
+        try std.testing.expect(try core.session_lock.probe(legacy_dir) == .free);
+    }
+
+    core.session_migrate.resume_testing.once_it_stays = null;
+    if (@import("builtin").os.tag != .windows) {
+        try std.Io.Dir.cwd().deleteTree(std.testing.io, shared_dir);
+        try std.Io.Dir.cwd().deleteTree(std.testing.io, legacy_dir);
+        const link_work = try std.fs.path.join(arena, &.{ fixture.settings.root, "link-work-restore" });
+        try std.Io.Dir.cwd().symLink(std.testing.io, real_work, link_work, .{ .is_directory = true });
+        const symlink_hash = core.transcript.hashCwd(link_work);
+        const symlink_dir = try core.transcript.sessionDirForHash(arena, .{ .path = shared_sessions_dir }, symlink_hash[0..], sid);
+        try abiWriteFile(a, symlink_dir, "meta.json", saved_meta);
+        try abiWriteFile(a, symlink_dir, "transcript.jsonl", saved_tr);
+
+        var host_config = initializationHost(url, link_work);
+        var source = checkpoint.source();
+        var restore_cfg = std.mem.zeroes(wire.SessionRestoreConfigV1);
+        restore_cfg.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+        restore_cfg.host = &host_config;
+        restore_cfg.source = &source;
+        restore_cfg.limits = &limits;
+        var init_cfg = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        init_cfg.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        init_cfg.restore_config = &restore_cfg;
+        init_cfg.restore_transcript = 1;
+        var report = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&report);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        var restored: ?*wire.SessionHandle = null;
+        defer destroyTranscriptSession(&fixture, &restored);
+        try std.testing.expectEqual(wire.STATUS_OK, initialize(shared_rt, &init_cfg, &callbacks, &restored, &report, &diagnostic));
+        try std.testing.expect(restored != null);
+        try std.testing.expect(pr3bAbiPathExists(shared_dir));
+    }
+}
+
 test "PR-3b B3 L2 transcript ABI: delete_session removes the migrated copy and the legacy original, answers byte for byte as before, and the session stays gone" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;

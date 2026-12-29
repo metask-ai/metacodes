@@ -38,6 +38,7 @@ use crossterm::terminal::enable_raw_mode;
 pub const MODIFY_OTHER_KEYS_ON: &str = "\x1b[>4;2m";
 pub const MOUSE_ENABLE: &str = "\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_DISABLE: &str = "\x1b[?1006l\x1b[?1002l";
+pub const MOUSE_LEGACY_DISABLE: &str = "\x1b[?1000l";
 pub const MOUSE_OVER_VT: bool = cfg!(not(windows));
 pub const FOCUS_ENABLE: &str = "\x1b[?1004h";
 pub const FOCUS_DISABLE: &str = "\x1b[?1004l";
@@ -258,6 +259,14 @@ impl TermGuard {
     }
 
     pub fn take_back(&self) -> io::Result<()> {
+        #[cfg(any(unix, windows))]
+        rescue::restore_mode();
+        #[cfg(not(windows))]
+        {
+            let mut out = io::stdout();
+            let _ = out.write_all(MOUSE_LEGACY_DISABLE.as_bytes());
+            let _ = out.flush();
+        }
         self.engage()
     }
 
@@ -349,6 +358,8 @@ fn leave_screen() {
     if MOUSE.swap(false, Ordering::SeqCst) {
         release_mouse(&mut out);
     }
+    #[cfg(not(windows))]
+    let _ = out.write_all(MOUSE_LEGACY_DISABLE.as_bytes());
     if KITTY.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
         let _ = out.write_all(undo::MODIFY_OTHER_KEYS_OFF.as_bytes());
@@ -360,6 +371,8 @@ fn leave_screen() {
     let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
     let _ = out.flush();
     let _ = disable_raw_mode();
+    #[cfg(any(unix, windows))]
+    rescue::restore_mode();
 }
 
 fn panic_event(info: &std::panic::PanicHookInfo) -> String {

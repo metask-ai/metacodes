@@ -1444,7 +1444,7 @@ pub const App = struct {
             app.initBorrowedSessionDir() catch |err| {
                 @import("metacodes-internal").util.log.warn("transcript", "borrowed session dir failed: {s}", .{@errorName(err)});
             };
-        } else if (bound or config.session_id != null) app.initTranscriptWriter() catch |err| {
+        } else if (bound or config.session_id != null) app.initTranscriptWriter(if (config.resume_session != null) .resume_existing else .create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
 
@@ -1931,7 +1931,7 @@ pub const App = struct {
     /// a session-scoped choice and the first turn have somewhere to persist.
     fn adoptBoundRoute(app: *App, origin: route_state_mod.CredentialOrigin) void {
         app.route_state = .{ .bound = origin };
-        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter() catch |err| {
+        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter(.create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
     }
@@ -5052,7 +5052,7 @@ pub const App = struct {
         app.transcript_meta_error = null;
         app.publishSessionDir();
         // An unbound session opens its directory when a route binds (#484).
-        if (app.route_state == .bound) app.initTranscriptWriter() catch |err| {
+        if (app.route_state == .bound) app.initTranscriptWriter(.create_or_open) catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "rotate writer failed: {s}", .{@errorName(err)});
         };
         // R4-3:goal 属于被转走的旧会话——不清则旧 goal 记进新会话目录、用量记错账,
@@ -5187,16 +5187,18 @@ pub const App = struct {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
                 app.transcript_format_unsupported = SessionFiles.diagnosticAt(dir, app.allocator);
             },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy => app.transcript_meta_error = err,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed, error.HandoffInProgress, error.StillMarkedDeleted, error.MigrationLockBusy, error.TranscriptNotFound => app.transcript_meta_error = err,
             else => {},
         }
     }
 
-    fn initTranscriptWriter(app: *App) !void {
+    const TranscriptOpenMode = enum { create_or_open, resume_existing };
+
+    fn initTranscriptWriter(app: *App, mode: TranscriptOpenMode) !void {
         app.transcript_not_opened = null;
         var tries: usize = 1;
         while (true) : (tries += 1) {
-            return app.openTranscriptWriter() catch |err| {
+            return app.openTranscriptWriter(mode) catch |err| {
                 if (@as(anyerror, err) == error.MovedMeanwhile) {
                     if (tries < 3) continue;
                     app.transcript_meta_error = error.MigrationLockBusy;
@@ -5212,7 +5214,7 @@ pub const App = struct {
         std.debug.print("Another process is moving saved sessions to the shared sessions directory; waiting for it...\n", .{});
     }
 
-    fn openTranscriptWriter(app: *App) !void {
+    fn openTranscriptWriter(app: *App, mode: TranscriptOpenMode) !void {
         const sessions_dir = app.sessionsRoot();
         const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
         defer files.deinit(app.allocator);
@@ -5262,6 +5264,10 @@ pub const App = struct {
                             app.recordTranscriptErrorAt(found.path, err);
                             return err;
                         },
+                        error.SessionDeleted => {
+                            app.recordTranscriptErrorAt(found.path, error.TranscriptNotFound);
+                            return error.TranscriptNotFound;
+                        },
                         error.OutOfMemory => return error.OutOfMemory,
                     }
                 }
@@ -5276,10 +5282,19 @@ pub const App = struct {
             };
             var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
                 if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                if (mode == .resume_existing and err == error.NoParentDir) {
+                    app.recordTranscriptErrorAt(dir_owned, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
                 app.recordTranscriptErrorAt(dir_owned, err);
                 return err;
             };
             fallback_dir = null;
+            if (mode == .resume_existing and !SessionFiles.hasTranscript(opened.dir)) {
+                opened.deinit();
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
             const left: @import("metacodes-internal").core.session_migrate.LeftInPlace = .{
                 .sessions_root = sessions_dir,
                 .shared_dir = files.dir,
@@ -5287,10 +5302,41 @@ pub const App = struct {
                 .raw_cwd = fallback_cwd,
                 .session_id = app.session_id,
             };
-            left.confirm() catch {
+            left.confirm() catch |err| {
                 opened.deinit();
+                if (err == error.TranscriptNotFound) {
+                    app.recordTranscriptError(files, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
                 return error.MovedMeanwhile;
             };
+            break :blk opened;
+        } else if (mode == .resume_existing) blk: {
+            if (!SessionFiles.hasTranscript(files.dir)) {
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
+            files.checkWritable(app.allocator) catch |err| {
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            var dir_owned: ?[]u8 = try app.allocator.dupe(u8, files.dir);
+            errdefer if (dir_owned) |d| app.allocator.free(d);
+            var opened = transcript.Writer.openExistingAcquiring(app.allocator, dir_owned.?, app.activeModel(), 0, .{ .holder_out = &holder }) catch |err| {
+                if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+                if (err == error.NoParentDir) {
+                    app.recordTranscriptError(files, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
+                app.recordTranscriptError(files, err);
+                return err;
+            };
+            dir_owned = null;
+            if (!SessionFiles.hasTranscript(opened.dir)) {
+                opened.deinit();
+                app.recordTranscriptError(files, error.TranscriptNotFound);
+                return error.TranscriptNotFound;
+            }
             break :blk opened;
         } else blk: {
             files.checkWritable(app.allocator) catch |err| {
@@ -6150,14 +6196,39 @@ pub const App = struct {
 
     pub const CompactResult = @import("metacodes-base").app.session_commands.CompactResult;
 
+    fn compactSaveWarning(outcome: transcript.FlushOutcome) ?[]const u8 {
+        return switch (outcome) {
+            .written => null,
+            .meta_failed => |err| switch (err) {
+                .no_space, .io_error => "compaction was not saved to disk yet; the disk may be full",
+                inline else => |reason| "compaction was not saved to disk yet (" ++ @tagName(reason) ++ ")",
+            },
+            .failed => |err| switch (err) {
+                .no_space, .io_error => "compaction was not saved to disk; the disk may be full",
+                inline else => |reason| "compaction was not saved to disk (" ++ @tagName(reason) ++ ")",
+            },
+        };
+    }
+
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
     /// U2 S1:抽出原 loop.zig /compact 与 web execCommand /compact 的**逐字重复**逻辑,两源共用。
     pub fn compactWindow(app: *App, threshold: usize) CompactResult {
         const before = app.conversation.activeMessages().len;
         const context_tokens = app.contextTokens();
         const dropped = if (context_tokens > threshold) app.conversation.compact(0) catch 0 else 0;
+        const save_warning = if (dropped > 0) compactSaveWarning(app.saveTranscript()) else null;
+        if (save_warning) |warning| {
+            @import("metacodes-internal").util.log.warn("transcript", "{s}", .{warning});
+        }
         const after = app.conversation.activeMessages().len;
-        return .{ .dropped = dropped, .before = before, .after = after, .context_tokens = context_tokens, .threshold = threshold };
+        return .{
+            .dropped = dropped,
+            .before = before,
+            .after = after,
+            .context_tokens = context_tokens,
+            .threshold = threshold,
+            .save_warning = save_warning,
+        };
     }
 
     /// Ctrl+X Ctrl+K:杀所有 running 后台任务,返回 killed 数。两期共用。
@@ -8258,6 +8329,8 @@ test "compactWindow drops the older half only past the threshold it is given" {
     const a = std.testing.allocator;
     var app: App = undefined;
     app.conversation = Conversation.init(a);
+    app.transcript_writer = null;
+    app.transcript_not_opened = null;
     defer app.conversation.deinit();
     for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
     const used = app.contextTokens();
@@ -8270,6 +8343,43 @@ test "compactWindow drops the older half only past the threshold it is given" {
     try std.testing.expectEqual(@as(usize, 6), r.before);
     try std.testing.expectEqual(@as(usize, 3), r.dropped);
     try std.testing.expectEqual(@as(usize, 3), r.after);
+}
+
+test "compactWindow reports save_warning when transcript persistence fails" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+
+    var app: App = undefined;
+    app.conversation = Conversation.init(a);
+    defer app.conversation.deinit();
+    app.transcript_writer = try transcript.Writer.init(a, "/dummy/cwd", .{ .path = root_buf[0..root_len] }, "test-model", transcript.genSessionId());
+    defer if (app.transcript_writer) |*w| w.deinit();
+    app.transcript_not_opened = null;
+
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    try std.testing.expectEqual(transcript.FlushOutcome.written, app.saveTranscript());
+
+    const blocker = try std.fmt.allocPrintSentinel(a, "{s}/meta.json.tmp", .{app.transcript_writer.?.dir}, 0);
+    defer a.free(blocker);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(blocker.ptr, 0o700));
+    defer _ = pfs.rmdir(blocker.ptr);
+
+    const r = app.compactWindow(0);
+    try std.testing.expectEqual(@as(usize, 3), r.dropped);
+    try std.testing.expect(r.save_warning != null);
+    try std.testing.expect(app.transcript_writer.?.meta_owed);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(blocker.ptr));
+    app.transcript_writer.?.settleMeta(&app.conversation);
+    try std.testing.expect(!app.transcript_writer.?.meta_owed);
+
+    var reopened = Conversation.init(a);
+    defer reopened.deinit();
+    try transcript.loadTranscript(&reopened, app.transcript_writer.?.dir, a);
+    try std.testing.expectEqual(@as(usize, 3), reopened.compact_boundary);
 }
 
 test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写 ctx,工具 setMode 即时反映" {
@@ -8332,4 +8442,45 @@ fn stringField(value: ?std.json.Value) ?[]const u8 {
         .string => |text| text,
         else => null,
     };
+}
+
+test "refreshConfiguredCatalogs ignores config.json nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = try json_depth.nested(a, "{\"provider_catalogs\":{\"example\":{\"models_url\":\"http://127.0.0.1:1/models\"}},\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = deep });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const prev = try platform_paths.envOwnedZ(a, provider_config_store.CONFIG_PATH_ENV);
+    defer {
+        platform_paths.setEnvUtf8(provider_config_store.CONFIG_PATH_ENV, if (prev) |p| @as([]const u8, p) else null) catch {};
+        if (prev) |p| a.free(p);
+    }
+    try platform_paths.setEnvUtf8(provider_config_store.CONFIG_PATH_ENV, null);
+
+    var app: App = undefined;
+    app.allocator = a;
+    app.config = .{ .state_root = root };
+    var result: provider_commands.Refresh = .{};
+    try app.refreshConfiguredCatalogs(&result);
+    try std.testing.expectEqual(@as(usize, 0), result.count);
+    try std.testing.expect(result.last_error == null);
+}
+
+test "loadPermissionRules refuses config.json nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const deep = try json_depth.nested(a, "{\"permission_rules\":[{\"match\":{\"tool\":\"Bash\"},\"decision\":\"deny\"}],\"x\":", 300, "}");
+    defer a.free(deep);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = deep });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    var app: App = undefined;
+    app.allocator = a;
+    app.config = .{ .state_root = root };
+    try std.testing.expectError(error.JsonNestingTooDeep, app.loadPermissionRules());
 }

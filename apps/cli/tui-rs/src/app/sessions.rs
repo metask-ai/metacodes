@@ -898,6 +898,7 @@ fn leave_for_new_session(state: &mut UiState) -> Vec<Effect> {
         return vec![Effect::NewSession, Effect::Redraw];
     }
     state.start = Start::Settled;
+    state.warning_after_resume = None;
     state.transcript.push(CellKind::ResultDim, NEW_SESSION);
     state.transcript.scroll_to_bottom();
     vec![Effect::Redraw]

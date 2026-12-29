@@ -931,6 +931,7 @@ pub const SessionHost = struct {
                         const place = session_migrate.moveForResume(request_arena.allocator(), f.path, sessions_root.path, canonical_hash[0..], id, .{}) catch |err| switch (err) {
                             error.SessionLocked => return error.SessionAlreadyOpen,
                             error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+                            error.SessionDeleted => return error.TranscriptNotFound,
                             error.MigrationLockBusy, error.OutOfMemory => |e| return e,
                         };
                         switch (place) {

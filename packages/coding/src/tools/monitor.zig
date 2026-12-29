@@ -18,7 +18,6 @@
 
 const std = @import("std");
 const common = @import("metacodes-guard").tools.common;
-const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
 const credential_store = @import("metacodes-guard").permission.credential_store;
 const hidden_output = @import("../core/hidden_output.zig");
 const util_json = @import("metacodes-base").util.json;
@@ -41,8 +40,7 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     defer ctx.allocator.free(command);
     if (command.len == 0) return error.EmptyCommand;
     const hidden = hidden_output.hides(credential_store.classify(ctx.allocator, command));
-    const shell_command: []const u8 = if (hidden) try hidden_output.wrapCommand(ctx.allocator, bash_readonly.hostDialect(), command) else command;
-    defer if (hidden) ctx.allocator.free(shell_command);
+    const shell_command: []const u8 = command;
     const description_escaped = common.extractJsonArg(args, "description");
     const description = if (description_escaped) |raw| blk: {
         const decoded = try util_json.unescapeString(raw, ctx.allocator);
@@ -91,6 +89,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // 启动后台 job(已 sandbox 包裹)
     const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
     if (ctx.preview.monitor_events) return startEventMonitor(ctx, jobs, eff_command, cwd_opt, description, args, hidden);
+    const prev_hidden = if (hidden) hidden_output.beginNullStdio() else false;
+    defer if (hidden) hidden_output.endNullStdio(prev_hidden);
     const entry = jobs.spawnBackgroundOwned(eff_command, cwd_opt, ctx.session) catch |err| {
         var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer aw.deinit();
@@ -125,6 +125,8 @@ fn startEventMonitor(
     const persistent = if (common.extractJsonArg(args, "persistent")) |raw| std.mem.eql(u8, raw, "true") else false;
     const requested: ?u64 = if (common.extractJsonArg(args, "timeout_ms")) |raw| std.fmt.parseInt(u64, raw, 10) catch null else null;
     const timeout_ms: ?u64 = if (persistent) null else monitor_stream.clampTimeout(requested);
+    const prev_hidden = if (hidden) hidden_output.beginNullStdio() else false;
+    defer if (hidden) hidden_output.endNullStdio(prev_hidden);
     const entry = jobs.spawnMonitorOwned(command, cwd, ctx.session, description, timeout_ms) catch |err| {
         var aw: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer aw.deinit();

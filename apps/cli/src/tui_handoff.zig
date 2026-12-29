@@ -10,6 +10,7 @@ pub const choice_env_name = "METACODES_TUI";
 pub const newline_env_name = "METACODES_TUI_NEWLINE";
 pub const sessions_root_env_name = "METACODES_TUI_SESSIONS_ROOT";
 pub const sandbox_env_name = "METACODES_TUI_SANDBOX_UNUSED";
+pub const cli_bin_env_name = "METACODES_TUI_CLI";
 pub const zig_flag = "--zig-tui";
 
 var saved_argv: []const [:0]const u8 = &.{};
@@ -71,10 +72,19 @@ pub fn target(arena: std.mem.Allocator) [:0]const u8 {
     return tui;
 }
 
+pub fn setCliBinEnv() void {
+    if (paths.envIsSet(cli_bin_env_name)) return;
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (paths.selfExeRealPath(&exe_buf)) |self_path| {
+        paths.setEnvUtf8(cli_bin_env_name, self_path) catch {};
+    }
+}
+
 pub fn handOver(arena: std.mem.Allocator, tui: [:0]const u8, command_name: []const u8, newline_state: [:0]const u8) noreturn {
     const name_z = arena.dupeZ(u8, command_name) catch std.process.exit(2);
     paths.setEnv(paths.invoked_command_env_name, name_z.ptr);
     paths.setEnv(newline_env_name, newline_state.ptr);
+    setCliBinEnv();
     const args = if (saved_argv.len > 0) saved_argv[1..] else saved_argv;
     const argv = childArgv(arena, tui, args) catch std.process.exit(2);
     terminal.restoreConsoleCp();

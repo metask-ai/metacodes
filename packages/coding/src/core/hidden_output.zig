@@ -1,7 +1,22 @@
 const std = @import("std");
 const process = @import("platform").process;
-const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
 const credential_store = @import("metacodes-guard").permission.credential_store;
+
+threadlocal var null_stdio_active: bool = false;
+
+pub fn beginNullStdio() bool {
+    const previous = null_stdio_active;
+    null_stdio_active = true;
+    return previous;
+}
+
+pub fn endNullStdio(previous: bool) void {
+    null_stdio_active = previous;
+}
+
+pub fn isNullStdio() bool {
+    return null_stdio_active;
+}
 
 pub fn hides(class: credential_store.Class) bool {
     return switch (class) {
@@ -82,14 +97,6 @@ pub fn writeNoteForOs(writer: *std.Io.Writer, exit: Exit, os_tag: std.Target.Os.
     return writeNote(writer, exit);
 }
 
-pub fn wrapCommand(allocator: std.mem.Allocator, dialect: bash_readonly.Dialect, command: []const u8) error{OutOfMemory}![]u8 {
-    return switch (dialect) {
-        .posix_sh => std.fmt.allocPrint(allocator, "exec >/dev/null 2>&1\n{s}", .{command}),
-        .powershell => std.fmt.allocPrint(allocator, "& {{\n{s}\n}} *> $null", .{command}),
-        .cmd => std.fmt.allocPrint(allocator, "({s}) >nul 2>&1", .{command}),
-    };
-}
-
 test "the note names the exit code when the command has exited, and says so when it has not" {
     const exited = try note(std.testing.allocator, .{ .exited = 3 });
     defer std.testing.allocator.free(exited);
@@ -159,8 +166,13 @@ test "the output of security in interactive mode is hidden, and a keychain listi
     try std.testing.expect(!hides(credential_store.classify(std.testing.allocator, "echo \"security -i\"")));
 }
 
-test "a POSIX command is sent to the null device, with its own text after the redirection" {
-    const wrapped = try wrapCommand(std.testing.allocator, .posix_sh, "security find-generic-password -s x -w");
-    defer std.testing.allocator.free(wrapped);
-    try std.testing.expectEqualStrings("exec >/dev/null 2>&1\nsecurity find-generic-password -s x -w", wrapped);
+test "null stdio scope nests and restores cleanly" {
+    try std.testing.expect(!isNullStdio());
+    const outer = beginNullStdio();
+    defer endNullStdio(outer);
+    try std.testing.expect(isNullStdio());
+    const inner = beginNullStdio();
+    try std.testing.expect(isNullStdio());
+    endNullStdio(inner);
+    try std.testing.expect(isNullStdio());
 }

@@ -32,6 +32,7 @@ const ppaths = @import("platform").paths;
 const shell_mod = @import("metacodes-guard").core.shell;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
 const monitor_stream = @import("monitor_stream.zig");
+const hidden_output = @import("hidden_output.zig");
 
 pub const JobStatus = enum { running, exited, killed, failed };
 
@@ -520,6 +521,20 @@ pub const JobRegistry = struct {
         errdefer stderr_spool.unlinkAt() catch {};
         defer _ = pfs.close(err_fd);
 
+        const hide = hidden_output.isNullStdio();
+        const null_out_fd = if (hide) pfs.open(ppaths.null_device, .{ .ACCMODE = .WRONLY }, 0) else pfs.invalid_fd;
+        if (hide and null_out_fd < 0) return error.OpenFailed;
+        defer if (null_out_fd >= 0) {
+            _ = pfs.close(null_out_fd);
+        };
+        const null_err_fd = if (hide) pfs.open(ppaths.null_device, .{ .ACCMODE = .WRONLY }, 0) else pfs.invalid_fd;
+        if (hide and null_err_fd < 0) return error.OpenFailed;
+        defer if (null_err_fd >= 0) {
+            _ = pfs.close(null_err_fd);
+        };
+        const child_out_fd = if (hide) null_out_fd else out_fd;
+        const child_err_fd = if (hide) null_err_fd else err_fd;
+
         // 走可移植 platform/process.spawnToFiles(POSIX fork+dup2 / Windows CreateProcessW NO_WINDOW
         // + _get_osfhandle 把落盘 fd 转 HANDLE)。可移植 shell(复刻 codex):POSIX /bin/sh -c;
         // Windows Git Bash 优先,其次附带的 busybox,再次原生 PowerShell/cmd。wrapCommand:PowerShell 前置 UTF-8 输出编码。
@@ -531,7 +546,7 @@ pub const JobRegistry = struct {
         var env_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer env_arena.deinit();
         const env = try shell_mod.bashToolEnvironment(env_arena.allocator());
-        const proc = process.spawnToFilesStopping(argv[0..], out_fd, err_fd, cwd, true, env, supervision.treeStop()) catch |e| return switch (e) {
+        const proc = process.spawnToFilesStopping(argv[0..], child_out_fd, child_err_fd, cwd, true, env, supervision.treeStop()) catch |e| return switch (e) {
             // 子进程自己交代的失败原样上抛:Bash 据此告诉模型是 cwd 没了还是 shell 起不来,
             // 而不是登记一个 exit 127、双空流的 job 让模型去猜。
             error.ChildChdirFailed, error.ChildExecFailed => e,
@@ -567,6 +582,7 @@ pub const JobRegistry = struct {
             .kind = kind,
             .supervision = supervision,
             .spool_dir = self.spool_dir.ref(),
+            .output_hidden = hide,
         };
         try self.registerEntry(entry);
         log.info("job", "bg spawn id={s} cmd={s}", .{ id[0..], preview });
@@ -3220,4 +3236,40 @@ test "no parent that keeps a private spool directory still fails with SpoolDirUn
     const expected_line = try std.fmt.allocPrint(a, "no private spool directory could be created under {s}\n", .{temp});
     defer a.free(expected_line);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(n)], expected_line) != null);
+}
+
+test "JobRegistry null stdio redirects hidden command stdout and stderr to the null device without wrapping syntax" {
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    const prev = hidden_output.beginNullStdio();
+    defer hidden_output.endNullStdio(prev);
+    const cmd = "echo hidden-out\necho hidden-err >&2";
+    const entry = try r.spawnSynchronousOwned(cmd, null, SessionId.single);
+    try std.testing.expect(entry.output_hidden);
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        r.reapExited();
+        const cur = r.get(entry.id[0..]) orelse return error.JobNotFound;
+        if (cur.status != .running) {
+            try std.testing.expectEqual(@as(?i32, 0), cur.exit_code);
+            const out_fd = pfs.openForReading(cur.stdout_path) catch return error.OpenFailed;
+            const out_file = switch (out_fd) {
+                .file => |fd| fd,
+                .special => return error.OpenFailed,
+            };
+            defer _ = pfs.close(out_file);
+            try std.testing.expectEqual(@as(u64, 0), (try pfs.fileInfo(out_file)).size);
+            const err_fd = pfs.openForReading(cur.stderr_path) catch return error.OpenFailed;
+            const err_file = switch (err_fd) {
+                .file => |fd| fd,
+                .special => return error.OpenFailed,
+            };
+            defer _ = pfs.close(err_file);
+            try std.testing.expectEqual(@as(u64, 0), (try pfs.fileInfo(err_file)).size);
+            return;
+        }
+        util_time.sleepMs(10);
+    }
+    return error.JobStillRunning;
 }

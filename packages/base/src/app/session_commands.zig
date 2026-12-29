@@ -6,7 +6,14 @@ pub const ModelSource = enum { command, resolved_command, message };
 pub const ModelError = error{ OutOfMemory, ModelUnavailable };
 pub const ModelResult = union(enum) { selected: []const u8, failed: []const u8 };
 pub const ModeResult = union(enum) { applied: PermissionMode, refused: []const u8 };
-pub const CompactResult = struct { dropped: usize, before: usize, after: usize, context_tokens: usize, threshold: usize };
+pub const CompactResult = struct {
+    dropped: usize,
+    before: usize,
+    after: usize,
+    context_tokens: usize,
+    threshold: usize,
+    save_warning: ?[]const u8 = null,
+};
 
 pub const Commands = struct {
     ctx: *anyopaque,

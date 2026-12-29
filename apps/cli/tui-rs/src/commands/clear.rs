@@ -52,12 +52,17 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.agents.clear();
     state.switcher = crate::app::agents::AgentSwitcher::default();
     state.push_banner();
-    if std::mem::take(&mut state.start) == Start::Settled {
+    let prev_start = std::mem::take(&mut state.start);
+    if prev_start == Start::Settled {
+        state.warning_after_resume = None;
         state.echo_user("/clear");
     } else {
         state
             .transcript
             .push(CellKind::ResultDim, crate::app::sessions::NEW_SESSION);
+        if let Some(text) = state.warning_after_resume.take() {
+            state.transcript.push(CellKind::ResultWarn, &text);
+        }
     }
     crate::app::attach::left_for_new_session(state);
     let mut fx = crate::app::feedback::new_session(state);

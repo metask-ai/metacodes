@@ -6609,7 +6609,15 @@ fn fail(status: u32, message: []const u8, out_error: ?*wire.OwnedBytesV1) u32 {
 
 fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     var buf: [192]u8 = undefined;
-    const message = std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), @errorName(err) }) catch "AgentCore operation failed";
+    const detail: []const u8 = switch (err) {
+        error.NoSpace => "not enough disk space; free some space and try again (NoSpace)",
+        error.NoParentDir => "the session directory no longer exists (NoParentDir)",
+        else => @errorName(err),
+    };
+    const message = if (status == wire.STATUS_CORE_ERROR and (err == error.NoSpace or err == error.NoParentDir))
+        detail
+    else
+        std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), detail }) catch "AgentCore operation failed";
     return fail(status, message, out_error);
 }
 
@@ -8349,6 +8357,7 @@ const SessionBuildConfig = struct {
     permission_mode: core.types.PermissionMode,
     permission_rules: ?core.permission_settings.RuleSetInput,
     workspace: core.agent_session.WorkspaceConfig,
+    raw_workspace_root: ?[]const u8 = null,
     allowed_tools: []const []const u8,
     workspace_scope_id: [64]u8,
     repository_scope_id: ?[64]u8 = null,
@@ -8491,6 +8500,7 @@ const RestoreHostConfig = struct {
     permission_mode: core.types.PermissionMode,
     permission_rules: ?core.permission_settings.RuleSetInput,
     workspace: core.agent_session.WorkspaceConfig,
+    raw_workspace_root: ?[]const u8 = null,
     allowed_tools: []const []const u8,
     mcp_selectors: []const mcp_session.Selector = &.{},
     workspace_scope_id: [64]u8,
@@ -8753,6 +8763,7 @@ fn prepareSavedSessionDirForResume(
             return error.SessionAlreadyOpen;
         },
         error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+        error.SessionDeleted => return error.TranscriptNotFound,
         error.MigrationLockBusy, error.OutOfMemory => |e| return e,
     };
     switch (place) {
@@ -8938,14 +8949,16 @@ fn buildAbiSession(
         resolved.path
     else |_|
         "";
+    const lookup_root = config.raw_workspace_root orelse config.workspace.root;
     const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
     defer allocator.free(session_cwd);
     const saved_id = if (config.transcript) |persistence| persistence.saved_id else null;
     var saved_dir: ?[]u8 = if (saved_id) |id|
-        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, config.workspace.root, session_cwd, id, config.lock_holder_out)
+        try prepareSavedSessionDirForResume(allocator, config.transcript.?.state_root, lookup_root, session_cwd, id, config.lock_holder_out)
     else
         null;
     defer if (saved_dir) |dir| allocator.free(dir);
+    const exact_session_dir: ?[]const u8 = saved_dir orelse if (config.restored_transcript) |rt| rt.claim.dir else null;
     const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
@@ -8970,11 +8983,11 @@ fn buildAbiSession(
         .require_rules_state_root = true,
         .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
-            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } }
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = exact_session_dir } }
         else
             .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
-            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = saved_dir } },
+            .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = session_cwd, .exact_dir = exact_session_dir } },
             else => config.run_journal,
         } else config.run_journal,
         .run_control = config.run_control,
@@ -9003,7 +9016,7 @@ fn buildAbiSession(
             .sessions_root = config.transcript.?.state_root.path,
             .shared_dir = dir,
             .current_dir = saved_dir.?,
-            .raw_cwd = config.workspace.root,
+            .raw_cwd = lookup_root,
             .session_id = saved_id,
         } else null,
     };
@@ -9197,24 +9210,45 @@ fn restoreCheckpointReporting(
         null;
     errdefer if (deletion) |*forgotten| forgotten.remember(allocator);
     if (config.transcript) |persistence| {
+        const lookup_root = config.raw_workspace_root orelse config.workspace.root;
         const session_cwd = try canonicalSessionCwdOwned(allocator, config.workspace.root);
         defer allocator.free(session_cwd);
-        const dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, decoded.descriptor.session_id);
-        defer allocator.free(dir);
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
         runtime.core_runtime.releaseSessionIdReservation(session_id);
+        const shared_dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, session_id);
+        defer allocator.free(shared_dir);
+        const dir = prepareSavedSessionDirForResume(allocator, persistence.state_root, lookup_root, session_cwd, session_id, config.lock_holder_out) catch |err| switch (err) {
+            error.TranscriptNotFound => {
+                supersession.* = .{ .checkpoint_messages = decoded.conversation.len(), .transcript = .missing };
+                return error.CheckpointSuperseded;
+            },
+            else => return err,
+        };
+        defer allocator.free(dir);
+        const left_in_place: ?core.session_migrate.LeftInPlace = if (std.mem.eql(u8, dir, shared_dir)) null else .{
+            .sessions_root = persistence.state_root.path,
+            .shared_dir = shared_dir,
+            .current_dir = dir,
+            .raw_cwd = lookup_root,
+            .session_id = session_id,
+        };
         core.transcript.checkRestorableFormat(dir, allocator) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
         };
         const checkpoint_messages = decoded.conversation.len();
+        const marked_deleted = core.transcript.isSessionDeleted(persistence.state_root.path, session_id.asSlice());
         if (decoded.content_id != null and decoded.content_id.? != .none and core.transcript.isDeleted(dir)) {
             supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
             return error.CheckpointSuperseded;
         }
-        const starts_over = (decoded.content_id == null or decoded.content_id.? == .none) and !core.transcript.hasTranscriptFile(dir);
+        if (decoded.content_id == null and marked_deleted and !core.transcript.hasTranscriptFile(dir)) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
+        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir);
         if (starts_over) try deletion.?.forget();
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
         const own_requests = runtime.handoffs.snapshot();
@@ -9222,6 +9256,13 @@ fn restoreCheckpointReporting(
             error.SessionAlreadyOpen => error.SessionAlreadyOpen,
             error.HandoffInProgress => error.HandoffInProgress,
             else => error.TranscriptBindingFailed,
+        };
+        if (left_in_place) |left| left.confirm() catch |err| switch (err) {
+            error.MigrationLockBusy => return error.MigrationLockBusy,
+            error.TranscriptNotFound => {
+                supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+                return error.CheckpointSuperseded;
+            },
         };
         claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -9238,6 +9279,10 @@ fn restoreCheckpointReporting(
             },
             else => return error.TranscriptBindingFailed,
         };
+        if (inspected == .absent and decoded.content_id == null and core.transcript.isSessionDeleted(persistence.state_root.path, session_id.asSlice())) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
         const plan = catchUpPlan(&decoded, &inspected) orelse {
             supersession.* = .{
                 .checkpoint_messages = checkpoint_messages,
@@ -9248,7 +9293,7 @@ fn restoreCheckpointReporting(
             };
             return error.CheckpointSuperseded;
         };
-        if (inspected == .absent) try deletion.?.forget();
+        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none) try deletion.?.forget();
         restored_transcript = .{
             .session_lock = &session_lock,
             .claim = &claim.?,
@@ -9507,6 +9552,7 @@ fn restoreCheckpointReporting(
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = config.workspace,
+        .raw_workspace_root = config.raw_workspace_root,
         .allowed_tools = config.allowed_tools,
         .workspace_scope_id = config.workspace_scope_id,
         .repository_scope_id = config.repository_scope_id,
@@ -10061,6 +10107,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .permission_mode = mode,
         .permission_rules = initial_permission_rules,
         .workspace = .{ .root = workspace.root, .home = workspace.home, .shell = shell },
+        .raw_workspace_root = root,
         .allowed_tools = allowed,
         .workspace_scope_id = workspace_scope_id,
         .repository_scope_id = repository_scope_id,
@@ -10090,7 +10137,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript_persistence) |p| blk: {
                 const sid = p.saved_id orelse new_session_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), root, sid) catch null;
                 const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
@@ -10297,6 +10344,7 @@ fn sessionRestoreWithState(
             .permission_mode = mode,
             .permission_rules = permission_rules,
             .workspace = .{ .root = workspace.root, .home = workspace.home, .shell = shell },
+            .raw_workspace_root = root,
             .allowed_tools = allowed,
             .mcp_selectors = mcp_selectors,
             .workspace_scope_id = workspace_scope_id,
@@ -10319,6 +10367,7 @@ fn sessionRestoreWithState(
     ) catch |err| {
         if (supersession) |refused| return failSuperseded(refused, out_error);
         if (err == error.HandoffInProgress) return fail(wire.STATUS_SESSION_HANDOFF_IN_PROGRESS, handoff_refusal, out_error);
+        if (err == error.MigrationLockBusy) return fail(wire.STATUS_BUSY, core.session_migrate.moving_elsewhere, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [core.session_lock.MAX_CONFLICT_BYTES]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
@@ -10328,7 +10377,7 @@ fn sessionRestoreWithState(
             defer diag_arena.deinit();
             const info: core.transcript.FormatInfo = if (transcript) |p| blk: {
                 const sid = restored_session_id orelse p.saved_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
-                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), workspace.root, sid) catch null;
+                const found = core.transcript.resolveExistingSessionDirWithLegacyRoot(diag_arena.allocator(), p.state_root, legacySessionsRootOpt(), root, sid) catch null;
                 const dir = if (found) |f| f.path else core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
                 break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
             } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
@@ -16963,6 +17012,36 @@ test "a Session stopped after a turn did not fit on the disk says so, then and o
         try std.testing.expectEqual(did_not_fit, std.mem.eql(u8, fake.poisonedBy(), STOPPED_BY_FULL_DISK));
         try std.testing.expect(fake.facade_poisoned.load(.acquire));
     }
+}
+
+test "failError and reconcileRunFailure name full disk and missing session directory clearly" {
+    var no_space_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&no_space_diag);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, failError(wire.STATUS_CORE_ERROR, error.NoSpace, &no_space_diag));
+    const no_space_text = no_space_diag.ptr.?[0..@intCast(no_space_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, no_space_text, "not enough disk space") != null);
+    try std.testing.expect(!std.mem.eql(u8, no_space_text, "AgentCore error: NoSpace"));
+
+    var fake = AbiSession{
+        .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+        .callback_status = .init(wire.STATUS_OK),
+        .facade_poisoned = .init(false),
+        .core_session = undefined,
+        .run_state_projector = run_state.Projector.init(std.testing.allocator),
+        .last_transcript_outcome = .written,
+    };
+    defer fake.run_state_projector.deinit();
+    fake.run_state_projector.begin(41);
+    var missing_dir_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&missing_dir_diag);
+    try std.testing.expectEqual(
+        wire.STATUS_CORE_ERROR,
+        fake.reconcileRunFailure(.single, 41, wire.STATUS_CORE_ERROR, error.NoParentDir, true, &missing_dir_diag),
+    );
+    const missing_dir_text = missing_dir_diag.ptr.?[0..@intCast(missing_dir_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "session directory no longer exists") != null);
+    try std.testing.expect(!std.mem.startsWith(u8, missing_dir_text, STOPPED_BY_FULL_DISK));
+    try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "LeaseOpenFailed") == null);
 }
 
 test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors only" {

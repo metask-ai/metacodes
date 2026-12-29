@@ -1,0 +1,1 @@
+- Editing `/goal` while temporarily downgraded to an older version now refreshes `goal.json` into the shared session copy after upgrading back, without overwriting a newer shared goal or resurrecting a cleared goal.

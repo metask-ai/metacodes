@@ -1,0 +1,1 @@
+- Redirect stdout and stderr of password-reading `Bash` and `Monitor` commands to the OS null device (`NUL` / `/dev/null`) at process spawn and remove shell-level `hidden_output.wrapCommand` wrapping (`(...) >nul 2>&1` / `& { ... } *> $null`), preventing syntax errors and output escapes on `cmd` and PowerShell.

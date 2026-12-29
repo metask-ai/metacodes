@@ -33,7 +33,7 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub const ProgressFn = *const fn (ctx: ?*const anyopaque, received_bytes: u64, total_bytes: u64) void;
+pub const ProgressFn = *const fn (ctx: ?*anyopaque, received_bytes: u64, total_bytes: u64) void;
 
 pub const Options = struct {
     curl: ?[]const u8 = null,
@@ -48,7 +48,7 @@ pub const Options = struct {
     retries: u32 = 0,
     retry_delay_s: u32 = 1,
     abort: ?*const abort_util.AbortSignal = null,
-    progress_ctx: ?*const anyopaque = null,
+    progress_ctx: ?*anyopaque = null,
     progress_cb: ?ProgressFn = null,
     progress_interval_ms: u64 = default_progress_interval_ms,
 };
@@ -358,14 +358,19 @@ pub const ProgressBridge = struct {
     io: std.Io,
     dest: []const u8,
     max_bytes: u64,
-    user_ctx: ?*const anyopaque,
+    user_ctx: ?*anyopaque,
     cb: ?ProgressFn,
 
     fn tick(ctx: ?*const anyopaque, _: u64, _: []const u8) void {
         const self: *const ProgressBridge = @ptrCast(@alignCast(ctx.?));
         const cb = self.cb orelse return;
-        const st = std.Io.Dir.cwd().statFile(self.io, self.dest, .{}) catch return;
-        cb(self.user_ctx, st.size, self.max_bytes);
+        const size: u64 = if (std.Io.Dir.cwd().statFile(self.io, self.dest, .{})) |st|
+            st.size
+        else |err| switch (err) {
+            error.FileNotFound => 0,
+            else => return,
+        };
+        cb(self.user_ctx, size, self.max_bytes);
     }
 };
 
@@ -855,8 +860,8 @@ test "downloadToFile reports progress deterministically from partial file ticks"
         srv: *TestServer,
         calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         mid_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        fn onProgress(ctx: ?*const anyopaque, received: u64, _: u64) void {
-            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+        fn onProgress(ctx: ?*anyopaque, received: u64, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
             _ = self.calls.fetchAdd(1, .monotonic);
             if (received >= progress_first_chunk.len) {
                 self.mid_bytes.store(received, .monotonic);
@@ -915,4 +920,42 @@ test "downloadToFile enforces wall-clock timeout and removes partial" {
     try testing.expect(time.nowMs() - started < 4_000);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, dest, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, partial, .{}));
+}
+
+test "ProgressBridge.tick reports zero bytes before partial file exists" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const missing = try std.fs.path.join(arena_state.allocator(), &.{ root, "missing.partial" });
+
+    const State = struct {
+        calls: usize = 0,
+        received: u64 = 999,
+        total: u64 = 0,
+
+        fn onProgress(ctx: ?*anyopaque, received: u64, total: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.received = received;
+            self.total = total;
+        }
+    };
+
+    var state: State = .{};
+    const bridge: ProgressBridge = .{
+        .io = testing.io,
+        .dest = missing,
+        .max_bytes = 4096,
+        .user_ctx = @ptrCast(&state),
+        .cb = State.onProgress,
+    };
+    ProgressBridge.tick(@ptrCast(&bridge), 0, "");
+    try testing.expectEqual(@as(usize, 1), state.calls);
+    try testing.expectEqual(@as(u64, 0), state.received);
+    try testing.expectEqual(@as(u64, 4096), state.total);
 }

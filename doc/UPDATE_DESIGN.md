@@ -307,7 +307,13 @@ member, `update_source`, and only a development install writes it:
    - **Never `--force`.**
    - **`--allow-downgrade`** goes only to a unit whose `install --help` names
      it, and only when the release is older than the installed version (a
-     development build can be ahead of the latest release; §4.3).
+     development build can be ahead of the latest release; §4.3). After
+     delegating to an older release succeeds, `update` removes any leftover
+     Lean component files under `<prefix>/libexec/metacodes/` whose digest
+     does not match the target release's pin (plus transient installer
+     leftovers and emptied `libexec/` folders), so downgrades replace or clean
+     Lean without damaging the existing install if delegation fails; `--check`
+     notes this when Lean files are present without modifying disk.
      **`--release-base`** goes to a unit older than 0.18.2, with CloudBase; a
      newer unit records nothing. Units up to 0.5.0 know neither and do not check
      the order, but update has already decided the order itself.
@@ -451,7 +457,10 @@ has them open.
   | Windows | `CreateToolhelp32Snapshot` (gives the parent pid) | `QueryFullProcessImageNameW` | — |
 
   Matching the executable path is exact; `install.sh --uninstall` matches
-  `ps` command lines instead. The update process itself is excluded.
+  `ps` command lines and `ppid` parentage instead, classifying a prefix
+  `bin/metacodes` or `bin/metacodes-runner` process as the TinyKG host only
+  when it is the direct parent of that prefix's `vendor/tinykg/tinykgd`. The
+  update process itself is excluded.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
   `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or (for upgrades
