@@ -53,7 +53,7 @@ fn codeModule(b: *std.Build) *std.Build.Module {
         code.addAfterIncludePath(b.path("packages/base/src/code/compat"));
         // The embedded engine and bridge are private implementation details;
         // AgentCore shared libraries export only their declared public ABI.
-        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", b.pathFromRoot("packages/base/src/code/quickjs_port.h") };
+        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", "packages/base/src/code/quickjs_port.h" };
         code.addCSourceFiles(.{
             .root = quickjs,
             .files = &.{ "quickjs.c", "cutils.c", "dtoa.c", "libregexp.c", "libunicode.c" },
@@ -712,11 +712,11 @@ fn tinyKgContractInfo(b: *std.Build) TinyKgContractInfo {
 fn stageQuickJsSources(b: *std.Build) std.Build.LazyPath {
     const Pinned = struct { path: []const u8 };
     const pinned = parseJsonFile(b, struct { files: []const Pinned, patches: []const Pinned }, "vendor/quickjs/manifest.json");
-    const stage = b.addSystemCommand(&.{ if (@import("builtin").os.tag == .windows) "python" else "python3", "scripts/stage_quickjs_sources.py", "--out" });
-    stage.setCwd(b.path("."));
+    const stage = b.addSystemCommand(&.{if (@import("builtin").os.tag == .windows) "python" else "python3"});
+    stage.addFileArg(b.path("scripts/stage_quickjs_sources.py"));
+    stage.addArg("--out");
     const out = stage.addOutputDirectoryArg("quickjs");
-    agentcore.isolateStagingHome(stage, "quickjs-stage");
-    stage.addFileInput(b.path("scripts/stage_quickjs_sources.py"));
+    agentcore.isolatePortableStagingHome(stage, "quickjs-stage");
     stage.addFileInput(b.path("vendor/quickjs/manifest.json"));
     for (pinned.files) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
     for (pinned.patches) |item| stage.addFileInput(b.path(b.fmt("vendor/quickjs/{s}", .{item.path})));
@@ -1593,7 +1593,9 @@ pub fn build(b: *std.Build) void {
         ).step),
         .bundled => |input| {
             const python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-            const stage = b.addSystemCommand(&.{ python, "scripts/stage_tinykg_binary.py", "bundled", "--binary" });
+            const stage = b.addSystemCommand(&.{python});
+            stage.addFileArg(b.path("scripts/stage_tinykg_binary.py"));
+            stage.addArgs(&.{ "bundled", "--binary" });
             stage.addFileArg(b.path(input.path));
             stage.addArgs(&.{"--manifest"});
             stage.addFileArg(b.path("vendor/tinykg/manifest.json"));
@@ -1620,7 +1622,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
-            agentcore.isolateStagingHome(stage, "tinykg-stage");
+            agentcore.isolatePortableStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -1643,7 +1645,9 @@ pub fn build(b: *std.Build) void {
                 .source_sha256 = input.sha256,
             };
             if (bundledTinyKgForTarget(b, target.result, "daemon")) |daemon| {
-                const daemon_stage = b.addSystemCommand(&.{ python, "scripts/stage_tinykg_binary.py", "bundled", "--binary" });
+                const daemon_stage = b.addSystemCommand(&.{python});
+                daemon_stage.addFileArg(b.path("scripts/stage_tinykg_binary.py"));
+                daemon_stage.addArgs(&.{ "bundled", "--binary" });
                 const daemon_path = b.path(daemon.path);
                 daemon_stage.addFileArg(daemon_path);
                 daemon_stage.addArgs(&.{"--manifest"});
@@ -1657,7 +1661,7 @@ pub fn build(b: *std.Build) void {
                 const staged_daemon = daemon_stage.addOutputFileArg(daemon_name);
                 daemon_stage.addArg("--receipt");
                 const staged_daemon_receipt = daemon_stage.addOutputFileArg("tinykgd.provenance.json");
-                agentcore.isolateStagingHome(daemon_stage, "tinykgd-stage");
+                agentcore.isolatePortableStagingHome(daemon_stage, "tinykgd-stage");
                 const install_daemon = b.addInstallFileWithDir(staged_daemon, .{ .custom = "vendor/tinykg" }, daemon_name);
                 const install_daemon_receipt = b.addInstallFileWithDir(staged_daemon_receipt, .{ .custom = "vendor/tinykg" }, "tinykgd.provenance.json");
                 // Not part of the default (development) install step; the
@@ -1676,7 +1680,9 @@ pub fn build(b: *std.Build) void {
                 @panic("a TinyKG binary can only be staged on its native target runner");
             }
             const python = if (@import("builtin").os.tag == .windows) "python" else "python3";
-            const stage = b.addSystemCommand(&.{ python, "scripts/stage_tinykg_binary.py", "explicit", "--binary" });
+            const stage = b.addSystemCommand(&.{python});
+            stage.addFileArg(b.path("scripts/stage_tinykg_binary.py"));
+            stage.addArgs(&.{ "explicit", "--binary" });
             stage.addFileArg(.{ .cwd_relative = input.path });
             stage.addArgs(&.{ "--expected-sha256", input.sha256, "--contract" });
             stage.addFileArg(b.path("deps/tinykg.json"));
@@ -1689,7 +1695,7 @@ pub fn build(b: *std.Build) void {
             const staged_binary = stage.addOutputFileArg(bin_name);
             stage.addArg("--receipt");
             const staged_receipt = stage.addOutputFileArg("tinykg.provenance.json");
-            agentcore.isolateStagingHome(stage, "tinykg-stage");
+            agentcore.isolatePortableStagingHome(stage, "tinykg-stage");
             const install_binary = b.addInstallFileWithDir(
                 staged_binary,
                 .{ .custom = "vendor/tinykg" },
@@ -3571,6 +3577,7 @@ pub fn build(b: *std.Build) void {
 
     agentcore.requireIsolatedHomes(b, agentcore_outputs.agentcore_gate_step);
     addLayerCheck(b, gate_static_step, units_test_step);
+    agentcore.relativizeCCompilePaths(b);
     addScriptSuiteInventoryCheck(b, gate_static_step);
 }
 
