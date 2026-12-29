@@ -4636,8 +4636,11 @@ test "journal rotates aside when full or oversized under record_abandoned and st
     try std.testing.expect(pfs.exists(rotated_path.ptr));
     const fresh_fd = pfs.open(journal_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expect(fresh_fd >= 0);
-    defer _ = pfs.close(fresh_fd);
-    const summary = try validateFd(fresh_fd, sid, null, null);
+    const summary = validateFd(fresh_fd, sid, null, null) catch |err| {
+        _ = pfs.close(fresh_fd);
+        return err;
+    };
+    _ = pfs.close(fresh_fd);
     try std.testing.expect(summary.complete);
     try std.testing.expectEqual(@as(u64, 2), summary.records);
 
