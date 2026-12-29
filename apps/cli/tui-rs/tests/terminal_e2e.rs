@@ -1636,3 +1636,42 @@ fn ctrl_z_writes_no_title_when_titles_are_off() {
     assert_eq!(s.count(TITLE_SAVE), 0);
     assert_eq!(s.count(TITLE_SET), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn unclosed_bracketed_paste_recovers_so_typing_and_ctrl_c_still_work() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~unterminated paste body");
+    s.wait_for("unclosed paste flushed after idle wait", |s| {
+        s.draft_lines().join("").contains("unterminated paste body")
+    });
+    s.send(b" after");
+    s.wait_for("typing works after unclosed paste", |s| {
+        s.draft_lines()
+            .join("")
+            .contains("unterminated paste body after")
+    });
+    s.send(CTRL_C);
+    s.wait_for("ctrl-c clears draft after unclosed paste", |s| {
+        s.draft_lines() == [""]
+    });
+    quit(&mut s);
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_immediately_breaks_out_of_an_unclosed_bracketed_paste() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~stuck");
+    s.settle(Duration::from_millis(50));
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(50));
+    s.send(b"ok");
+    s.wait_for(
+        "typing works after ctrl-c broke out of unclosed paste",
+        |s| s.draft_lines() == ["ok"],
+    );
+    quit(&mut s);
+}

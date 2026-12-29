@@ -1394,6 +1394,65 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
 }
 
 #[test]
+fn logout_when_not_signed_in_does_not_rebind_or_clear_the_active_route() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::app::reports::Purpose;
+    use metacodes_tui::kernel::Reply;
+
+    let is_metask_rebind = |fx: &[Effect]| {
+        fx.iter().any(|e| {
+            matches!(
+                e,
+                Effect::Kernel(Ask::Rebind {
+                    purpose: Purpose::MetaskSignedOut,
+                    ..
+                })
+            )
+        })
+    };
+
+    let mut d = driver("");
+    d.state.current_offer = Some(metacodes_tui::app::model_picker::Offer {
+        offer_id: "o-metask".into(),
+        provider: "metask".into(),
+        model: "test-model".into(),
+        ..Default::default()
+    });
+    d.state.credential_label = Some("--api-key".into());
+    let fx = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into(),
+        )),
+    );
+    assert!(!is_metask_rebind(&fx), "{fx:?}");
+    assert_eq!(last(&d).1, "No Metask sign-in was stored.");
+    assert_eq!(d.state.info.unbound, None);
+    assert_eq!(
+        d.state.current_offer.as_ref().map(|o| o.model.as_str()),
+        Some("test-model")
+    );
+    let fx_removed = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            r#"{"provider":"metask","known":true,"removed":{"session":true,"auth_file":false,"key":false},"revocation":"none","default_cleared":false,"api_key_env":false}"#.into(),
+        )),
+    );
+    assert!(is_metask_rebind(&fx_removed), "{fx_removed:?}");
+    let fx_default = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            r#"{"provider":"metask","known":true,"removed":{"session":false,"auth_file":false,"key":false},"revocation":"none","default_cleared":true,"api_key_env":false}"#.into(),
+        )),
+    );
+    assert!(is_metask_rebind(&fx_default), "{fx_default:?}");
+}
+
+#[test]
 fn commands_this_interface_does_not_list_go_to_the_model_with_a_hint() {
     for line in [
         "/btw what is this file for",
