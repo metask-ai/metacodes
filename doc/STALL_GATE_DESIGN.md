@@ -53,6 +53,12 @@ Each counted slot yields:
     action itself. The acknowledgement text carries nothing the model did not
     choose, and two different edits can return byte-identical
     acknowledgements, which would wrongly look like a repeat.
+  * A read-only query tool (built-in `.read` tools other than polling/control
+    tools `BashOutput`, `TaskOutput`, and `KillShell`, plus Host tools
+    declared with `.read` category) gets `H('Q' ‖ tool ‖ 0 ‖ input ‖ 0 ‖ normalize(content))`,
+    so querying distinct targets that happen to return identical text (such as
+    `AVAILABLE` or empty search results) counts as progress while repeating
+    the same query and answer stays stale.
   * Any other result gets `H('O' ‖ tool ‖ 0 ‖ normalize(content))`.
     `normalize` drops the digits of numeric fields that are the host's own
     bookkeeping, not facts about the job; the field names stay in the key.
