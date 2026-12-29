@@ -1450,6 +1450,10 @@ removable by running uninstall again), and 2 means a usage error.
   `Compacting conversation…` with the seconds it has taken, the prompt keeps
   taking input, and a message typed meanwhile is sent once compaction ends.
   Esc stops it and prints `Compaction cancelled; history was not changed.`
+  Shell commands started with `!` run the same way on a worker thread while
+  the line above the prompt reads `Running shell command…`: `Esc` or `Ctrl+C`
+  interrupts the running command immediately and prints `Interrupted`,
+  cancelling held commands while keeping waiting plain messages.
   The second class keeps one choice of each kind until the reply ends: a
   later `/model` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the

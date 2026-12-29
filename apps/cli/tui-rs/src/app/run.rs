@@ -542,7 +542,10 @@ impl Patience {
                 self.closed_at.get_or_insert_with(Instant::now);
             }
             Ok(Incoming::Kernel(
-                KernelMsg::Event(_) | KernelMsg::RunEnded(_) | KernelMsg::Compacted(_),
+                KernelMsg::Event(_)
+                | KernelMsg::RunEnded(_)
+                | KernelMsg::Compacted(_)
+                | KernelMsg::ShellDone(_),
             )) => clock.progressed(),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(wait),
@@ -1521,7 +1524,11 @@ fn apply<K: Kernel>(
                 kernel.update_permission_rules(&rules),
             ));
         }
-        Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
+        Effect::RunShell(command) => {
+            if let Err(err) = kernel.start_shell(&command) {
+                return Some(Event::ShellDone(Err(err)));
+            }
+        }
         Effect::Feedback(job) => return super::feedback::perform(kernel, job),
         Effect::TerminalSetup(args) => {
             let mut full = vec!["terminal-setup".to_string()];
@@ -1551,6 +1558,7 @@ fn apply<K: Kernel>(
         Effect::RunFinished => return super::calls::finish_run(kernel),
         Effect::InterviewFinished => kernel.interview_finished(),
         Effect::CompactFinished => kernel.compact_finished(),
+        Effect::ShellFinished => kernel.shell_finished(),
         Effect::RefreshOpenRouter(trigger) => {
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(started));
