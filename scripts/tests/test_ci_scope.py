@@ -3008,7 +3008,9 @@ class TuiKernelTest(unittest.TestCase):
                                   cwd=temp, capture_output=True, text=True, timeout=60)
 
     def test_the_kernel_tests_get_the_session_peer_built_from_this_tree(self) -> None:
-        self.assertIn('zig build session-peer -Dtarget="$target" -Doptimize=ReleaseSafe', self.session_peer_step())
+        step = self.session_peer_step()
+        self.assertIn('zig build session-peer -Dtarget="$target" --prefix', step)
+        self.assertNotIn("-Doptimize=", step)
         share = (ROOT / "apps/cli/tui-rs/tests/kernel_share.rs").read_text(encoding="utf-8")
         self.assertIn('const PEER_ENV: &str = "METACODES_SESSION_PEER";', share)
         for windows, name in (("0", "session_peer"), ("1", "session_peer.exe")):
