@@ -441,9 +441,7 @@ test "L2 Gemini base_url ending in /v1beta does not duplicate /v1beta in request
     for (suffixes) |suffix| {
         var srv = try harness.MockServer.startCassette(&[_][]const u8{GEMINI_TEXT_SSE}, 0);
         defer srv.stop();
-        const origin = try srv.urlOwned(a);
-        defer a.free(origin);
-        const base = try std.fmt.allocPrint(a, "{s}{s}", .{ origin, suffix });
+        const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ srv.port, suffix });
         defer a.free(base);
 
         var io_rt = @import("platform").signal.threadedIo(a, .{});
