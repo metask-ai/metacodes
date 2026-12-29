@@ -13338,18 +13338,18 @@ test "resuming after SIGKILL mid-tool-use sends valid stubbed history and does n
         c.* = '/';
     };
 
-    const sid = session_id_mod.gen();
+    const sid = transcript.genSessionId();
     var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
     defer writer.deinit();
 
     var interrupted = Conversation.init(a);
     defer interrupted.deinit();
     try interrupted.appendText(.user, "write the file");
-    const tool_blocks = try a.alloc(msg_mod.ContentBlock, 1);
+    const tool_blocks = try a.alloc(msg.Block, 1);
     tool_blocks[0] = .{ .tool_use = .{
         .id = try a.dupe(u8, "tu_interrupted"),
         .name = try a.dupe(u8, "Write"),
-        .input_json = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"boom\"}}", .{marker_json_path}),
+        .input = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"boom\"}}", .{marker_json_path}),
     } };
     try interrupted.append(.{ .role = .assistant, .blocks = tool_blocks });
     try std.testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&interrupted));
@@ -13494,7 +13494,7 @@ test "resuming after SIGKILL with trailing user-only prompt merges history clean
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
 
-    const sid = session_id_mod.gen();
+    const sid = transcript.genSessionId();
     var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
     defer writer.deinit();
 
@@ -13624,7 +13624,7 @@ test "step_persist final run-end flush does not rewrite already-flushed messages
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
 
-    const sid = session_id_mod.gen();
+    const sid = transcript.genSessionId();
     var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
     defer writer.deinit();
 
@@ -13645,7 +13645,7 @@ test "step_persist final run-end flush does not rewrite already-flushed messages
             const self: *@This() = @ptrCast(@alignCast(ctx));
             defer self.step += 1;
             if (self.sends == 1 and self.step == 0) {
-                return .{ .tool_use_complete = .{
+                return .{ .tool_use_start = .{
                     .id = try self.allocator.dupe(u8, "tu_no_rewrite"),
                     .name = try self.allocator.dupe(u8, "DefinitelyUnknown"),
                     .input_json = try self.allocator.dupe(u8, "{}"),
