@@ -9210,11 +9210,16 @@ fn restoreCheckpointReporting(
             else => error.TranscriptBindingFailed,
         };
         const checkpoint_messages = decoded.conversation.len();
+        const marked_deleted = core.transcript.isSessionDeleted(persistence.state_root.path, session_id.asSlice());
         if (decoded.content_id != null and decoded.content_id.? != .none and core.transcript.isDeleted(dir)) {
             supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
             return error.CheckpointSuperseded;
         }
-        const starts_over = (decoded.content_id == null or decoded.content_id.? == .none) and !core.transcript.hasTranscriptFile(dir);
+        if (decoded.content_id == null and marked_deleted and !core.transcript.hasTranscriptFile(dir)) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
+        const starts_over = decoded.content_id != null and decoded.content_id.? == .none and !core.transcript.hasTranscriptFile(dir);
         if (starts_over) try deletion.?.forget();
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
         const own_requests = runtime.handoffs.snapshot();
@@ -9238,6 +9243,10 @@ fn restoreCheckpointReporting(
             },
             else => return error.TranscriptBindingFailed,
         };
+        if (inspected == .absent and decoded.content_id == null and core.transcript.isSessionDeleted(persistence.state_root.path, session_id.asSlice())) {
+            supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+            return error.CheckpointSuperseded;
+        }
         const plan = catchUpPlan(&decoded, &inspected) orelse {
             supersession.* = .{
                 .checkpoint_messages = checkpoint_messages,
@@ -9248,7 +9257,7 @@ fn restoreCheckpointReporting(
             };
             return error.CheckpointSuperseded;
         };
-        if (inspected == .absent) try deletion.?.forget();
+        if (inspected == .absent and decoded.content_id != null and decoded.content_id.? == .none) try deletion.?.forget();
         restored_transcript = .{
             .session_lock = &session_lock,
             .claim = &claim.?,

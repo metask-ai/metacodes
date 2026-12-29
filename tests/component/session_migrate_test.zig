@@ -809,6 +809,73 @@ test "L2 session_migrate: App resume falls back to legacy dir with full history 
     }
 }
 
+test "L2 session_migrate: resuming a session deleted after lookup fails without clearing the deletion marker or recreating its directory" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(a, "{s}/old-state", .{base});
+    defer a.free(old_root);
+    const new_root = try std.fmt.allocPrint(a, "{s}/new-sessions", .{base});
+    defer a.free(new_root);
+
+    const cwd = try util_fs.getCwd(a);
+    defer a.free(cwd);
+    const sid = transcript.genSessionId();
+    const old_dir = try transcript.sessionDir(a, .{ .path = old_root }, cwd, sid);
+    defer a.free(old_dir);
+    const new_dir = try transcript.sessionDir(a, .{ .path = new_root }, cwd, sid);
+    defer a.free(new_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"test-model\",\"last_modified_ns\":10,\"message_count\":2,\"title_guess\":\"deleted\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr =
+        "{\"role\":\"user\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+        "{\"role\":\"assistant\",\"delivered\":true,\"blocks\":[{\"type\":\"text\",\"text\":\"second\"}]}\n";
+    try writeFile(a, old_dir, "meta.json", meta);
+    try writeFile(a, old_dir, "transcript.jsonl", tr);
+    try writeFile(a, new_dir, "meta.json", meta);
+    try writeFile(a, new_dir, "transcript.jsonl", tr);
+
+    var outcome = try transcript.deleteSessionEverywhere(a, .{ .path = new_root }, null, cwd, sid);
+    outcome.deinit(a);
+    try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+    try std.testing.expect(!try pathExists(a, new_dir));
+
+    util_state_root.resetForTest();
+    defer util_state_root.resetForTest();
+    try util_state_root.setLegacySessionsRoot(old_root);
+
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var config = runner.startup.parseArgsForTest(&.{
+            "metacodes",
+            "--base-url",
+            "http://127.0.0.1:9/v1/messages",
+            "--model",
+            "test-model",
+            "--no-lsp",
+        }, arena, noHelpFn);
+        config.state_root = old_root;
+        config.sessions_root = new_root;
+        config.session_id = sid.asSlice();
+        config.resume_session = .{ .query = sid.asSlice() };
+        const app = try runner.app_module.App.init(arena, std.testing.io, config, "test-key");
+        defer app.deinit();
+
+        try std.testing.expectError(error.TranscriptNotFound, app.resumePersistedConversation());
+        try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+        try std.testing.expect(!try pathExists(a, new_dir));
+    }
+
+    var mig = try session_migrate.runStartupMigration(a, old_root, new_root);
+    defer mig.deinit(a);
+    try std.testing.expect(transcript.isSessionDeleted(new_root, sid.asSlice()));
+    try std.testing.expect(!try pathExists(a, new_dir));
+}
+
 test "L2 session_migrate: SessionHost resume enforces SessionLocked as SessionAlreadyOpen and falls back cleanly to legacy dir on migration failure" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
