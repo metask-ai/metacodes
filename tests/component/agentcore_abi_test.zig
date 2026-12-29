@@ -41369,6 +41369,7 @@ const AbnormalStopCase = struct {
     code: []const u8,
     message: ?[]const u8 = null,
     category: sdk.protocol.ModelErrorCategory = .unknown,
+    expected_requests: usize = 1,
 };
 
 const ABNORMAL_PARTIAL = "PARTIAL_LEAK_MARK";
@@ -41387,7 +41388,10 @@ fn expectAbnormalStop(case: AbnormalStopCase) !void {
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = try rootPath(&tmp, &root_buf);
-    var server = try harness.MockServer.startCassette(&.{ case.reply, case.reply }, 0);
+    const replies = try a.alloc([]const u8, case.expected_requests + 1);
+    defer a.free(replies);
+    @memset(replies, case.reply);
+    var server = try harness.MockServer.startCassette(replies, 0);
     defer server.stop();
     server.extra_response_headers = "x-request-id: req-1742\r\n";
     const url = try server.urlOwned(a);
@@ -41399,7 +41403,7 @@ fn expectAbnormalStop(case: AbnormalStopCase) !void {
 
     const result = try fixture.runTextTurns(1, "first question", 4);
     try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
-    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(case.expected_requests, server.requestCount());
     var message_buf: [160]u8 = undefined;
     try probe.expect(1, .{
         .category = case.category,
@@ -41408,10 +41412,11 @@ fn expectAbnormalStop(case: AbnormalStopCase) !void {
         .http_status = 200,
         .request_id = "req-1742",
         .retry = .not_retryable,
+        .attempts = @intCast(case.expected_requests),
     });
 
     _ = try fixture.runTextTurns(2, "second question", 1);
-    const body = try requestBody(server, 1);
+    const body = try requestBody(server, case.expected_requests);
     try std.testing.expect(contains(body, "second question"));
     try std.testing.expect(!contains(body, ABNORMAL_PARTIAL));
 }
@@ -41434,7 +41439,8 @@ test "L2 #1742 an answer the provider stops abnormally ends the Run with its own
         .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "content_filter", .reply = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ ABNORMAL_PARTIAL ++ "\"}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n" },
         .{ .provider = wire.PROVIDER_OPENAI, .protocol = wire.OPENAI_PROTOCOL_RESPONSES, .code = "refusal", .message = "I cannot help.", .reply = "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot help.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\"}}\n\n" },
         .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"SAFETY\"}]}\n\n" },
-        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .expected_requests = 2, .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
+        .{ .provider = wire.PROVIDER_GEMINI, .code = "MALFORMED_FUNCTION_CALL", .message = "Malformed function call.", .reply = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" ++ ABNORMAL_PARTIAL ++ "\"}]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\",\"finishMessage\":\"Malformed function call.\"}]}\n\n" },
         .{ .provider = wire.PROVIDER_GEMINI, .code = "SAFETY", .reply = "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n" },
         .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "content_filtered", .reply = filtered },
         .{ .provider = wire.PROVIDER_BEDROCK, .model = bedrock_model, .code = "malformed_tool_use", .reply = malformed },
