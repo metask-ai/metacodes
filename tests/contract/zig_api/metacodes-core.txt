@@ -11063,6 +11063,7 @@ metacodes-core.tools.ToolMeta.kind: ToolExecutorKind
 metacodes-core.tools.ToolMeta.category: ToolCategory
 metacodes-core.tools.ToolMeta.replay: ReplayDeclaration
 metacodes-core.tools.ToolMeta.prefetch_safe: bool
+metacodes-core.tools.ToolMeta.read_only_hint: bool = false
 metacodes-core.tools.ToolDispatchOutcome: union(enum)
 metacodes-core.tools.ToolDispatchOutcome.ok: ToolResultBody
 metacodes-core.tools.ToolDispatchOutcome.host_failed: ?[]u8
@@ -11604,6 +11605,7 @@ metacodes-core.tools_dynamic.DynToolEntry.deferred: bool = false
 metacodes-core.tools_dynamic.DynToolEntry.mcp_server: ?[]const u8 = null
 metacodes-core.tools_dynamic.DynToolEntry.borrowed_input_schema: ?json.InputSchema = null
 metacodes-core.tools_dynamic.DynToolEntry.category: ?ToolCategory = null
+metacodes-core.tools_dynamic.DynToolEntry.read_only_hint: bool = false
 metacodes-core.tools_dynamic.DynToolEntry.retired: std.atomic.Value(bool) = .init(false)
 metacodes-core.tools_dynamic.DynToolEntry.isLive: fn isLive(self: *const DynToolEntry) bool
 metacodes-core.tools_dynamic.DynToolEntry.definition: fn definition(self: *const DynToolEntry) json.ToolDefinition
@@ -11632,6 +11634,8 @@ metacodes-core.tools_dynamic.DynRegistry.registerBody: fn registerBody( self: *D
 metacodes-core.tools_dynamic.DynRegistry.registerMcp: fn registerMcp( self: *DynRegistry, name: []const u8, description: []const u8, required_fields: []const []const u8, execute: DynExecuteFn, ctx_ptr: ?*anyopaque, server_name: []const u8, ) !void
 metacodes-core.tools_dynamic.DynRegistry.registerMcpBody: fn registerMcpBody( self: *DynRegistry, name: []const u8, description: []const u8, required_fields: []const []const u8, execute: DynExecuteBodyFn, ctx_ptr: ?*anyopaque, server_name: []const u8, ) !void
 metacodes-core.tools_dynamic.DynRegistry.registerMcpDefinitionBody: fn registerMcpDefinitionBody( self: *DynRegistry, definition: json.ToolDefinition, execute: DynExecuteBodyFn, ctx_ptr: ?*anyopaque, server_name: []const u8, ) !void
+metacodes-core.tools_dynamic.DynRegistry.setMcpReadOnlyHint: fn setMcpReadOnlyHint(self: *DynRegistry, name: []const u8, value: bool) void
+metacodes-core.tools_dynamic.DynRegistry.isMcpReadOnlyHint: fn isMcpReadOnlyHint(self: *const DynRegistry, name: []const u8) bool
 metacodes-core.tools_dynamic.DynRegistry.registerBorrowedDefinition: fn registerBorrowedDefinition( self: *DynRegistry, definition: json.ToolDefinition, execute: DynExecuteFn, ctx_ptr: ?*anyopaque, native_category: ToolCategory, ) !void
 metacodes-core.tools_dynamic.DynRegistry.registerBorrowedDefinitionBody: fn registerBorrowedDefinitionBody( self: *DynRegistry, definition: json.ToolDefinition, execute: DynExecuteBodyFn, ctx_ptr: ?*anyopaque, native_category: ToolCategory, ) !void
 metacodes-core.tools_dynamic.DynRegistry.find: fn find(self: *const DynRegistry, name: []const u8) ?*const DynToolEntry
@@ -13171,6 +13175,8 @@ metacodes-core.mcp_protocol.canonical.CLASSIC_2025_11_VERSION: const = "2025-11-
 metacodes-core.mcp_protocol.canonical.CLASSIC_2025_06_VERSION: const = "2025-06-18"
 metacodes-core.mcp_protocol.canonical.CLASSIC_2025_03_VERSION: const = "2025-03-26"
 metacodes-core.mcp_protocol.canonical.CLASSIC_2024_11_VERSION: const = "2024-11-05"
+metacodes-core.mcp_protocol.canonical.isReadOnlyAnnotationValue: fn isReadOnlyAnnotationValue(value: ?std.json.Value) bool
+metacodes-core.mcp_protocol.canonical.isReadOnlyAnnotationsJson: fn isReadOnlyAnnotationsJson(annotations_json: ?[]const u8) bool
 metacodes-core.mcp_protocol.canonical.Limits: struct
 metacodes-core.mcp_protocol.canonical.Limits.max_frame_bytes: usize = 8 * 1024 * 1024
 metacodes-core.mcp_protocol.canonical.Limits.max_tools: usize = 1024

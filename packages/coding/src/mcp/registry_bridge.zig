@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const McpClient = @import("client.zig").McpClient;
+const canonical = @import("canonical.zig");
 const naming = @import("metacodes-guard").mcp.naming;
 const param_headers = @import("param_headers.zig");
 const tool_invocation = @import("tool_invocation.zig");
@@ -163,6 +164,7 @@ pub const McpSession = struct {
                 .deferred = true,
                 .mcp_server = server_prefix,
             }, executeMcpToolBody, binding, server_prefix);
+            registry.setMcpReadOnlyHint(full_name, canonical.isReadOnlyAnnotationValue(tool_v.object.get("annotations")));
             self.bindings.appendAssumeCapacity(binding);
         }
     }
@@ -393,6 +395,12 @@ test "registerToolsFromJson: every tool a server lists is classified execute, wh
         try testing.expectEqual(@as(?ToolCategory, .execute), reg.category(entry.name));
     }
     try testing.expectEqual(@as(?ToolCategory, .execute), reg.category("mcp__knowforge__list_knowledge_bases"));
+    try testing.expect(reg.isMcpReadOnlyHint("mcp__knowforge__list_knowledge_bases"));
+    for (reg.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.name, "mcp__knowforge__list_knowledge_bases")) {
+            try testing.expect(!reg.isMcpReadOnlyHint(entry.name));
+        }
+    }
 }
 
 test "registerToolsFromJson: 根形状不对整体报错,不留半注册" {

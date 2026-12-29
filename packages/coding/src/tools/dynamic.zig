@@ -69,6 +69,7 @@ pub const DynToolEntry = struct {
     /// fallback (`permission/category.zig`): the Skill tool, and the
     /// per-server resource tools `McpSession.registerResourceTools` adds.
     category: ?ToolCategory = null,
+    read_only_hint: bool = false,
     retired: std.atomic.Value(bool) = .init(false),
 
     pub fn isLive(self: *const DynToolEntry) bool {
@@ -299,6 +300,19 @@ pub const DynRegistry = struct {
     /// used for lookup/display are still copied; nested schema storage remains
     /// borrowed so arbitrary JSON Schema can be advertised without a lossy
     /// required-fields projection.
+    pub fn setMcpReadOnlyHint(self: *DynRegistry, name: []const u8, value: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.findLocked(name) orelse return;
+        if (entry.mcp_server == null) return;
+        entry.read_only_hint = value;
+    }
+
+    pub fn isMcpReadOnlyHint(self: *const DynRegistry, name: []const u8) bool {
+        const entry = self.find(name) orelse return false;
+        return entry.mcp_server != null and entry.read_only_hint;
+    }
+
     pub fn registerBorrowedDefinition(
         self: *DynRegistry,
         definition: json.ToolDefinition,
