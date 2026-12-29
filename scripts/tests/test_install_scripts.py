@@ -569,7 +569,19 @@ class InstallShTest(unittest.TestCase):
 
             code, err, _ = self.install(None, prefix, "--uninstall")
             self.assertNotEqual(code, 0, err)
-            self.assertIn("project-rules", err)
+            self.assertIn(f"({(prefix / 'state' / 'projects').resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("standalone project-rules without projects or sessions ancestor is matched directly"):
+            prefix = self.write_install_record(self.tmp / "opt" / "fallback-standalone-rules", version="0.10.0")
+            rule = prefix / "state" / "custom" / "project-rules" / "rule.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_text("rule", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall")
+            self.assertNotEqual(code, 0, err)
+            self.assertIn(f"({rule.parent.resolve()})", err)
             self.assertIn("manually", err)
             self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
 
@@ -585,9 +597,22 @@ class InstallShTest(unittest.TestCase):
 
             code, err, _ = self.install(None, prefix, "--uninstall")
             self.assertNotEqual(code, 0, err)
-            self.assertIn("session data", err)
+            self.assertIn(f"({(prefix / 'state' / 'projects').resolve()})", err)
             self.assertIn("manually", err)
             self.assertEqual(transcript.read_text(encoding="utf-8"), "{}\n")
+
+        for transcript_name in ("transcript.jsonl", "transcript.jsonl.1"):
+            with self.subTest(f"standalone {transcript_name} without projects or sessions ancestor is matched directly"):
+                prefix = self.write_install_record(self.tmp / "opt" / f"fallback-standalone-{transcript_name}")
+                transcript = prefix / "state" / "custom" / transcript_name
+                transcript.parent.mkdir(parents=True)
+                transcript.write_text("{}\n", encoding="utf-8")
+
+                code, err, _ = self.install(None, prefix, "--uninstall")
+                self.assertNotEqual(code, 0, err)
+                self.assertIn(f"({transcript.resolve()})", err)
+                self.assertIn("manually", err)
+                self.assertEqual(transcript.read_text(encoding="utf-8"), "{}\n")
 
         with self.subTest("missing binary refuses when sessions directory has data"):
             prefix = self.write_install_record(self.tmp / "opt" / "fallback-sessions")
@@ -597,7 +622,7 @@ class InstallShTest(unittest.TestCase):
 
             code, err, _ = self.install(None, prefix, "--uninstall")
             self.assertNotEqual(code, 0, err)
-            self.assertIn("session data", err)
+            self.assertIn(f"({(prefix / 'state' / 'sessions').resolve()})", err)
             self.assertIn("manually", err)
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
@@ -615,7 +640,7 @@ class InstallShTest(unittest.TestCase):
                 if sealed.exists():
                     sealed.chmod(0o755)
                 self.assertNotEqual(code, 0, err)
-                self.assertIn("cannot inspect", err)
+                self.assertIn(f"cannot inspect {prefix.resolve()} for project rules or session data", err)
                 self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
                 self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
 
@@ -636,32 +661,35 @@ class InstallShTest(unittest.TestCase):
         with self.subTest("prefix contains METASK_HOME"):
             prefix = self.write_install_record(self.tmp / "opt" / "contains-metask")
             shared = prefix / "state" / ".metask"
-            marker = shared / "sessions" / "keep.txt"
+            marker = shared / "marker.txt"
             marker.parent.mkdir(parents=True)
             marker.write_text("keep", encoding="utf-8")
             code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
             self.assertNotEqual(code, 0, err)
+            self.assertIn("it overlaps the shared metask directory", err)
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
         with self.subTest("prefix inside METASK_HOME"):
             shared = self.tmp / "shared-metask"
-            marker = shared / "sessions" / "keep.txt"
+            marker = shared / "marker.txt"
             marker.parent.mkdir(parents=True)
             marker.write_text("keep", encoding="utf-8")
             prefix = self.write_install_record(shared / "install")
             code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
             self.assertNotEqual(code, 0, err)
+            self.assertIn("it overlaps the shared metask directory", err)
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
             self.assertTrue(prefix.is_dir())
 
         with self.subTest("prefix inside default HOME/.metask"):
             default_metask = self.tmp / "home" / ".metask"
-            marker = default_metask / "sessions" / "keep.txt"
+            marker = default_metask / "marker.txt"
             marker.parent.mkdir(parents=True)
             marker.write_text("keep", encoding="utf-8")
             prefix = self.write_install_record(default_metask / "install")
             code, err, _ = self.install(None, prefix, "--uninstall")
             self.assertNotEqual(code, 0, err)
+            self.assertIn("it overlaps the shared metask directory", err)
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
             self.assertTrue(prefix.is_dir())
 
@@ -669,20 +697,28 @@ class InstallShTest(unittest.TestCase):
             prefix = self.write_install_record(self.tmp / "opt" / "bad-metask")
             dangling = self.tmp / "dangling-metask"
             dangling.symlink_to(self.tmp / "never-created")
-            for bad in ("rel/metask", str(dangling)):
+            for bad, expected in (
+                ("rel/metask", "METASK_HOME (rel/metask) is not a valid absolute path"),
+                (str(dangling), "could not safely verify overlap with the shared metask directory"),
+            ):
                 code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": bad})
                 self.assertNotEqual(code, 0, err)
+                self.assertIn(expected, err)
                 self.assertTrue((prefix / "etc" / "metacodes" / "install.json").is_file())
 
         with self.subTest("symlinked state pointing to METASK_HOME is refused"):
             shared = self.tmp / "external-metask"
-            marker = shared / "sessions" / "keep.txt"
+            marker = shared / "marker.txt"
             marker.parent.mkdir(parents=True)
             marker.write_text("keep", encoding="utf-8")
             prefix = self.write_install_record(self.tmp / "opt" / "linked-state")
             (prefix / "state").symlink_to(shared, target_is_directory=True)
             code, err, _ = self.install(None, prefix, "--uninstall", env={"METASK_HOME": str(shared)})
             self.assertNotEqual(code, 0, err)
+            self.assertIn(
+                f"{prefix.resolve() / 'state'} overlaps the shared metask directory {shared.resolve()}",
+                err,
+            )
             self.assertTrue((prefix / "state").is_symlink())
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
