@@ -945,6 +945,7 @@ pub fn resumeSuspended(
         printIntegrityNotice(allocator, &integrity_report);
         printStopNotice(result, abort_reason);
     }
+    if (result.stall) |report| printStallNotice(allocator, report);
     return runExitCode(result.stop_reason, abort_reason);
 }
 
