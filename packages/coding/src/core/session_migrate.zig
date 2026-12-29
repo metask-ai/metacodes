@@ -27,6 +27,7 @@ pub const PROGRESS_LABEL = "Moving saved sessions\u{2026}";
 pub const WINDOWS_RENAME_MAX_ATTEMPTS: usize = 8;
 pub const WINDOWS_RENAME_RETRY_MS: u64 = 25;
 const MAX_WALK_DEPTH: u32 = 16;
+const MAX_STATE_LEGACY_ROOTS: usize = 16;
 const SHA256_HEX_LEN: usize = 64;
 
 var staging_seq: std.atomic.Value(u64) = .init(0);
@@ -740,7 +741,7 @@ fn runStartupMigrationOnce(
     fingerprint: LegacyFingerprint,
     progress: ?Progress,
 ) error{OutOfMemory}!StartupMigrationOutcome {
-    var state = try readState(allocator, target_sessions_root, .without_signatures);
+    var state = try readStateForLegacy(allocator, target_sessions_root, legacy_state_root, .without_signatures);
     defer state.deinit(allocator);
     const same_legacy = if (state.legacy) |l| std.mem.eql(u8, l, legacy_state_root) else false;
 
@@ -760,7 +761,7 @@ fn runStartupMigrationOnce(
     if (same_legacy) {
         state.deinit(allocator);
         state = .{};
-        state = try readState(allocator, target_sessions_root, .with_signatures);
+        state = try readStateForLegacy(allocator, target_sessions_root, legacy_state_root, .with_signatures);
     }
     var report = try migrate(allocator, legacy_state_root, target_sessions_root, .{
         .known_signatures = if (same_legacy) &state.signatures else null,
@@ -787,7 +788,7 @@ fn runStartupMigrationOnce(
         null;
     errdefer if (notice) |n| allocator.free(n);
 
-    writeState(allocator, target_sessions_root, .{
+    updateStateForLegacy(allocator, target_sessions_root, .{
         .legacy = legacy_state_root,
         .fingerprint = if (reportComplete(&report, fingerprint)) fingerprint.value else 0,
         .notified_unmoved = unmoved_digest,
@@ -1074,6 +1075,15 @@ const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 const StateDetail = enum { without_signatures, with_signatures };
 
 fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8, detail: StateDetail) error{OutOfMemory}!MigrationState {
+    return readStateForLegacy(allocator, target_sessions_root, null, detail);
+}
+
+fn readStateForLegacy(
+    allocator: std.mem.Allocator,
+    target_sessions_root: []const u8,
+    legacy_filter: ?[]const u8,
+    detail: StateDetail,
+) error{OutOfMemory}!MigrationState {
     const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
     defer allocator.free(path_z);
     const bytes = (try readSmallFile(allocator, path_z, MAX_STATE_BYTES)) orelse return .{};
@@ -1084,11 +1094,31 @@ fn readState(allocator: std.mem.Allocator, target_sessions_root: []const u8, det
     if (!std.mem.eql(u8, schema, STATE_SCHEMA)) return .{};
     var state: MigrationState = .{};
     errdefer state.deinit(allocator);
+    var active_match = false;
+    var seen_any = false;
+    var matched_once = false;
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "legacy=")) {
-            if (state.legacy) |old| allocator.free(old);
-            state.legacy = try allocator.dupe(u8, line["legacy=".len..]);
-        } else if (std.mem.startsWith(u8, line, "fingerprint=")) {
+            const section_legacy = line["legacy=".len..];
+            if (legacy_filter) |want| {
+                if (matched_once) break;
+                if (std.mem.eql(u8, section_legacy, want)) {
+                    active_match = true;
+                    matched_once = true;
+                    state.legacy = try allocator.dupe(u8, section_legacy);
+                } else {
+                    active_match = false;
+                }
+            } else {
+                if (seen_any) break;
+                seen_any = true;
+                active_match = true;
+                state.legacy = try allocator.dupe(u8, section_legacy);
+            }
+            continue;
+        }
+        if (!active_match) continue;
+        if (std.mem.startsWith(u8, line, "fingerprint=")) {
             state.fingerprint = std.fmt.parseInt(u64, line["fingerprint=".len..], 16) catch 0;
         } else if (std.mem.startsWith(u8, line, "notified_unmoved=")) {
             state.notified_unmoved = std.fmt.parseInt(u64, line["notified_unmoved=".len..], 16) catch 0;
@@ -1128,6 +1158,33 @@ fn parseRetryLine(allocator: std.mem.Allocator, list: *std.ArrayList(RetryEntry)
 }
 
 fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, record: StateRecord) error{ OutOfMemory, WriteFailed }!void {
+    return writeStateWithPreserve(allocator, target_sessions_root, record, false);
+}
+
+fn updateStateForLegacy(allocator: std.mem.Allocator, target_sessions_root: []const u8, record: StateRecord) error{ OutOfMemory, WriteFailed }!void {
+    return writeStateWithPreserve(allocator, target_sessions_root, record, true);
+}
+
+fn isStateSectionFieldLine(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "fingerprint=") or
+        std.mem.startsWith(u8, line, "notified_unmoved=") or
+        std.mem.startsWith(u8, line, "notified_diverged=") or
+        std.mem.startsWith(u8, line, "sig=") or
+        std.mem.startsWith(u8, line, "retry=");
+}
+
+fn writeStateWithPreserve(
+    allocator: std.mem.Allocator,
+    target_sessions_root: []const u8,
+    record: StateRecord,
+    preserve_others: bool,
+) error{ OutOfMemory, WriteFailed }!void {
+    if (std.mem.indexOfScalar(u8, record.legacy, '\n') != null) return error.WriteFailed;
+    const final_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
+    defer allocator.free(final_z);
+    const existing_bytes: ?[]u8 = if (preserve_others) try readSmallFile(allocator, final_z, MAX_STATE_BYTES) else null;
+    defer if (existing_bytes) |b| allocator.free(b);
+
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     out.writer.print(
@@ -1143,9 +1200,43 @@ fn writeState(allocator: std.mem.Allocator, target_sessions_root: []const u8, re
         if (std.mem.indexOfScalar(u8, path, '\n') != null) continue;
         out.writer.print("retry={x:0>16}:{s}\n", .{ retrySignature(path), path }) catch return error.OutOfMemory;
     }
+    if (existing_bytes) |prior| {
+        var lines = std.mem.splitScalar(u8, prior, '\n');
+        if (lines.next()) |schema| if (std.mem.eql(u8, schema, STATE_SCHEMA)) {
+            var seen: [MAX_STATE_LEGACY_ROOTS][]const u8 = undefined;
+            var seen_count: usize = 1;
+            seen[0] = record.legacy;
+            var copying = false;
+            while (lines.next()) |line| {
+                if (line.len == 0) continue;
+                if (std.mem.startsWith(u8, line, "legacy=")) {
+                    const sec = line["legacy=".len..];
+                    var dup = sec.len == 0 or seen_count >= MAX_STATE_LEGACY_ROOTS;
+                    if (!dup) for (seen[0..seen_count]) |prev| {
+                        if (std.mem.eql(u8, prev, sec)) {
+                            dup = true;
+                            break;
+                        }
+                    };
+                    if (dup or out.written().len + line.len + 1 > MAX_STATE_BYTES) {
+                        copying = false;
+                        continue;
+                    }
+                    seen[seen_count] = sec;
+                    seen_count += 1;
+                    copying = true;
+                    out.writer.print("{s}\n", .{line}) catch return error.OutOfMemory;
+                } else if (copying and isStateSectionFieldLine(line)) {
+                    if (out.written().len + line.len + 1 > MAX_STATE_BYTES) {
+                        copying = false;
+                        continue;
+                    }
+                    out.writer.print("{s}\n", .{line}) catch return error.OutOfMemory;
+                }
+            }
+        };
+    }
     const bytes = out.written();
-    const final_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ target_sessions_root, STATE_FILE_NAME }, 0);
-    defer allocator.free(final_z);
     const seq = staging_seq.fetchAdd(1, .monotonic);
     const tmp_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.{d}-{d}.tmp", .{ target_sessions_root, STATE_FILE_NAME, platform_process.currentPid(), seq }, 0);
     defer allocator.free(tmp_z);
@@ -5552,4 +5643,88 @@ test "upgrade from 0.19.1 state rescans once without legacy changes and skips on
     try std.testing.expect(parsed.fingerprint != old_fp);
     try std.testing.expect(parsed.signatures.get(sid) != null);
     try std.testing.expect(parsed.signatures.get(sid).?.tail != old_sig.tail);
+}
+
+test "L2 session_migrate: alternating startups between two legacy directories skip unchanged rescans and do not repeat notices" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy_a = try std.fmt.allocPrint(a, "{s}/legacy-a", .{base});
+    defer a.free(legacy_a);
+    const legacy_b = try std.fmt.allocPrint(a, "{s}/legacy-b", .{base});
+    defer a.free(legacy_b);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+
+    const h = transcript.hashCwd("/work/alternating");
+    const tr_base = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"base\"}]}\n";
+    const tr_div_a = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy-a\"}]}\n";
+    const tr_div_b = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"legacy-b\"}]}\n";
+    const tr_shared = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"shared\"}]}\n";
+
+    const sid_a_ok = transcript.genSessionId();
+    const sid_a_bad = transcript.genSessionId();
+    const sid_a_div = transcript.genSessionId();
+    const sid_b_ok = transcript.genSessionId();
+    const sid_b_bad = transcript.genSessionId();
+    const sid_b_div = transcript.genSessionId();
+
+    const dir_a_ok = try testSeedSession(a, legacy_a, h[0..], sid_a_ok.asSlice(), tr_base);
+    defer a.free(dir_a_ok);
+    const dir_a_bad = try transcript.sessionDirForHash(a, .{ .path = legacy_a }, h[0..], sid_a_bad);
+    defer a.free(dir_a_bad);
+    try testWriteFile(a, dir_a_bad, "note.txt", "anomalous");
+    const dir_a_div = try testSeedSession(a, legacy_a, h[0..], sid_a_div.asSlice(), tr_div_a);
+    defer a.free(dir_a_div);
+    const dir_a_div_shared = try testSeedSession(a, shared, h[0..], sid_a_div.asSlice(), tr_shared);
+    defer a.free(dir_a_div_shared);
+
+    const dir_b_ok = try testSeedSession(a, legacy_b, h[0..], sid_b_ok.asSlice(), tr_base);
+    defer a.free(dir_b_ok);
+    const dir_b_bad = try transcript.sessionDirForHash(a, .{ .path = legacy_b }, h[0..], sid_b_bad);
+    defer a.free(dir_b_bad);
+    try testWriteFile(a, dir_b_bad, "note.txt", "anomalous");
+    const dir_b_div = try testSeedSession(a, legacy_b, h[0..], sid_b_div.asSlice(), tr_div_b);
+    defer a.free(dir_b_div);
+    const dir_b_div_shared = try testSeedSession(a, shared, h[0..], sid_b_div.asSlice(), tr_shared);
+    defer a.free(dir_b_div_shared);
+
+    var r1 = try runStartupMigration(a, legacy_a, shared);
+    defer r1.deinit(a);
+    try std.testing.expect(!r1.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), r1.report.migrated.len);
+    try std.testing.expect(r1.notice != null);
+
+    var r2 = try runStartupMigration(a, legacy_b, shared);
+    defer r2.deinit(a);
+    try std.testing.expect(!r2.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), r2.report.migrated.len);
+    try std.testing.expect(r2.notice != null);
+
+    var r3 = try runStartupMigration(a, legacy_a, shared);
+    defer r3.deinit(a);
+    try std.testing.expect(r3.skipped_unchanged);
+    try std.testing.expect(r3.notice == null);
+
+    var r4 = try runStartupMigration(a, legacy_b, shared);
+    defer r4.deinit(a);
+    try std.testing.expect(r4.skipped_unchanged);
+    try std.testing.expect(r4.notice == null);
+
+    const sid_a_new = transcript.genSessionId();
+    const dir_a_new = try testSeedSession(a, legacy_a, h[0..], sid_a_new.asSlice(), tr_base);
+    defer a.free(dir_a_new);
+
+    var r5 = try runStartupMigration(a, legacy_a, shared);
+    defer r5.deinit(a);
+    try std.testing.expect(!r5.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), r5.report.migrated.len);
+    try std.testing.expect(r5.notice == null);
+
+    var r6 = try runStartupMigration(a, legacy_b, shared);
+    defer r6.deinit(a);
+    try std.testing.expect(r6.skipped_unchanged);
+    try std.testing.expect(r6.notice == null);
 }
