@@ -451,7 +451,10 @@ has them open.
   | Windows | `CreateToolhelp32Snapshot` (gives the parent pid) | `QueryFullProcessImageNameW` | — |
 
   Matching the executable path is exact; `install.sh --uninstall` matches
-  `ps` command lines instead. The update process itself is excluded.
+  `ps` command lines and `ppid` parentage instead, classifying a prefix
+  `bin/metacodes` or `bin/metacodes-runner` process as the TinyKG host only
+  when it is the direct parent of that prefix's `vendor/tinykg/tinykgd`. The
+  update process itself is excluded.
   Processes of other users may be invisible; the scan is best effort.
 - **Classes.** A process is this install's **TinyKG service** if it is
   `vendor/tinykg/tinykgd` from the prefix, a `bin/metacodes` or (for upgrades
