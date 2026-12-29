@@ -313,9 +313,11 @@ object in `<state root>/config.json`:
   another project is refused); a later location with a different pointer is
   named in a one-line note and not enforced. A location that cannot be
   checked (permission or IO error) refuses the Run with
-  `ProjectRulesLookupUnavailable` and its path; so does a parent of the
+  `ProjectRulesLookupUnavailable` and its path; a parent of the
   working directory whose `.git` cannot be checked while looking for the
-  repository root. `-p` writes the note and the path to stderr; the
+  repository root also refuses when any project rules root holds active rules
+  or cannot be inspected, while installations with no active project rules in
+  any rules root are not blocked. `-p` writes the note and the path to stderr; the
   interactive interface, `serve` and AgentCore hosts get the note as a
   `notification` event, once per session for the same pair of locations,
   and the path in the refused Run's error. When
@@ -377,7 +379,8 @@ Offline management commands:
   root has active project rules (what `update` and `install --upgrade` use to
   decide whether to download the new version's kernel).
 - `metacodes lean install [--from <path>]`: download and verify the pinned Lean
-  kernel, or install from a local unpacked directory or archive matching this
+  kernel (writing live progress lines to stderr during network downloads), or
+  install from a local unpacked directory or archive matching this
   build's pin. Development builds without an archive pin reject network
   downloads and unpinned archives and ask for `--from <dir>` (or the
   `METACODES_LEAN_KERNEL_PATH` / `METACODES_LEAN_KERNEL_SHA256` pair). When a

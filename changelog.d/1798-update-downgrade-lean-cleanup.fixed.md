@@ -1,0 +1,1 @@
+- Remove mismatched or unneeded Lean component files under `<prefix>/libexec/metacodes/` before `metacodes update --allow-downgrade` delegates to an older release, and note the pending removal in `metacodes update --check`.

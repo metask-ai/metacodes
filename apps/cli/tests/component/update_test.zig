@@ -3457,3 +3457,79 @@ test "uninstall: removes the Lean kernel and, with the state root inside the pre
     }
     try testing.expect(std.mem.indexOf(u8, env.log.written(), "your project rules and their evidence") != null);
 }
+
+test "update: --check on a downgrade previews Lean removal without touching disk, and --allow-downgrade removes leftover Lean files while keeping non-Lean files" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(try leanRelease(&env, "0.19.0", "lean-0.19.0"), null);
+    try installedLean(&env, "lean-0.19.0");
+    for ([_][]const u8{
+        LEAN_KERNEL ++ ".provenance.json",
+        LEAN_KERNEL ++ ".build-receipt.json",
+        "install.lock",
+        "staging" ++ std.fs.path.sep_str ++ "payload",
+        "downloads" ++ std.fs.path.sep_str ++ "archive.partial",
+        "retired-0123" ++ std.fs.path.sep_str ++ LEAN_KERNEL,
+        ".tmp-lean-1",
+    }) |rel| {
+        const path = try libexecPath(&env, rel);
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "x" });
+    }
+    const keep_note = try libexecPath(&env, "custom-note.txt");
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = keep_note, .data = "keep" });
+
+    try env.publish(.{ .version = "0.18.2", .extra_files = &legacy_kernels }, false);
+
+    env.log.clearRetainingCapacity();
+    const checked = try env.run(.{ .version = "0.18.2", .allow_downgrade = true, .check = true });
+    try testing.expectEqual(update.Action.downgrade, checked.action);
+    try testing.expect(checked.checked_only);
+    try testing.expect(checked.notes.len >= 1);
+    try testing.expect(std.mem.indexOf(u8, checked.notes[checked.notes.len - 1], "removes Lean component files") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "removes Lean component files") != null);
+    try testing.expect(present(try libexecPath(&env, LEAN_KERNEL)));
+
+    env.log.clearRetainingCapacity();
+    const down = try env.run(.{ .version = "0.18.2", .allow_downgrade = true });
+    try testing.expectEqual(update.Action.downgrade, down.action);
+    try testing.expectEqualStrings("0.18.2", (try install.measure(a, testing.io, env.prefix)).installedVersion());
+    for ([_][]const u8{
+        LEAN_KERNEL,
+        LEAN_KERNEL ++ ".provenance.json",
+        LEAN_KERNEL ++ ".build-receipt.json",
+        "install.lock",
+        "staging",
+        "downloads",
+        "retired-0123",
+        ".tmp-lean-1",
+    }) |rel| {
+        try testing.expect(!present(try libexecPath(&env, rel)));
+    }
+    for (legacy_kernels) |legacy| {
+        try testing.expect(present(try std.fs.path.join(a, &.{ env.prefix, legacy.rel })));
+    }
+    try testing.expectEqualStrings("keep", try readText(&env, keep_note));
+}
+
+test "update: --allow-downgrade removes empty libexec dirs for older releases without libexec files and keeps Lean when the target pins the same digest" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+
+    try env.installDirect(try leanRelease(&env, "0.20.0", "lean-shared"), null);
+    try installedLean(&env, "lean-shared");
+    try env.publish(try leanRelease(&env, "0.19.0", "lean-shared"), false);
+    const same_pin = try env.run(.{ .version = "0.19.0", .allow_downgrade = true });
+    try testing.expectEqual(update.Action.downgrade, same_pin.action);
+    try testing.expectEqualStrings("lean-shared", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
+
+    try env.publish(.{ .version = "0.18.0" }, false);
+    const to_no_libexec = try env.run(.{ .version = "0.18.0", .allow_downgrade = true });
+    try testing.expectEqual(update.Action.downgrade, to_no_libexec.action);
+    try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expect(!present(try std.fs.path.join(a, &.{ env.prefix, "libexec" })));
+}
