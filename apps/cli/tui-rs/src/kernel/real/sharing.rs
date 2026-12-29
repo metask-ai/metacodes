@@ -973,16 +973,24 @@ impl RealKernel {
         exit
     }
 
+    fn has_active_work(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.handle.is_finished())
+            || self.compaction_active()
+            || self.shell_active()
+    }
+
     pub(super) fn wind_down_run(
         &mut self,
         clock: &ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> bool {
-        let Some(worker) = &self.worker else {
+        if !self.has_active_work() {
             return true;
-        };
+        }
         let mut background = StopBackground::new(self.library(), Shared(self.session));
-        while !worker.handle.is_finished() {
+        while self.has_active_work() {
             let left = clock.left();
             if left.is_zero() || stop(left.min(WIND_DOWN_CHECK)) {
                 self.host.abandoned = true;
