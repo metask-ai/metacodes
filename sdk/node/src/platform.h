@@ -27,6 +27,7 @@ static inline void cond_init(cond_t *cond) { InitializeConditionVariable(cond); 
 static inline void cond_destroy(cond_t *cond) { (void)cond; }
 static inline void cond_signal(cond_t *cond) { WakeConditionVariable(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { SleepConditionVariableSRW(cond, mutex, INFINITE, 0); }
+static inline void thread_yield(void) { SwitchToThread(); }
 
 static inline int spawn_detached_thread(unsigned(__stdcall *entry)(void *), void *arg, size_t stack_size) {
     uintptr_t handle = _beginthreadex(NULL, (unsigned)stack_size, entry, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
@@ -60,6 +61,7 @@ static inline void close_library(library_t library) { FreeLibrary(library); }
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 
 typedef pthread_mutex_t mutex_t;
 typedef pthread_cond_t cond_t;
@@ -75,6 +77,7 @@ static inline void cond_init(cond_t *cond) { pthread_cond_init(cond, NULL); }
 static inline void cond_destroy(cond_t *cond) { pthread_cond_destroy(cond); }
 static inline void cond_signal(cond_t *cond) { pthread_cond_signal(cond); }
 static inline void cond_wait(cond_t *cond, mutex_t *mutex) { pthread_cond_wait(cond, mutex); }
+static inline void thread_yield(void) { sched_yield(); }
 
 static inline int spawn_detached_thread(void *(*entry)(void *), void *arg, size_t stack_size) {
     pthread_t thread;

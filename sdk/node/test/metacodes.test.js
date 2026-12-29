@@ -2554,11 +2554,33 @@ test('manual compact keeps a summary in the next request and resumes its id afte
   assert.equal(provider.requests.length, 8);
 });
 
+for (const timing of ['immediately', 'after setImmediate']) {
+  test(`abortCompact ${timing} preserves history and allows another Run`, { skip, timeout: TIMEOUT }, async (t) => {
+    const { session, provider } = await compactFixture(t, ['text', '<summary>abridged</summary>']);
+    const before = session.describe().conversation;
+    const id = timing === 'immediately' ? undefined : 7n;
+    const pending = session.compact(id);
+    if (timing === 'after setImmediate') await new Promise((resolve) => setImmediate(resolve));
+    let abort;
+    try {
+      abort = session.abortCompact(id);
+    } catch (error) {
+      abort = error;
+    }
+    const { outcome, diagnostic } = await pending;
+    assert.deepEqual({ abort, outcome, diagnostic }, { abort: undefined, outcome: 'aborted', diagnostic: '' });
+    assert.deepEqual(session.describe().conversation, before);
+    assert.equal((await session.run('continue')).stopReason, 'end_turn');
+    assert.match(JSON.stringify(provider.requests.at(-1).messages), /A{128}/);
+  });
+}
+
 test('abortCompact interrupts a pending summary while the JS thread can still serve requests', { skip, timeout: TIMEOUT }, async (t) => {
   let started;
   const waiting = new Promise((resolve) => { started = resolve; });
   const { session, provider } = await compactFixture(t, ['hold', started]);
   const before = session.describe().conversation;
+  assert.throws(() => session.abortCompact(1n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
   const pending = session.compact();
   await waiting;
   assert.throws(() => session.close(), { code: 'BUSY' });
@@ -2566,6 +2588,7 @@ test('abortCompact interrupts a pending summary while the JS thread can still se
   await assert.rejects(session.run('busy'), { code: 'BUSY' });
   await assert.rejects(session.compact(), { code: 'BUSY' });
   assert.throws(() => session.abortCompact(0n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
+  assert.throws(() => session.abortCompact(2n), { name: 'AgentCoreError', code: 'INVALID_ARGUMENT' });
   session.abortCompact();
   const result = await pending;
   assert.equal(result.outcome, 'aborted');

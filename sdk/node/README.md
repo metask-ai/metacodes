@@ -311,9 +311,12 @@ await session.run('Continue where we left off.');
 ```
 
 Use `session.compact()` for automatic numbering or give it an increasing
-nonzero `bigint` operation id, separate from Run ids. While the summary
-request is in flight, call `session.abortCompact()` or `session.abortCompact(7n)`
-to cancel it. Await the pending Promise before closing or starting a Run.
+nonzero `bigint` operation id, separate from Run ids. You can call
+`session.abortCompact()` or `session.abortCompact(7n)` as soon as `compact()`
+returns its Promise. Cancellation returns synchronously. If the worker is
+still starting, the SDK retries the cancellation on a separate thread.
+Once the summary is committed, cancellation is too late.
+Await the pending Promise before closing or starting a Run.
 The operation runs on its own thread. The result includes `windowTokens`,
 `manualCompactThreshold`, `inputTokens`, `outputTokens`, `cacheReadInputTokens`
 and `cacheCreationInputTokens` as `bigint`, plus `transcriptOutcome` and
