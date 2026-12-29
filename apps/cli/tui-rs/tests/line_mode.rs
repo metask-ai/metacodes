@@ -356,12 +356,18 @@ fn piped_with_errors(args: &[&str], input: &str, env: &[(&str, &str)]) -> (Strin
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    match stdin.write_all(input.as_bytes()) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("write: {err}"),
+    }
+    match stdin.flush() {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => panic!("flush: {err}"),
+    }
+    drop(stdin);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
