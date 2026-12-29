@@ -1,0 +1,1 @@
+- Migrate the remaining 72 production `std.c.getenv` calls across `apps/`, `packages/`, and `example/` to `platform.paths` (`envRaw`, `envIsPresent`, `envIsSet`, `envUtf8`, `envOwnedZ`, `envInterned`), empty `scripts/tests/getenv_baseline.tsv`, and clear the pending UTF-8/indirect allowlists in `scripts/tests/test_windows_path_env_discipline.py` (#1780).

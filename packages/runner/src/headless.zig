@@ -542,10 +542,11 @@ pub fn run(
         const control = run_control orelse break :evolve;
         const binding = control.journal.runBinding() catch break :evolve;
         var identity_buffer: [512]u8 = undefined;
-        const base_url: []const u8 = if (std.c.getenv("METACODES_BASE_URL")) |raw|
-            std.mem.span(raw)
-        else
-            "unknown-endpoint";
+        const base_url: []const u8 = switch (@import("metacodes-internal").platform.paths.envInterned("METACODES_BASE_URL")) {
+            .value => |v| v,
+            .table_full => |last| last orelse "unknown-endpoint",
+            .unset => "unknown-endpoint",
+        };
         const actor_identity = std.fmt.bufPrint(
             &identity_buffer,
             "{s}|{s}",

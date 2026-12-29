@@ -75,8 +75,11 @@ pub fn authorPricing() rule_author.PricingAuthority {
 }
 
 pub fn enabledFromEnv() bool {
-    const raw = std.c.getenv(ENV_FLAG) orelse return false;
-    const value = std.mem.span(raw);
+    var buf: [32]u8 = undefined;
+    const value = switch (@import("platform").paths.envRaw(ENV_FLAG, &buf)) {
+        .value => |v| v,
+        else => return false,
+    };
     return std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
 }
 

@@ -201,8 +201,11 @@ fn readUnameSR(buf: *[256]u8) []const u8 {
 }
 
 fn getShellName() []const u8 {
-    const sh_c = std.c.getenv("SHELL") orelse return "unknown";
-    const sh = std.mem.span(sh_c);
+    var buf: [512]u8 = undefined;
+    const sh = switch (@import("platform").paths.envRaw("SHELL", &buf)) {
+        .value => |v| v,
+        else => return "unknown",
+    };
     if (std.mem.indexOf(u8, sh, "zsh") != null) return "zsh";
     if (std.mem.indexOf(u8, sh, "bash") != null) return "bash";
     if (std.mem.indexOf(u8, sh, "fish") != null) return "fish";

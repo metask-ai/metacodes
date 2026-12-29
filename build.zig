@@ -2519,6 +2519,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     example_mod.addImport("metacodes-core", core_mod);
+    addPlatform(b, example_mod);
     // 注:不在 example_mod 上 addHl —— hl module 随 core_mod 传入,无需重复接。
     const example_exe = b.addExecutable(.{ .name = "example", .root_module = example_mod });
     const example_step = b.step("example", "Build & run the metacodes-core example");

@@ -128,8 +128,11 @@ fn posixLocal(unix_seconds: i64) ?LocalZone {
 /// a zone, else the target of `/etc/localtime`. Leaves it unnamed when neither
 /// does (a POSIX rule string such as "CST-8" names no zone).
 fn setPosixZoneName(zone: *LocalZone) void {
-    if (std.c.getenv("TZ")) |raw| {
-        const tz = std.mem.span(raw);
+    var tz_buf: [1024]u8 = undefined;
+    if (switch (@import("paths.zig").envRaw("TZ", &tz_buf)) {
+        .value => |v| v,
+        else => null,
+    }) |tz| {
         const value = if (tz.len != 0 and tz[0] == ':') tz[1..] else tz;
         if (value.len != 0) {
             if (zoneinfoName(value)) |name| return zone.setName(name);

@@ -45,7 +45,10 @@ pub fn junction(allocator: std.mem.Allocator, link: []const u8, target: []const 
     for (target_z) |*c| if (c.* == '/') {
         c.* = '\\';
     };
-    const comspec: [*:0]const u8 = std.c.getenv("COMSPEC") orelse "cmd.exe";
+    const paths = @import("paths.zig");
+    const comspec_owned = try paths.envUtf8(allocator, "COMSPEC");
+    defer if (comspec_owned) |value| allocator.free(value);
+    const comspec: [*:0]const u8 = if (comspec_owned) |value| value.ptr else "cmd.exe";
     const argv = [_]?[*:0]const u8{ comspec, "/c", "mklink", "/J", link_z.ptr, target_z.ptr, null };
     const captured = try process.captureStdout(argv[0..], allocator, 30_000, 1 << 16);
     defer allocator.free(captured.stdout);

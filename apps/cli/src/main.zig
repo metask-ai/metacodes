@@ -565,11 +565,15 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
             .repl_session = true,
             .stdin_tty = platform_term.isatty(0),
             .stdout_tty = platform_term.isatty(1),
-            .term = if (std.c.getenv("TERM")) |term| std.mem.span(term) else null,
+            .term = switch (platform_paths.envInterned("TERM")) {
+                .value => |term| term,
+                .unset => null,
+                .table_full => |last| last,
+            },
         },
         .stderr_tty = platform_term.isatty(2),
         .ssh_session = terminal_prompt.sshSession(),
-        .opted_out = std.c.getenv(offer.opt_out_env) != null,
+        .opted_out = platform_paths.envIsPresent(offer.opt_out_env),
     };
     const session = offer.Session.here(allocator, init.io, state_root, invokedCommand(allocator)) catch return .{ .backslash = null };
     return offer.atStart(allocator, launch, session, .{}).state;
@@ -578,7 +582,7 @@ fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, stat
 fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const update_notice = @import("app/update_notice.zig");
     if (state_root.len == 0 or !terminal_prompt.interactive()) return;
-    if (std.c.getenv("METACODES_NO_PROBE") != null or std.c.getenv(update_notice.opt_out_env) != null) return;
+    if (platform_paths.envIsPresent("METACODES_NO_PROBE") or platform_paths.envIsPresent(update_notice.opt_out_env)) return;
     const found = update_notice.releaseInstall(allocator, init.io) orelse return;
     var cache = update_notice.readCache(allocator, init.io, state_root);
     if (update_notice.offered(found, cache)) |latest| {

@@ -61,16 +61,8 @@ HOME_ENV_NAMES = ("HOME", "USERPROFILE")
 HOME_ALLOWED = {"packages/base/src/platform/paths.zig"}
 PATH_ALLOWED = {"packages/base/src/platform/paths.zig"}
 GETENV_ALLOWED = {"packages/base/src/platform/paths.zig"}
-UTF8_PENDING_ALLOWLIST = {
-    ("example/main.zig", "METACODES_BASE_URL"): "startup-only read; non-ASCII fails on Windows; deferred to Batch 2",
-    ("packages/runner/src/headless.zig", "METACODES_BASE_URL"): "read once per headless run; deferred to Batch 3",
-    ("packages/runner/src/startup.zig", "METACODES_BASE_URL"): "startup-only read; deferred to Batch 3",
-    ("packages/runner/src/startup.zig", "METASK_API_KEY"): "CLI logout shell-key check via routing.nonEmptyEnv; deferred to Batch 3",
-    ("packages/runner/src/routing.zig", "METASK_API_KEY"): "startup routing and login status check; deferred to Batch 3",
-}
-INDIRECT_UTF8_ALLOWLIST = {
-    ("packages/coding/src/kg/autostart.zig", "METACODES_KG_CONFIG"): "array/loop helper bypass at line 512; deferred to Batch 2",
-}
+UTF8_PENDING_ALLOWLIST: dict[tuple[str, str], str] = {}
+INDIRECT_UTF8_ALLOWLIST: dict[tuple[str, str], str] = {}
 EXTERN_GETENV_W_PENDING_ALLOWLIST = {
     "packages/base/src/platform/exe_lookup.zig": "test-only extern at top level; deferred to Batch 4",
     "packages/base/src/util/toolchain.zig": "test-only extern at top level; deferred to Batch 4",

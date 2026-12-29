@@ -81,8 +81,11 @@ pub const RunTracing = struct {
 
 /// Whether the session store is on (`METACODES_SPANS` is not `off`/`0`/`false`).
 pub fn sessionStoreEnabled() bool {
-    const raw = std.c.getenv("METACODES_SPANS") orelse return true;
-    const v = std.mem.span(raw);
+    var buf: [32]u8 = undefined;
+    const v = switch (platform.paths.envRaw("METACODES_SPANS", &buf)) {
+        .value => |s| s,
+        else => return true,
+    };
     return !(std.ascii.eqlIgnoreCase(v, "off") or std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
 }
 

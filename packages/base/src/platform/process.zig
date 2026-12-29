@@ -2556,7 +2556,7 @@ fn appendQuotedArg(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), arg: [
 // (与其它并行 test binary 争 stdout/资源);standalone `zig test` 与 CI 专用 job 都正常。
 // 故 env-gate:默认 skip，CI（cross-platform.yml 设 METACODES_PROC_TEST=1）与手动跑时启用。
 fn procSpawnTestsEnabled() bool {
-    return std.c.getenv("METACODES_PROC_TEST") != null;
+    return @import("paths.zig").envIsPresent("METACODES_PROC_TEST");
 }
 
 test "capture stdout+stderr 分别捕获" {
