@@ -840,11 +840,39 @@ pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
     return if (ctx.cwd_abs.len != 0) ctx.cwd_abs else null;
 }
 
-pub fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(allocator, &.{path});
+fn isSelfAnchoredFor(os_tag: std.Target.Os.Tag, path: []const u8) bool {
+    if (os_tag == .windows) {
+        return switch (std.fs.path.getWin32PathType(u8, path)) {
+            .drive_absolute, .unc_absolute, .local_device, .root_local_device => true,
+            .rooted, .relative, .drive_relative => false,
+        };
+    }
+    return std.fs.path.isAbsolutePosix(path);
+}
+
+fn resolvePathFor(os_tag: std.Target.Os.Tag, cwd_abs: []const u8, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (cwd_abs.len != 0) {
+        return if (os_tag == .windows)
+            std.fs.path.resolveWindows(allocator, &.{ cwd_abs, path })
+        else
+            std.fs.path.resolvePosix(allocator, &.{ cwd_abs, path });
+    }
+    if (isSelfAnchoredFor(os_tag, path)) {
+        return if (os_tag == .windows)
+            std.fs.path.resolveWindows(allocator, &.{path})
+        else
+            std.fs.path.resolvePosix(allocator, &.{path});
+    }
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.WriteError;
-    return std.fs.path.resolve(allocator, &.{ cwd, path });
+    const cwd = pfs.getCwd(&cwd_buf) orelse return error.WriteError;
+    return if (os_tag == .windows)
+        std.fs.path.resolveWindows(allocator, &.{ cwd, path })
+    else
+        std.fs.path.resolvePosix(allocator, &.{ cwd, path });
+}
+
+pub fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    return resolvePathFor(builtin.os.tag, ctx.cwd_abs, allocator, path);
 }
 
 fn resolvePhysical(allocator: std.mem.Allocator, absolute: []const u8, follow_final_link: bool) error{OutOfMemory}!?[]u8 {
@@ -941,11 +969,13 @@ fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operat
     }
     for (wrapped.argv, 0..) |arg, i| argv[i] = (try allocator.dupeZ(u8, arg)).ptr;
 
-    const absolute = if (std.fs.path.isAbsolute(path))
+    const absolute = if (ctx.cwd_abs.len != 0)
+        try std.fs.path.resolve(allocator, &.{ ctx.cwd_abs, path })
+    else if (isSelfAnchoredFor(builtin.os.tag, path))
         try std.fs.path.resolve(allocator, &.{path})
     else blk: {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
+        const cwd = pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
         break :blk try std.fs.path.resolve(allocator, &.{ cwd, path });
     };
     defer allocator.free(absolute);
@@ -2029,4 +2059,30 @@ test "absolute Read, Write, and Edit succeed when cwd_abs is empty and process c
     defer a.free(edited);
 
     try TestFixture.expectBytes(target_file, "after\n");
+}
+
+test "resolvePathFor keeps Windows cwd_abs drive for root-relative paths and only skips getCwd for self-anchored paths" {
+    const a = std.testing.allocator;
+
+    const rooted = try resolvePathFor(.windows, "D:\\workspace\\proj", a, "\\foo\\bar.txt");
+    defer a.free(rooted);
+    try std.testing.expectEqualStrings("D:\\foo\\bar.txt", rooted);
+
+    const drive_abs = try resolvePathFor(.windows, "", a, "C:\\dir\\sub\\..\\file.txt");
+    defer a.free(drive_abs);
+    try std.testing.expectEqualStrings("C:\\dir\\file.txt", drive_abs);
+
+    const unc_abs = try resolvePathFor(.windows, "", a, "\\\\server\\share\\a\\..\\b.txt");
+    defer a.free(unc_abs);
+    try std.testing.expectEqualStrings("\\\\server\\share\\b.txt", unc_abs);
+
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "\\foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "/foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "C:foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.windows, "foo\\bar"));
+    try std.testing.expect(isSelfAnchoredFor(.windows, "C:\\foo"));
+    try std.testing.expect(isSelfAnchoredFor(.windows, "\\\\server\\share\\foo"));
+    try std.testing.expect(isSelfAnchoredFor(.windows, "\\\\?\\C:\\foo"));
+    try std.testing.expect(isSelfAnchoredFor(.linux, "/tmp/foo"));
+    try std.testing.expect(!isSelfAnchoredFor(.linux, "tmp/foo"));
 }
