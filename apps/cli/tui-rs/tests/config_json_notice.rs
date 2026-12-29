@@ -97,7 +97,7 @@ fn writes_colors(s: &Session) -> bool {
 }
 
 #[test]
-fn a_saved_theme_is_named_once_and_the_colors_follow_the_terminal() {
+fn a_saved_theme_is_not_named_and_the_colors_follow_the_terminal() {
     for value in ["light", "dark", "auto", "sepia"] {
         let mut s = start(
             Some(&format!(r#"{{"model":"m","theme":"{value}"}}"#)),
