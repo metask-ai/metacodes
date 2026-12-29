@@ -1060,3 +1060,22 @@ test "a provider added as a subscription plan warns a start with nobody at the k
     try quiet.expectExit(0);
     try expectAbsent(quiet.stderr, "subscription plan");
 }
+
+test "providers list prints valid custom providers and warns when a sibling is invalid" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    try case.write("state/config.json",
+        \\{"custom_providers":{
+        \\  "broken-relay":{"channels":[{"id":"openai","base_url":"https://bad.example.com/v1","protocol":"openai_chat"}]},
+        \\  "good-relay":{"display_name":"Good Relay",
+        \\    "channels":[{"id":"openai","base_url":"https://good.example.com/v1","protocol":"openai_chat"}],
+        \\    "models":[{"request_model_id":"m-good"}]}}}
+    );
+    const listed = try case.run(&.{}, &.{ "providers", "list" });
+    try listed.expectExit(0);
+    try expectContains(listed.stdout, "good-relay  Good Relay\n");
+    try expectContains(listed.stderr, "warning:");
+    try expectContains(listed.stderr, "NoModels");
+    try expectContains(listed.stderr, "--check-providers");
+}

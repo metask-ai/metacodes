@@ -331,7 +331,8 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
             }
         }
         for (documents.claude_settings) |settings| {
-            const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena, settings.bytes, .{}) catch {
+            const parsed = json_depth.parseFromSliceLeaky(std.json.Value, arena, settings.bytes, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try builder.problem(.claude_project, settings.path, "", "settings file is not valid JSON; its MCP approvals were ignored", .{});
                 continue;
             };
@@ -349,7 +350,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
     if (import_codex) {
         var trusted_dirs: []const []const u8 = &.{};
         if (documents.codex_user_config) |document| {
-            if (parseToml(&builder, .codex_user, document)) |root| {
+            if (try parseToml(&builder, .codex_user, document)) |root| {
                 trusted_dirs = try codexTrustedDirs(arena, root);
                 if (root.get("mcp_servers")) |servers| try addTomlServers(&builder, .codex_user, document.path, servers);
             }
@@ -364,7 +365,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
                 try builder.problem(.codex_project, document.path, "", "project is not trusted in Codex; its MCP servers were not loaded", .{});
                 continue;
             }
-            if (parseToml(&builder, .codex_project, document)) |root| {
+            if (try parseToml(&builder, .codex_project, document)) |root| {
                 if (root.get("mcp_servers")) |servers| try addTomlServers(&builder, .codex_project, document.path, servers);
             }
         }
@@ -372,7 +373,7 @@ pub fn resolve(arena: std.mem.Allocator, documents: Documents, context: Context)
 
     if (import_metacode) {
         if (documents.metacode_user_config) |document| {
-            if (parseToml(&builder, .metacode_user, document)) |root| {
+            if (try parseToml(&builder, .metacode_user, document)) |root| {
                 if (root.get("mcp_servers")) |servers| try addTomlServers(&builder, .metacode_user, document.path, servers);
             }
         }
@@ -578,10 +579,15 @@ fn addLegacyServers(builder: *Builder, path: []const u8, servers: std.json.Value
         try builder.problem(.metacodes_legacy, path, "", "mcp_servers is not an array", .{});
         return;
     }
-    for (servers.array.items) |item| {
-        if (item != .object) continue;
+    for (servers.array.items, 0..) |item, index| {
+        if (item != .object) {
+            const label = try std.fmt.allocPrint(builder.arena, "mcp_servers[{d}]", .{index});
+            try builder.problem(.metacodes_legacy, path, label, "mcp_servers entry is not an object", .{});
+            continue;
+        }
         const name = jsonString(item.object, &.{"name"}) orelse {
-            try builder.problem(.metacodes_legacy, path, "", "mcp_servers entry has no name", .{});
+            const label = try std.fmt.allocPrint(builder.arena, "mcp_servers[{d}]", .{index});
+            try builder.problem(.metacodes_legacy, path, label, "mcp_servers entry has no name", .{});
             continue;
         };
         if (!validServerName(name)) {
@@ -891,10 +897,11 @@ const Approvals = struct {
 // TOML sources (Codex)
 // ----------------------------------------------------------------------------
 
-fn parseToml(builder: *Builder, origin: Origin, document: Document) ?toml.Value {
+fn parseToml(builder: *Builder, origin: Origin, document: Document) Error!?toml.Value {
     var diagnostic = toml.Diagnostic{};
     const root = toml.parse(builder.arena, document.bytes, .{}, &diagnostic) catch |err| {
-        builder.problem(origin, document.path, "", "not valid TOML at line {d} ({s})", .{ diagnostic.line, @errorName(err) }) catch {};
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try builder.problem(origin, document.path, "", "not valid TOML at line {d} ({s})", .{ diagnostic.line, @errorName(err) });
         return null;
     };
     return .{ .table = root };
@@ -1448,4 +1455,99 @@ test "server names follow Codex's grammar" {
     try testing.expect(validServerName("my.server@org/v2:x-y_z"));
     try testing.expect(!validServerName("has space"));
     try testing.expect(!validServerName(""));
+}
+
+test "resolve refuses settings JSON nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"mcpServers\":{\"s\":{\"command\":\"echo\"}},\"x\":", 300, "}");
+    const resolved = try resolve(arena, .{
+        .metacodes_config = .{ .path = "/tmp/config.json", .bytes = deep },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 0), resolved.servers.len);
+    try testing.expect(resolved.problems.len > 0);
+}
+
+test "project .mcp.json isolates invalid server entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const resolved = try resolve(arena.allocator(), .{
+        .metacodes_config = .{ .path = "/state/config.json", .bytes = "{\"enableAllProjectMcpServers\":true}" },
+        .project_mcp_json = .{ .path = "/repo/.mcp.json", .bytes =
+        \\{"mcpServers":{
+        \\  "broken":{"args":["--flag"]},
+        \\  "good-a":{"command":"bin-a"},
+        \\  "good-b":{"type":"http","url":"https://mcp.example/b"}}}
+        },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 2), resolved.servers.len);
+    try testing.expect(findServer(resolved, "good-a") != null);
+    try testing.expect(findServer(resolved, "good-b") != null);
+    try testing.expect(findServer(resolved, "broken") == null);
+    try testing.expectEqual(@as(usize, 1), resolved.problems.len);
+    try testing.expectEqualStrings("broken", resolved.problems[0].server);
+}
+
+test "legacy mcp_servers records a problem for non-object entries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const resolved = try resolve(arena.allocator(), .{
+        .metacodes_config = .{ .path = "/state/config.json", .bytes =
+        \\{"mcp_servers":[
+        \\  "not-an-object",
+        \\  {"name":"legacy-a","command":["/bin/a"]},
+        \\  {"name":"legacy-b","command":["/bin/b"]}]}
+        },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 2), resolved.servers.len);
+    try testing.expect(findServer(resolved, "legacy-a") != null);
+    try testing.expect(findServer(resolved, "legacy-b") != null);
+    try testing.expectEqual(@as(usize, 1), resolved.problems.len);
+}
+
+test "legacy mcp_servers skips command arrays with non-string element followed by a string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const resolved = try resolve(arena.allocator(), .{
+        .metacodes_config = .{ .path = "/state/config.json", .bytes =
+        \\{"mcp_servers":[
+        \\  {"name":"bad","command":["/expected/bin",7,"/other/bin"]},
+        \\  {"name":"good","command":["/good/bin"]}]}
+        },
+    }, testContext());
+    try testing.expectEqual(@as(usize, 1), resolved.servers.len);
+    try testing.expect(findServer(resolved, "good") != null);
+    try testing.expect(findServer(resolved, "bad") == null);
+    try testing.expectEqual(@as(usize, 1), resolved.problems.len);
+}
+
+test "resolve propagates OutOfMemory from claude_settings JSON and TOML parsing" {
+    var fail_index: usize = 0;
+    var saw_success = false;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var arena = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena.deinit();
+        const result = resolve(arena.allocator(), .{
+            .claude_settings = &.{.{
+                .path = "/repo/.claude/settings.local.json",
+                .bytes = "{\"enableAllProjectMcpServers\":true}",
+                .may_approve = true,
+            }},
+            .codex_user_config = .{
+                .path = "/home/.codex/config.toml",
+                .bytes = "[mcp_servers.cx]\ncommand = \"c\"\n",
+            },
+        }, testContext());
+        if (result) |resolved| {
+            try testing.expectEqual(@as(usize, 1), resolved.servers.len);
+            try testing.expectEqual(@as(usize, 0), resolved.problems.len);
+            saw_success = true;
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(saw_success);
 }

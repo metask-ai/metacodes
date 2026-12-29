@@ -485,3 +485,13 @@ test "HarnessMM rejects invalid graph dependencies, root mismatches and backgrou
         try std.testing.expect(state.graph == null);
     }
 }
+
+test "HarnessMM rejects a plan argument nested 300 levels deep" {
+    const a = std.testing.allocator;
+    var state = State.init(a);
+    defer state.deinit();
+    const deep = try json_depth.nested(a, OPEN ++ "{\"schema_version\":1,\"root\":{\"tool\":\"Bash\",\"arguments\":{\"command\":\"printf root\",\"x\":", 300, "}},\"nodes\":[]}" ++ CLOSE);
+    defer a.free(deep);
+    try admitTestPlan(&state, deep);
+    try std.testing.expect(state.graph == null);
+}

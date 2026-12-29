@@ -1140,7 +1140,10 @@ pub const McpClient = struct {
                 params = retry;
                 continue;
             }
-            return json_depth.writeAlloc(self.allocator, result, .{}) catch error.OutOfMemory;
+            return json_depth.writeAlloc(self.allocator, result, .{}) catch |err| switch (err) {
+                error.JsonNestingTooDeep => return error.McpResourceLimit,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
         }
     }
 

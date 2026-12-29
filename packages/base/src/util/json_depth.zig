@@ -110,8 +110,9 @@ pub fn anyExceeds(v: anytype, limit: usize) bool {
         },
         .@"union" => |info| {
             if (info.tag_type == null or !containsValue(T)) return false;
+            if (limit == 0) return true;
             switch (v) {
-                inline else => |payload| return anyExceeds(payload, limit),
+                inline else => |payload| return anyExceeds(payload, limit - 1),
             }
         },
         else => return false,
@@ -223,4 +224,17 @@ test "write counts the levels deep a struct, a slice and an optional add around 
     try testing.expect(anyExceeds(Doc{ .goal = null, .list = &list }, writer_max_depth));
     try testing.expectError(error.JsonNestingTooDeep, writeAlloc(arena, Doc{ .goal = null, .list = &list }, .{}));
     try testing.expect(!anyExceeds(struct { name: []const u8 }{ .name = "x" }, 0));
+}
+
+test "write counts the level a tagged union adds around a Value" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const inner = try std.json.parseFromSliceLeaky(std.json.Value, arena, try nested(arena, "", writer_max_depth, ""), .{});
+    const Wrapper = union(enum) { none, value: std.json.Value };
+    try testing.expect(anyExceeds(Wrapper{ .value = inner }, writer_max_depth));
+    try testing.expectError(error.JsonNestingTooDeep, writeAlloc(arena, Wrapper{ .value = inner }, .{}));
+    try testing.expect(anyExceeds(Wrapper{ .none = {} }, 0));
+    const fits = try std.json.parseFromSliceLeaky(std.json.Value, arena, try nested(arena, "", writer_max_depth - 1, ""), .{});
+    try testing.expect(!anyExceeds(Wrapper{ .value = fits }, writer_max_depth));
 }

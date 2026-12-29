@@ -751,3 +751,87 @@ test "L2 a server that changes its tool list is announced on the next turn" {
     try std.testing.expect(contains(next, "mcp__g__grown"));
     try std.testing.expectEqual(.connected, try kernel_session.serverState("g"));
 }
+
+test "L2 a non-object legacy mcp_servers item does not block reloading a valid sibling" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeConfig("{}");
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = pfs.getCwd(&cwd_buffer) orelse return error.NoCwd;
+    const next = try std.fmt.allocPrint(a, "{{\"mcp_servers\":[\"bad\",{{\"name\":\"good\",\"command\":[\"{s}/{s}\"]}}]}}", .{ cwd, MOCK_MCP });
+    defer a.free(next);
+    try ws.writeFile("next.json", next);
+    const copy = try std.fmt.allocPrint(a, "{{\"command\":\"cp '{s}/next.json' '{s}/.metacodes/config.json'\"}}", .{ ws.root, ws.root });
+    defer a.free(copy);
+    const install = try toolUseSse(a, "tu_install", "Bash", copy);
+    defer a.free(install);
+
+    var srv = try harness.MockServer.startCassette(&.{ install, FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var session: Session = undefined;
+    try session.init(url, &.{});
+    defer session.deinit();
+    const app = session.app;
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_sessions.items.len);
+
+    try session.run("add legacy servers with one bad entry");
+
+    try std.testing.expect(!app.mcp_reload_blocked);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp_sessions.items.len);
+    try std.testing.expectEqualStrings("good", app.mcp_sessions.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), app.mcp_report.problems.len);
+}
+
+test "L2 a project .mcp.json edit is held behind reconnect when started from a subdirectory without sandbox" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var original_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const original_cwd = pfs.getCwd(&original_cwd_buf) orelse return error.NoCwd;
+    const original_cwd_z = try a.dupeZ(u8, original_cwd);
+    defer a.free(original_cwd_z);
+
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.dir.createDirPath(std.testing.io, "repo/.git");
+    try ws.dir.createDirPath(std.testing.io, "repo/subdir");
+    try ws.writeFile(".metacodes/config.json", "{\"enableAllProjectMcpServers\":true}");
+    try ws.writeFile("repo/.mcp.json", "{\"mcpServers\":{}}");
+    const next = try std.fmt.allocPrint(a, "{{\"mcpServers\":{{\"proj_hot\":{{\"command\":\"{s}/{s}\"}}}}}}", .{ original_cwd, MOCK_MCP });
+    defer a.free(next);
+    try ws.writeFile("next-mcp.json", next);
+    const copy = try std.fmt.allocPrint(a, "{{\"command\":\"cp '{s}/next-mcp.json' '{s}/repo/.mcp.json'\"}}", .{ ws.root, ws.root });
+    defer a.free(copy);
+    const install = try toolUseSse(a, "tu_install", "Bash", copy);
+    defer a.free(install);
+
+    const subdir = try std.fmt.allocPrintSentinel(a, "{s}/repo/subdir", .{ws.root}, 0);
+    defer a.free(subdir);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(subdir.ptr));
+    defer _ = pfs.chdir(original_cwd_z.ptr);
+
+    var srv = try harness.MockServer.startCassette(&.{ install, FINAL_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var session: Session = undefined;
+    try session.init(url, &.{});
+    defer session.deinit();
+    const app = session.app;
+    try std.testing.expect(app.sandboxPtr() == null);
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_sessions.items.len);
+
+    try session.run("edit project mcp config");
+
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 0), app.mcp_sessions.items.len);
+    const second = srv.requestAt(1).?.body();
+    try std.testing.expect(contains(second, "/mcp reconnect proj_hot"));
+}

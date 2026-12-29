@@ -1147,9 +1147,7 @@ pub const App = struct {
         }
         // Bedrock 后端:仅当 provider_kind==.bedrock 才建(Converse + AWS event stream)。
         if (config.provider_kind == .bedrock) {
-            app.bedrock_client = bedrock_mod.BedrockClient.init(allocator, provider_io.io(), api_key, config.model, config.base_url);
-            app.bedrock_client.?.overrides = buildOverridesFromConfig(config);
-            app.bedrock_client.?.reasoning_effort = config.reasoning_effort;
+            app.bedrock_client = initBedrockClient(allocator, provider_io.io(), api_key, config.model, config.base_url, config);
         }
 
         // A Metask login is process-scoped: retain the same Session object
@@ -4611,16 +4609,15 @@ pub const App = struct {
                     created_client = true;
                 },
                 .bedrock => if (app.bedrock_client == null) {
-                    app.bedrock_client = bedrock_mod.BedrockClient.init(
+                    app.bedrock_client = initBedrockClient(
                         app.allocator,
                         io,
                         secret,
                         binding.request_model_id,
                         endpoint,
+                        app.config,
                     );
                     app.bedrock_client.?.dialect_resolver = app.api_client.dialect_resolver;
-                    app.bedrock_client.?.overrides = buildOverridesFromConfig(app.config);
-                    app.bedrock_client.?.reasoning_effort = app.config.reasoning_effort;
                     app.bedrock_client.?.model_context = &app.model_context;
                     created_client = true;
                 },
@@ -5398,6 +5395,10 @@ pub const App = struct {
     pub fn hasPersistedTranscript(app: *App) bool {
         const dir = app.sessionDir() orelse return false;
         return SessionFiles.hasTranscript(dir);
+    }
+
+    pub fn requestOverrides(app: *const App) request_overrides.RequestOverrides {
+        return buildOverridesFromConfig(app.config);
     }
 
     /// Stop the work this session runs beside its driver and wait for each
@@ -7219,6 +7220,11 @@ pub const App = struct {
         var count: usize = 0;
         roots[count] = app.cwdAbs();
         count += 1;
+        const project_dir = app.project_dir_or_empty();
+        if (project_dir.len != 0 and count < roots.len) {
+            roots[count] = project_dir;
+            count += 1;
+        }
         for (app.additionalDirs()) |dir| {
             if (count == roots.len) break;
             roots[count] = dir;
@@ -7835,6 +7841,21 @@ fn buildOverridesFromConfig(config: types.Config) request_overrides.RequestOverr
     };
 }
 
+fn initBedrockClient(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    api_key: []const u8,
+    model: []const u8,
+    base_url: ?[]const u8,
+    config: types.Config,
+) bedrock_mod.BedrockClient {
+    var client = bedrock_mod.BedrockClient.init(allocator, io, api_key, model, base_url);
+    client.overrides = buildOverridesFromConfig(config);
+    client.max_tokens_override = config.max_tokens;
+    client.reasoning_effort = config.reasoning_effort;
+    return client;
+}
+
 /// 中断回调(async-signal-safe:只置原子,不分配/不锁/不 IO)。取代旧 sigintHandler(sig)。
 /// **U9**:置进程级 shutdown flag(daemon 主循环 poll 它优雅关所有 session)+ 戳 g_abort_signal
 /// (唤醒 N=1 宿主的 run,兼容既有行为;daemon 未绑单 session 时此指针为 null,靠 accept EINTR 醒)。
@@ -7946,6 +7967,24 @@ test "App init/deinit" {
     // 注意：init.io 在测试环境下不易构造，这里只校验 init/deinit 签名可用。
     // 真正的初始化测试放在集成测试层。
     _ = App;
+}
+
+test "initBedrockClient wires explicit max_tokens into max_tokens_override" {
+    const a = std.testing.allocator;
+    var io_rt = platform_signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    var with_limit_cfg: types.Config = .{};
+    with_limit_cfg.max_tokens = 2048;
+    var with_limit = initBedrockClient(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://127.0.0.1:1", with_limit_cfg);
+    defer with_limit.deinit();
+    try std.testing.expectEqual(@as(?u32, 2048), with_limit.max_tokens_override);
+
+    var without_limit_cfg: types.Config = .{};
+    without_limit_cfg.max_tokens = null;
+    var without_limit = initBedrockClient(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://127.0.0.1:1", without_limit_cfg);
+    defer without_limit.deinit();
+    try std.testing.expectEqual(@as(?u32, null), without_limit.max_tokens_override);
 }
 
 test "nextPermMode: Shift+Tab cycles default, acceptEdits, bypassPermissions" {

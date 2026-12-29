@@ -356,6 +356,7 @@ metacodes-core.agent_loop.Options.read_state: ?*ReadState = null
 metacodes-core.agent_loop.Options.lsp: ?*@import("service.zig").Service = null
 metacodes-core.agent_loop.Options.auto_compact_threshold: ?usize = null
 metacodes-core.agent_loop.Options.image_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
+metacodes-core.agent_loop.Options.provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
 metacodes-core.agent_loop.Options.auto_compact_keep_recent: usize = 10
 metacodes-core.agent_loop.Options.jobs: ?*@import("job_registry.zig").JobRegistry = null
 metacodes-core.agent_loop.Options.job_notifications: ?*@import("job_registry.zig").JobRegistry = null
@@ -999,6 +1000,7 @@ metacodes-core.agent_session.AgentSession.session_event_sink: ?SessionEventSink 
 metacodes-core.agent_session.AgentSession.host_pending_input: ?HostPendingInputProbe = null
 metacodes-core.agent_session.AgentSession.response_observer: ?@import("response_candidate.zig").Observer = null
 metacodes-core.agent_session.AgentSession.compaction_control: ?@import("compaction_control.zig").Control = null
+metacodes-core.agent_session.AgentSession.provider_request_bytes_cap: usize = types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST
 metacodes-core.agent_session.AgentSession.run_inputs: run_input.Queue
 metacodes-core.agent_session.AgentSession.run_input_admission: ?run_input.Admission = null
 metacodes-core.agent_session.AgentSession.mutex: sync.Mutex = .{}
@@ -1152,6 +1154,7 @@ metacodes-core.agent_session.AgentSession.permissionMatchContext: fn permissionM
 metacodes-core.agent_session.AgentSession.pushWorkingRoot: fn pushWorkingRoot(self: *AgentSession, path: []const u8, original: []const u8) anyerror!void
 metacodes-core.agent_session.AgentSession.popWorkingRoot: fn popWorkingRoot(self: *AgentSession, allocator: std.mem.Allocator) anyerror!?@import("worktree.zig").WorktreeEntry
 metacodes-core.agent_session.AgentSession.setCompactionControl: fn setCompactionControl( self: *AgentSession, control: ?@import("compaction_control.zig").Control, ) void
+metacodes-core.agent_session.AgentSession.setProviderRequestBytesCap: fn setProviderRequestBytesCap(self: *AgentSession, cap: usize) void
 metacodes-core.agent_session.AgentSession.setRunInputAdmission: fn setRunInputAdmission(self: *AgentSession, admission: ?run_input.Admission) void
 metacodes-core.agent_session.AgentSession.finishRunInputAdmission: fn finishRunInputAdmission(self: *AgentSession) void
 metacodes-core.agent_session.AgentSession.updateCredential: fn updateCredential(self: *AgentSession, candidate: []const u8) CredentialUpdateError!u64
@@ -2531,6 +2534,28 @@ metacodes-core.result_projection.microcompactToolResults: fn microcompactToolRes
 metacodes-core.result_projection.microcompactToolResultsByRecentResults: fn microcompactToolResultsByRecentResults(conversation: *Conversation, keep_recent_results: usize) ToolResultReduction
 metacodes-core.result_projection.truncateLargeToolResults: fn truncateLargeToolResults(conversation: *Conversation, max_bytes: usize) ToolResultReduction
 metacodes-core.result_projection.trimDeliveredImageBytes: fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversation.ImageTrim
+metacodes-core.result_projection.UndeliveredImageOptions: struct
+metacodes-core.result_projection.UndeliveredImageOptions.image_cap: usize
+metacodes-core.result_projection.UndeliveredImageOptions.request_cap: usize
+metacodes-core.result_projection.UndeliveredImageOptions.max_extra_placeholder_bytes: usize = std.math.maxInt(usize)
+metacodes-core.result_projection.UndeliveredImageOptions.max_descriptive_placeholders: usize = MAX_DESCRIPTIVE_PLACEHOLDERS
+metacodes-core.result_projection.UndeliveredImageFallback: struct
+metacodes-core.result_projection.UndeliveredImageFallback.total_undelivered: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.degraded: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.compact_degraded: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.bytes_before: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.bytes_after: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.remaining_over_cap: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_ordinal: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_bytes: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_media_type_buf: [MAX_PLACEHOLDER_MEDIA_TYPE_BYTES]u8 = undefined
+metacodes-core.result_projection.UndeliveredImageFallback.first_media_type_len: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.first_tool_use_id_buf: [MAX_PLACEHOLDER_TOOL_USE_ID_BYTES]u8 = undefined
+metacodes-core.result_projection.UndeliveredImageFallback.first_tool_use_id_len: usize = 0
+metacodes-core.result_projection.UndeliveredImageFallback.firstMediaType: fn firstMediaType(self: *const UndeliveredImageFallback) []const u8
+metacodes-core.result_projection.UndeliveredImageFallback.firstToolUseId: fn firstToolUseId(self: *const UndeliveredImageFallback) ?[]const u8
+metacodes-core.result_projection.activeImageBytes: fn activeImageBytes(conversation: *Conversation) usize
+metacodes-core.result_projection.trimUndeliveredImageBytes: fn trimUndeliveredImageBytes( conversation: *Conversation, options: UndeliveredImageOptions, ) error{OutOfMemory}!UndeliveredImageFallback
 metacodes-core.result_projection.REJECTED_IMAGE_STUB: const = "[image removed: the model provider rejected this image, so it is no longer sent; do not guess its contents]"
 metacodes-core.result_projection.dropUndeliveredImages: fn dropUndeliveredImages(conversation: *Conversation) usize
 metacodes-core.result_budget: file
@@ -4245,6 +4270,7 @@ metacodes-core.read_state.Entry.read_at_ns: i128
 metacodes-core.read_state.Entry.content_hash: u64 = 0
 metacodes-core.read_state.Entry.hinted: bool = false
 metacodes-core.read_state.Entry.seen: Seen = .whole
+metacodes-core.read_state.Entry.identity: ?[24]u8 = null
 metacodes-core.read_state.LineSpan: struct
 metacodes-core.read_state.LineSpan.first: u64
 metacodes-core.read_state.LineSpan.end: u64
@@ -4262,6 +4288,7 @@ metacodes-core.read_state.LineSet.writeUnread: fn writeUnread(self: *const LineS
 metacodes-core.read_state.ReadState: struct
 metacodes-core.read_state.ReadState.allocator: std.mem.Allocator
 metacodes-core.read_state.ReadState.map: std.StringHashMap(Entry)
+metacodes-core.read_state.ReadState.identities: std.AutoHashMap([24]u8, []const u8)
 metacodes-core.read_state.ReadState.mutex: sync.Mutex = .{}
 metacodes-core.read_state.ReadState.init: fn init(allocator: std.mem.Allocator) ReadState
 metacodes-core.read_state.ReadState.deinit: fn deinit(self: *ReadState) void

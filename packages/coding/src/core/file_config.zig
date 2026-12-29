@@ -179,18 +179,17 @@ fn readWhole(allocator: std.mem.Allocator, path_z: [:0]const u8) ![]u8 {
 fn parseJson(allocator: std.mem.Allocator, data: []const u8) !FileConfig {
     var cfg = FileConfig{};
     errdefer cfg.deinit(allocator);
+    const parsed = json_depth.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return cfg,
+    };
+    defer parsed.deinit();
     if (util_json.extractStringField(data, "model")) |v| {
         cfg.model = try allocator.dupe(u8, v);
     }
     cfg.max_turns = parseUintField(data, "max_turns");
     cfg.verbose = parseBoolField(data, "verbose");
     cfg.no_theme = parseBoolField(data, "no_theme");
-    // Preview opt-in is a root field, never a similarly named nested one.
-    const parsed = json_depth.parseFromSlice(std.json.Value, allocator, data, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return cfg,
-    };
-    defer parsed.deinit();
     if (parsed.value == .object) {
         if (parsed.value.object.get("preview")) |value| cfg.preview = parsePreview(value);
         if (parsed.value.object.get("auto_title")) |value| {
@@ -456,7 +455,7 @@ test "a config.json nested 300 levels deep reads as defaults and is never overwr
     const path = tt.path(&path_buf, "config-deep-test.json");
     const path_z: [:0]const u8 = path;
     defer _ = pfs.unlinkPath(path_z) catch {};
-    const deep = try json_depth.nested(a, "{\"auto_title\":false,\"preview\":true,\"x\":", 300, "}");
+    const deep = try json_depth.nested(a, "{\"model\":\"deep-model\",\"max_turns\":9,\"verbose\":true,\"no_theme\":true,\"auto_title\":false,\"preview\":true,\"x\":", 300, "}");
     defer a.free(deep);
     {
         const fd = pfs.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
@@ -466,6 +465,10 @@ test "a config.json nested 300 levels deep reads as defaults and is never overwr
     }
     var cfg = try parseJson(a, deep);
     defer cfg.deinit(a);
+    try std.testing.expect(cfg.model == null);
+    try std.testing.expect(cfg.max_turns == null);
+    try std.testing.expect(cfg.verbose == null);
+    try std.testing.expect(cfg.no_theme == null);
     try std.testing.expect(cfg.preview == null);
     try std.testing.expect(cfg.auto_title == null);
     try std.testing.expectError(error.MalformedExistingConfig, saveToFile(.{ .model = "x" }, a, path));

@@ -1203,6 +1203,7 @@ test "L2 CLI shared sessions_dir across two isolated state_dirs: turns from both
     );
     try std.testing.expectEqual(@as(i32, 0), turn_b.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.raw, "key-product-b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "hello from product A") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "continue from product B") != null);
     try std.testing.expect(std.mem.indexOf(u8, server.requestAt(2).?.body(), "cli-shared-session-artifact-494") != null);
     try std.testing.expect(!pathExists(state_b_session_dir));

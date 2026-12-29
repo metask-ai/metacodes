@@ -2131,6 +2131,14 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
                 .transcript
                 .push(CellKind::Warning, &lines::inert(&shown));
         }
+        CoreEvent::RequestOverridesUnsent(unsent) => {
+            if unsent.message.is_empty() {
+                return Vec::new();
+            }
+            state
+                .transcript
+                .push(CellKind::Warning, &lines::inert(&unsent.message));
+        }
         CoreEvent::AutoCompact(c) => {
             let text = if c.cause.starts_with("context_window_exceeded") {
                 crate::l10n::context_recovered(&c.cause, &c.dropped, &c.kept)

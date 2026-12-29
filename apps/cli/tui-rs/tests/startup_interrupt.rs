@@ -60,6 +60,24 @@ fn ctrl_c_while_the_kernel_is_still_starting_restores_the_terminal_and_ends_like
     assert!(s.count(b"\x1b[?25h") >= 1, "{}", s.dump());
 }
 
+#[cfg(unix)]
+#[test]
+fn external_user_signal_restores_the_terminal_during_startup() {
+    let mut s = starting_with_splash("startup 5000\npace manual\n");
+    assert_eq!(s.count(LEAVE), 0, "{}", s.dump());
+    let sent = Instant::now();
+    s.signal(libc::SIGUSR1);
+    s.wait_for("terminal restored during startup", |s| {
+        let lflag = s.termios_lflag().expect("termios");
+        s.count(LEAVE) == 1 && lflag & libc::ICANON != 0 && lflag & libc::ECHO != 0
+    });
+    assert!(sent.elapsed() < Duration::from_secs(3), "{}", s.dump());
+    let (_, signal) = s.wait_end();
+    assert_eq!(signal, Some(signal_name(libc::SIGUSR1)), "{}", s.dump());
+    assert_eq!(s.count(LEAVE), 1, "{}", s.dump());
+    assert_eq!(s.count(b"\x1b[?2004l"), 1, "{}", s.dump());
+}
+
 #[test]
 fn keys_typed_while_the_kernel_starts_reach_the_input_box_in_order() {
     let mut s = starting_with_splash("startup 3000\npace manual\n");

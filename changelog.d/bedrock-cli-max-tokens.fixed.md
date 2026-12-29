@@ -1,0 +1,1 @@
+- Pass explicit `--max-tokens` (`config.max_tokens`) to `BedrockClient.max_tokens_override` on startup and on model/provider switches.

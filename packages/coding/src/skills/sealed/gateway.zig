@@ -24,6 +24,7 @@
 //! as long as the request that carried it.
 
 const std = @import("std");
+const json_depth = @import("metacodes-base").util.json_depth;
 const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const credentials = @import("credentials.zig");
@@ -671,13 +672,13 @@ pub const Gateway = struct {
         try w.writeAll(",\"value_prefix\":");
         try protocol.writeString(w, state.provider.auth.value_prefix);
         try w.writeAll("}},\"tools\":");
-        try std.json.Stringify.value(state.tools, .{}, w);
+        try json_depth.write(state.tools, .{}, w);
         try w.writeAll(",\"provider_tools\":");
-        try std.json.Stringify.value(state.provider_tools, .{}, w);
+        try json_depth.write(state.provider_tools, .{}, w);
         try w.writeAll(",\"compact_summary\":");
         if (state.compact_summary) |summary| try protocol.writeString(w, summary) else try w.writeAll("null");
         try w.writeAll(",\"messages\":");
-        try std.json.Stringify.value(std.json.Value{ .array = state.messages }, .{}, w);
+        try json_depth.write(std.json.Value{ .array = state.messages }, .{}, w);
         try w.writeAll(",\"pending\":[");
         for (state.pending, 0..) |pending, index| {
             if (index != 0) try w.writeByte(',');
@@ -1828,7 +1829,7 @@ fn valueUnsigned(value: std.json.Value, key: []const u8) ?u64 {
 
 fn writeId(w: *std.Io.Writer, id: ?std.json.Value) !void {
     if (id) |value| {
-        try std.json.Stringify.value(value, .{}, w);
+        try json_depth.write(value, .{}, w);
     } else try w.writeAll("null");
 }
 

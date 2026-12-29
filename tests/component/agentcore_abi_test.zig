@@ -29945,18 +29945,68 @@ test "L2 jobs.take_due: a Runtime that names CronCreate admits the cron tools, a
     try std.testing.expectEqual(@as(usize, 0), after.get("scheduled").?.array.items.len);
 }
 
+fn pathIsWithin(path_in: []const u8, root_in: []const u8) bool {
+    const path = if (path_in.len > 1) std.mem.trimEnd(u8, path_in, "/") else path_in;
+    const root = if (root_in.len > 1) std.mem.trimEnd(u8, root_in, "/") else root_in;
+    if (root.len == 0) return false;
+    if (std.mem.eql(u8, root, "/")) return path.len > 0 and path[0] == '/';
+    if (std.mem.eql(u8, path, root)) return true;
+    return std.mem.startsWith(u8, path, root) and path[root.len] == '/';
+}
+
+fn isSeatbeltDeniedOutsideDir(candidate: []const u8, workspace_root: []const u8, env_tmpdir: ?[]const u8) bool {
+    if (candidate.len == 0 or candidate[0] != '/') return false;
+    if (pathIsWithin(candidate, workspace_root)) return false;
+    const allowed_roots = [_][]const u8{
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    };
+    for (allowed_roots) |root| {
+        if (pathIsWithin(candidate, root)) return false;
+    }
+    if (env_tmpdir) |tmpdir| {
+        if (tmpdir.len > 0 and pathIsWithin(candidate, tmpdir)) return false;
+    }
+    return true;
+}
+
+test "isSeatbeltDeniedOutsideDir rejects workspace and Seatbelt temp roots" {
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/tmp/work/out", "/ws", null));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/private/tmp/work/out", "/ws", null));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/var/tmp/work/out", "/ws", null));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/private/var/tmp/work/out", "/ws", null));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/private/var/folders/ab/cd/T/out", "/ws", null));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/var/folders/ab/cd/C/out", "/ws", null));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/custom/tmpdir/out", "/ws", "/custom/tmpdir/"));
+    try std.testing.expect(!isSeatbeltDeniedOutsideDir("/ws/sub/out", "/ws", null));
+    try std.testing.expect(isSeatbeltDeniedOutsideDir("/Users/Shared/metacodes-taskbatch-sandbox-1-2", "/private/tmp/ws", "/var/folders/ab/cd/T/"));
+    try std.testing.expect(isSeatbeltDeniedOutsideDir("/ws2/out", "/ws", null));
+}
+
 test "L2 task tools: a TaskBatch child runs under the sandbox that refuses the parent's Bash write outside the workspace" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const a = fixture.arena();
-    var outside_tmp = std.testing.tmpDir(.{});
-    defer outside_tmp.cleanup();
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const outside = try a.dupe(u8, path_buf[0..try outside_tmp.dir.realPath(std.testing.io, &path_buf)]);
+    const outside_raw = try std.fmt.allocPrint(a, "/Users/Shared/metacodes-taskbatch-sandbox-{d}-{d}", .{ std.c.getpid(), core.util_time.nowMs() });
+    const outside_raw_z = try a.dupeZ(u8, outside_raw);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, outside_raw);
+    defer _ = pfs.rmdir(outside_raw_z.ptr);
+    const outside = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, outside_raw, a);
     const direct_file = try std.fs.path.join(a, &.{ outside, "direct.txt" });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, direct_file) catch {};
     const child_file = try std.fs.path.join(a, &.{ outside, "child.txt" });
+    defer std.Io.Dir.cwd().deleteFile(std.testing.io, child_file) catch {};
+    const workspace_root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, fixture.settings.root, a);
+    const env_tmpdir = if (std.c.getenv("TMPDIR")) |v| std.mem.span(v) else null;
+    const env_tmpdir_real = if (env_tmpdir) |t| std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, t, a) catch t else null;
+    try std.testing.expect(isSeatbeltDeniedOutsideDir(outside, workspace_root, env_tmpdir));
+    try std.testing.expect(isSeatbeltDeniedOutsideDir(outside, workspace_root, env_tmpdir_real));
     const direct_args = try std.json.Stringify.valueAlloc(a, .{ .command = try std.fmt.allocPrint(a, "pwd; printf DIRECT > '{s}'", .{direct_file}) }, .{});
     const child_args = try std.json.Stringify.valueAlloc(a, .{ .command = try std.fmt.allocPrint(a, "pwd; printf CHILD > '{s}'", .{child_file}) }, .{});
     const bodies = [_][]const u8{
