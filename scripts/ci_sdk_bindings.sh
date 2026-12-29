@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-target=${1:?usage: ci_sdk_bindings.sh <zig target>}
+target=${1:?usage: ci_sdk_bindings.sh <zig target> [all|abi-unit|packages|rehearsal]}
+mode=${2:-all}
+case "$mode" in
+  all|abi-unit|packages|rehearsal) ;;
+  *) echo "unknown mode: $mode (expected all, abi-unit, packages, or rehearsal)" >&2; exit 2 ;;
+esac
+case "$target:$mode" in
+  *windows*:all) ;;
+  *windows*:*) echo "mode $mode is not supported for Windows target $target" >&2; exit 2 ;;
+esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 temp_root=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
 if command -v cygpath >/dev/null 2>&1; then temp_root=$(cygpath -u "$temp_root"); fi
@@ -28,57 +37,77 @@ case "$target" in
       export PATH="$temp/ripgrep:$PATH"
       echo "::endgroup::"
     fi
-    echo "::group::AgentCore ABI tests"
-    zig build agentcore:test -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
-    echo "::endgroup::"
+    case "$mode" in
+      all)
+        echo "::group::AgentCore ABI tests"
+        zig build agentcore:test -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
+        echo "::endgroup::"
+        ;;
+      abi-unit)
+        echo "::group::AgentCore ABI unit and symbol tests"
+        zig build test:agentcore -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
+        echo "::endgroup::"
+        exit 0
+        ;;
+      packages)
+        echo "::group::AgentCore ABI contract tests"
+        zig build agentcore:abi-contract -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
+        echo "::endgroup::"
+        ;;
+      rehearsal) ;;
+    esac
     ;;
 esac
 
-echo "::group::Build the AgentCore bundle"
-zig build agentcore:bundle -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$temp/sdk"
-bundle=$(ls -d "$temp"/sdk/agentcore/*/ | head -n 1)
-echo "::endgroup::"
+if [ "$mode" = all ] || [ "$mode" = packages ]; then
+  echo "::group::Build the AgentCore bundle"
+  zig build agentcore:bundle -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$temp/sdk"
+  bundle=$(ls -d "$temp"/sdk/agentcore/*/ | head -n 1)
+  echo "::endgroup::"
 
-case "$target" in
-  *windows*)
-    echo "::group::Node-API headers"
-    npm install --no-save --prefix "$temp/node-api-headers" node-api-headers@1.9.0
-    export NODE_INCLUDE_DIR="$temp/node-api-headers/node_modules/node-api-headers/include"
-    echo "::endgroup::"
-    ;;
-  *)
-    lib=$(python3 -c 'import json,os,sys; b=sys.argv[1]; print(os.path.join(b, json.load(open(os.path.join(b, "manifest.json")))["shared_library"]["path"]))' "$bundle")
-    if [ "${GITHUB_ACTIONS:-}" = true ]; then
-      echo "::group::Install bubblewrap for the sandboxed Write test"
-      bash scripts/ci/install-bubblewrap.sh
+  case "$target" in
+    *windows*)
+      echo "::group::Node-API headers"
+      npm install --no-save --prefix "$temp/node-api-headers" node-api-headers@1.9.0
+      export NODE_INCLUDE_DIR="$temp/node-api-headers/node_modules/node-api-headers/include"
       echo "::endgroup::"
-    fi
+      ;;
+    *)
+      lib=$(python3 -c 'import json,os,sys; b=sys.argv[1]; print(os.path.join(b, json.load(open(os.path.join(b, "manifest.json")))["shared_library"]["path"]))' "$bundle")
+      if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        echo "::group::Install bubblewrap for the sandboxed Write test"
+        bash scripts/ci/install-bubblewrap.sh
+        echo "::endgroup::"
+      fi
 
-    echo "::group::Python package end-to-end suite"
-    METACODES_PY_SDK_REQUIRE_LIB=1 METACODES_AGENTCORE_LIB="$lib" python3 -m unittest discover -s sdk/python/tests -v
-    echo "::endgroup::"
+      echo "::group::Python package end-to-end suite"
+      METACODES_PY_SDK_REQUIRE_LIB=1 METACODES_AGENTCORE_LIB="$lib" python3 -m unittest discover -s sdk/python/tests -v
+      echo "::endgroup::"
 
-    echo "::group::Python wheel installs and passes the suite from site-packages"
-    python3 sdk/python/build_wheel.py --bundle "$bundle" --out "$temp/wheels"
-    scripts/ci_python_wheel.sh "$temp/wheels"
-    echo "::endgroup::"
-    ;;
-esac
+      echo "::group::Python wheel installs and passes the suite from site-packages"
+      python3 sdk/python/build_wheel.py --bundle "$bundle" --out "$temp/wheels"
+      scripts/ci_python_wheel.sh "$temp/wheels"
+      echo "::endgroup::"
+      ;;
+  esac
 
-echo "::group::Node addon builds against this Node's headers"
-node --version
-node sdk/node/scripts/build.js --bundle "$bundle"
-echo "::endgroup::"
+  echo "::group::Node addon builds against this Node's headers"
+  node --version
+  node sdk/node/scripts/build.js --bundle "$bundle"
+  echo "::endgroup::"
 
-echo "::group::Node package end-to-end suite"
-METACODES_NODE_SDK_REQUIRE_LIB=1 node --test sdk/node/test/metacodes.test.js
-echo "::endgroup::"
+  echo "::group::Node package end-to-end suite"
+  METACODES_NODE_SDK_REQUIRE_LIB=1 node --test sdk/node/test/metacodes.test.js
+  echo "::endgroup::"
+fi
 
-case "$target" in
-  *windows*) ;;
-  *)
-    echo "::group::Rehearse a formal AgentCore release"
-    python3 scripts/agentcore_release.py rehearse --target "$target" --work "$temp/rehearsal"
-    echo "::endgroup::"
-    ;;
-esac
+if [ "$mode" = all ] || [ "$mode" = rehearsal ]; then
+  case "$target" in
+    *windows*) ;;
+    *)
+      echo "::group::Rehearse a formal AgentCore release"
+      python3 scripts/agentcore_release.py rehearse --target "$target" --work "$temp/rehearsal"
+      echo "::endgroup::"
+      ;;
+  esac
+fi

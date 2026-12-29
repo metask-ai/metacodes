@@ -262,8 +262,9 @@ scope decision; a CI file whose effect is not known takes the full scope.
   settings. Only a full run attests the recorded sources against
   `tests/test_ids/linux-sources.tsv`, so a narrowed run would pass a
   changed source and leave every later full run failing (#1056).
-  `cli-pty` runs the product leg, `sdk-bindings` the SDK
-  bindings, `tui-kernel` the TUI kernel job, `tui-rs-linux` and `tui-rs`
+  `cli-pty` runs the product leg, `sdk-bindings`, `sdk-bindings-linux` and
+  `sdk-bindings-linux-result` the SDK bindings, `tui-kernel` the TUI kernel
+  job, `tui-rs-linux` and `tui-rs`
   (which share their steps) the `TUI (Rust, …)` jobs, `merged-scopes` (nightly only)
   nothing more. Triggers,
   environment, permissions, an added or removed job, and the release fast
@@ -887,7 +888,7 @@ So one run writes and every other run reads:
 | `main`'s `schedule` run (19:00 UTC nightly) or a `workflow_dispatch` on `main` | `true` | Starts empty; each line saves what it built under `zig-0.16.0-<os>-<arch>-<line>-run-<run id>-<attempt>` | Restores; the `units` leg saves when no entry holds this hash of the Lean sources |
 | Everything else: pull requests, a legacy merge group, a dispatch on another branch | `false` | Restores the newest entry `main` saved for its line (that key without the run ID, matched as a prefix); saves nothing | Restores; saves nothing |
 
-A line is a gate leg (`gates-<leg>`), the CLI PTY job (`cli-pty`), a platform's SDK job (`sdk`), or the AgentCore Windows gate
+A line is a gate leg (`gates-<leg>`), the CLI PTY job (`cli-pty`), a platform's SDK job (`sdk`, saved on Linux by the `packages` leg of `sdk-bindings-linux`), or the AgentCore Windows gate
 (`agentcore-gate`, `agentcore-windows.yml`). `tui-kernel` keeps no cache line
 of its own (the repository sits near GitHub's 10 GB cache limit): it restores
 read-only from `sdk` (its ReleaseSafe AgentCore build shares what `sdk`
