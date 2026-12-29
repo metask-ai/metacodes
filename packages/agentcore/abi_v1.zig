@@ -8755,6 +8755,7 @@ fn prepareSavedSessionDirForResume(
             return error.SessionAlreadyOpen;
         },
         error.UnsupportedFormat => return error.UnsupportedTranscriptFormat,
+        error.SessionDeleted => return error.TranscriptNotFound,
         error.MigrationLockBusy, error.OutOfMemory => |e| return e,
     };
     switch (place) {
@@ -9207,7 +9208,13 @@ fn restoreCheckpointReporting(
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
         runtime.core_runtime.releaseSessionIdReservation(session_id);
-        const dir = try prepareSavedSessionDirForResume(allocator, persistence.state_root, lookup_root, session_cwd, session_id, config.lock_holder_out);
+        const dir = prepareSavedSessionDirForResume(allocator, persistence.state_root, lookup_root, session_cwd, session_id, config.lock_holder_out) catch |err| switch (err) {
+            error.TranscriptNotFound => {
+                supersession.* = .{ .checkpoint_messages = decoded.conversation.len(), .transcript = .missing };
+                return error.CheckpointSuperseded;
+            },
+            else => return err,
+        };
         defer allocator.free(dir);
         core.transcript.checkRestorableFormat(dir, allocator) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,

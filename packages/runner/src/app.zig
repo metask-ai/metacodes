@@ -5256,6 +5256,10 @@ pub const App = struct {
                             app.recordTranscriptErrorAt(found.path, err);
                             return err;
                         },
+                        error.SessionDeleted => {
+                            app.recordTranscriptErrorAt(found.path, error.TranscriptNotFound);
+                            return error.TranscriptNotFound;
+                        },
                         error.OutOfMemory => return error.OutOfMemory,
                     }
                 }
@@ -5290,8 +5294,12 @@ pub const App = struct {
                 .raw_cwd = fallback_cwd,
                 .session_id = app.session_id,
             };
-            left.confirm() catch {
+            left.confirm() catch |err| {
                 opened.deinit();
+                if (err == error.TranscriptNotFound) {
+                    app.recordTranscriptError(files, error.TranscriptNotFound);
+                    return error.TranscriptNotFound;
+                }
                 return error.MovedMeanwhile;
             };
             break :blk opened;

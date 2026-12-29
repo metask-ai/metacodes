@@ -1621,7 +1621,7 @@ pub fn moveForResume(
     target_cwd_hash: []const u8,
     sid: SessionId,
     wait: ResumeWait,
-) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, OutOfMemory }!ResumePlace {
+) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, SessionDeleted, OutOfMemory }!ResumePlace {
     const started = util_time.nowMs();
     var told = false;
     while (true) {
@@ -1640,6 +1640,7 @@ pub fn moveForResume(
                 if (builtin.is_test) if (resume_testing.before_retry) |hook| hook();
             },
             error.TargetUnwritable, error.UnsafeSource, error.ChecksumMismatch, error.CopyFailed, error.RenameFailed => {
+                if (transcript.isSessionDeleted(target_sessions_root, sid.asSlice())) return error.SessionDeleted;
                 const target = try std.fmt.allocPrintSentinel(allocator, "{s}/projects/{s}/{s}", .{ target_sessions_root, target_cwd_hash, sid.asSlice() }, 0);
                 defer allocator.free(target);
                 if (inspectTarget(target) == .payload) return .shared;
@@ -1657,7 +1658,10 @@ pub const LeftInPlace = struct {
     raw_cwd: ?[]const u8 = null,
     session_id: ?SessionId = null,
 
-    pub fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void {
+    pub fn confirm(self: LeftInPlace) error{ MigrationLockBusy, TranscriptNotFound }!void {
+        if (self.session_id) |sid| {
+            if (transcript.isSessionDeleted(self.sessions_root, sid.asSlice())) return error.TranscriptNotFound;
+        }
         if (isMoverActive(self.sessions_root) or sessionDirHasPayload(self.shared_dir)) return error.MigrationLockBusy;
         const cwd = self.raw_cwd orelse return;
         const sid = self.session_id orelse return;
@@ -1769,6 +1773,7 @@ fn sessionDirForMutation(
     try transcript.checkWritableFormat(found.path, allocator);
     const canonical_hash = try transcript.sessionCwdHash(allocator, cwd);
     _ = migrateSingleSession(allocator, found.path, roots.sessions_root, canonical_hash[0..], id) catch |err| {
+        if (transcript.isSessionDeleted(roots.sessions_root, id.asSlice())) return error.NotFound;
         if (reason_out) |out| out.* = migrationFailureReason(err);
         return switch (err) {
             error.SessionLocked => error.SessionOpen,
@@ -3916,6 +3921,46 @@ test "L2 session_migrate: LeftInPlace.confirm checks legacy project directory na
         .session_id = sid,
     };
     try left_in_legacy_shared.confirm();
+}
+
+test "L2 session_migrate: moveForResume returns SessionDeleted and LeftInPlace.confirm returns TranscriptNotFound when deletion marker is set" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/shared", .{base});
+    defer allocator.free(new_root);
+
+    const work_dir = try std.fmt.allocPrint(allocator, "{s}/work", .{base});
+    defer allocator.free(work_dir);
+    try util_fs.mkdirParents(work_dir);
+    const cwd_hash = try transcript.sessionCwdHash(allocator, work_dir);
+    const sid = transcript.genSessionId();
+
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const shared_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(shared_dir);
+    try testWriteFile(allocator, src_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"del\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n");
+
+    const markers_dir = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ new_root, transcript.DELETED_MARKERS_DIR });
+    defer allocator.free(markers_dir);
+    try testWriteFile(allocator, markers_dir, sid.asSlice(), "");
+
+    try std.testing.expectError(error.SessionDeleted, moveForResume(allocator, src_dir, new_root, cwd_hash[0..], sid, .{}));
+
+    const left: LeftInPlace = .{
+        .sessions_root = new_root,
+        .shared_dir = shared_dir,
+        .current_dir = src_dir,
+        .raw_cwd = work_dir,
+        .session_id = sid,
+    };
+    try std.testing.expectError(error.TranscriptNotFound, left.confirm());
 }
 
 test "L2 session_migrate: Windows sharing violation retry via migrate() preserves staging and source on exhaustion and succeeds on bounded retry" {
