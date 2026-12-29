@@ -1,0 +1,1 @@
+- Interactive `!` shell commands now run asynchronously on a worker thread and can be interrupted immediately with `Esc` or `Ctrl+C` (printing `Interrupted`) instead of blocking the terminal until auto-backgrounding.

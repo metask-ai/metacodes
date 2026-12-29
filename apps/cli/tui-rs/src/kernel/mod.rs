@@ -133,6 +133,7 @@ pub enum KernelMsg {
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
     Compacted(Result<CompactReport, String>),
+    ShellDone(Result<String, String>),
     OffersRefreshed {
         ask: OffersAsk,
         listed: Result<String, String>,
@@ -534,6 +535,9 @@ pub trait Kernel {
     fn run_shell(&mut self, _command: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
+    fn start_shell(&mut self, _command: &str) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
     fn agent_output(&mut self, _id: &str) -> Result<String, String> {
         Err("Unsupported".to_string())
     }
@@ -567,6 +571,7 @@ pub trait Kernel {
     }
     fn interview_finished(&mut self) {}
     fn compact_finished(&mut self) {}
+    fn shell_finished(&mut self) {}
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }

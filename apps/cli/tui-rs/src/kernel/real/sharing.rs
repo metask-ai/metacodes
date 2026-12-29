@@ -371,6 +371,7 @@ fn described_content_id(api: sys::Api, session: Session) -> Result<ContentId, St
 struct Pending {
     run: Vec<JoinHandle<()>>,
     compaction: Option<JoinHandle<bool>>,
+    shell: Option<JoinHandle<bool>>,
 }
 
 struct Port {
@@ -404,6 +405,11 @@ impl SessionSteps for Port {
         }
         if let Some(compaction) = self.pending.compaction.take()
             && compaction.join().unwrap_or(false)
+        {
+            self.persisted = true;
+        }
+        if let Some(shell) = self.pending.shell.take()
+            && shell.join().unwrap_or(false)
         {
             self.persisted = true;
         }
@@ -806,6 +812,7 @@ impl RealKernel {
                 self.join_session_job();
                 self.join_worker();
                 self.finish_compaction();
+                self.finish_shell();
                 let mut port = self.port();
                 self.host.session_job = Some(self.spawn_job(id, job, move || {
                     JobResult::Prepared(give_way(&mut port, request.as_ref()))
@@ -875,6 +882,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.stop_compaction();
+        self.stop_shell();
         self.save_goal_before_leaving();
         let route = opened.route;
         self.replace_with_prepared(opened.session.0, move |kernel| kernel.prepare_opened(route))
@@ -895,6 +903,7 @@ impl RealKernel {
         self.join_worker();
         self.join_interview();
         self.finish_compaction();
+        self.finish_shell();
         self.save_goal_before_leaving();
         self.destroy_session().map_err(|e| e.to_string())?;
         self.persisted = true;
@@ -929,6 +938,7 @@ impl RealKernel {
                 .flatten()
                 .collect(),
             compaction: self.compaction.take().map(|job| job.handle),
+            shell: self.shell.take().map(|job| job.handle),
         };
         let leaving = Leaving::timed_by(clock);
         let watched = leaving.clone();
@@ -963,16 +973,24 @@ impl RealKernel {
         exit
     }
 
+    fn has_active_work(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.handle.is_finished())
+            || self.compaction_active()
+            || self.shell_active()
+    }
+
     pub(super) fn wind_down_run(
         &mut self,
         clock: &ExitClock,
         stop: &mut dyn FnMut(Duration) -> bool,
     ) -> bool {
-        let Some(worker) = &self.worker else {
+        if !self.has_active_work() {
             return true;
-        };
+        }
         let mut background = StopBackground::new(self.library(), Shared(self.session));
-        while !worker.handle.is_finished() {
+        while self.has_active_work() {
             let left = clock.left();
             if left.is_zero() || stop(left.min(WIND_DOWN_CHECK)) {
                 self.host.abandoned = true;
