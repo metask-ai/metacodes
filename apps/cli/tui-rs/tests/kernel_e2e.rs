@@ -233,13 +233,22 @@ fn the_permission_box_names_the_file_a_write_through_a_link_really_reaches() {
     s.send(ENTER);
 
     let mut boxes = Vec::new();
-    for name in ["link-out.txt", "link-in.txt", "plain.txt"] {
+    for (i, name) in ["link-out.txt", "link-in.txt", "plain.txt"]
+        .into_iter()
+        .enumerate()
+    {
         s.wait_for(name, |s| {
             s.status().contains("dialog") && squeeze(&boxed_text(&s.lines())).contains(name)
         });
         boxes.push(squeeze(&boxed_text(&s.lines())));
         s.send(b"\x1b");
-        s.wait_for("box closed", |s| !s.status().contains("dialog"));
+        let declined = i + 1;
+        s.wait_to_show("declined write", declined, |s| {
+            s.lines()
+                .iter()
+                .filter(|line| line.contains("user declined 'Write' via prompt"))
+                .count()
+        });
     }
     s.wait_for("final answer", |s| screen_has(s, "⏺ 三次都问过了。"));
     s.wait_for("run ended", |s| s.status().contains("input"));
