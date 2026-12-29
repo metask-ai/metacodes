@@ -1,1 +1,0 @@
-- In local Windows consoles and terminals that pass `Ctrl+V` through instead of intercepting it, pressing `Ctrl+V` pastes clipboard text once with line breaks preserved, including when mouse input is disabled.

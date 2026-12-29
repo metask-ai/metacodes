@@ -1,1 +1,0 @@
-- Windows: when a shell or background command ends with a Windows error status, its `Bash` or `BashOutput` result shows the hexadecimal status code and keeps its output and exit code. Ordinary negative exit codes are handled as exit codes.

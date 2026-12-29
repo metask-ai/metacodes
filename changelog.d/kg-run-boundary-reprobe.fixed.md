@@ -1,1 +1,0 @@
-- When TinyKG is enabled but its service is slow to start, a later run can connect to it once it is available. Earlier runs are not filled in, and requests already sent to the model do not change.

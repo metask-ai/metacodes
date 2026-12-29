@@ -1,1 +1,0 @@
-- If a PreToolUse hook ends because of a signal, its tool call does not run. The result names the hook, as it does for a timed-out hook. On Windows, the same handling applies when a hook ends with a Windows error status; an ordinary nonzero exit status is handled according to its exit decision. Other hook events keep their existing decision handling.

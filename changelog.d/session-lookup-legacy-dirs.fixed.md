@@ -1,2 +1,0 @@
-- Session resume looks in earlier project directories for a session that has not moved to its current directory.
-- `serve` can open a saved session checkpoint from an earlier project or state directory. Creating a new session with the same ID there returns `409 Conflict` and leaves the files in place.

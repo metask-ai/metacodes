@@ -1,2 +1,0 @@
-- When a session saved in an earlier directory is found in several shared-session directories, startup migration checks each copy. It updates a copy if the earlier conversation strictly extends it. Copies with different continuations stay in place and are reported.
-- After upgrading from 0.19.1, startup checks earlier session directories again. The earlier files stay in place.

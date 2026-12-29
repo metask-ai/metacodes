@@ -1,1 +1,0 @@
-- On macOS and Linux, request cancellation remains available when one I/O runtime closes while another is still active.

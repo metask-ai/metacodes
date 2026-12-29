@@ -10,6 +10,57 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.19.2 — 2026-12-29
+
+### Fixed
+
+- When a default model saved with `/model` is not in the local model list, the terminal interface checks the Metask model list at startup. It uses that default when available; otherwise, it names the model this session uses and explains why. The saved default remains in `config.json` for a later start.
+
+- Windows: when a shell or background command ends with a Windows error status, its `Bash` or `BashOutput` result shows the hexadecimal status code and keeps its output and exit code. Ordinary negative exit codes are handled as exit codes.
+
+- The terminal interface warns when `/compact` cannot save a session, when a turn remains unsaved while exiting with a background job, or when saving is still pending after exit settlement times out.
+
+- When a session saved in an earlier directory is found in several shared-session directories, startup migration checks each copy. It updates a copy if the earlier conversation strictly extends it. Copies with different continuations stay in place and are reported.
+- After upgrading from 0.19.1, startup checks earlier session directories again. The earlier files stay in place.
+
+- If a PreToolUse hook ends because of a signal, its tool call does not run. The result names the hook, as it does for a timed-out hook. On Windows, the same handling applies when a hook ends with a Windows error status; an ordinary nonzero exit status is handled according to its exit decision. Other hook events keep their existing decision handling.
+
+- On macOS and Linux, request cancellation remains available when one I/O runtime closes while another is still active.
+
+- When a signal ends a background job that metacodes did not stop, `BashOutput` and the completion and Monitor notices name the signal, including when output is hidden. When output is hidden, a job stopped by you or the agent is reported as stopped.
+- On Windows, a background job that exits with a negative code is reported as `exited` with that code. Completion and Monitor notices show the Windows error status when a job ends with one, as `BashOutput` does, including when output is hidden.
+
+- A tool call whose JSON arguments nest more than 100 levels deep, including arguments a PreToolUse hook rewrites, does not run. It gets an `ArgumentsTooDeep` tool error and the session goes on. `NotebookEdit` leaves a notebook that deep unchanged and returns an error.
+- Settings files, `config.json` and requests to `serve` or the daemon that nest that deep are handled like malformed JSON. A `POST /message` body that is plain text is still accepted as text.
+- An imported session keeps its records, with any value that deep replaced by an empty object or empty text. A saved session that already holds such a tool call opens and continues unchanged.
+
+- When TinyKG is enabled but its service is slow to start, a later run can connect to it once it is available. Earlier runs are not filled in, and requests already sent to the model do not change.
+
+- Session resume looks in earlier project directories for a session that has not moved to its current directory.
+- `serve` can open a saved session checkpoint from an earlier project or state directory. Creating a new session with the same ID there returns `409 Conflict` and leaves the files in place.
+
+- The terminal interface now places the cursor at the end of the active input in the session list search and rename rows, the skills search bar, ask-dialog free-text and design-note inputs, teamwork task editing, and the bottom reverse-search bar so input method candidate windows appear where you are typing. The session and skills lists also use the same underlined `Search:` bar as the model picker (#1836).
+
+- Remember a model chosen while a session is read-only or still opening (keeping the last choice, showing a notice that it will apply once you continue or open that session, and discarding it if you switch away or start a new session).
+- Queue `/mode <name>` while the engine is busy (for example during `/compact`) instead of showing an error, applying it after the current action finishes.
+- Show a single short notice instead of staying silent when submitting input, pressing `ctrl+x ctrl+k`, or interacting with the agent panel while a session is opening or waiting to be continued, flash the read-only card on plain or `/` keys while a takeover request is pending, and preserve atomic Backspace deletion for restored large-paste placeholders.
+
+- For Write and Edit, the permission box shows the actual file when it differs from the requested path, and says when that file is outside the workspace.
+- `/resume` reports why it cannot list saved sessions, and its picker accepts the mouse wheel.
+- On Windows, escape sequences received as key presses during a paste are filtered from the input draft. An Esc key press that opens a paste still acts as a key press.
+- `/goal run` shows the remaining count only when a continuation starts.
+- A cost budget message includes cached input counts when the session used them.
+- When queued permission answers are enabled, the log identifies requests that write a stored password to a file or export a keychain.
+- The banner and `/status` show `not set — /model chooses one` when no Metask model is selected.
+
+- Questions, options, typed answers and notes wrap to the terminal width. When a dialog is taller than the screen, the selected option and keys remain visible, with a count of options above and below. A question that must be cut ends in an ellipsis.
+- Chinese and Japanese text in lists and dialogs is measured by display columns, so a session title fills its column. Paragraphs without spaces wrap within the available width.
+- `/skills` in line mode and notices about commands held until a reply ends also measure text by display columns.
+
+- In local Windows consoles and terminals that pass `Ctrl+V` through instead of intercepting it, pressing `Ctrl+V` pastes clipboard text once with line breaks preserved, including when mouse input is disabled.
+
+- Windows: when another program is using the uninstall log, cleanup keeps trying for about 10 seconds to write its result. It also logs when it starts, if the log is available, and any unexpected error.
+
 ## 0.19.1 — 2026-12-25
 
 ### Security

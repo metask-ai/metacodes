@@ -1,1 +1,0 @@
-- When a default model saved with `/model` is not in the local model list, the terminal interface checks the Metask model list at startup. It uses that default when available; otherwise, it names the model this session uses and explains why. The saved default remains in `config.json` for a later start.
