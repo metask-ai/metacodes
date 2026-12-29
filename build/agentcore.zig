@@ -1004,6 +1004,11 @@ fn appendGeneratingStep(b: *std.Build, path: std.Build.LazyPath, pending: *std.A
     }
 }
 
+pub fn portableSourcePath(b: *std.Build, sub_path: []const u8) []const u8 {
+    const abs = b.pathFromRoot(sub_path);
+    return relativeUnderDir(b, b.graph.cache.cwd, abs) orelse abs;
+}
+
 pub fn relativizeCCompilePaths(b: *std.Build) void {
     var seen_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
     var seen_modules: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;

@@ -53,7 +53,7 @@ fn codeModule(b: *std.Build) *std.Build.Module {
         code.addAfterIncludePath(b.path("packages/base/src/code/compat"));
         // The embedded engine and bridge are private implementation details;
         // AgentCore shared libraries export only their declared public ABI.
-        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", "packages/base/src/code/quickjs_port.h" };
+        const code_flags: []const []const u8 = &.{ "-std=gnu11", "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2025-09-13\"", "-DMETACODES_NO_ATOMICS", "-fwrapv", "-fvisibility=hidden", "-fno-sanitize=function", "-include", agentcore.portableSourcePath(b, "packages/base/src/code/quickjs_port.h") };
         code.addCSourceFiles(.{
             .root = quickjs,
             .files = &.{ "quickjs.c", "cutils.c", "dtoa.c", "libregexp.c", "libunicode.c" },
