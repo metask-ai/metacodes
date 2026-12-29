@@ -178,6 +178,8 @@ fn keep_ctrl_c_a_key(input: HANDLE, mode: Option<CONSOLE_MODE>) -> CtrlC {
 
 pub fn keep_mode() {}
 
+pub fn restore_mode() {}
+
 pub fn own_lines() {
     own_keys(Keys::Lines, "own_lines");
     install();

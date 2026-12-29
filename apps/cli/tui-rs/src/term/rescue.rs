@@ -73,6 +73,15 @@ pub fn erase_char() -> Option<u8> {
         .then(|| ERASE.load(Ordering::Acquire))
 }
 
+pub fn restore_mode() {
+    if !SAVED.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, (*MODE.0.get()).as_ptr());
+    }
+}
+
 pub fn arm(mouse: bool, kitty: bool, title: bool, focus: bool) {
     ARMED.store(false, Ordering::Release);
     let bytes = super::undo::rescue_bytes(mouse, kitty, title, focus);

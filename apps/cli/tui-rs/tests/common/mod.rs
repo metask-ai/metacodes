@@ -1122,6 +1122,8 @@ impl Driver {
                 self.apply(fx);
             }
         }
+        self.kernel
+            .set_pending_input(self.state.queued.iter().any(|q| !q.sent));
     }
 
     pub fn notice(&self) -> Option<String> {
