@@ -9208,6 +9208,8 @@ fn restoreCheckpointReporting(
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
         runtime.core_runtime.releaseSessionIdReservation(session_id);
+        const shared_dir = try core.transcript.sessionDir(allocator, persistence.state_root, session_cwd, session_id);
+        defer allocator.free(shared_dir);
         const dir = prepareSavedSessionDirForResume(allocator, persistence.state_root, lookup_root, session_cwd, session_id, config.lock_holder_out) catch |err| switch (err) {
             error.TranscriptNotFound => {
                 supersession.* = .{ .checkpoint_messages = decoded.conversation.len(), .transcript = .missing };
@@ -9216,6 +9218,13 @@ fn restoreCheckpointReporting(
             else => return err,
         };
         defer allocator.free(dir);
+        const left_in_place: ?core.session_migrate.LeftInPlace = if (std.mem.eql(u8, dir, shared_dir)) null else .{
+            .sessions_root = persistence.state_root.path,
+            .shared_dir = shared_dir,
+            .current_dir = dir,
+            .raw_cwd = lookup_root,
+            .session_id = session_id,
+        };
         core.transcript.checkRestorableFormat(dir, allocator) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
@@ -9239,6 +9248,13 @@ fn restoreCheckpointReporting(
             error.SessionAlreadyOpen => error.SessionAlreadyOpen,
             error.HandoffInProgress => error.HandoffInProgress,
             else => error.TranscriptBindingFailed,
+        };
+        if (left_in_place) |left| left.confirm() catch |err| switch (err) {
+            error.MigrationLockBusy => return error.MigrationLockBusy,
+            error.TranscriptNotFound => {
+                supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript = .missing };
+                return error.CheckpointSuperseded;
+            },
         };
         claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
