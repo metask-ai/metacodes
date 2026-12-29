@@ -1,0 +1,1 @@
+- Dismissing the startup `--resume` picker with `Esc` now clears the deferred legacy permission-rules warning so a later `/resume` does not repeat it.
