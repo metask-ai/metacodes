@@ -1958,7 +1958,7 @@ fn replaceMetaFile(session_dir: []const u8, original: []const u8, repaired: []co
 
 fn writeDurableFile(path: []const u8, bytes: []const u8) !void {
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return errnoOpenError();
     errdefer pfs.unlinkPath(@ptrCast(path.ptr)) catch {};
     var close_needed = true;
     defer {

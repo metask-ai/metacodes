@@ -3787,6 +3787,8 @@ kernel admits can be read by the bundled terminal interface.
 - Tool-call arguments deeper than that, including the arguments a PreToolUse
   hook rewrites them to, are not run. The model gets a tool error named
   `ArgumentsTooDeep` (code `invalid_args`, recoverable), and the turn goes on.
+  When a later provider request replays that refused call from the session, its
+  arguments are sent as `{}` instead of the over-deep JSON.
 - AgentCore Host requests (`request_json`) deeper than that are refused with
   `STATUS_INVALID_ARGUMENT`. A Host answer to a UI request that deep is read as
   unreadable, like a malformed one.
