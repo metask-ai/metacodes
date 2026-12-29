@@ -1149,7 +1149,7 @@ test "L2 product checkpoint: a rev 37 checkpoint already open when the session i
     host.allowed_tool_count = tools.len;
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
-    callbacks.on_event = event;
+    callbacks.on_event = Fixture.event;
     var report = std.mem.zeroes(wire.OwnedBytesV1);
     defer fixture.api.bufferRelease()(&report);
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
