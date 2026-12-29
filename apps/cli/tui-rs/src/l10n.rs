@@ -174,6 +174,272 @@ pub fn hook_notification(message: &str) -> Option<String> {
     Some(hook_did_not_finish(&cmd))
 }
 
+pub fn notification(message: &str) -> Option<String> {
+    if current() == Lang::En {
+        return None;
+    }
+    hook_notification(message)
+        .or_else(|| subagent_unsent_overrides_notice(message))
+        .or_else(|| image_limit_notification(message))
+}
+
+pub fn unsent_overrides_notice(message: &str) -> Option<String> {
+    if current() == Lang::En {
+        return None;
+    }
+    let body = message.strip_prefix("Not sent on ")?.strip_suffix('.')?;
+    let (route, fields) = body.split_once(": ")?;
+    if route.is_empty() || fields.is_empty() {
+        return None;
+    }
+    Some(unsent_overrides_main(&route, &fields))
+}
+
+fn subagent_unsent_overrides_notice(message: &str) -> Option<String> {
+    let fields =
+        message.strip_prefix("subagent request overrides not sent on this provider/model: ")?;
+    if fields.is_empty() {
+        return None;
+    }
+    Some(unsent_overrides_subagent(&fields))
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn image_limit_notification(message: &str) -> Option<String> {
+    if message == english::IMAGE_LIMIT_OMITTED_ONE_SHORT {
+        return Some(image_limit_omitted_one_short().to_string());
+    }
+    if message == english::IMAGE_LIMIT_OMITTED_MANY_SHORT {
+        return Some(image_limit_omitted_many_short().to_string());
+    }
+    if message == english::IMAGE_LIMIT_ABORTED_SHORT {
+        return Some(image_limit_aborted_short().to_string());
+    }
+    if let Some(rest) = message.strip_prefix(
+        "request aborted: message history still exceeds request cap after clearing images (",
+    ) {
+        let body = rest.strip_suffix(" bytes)")?;
+        let (actual, cap) = body.split_once(" bytes > ")?;
+        if !is_digits(actual) || !is_digits(cap) {
+            return None;
+        }
+        return Some(image_limit_aborted(&actual, &cap));
+    }
+    if let Some(rest) = message.strip_prefix("image limit: omitted image ") {
+        let (ordinal, rest) = rest.split_once(" of ")?;
+        if !is_digits(ordinal) {
+            return None;
+        }
+        let body = rest.strip_suffix(" bytes)")?;
+        let (rest, cap) = body.rsplit_once(" bytes (request cap ")?;
+        if !is_digits(cap) {
+            return None;
+        }
+        let (rest, budget) = rest.rsplit_once("); exceeded remaining image budget of ")?;
+        if !is_digits(budget) {
+            return None;
+        }
+        let (rest, bytes) = rest.rsplit_once(", ")?;
+        if !is_digits(bytes) {
+            return None;
+        }
+        if let Some((total, inner)) = rest.split_once(" (tool_use_id=") {
+            if !is_digits(total) {
+                return None;
+            }
+            let (tool_use_id, media_type) = inner.split_once(", ")?;
+            if tool_use_id.is_empty() || media_type.is_empty() {
+                return None;
+            }
+            return Some(image_limit_omitted_one_tool(
+                &ordinal,
+                &total,
+                &tool_use_id,
+                &media_type,
+                &bytes,
+                &budget,
+                &cap,
+            ));
+        }
+        let (total, media_type) = rest.split_once(" (")?;
+        if !is_digits(total) || media_type.is_empty() {
+            return None;
+        }
+        return Some(image_limit_omitted_one(
+            &ordinal,
+            &total,
+            &media_type,
+            &bytes,
+            &budget,
+            &cap,
+        ));
+    }
+    if let Some(rest) = message.strip_prefix("image limit: omitted ") {
+        let (omitted, rest) = rest.split_once(" of ")?;
+        let (total, rest) = rest.split_once(" new images (")?;
+        let (bytes, rest) = rest.split_once(" bytes total, first omitted: image ")?;
+        let (first_ordinal, rest) = rest.split_once(' ')?;
+        let (media_type, rest) = rest.split_once("); exceeded remaining image budget of ")?;
+        let (budget, rest) = rest.split_once(" bytes (request cap ")?;
+        let cap = rest.strip_suffix(" bytes)")?;
+        if !is_digits(omitted)
+            || !is_digits(total)
+            || !is_digits(bytes)
+            || !is_digits(first_ordinal)
+            || !is_digits(budget)
+            || !is_digits(cap)
+            || media_type.is_empty()
+        {
+            return None;
+        }
+        return Some(image_limit_omitted_many(
+            &omitted,
+            &total,
+            &bytes,
+            &first_ordinal,
+            &media_type,
+            &budget,
+            &cap,
+        ));
+    }
+    None
+}
+
+const LEAN_REFUSAL_REASONS: [(&str, fn() -> &'static str); 23] = [
+    (
+        english::LEAN_REFUSAL_DIGEST_MISMATCH,
+        lean_refusal_digest_mismatch,
+    ),
+    (
+        english::LEAN_REFUSAL_REATTESTATION_FAILED,
+        lean_refusal_reattestation_failed,
+    ),
+    (
+        english::LEAN_REFUSAL_CONFIGURATION_MISSING,
+        lean_refusal_configuration_missing,
+    ),
+    (
+        english::LEAN_REFUSAL_CONFIGURATION_INVALID,
+        lean_refusal_configuration_invalid,
+    ),
+    (
+        english::LEAN_REFUSAL_AUTO_DOWNLOAD_DISABLED,
+        lean_refusal_auto_download_disabled,
+    ),
+    (
+        english::LEAN_REFUSAL_CONFIG_INVALID,
+        lean_refusal_config_invalid,
+    ),
+    (
+        english::LEAN_REFUSAL_KERNEL_ENV_INVALID,
+        lean_refusal_kernel_env_invalid,
+    ),
+    (
+        english::LEAN_REFUSAL_KERNEL_STALE,
+        lean_refusal_kernel_stale,
+    ),
+    (english::LEAN_REFUSAL_TIMEOUT, lean_refusal_timeout),
+    (english::LEAN_REFUSAL_ABORTED, lean_refusal_aborted),
+    (
+        english::LEAN_REFUSAL_ARCHIVE_PIN_MISSING,
+        lean_refusal_archive_pin_missing,
+    ),
+    (
+        english::LEAN_REFUSAL_ARCHIVE_PIN_FORMAT_MISMATCH,
+        lean_refusal_archive_pin_format_mismatch,
+    ),
+    (
+        english::LEAN_REFUSAL_UNSUPPORTED_ARCHIVE_FORMAT,
+        lean_refusal_unsupported_archive_format,
+    ),
+    (
+        english::LEAN_REFUSAL_SOURCE_NOT_FOUND,
+        lean_refusal_source_not_found,
+    ),
+    (
+        english::LEAN_REFUSAL_SYMLINK_REFUSED,
+        lean_refusal_symlink_refused,
+    ),
+    (
+        english::LEAN_REFUSAL_REMOVE_FAILED,
+        lean_refusal_remove_failed,
+    ),
+    (
+        english::LEAN_REFUSAL_NO_WRITABLE_LOCATION,
+        lean_refusal_no_writable_location,
+    ),
+    (
+        english::LEAN_REFUSAL_CURL_UNAVAILABLE,
+        lean_refusal_curl_unavailable,
+    ),
+    (
+        english::LEAN_REFUSAL_INVALID_ARCHIVE_PIN,
+        lean_refusal_invalid_archive_pin,
+    ),
+    (english::LEAN_REFUSAL_INVALID_URL, lean_refusal_invalid_url),
+    (
+        english::LEAN_REFUSAL_INTEGRITY_FAILED,
+        lean_refusal_integrity_failed,
+    ),
+    (
+        english::LEAN_REFUSAL_ARCHIVE_EXTRACT_FAILED,
+        lean_refusal_archive_extract_failed,
+    ),
+    (
+        english::LEAN_REFUSAL_INSTALL_FAILED,
+        lean_refusal_install_failed,
+    ),
+];
+
+fn split_rules_refusal_dir_and_reason(body: &str) -> Option<(&str, String)> {
+    for (reason, localized) in LEAN_REFUSAL_REASONS {
+        if let Some(dir) = body
+            .strip_suffix(reason)
+            .and_then(|rest| rest.strip_suffix(": "))
+            && !dir.is_empty()
+        {
+            return Some((dir, localized().to_string()));
+        }
+    }
+    let (dir, reason) = body.split_once(": ")?;
+    if dir.is_empty() || reason.is_empty() {
+        return None;
+    }
+    Some((dir, reason.to_string()))
+}
+
+pub fn run_error(message: &str) -> Option<String> {
+    if current() == Lang::En {
+        return None;
+    }
+    let (prefix, detail) = if message.starts_with("project rule activation refused for ") {
+        ("", message)
+    } else if let Some((head, rest)) = message.split_once(": ")
+        && head.starts_with(|c: char| c.is_ascii_uppercase())
+        && head.bytes().all(|b| b.is_ascii_alphanumeric())
+        && rest.starts_with("project rule activation refused for ")
+    {
+        (&message[..head.len() + 2], rest)
+    } else {
+        return None;
+    };
+    let rest = detail.strip_prefix("project rule activation refused for ")?;
+    if let Some(body) = rest.strip_suffix(
+        "; run metacodes doctor, then metacodes lean install if the Lean component needs repair",
+    ) {
+        let (dir, reason) = split_rules_refusal_dir_and_reason(body)?;
+        return Some(format!("{prefix}{}", rules_refused_repair(&dir, &reason)));
+    }
+    if let Some(body) = rest.strip_suffix("; run metacodes doctor") {
+        let (dir, reason) = split_rules_refusal_dir_and_reason(body)?;
+        return Some(format!("{prefix}{}", rules_refused_doctor(&dir, &reason)));
+    }
+    None
+}
+
 pub fn unsaved_compaction_warning(message: &str) -> Option<String> {
     if current() == Lang::En {
         return None;

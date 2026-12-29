@@ -1,0 +1,1 @@
+- Localized unsent request override notices (including subagent notices), image-limit omission and request-abort notices, and Lean project-rule activation refusal errors for Simplified Chinese in the TUI while keeping English output, dynamic values, and model-facing placeholders unchanged.
