@@ -5323,14 +5323,14 @@ metacodes-core.session_migrate.resume_testing: const = if (builtin.is_test) stru
 metacodes-core.session_migrate.ResumePlace: union(enum)
 metacodes-core.session_migrate.ResumePlace.shared
 metacodes-core.session_migrate.ResumePlace.stays: SingleMigrateError
-metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, wait: ResumeWait, ) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, OutOfMemory }!ResumePlace
+metacodes-core.session_migrate.moveForResume: fn moveForResume( allocator: std.mem.Allocator, source_session_dir: []const u8, target_sessions_root: []const u8, target_cwd_hash: []const u8, sid: SessionId, wait: ResumeWait, ) error{ SessionLocked, MigrationLockBusy, UnsupportedFormat, SessionDeleted, OutOfMemory }!ResumePlace
 metacodes-core.session_migrate.LeftInPlace: struct
 metacodes-core.session_migrate.LeftInPlace.sessions_root: []const u8
 metacodes-core.session_migrate.LeftInPlace.shared_dir: []const u8
 metacodes-core.session_migrate.LeftInPlace.current_dir: ?[]const u8 = null
 metacodes-core.session_migrate.LeftInPlace.raw_cwd: ?[]const u8 = null
 metacodes-core.session_migrate.LeftInPlace.session_id: ?SessionId = null
-metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{MigrationLockBusy}!void
+metacodes-core.session_migrate.LeftInPlace.confirm: fn confirm(self: LeftInPlace) error{ MigrationLockBusy, TranscriptNotFound }!void
 metacodes-core.session_migrate.MutationRoots: struct
 metacodes-core.session_migrate.MutationRoots.sessions_root: []const u8
 metacodes-core.session_migrate.MutationRoots.legacy_root: ?[]const u8 = null

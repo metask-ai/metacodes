@@ -1,0 +1,1 @@
+- Opening or restoring a saved session through AgentCore with a symlinked `workspace_root` now preserves the unresolved path for legacy project-directory lookup, so sessions saved under the symlink path are found and migrated consistently with `list_sessions`.

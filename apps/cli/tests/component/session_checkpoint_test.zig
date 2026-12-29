@@ -1104,6 +1104,65 @@ test "L2 product checkpoint: a session deleted by another application takes its 
     }
 }
 
+test "L2 product checkpoint: a rev 37 checkpoint already open when the session is deleted is superseded without clearing the deletion marker" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{answer}, 0);
+    defer server.stop();
+    var session: ?*Session = try fixture.open(server, false);
+    defer if (session) |live| live.close() catch unreachable;
+    _ = try charge(&fixture, session.?);
+    var file = try savedFile(session.?);
+    defer file.deinit();
+    try session.?.close();
+    session = null;
+
+    const written = try file.load();
+    defer a.free(written);
+    const detached = try fixture.restore(server, written, wire.PERMISSION_DEFAULT);
+    defer fixture.destroy(detached);
+    var saved_before = try file.open();
+    const digest = saved_before.digest;
+    saved_before.deinit();
+    _ = try file.save(fixture.api, detached, digest);
+
+    const legacy_bytes = try file.load();
+    defer a.free(legacy_bytes);
+
+    const directory = std.fs.path.dirname(file.path).?;
+    const sessions_root = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(directory).?).?).?;
+    try fixture.deleteSaved();
+    try std.testing.expect(transcript.isSessionDeleted(sessions_root, id));
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_UNRESTRICTED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(try server.urlOwned(fixture.arena.allocator()));
+    host.workspace_root = sdk.bytesView(fixture.root);
+    host.workspace_home = sdk.bytesView(fixture.root);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Bash")};
+    host.allowed_tools = &tools;
+    host.allowed_tool_count = tools.len;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = event;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&report);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    var restored: ?*wire.SessionHandle = null;
+    defer if (restored) |h| fixture.destroy(h);
+    const status = checkpoint.restorePersisted(fixture.api, fixture.runtime, &host, &callbacks, legacy_bytes, &restored, &report, &diagnostic);
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, status);
+    try std.testing.expect(restored == null);
+    try std.testing.expect(!transcript.hasTranscriptFile(directory));
+    try std.testing.expect(transcript.isSessionDeleted(sessions_root, id));
+}
+
 test "L2 product checkpoint: a conversation the checkpoint does not describe opens from disk with its goal paused, one notice and the old checkpoint kept" {
     const Case = enum { saved_by_revision_37, continued_elsewhere };
     for (std.enums.values(Case)) |case| {
