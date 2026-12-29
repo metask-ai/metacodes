@@ -112,12 +112,34 @@ and `examples/README.md`, plus these patches:
   `bs_is_a_plain_backspace_when_the_terminal_erases_with_it`) and
   `csi_u_key_matrix_and_capslock_numlock_bits_work_in_pty` in
   `tests/terminal_e2e.rs` cover the TUI end to end.
+- `src/event/source/unix/mio.rs` and `src/event/source/unix/tty.rs` (`Parser`,
+  `try_read`, #1791): when a terminal drops the bracketed-paste closing marker
+  `ESC[201~`, crossterm 0.29.0 keeps buffering every subsequent byte forever
+  (including Ctrl+C). The Unix parsers now track `paste_last_byte` while inside
+  `ESC[200~...`: after 3 s of input silence (`PASTE_IDLE_WAIT`, reset per
+  received byte so active chunked pastes are preserved; `mio.rs` first checks
+  `FIONREAD` so an already-arrived `ESC[201~` completes normally), the buffered
+  body is flushed as `Event::Paste` and normal key parsing resumes. While a
+  paste is open, `Ctrl+C` (`0x03`, Kitty `ESC[99;5u` / `ESC[99;5:1u`, and
+  modifyOtherKeys `ESC[27;5;99~`) breaks out immediately by flushing any
+  preceding paste body as `Event::Paste` and emitting `Event::Key(Ctrl+C)`, and
+  a nested `ESC[200~` flushes the prior unterminated body and begins a fresh
+  paste. If a delayed paste remainder arrives after the 3 s timeout in a read
+  ending with `ESC[201~`, `after_paste_timeout` absorbs it as `Event::Paste` so
+  embedded CR/LF newlines do not submit a message and `ESC[201~` emits no
+  garbage. The bracketed-paste tests in `mio.rs` cover the parser and source;
+  `unterminated_bracketed_paste_flushes_after_idle_and_allows_typing_enter_and_ctrl_c`,
+  `ctrl_c_breaks_out_of_unterminated_bracketed_paste_immediately_in_pty`, and
+  `late_paste_tail_with_newline_and_end_marker_after_timeout_does_not_submit_in_pty`
+  in `tests/terminal_e2e.rs` cover the TUI end to end.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
 crossterm that parses this form on its own and no longer panics on an unknown
 input record type, that waits for the rest of a sequence after a lone ESC,
-that reports an Alt code as a press of its character, and that reports a
-lone `0x08` as Ctrl+Backspace, lands; `tests/single_screen.rs` (`check5_*`),
+that reports an Alt code as a press of its character, that reports a
+lone `0x08` as Ctrl+Backspace, and that recovers from an unterminated bracketed
+paste, lands; `tests/single_screen.rs` (`check5_*`),
 `unknown_input_record_type_is_skipped`, the `alt_code_*` tests,
-`test_parse_bs_byte_as_ctrl_backspace` and the split-arrow tests in
-`tests/terminal_e2e.rs` show whether it does.
+`test_parse_bs_byte_as_ctrl_backspace`, and the split-arrow and
+unterminated-bracketed-paste tests in `tests/terminal_e2e.rs` show whether it
+does.

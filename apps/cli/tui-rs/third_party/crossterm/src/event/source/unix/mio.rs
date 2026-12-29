@@ -30,15 +30,29 @@ const TTY_BUFFER_SIZE: usize = 1_024;
 
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
 #[cfg(feature = "bracketed-paste")]
-const PASTE_IDLE_WAIT: Duration = Duration::from_millis(500);
+const PASTE_IDLE_WAIT: Duration = Duration::from_secs(3);
 #[cfg(feature = "bracketed-paste")]
 const PASTE_START: &[u8] = b"\x1B[200~";
+#[cfg(feature = "bracketed-paste")]
+const PASTE_END: &[u8] = b"\x1B[201~";
 #[cfg(feature = "bracketed-paste")]
 const CTRL_C_KITTY: &[u8] = b"\x1B[99;5u";
 #[cfg(feature = "bracketed-paste")]
 const CTRL_C_KITTY_PRESS: &[u8] = b"\x1B[99;5:1u";
 #[cfg(feature = "bracketed-paste")]
 const CTRL_C_MODIFY_OTHER_KEYS: &[u8] = b"\x1B[27;5;99~";
+
+#[cfg(feature = "bracketed-paste")]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(feature = "bracketed-paste")]
+fn contains_ctrl_c_escape(body: &[u8]) -> bool {
+    [CTRL_C_KITTY, CTRL_C_KITTY_PRESS, CTRL_C_MODIFY_OTHER_KEYS]
+        .iter()
+        .any(|seq| find_subslice(body, seq).is_some())
+}
 
 #[cfg(feature = "bracketed-paste")]
 fn ctrl_c_escape_suffix(body: &[u8]) -> Option<&'static [u8]> {
@@ -274,6 +288,8 @@ struct Parser {
     lone_esc_since: Option<Instant>,
     #[cfg(feature = "bracketed-paste")]
     paste_last_byte: Option<Instant>,
+    #[cfg(feature = "bracketed-paste")]
+    after_paste_timeout: bool,
 }
 
 impl Default for Parser {
@@ -299,6 +315,8 @@ impl Default for Parser {
             lone_esc_since: None,
             #[cfg(feature = "bracketed-paste")]
             paste_last_byte: None,
+            #[cfg(feature = "bracketed-paste")]
+            after_paste_timeout: false,
         }
     }
 }
@@ -308,6 +326,8 @@ impl Parser {
         if self.lone_esc_since.take().is_some() && !matches!(buffer.first(), Some(b'[' | b'O')) {
             self.flush_esc();
         }
+        #[cfg(feature = "bracketed-paste")]
+        let buffer = self.consume_late_paste_tail(buffer);
         for (idx, byte) in buffer.iter().enumerate() {
             self.buffer.push(*byte);
             #[cfg(feature = "bracketed-paste")]
@@ -318,6 +338,22 @@ impl Parser {
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
+                    #[cfg(feature = "bracketed-paste")]
+                    if matches!(
+                        &ie,
+                        InternalEvent::Event(Event::Paste(_))
+                            | InternalEvent::Event(Event::Key(KeyEvent {
+                                code: KeyCode::Enter,
+                                ..
+                            }))
+                    ) || matches!(
+                        &ie,
+                        InternalEvent::Event(Event::Key(k))
+                            if k.code == KeyCode::Char('c')
+                                && k.modifiers.contains(KeyModifiers::CONTROL)
+                    ) {
+                        self.after_paste_timeout = false;
+                    }
                     self.internal_events.push_back(ie);
                     self.buffer.clear();
                     #[cfg(feature = "bracketed-paste")]
@@ -347,10 +383,36 @@ impl Parser {
         {
             if self.buffer.starts_with(PASTE_START) {
                 self.paste_last_byte = Some(Instant::now());
+                self.after_paste_timeout = false;
             } else {
                 self.paste_last_byte = None;
             }
         }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn consume_late_paste_tail<'a>(&mut self, buffer: &'a [u8]) -> &'a [u8] {
+        if !self.after_paste_timeout || !self.buffer.is_empty() {
+            return buffer;
+        }
+        let end_pos = match find_subslice(buffer, PASTE_END) {
+            Some(pos) => pos,
+            None => return buffer,
+        };
+        let tail = &buffer[..end_pos];
+        if find_subslice(tail, PASTE_START).is_some()
+            || tail.contains(&0x03)
+            || contains_ctrl_c_escape(tail)
+        {
+            return buffer;
+        }
+        if !tail.is_empty() {
+            let paste = String::from_utf8_lossy(tail).into_owned();
+            self.internal_events
+                .push_back(InternalEvent::Event(Event::Paste(paste)));
+        }
+        self.after_paste_timeout = false;
+        &buffer[end_pos + PASTE_END.len()..]
     }
 
     #[cfg(feature = "bracketed-paste")]
@@ -433,6 +495,7 @@ impl Parser {
         if self.buffer.starts_with(PASTE_START) {
             self.emit_paste_body(self.buffer.len());
             self.buffer.clear();
+            self.after_paste_timeout = true;
         }
     }
 
@@ -718,16 +781,59 @@ mod tests {
         let mut parser = Parser::default();
         parser.advance(b"\x1B[200~part1", false);
         let earlier = Instant::now()
-            .checked_sub(Duration::from_millis(400))
+            .checked_sub(Duration::from_millis(2500))
             .unwrap();
         parser.paste_last_byte = Some(earlier);
         parser.advance(b"part2", false);
-        assert!(parser.paste_idle_wait().unwrap() > Duration::from_millis(200));
+        assert!(parser.paste_idle_wait().unwrap() > Duration::from_secs(2));
         parser.advance(b"\x1B[201~", false);
         assert_eq!(
             parser.collect::<Vec<_>>(),
             [InternalEvent::Event(Event::Paste("part1part2".to_string()))]
         );
         assert_eq!(parser.paste_idle_wait(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn late_paste_tail_with_newlines_and_end_marker_after_timeout_stays_paste_without_garbage() {
+        let (mut source, mut peer) = source_with_peer();
+        peer.write_all(b"\x1B[200~first half").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        source.parser.paste_last_byte = Instant::now().checked_sub(super::PASTE_IDLE_WAIT);
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::Paste("first half".to_string())))
+        );
+        peer.write_all(b"\rsecond line\nthird line\r\x1B[201~z")
+            .unwrap();
+        assert_eq!(
+            next(&mut source),
+            Some(InternalEvent::Event(Event::Paste(
+                "\rsecond line\nthird line\r".to_string()
+            )))
+        );
+        assert_eq!(next(&mut source), Some(plain(KeyCode::Char('z'))));
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn orphan_end_marker_after_timeout_emits_no_garbage() {
+        let (mut source, mut peer) = source_with_peer();
+        peer.write_all(b"\x1B[200~first").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        source.parser.paste_last_byte = Instant::now().checked_sub(super::PASTE_IDLE_WAIT);
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::Paste("first".to_string())))
+        );
+        peer.write_all(b"\x1B[201~a").unwrap();
+        assert_eq!(next(&mut source), Some(plain(KeyCode::Char('a'))));
     }
 }

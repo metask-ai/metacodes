@@ -506,9 +506,10 @@ the answer can come after metacodes stopped waiting for it at startup
 Shift+Enter submits and the footer says `ctrl + j for newline`. Drag-to-copy
 reaches your clipboard only through OSC 52 (see above). If a terminal or
 transport drops a bracketed-paste closing marker (`ESC[201~`), the input
-parser flushes the buffered paste after 500 ms of silence and breaks out
+parser flushes the buffered paste after 3 s of silence and breaks out
 immediately on `Ctrl+C` or a new `ESC[200~` so later keys still reach the
-prompt.
+prompt; a delayed remainder arriving with `ESC[201~` after the timeout is still
+absorbed as pasted text rather than submitting.
 
 ## Stopping it and dumb terminals
 

@@ -572,7 +572,7 @@ fn unterminated_bracketed_paste_flushes_after_idle_and_allows_typing_enter_and_c
     let mut s = launch(Setup::default());
     ready(&mut s);
     s.send(b"\x1b[200~unterminated paste body");
-    let flushed = s.try_wait_for(Duration::from_secs(3), |s| {
+    let flushed = s.try_wait_for(Duration::from_secs(6), |s| {
         s.draft_lines().concat().contains("unterminated paste body")
     });
     assert!(
@@ -632,6 +632,43 @@ fn ctrl_c_breaks_out_of_unterminated_bracketed_paste_immediately_in_pty() {
         "unexpected exit\n{}",
         s.dump()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn late_paste_tail_with_newline_and_end_marker_after_timeout_does_not_submit_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~first half");
+    let flushed = s.try_wait_for(Duration::from_secs(6), |s| {
+        s.draft_lines().concat().contains("first half")
+    });
+    assert!(
+        flushed,
+        "first half did not flush after idle timeout\n{}",
+        s.dump()
+    );
+    s.send(b"\rsecond line\nthird line\r\x1b[201~");
+    s.wait_for("late paste tail inserted into draft", |s| {
+        s.draft_lines().concat().contains("third line")
+    });
+    s.settle(Duration::from_millis(400));
+    let screen = s.lines().join("\n");
+    assert!(
+        !screen.contains("hello"),
+        "late paste tail triggered a message submission\n{}",
+        s.dump()
+    );
+    assert!(
+        !screen.contains("201~"),
+        "late closing marker leaked into screen\n{}",
+        s.dump()
+    );
+    let draft = s.draft_lines().join("\n");
+    assert!(draft.contains("first half"), "{draft}");
+    assert!(draft.contains("second line"), "{draft}");
+    assert!(draft.contains("third line"), "{draft}");
+    quit(&mut s);
 }
 
 #[test]
