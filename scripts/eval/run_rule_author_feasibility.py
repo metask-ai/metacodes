@@ -29,7 +29,7 @@ from scripts.eval.model import ValidationError, stable_json, O_BINARY, mode_viol
 
 
 MODEL = "glm-5.2"
-PROVIDER_IDENTITY = "napi.metask-ai.com/anthropic-protocol/rule-author"
+PROVIDER_IDENTITY = "www.metask-ai.com/anthropic-protocol/rule-author"
 MAX_COST_MICROUSD = 200_000
 MAX_METERED_TOKENS = 33_024
 TOTAL_COST_MICROUSD = 1_000_000

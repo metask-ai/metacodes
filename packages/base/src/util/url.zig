@@ -43,7 +43,7 @@ test "different origin: scheme, host or port differ, or not an http(s) URL" {
     try std.testing.expect(!sameOrigin("http://www.metask-ai.com", "https://www.metask-ai.com"));
     try std.testing.expect(!sameOrigin("https://h.example", "https://h.example:80"));
     try std.testing.expect(!sameOrigin("http://h.example:443", "https://h.example"));
-    try std.testing.expect(!sameOrigin("https://napi.metask-ai.com", "https://www.metask-ai.com"));
+    try std.testing.expect(!sameOrigin("https://api.h.example", "https://h.example"));
     try std.testing.expect(!sameOrigin("https://h.example.evil", "https://h.example"));
     try std.testing.expect(!sameOrigin("not a url", "https://www.metask-ai.com"));
     try std.testing.expect(!sameOrigin("ftp://h.example", "ftp://h.example"));

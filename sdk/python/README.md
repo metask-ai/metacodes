@@ -27,7 +27,9 @@ verbatim), `message` (safe to display), `http_status`, `request_id`, `retry`
 The API key comes from `api_key=`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `base_url=` is the full endpoint; empty means the
-provider's official one. An OpenAI-compatible server is addressed with
+provider's official one, except that `anthropic` goes to Metask
+(`https://www.metask-ai.com/v1/messages`), so the key is sent there. An
+OpenAI-compatible server is addressed with
 `provider="openai"` and its full URL. A `base_url` ending in another
 protocol's endpoint path than the one `provider` and `openai_protocol` select,
 such as `openai_protocol="responses"` with `.../v1/chat/completions`, raises

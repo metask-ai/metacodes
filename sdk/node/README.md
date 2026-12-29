@@ -44,7 +44,9 @@ is a number: `BigInt(result.modelError.run_id) === result.runId`.
 The API key comes from `apiKey`, else the provider's usual variable
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), else
 `METACODES_API_KEY`. `baseUrl` is the full endpoint; empty means the
-provider's official one. A `baseUrl` ending in another protocol's endpoint
+provider's official one, except that `anthropic` goes to Metask
+(`https://www.metask-ai.com/v1/messages`), so the key is sent there. A
+`baseUrl` ending in another protocol's endpoint
 path than the one `provider` and `openaiProtocol` select, such as
 `openaiProtocol: 'responses'` with `.../v1/chat/completions`, throws an
 `Error` with `code` `INVALID_ARGUMENT` whose message names both protocols.

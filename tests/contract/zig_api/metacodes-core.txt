@@ -8901,7 +8901,7 @@ metacodes-core.client.AnthropicProvider.lastContextWindowNumbers: fn lastContext
 metacodes-core.client.AnthropicProvider.endpointId: fn endpointId(self: Provider) []const u8
 metacodes-core.client.AnthropicProvider.httpStatus: fn httpStatus(self: Provider) u16
 metacodes-core.client.AnthropicProvider.retryAttempt: fn retryAttempt(self: Provider) u32
-metacodes-core.client.ANTHROPIC_API_URL: const = "https://napi.metask-ai.com/v1/messages"
+metacodes-core.client.ANTHROPIC_API_URL: const = metask_profile.BASE_URL ++ "/v1/messages"
 metacodes-core.client.StreamResult: struct
 metacodes-core.client.StreamResult.request: *http.Client.Request
 metacodes-core.client.StreamResult.manager_client: ?*http.Client = null
@@ -9728,8 +9728,6 @@ metacodes-core.auth.METASK_OAUTH_AUTHORIZE_URL: const = METASK_SITE_URL ++ "/oau
 metacodes-core.auth.OAUTH_CLIENT_ID: const = "metacodes"
 metacodes-core.auth.METASK_OAUTH_SCOPE: const = "read model:invoke"
 metacodes-core.auth.METASK_CALLBACK_PATH: const = "/auth/metask/callback"
-metacodes-core.auth.LEGACY_OAUTH_TOKEN_URL: const = "https://napi.metask-ai.com/oauth/token"
-metacodes-core.auth.LEGACY_OAUTH_CLIENT_ID: const = "metacode-cli"
 metacodes-core.auth.LOGIN_CALLBACK_TIMEOUT_ENV: const = "METACODES_LOGIN_CALLBACK_TIMEOUT_MS"
 metacodes-core.auth.DEFAULT_LOGIN_CALLBACK_TIMEOUT_MS: const u64 = 10 * std.time.ms_per_min
 metacodes-core.auth.sshSession: fn sshSession() bool

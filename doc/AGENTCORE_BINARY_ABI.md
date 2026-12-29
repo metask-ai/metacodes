@@ -5568,7 +5568,8 @@ effort is set.
 `set_route` moves the Session to another provider connection, the TUI's
 provider switch: the provider, protocol, endpoint, credential and model change
 together, with the codes and rules of `SessionHostConfigV1` (an empty or
-missing `base_url` lets the protocol choose its official endpoint). The
+missing `base_url` lets the protocol choose its official endpoint, or Metask's
+`https://www.metask-ai.com/v1/messages` for Anthropic Messages). The
 conversation, task ledger, permission grants, background work and the
 reasoning effort stay; an effort the new provider cannot take is
 `effort_unsupported`, so a Host clears it with `set_reasoning_effort` first.
