@@ -1,0 +1,1 @@
+- The full-screen interface can take its texts from a table per language. Nothing on screen changes yet.

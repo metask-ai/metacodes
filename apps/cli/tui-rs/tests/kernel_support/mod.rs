@@ -104,6 +104,7 @@ impl Gate {
 pub struct MockProvider {
     pub url: String,
     pub requests: Arc<Mutex<Vec<Value>>>,
+    raw: Arc<Mutex<Vec<Vec<u8>>>>,
     pub heads: Arc<Mutex<Vec<Head>>>,
     stop: Arc<AtomicBool>,
 }
@@ -128,25 +129,29 @@ impl MockProvider {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
         let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let raw = Arc::new(Mutex::new(Vec::new()));
         let heads = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(VecDeque::from(script)));
         let stop = Arc::new(AtomicBool::new(false));
-        let (reqs, seen, stop_flag) = (requests.clone(), heads.clone(), stop.clone());
+        let (reqs, bytes, seen, stop_flag) =
+            (requests.clone(), raw.clone(), heads.clone(), stop.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                let (reqs, seen, script, stop_flag) = (
+                let (reqs, bytes, seen, script, stop_flag) = (
                     reqs.clone(),
+                    bytes.clone(),
                     seen.clone(),
                     script.clone(),
                     stop_flag.clone(),
                 );
-                thread::spawn(move || serve(stream, reqs, seen, script, stop_flag));
+                thread::spawn(move || serve(stream, reqs, bytes, seen, script, stop_flag));
             }
         });
         MockProvider {
             url,
             requests,
+            raw,
             heads,
             stop,
         }
@@ -154,6 +159,10 @@ impl MockProvider {
 
     pub fn bodies(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
+    }
+
+    pub fn raw_bodies(&self) -> Vec<Vec<u8>> {
+        self.raw.lock().unwrap().clone()
     }
 
     pub fn seen(&self) -> Vec<Head> {
@@ -174,6 +183,7 @@ impl Drop for MockProvider {
 fn serve(
     stream: TcpStream,
     requests: Arc<Mutex<Vec<Value>>>,
+    raw: Arc<Mutex<Vec<Vec<u8>>>>,
     heads: Arc<Mutex<Vec<Head>>>,
     script: Arc<Mutex<VecDeque<Step>>>,
     stop: Arc<AtomicBool>,
@@ -190,6 +200,7 @@ fn serve(
         let index = {
             let mut reqs = requests.lock().unwrap();
             reqs.push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            raw.lock().unwrap().push(body);
             reqs.len()
         };
         let step = script

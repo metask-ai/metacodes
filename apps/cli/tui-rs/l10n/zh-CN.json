@@ -1,0 +1,8 @@
+{
+  "language.unsupported": "{place}：不支持语言 {value}，界面仍用英文。可以填 en 或 zh-CN。",
+  "permission.actual_file": "实际文件：{path}",
+  "permission.actual_file_outside": "实际文件（在工作目录外）：{path}",
+  "permission.allow_in_project": "允许，以后在这个项目里都允许 {tool}",
+  "permission.show_all": "按 tab 看全部 {n} 行",
+  "permission.title": "需要你授权"
+}

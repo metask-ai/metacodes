@@ -1,0 +1,11 @@
+{
+  "language.unsupported": "{place}: language {value} is not supported; the interface stays in English. Use en or zh-CN.",
+  "permission.actual_file": "Actual file: {path}",
+  "permission.actual_file_outside": "Actual file (outside the workspace): {path}",
+  "permission.allow_in_project": "Yes, and allow {tool} in this project from now on",
+  "permission.show_all": {
+    "one": "tab to show all {n} line",
+    "other": "tab to show all {n} lines"
+  },
+  "permission.title": "Permission required"
+}

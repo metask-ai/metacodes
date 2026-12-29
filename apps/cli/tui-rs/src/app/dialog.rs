@@ -210,9 +210,9 @@ fn write_location(request: &PermissionRequest, workspace: &str) -> Option<WriteL
     }
     Some(WriteLocation {
         text: if outside {
-            format!("Actual file (outside the workspace): {shown}")
+            crate::l10n::permission_actual_file_outside(&shown)
         } else {
-            format!("Actual file: {shown}")
+            crate::l10n::permission_actual_file(&shown)
         },
         outside,
     })
@@ -293,7 +293,7 @@ impl PermissionDialog {
         match choice {
             PermissionChoice::AllowOnce => "Yes, once".to_string(),
             PermissionChoice::AllowSession | PermissionChoice::AllowTool => {
-                format!("Yes, and allow {tool} in this project from now on")
+                crate::l10n::permission_allow_in_project(tool)
             }
             PermissionChoice::DenyOnce => "No".to_string(),
             PermissionChoice::DenySession | PermissionChoice::DenyTool => {
