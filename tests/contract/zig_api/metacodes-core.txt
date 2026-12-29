@@ -4296,6 +4296,7 @@ metacodes-core.read_state.ReadState.record: fn record(self: *ReadState, path: []
 metacodes-core.read_state.ReadState.recordHashed: fn recordHashed(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void
 metacodes-core.read_state.ReadState.recordLines: fn recordLines(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, span: LineSpan, total: ?u64) !void
 metacodes-core.read_state.ReadState.recordEdited: fn recordEdited(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64) !void
+metacodes-core.read_state.ReadState.restoreAfterRollback: fn restoreAfterRollback( self: *ReadState, path: []const u8, before_identity: ?pfs.FileIdentity, mtime_ns: i128, byte_size: u64, content_hash: u64, restored_identity: ?pfs.FileIdentity, ) !void
 metacodes-core.read_state.ReadState.markHinted: fn markHinted(self: *ReadState, path: []const u8) void
 metacodes-core.read_state.ReadState.wasHinted: fn wasHinted(self: *ReadState, path: []const u8) bool
 metacodes-core.read_state.ReadState.get: fn get(self: *ReadState, path: []const u8) ?Entry

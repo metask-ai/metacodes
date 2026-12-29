@@ -172,7 +172,10 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const key = self.lookupKeyLocked(path, identity) orelse path;
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const key = self.lookupKeyLocked(norm_path, identity) orelse norm_path;
         try self.put(key, mtime_ns, byte_size, content_hash, .whole, identity);
     }
 
@@ -180,7 +183,10 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const key = self.lookupKeyLocked(path, identity) orelse path;
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const key = self.lookupKeyLocked(norm_path, identity) orelse norm_path;
         const previous = self.map.get(key);
         var set: LineSet = .{ .total = total };
         if (previous) |prev| if (prev.sameContent(mtime_ns, byte_size, content_hash)) switch (prev.seen) {
@@ -198,9 +204,56 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const key = self.lookupKeyLocked(path, identity) orelse path;
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const key = self.lookupKeyLocked(norm_path, identity) orelse norm_path;
         const partly = if (self.map.get(key)) |prev| prev.seen == .lines else false;
         try self.put(key, mtime_ns, byte_size, content_hash, if (partly) .{ .lines = .{ .total = null } } else .whole, identity);
+    }
+
+    fn unbindIdentityLocked(self: *ReadState, maybe_id: ?[24]u8, restored_key: ?[24]u8, owned_key: []const u8) void {
+        const old_id = maybe_id orelse return;
+        const changed = if (restored_key) |rk| !std.mem.eql(u8, &old_id, &rk) else true;
+        if (!changed) return;
+        if (self.identities.get(old_id)) |mapped| {
+            if (std.mem.eql(u8, mapped, owned_key)) {
+                _ = self.identities.remove(old_id);
+            }
+        }
+    }
+
+    pub fn restoreAfterRollback(
+        self: *ReadState,
+        path: []const u8,
+        before_identity: ?pfs.FileIdentity,
+        mtime_ns: i128,
+        byte_size: u64,
+        content_hash: u64,
+        restored_identity: ?pfs.FileIdentity,
+    ) !void {
+        const before_key: ?[24]u8 = if (before_identity) |id| encodeIdentity(id) else null;
+        const restored_key: ?[24]u8 = if (restored_identity) |id| encodeIdentity(id) else null;
+        self.lock();
+        defer self.unlock();
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const existing_key = self.lookupKeyLocked(norm_path, before_key) orelse
+            (if (before_key == null) if (restored_key) |rk| self.identities.get(rk) else null else null) orelse
+            return;
+        const map_entry = self.map.getEntry(existing_key) orelse return;
+        const owned_key = map_entry.key_ptr.*;
+        const entry = map_entry.value_ptr;
+        if (restored_key) |new_id| {
+            try self.identities.put(new_id, owned_key);
+        }
+        self.unbindIdentityLocked(entry.identity, restored_key, owned_key);
+        self.unbindIdentityLocked(before_key, restored_key, owned_key);
+        entry.mtime_ns = mtime_ns;
+        entry.byte_size = byte_size;
+        entry.content_hash = content_hash;
+        entry.identity = restored_key;
     }
 
     fn put(self: *ReadState, path: []const u8, mtime_ns: i128, byte_size: u64, content_hash: u64, seen: Seen, identity: ?[24]u8) !void {
@@ -239,9 +292,10 @@ pub const ReadState = struct {
     }
 
     fn lookupKeyLocked(self: *const ReadState, path: []const u8, identity: ?[24]u8) ?[]const u8 {
-        if (self.map.contains(path)) return path;
-        const id = identity orelse return null;
-        return self.identities.get(id);
+        if (identity) |id| {
+            if (self.identities.get(id)) |key| return key;
+        }
+        return self.map.getKey(path);
     }
 
     /// 标记该文件本 session 已展示过提示。文件必须已 record(Read 成功后才提示)。
@@ -250,7 +304,10 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const key = self.lookupKeyLocked(path, identity) orelse return;
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const key = self.lookupKeyLocked(norm_path, identity) orelse return;
         if (self.map.getPtr(key)) |e| e.hinted = true;
     }
 
@@ -259,7 +316,10 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const key = self.lookupKeyLocked(path, identity) orelse return false;
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const key = self.lookupKeyLocked(norm_path, identity) orelse return false;
         if (self.map.get(key)) |e| return e.hinted;
         return false;
     }
@@ -269,7 +329,10 @@ pub const ReadState = struct {
         const identity = fileIdentityKey(path);
         self.lock();
         defer self.unlock();
-        const key = self.lookupKeyLocked(path, identity) orelse return null;
+        var key_buf: KeyBuf = .{};
+        defer key_buf.deinit(self.allocator);
+        const norm_path = key_buf.normalize(self.allocator, path, builtin.os.tag == .windows);
+        const key = self.lookupKeyLocked(norm_path, identity) orelse return null;
         return self.map.get(key);
     }
 
@@ -284,6 +347,70 @@ pub const ReadState = struct {
     }
 };
 
+fn encodeIdentity(id: pfs.FileIdentity) [24]u8 {
+    var key: [24]u8 = undefined;
+    std.mem.writeInt(u64, key[0..8], id.volume, .little);
+    @memcpy(key[8..24], &id.id);
+    return key;
+}
+
+const KeyBuf = struct {
+    stack: [512]u8 = undefined,
+    heap: ?[]u8 = null,
+
+    fn deinit(self: *KeyBuf, allocator: std.mem.Allocator) void {
+        if (self.heap) |buf| allocator.free(buf);
+    }
+
+    fn normalize(self: *KeyBuf, allocator: std.mem.Allocator, path: []const u8, win: bool) []const u8 {
+        const stripped = stripVerbatimDrive(path, win);
+        if (!needsKeyNorm(stripped, win)) return stripped;
+        const dst: []u8 = if (stripped.len <= self.stack.len)
+            self.stack[0..stripped.len]
+        else blk: {
+            const buf = allocator.alloc(u8, stripped.len) catch return stripped;
+            self.heap = buf;
+            break :blk buf;
+        };
+        return writeNormalizedKey(dst, stripped, win);
+    }
+};
+
+fn isWinSep(c: u8) bool {
+    return c == '\\' or c == '/';
+}
+
+fn stripVerbatimDrive(path: []const u8, win: bool) []const u8 {
+    if (!win) return path;
+    if (path.len >= 6 and isWinSep(path[0]) and isWinSep(path[1]) and path[2] == '?' and isWinSep(path[3])) {
+        const rest = path[4..];
+        if (rest.len >= 2 and std.ascii.isAlphabetic(rest[0]) and rest[1] == ':' and (rest.len == 2 or isWinSep(rest[2]))) {
+            return rest;
+        }
+    }
+    return path;
+}
+
+fn hasLowerDrive(path: []const u8) bool {
+    return path.len >= 2 and path[0] >= 'a' and path[0] <= 'z' and path[1] == ':';
+}
+
+fn needsKeyNorm(path: []const u8, win: bool) bool {
+    if (!win) return false;
+    if (hasLowerDrive(path)) return true;
+    return std.mem.indexOfScalar(u8, path, '\\') != null;
+}
+
+fn writeNormalizedKey(dst: []u8, src: []const u8, win: bool) []const u8 {
+    for (src, dst) |c, *out| {
+        out.* = if (win and c == '\\') '/' else c;
+    }
+    if (win and hasLowerDrive(dst)) {
+        dst[0] = std.ascii.toUpper(dst[0]);
+    }
+    return dst;
+}
+
 fn fileIdentityKey(path: []const u8) ?[24]u8 {
     const fd = switch (pfs.openForReading(path) catch return null) {
         .file => |fd| fd,
@@ -291,10 +418,7 @@ fn fileIdentityKey(path: []const u8) ?[24]u8 {
     };
     defer _ = pfs.close(fd);
     const id = (pfs.regularFileIdentity(fd) catch return null) orelse return null;
-    var key: [24]u8 = undefined;
-    std.mem.writeInt(u64, key[0..8], id.volume, .little);
-    @memcpy(key[8..24], &id.id);
-    return key;
+    return encodeIdentity(id);
 }
 
 /// 计算文件内容的 Wyhash(staleness 双判用)。读失败返回 0。
@@ -549,4 +673,155 @@ test "recordHashed and recordEdited reuse one entry across case aliases" {
     try std.testing.expectEqual(@as(u64, 33), rs.get(upper).?.content_hash);
     try std.testing.expectEqual(@as(u64, 33), rs.get(lower).?.content_hash);
     try std.testing.expect(rs.wasHinted(lower));
+}
+
+fn readFileIdentity(path: [:0]const u8) ?pfs.FileIdentity {
+    const fd = switch (pfs.openForReading(path) catch return null) {
+        .file => |fd| fd,
+        .special => return null,
+    };
+    defer _ = pfs.close(fd);
+    return (pfs.regularFileIdentity(fd) catch return null) orelse return null;
+}
+
+test "restoreAfterRollback ignores unread files and preserves partial spans across identity change" {
+    var lower_buf: [512]u8 = undefined;
+    var upper_buf: [512]u8 = undefined;
+    const lower = tt.path(&lower_buf, "readstate-rollback-notes.txt");
+    const upper = tt.path(&upper_buf, "READSTATE-ROLLBACK-NOTES.TXT");
+    try writeTestFile(lower, "l1\nl2\nl3\nl4\nl5\n");
+    defer pfs.unlinkPath(lower.ptr) catch {};
+
+    var rs = ReadState.init(std.testing.allocator);
+    defer rs.deinit();
+
+    const id_before = readFileIdentity(lower);
+    const st_before = try statPath(lower);
+    try rs.restoreAfterRollback(lower, id_before, st_before.mtime_ns, st_before.size, 111, id_before);
+    try std.testing.expectEqual(@as(usize, 0), rs.map.count());
+    try std.testing.expectEqual(@as(usize, 0), rs.identities.count());
+
+    try rs.recordLines(lower, st_before.mtime_ns, st_before.size, 111, .{ .first = 1, .end = 3 }, 5);
+    rs.markHinted(lower);
+
+    try pfs.unlinkPath(lower.ptr);
+    try writeTestFile(lower, "l1\nl2\nl3\nl4\nl5\n");
+    const id_after = readFileIdentity(lower);
+    const st_after = try statPath(lower);
+    const restore_path = if (sameFilePath(lower, upper)) upper else lower;
+    try rs.restoreAfterRollback(restore_path, id_before, st_after.mtime_ns, st_after.size, 111, id_after);
+
+    try std.testing.expectEqual(@as(usize, 1), rs.map.count());
+    if (id_after != null) {
+        try std.testing.expectEqual(@as(usize, 1), rs.identities.count());
+    }
+    const entry = rs.get(restore_path) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(st_after.mtime_ns, entry.mtime_ns);
+    try std.testing.expectEqual(st_after.size, entry.byte_size);
+    try std.testing.expectEqual(@as(u64, 111), entry.content_hash);
+    try std.testing.expect(entry.hinted);
+    switch (entry.seen) {
+        .whole => return error.TestExpectedEqual,
+        .lines => |lines| {
+            try std.testing.expectEqual(@as(?u64, 5), lines.total);
+            try std.testing.expectEqual(@as(u8, 1), lines.len);
+            try std.testing.expectEqual(@as(u64, 1), lines.items()[0].first);
+            try std.testing.expectEqual(@as(u64, 3), lines.items()[0].end);
+        },
+    }
+}
+
+test "live file identity wins over stale path key after delete and replacement" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.txt", .data = "old-1\nold-2\n" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const target = try std.fs.path.joinZ(a, &.{ root, "target.txt" });
+    defer a.free(target);
+    const upper = try std.fs.path.joinZ(a, &.{ root, "TARGET.TXT" });
+    defer a.free(upper);
+
+    var alias_owned: ?[:0]u8 = null;
+    defer if (alias_owned) |p| a.free(p);
+    const alias: [:0]const u8 = if (sameFilePath(target, upper)) upper else blk: {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        tmp.dir.symLink(std.testing.io, "target.txt", "alias.txt", .{}) catch return error.SkipZigTest;
+        const link = try std.fs.path.joinZ(a, &.{ root, "alias.txt" });
+        alias_owned = link;
+        break :blk link;
+    };
+
+    var rs = ReadState.init(a);
+    defer rs.deinit();
+    const st1 = try statPath(alias);
+    try rs.recordHashed(alias, st1.mtime_ns, st1.size, 11);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "replacement.txt", .data = "new-1\nnew-2\nnew-3\n" });
+    try tmp.dir.deleteFile(std.testing.io, "target.txt");
+    try tmp.dir.rename("replacement.txt", tmp.dir, "target.txt", std.testing.io);
+    const st2 = try statPath(target);
+    try rs.recordLines(target, st2.mtime_ns, st2.size, 22, .{ .first = 1, .end = 2 }, 3);
+
+    const via_alias = rs.get(alias) orelse return error.TestExpectedEqual;
+    try std.testing.expect(via_alias.seen == .lines);
+    try std.testing.expectEqual(@as(u64, 22), via_alias.content_hash);
+    try std.testing.expectEqual(st2.size, via_alias.byte_size);
+
+    try rs.recordEdited(alias, st2.mtime_ns, st2.size, 33);
+    const updated_target = rs.get(target) orelse return error.TestExpectedEqual;
+    try std.testing.expect(updated_target.seen == .lines);
+    try std.testing.expectEqual(@as(u64, 33), updated_target.content_hash);
+}
+
+test "windows key normalization folds separators, drive case, and verbatim drive prefix" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "D:\\a\\metacodes\\foo.txt", .expected = "D:/a/metacodes/foo.txt" },
+        .{ .input = "d:\\a\\metacodes\\foo.txt", .expected = "D:/a/metacodes/foo.txt" },
+        .{ .input = "d:/a/metacodes/foo.txt", .expected = "D:/a/metacodes/foo.txt" },
+        .{ .input = "\\\\?\\D:\\a\\metacodes\\foo.txt", .expected = "D:/a/metacodes/foo.txt" },
+        .{ .input = "//?/d:/a/metacodes/foo.txt", .expected = "D:/a/metacodes/foo.txt" },
+        .{ .input = "D:/a/metacodes/foo.txt", .expected = "D:/a/metacodes/foo.txt" },
+        .{ .input = "\\\\?\\UNC\\srv\\share\\a.txt", .expected = "//?/UNC/srv/share/a.txt" },
+        .{ .input = "\\\\?\\Volume{0a1b}\\a.txt", .expected = "//?/Volume{0a1b}/a.txt" },
+    };
+    for (cases) |c| {
+        var kb: KeyBuf = .{};
+        defer kb.deinit(a);
+        try std.testing.expectEqualStrings(c.expected, kb.normalize(a, c.input, true));
+    }
+
+    var posix_kb: KeyBuf = .{};
+    defer posix_kb.deinit(a);
+    try std.testing.expectEqualStrings("\\\\?\\d:\\a\\foo.txt", posix_kb.normalize(a, "\\\\?\\d:\\a\\foo.txt", false));
+
+    const long_win = try std.fmt.allocPrint(a, "\\\\?\\d:\\{s}\\foo.txt", .{"x" ** 600});
+    defer a.free(long_win);
+    const long_want = try std.fmt.allocPrint(a, "D:/{s}/foo.txt", .{"x" ** 600});
+    defer a.free(long_want);
+    var long_kb: KeyBuf = .{};
+    defer long_kb.deinit(a);
+    try std.testing.expectEqualStrings(long_want, long_kb.normalize(a, long_win, true));
+
+    if (builtin.os.tag == .windows) {
+        var rs = ReadState.init(a);
+        defer rs.deinit();
+        try rs.recordHashed("D:/nonexistent/readstate-win-key-test/foo.txt", 100, 10, 77);
+        for ([_][]const u8{
+            "D:\\nonexistent\\readstate-win-key-test\\foo.txt",
+            "d:\\nonexistent\\readstate-win-key-test\\foo.txt",
+            "d:/nonexistent/readstate-win-key-test/foo.txt",
+            "\\\\?\\D:\\nonexistent\\readstate-win-key-test\\foo.txt",
+        }) |variant| {
+            const entry = rs.get(variant) orelse return error.TestExpectedEqual;
+            try std.testing.expectEqual(@as(u64, 77), entry.content_hash);
+        }
+        try rs.recordLines("d:\\nonexistent\\readstate-win-key-test\\foo.txt", 200, 20, 88, .{ .first = 1, .end = 2 }, 5);
+        try std.testing.expectEqual(@as(usize, 1), rs.map.count());
+        const updated = rs.get("D:\\nonexistent\\readstate-win-key-test\\foo.txt") orelse return error.TestExpectedEqual;
+        try std.testing.expect(updated.seen == .lines);
+        try std.testing.expectEqual(@as(u64, 88), updated.content_hash);
+    }
 }

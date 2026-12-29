@@ -166,7 +166,12 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         line_start = nl + 1;
     }
     if (line_start >= full.len) {
-        if (full.len == 0 and offset_1based == 1) return try emptyBodyOrOutlineNote(allocator, outline_gap);
+        if (full.len == 0 and offset_1based == 1) {
+            if (ctx.read_state) |rs| {
+                if (st) |s| rs.recordHashed(path, s.mtime_ns, 0, std.hash.Wyhash.hash(0, full)) catch {};
+            }
+            return try emptyBodyOrOutlineNote(allocator, outline_gap);
+        }
         return try outOfRangeOrOutlineNote(allocator, outline_gap, offset_1based, wholeLines(full, true));
     }
 
@@ -360,7 +365,10 @@ fn readRangeStreaming(
     }
     if (out.items.len == 0) {
         const total_lines = line_no - 1 + @intFromBool(at_eof and st.size > 0 and last_byte != '\n');
-        if (st.size == 0 and offset_1based == 1) return try allocator.dupe(u8, "");
+        if (st.size == 0 and offset_1based == 1) {
+            if (ctx.read_state) |rs| rs.recordHashed(path, st.mtime_ns, st.size, std.hash.Wyhash.hash(0, "")) catch {};
+            return try allocator.dupe(u8, "");
+        }
         return try outOfRangeOrOutlineNote(allocator, null, offset_1based, total_lines);
     }
     // 字节封顶可能停在半行——对齐 fast path 的 capToLastLine:有完整行则裁回最后一个 '\n'(半行不
@@ -1588,6 +1596,8 @@ test "Read empty file at offset 1 returns empty string and offset greater than 1
     const r_one = try execute(&ctx, args_one);
     defer a.free(r_one);
     try std.testing.expectEqualStrings("", r_one);
+    const entry_before = rs.get(path) orelse return error.TestExpectedEqual;
+    try std.testing.expect(entry_before.seen == .whole);
     const args_past = try readArgs(a, path, 5, null);
     defer a.free(args_past);
     const r_past = try execute(&ctx, args_past);
@@ -1596,7 +1606,103 @@ test "Read empty file at offset 1 returns empty string and offset greater than 1
         "[offset 5 is out of range: file has 0 lines (empty file). Call Read with offset=1.]",
         r_past,
     );
-    try std.testing.expect(rs.get(path) == null);
+    const entry_after = rs.get(path) orelse return error.TestExpectedEqual;
+    try std.testing.expect(entry_after.seen == .whole);
+}
+
+test "Read empty file at offset 1 allows subsequent Write across plain and outline fallback paths" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.txt", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty.zig", .data = "" });
+    const plain_path = try tmpFilePath(a, tmp.dir, "empty.txt");
+    defer a.free(plain_path);
+    const source_path = try tmpFilePath(a, tmp.dir, "empty.zig");
+    defer a.free(source_path);
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+
+    const plain_read_args = try readArgs(a, plain_path, null, null);
+    defer a.free(plain_read_args);
+    const plain_out = try execute(&ctx, plain_read_args);
+    defer a.free(plain_out);
+    try std.testing.expectEqualStrings("", plain_out);
+    const plain_entry = rs.get(plain_path) orelse return error.TestExpectedEqual;
+    try std.testing.expect(plain_entry.seen == .whole);
+    const plain_write_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = plain_path, .content = "filled\n" }, .{});
+    defer a.free(plain_write_args);
+    a.free(try @import("write.zig").execute(&ctx, plain_write_args));
+
+    const outline_read_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = source_path, .outline = true }, .{});
+    defer a.free(outline_read_args);
+    const outline_out = try execute(&ctx, outline_read_args);
+    defer a.free(outline_out);
+    try std.testing.expect(std.mem.indexOf(u8, outline_out, "Outline was requested but is unavailable") != null);
+    const outline_entry = rs.get(source_path) orelse return error.TestExpectedEqual;
+    try std.testing.expect(outline_entry.seen == .whole);
+    const outline_write_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = source_path, .content = "pub fn main() void {}\n" }, .{});
+    defer a.free(outline_write_args);
+    a.free(try @import("write.zig").execute(&ctx, outline_write_args));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty_stale.txt", .data = "" });
+    if (@import("builtin").os.tag != .windows) {
+        const f = try tmp.dir.openFile(std.testing.io, "empty_stale.txt", .{ .mode = .read_write });
+        defer f.close(std.testing.io);
+        const ts: std.c.timespec = .{ .sec = 1_700_000_000, .nsec = 0 };
+        try std.testing.expectEqual(@as(c_int, 0), std.c.futimens(f.handle, &.{ ts, ts }));
+    }
+    const stale_path = try tmpFilePath(a, tmp.dir, "empty_stale.txt");
+    defer a.free(stale_path);
+    const stale_read_args = try readArgs(a, stale_path, null, null);
+    defer a.free(stale_read_args);
+    a.free(try execute(&ctx, stale_read_args));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "empty_stale.txt", .data = "external\n" });
+    if (@import("builtin").os.tag != .windows) {
+        const stale_write_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = stale_path, .content = "overwrite\n" }, .{});
+        defer a.free(stale_write_args);
+        if (@import("write.zig").execute(&ctx, stale_write_args)) |res| {
+            a.free(res);
+            return error.TestExpectedError;
+        } else |err| {
+            try std.testing.expectEqual(error.StaleFile, err);
+        }
+    }
+}
+
+test "Write to unread or out-of-range-read empty file is rejected with NotRead" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "unread_empty.txt", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "past_empty.txt", .data = "" });
+    const unread_path = try tmpFilePath(a, tmp.dir, "unread_empty.txt");
+    defer a.free(unread_path);
+    const past_path = try tmpFilePath(a, tmp.dir, "past_empty.txt");
+    defer a.free(past_path);
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+
+    const unread_write = try std.json.Stringify.valueAlloc(a, .{ .file_path = unread_path, .content = "nope\n" }, .{});
+    defer a.free(unread_write);
+    try std.testing.expectError(error.NotRead, @import("write.zig").execute(&ctx, unread_write));
+
+    const past_read = try readArgs(a, past_path, 5, null);
+    defer a.free(past_read);
+    const past_out = try execute(&ctx, past_read);
+    defer a.free(past_out);
+    try std.testing.expectEqualStrings(
+        "[offset 5 is out of range: file has 0 lines (empty file). Call Read with offset=1.]",
+        past_out,
+    );
+    try std.testing.expect(rs.get(past_path) == null);
+    const past_write = try std.json.Stringify.valueAlloc(a, .{ .file_path = past_path, .content = "nope\n" }, .{});
+    defer a.free(past_write);
+    try std.testing.expectError(error.NotRead, @import("write.zig").execute(&ctx, past_write));
 }
 
 test "Read of a directory reports directory error" {

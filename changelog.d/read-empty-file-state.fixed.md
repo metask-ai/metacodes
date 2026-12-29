@@ -1,0 +1,1 @@
+- Record empty files as read in full when read from line 1 (including when an outline request falls back to empty-file output), so subsequent writes succeed while unread or out-of-range reads remain rejected.

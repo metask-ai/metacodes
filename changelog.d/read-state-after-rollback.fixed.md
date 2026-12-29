@@ -1,0 +1,1 @@
+- Keep file read tracking accurate across patches: rolling back a failed multi-file patch restores prior read state without marking unread files as read, while a successful patch marks uninspected or outdated edited files as partially read so targeted edits remain allowed without permitting full-file overwrites before reading.
