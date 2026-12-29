@@ -4454,6 +4454,7 @@ metacodes-core.job_registry.JobEntry.kind: JobKind = .plain
 metacodes-core.job_registry.JobEntry.watchdog: ?Watchdog = null
 metacodes-core.job_registry.JobEntry.stop_in_progress: bool = false
 metacodes-core.job_registry.JobEntry.spool_kill_at_ms: ?util_time.Millis = null
+metacodes-core.job_registry.JobEntry.spool_overflow_target: ?enum { stdout, stderr } = null
 metacodes-core.job_registry.JobEntry.supervision: Supervision = .unwatched
 metacodes-core.job_registry.JobEntry.spool_dir: pfs.DirRef
 metacodes-core.job_registry.JobEntry.idSlice: fn idSlice(self: *const JobEntry) []const u8

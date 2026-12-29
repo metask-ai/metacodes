@@ -577,6 +577,7 @@ pub const Journal = struct {
             torn = try planTornTailCut(fd, session_id);
             break :blk torn.?.summary;
         };
+        var discarded_tail: ?DiscardedTail = null;
         if (summary.open_run == null) switch (lease.prior) {
             .record => |state| if (state == .publication_pending) return error.RunPublicationPending,
             // An older metacodes kept its marker past a Run's terminal record
@@ -595,6 +596,7 @@ pub const Journal = struct {
             if (torn) |cut| {
                 try applyTornTailCut(fd, cut.kept);
                 if (options.report) |report| report.discarded_tail = cut.tail;
+                discarded_tail = cut.tail;
                 torn = null;
             }
             try rotateOversizedJournal(session_dir, @ptrCast(path.ptr), run_id, &fd);
@@ -662,7 +664,7 @@ pub const Journal = struct {
         try journal.appendEvent(.{ .run_started = .{
             .started_wall_ns = started_wall_ns,
             .prompt = prompt_record,
-            .discarded_tail = if (torn) |cut| cut.tail else null,
+            .discarded_tail = discarded_tail orelse if (torn) |cut| cut.tail else null,
         } });
         try fsyncDirectory(session_dir);
         return journal;

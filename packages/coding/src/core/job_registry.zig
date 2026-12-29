@@ -152,6 +152,7 @@ pub const JobEntry = struct {
     watchdog: ?Watchdog = null,
     stop_in_progress: bool = false,
     spool_kill_at_ms: ?util_time.Millis = null,
+    spool_overflow_target: ?enum { stdout, stderr } = null,
     supervision: Supervision = .unwatched,
     spool_dir: pfs.DirRef,
 
@@ -409,16 +410,18 @@ pub const JobRegistry = struct {
                 const entry = self.getPtrLocked(probe.id[0..]) orelse break :blk false;
                 if (entry.status != .running or entry.stop_in_progress or entry.spool_released) break :blk false;
                 entry.stop_in_progress = true;
+                entry.spool_overflow_target = if (err_size > out_size) .stderr else .stdout;
                 break :blk true;
             };
             self.unlock();
             if (!claimed) continue;
             log.warn("job", "bg spool cap reached id={s} stdout={d} stderr={d} limit={d}", .{ probe.id[0..], out_size, err_size, limit });
-            const target = if (err_size > out_size) probe.stderr else probe.stdout;
-            appendSpoolNotice(target);
             steps.append(self.allocator, .{ .id = probe.id, .proc = probe.proc }) catch {
                 self.lock();
-                if (self.getPtrLocked(probe.id[0..])) |entry| entry.stop_in_progress = false;
+                if (self.getPtrLocked(probe.id[0..])) |entry| {
+                    entry.stop_in_progress = false;
+                    entry.spool_overflow_target = null;
+                }
                 self.unlock();
             };
         }
@@ -1168,6 +1171,20 @@ pub const JobRegistry = struct {
         if (steps.len == 0) return;
         for (steps) |step| process.forceKill(step.proc);
         for (steps) |step| process.reapBlocking(step.proc);
+        var notices: std.ArrayList(pfs.FileRef) = .empty;
+        defer notices.deinit(self.allocator);
+        {
+            self.lock();
+            defer self.unlock();
+            for (steps) |step| {
+                const entry = self.getPtrLocked(step.id[0..]) orelse continue;
+                const target = entry.spool_overflow_target orelse continue;
+                entry.spool_overflow_target = null;
+                const ref = if (target == .stderr) entry.stderrSpool() else entry.stdoutSpool();
+                notices.append(self.allocator, ref) catch {};
+            }
+        }
+        for (notices.items) |ref| appendSpoolNotice(ref);
         self.lock();
         defer self.unlock();
         for (steps) |step| self.commitStoppedLocked(step.id[0..]);
