@@ -9,8 +9,6 @@ const provider_registry = @import("../provider/registry.zig");
 const vendor_mod = @import("../provider/vendor.zig");
 const model_name = @import("metacodes-base").api.model_name;
 
-/// Input to a registry snapshot publication. The catalog is cloned into the
-/// registry; ModelContext is App-lifetime immutable storage and may be borrowed.
 pub const ModelLimitsSource = struct {
     catalog: ?*const catalog_mod.Catalog = null,
     model_context: ?*const model_context_mod.ModelContext = null,

@@ -346,16 +346,19 @@ fn attemptSummaryWithRetry(
         .role = .user,
         .content = &[_]types.ApiContent{.{ .text = user_text }},
     }};
-    if (gate) |request_gate| {
-        const reserve = @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64);
-        if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return .{ .failed = .budget };
-    }
+    const reserve: u64 = if (gate != null)
+        @import("agent_loop.zig").serializedRequestInputTokenReserve(allocator, provider, &api_msgs, system_prompt, &.{}, model_override) catch std.math.maxInt(u64)
+    else
+        0;
     const effective_max_attempts: u32 = @max(max_attempts, 1);
+    usage_out.* = .{};
     var stream_attempt: u32 = 0;
     while (true) {
         stream_attempt += 1;
-        usage_out.* = .{};
         if (abort.isAborted()) return .{ .failed = .cancelled };
+        if (gate) |request_gate| {
+            if (!request_gate.allowsRequest(.{ .max_input_tokens = reserve, .max_output_tokens = provider.maxTokensFor(model_override) })) return .{ .failed = .budget };
+        }
         var stream = provider.sendStreamRetry(
             &api_msgs,
             system_prompt,
@@ -363,12 +366,18 @@ fn attemptSummaryWithRetry(
             abort,
             model_override,
             null,
-            effective_max_attempts,
+            1,
             retry_base_ms,
             null,
             "",
         ) catch |err| {
             if (abort.isAborted() or err == error.Aborted) return .{ .failed = .cancelled };
+            if (isRetriableSummaryError(err) and stream_attempt < effective_max_attempts) {
+                const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(stream_attempt, retry_base_ms);
+                log.warn("compact", "summary stream failed ({s}), retrying {d}/{d} after {d}ms", .{ @errorName(err), stream_attempt, effective_max_attempts, delay_ms });
+                if (!client_mod.interruptibleSleepMs(delay_ms, abort)) return .{ .failed = .cancelled };
+                continue;
+            }
             log.warn("compact", "summary stream failed: {s} (falling back to keep-recent)", .{@errorName(err)});
             return requestFailed(err);
         };

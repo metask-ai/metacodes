@@ -5,6 +5,7 @@ const platform_paths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("app.zig");
+const client_mod = @import("metacodes-internal").client;
 const auth = @import("metacodes-internal").core.auth;
 const openrouter_login = @import("metacodes-internal").api.openrouter_login;
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
@@ -769,7 +770,8 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
         const lists_at_start = !config.model_explicit or config.metask_oauth_selected or metask_legacy_explicit;
         if (start_secret != null and lists_at_start) {
-            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit or !config.metask_oauth_selected);
+            const start_deadline_ms = if (config.model_explicit) client_mod.STARTUP_PROBE_TIMEOUT_MS else metask_listing.LISTING_DEADLINE_MS;
+            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit or !config.metask_oauth_selected, start_deadline_ms);
             metask_start_listing = listed.handed;
             if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
             switch (listed.handed) {
@@ -1844,6 +1846,7 @@ fn listMetaskAtStart(
     session: ?*const provider_oauth_mod.Session,
     secret: []const u8,
     honors_no_probe: bool,
+    deadline_ms: u32,
 ) ListedAtStart {
     var messages_buffer: [1024]u8 = undefined;
     const route: metask_listing.Route, const gateway: []const u8, const wires: provider_host.Host.MetaskWires = if (config.metask_oauth_selected) session_route: {
@@ -1864,7 +1867,7 @@ fn listMetaskAtStart(
         break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages_and_chat };
     };
     var why: []const u8 = listing_not_kept;
-    if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
+    if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, deadline_ms)) {
         .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
             metask_listing.keep(allocator, config.state_root, route, body);
             return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };

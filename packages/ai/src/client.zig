@@ -1652,6 +1652,7 @@ pub fn getModelsList(
     // key's models over several, and the first alone drops the rest. A
     // single page comes back byte for byte; a continuation that fails keeps
     // the pages already read.
+    const deadline_ms = time.nowMs() + @as(i64, @intCast(page_timeout_ms));
     const first = try getModelsPageWithin(allocator, http_client, url, auth, status, page_timeout_ms);
     var pages: std.ArrayList([]u8) = .empty;
     defer {
@@ -1663,12 +1664,15 @@ pub fn getModelsList(
         return error.OutOfMemory;
     };
     while (pages.items.len < models_pages.MAX_PAGES) {
+        const remaining = deadline_ms - time.nowMs();
+        if (remaining <= 0) break;
         const cursor = (try models_pages.nextCursor(allocator, pages.items[pages.items.len - 1])) orelse break;
         defer allocator.free(cursor);
         const next_url = try models_pages.continuationUrl(allocator, url, cursor);
         defer allocator.free(next_url);
+        const budget_ms: u32 = @intCast(@min(remaining, @as(i64, page_timeout_ms)));
         var page_status: u16 = 0;
-        const page = getModelsPageWithin(allocator, http_client, next_url, auth, &page_status, page_timeout_ms) catch break;
+        const page = getModelsPageWithin(allocator, http_client, next_url, auth, &page_status, budget_ms) catch break;
         pages.append(allocator, page) catch {
             allocator.free(page);
             return error.OutOfMemory;
@@ -2694,4 +2698,80 @@ test "Client: aborting during stalled DNS resolution returns Aborted promptly wi
         if (waited_ms >= 10_000) return error.TestUnexpectedResult;
         try io_rt.io().sleep(.fromMilliseconds(5), .awake);
     }
+}
+
+test "getModelsList shares one monotonic deadline across continuation pages" {
+    const Server = struct {
+        listener: std.Io.net.Server,
+        requests: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var rbuf: [4096]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                var stream = self.listener.accept(io) catch break;
+                defer stream.close(io);
+                if (self.stop.load(.acquire)) break;
+                var r = stream.reader(io, &rbuf);
+                _ = r.interface.peekByte() catch {};
+                _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                const n = self.requests.fetchAdd(1, .acq_rel) + 1;
+                io.sleep(.fromMilliseconds(140), .awake) catch {};
+                var body_buf: [256]u8 = undefined;
+                const body = std.fmt.bufPrint(
+                    &body_buf,
+                    "{{\"data\":[{{\"id\":\"m-{d}\"}}],\"has_more\":true,\"last_id\":\"m-{d}\"}}",
+                    .{ n, n },
+                ) catch continue;
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: keep-alive\r\n\r\n{s}",
+                    .{ body.len, body },
+                ) catch {};
+                w.interface.flush() catch {};
+            }
+        }
+    };
+
+    var io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+    defer io_rt.deinit();
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = Server{ .listener = try loopback.listen(io_rt.io(), .{}) };
+    const port = srv.listener.socket.address.getPort();
+    srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, io_rt.io(), .{ .mode = .stream })) |stream| {
+            var s = stream;
+            s.close(io_rt.io());
+        } else |_| {}
+        srv.thread.join();
+        srv.listener.deinit(io_rt.io());
+    }
+
+    var url_buf: [128]u8 = undefined;
+    const messages_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{port});
+    var http_client = http.Client{ .allocator = std.testing.allocator, .io = io_rt.io() };
+    defer http_client.deinit();
+    var status: u16 = 0;
+    const started_ms = time.nowMs();
+    const body = try getModelsList(
+        std.testing.allocator,
+        &http_client,
+        messages_url,
+        .{ .header = .{ .name = "x-api-key", .value = "test-key" } },
+        &status,
+        250,
+    );
+    defer std.testing.allocator.free(body);
+    const elapsed_ms = time.nowMs() - started_ms;
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"m-1\"") != null);
+    try std.testing.expect(srv.requests.load(.acquire) <= 2);
+    try std.testing.expect(elapsed_ms < 800);
 }

@@ -535,50 +535,107 @@ test "L2 redirect: the source guard finds a request whose options omit the polic
     try std.testing.expect(requestCall(sample, second.end) == null);
 }
 
-test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog requests, and NO_PROXY bypasses" {
+test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY fail-closed CONNECT+TLS, auth CONNECT, HTTP forward proxy, and NO_PROXY bypass" {
     const ppaths = @import("platform").paths;
     const PROXY_VARS = [_][:0]const u8{ "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY" };
     for (PROXY_VARS) |name| ppaths.unsetEnv(name);
     defer for (PROXY_VARS) |name| ppaths.unsetEnv(name);
 
+    const Mode = enum { reject_403, connect_tls, forward_ok };
     const RecordingProxy = struct {
         listener: std.Io.net.Server,
         stop: std.atomic.Value(bool) = .init(false),
+        mode: Mode = .reject_403,
         connections: std.atomic.Value(u32) = .init(0),
-        line_buf: [256]u8 = undefined,
-        line_len: std.atomic.Value(usize) = .init(0),
+        raw_buf: [8192]u8 = undefined,
+        raw_len: std.atomic.Value(usize) = .init(0),
+        tunnel_buf: [4096]u8 = undefined,
+        tunnel_len: std.atomic.Value(usize) = .init(0),
         thread: std.Thread = undefined,
+
+        fn appendRaw(self: *@This(), bytes: []const u8) void {
+            const cur = self.raw_len.load(.acquire);
+            if (cur >= self.raw_buf.len) return;
+            const n = @min(bytes.len, self.raw_buf.len - cur);
+            @memcpy(self.raw_buf[cur .. cur + n], bytes[0..n]);
+            self.raw_len.store(cur + n, .release);
+        }
+
+        fn appendTunnel(self: *@This(), bytes: []const u8) void {
+            const cur = self.tunnel_len.load(.acquire);
+            if (cur >= self.tunnel_buf.len) return;
+            const n = @min(bytes.len, self.tunnel_buf.len - cur);
+            @memcpy(self.tunnel_buf[cur .. cur + n], bytes[0..n]);
+            self.tunnel_len.store(cur + n, .release);
+        }
 
         fn run(self: *@This()) void {
             var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
             defer threaded.deinit();
             const io = threaded.io();
-            var rbuf: [1024]u8 = undefined;
+            var rbuf: [1]u8 = undefined;
             while (!self.stop.load(.acquire)) {
                 var conn = self.listener.accept(io) catch break;
                 defer conn.close(io);
                 if (self.stop.load(.acquire)) break;
                 _ = self.connections.fetchAdd(1, .release);
                 var r = conn.reader(io, &rbuf);
-                const line = r.interface.takeDelimiter('\n') catch continue;
-                if (line) |bytes| if (self.line_len.load(.acquire) == 0) {
-                    const trimmed = std.mem.trimEnd(u8, bytes, "\r");
-                    const n = @min(trimmed.len, self.line_buf.len);
-                    @memcpy(self.line_buf[0..n], trimmed[0..n]);
-                    self.line_len.store(n, .release);
-                };
-                var wbuf: [128]u8 = undefined;
+                var head: [4096]u8 = undefined;
+                var hlen: usize = 0;
+                while (hlen < head.len) {
+                    const b = r.interface.takeByte() catch break;
+                    head[hlen] = b;
+                    hlen += 1;
+                    if (hlen >= 4 and std.mem.eql(u8, head[hlen - 4 .. hlen], "\r\n\r\n")) break;
+                }
+                self.appendRaw(head[0..hlen]);
+                var wbuf: [512]u8 = undefined;
                 var w = conn.writer(io, &wbuf);
-                w.interface.writeAll("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n") catch {};
-                w.interface.flush() catch {};
+                switch (self.mode) {
+                    .reject_403 => {
+                        w.interface.writeAll("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n") catch {};
+                        w.interface.flush() catch {};
+                    },
+                    .connect_tls => {
+                        w.interface.writeAll("HTTP/1.1 200 Connection Established\r\n\r\n") catch {};
+                        w.interface.flush() catch {};
+                        var tbuf: [512]u8 = undefined;
+                        var tlen: usize = 0;
+                        while (tlen < tbuf.len) {
+                            const b = r.interface.takeByte() catch break;
+                            tbuf[tlen] = b;
+                            tlen += 1;
+                            if (tlen >= 5) {
+                                const rec_len = (@as(usize, tbuf[3]) << 8) | @as(usize, tbuf[4]);
+                                if (tlen >= @min(5 + rec_len, tbuf.len)) break;
+                            }
+                        }
+                        self.appendTunnel(tbuf[0..tlen]);
+                    },
+                    .forward_ok => {
+                        const body = "{\"data\":[]}";
+                        w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ body.len, body }) catch {};
+                        w.interface.flush() catch {};
+                    },
+                }
             }
         }
-        fn lastLine(self: *const @This()) []const u8 {
-            return self.line_buf[0..self.line_len.load(.acquire)];
+        fn rawBytes(self: *const @This()) []const u8 {
+            return self.raw_buf[0..self.raw_len.load(.acquire)];
         }
-        fn reset(self: *@This()) void {
+        fn tunnelBytes(self: *const @This()) []const u8 {
+            return self.tunnel_buf[0..self.tunnel_len.load(.acquire)];
+        }
+        fn firstLine(self: *const @This()) []const u8 {
+            const bytes = self.rawBytes();
+            const end = std.mem.indexOf(u8, bytes, "\r\n") orelse bytes.len;
+            return bytes[0..end];
+        }
+        fn reset(self: *@This(), mode: Mode) void {
+            self.mode = mode;
             self.connections.store(0, .release);
-            self.line_len.store(0, .release);
+            self.raw_len.store(0, .release);
+            self.tunnel_len.store(0, .release);
         }
     };
 
@@ -600,10 +657,12 @@ test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog
 
     var proxy_url_buf: [64:0]u8 = undefined;
     const proxy_url = try std.fmt.bufPrintZ(&proxy_url_buf, "http://127.0.0.1:{d}", .{proxy_port});
+    var auth_proxy_url_buf: [96:0]u8 = undefined;
+    const auth_proxy_url = try std.fmt.bufPrintZ(&auth_proxy_url_buf, "http://alice:s3cr3t@127.0.0.1:{d}", .{proxy_port});
 
     ppaths.setEnv("HTTPS_PROXY", proxy_url.ptr);
     {
-        proxy.reset();
+        proxy.reset(.reject_403);
         var client = cc.client_mod.Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), SECRET, "claude-sonnet-4-20250514", "https://model.invalid.example/v1/messages");
         defer client.deinit();
         if (client.sendMessageStream(&MESSAGES, null, null)) |sr| {
@@ -611,11 +670,13 @@ test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog
             opened.deinit();
             return error.TestUnexpectedResult;
         } else |_| {}
-        try std.testing.expect(proxy.connections.load(.acquire) >= 1);
-        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.lastLine());
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.firstLine());
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), SECRET) == null);
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), "x-api-key") == null);
     }
     {
-        proxy.reset();
+        proxy.reset(.reject_403);
         var http_client = std.http.Client{ .allocator = std.testing.allocator, .io = io_rt.io() };
         defer http_client.deinit();
         var status: u16 = 0;
@@ -623,14 +684,38 @@ test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog
             std.testing.allocator.free(body);
             return error.TestUnexpectedResult;
         } else |_| {}
-        try std.testing.expect(proxy.connections.load(.acquire) >= 1);
-        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.lastLine());
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.firstLine());
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), SECRET) == null);
+    }
+    ppaths.unsetEnv("HTTPS_PROXY");
+
+    ppaths.setEnv("HTTPS_PROXY", auth_proxy_url.ptr);
+    {
+        proxy.reset(.connect_tls);
+        var client = cc.client_mod.Client.initWithBaseUrl(std.testing.allocator, io_rt.io(), SECRET, "claude-sonnet-4-20250514", "https://model.invalid.example/v1/messages");
+        defer client.deinit();
+        if (client.sendMessageStream(&MESSAGES, null, null)) |sr| {
+            var opened = sr;
+            opened.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.firstLine());
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), "Proxy-Authorization: Basic YWxpY2U6czNjcjN0\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), SECRET) == null);
+        const tunnel = proxy.tunnelBytes();
+        try std.testing.expect(tunnel.len >= 5);
+        try std.testing.expectEqual(@as(u8, 0x16), tunnel[0]);
+        try std.testing.expectEqual(@as(u8, 0x03), tunnel[1]);
+        try std.testing.expect(std.mem.indexOf(u8, tunnel, SECRET) == null);
+        try std.testing.expect(std.mem.indexOf(u8, tunnel, "POST ") == null);
     }
     ppaths.unsetEnv("HTTPS_PROXY");
 
     ppaths.setEnv("https_proxy", proxy_url.ptr);
     {
-        proxy.reset();
+        proxy.reset(.reject_403);
         var client = cc.api_openai.OpenAIClient.init(std.testing.allocator, io_rt.io(), SECRET, "gpt-4o", "https://model.invalid.example/v1/chat/completions");
         defer client.deinit();
         if (client.provider().sendStream(&MESSAGES, null, null, null, null, null, "")) |sr| {
@@ -638,14 +723,15 @@ test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog
             opened.deinit();
             return error.TestUnexpectedResult;
         } else |_| {}
-        try std.testing.expect(proxy.connections.load(.acquire) >= 1);
-        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.lastLine());
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.firstLine());
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), SECRET) == null);
     }
     ppaths.unsetEnv("https_proxy");
 
     ppaths.setEnv("ALL_PROXY", proxy_url.ptr);
     {
-        proxy.reset();
+        proxy.reset(.reject_403);
         var client = cc.api_gemini.GeminiClient.init(std.testing.allocator, io_rt.io(), SECRET, "gemini-2.5-flash", "https://model.invalid.example/v1beta");
         defer client.deinit();
         if (client.provider().sendStream(&MESSAGES, null, null, null, null, null, "")) |sr| {
@@ -653,11 +739,12 @@ test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog
             opened.deinit();
             return error.TestUnexpectedResult;
         } else |_| {}
-        try std.testing.expect(proxy.connections.load(.acquire) >= 1);
-        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.lastLine());
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.firstLine());
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), SECRET) == null);
     }
     {
-        proxy.reset();
+        proxy.reset(.reject_403);
         var client = cc.api_bedrock.BedrockClient.init(std.testing.allocator, io_rt.io(), SECRET, "anthropic.claude-3-sonnet", "https://model.invalid.example");
         defer client.deinit();
         if (client.provider().sendStream(&MESSAGES, null, null, null, null, null, "")) |sr| {
@@ -665,15 +752,30 @@ test "L2 proxy env: HTTPS_PROXY, https_proxy, ALL_PROXY tunnel model and catalog
             opened.deinit();
             return error.TestUnexpectedResult;
         } else |_| {}
-        try std.testing.expect(proxy.connections.load(.acquire) >= 1);
-        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.lastLine());
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expectEqualStrings("CONNECT model.invalid.example:443 HTTP/1.1", proxy.firstLine());
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), SECRET) == null);
     }
     ppaths.unsetEnv("ALL_PROXY");
+
+    ppaths.setEnv("HTTP_PROXY", auth_proxy_url.ptr);
+    {
+        proxy.reset(.forward_ok);
+        var http_client = std.http.Client{ .allocator = std.testing.allocator, .io = io_rt.io() };
+        defer http_client.deinit();
+        var status: u16 = 0;
+        const body = try cc.client_mod.getModelsList(std.testing.allocator, &http_client, "http://plain.invalid.example/v1/messages", .{ .header = .{ .name = "x-api-key", .value = SECRET } }, &status, cc.client_mod.STARTUP_PROBE_TIMEOUT_MS);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(@as(u16, 200), status);
+        try std.testing.expectEqual(@as(u32, 1), proxy.connections.load(.acquire));
+        try std.testing.expect(std.mem.indexOf(u8, proxy.rawBytes(), "proxy-authorization: Basic YWxpY2U6czNjcjN0\r\n") != null);
+    }
+    ppaths.unsetEnv("HTTP_PROXY");
 
     ppaths.setEnv("HTTP_PROXY", proxy_url.ptr);
     ppaths.setEnv("NO_PROXY", "127.0.0.1");
     {
-        proxy.reset();
+        proxy.reset(.reject_403);
         var direct = try harness.MockServer.start("{\"data\":[]}", 0);
         defer direct.stop();
         const url = try direct.urlOwned(std.testing.allocator);
