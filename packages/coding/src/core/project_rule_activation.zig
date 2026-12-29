@@ -573,28 +573,59 @@ fn identityRootFor(arena: std.mem.Allocator, roots: []const []const u8, hit: Rul
 
 const RepoRootProbe = union(enum) { found: []const u8, none, unknown: []const u8 };
 
+const RootDirState = enum { absent, directory, unavailable };
+
+fn inspectDirectoryPath(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!RootDirState {
+    const pfs = @import("platform").fs;
+    const pdir = @import("platform").dir;
+    const trimmed = trimRepoDir(path, @import("builtin").os.tag == .windows);
+    const path_z = try arena.dupeZ(u8, trimmed);
+    const st = pfs.statNoFollow(path_z.ptr) catch |err| switch (err) {
+        error.NotFound => return .absent,
+        error.Unavailable => return .unavailable,
+    };
+    return switch (st.kind) {
+        .directory => .directory,
+        .symlink => blk: {
+            var it = pdir.open(path_z.ptr) orelse break :blk .unavailable;
+            pdir.close(&it);
+            break :blk .directory;
+        },
+        .regular, .other => .unavailable,
+    };
+}
+
+fn rootMayHaveActiveRules(arena: std.mem.Allocator, root: []const u8) error{OutOfMemory}!bool {
+    return switch (try inspectDirectoryPath(arena, root)) {
+        .absent => false,
+        .unavailable => true,
+        .directory => try projectsDirMayHaveActiveRules(arena, try rules_layout.projectsOf(arena, root)),
+    };
+}
+
 fn rootsMayHaveActiveRules(arena: std.mem.Allocator, lookup: RulesLookup) error{OutOfMemory}!bool {
     if (nonEmptyRoot(lookup.state_root)) |state_root| {
-        const projects = try rules_layout.projectsOf(arena, state_root);
-        if (try projectsDirMayHaveActiveRules(arena, projects)) return true;
+        if (try rootMayHaveActiveRules(arena, state_root)) return true;
     }
     const session_parent: ?[]const u8 = if (lookup.session_dir.len == 0)
         null
     else
         std.fs.path.dirname(lookup.session_dir);
     const session_hash = if (session_parent) |parent| std.fs.path.basename(parent) else "";
-    const sessions_projects: ?[]const u8 = if (session_parent) |parent|
-        (if (isCwdHash(session_hash)) std.fs.path.dirname(parent) else null)
-    else if (nonEmptyRoot(lookup.sessions_root)) |sessions_root|
-        try rules_layout.projectsOf(arena, sessions_root)
-    else
-        null;
-    if (sessions_projects) |projects| {
-        if (try projectsDirMayHaveActiveRules(arena, projects)) return true;
+    if (session_parent) |parent| {
+        if (isCwdHash(session_hash)) {
+            if (std.fs.path.dirname(parent)) |projects| {
+                if (std.fs.path.dirname(projects)) |sessions_base| {
+                    if (try inspectDirectoryPath(arena, sessions_base) == .unavailable) return true;
+                }
+                if (try projectsDirMayHaveActiveRules(arena, projects)) return true;
+            }
+        }
+    } else if (nonEmptyRoot(lookup.sessions_root)) |sessions_root| {
+        if (try rootMayHaveActiveRules(arena, sessions_root)) return true;
     }
     if (nonEmptyRoot(lookup.legacy_root)) |legacy_root| {
-        const projects = try rules_layout.projectsOf(arena, legacy_root);
-        if (try projectsDirMayHaveActiveRules(arena, projects)) return true;
+        if (try rootMayHaveActiveRules(arena, legacy_root)) return true;
     }
     return false;
 }
@@ -602,18 +633,34 @@ fn rootsMayHaveActiveRules(arena: std.mem.Allocator, lookup: RulesLookup) error{
 fn projectsDirMayHaveActiveRules(arena: std.mem.Allocator, projects_dir: []const u8) error{OutOfMemory}!bool {
     const pfs = @import("platform").fs;
     const pdir = @import("platform").dir;
-    const projects_z = try arena.dupeZ(u8, projects_dir);
-    switch (pfs.presence(projects_z.ptr)) {
-        .absent => return false,
-        .unknown => return true,
-        .present => {},
-    }
+    const trimmed = trimRepoDir(projects_dir, @import("builtin").os.tag == .windows);
+    const projects_z = try arena.dupeZ(u8, trimmed);
+    _ = pfs.statNoFollow(projects_z.ptr) catch |err| switch (err) {
+        error.NotFound => return false,
+        error.Unavailable => return true,
+    };
     var it = pdir.open(projects_z.ptr) orelse return true;
     defer pdir.close(&it);
     while (pdir.next(&it)) |entry| {
         if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
-        const rules_dir = try rules_layout.inProjects(arena, projects_dir, entry.name);
-        if (probeActive(rules_dir) != .absent) return true;
+        const entry_path = try std.fs.path.join(arena, &.{ trimmed, entry.name });
+        const entry_z = try arena.dupeZ(u8, entry_path);
+        const entry_st = pfs.statNoFollow(entry_z.ptr) catch return true;
+        switch (entry_st.kind) {
+            .regular => continue,
+            .directory => {},
+            .symlink => {
+                var sub_it = pdir.open(entry_z.ptr) orelse return true;
+                pdir.close(&sub_it);
+            },
+            .other => return true,
+        }
+        const rules_dir = try rules_layout.inProjects(arena, trimmed, entry.name);
+        switch (try inspectDirectoryPath(arena, rules_dir)) {
+            .absent => continue,
+            .unavailable => return true,
+            .directory => if (probeActive(rules_dir) != .absent) return true,
+        }
     }
     return pdir.cutShort(&it);
 }
@@ -2062,4 +2109,34 @@ test "lookupActiveRules still fails closed on unreadable cwd ancestor when any r
     defer beside.deinit(allocator);
     try std.testing.expect(beside == .found);
     try std.testing.expectEqualStrings(beside_rules, beside.found.directory);
+
+    const missing_target = try std.fmt.allocPrint(arena, "{s}/unmounted-target", .{base});
+    const cwd_dir = std.Io.Dir.cwd();
+
+    const dangling_state = try std.fmt.allocPrint(arena, "{s}/dangling-state", .{base});
+    try cwd_dir.symLink(std.testing.io, missing_target, dangling_state, .{ .is_directory = true });
+    var with_dangling_state = try lookupActiveRules(allocator, testLookup(session_dir, dangling_state, sub));
+    defer with_dangling_state.deinit(allocator);
+    try std.testing.expect(with_dangling_state == .unavailable);
+
+    const dangling_projects_root = try std.fmt.allocPrint(arena, "{s}/dangling-projects-state", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(dangling_projects_root);
+    try cwd_dir.symLink(std.testing.io, missing_target, try std.fmt.allocPrint(arena, "{s}/projects", .{dangling_projects_root}), .{ .is_directory = true });
+    var with_dangling_projects = try lookupActiveRules(allocator, testLookup(session_dir, dangling_projects_root, sub));
+    defer with_dangling_projects.deinit(allocator);
+    try std.testing.expect(with_dangling_projects == .unavailable);
+
+    const dangling_hash_root = try std.fmt.allocPrint(arena, "{s}/dangling-hash-state", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(try std.fmt.allocPrint(arena, "{s}/projects", .{dangling_hash_root}));
+    try cwd_dir.symLink(std.testing.io, missing_target, try std.fmt.allocPrint(arena, "{s}/projects/0123456789abcdef", .{dangling_hash_root}), .{ .is_directory = true });
+    var with_dangling_hash = try lookupActiveRules(allocator, testLookup(session_dir, dangling_hash_root, sub));
+    defer with_dangling_hash.deinit(allocator);
+    try std.testing.expect(with_dangling_hash == .unavailable);
+
+    const dangling_rules_root = try std.fmt.allocPrint(arena, "{s}/dangling-rules-state", .{base});
+    try @import("metacodes-base").util.fs.mkdirParents(try std.fmt.allocPrint(arena, "{s}/projects/0123456789abcdef", .{dangling_rules_root}));
+    try cwd_dir.symLink(std.testing.io, missing_target, try std.fmt.allocPrint(arena, "{s}/projects/0123456789abcdef/project-rules", .{dangling_rules_root}), .{ .is_directory = true });
+    var with_dangling_rules = try lookupActiveRules(allocator, testLookup(session_dir, dangling_rules_root, sub));
+    defer with_dangling_rules.deinit(allocator);
+    try std.testing.expect(with_dangling_rules == .unavailable);
 }
