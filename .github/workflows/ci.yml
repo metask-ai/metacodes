@@ -1187,7 +1187,7 @@ jobs:
     runs-on: ${{ needs.scope.outputs.sdk == 'false' && 'ubuntu-latest' || matrix.runner }}
     env:
       SDK: ${{ needs.scope.outputs.sdk }}
-    steps: &sdk-steps
+    steps:
       - name: Change scope
         env:
           REASON: ${{ needs.scope.outputs.reason }}
