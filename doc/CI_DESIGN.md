@@ -145,7 +145,7 @@ inputs; moving into a code/input tree takes the wider scope.
 |---|---|---|
 | `docs` | `doc/**`, top-level `*.md`, single-level `changelog.d/*.md` and `sdk/changelog.d/*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state, changelog fragment validation and whitespace; independently selected protocol references and release-document checks |
 | `eval` | documentation, `scripts/eval/**` or `evals/**` | All three gates in full, and the CLI PTY job |
-| `tests` | one of the above, a test under `scripts/tests/test_*.py` or in the `tests` package, or a file of the Rust TUI (`apps/cli/tui-rs/**`) | A file of the `tests` package (the CLI PTY cases and helpers included) runs units, integration, product and the CLI PTY job. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. A Rust TUI file selects no Zig suite, `CLI PTY (Windows)` or SDK job, since none of them builds it: it selects the `TUI kernel` job and the `TUI (Rust, …)` jobs, which test it against this tree's kernel and the released one (§1), and `CLI PTY (Linux)`, whose first-start cases run it on this tree's kernel; the gate legs still run their checks, whose `scripts/lint.py` reads its scripts. |
+| `tests` | one of the above, a test under `scripts/tests/test_*.py` or in the `tests` package, or a file of the Rust TUI (`apps/cli/tui-rs/**`) outside `TUI_CLI_TEST_INPUT_DIRS` / `TUI_CLI_TEST_INPUT_FILES` | A file of the `tests` package (the CLI PTY cases and helpers included) runs units, integration, product and the CLI PTY job. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. A Rust TUI file that no Zig suite reads selects no Zig suite, `CLI PTY (Windows)` or SDK job, since none of them builds it: it selects the `TUI kernel` job and the `TUI (Rust, …)` jobs, which test it against this tree's kernel and the released one (§1), and `CLI PTY (Linux)`, whose first-start cases run it on this tree's kernel; the gate legs still run their checks, whose `scripts/lint.py` reads its scripts. |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `TUI kernel` when `agentcore` or `runner` is affected or a hand-over file changed ("The Rust TUI"); `test:integration`, `test:product` (with the CLI PTY job) and CLI `release` steps run only when `cli` is affected. |
 | `ci` | one of the above, `.github/workflows/ci.yml`, `scripts/ci_scope.py` or a `build/<domain>.zig` file, when every changed CI file's affected jobs are known (below) | What the other paths select, plus the gate legs and jobs the CI files affect |
 | `products` | known package changes affecting every product package | All product gates, SDK and the CLI PTY job. |
@@ -159,7 +159,9 @@ run on main is a full run on all three platforms that saves the caches (§5).
 ### Affected packages
 
 On a narrowed package run confined to the CLI package's tests
-(`apps/cli/tests/`) and documentation, the product leg runs
+(`apps/cli/tests/`), the Rust TUI inputs those tests read
+(`TUI_CLI_TEST_INPUT_DIRS`, `TUI_CLI_TEST_INPUT_FILES`), other Rust TUI
+files and documentation, the product leg runs
 `test:product-runtime`. This keeps the installed CLI and daemon smokes. Changes to the evaluation harness, shared inputs or
 core runtime keep the complete offline evaluation. The nightly run and a migration
 test-ID comparison include it too.
@@ -336,7 +338,34 @@ without this narrowing.
 `layers.zon` assigns `apps/cli/` to the `cli` package, and so
 `apps/cli/tui-rs/`, but that tree holds no Zig and no Zig suite of `ci.yml`
 builds it, so `ci_scope.py` gives its files a kind of their own (`rust-tui`)
-before it asks `layers.zon`. They add no package to the affected set and do not widen the inline test selection or the skipped
+before it asks `layers.zon`, with two explicit exceptions:
+
+- `TTY_SCREEN_MODEL` (`apps/cli/tui-rs/tests/support/screen.py`,
+  `terminal_width.py`), which the CLI PTY screen-model checks load, takes
+  `suite-test`.
+- `TUI_CLI_TEST_INPUT_DIRS` (`apps/cli/tui-rs/src/commands/**/*.rs`, matching
+  prefix `apps/cli/tui-rs/src/commands/` and suffix `.rs`, read by
+  `apps/cli/tests/component/session_api_parity_test.zig`) and
+  `TUI_CLI_TEST_INPUT_FILES` (`apps/cli/tui-rs/l10n/en.json`) fall through
+  to `layers.zon`'s `cli` package while still setting `tui_kernel=true` and
+  `tui_rs=true`. Editing those files therefore runs `test:cli` and
+  `test:launcher` (with `skip_tests` empty so the parity suite runs),
+  `test:integration`, `test:product-runtime`, `release`, both CLI PTY jobs,
+  `TUI kernel` and `TUI (Rust, …)` across all platforms without dropping any
+  Rust TUI job.
+
+`scripts/tests/test_ci_scope.py` (`TuiCliTestInputTest`, run on the Linux
+and macOS `checks` legs for every non-docs change) scans Zig sources for
+standalone string literals and explicit `.{ ... }` path-segment tuples
+pointing under `apps/cli/tui-rs/` and fails if any referenced file or
+directory is not covered by `TUI_CLI_TEST_INPUT_DIRS`,
+`TUI_CLI_TEST_INPUT_FILES` or `TTY_SCREEN_MODEL`. That static guard covers
+literal paths and literal `.{ ... }` `std.fs.path.join` segment tuples
+(ignoring comments), and does not attempt to resolve paths assembled
+dynamically at runtime or through comptime string concatenation.
+
+All other files under `apps/cli/tui-rs/` add no package to the affected set
+and do not widen the inline test selection or the skipped
 suite tests. A change confined to them and documentation takes the `tests`
 scope with the gate legs' checks, the `TUI kernel` job and the `TUI (Rust,
 …)` jobs; mixed with Zig files it selects what the Zig files select, and
