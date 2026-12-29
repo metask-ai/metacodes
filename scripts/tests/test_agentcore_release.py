@@ -2716,24 +2716,46 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
         cls.jobs = workflow["jobs"]
 
-    def test_intel_tests_run_alongside_packaging_and_gate_the_draft(self) -> None:
-        intel = self.jobs["test-macos-intel"]
+    def test_release_tests_run_alongside_packaging_and_gate_the_draft(self) -> None:
+        test_posix = self.jobs["test-posix"]
+        test_win = self.jobs["test-windows"]
         posix = self.jobs["build-posix"]
+        win = self.jobs["build-windows"]
         publish = self.jobs["publish"]
-        self.assertEqual(intel["runs-on"], "macos-15-intel")
-        self.assertNotIn("if", intel)
-        self.assertEqual(intel["needs"], posix["needs"])
-        self.assertNotIn("continue-on-error", intel)
+        self.assertEqual(
+            {(r["os"], r["arch"], r["runner"], r["zig_target"]) for r in test_posix["strategy"]["matrix"]["include"]},
+            {(r["os"], r["arch"], r["runner"], r["zig_target"]) for r in posix["strategy"]["matrix"]["include"]},
+        )
+        self.assertIs(test_posix["strategy"]["fail-fast"], False)
+        self.assertEqual(test_posix["env"]["ZIG_TARGET"], "${{ matrix.zig_target }}")
+        self.assertEqual(test_win["runs-on"], win["runs-on"])
+        for job in (test_posix, test_win):
+            self.assertNotIn("if", job)
+            self.assertEqual(job["needs"], posix["needs"])
+            self.assertNotIn("continue-on-error", job)
         self.assertNotIn("continue-on-error", posix)
         self.assertEqual(set(publish["needs"]), {
-            "release-source", "test-macos-intel", "build-posix", "build-windows", "windows-arm-cross",
-            "test-windows-arm",
+            "release-source", "test-posix", "test-windows", "build-posix", "build-windows",
+            "windows-arm-cross", "test-windows-arm",
         })
         self.assertNotRegex(publish["if"], r"\b(always|failure)\s*\(")
         for need in publish["needs"]:
             self.assertIn(f"needs.{need}.result == 'success'", publish["if"])
 
-        for job in ("build-posix", "test-macos-intel", "build-windows"):
+        for job in ("build-posix", "build-windows"):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                self.assertFalse([s for s in steps if s.get("run", "").startswith("zig build test ")])
+                cleans = [s for s in steps if "git status --porcelain" in s.get("run", "")]
+                self.assertTrue(cleans)
+                for each in cleans:
+                    self.assertNotIn("if", each)
+                gate, = [s for s in steps if "agentcore:gate" in s.get("run", "")]
+                archive, = [s for s in steps if s.get("name") == "Archive (CLI unit)"]
+                clean_positions = [i for i, step in enumerate(steps) if step in cleans]
+                self.assertTrue(any(steps.index(gate) < i < steps.index(archive) for i in clean_positions))
+
+        for job in ("test-posix", "test-windows"):
             with self.subTest(job=job):
                 steps = self.jobs[job]["steps"]
                 suite, = [s for s in steps if s.get("run", "").startswith("zig build test ")]
@@ -2743,23 +2765,13 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 self.assertIn("-Doptimize=ReleaseSafe", suite["run"])
                 self.assertIn("--test-timeout 5m", suite["run"])
                 self.assertIn("-Dlean-kernels=on", suite["run"])
+                self.assertIn("--summary all", suite["run"])
                 self.assertNotIn("continue-on-error", suite)
-                for each in cleans:
-                    self.assertNotIn("if", each)
-                if job == "build-posix":
-                    self.assertEqual(suite["if"], "matrix.runner != 'macos-15-intel'")
-                    self.assertEqual(sum(row["runner"] == "macos-15-intel"
-                                         for row in posix["strategy"]["matrix"]["include"]), 1)
-                else:
-                    self.assertNotIn("if", suite)
-                if job != "test-macos-intel":
-                    gate, = [s for s in steps if "agentcore:gate" in s.get("run", "")]
-                    archive, = [s for s in steps if s.get("name") == "Archive (CLI unit)"]
-                    clean_positions = [i for i, step in enumerate(steps) if step in cleans]
-                    self.assertTrue(any(steps.index(gate) < i < steps.index(archive) for i in clean_positions))
-                if job == "test-macos-intel":
-                    self.assertLess(steps.index(suite), steps.index(clean))
-                    self.assertIn("--summary all", suite["run"])
+                self.assertNotIn("if", suite)
+                self.assertNotIn("if", clean)
+                self.assertLess(steps.index(suite), steps.index(clean))
+                if job == "test-windows":
+                    self.assertEqual(suite.get("shell"), "cmd")
 
     def test_windows_arm64_sdk_checks_remain_a_release_gate(self) -> None:
         job = self.jobs["windows-arm-cross"]
@@ -2803,12 +2815,12 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 self.assertIn(need, self.jobs[name]["needs"])
                 self.assertIn(f"(needs.{need}.result == 'success' || needs.release-source.outputs.product == 'metacodes')", self.jobs[name]["if"])
 
-    def test_only_the_packaging_leg_produces_intel_release_archives(self) -> None:
-        tests = self.jobs["test-macos-intel"]["steps"]
+    def test_only_the_packaging_legs_produce_release_archives(self) -> None:
         posix = self.jobs["build-posix"]["steps"]
-        for step in tests:
-            self.assertNotIn("release:archive", step.get("run", ""))
-            self.assertFalse(step.get("uses", "").startswith("actions/upload-artifact@"))
+        for test_job in ("test-posix", "test-windows"):
+            for step in self.jobs[test_job]["steps"]:
+                self.assertNotIn("release:archive", step.get("run", ""))
+                self.assertFalse(step.get("uses", "").startswith("actions/upload-artifact@"))
         upload, = [s for s in posix if s.get("uses", "").startswith("actions/upload-artifact@")]
         self.assertEqual(upload["with"]["name"], "archives-${{ matrix.os }}-${{ matrix.arch }}")
         self.assertNotIn("if", upload)
@@ -2825,7 +2837,7 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
     def test_builds_tests_and_the_draft_check_out_the_same_source_commit(self) -> None:
         pin = "${{ needs.release-source.outputs.sha }}"
         self.assertIn("sha", self.jobs["release-source"]["outputs"])
-        for name in ("build-posix", "test-macos-intel", "build-windows", "windows-arm-cross", "build-windows-arm", "test-windows-arm", "publish"):
+        for name in ("build-posix", "test-posix", "build-windows", "test-windows", "windows-arm-cross", "build-windows-arm", "test-windows-arm", "publish"):
             with self.subTest(job=name):
                 job = self.jobs[name]
                 needs = job["needs"]

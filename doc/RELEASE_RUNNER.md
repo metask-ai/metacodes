@@ -24,7 +24,7 @@ job.
 
 | Property | Value |
 |---|---|
-| Runners | `ubuntu-latest` (x86_64 Linux), `ubuntu-24.04-arm` (aarch64 Linux), `macos-latest` (aarch64 macOS), `macos-15-intel` (x86_64 macOS), `windows-latest`, `windows-11-arm` (runs the ARM64 Windows SDK that `windows-latest` cross-builds). Each unit builds on its native target. Intel macOS uses a second native runner for the full test suite. `publish` runs on `ubuntu-latest`. |
+| Runners | `ubuntu-latest` (x86_64 Linux), `ubuntu-24.04-arm` (aarch64 Linux), `macos-latest` (aarch64 macOS), `macos-15-intel` (x86_64 macOS), `windows-latest`, `windows-11-arm` (runs the ARM64 Windows SDK that `windows-latest` cross-builds). Each unit builds on its native target, and each of the five native release targets uses a second runner in parallel for the full test suite (`test-posix` and `test-windows`). `publish` runs on `ubuntu-latest`. |
 | CLI target | An explicit Zig target per unit, never the runner's own: `x86_64-linux-gnu.2.31`, `aarch64-linux-gnu.2.31`, `aarch64-macos.13.0`, `x86_64-macos.13.0`, `x86_64-windows-gnu` (`cli_target` in the matrix, passed to `release:verify` and `release:archive`). It means the baseline CPU and the oldest glibc or macOS the unit supports; `scripts/check_binary_baseline.py` fails a unit whose executable needs more |
 | Trigger | `workflow_dispatch`, inputs `tag` (bare `X.Y.Z` for the stable channel, a branch or full 40-hex commit SHA for `0.x.y-dev` pre-releases; `actions/checkout` rejects short SHAs) and `dry_run` (default `true`: build, verify, archive and upload artifacts, no draft); a bare `X.Y.Z` tag push; and a nightly `schedule` (17:00 UTC) that rehearses the pre channel on `main` and never reaches `publish` |
 | Toolchain | Zig 0.16.0 from `mlugg/setup-zig` (no cache); the images' Python and Rust stable (`cargo`); for the test suite's Glob and Grep tests the image's `rg`, or where the image has none (the arm64 Linux runner) the vendored, attested binary the unit ships (`stage_ripgrep_binary.py`); `bindgen` 0.72.1 installed by `cargo install bindgen-cli --locked` in the job for the AgentCore gate's bindings-regen check; PyYAML from `requirements-dev.txt`; elan 4.2.4 from its pinned release asset (`scripts/ci/install-elan.sh`, Git Bash on Windows) and the Lean toolchain `control-plane/lean/lean-toolchain` names, to build both kernels the unit ships (`zig build kernels:stage`, then `scripts/kernel_pins.py`) |
@@ -78,9 +78,11 @@ of #47 §5.4 on the staged prefix, from outside it), `zig build agentcore:gate`
 for the native target, then `release:archive` on a main-project tag (`X.Y.Z`)
 or `agentcore:archive` and the language packages on an AgentCore tag
 (`agentcore-vX.Y.Z`); a dry run on a branch or commit builds both.
-On Intel macOS, the full suite and its clean-tree check run in parallel with
-the job that builds, verifies, and uploads the release archives. Both jobs
-check out the same source commit and must succeed before a draft can be created.
+On each of the five native release targets (`test-posix` for Linux X64, Linux
+ARM64, macOS ARM64, macOS X64, and `test-windows` for Windows), the full suite
+and its clean-tree check run in parallel with the job that builds, verifies,
+and uploads the release archives. Every build and test job checks out the same
+source commit and must succeed before a draft can be created.
 
 Between `release:verify` and the archives, `scripts/check_binary_baseline.py`
 disassembles the unit's executable and fails it on any instruction beyond the
