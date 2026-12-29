@@ -173,7 +173,7 @@ def test_direct_reads(root: Path) -> Counter[tuple[str, str]]:
             text = path.read_text(encoding="utf-8")
             is_test_file = path.name.endswith("_test.zig") or "/tests/" in rel or "/test/" in rel or scan_root == "tests"
             lines = (
-                ((n, split_line(l)[0]) for n, l in enumerate(text.splitlines(), start=1))
+                ((n, split_line(line)[0]) for n, line in enumerate(text.splitlines(), start=1))
                 if is_test_file
                 else inline_test_lines(text)
             )

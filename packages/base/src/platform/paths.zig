@@ -1561,10 +1561,10 @@ test "metaskHomeEnv returns UTF-8 for a CJK value and treats empty as unset" {
 test "two-phase env readers return an overlong multi-byte UTF-8 value intact" {
     const a = std.testing.allocator;
     const name = "METACODES_TEST_ENV_OVERLONG";
+    const wname = std.unicode.utf8ToUtf16LeStringLiteral(name);
     const expected = "甲乙丙丁-0123456789-" ** 260;
 
     if (is_windows) {
-        const wname = std.unicode.utf8ToUtf16LeStringLiteral(name);
         const wval = try std.unicode.utf8ToUtf16LeAllocZ(a, expected);
         defer a.free(wval);
         try std.testing.expect(SetEnvironmentVariableW(wname, wval.ptr) != 0);
@@ -1575,7 +1575,7 @@ test "two-phase env readers return an overlong multi-byte UTF-8 value intact" {
     }
     defer {
         if (is_windows) {
-            _ = SetEnvironmentVariableW(std.unicode.utf8ToUtf16LeStringLiteral(name), null);
+            _ = SetEnvironmentVariableW(wname, null);
         } else {
             _ = unsetenv(name);
         }
