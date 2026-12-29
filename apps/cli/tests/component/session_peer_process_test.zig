@@ -944,3 +944,277 @@ test "L2 session peers: -p says that the turn is saved when only meta.json could
         try std.testing.expect(std.mem.indexOfPos(u8, request, at + said.len, said) == null);
     }
 }
+
+fn readToolUseSse(arena: std.mem.Allocator, tool_use_id: []const u8, file_path: []const u8) ![]u8 {
+    const normalized = try arena.dupe(u8, file_path);
+    _ = harness.normalizeSlashes(normalized);
+    return std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_tool\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"Read\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"file_path\\\":\\\"{s}\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":2}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{ tool_use_id, normalized },
+    );
+}
+
+fn bashToolUseSse(arena: std.mem.Allocator, tool_use_id: []const u8, command: []const u8) ![]u8 {
+    return std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_bash\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"Bash\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"command\\\":\\\"{s}\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":2}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{ tool_use_id, command },
+    );
+}
+
+fn spawnCliPrint(cli: Cli, case: *Case, id: []const u8, url: []const u8, prompt: []const u8) !process.PipeChild {
+    const arena = case.arena();
+    const words = try cli.arguments(case, &.{ "--session", id, "--permission", "bypassPermissions", "--model", "test-model", "--base-url", url, "-p", prompt });
+    const argv = try arena.allocSentinel(?[*:0]const u8, words.len, null);
+    for (words, argv) |word, *slot| slot.* = (try arena.dupeZ(u8, word)).ptr;
+    const map = try Cli.environment(case);
+    var entries: std.ArrayList([:0]const u8) = .empty;
+    var variables = map.iterator();
+    while (variables.next()) |entry| try entries.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }, 0));
+    return process.spawnPipesWith(argv, .{ .env = entries.items, .cwd = try case.path("work") });
+}
+
+fn killAndReapPipeChild(child: *process.PipeChild) !void {
+    try std.posix.kill(child.proc, .KILL);
+    const deadline = core.util_time.nowMs() + RELEASE_TIMEOUT_MS;
+    while (child.tryWait() == .running) {
+        if (core.util_time.nowMs() >= deadline) return error.ServiceStillRunning;
+        platform.sync.sleepMs(20);
+    }
+    child.closeStdin();
+    child.closeStdout();
+}
+
+test "L2 session peers: mid-Run step-flushes keep occupancy busy(run), refuse handoff, serve readable history, and enforce confirm_synced" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const arena = case.arena();
+    const note_path = try case.path("work/note.txt");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = note_path, .data = "STEP-FLUSH-SHARED-FACT\n" });
+
+    const read_sse = try readToolUseSse(arena, "tu_shared_1", note_path);
+    var server = try harness.MockServer.startCassette(&.{ read_sse, reply("final shared answer") }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const id = "5e551011aaaabbbbccccdde5";
+
+    var terminal = try Peer.start(arena);
+    defer terminal.deinit();
+    var desktop = try Peer.start(arena);
+    defer desktop.deinit();
+    const from_desktop: Shared = .{ .case = &case, .peer = &desktop, .id = id };
+    const from_terminal: Shared = .{ .case = &case, .peer = &terminal, .id = id };
+    try desktop.look(try case.roots("state-b", "metawork"));
+    try std.testing.expectEqual(session_peer.OpenAttempt.opened, try terminal.open(try case.open("state-a", "metacodes", url, .{ .new = id })));
+    try std.testing.expect((try from_terminal.object(try terminal.handoff(.{ .action = "poll" }))).get("request").? == .null);
+
+    server.gateResponseAt(1);
+    try terminal.run("read note.txt for shared test");
+    try server.waitUntilResponseGated();
+
+    const mid_seen = try from_desktop.seen();
+    const mid_occ = mid_seen.get("occupancy").?.object;
+    try std.testing.expectEqualStrings("held", mid_occ.get("state").?.string);
+    try std.testing.expectEqualStrings("metacodes", mid_occ.get("product").?.string);
+    try std.testing.expectEqual(terminal.pid, mid_occ.get("pid").?.integer);
+    try std.testing.expectEqualStrings("busy", mid_occ.get("phase").?.string);
+    try std.testing.expectEqualStrings("run", mid_occ.get("busy_reason").?.string);
+    try std.testing.expectEqual(@as(i64, 3), mid_seen.get("message_count").?.integer);
+
+    const ask = .{ .cwd = try case.path("work"), .session_id = id, .action = "request" };
+    try std.testing.expectEqual(wire.STATUS_BUSY, (try desktop.shared(.request_handoff, ask)).status);
+
+    const mid_page = try from_desktop.object(try desktop.shared(.read_messages, .{ .cwd = try case.path("work"), .session_id = id }));
+    try std.testing.expectEqual(@as(i64, 3), mid_page.get("total").?.integer);
+    const mid_content_id = mid_page.get("content_id").?.string;
+
+    server.releaseGatedResponse();
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try terminal.settle()).stop_reason);
+
+    const end_seen = try from_desktop.seen();
+    try std.testing.expectEqualStrings("idle", end_seen.get("occupancy").?.object.get("phase").?.string);
+    try std.testing.expectEqual(@as(i64, 4), end_seen.get("message_count").?.integer);
+
+    const request_id = (try from_desktop.object(try desktop.shared(.request_handoff, ask))).get("request_id").?.string;
+    const ready = try from_terminal.object(try terminal.handoff(.{ .action = "prepare_yield", .request_id = request_id }));
+    try std.testing.expect(ready.get("ready").?.bool);
+    try terminal.close();
+
+    var reopen = try case.open("state-b", "metawork", url, .{ .saved = id });
+    reopen.sync_gate = true;
+    try desktop.openWithin(reopen, wire.STATUS_LOGICAL_SESSION_CONFLICT, RELEASE_TIMEOUT_MS);
+
+    const stale = try from_desktop.object(try desktop.handoff(.{ .action = "confirm_synced", .content_id = mid_content_id }));
+    try std.testing.expect(!stale.get("synced").?.bool);
+    try std.testing.expectEqualStrings("changed_elsewhere", stale.get("reason").?.string);
+
+    const final_content_id = try from_desktop.contentId();
+    try std.testing.expect(!std.mem.eql(u8, mid_content_id, final_content_id));
+    const confirmed = try from_desktop.object(try desktop.handoff(.{ .action = "confirm_synced", .content_id = final_content_id }));
+    try std.testing.expect(confirmed.get("synced").?.bool);
+    try desktop.quit();
+}
+
+test "L2 session peers: -p mid-Run step-flush disk-full lets multi-step Run finish and warns only once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const LIMIT_BLOCKS = "1024";
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const arena = case.arena();
+    const note_path = try case.path("work/note.txt");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = note_path, .data = "DISK-FULL-NOTE\n" });
+
+    const filler = try arena.alloc(u8, 480 * 1024);
+    @memset(filler, 'F');
+    const first_reply = try std.mem.replaceOwned(u8, arena, reply("FILLER"), "FILLER", filler);
+    const read_sse = try readToolUseSse(arena, "tu_nospace_1", note_path);
+    var server = try harness.MockServer.startCassette(&.{ first_reply, read_sse, reply("final answer after full disk") }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(arena);
+    const id = "5e551011aaaabbbbccccdde6";
+    const cli = (try Cli.all(arena))[0];
+    const map = try Cli.environment(&case);
+
+    const first = try cli.print(&case, id, url, "seed nearly full transcript");
+    try std.testing.expect(first.term == .exited and first.term.exited == 0);
+    try std.testing.expect(std.mem.indexOf(u8, first.stderr, "was not saved") == null);
+
+    const big_prompt = try arena.alloc(u8, 60 * 1024);
+    @memset(big_prompt, 'Q');
+    const reopen = try cli.arguments(&case, &.{ "--resume", id, "--permission", "bypassPermissions", "--model", "test-model", "--base-url", url, "-p" });
+    const limited = [_][]const u8{ "/bin/sh", "-c", "trap '' XFSZ; ulimit -f " ++ LIMIT_BLOCKS ++ "; exec \"$@\"", "sh" };
+    const second = try std.process.run(arena, std.testing.io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ &limited, reopen, &.{big_prompt} }),
+        .environ_map = &map,
+        .cwd = .{ .path = try case.path("work") },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(CLI_TIMEOUT_S), .clock = .awake } },
+        .stdout_limit = .limited(2 << 20),
+    });
+    errdefer std.debug.print("{s}\n", .{second.stderr});
+    try std.testing.expect(second.term == .exited and second.term.exited == 0);
+    try std.testing.expect(std.mem.indexOf(u8, second.stdout, "final answer after full disk") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, second.stderr, "This turn was not saved in the session. The disk may be full."));
+}
+
+test "L2 session peers: real SIGKILL mid-Run preserves completed steps and resumes cleanly on next prompt" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const arena = case.arena();
+    const cli = (try Cli.all(arena))[0];
+    const map = try Cli.environment(&case);
+
+    {
+        const note_path = try case.path("work/note.txt");
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = note_path, .data = "SIGKILL-DURABLE-FACT-1795\n" });
+        const read_sse = try readToolUseSse(arena, "tu_sigkill_read", note_path);
+        var server = try harness.MockServer.startCassette(&.{ read_sse, reply("never delivered"), reply("resumed cleanly") }, 0);
+        defer server.stop();
+        const url = try server.urlOwned(arena);
+        const id = "5e551011aaaabbbbccccdde7";
+        const dir = try case.sessionDir(id);
+
+        server.gateResponseAt(1);
+        var child = try spawnCliPrint(cli, &case, id, url, "read note.txt before kill");
+        var child_alive = true;
+        defer if (child_alive) {
+            server.releaseGatedResponse();
+            killAndReapPipeChild(&child) catch {};
+        };
+
+        try server.waitUntilResponseGated();
+        try killAndReapPipeChild(&child);
+        child_alive = false;
+        server.releaseGatedResponse();
+        try awaitLockFree(dir);
+
+        const saved_lines = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), arena, .limited(1 << 20));
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, saved_lines, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, saved_lines, "read note.txt before kill") != null);
+        try std.testing.expect(std.mem.indexOf(u8, saved_lines, "tu_sigkill_read") != null);
+        try std.testing.expect(std.mem.indexOf(u8, saved_lines, "SIGKILL-DURABLE-FACT-1795") != null);
+
+        const resumed = try std.process.run(arena, std.testing.io, .{
+            .argv = try cli.arguments(&case, &.{ "--resume", id, "--permission", "bypassPermissions", "--model", "test-model", "--base-url", url, "-p", "what fact did you read?" }),
+            .environ_map = &map,
+            .cwd = .{ .path = try case.path("work") },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(CLI_TIMEOUT_S), .clock = .awake } },
+        });
+        errdefer std.debug.print("{s}\n", .{resumed.stderr});
+        try std.testing.expect(resumed.term == .exited and resumed.term.exited == 0);
+        try std.testing.expect(std.mem.indexOf(u8, resumed.stdout, "resumed cleanly") != null);
+        const last_req = (server.lastRequest() orelse return error.NoRequestCaptured).body();
+        try std.testing.expect(std.mem.indexOf(u8, last_req, "read note.txt before kill") != null);
+        try std.testing.expect(std.mem.indexOf(u8, last_req, "SIGKILL-DURABLE-FACT-1795") != null);
+        try std.testing.expect(std.mem.indexOf(u8, last_req, "what fact did you read?") != null);
+    }
+
+    {
+        const pid_path = try case.path("work/bash.pid");
+        const ran_path = try case.path("work/ran.log");
+        const bash_sse = try bashToolUseSse(arena, "tu_sigkill_bash", "echo $$ > bash.pid; echo once >> ran.log; sleep 30");
+        var server = try harness.MockServer.startCassette(&.{ bash_sse, reply("resumed after tool kill") }, 0);
+        defer server.stop();
+        const url = try server.urlOwned(arena);
+        const id = "5e551011aaaabbbbccccdde8";
+        const dir = try case.sessionDir(id);
+
+        var child = try spawnCliPrint(cli, &case, id, url, "run slow bash tool");
+        var child_alive = true;
+        defer if (child_alive) killAndReapPipeChild(&child) catch {};
+        defer {
+            if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, pid_path, arena, .limited(64))) |pid_raw| {
+                if (std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, pid_raw, " \t\r\n"), 10)) |bash_pid| {
+                    std.posix.kill(-bash_pid, .KILL) catch std.posix.kill(bash_pid, .KILL) catch {};
+                } else |_| {}
+            } else |_| {}
+        }
+
+        const deadline = core.util_time.nowMs() + RELEASE_TIMEOUT_MS;
+        while (true) {
+            if (std.Io.Dir.cwd().readFileAlloc(std.testing.io, ran_path, arena, .limited(1024))) |ran_data| {
+                if (std.mem.indexOf(u8, ran_data, "once") != null) break;
+            } else |_| {}
+            if (core.util_time.nowMs() >= deadline) return error.ToolNeverStarted;
+            platform.sync.sleepMs(20);
+        }
+
+        try killAndReapPipeChild(&child);
+        child_alive = false;
+        try awaitLockFree(dir);
+
+        const saved_lines = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(arena, &.{ dir, "transcript.jsonl" }), arena, .limited(1 << 20));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, saved_lines, "\n"));
+        try std.testing.expect(std.mem.indexOf(u8, saved_lines, "tu_sigkill_bash") != null);
+
+        const resumed = try std.process.run(arena, std.testing.io, .{
+            .argv = try cli.arguments(&case, &.{ "--resume", id, "--permission", "bypassPermissions", "--model", "test-model", "--base-url", url, "-p", "skip interrupted tool and reply ok" }),
+            .environ_map = &map,
+            .cwd = .{ .path = try case.path("work") },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(CLI_TIMEOUT_S), .clock = .awake } },
+        });
+        errdefer std.debug.print("{s}\n", .{resumed.stderr});
+        try std.testing.expect(resumed.term == .exited and resumed.term.exited == 0);
+        try std.testing.expect(std.mem.indexOf(u8, resumed.stdout, "resumed after tool kill") != null);
+        const last_req = (server.lastRequest() orelse return error.NoRequestCaptured).body();
+        try std.testing.expect(std.mem.indexOf(u8, last_req, "tu_sigkill_bash") != null);
+        try std.testing.expect(std.mem.indexOf(u8, last_req, "tool_result") != null);
+        try std.testing.expect(std.mem.indexOf(u8, last_req, "skip interrupted tool and reply ok") != null);
+        const ran_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, ran_path, arena, .limited(1024));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ran_after, "once"));
+    }
+}

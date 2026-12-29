@@ -425,6 +425,8 @@ pub fn run(
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
     printUnsentOverridesNotice(app);
+    if (app.transcript_writer) |*w| w.notePhase(.{ .busy = .run });
+    defer if (app.transcript_writer) |*w| w.notePhase(.idle);
     const step_persist_scope = @import("metacodes-internal").core.step_persist.Scope.enter(.{
         .ctx = @ptrCast(app),
         .flushFn = flushHeadlessStep,
@@ -910,6 +912,8 @@ pub fn resumeSuspended(
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
     printUnsentOverridesNotice(app);
+    if (app.transcript_writer) |*w| w.notePhase(.{ .busy = .run });
+    defer if (app.transcript_writer) |*w| w.notePhase(.idle);
     const step_persist_scope = @import("metacodes-internal").core.step_persist.Scope.enter(.{
         .ctx = @ptrCast(app),
         .flushFn = flushHeadlessStep,

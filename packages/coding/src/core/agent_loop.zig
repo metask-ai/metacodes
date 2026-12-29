@@ -2194,7 +2194,6 @@ fn runCaptured(
     // own isolated sub-request.
     try refuseServerTools(tool_defs, opts);
     try injectProceduralSkill(conversation, opts, opts.model_override orelse provider.model(), allocator);
-    if (opts.agent_depth == 0) step_persist.flush(conversation);
     // Run-wide counters that every return path reports. They live here rather
     // than in each of the loop's many result literals, so no exit can forget one.
     var counters: RunCounters = .{};
@@ -13319,7 +13318,482 @@ test "step_persist flushes user, assistant, and tool_result to transcript.jsonl 
         try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
     }
 
-    try std.testing.expectEqual(@as(usize, 1), fake.disk_counts[0]);
+    try std.testing.expectEqual(@as(usize, 0), fake.disk_counts[0]);
     try std.testing.expectEqual(@as(usize, 3), fake.disk_counts[1]);
     try std.testing.expectEqual(@as(usize, 4), fake.loadCount());
+}
+
+test "resuming after SIGKILL mid-tool-use sends valid stubbed history and does not re-run interrupted tool" {
+    const transcript = @import("transcript.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const marker_path = try std.fs.path.joinZ(a, &.{ root, "must-not-run.txt" });
+    defer a.free(marker_path);
+    const marker_json_path = try a.dupe(u8, marker_path);
+    defer a.free(marker_json_path);
+    for (marker_json_path) |*c| if (c.* == '\\') {
+        c.* = '/';
+    };
+
+    const sid = session_id_mod.gen();
+    var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
+    defer writer.deinit();
+
+    var interrupted = Conversation.init(a);
+    defer interrupted.deinit();
+    try interrupted.appendText(.user, "write the file");
+    const tool_blocks = try a.alloc(msg_mod.ContentBlock, 1);
+    tool_blocks[0] = .{ .tool_use = .{
+        .id = try a.dupe(u8, "tu_interrupted"),
+        .name = try a.dupe(u8, "Write"),
+        .input_json = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"boom\"}}", .{marker_json_path}),
+    } };
+    try interrupted.append(.{ .role = .assistant, .blocks = tool_blocks });
+    try std.testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&interrupted));
+
+    var resumed = Conversation.init(a);
+    defer resumed.deinit();
+    try transcript.loadTranscript(&resumed, writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 2), resumed.len());
+    try resumed.appendText(.user, "continue without running it");
+
+    const RecordingProvider = struct {
+        allocator: std.mem.Allocator,
+        sends: usize = 0,
+        step: usize = 0,
+        rid: log.RequestId = undefined,
+        seen_count: usize = 0,
+        saw_stub_for_interrupted: bool = false,
+        saw_stub_is_error: bool = false,
+        saw_followup_after_stub: bool = false,
+
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            if (self.step == 0) return .{ .text = try self.allocator.dupe(u8, "continuing safely") };
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(_: *anyopaque) api_stream.StopReason {
+            return .end_turn;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).rid;
+        }
+        fn sendStreamRetry(
+            ctx: *anyopaque,
+            messages: []const types.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const json_mod.ToolDefinition,
+            _: ?*const AbortSignal,
+            _: ?[]const u8,
+            _: ?json_mod.ToolChoice,
+            _: u32,
+            _: u64,
+            _: ?provider_mod.RetryReporter,
+            _: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            self.seen_count = messages.len;
+            if (messages.len == 4 and
+                messages[0].role == .user and
+                messages[1].role == .assistant and
+                messages[2].role == .user and
+                messages[3].role == .user)
+            {
+                if (messages[2].content.len == 1 and messages[2].content[0] == .tool_result) {
+                    const tr = messages[2].content[0].tool_result;
+                    self.saw_stub_for_interrupted = std.mem.eql(u8, tr.tool_use_id, "tu_interrupted");
+                    self.saw_stub_is_error = tr.is_error;
+                }
+                if (messages[3].content.len == 1 and messages[3].content[0] == .text) {
+                    self.saw_followup_after_stub = std.mem.eql(u8, messages[3].content[0].text, "continue without running it");
+                }
+            }
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+            };
+        }
+        fn sendStream(
+            ctx: *anyopaque,
+            messages: []const types.ApiMessage,
+            system: ?[]const u8,
+            tools: ?[]const json_mod.ToolDefinition,
+            abort: ?*const AbortSignal,
+            model_override: ?[]const u8,
+            tool_choice: ?json_mod.ToolChoice,
+            user_query: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "resume-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var rec = RecordingProvider{ .allocator = a };
+    var segments = CandidateSegments{ .allocator = a };
+    defer segments.deinit();
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const res = try run(&resumed, rec.provider(), &WRITE_TOOL, &perm, .{ .max_turns = 4, .colorize = false }, &backend, a);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 0), res.tool_calls);
+    try std.testing.expectEqual(@as(usize, 1), rec.sends);
+    try std.testing.expectEqual(@as(usize, 4), rec.seen_count);
+    try std.testing.expect(rec.saw_stub_for_interrupted);
+    try std.testing.expect(rec.saw_stub_is_error);
+    try std.testing.expect(rec.saw_followup_after_stub);
+    try std.testing.expect(!pfs.exists(marker_path.ptr));
+}
+
+test "resuming after SIGKILL with trailing user-only prompt merges history cleanly and replies" {
+    const transcript = @import("transcript.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sid = session_id_mod.gen();
+    var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
+    defer writer.deinit();
+
+    var partial = Conversation.init(a);
+    defer partial.deinit();
+    try partial.appendText(.user, "first unanswered prompt");
+    try std.testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&partial));
+
+    var resumed = Conversation.init(a);
+    defer resumed.deinit();
+    try transcript.loadTranscript(&resumed, writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 1), resumed.len());
+    try resumed.appendText(.user, "second prompt");
+
+    const MergeCheckProvider = struct {
+        allocator: std.mem.Allocator,
+        step: usize = 0,
+        rid: log.RequestId = undefined,
+        merged_valid: bool = false,
+
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            if (self.step == 0) return .{ .text = try self.allocator.dupe(u8, "merged reply") };
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(_: *anyopaque) api_stream.StopReason {
+            return .end_turn;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).rid;
+        }
+        fn sendStreamRetry(
+            ctx: *anyopaque,
+            messages: []const types.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const json_mod.ToolDefinition,
+            _: ?*const AbortSignal,
+            _: ?[]const u8,
+            _: ?json_mod.ToolChoice,
+            _: u32,
+            _: u64,
+            _: ?provider_mod.RetryReporter,
+            _: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.step = 0;
+            self.rid = log.genRequestId();
+            if (messages.len == 1 and messages[0].role == .user and messages[0].content.len == 2) {
+                self.merged_valid = messages[0].content[0] == .text and
+                    messages[0].content[1] == .text and
+                    std.mem.eql(u8, messages[0].content[0].text, "first unanswered prompt") and
+                    std.mem.eql(u8, messages[0].content[1].text, "second prompt");
+            }
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+            };
+        }
+        fn sendStream(
+            ctx: *anyopaque,
+            messages: []const types.ApiMessage,
+            system: ?[]const u8,
+            tools: ?[]const json_mod.ToolDefinition,
+            abort: ?*const AbortSignal,
+            model_override: ?[]const u8,
+            tool_choice: ?json_mod.ToolChoice,
+            user_query: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "merge-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var prov = MergeCheckProvider{ .allocator = a };
+    var segments = CandidateSegments{ .allocator = a };
+    defer segments.deinit();
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    const res = try run(&resumed, prov.provider(), &.{}, &perm, .{ .max_turns = 4, .colorize = false }, &backend, a);
+    try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    try std.testing.expectEqual(@as(u32, 0), res.tool_calls);
+    try std.testing.expect(prov.merged_valid);
+    try std.testing.expectEqual(@as(usize, 3), resumed.len());
+}
+
+test "step_persist final run-end flush does not rewrite already-flushed messages" {
+    const transcript = @import("transcript.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+
+    const sid = session_id_mod.gen();
+    var writer = try transcript.Writer.init(a, root, .{ .path = root }, "test-model", sid);
+    defer writer.deinit();
+
+    const FlushAdapter = struct {
+        fn onFlush(raw: *anyopaque, conv: *const Conversation) void {
+            const w: *transcript.Writer = @ptrCast(@alignCast(raw));
+            _ = w.flushWithOutcome(conv);
+        }
+    };
+
+    const TwoStepFake = struct {
+        allocator: std.mem.Allocator,
+        sends: usize = 0,
+        step: usize = 0,
+        rid: log.RequestId = undefined,
+
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            if (self.sends == 1 and self.step == 0) {
+                return .{ .tool_use_complete = .{
+                    .id = try self.allocator.dupe(u8, "tu_no_rewrite"),
+                    .name = try self.allocator.dupe(u8, "DefinitelyUnknown"),
+                    .input_json = try self.allocator.dupe(u8, "{}"),
+                } };
+            }
+            if (self.sends == 2 and self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, "done") };
+            }
+            return null;
+        }
+        fn streamDeinit(_: *anyopaque) void {}
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return if (self.sends == 1) .tool_use else .end_turn;
+        }
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            return @as(*@This(), @ptrCast(@alignCast(ctx))).rid;
+        }
+        fn sendStreamRetry(
+            ctx: *anyopaque,
+            _: []const types.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const json_mod.ToolDefinition,
+            _: ?*const AbortSignal,
+            _: ?[]const u8,
+            _: ?json_mod.ToolChoice,
+            _: u32,
+            _: u64,
+            _: ?provider_mod.RetryReporter,
+            _: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+            };
+        }
+        fn sendStream(
+            ctx: *anyopaque,
+            messages: []const types.ApiMessage,
+            system: ?[]const u8,
+            tools: ?[]const json_mod.ToolDefinition,
+            abort: ?*const AbortSignal,
+            model_override: ?[]const u8,
+            tool_choice: ?json_mod.ToolChoice,
+            user_query: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+        fn send(_: *anyopaque, _: []const types.ApiMessage, _: ?[]const u8, _: ?[]const json_mod.ToolDefinition, _: ?[]const u8) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn model(_: *anyopaque) []const u8 {
+            return "step-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "check no rewrite");
+
+    var fake = TwoStepFake{ .allocator = a };
+    var segments = CandidateSegments{ .allocator = a };
+    defer segments.deinit();
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    {
+        const scope = step_persist.Scope.enter(.{ .ctx = @ptrCast(&writer), .flushFn = FlushAdapter.onFlush });
+        defer scope.exit();
+        const res = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 4, .colorize = false }, &backend, a);
+        try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    }
+
+    const transcript_path = try std.fs.path.joinZ(a, &.{ writer.dir, "transcript.jsonl" });
+    defer a.free(transcript_path);
+
+    const before_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, a, .limited(1 << 20));
+    defer a.free(before_bytes);
+    const before_fd = pfs.open(transcript_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try std.testing.expect(before_fd >= 0);
+    const before_info = try pfs.fileInfo(before_fd);
+    pfs.close(before_fd);
+
+    try std.testing.expectEqual(@as(usize, 4), conversation.len());
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, before_bytes, "\n"));
+
+    try std.testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&conversation));
+
+    const after_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, a, .limited(1 << 20));
+    defer a.free(after_bytes);
+    const after_fd = pfs.open(transcript_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try std.testing.expect(after_fd >= 0);
+    const after_info = try pfs.fileInfo(after_fd);
+    pfs.close(after_fd);
+
+    try std.testing.expectEqual(before_bytes.len, after_bytes.len);
+    try std.testing.expectEqualStrings(before_bytes, after_bytes);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, after_bytes, "\n"));
+    if (@import("builtin").os.tag != .windows) {
+        try std.testing.expectEqual(before_info.inode, after_info.inode);
+    }
+
+    try conversation.appendText(.user, "trailing fifth");
+    try std.testing.expectEqual(transcript.FlushOutcome.written, writer.flushWithOutcome(&conversation));
+
+    const appended_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, transcript_path, a, .limited(1 << 20));
+    defer a.free(appended_bytes);
+    const appended_fd = pfs.open(transcript_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try std.testing.expect(appended_fd >= 0);
+    const appended_info = try pfs.fileInfo(appended_fd);
+    pfs.close(appended_fd);
+
+    try std.testing.expect(std.mem.startsWith(u8, appended_bytes, before_bytes));
+    try std.testing.expect(appended_bytes.len > before_bytes.len);
+    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, appended_bytes, "\n"));
+    if (@import("builtin").os.tag != .windows) {
+        try std.testing.expectEqual(before_info.inode, appended_info.inode);
+    }
 }
