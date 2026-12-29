@@ -1,0 +1,1 @@
+- **Gemini `base_url` `/v1beta` normalization:** Strip trailing slashes and a trailing `/v1beta` segment before appending `/v1beta/models/<model>:streamGenerateContent?alt=sse` in `GeminiClient`, so passing a `/v1beta`-suffixed `base_url` without `--provider` no longer produces `/v1beta/v1beta/models/...`.

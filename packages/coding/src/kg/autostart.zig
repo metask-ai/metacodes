@@ -135,7 +135,7 @@ pub const Autostart = struct {
 
     fn start(self: *Autostart, reason: StartReason) !bool {
         if (!enabled()) return false;
-        if (self.launcher == null and self.origin == .own_executable and !productExecutable(self.executable)) {
+        if (self.launcher == null and self.origin == .own_executable and !@import("metacodes-base").app.invocation.isKgServiceCapable() and !productExecutable(self.executable)) {
             log.warn("kg", "TinyKG service autostart refused: {s} is not a metacodes executable", .{self.executable});
             return false;
         }
@@ -554,6 +554,61 @@ test "kg autostart: a binary that is not metacodes starts nothing for a configur
 
 test "kg autostart: a host's own wrapper executable is started whatever its name" {
     try testing.expect(try startAttempted(.host_wrapper));
+}
+
+test "kg autostart: a renamed product executable marked capable starts for a configured state root" {
+    const invocation = @import("metacodes-base").app.invocation;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var saved: [5]?[]u8 = undefined;
+    const names = [_][*:0]const u8{ ENV_DISABLE, "METACODES_KG_URL", "METACODES_KG_API_KEY", "METACODES_KG_EXPECTED_BUILD_ID", "METACODES_KG_CONFIG" };
+    const values = [_]?[*:0]const u8{ "1", "", "", "", null };
+    for (names, values, &saved) |name, value, *slot| {
+        slot.* = if (std.c.getenv(name)) |raw| try a.dupe(u8, std.mem.span(raw)) else null;
+        if (value) |text| platform.paths.setEnv(name, text) else if (slot.* != null) platform.paths.unsetEnv(name);
+    }
+    defer for (names, values, saved) |name, value, previous| {
+        if (previous) |text| {
+            defer a.free(text);
+            if (a.dupeZ(u8, text)) |z| {
+                defer a.free(z);
+                platform.paths.setEnv(name, z.ptr);
+            } else |_| {}
+        } else if (value != null) platform.paths.unsetEnv(name);
+    };
+
+    const unused = try net.listenLoopback(0, 1);
+    const port = unused.port;
+    net.closeSocket(unused.sock);
+    try tmp.dir.createDirPath(testing.io, "kg");
+    var body_buf: [512]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"url\":\"http://127.0.0.1:{d}\",\"api_key\":\"{s}\",\"expected_build_id\":\"sha256:{s}\"}}\n", .{ port, "k" ** 64, "0" ** 64 });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "kg/daemon.json", .data = body });
+    const config = try std.fs.path.joinZ(a, &.{ root, "kg", "daemon.json" });
+    defer a.free(config);
+    _ = pfs.chmod(config.ptr, 0o600);
+
+    const renamed = try std.fs.path.join(a, &.{ root, "missing", "my-renamed-cli" });
+    defer a.free(renamed);
+    const starter = Autostart.createWithExecutable(a, root, renamed) orelse return error.OutOfMemory;
+    defer starter.destroy();
+    starter.origin = .own_executable;
+    try testing.expect(!productExecutable(starter.executable));
+
+    const service_log = try std.fs.path.join(a, &.{ root, "kg", "kgd.log" });
+    defer a.free(service_log);
+    const hook = starter.hook();
+    try testing.expect(!hook.start(hook.ctx, .not_running));
+    try testing.expect(!fileExists(a, service_log));
+
+    invocation.markKgServiceCapable();
+    defer invocation.resetKgServiceCapableForTest();
+    try testing.expect(!hook.start(hook.ctx, .not_running));
+    try testing.expect(fileExists(a, service_log));
 }
 
 test "kg autostart: readiness costs no refused connect and hands the service no empty connection" {
