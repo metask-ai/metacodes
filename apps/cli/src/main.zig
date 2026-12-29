@@ -532,6 +532,7 @@ fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator,
                 sessions_root,
                 sandbox_unused,
             ) catch platform_term.exitProcess(2);
+            tui_handoff.setCliBinEnv();
             platform_term.restoreConsoleCp();
             const code = entry(&opts);
             platform_term.exitProcess(tui_entry.exitCodeFromC(code));

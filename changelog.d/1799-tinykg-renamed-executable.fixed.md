@@ -1,0 +1,1 @@
+- **TinyKG auto-start for renamed executables:** Mark the real `metacodes` and `metacodes-runner` entrypoints as TinyKG-service-capable at startup (and forward the running executable path via `METACODES_TUI_CLI` during TUI handoff) so renaming the installed binary no longer prevents TinyKG auto-start while test binaries remain guarded from spawning themselves.
