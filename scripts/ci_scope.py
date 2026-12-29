@@ -142,6 +142,8 @@ JOB_LEGS = {
     "cli-pty": ("product", "tui_kernel"),
     "cli-pty-windows": ("product",),
     "sdk-bindings": ("sdk",),
+    "sdk-bindings-linux": ("sdk",),
+    "sdk-bindings-linux-result": ("sdk",),
     "sdk-bindings-macos": ("sdk",),
     "sdk-bindings-macos-result": ("sdk",),
     "tui-kernel": ("tui_kernel",),

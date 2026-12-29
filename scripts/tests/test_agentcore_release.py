@@ -1927,6 +1927,92 @@ class RehearseTest(Tree):
         self.assertEqual(calls[1][3], "agentcore:runner-archive")
         self.assertIn(f"-Dlean-kernel-sha256={'a' * 64}", calls[1])
 
+    def test_rehearsal_zig_env_resolves_relative_cache_dirs_outside_warm_cache(self) -> None:
+        expected = str((self.root / ".zig-cache").resolve())
+        with mock.patch.dict(os.environ, {
+            "ZIG_LOCAL_CACHE_DIR": ".zig-cache",
+            "ZIG_GLOBAL_CACHE_DIR": ".zig-cache",
+            "WARM_CACHE": "false",
+        }, clear=False):
+            env = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], expected)
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], expected)
+        with mock.patch.dict(os.environ, {
+            "ZIG_LOCAL_CACHE_DIR": ".zig-cache",
+            "ZIG_GLOBAL_CACHE_DIR": ".zig-cache",
+            "WARM_CACHE": "true",
+        }, clear=False):
+            env = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], ".zig-cache")
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], ".zig-cache")
+        abs_cache = str((Path(self._tmp.name) / "abs-cache").resolve())
+        with mock.patch.dict(os.environ, {
+            "ZIG_LOCAL_CACHE_DIR": abs_cache,
+            "ZIG_GLOBAL_CACHE_DIR": abs_cache,
+            "WARM_CACHE": "false",
+        }, clear=False):
+            env = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], abs_cache)
+            self.assertEqual(env["ZIG_GLOBAL_CACHE_DIR"], abs_cache)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR", "WARM_CACHE")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            env_missing = release._rehearsal_zig_env(self.root)
+            self.assertNotIn("ZIG_LOCAL_CACHE_DIR", env_missing)
+            (self.root / ".zig-cache").mkdir(exist_ok=True)
+            env_present = release._rehearsal_zig_env(self.root)
+            self.assertEqual(env_present["ZIG_LOCAL_CACHE_DIR"], expected)
+
+    def test_sdk_bindings_script_modes_partition_linux_steps(self) -> None:
+        if os.name == "nt":
+            self.skipTest("the local stub uses a POSIX shell")
+        script = ROOT / "scripts" / "ci_sdk_bindings.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log = root / "calls.log"
+            fake_zig = bin_dir / "zig"
+            fake_zig.write_text(
+                f"#!/bin/sh\nprintf 'zig %s\\n' \"$*\" >> '{log}'\n"
+                "if [ \"$2\" = agentcore:bundle ]; then exit 9; fi\nexit 0\n",
+                encoding="utf-8",
+            )
+            fake_zig.chmod(0o755)
+            fake_rg = bin_dir / "rg"
+            fake_rg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_rg.chmod(0o755)
+            fake_py = bin_dir / "python3"
+            fake_py.write_text(f"#!/bin/sh\nprintf 'python3 %s\\n' \"$*\" >> '{log}'\nexit 0\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+            env = {**os.environ, "PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]), "RUNNER_TEMP": tmp}
+
+            ran_unit = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "abi-unit"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_unit.returncode, 0, ran_unit.stderr)
+            unit_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(unit_lines), 1)
+            self.assertIn("zig build test:agentcore -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSafe", unit_lines[0])
+
+            log.unlink()
+            ran_pkg = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "packages"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_pkg.returncode, 9, ran_pkg.stderr)
+            pkg_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pkg_lines), 2)
+            self.assertIn("zig build agentcore:abi-contract -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSafe", pkg_lines[0])
+            self.assertIn("zig build agentcore:bundle -Dtarget=x86_64-linux-gnu -Doptimize=ReleaseSafe", pkg_lines[1])
+
+            log.unlink()
+            ran_reh = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "rehearsal"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_reh.returncode, 0, ran_reh.stderr)
+            reh_lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(reh_lines), 1)
+            self.assertIn("python3 scripts/agentcore_release.py rehearse --target x86_64-linux-gnu --work ", reh_lines[0])
+
+            ran_win = subprocess.run(["bash", str(script), "x86_64-windows-msvc", "abi-unit"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_win.returncode, 2)
+
+            ran_bad = subprocess.run(["bash", str(script), "x86_64-linux-gnu", "bogus"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(ran_bad.returncode, 2)
+
     def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
         self.release_built()
         rc.apply_version(self.root, "0.10.1-dev")
