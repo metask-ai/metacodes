@@ -21,6 +21,7 @@
 //! testable without a process environment.
 
 const std = @import("std");
+const platform_paths = @import("platform").paths;
 const ids = @import("ids.zig");
 
 pub const Slug = ids.Slug;
@@ -155,22 +156,40 @@ pub const EnvLookup = struct {
         };
         return .{ .ctx = @ptrCast(&Impl.anchor), .getFn = Impl.get };
     }
+};
 
-    /// Backed by the real process environment.
-    pub fn process() EnvLookup {
+pub const ProcessEnv = struct {
+    allocator: std.mem.Allocator,
+    owned: std.ArrayList([]u8) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) ProcessEnv {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ProcessEnv) void {
+        for (self.owned.items) |slice| {
+            std.crypto.secureZero(u8, slice);
+            self.allocator.free(slice);
+        }
+        self.owned.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn lookup(self: *ProcessEnv) EnvLookup {
         const Impl = struct {
-            var anchor: u8 = 0;
-            fn get(_: *anyopaque, name: []const u8) ?[]const u8 {
-                var buffer: [256]u8 = undefined;
-                if (name.len + 1 > buffer.len) return null;
-                @memcpy(buffer[0..name.len], name);
-                buffer[name.len] = 0;
-                const raw = std.c.getenv(@ptrCast(&buffer)) orelse return null;
-                const value = std.mem.span(raw);
-                return if (value.len == 0) null else value;
+            fn get(ctx: *anyopaque, name: []const u8) ?[]const u8 {
+                const env: *ProcessEnv = @ptrCast(@alignCast(ctx));
+                const value = platform_paths.envOwned(env.allocator, name) catch return null;
+                const bytes = value orelse return null;
+                env.owned.append(env.allocator, bytes) catch {
+                    std.crypto.secureZero(u8, bytes);
+                    env.allocator.free(bytes);
+                    return null;
+                };
+                return bytes;
             }
         };
-        return .{ .ctx = @ptrCast(&Impl.anchor), .getFn = Impl.get };
+        return .{ .ctx = @ptrCast(self), .getFn = Impl.get };
     }
 };
 
@@ -1085,4 +1104,36 @@ test "the pool never preempts an explicit or environment credential" {
         .pool = &pool,
     }, &buffer);
     try std.testing.expectEqualStrings("sk-cli", cli_resolved.secret);
+}
+
+test "ProcessEnv reads runtime wide-char UTF-8 values and wipes owned buffers on deinit" {
+    const a = std.testing.allocator;
+    const var_name = "METACODES_TEST_PROCESS_ENV_KEY";
+    const expected = "sk-中文-密钥";
+
+    const saved = try platform_paths.envUtf8(a, var_name);
+    defer {
+        defer if (saved) |v| {
+            std.crypto.secureZero(u8, v[0..v.len]);
+            a.free(v);
+        };
+        platform_paths.setEnvUtf8(var_name, saved) catch {};
+        if (saved == null) platform_paths.unsetEnv(var_name);
+    }
+
+    try platform_paths.setEnvUtf8(var_name, expected);
+
+    var process_env = ProcessEnv.init(a);
+    defer process_env.deinit();
+
+    const kinds = [_]CredentialKind{.api_key};
+    const aliases = [_]EnvAlias{.{ .name = var_name, .kind = .api_key, .canonical = true }};
+    var buffer: [ids.MAX_SLUG_LEN]u8 = undefined;
+    const resolved = try resolve(.{
+        .provider_id = Slug.lit("openai"),
+        .accepted_kinds = &kinds,
+        .env_aliases = &aliases,
+        .env = process_env.lookup(),
+    }, &buffer);
+    try std.testing.expect(std.mem.eql(u8, resolved.secret, expected));
 }

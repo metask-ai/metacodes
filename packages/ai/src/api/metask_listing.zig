@@ -4,6 +4,7 @@ const pfs = platform.fs;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const catalog_fetch = @import("catalog_fetch.zig");
+const core_auth = @import("../core/auth.zig");
 const models_cache = @import("models_cache.zig");
 const profile_mod = @import("../provider/profile.zig");
 const metask_profile = @import("../provider/profiles/metask.zig");
@@ -179,8 +180,8 @@ pub fn requestGateway(buffer: []u8, base_url: []const u8) ?[]const u8 {
 }
 
 pub fn keyBaseUrl() []const u8 {
-    if (std.c.getenv("METASK_API_BASE_URL")) |raw| {
-        const trimmed = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    if (core_auth.overrideFromEnv("METASK_API_BASE_URL")) |raw| {
+        const trimmed = std.mem.trimEnd(u8, raw, "/");
         if (trimmed.len > 0) return trimmed;
     }
     return metask_profile.BASE_URL;
