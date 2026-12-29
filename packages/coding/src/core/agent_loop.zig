@@ -6085,7 +6085,52 @@ const TurnDriver = struct {
             } });
         }
         if (deferred_recovery > 0) log.info("agent", "recovery allowance: charged={d} allowance={d} deferred={d}", .{ recovery_plan.charged_bytes, recovery_plan.allowance_bytes, deferred_recovery });
-        const exec_outcome = tool_exec.executeSlots(slots.items, &base_ctx, allocator, rid);
+        const early_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else null;
+        const emitted_results = try allocator.alloc(bool, slots.items.len);
+        defer allocator.free(emitted_results);
+        @memset(emitted_results, false);
+        const EarlyResultObserver = struct {
+            backend: ?*const UiBackend,
+            session: @import("metacodes-kernel").session_id.SessionId,
+            dispatcher: ?tools_mod.ToolDispatcher,
+            emitted: []bool,
+
+            fn onComplete(raw: *anyopaque, slot_index: usize, slot: *const tool_exec.Slot, failed: bool) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (failed or slot.decision != .run or slot.pending or !slot.sealed.isEmpty()) return;
+                const content = slot.content orelse return;
+                const result_be = self.backend orelse return;
+                const dispatcher = self.dispatcher orelse return;
+                if (!dispatcher.isHostSync(slot.name)) return;
+                if (slot_index >= self.emitted.len or self.emitted[slot_index]) return;
+                self.emitted[slot_index] = true;
+                result_be.emitEvent(self.session, .{ .tool_result = .{
+                    .id = slot.id,
+                    .name = slot.name,
+                    .input = slot.input,
+                    .content = content,
+                    .is_error = slot.is_error,
+                    .elapsed_ms = slot.elapsed_ms,
+                    .file_refs = slot.file_refs,
+                } });
+            }
+        };
+        var early_observer = EarlyResultObserver{
+            .backend = early_result_be,
+            .session = sess,
+            .dispatcher = base_ctx.tool_dispatcher,
+            .emitted = emitted_results,
+        };
+        const exec_outcome = tool_exec.executeSlotsObserved(
+            slots.items,
+            &base_ctx,
+            allocator,
+            rid,
+            if (early_result_be != null and base_ctx.tool_dispatcher != null)
+                .{ .ctx = &early_observer, .onCompleteFn = EarlyResultObserver.onComplete }
+            else
+                null,
+        );
         // Merge borrowed evidence only. Inner tool bytes never enter Conversation.
         const combined_slots = if (code_bridge.slots.items.len == 0) null else allocator.alloc(tool_exec.Slot, slots.items.len + code_bridge.slots.items.len) catch {
             // Allocation failure cannot erase evidence of tools already run.
@@ -6331,7 +6376,7 @@ const TurnDriver = struct {
         var post_ctx: std.ArrayList(u8) = .empty;
         defer post_ctx.deinit(allocator);
         try post_ctx.appendSlice(allocator, code_bridge.post_context.items);
-        for (slots.items) |*s| {
+        for (slots.items, 0..) |*s, slot_index| {
             // takeContent:ownership 转移给 result_blocks 并置空 slot 字段——
             // 顶部 defer 的 Slot.deinit 不会再碰它(双释放防线)。
             const content = s.takeContent() orelse try tool_error.errorToJson("InternalError", "tool {s} produced no result", .{s.name}, allocator);
@@ -6363,17 +6408,19 @@ const TurnDriver = struct {
             // 实时工具卡渲染(REPL):把结果经 backend 渲染到屏幕——Edit/Write diff 着色、
             // Grep/Glob 摘要、Read 摘要。headless/单测 tool_render_theme=null → 跳过(emit 仍发,
             // 但那些场景用 WriterBackend,tool_result no-op)。渲染移入 backend(renderResult)。
-            const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
-            if (tool_result_be) |result_be| {
-                result_be.emitEvent(sess, .{ .tool_result = .{
-                    .id = s.id,
-                    .name = s.name,
-                    .input = s.input,
-                    .content = content,
-                    .is_error = s.is_error,
-                    .elapsed_ms = s.elapsed_ms,
-                    .file_refs = s.file_refs,
-                } });
+            if (!emitted_results[slot_index]) {
+                const tool_result_be: ?*const UiBackend = if (opts.event_projection.emitToolResult(opts.emit_tool_cards)) backend else span_sink;
+                if (tool_result_be) |result_be| {
+                    result_be.emitEvent(sess, .{ .tool_result = .{
+                        .id = s.id,
+                        .name = s.name,
+                        .input = s.input,
+                        .content = content,
+                        .is_error = s.is_error,
+                        .elapsed_ms = s.elapsed_ms,
+                        .file_refs = s.file_refs,
+                    } });
+                }
             }
 
             // 环境故障:出现即告知(事件),累计到阈值本轮结束后停(见下方对话提交处)。

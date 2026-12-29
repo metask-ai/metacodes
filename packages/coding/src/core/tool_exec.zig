@@ -307,6 +307,51 @@ const Job = struct {
     fatal: bool = false,
     /// 本地复制/编码 OOM 是 Run 级失败，不得伪装成模型可见 tool error。
     out_of_memory: bool = false,
+    completion: ?*CompletionQueue = null,
+    window_index: usize = 0,
+};
+
+pub const SlotObserver = struct {
+    ctx: *anyopaque,
+    onCompleteFn: *const fn (ctx: *anyopaque, slot_index: usize, slot: *const Slot, failed: bool) void,
+
+    fn notify(self: SlotObserver, slot_index: usize, slot: *const Slot, failed: bool) void {
+        self.onCompleteFn(self.ctx, slot_index, slot, failed);
+    }
+};
+
+const CompletionQueue = struct {
+    mutex: platform.sync.Mutex = .{},
+    cond: platform.sync.Condition = .{},
+    indices: []usize,
+    head: usize = 0,
+    tail: usize = 0,
+
+    fn push(self: *CompletionQueue, index: usize) void {
+        self.mutex.lock();
+        self.indices[self.tail] = index;
+        self.tail += 1;
+        self.cond.signal();
+        self.mutex.unlock();
+    }
+
+    fn pop(self: *CompletionQueue) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.head == self.tail) self.cond.wait(&self.mutex);
+        const index = self.indices[self.head];
+        self.head += 1;
+        return index;
+    }
+};
+
+const NotifyContext = struct {
+    all_slots: []const Slot,
+    observer: ?SlotObserver,
+
+    fn slotIndex(self: NotifyContext, slot: *const Slot) usize {
+        return (@intFromPtr(slot) - @intFromPtr(self.all_slots.ptr)) / @sizeOf(Slot);
+    }
 };
 
 /// 单个工具执行的结果(所有 owned 字段挂 parent_allocator,逃逸内部 arena)。
@@ -1480,6 +1525,9 @@ fn hostToolErrorJson(
 }
 
 fn runJob(job: *Job) void {
+    const maybe_completion = job.completion;
+    const window_index = job.window_index;
+    defer if (maybe_completion) |queue| queue.push(window_index);
     const s = job.slot;
     var bound_ctx = job.ctx.*;
     bound_ctx.write_binding = s.write_binding;
@@ -1553,7 +1601,23 @@ pub fn executeSlots(
     parent_allocator: std.mem.Allocator,
     rid: log.RequestId,
 ) error{ HostToolFatal, OutOfMemory }!void {
-    const dispatch = SlotDispatch{ .ctx = base_ctx, .allocator = parent_allocator, .rid = rid };
+    return executeSlotsObserved(slots, base_ctx, parent_allocator, rid, null);
+}
+
+pub fn executeSlotsObserved(
+    slots: []Slot,
+    base_ctx: *const ToolContext,
+    parent_allocator: std.mem.Allocator,
+    rid: log.RequestId,
+    observer: ?SlotObserver,
+) error{ HostToolFatal, OutOfMemory }!void {
+    const dispatch = SlotDispatch{
+        .ctx = base_ctx,
+        .allocator = parent_allocator,
+        .rid = rid,
+        .all_slots = slots,
+        .observer = observer,
+    };
     try kernel.executor.dispatchBatches(slots, dispatch, SlotDispatch.mode, SlotDispatch.executeBatch, true);
 }
 
@@ -1561,6 +1625,12 @@ const SlotDispatch = struct {
     ctx: *const ToolContext,
     allocator: std.mem.Allocator,
     rid: log.RequestId,
+    all_slots: []const Slot,
+    observer: ?SlotObserver,
+
+    fn notifyContext(self: SlotDispatch) NotifyContext {
+        return .{ .all_slots = self.all_slots, .observer = self.observer };
+    }
 
     fn mode(self: SlotDispatch, slot: Slot) ?kernel.ExecutionMode {
         if (slot.decision != .run or slot.prefetched) return null;
@@ -1581,14 +1651,16 @@ const SlotDispatch = struct {
                 if (slot.decision != .run) readmitted_denial = true;
             }
         };
+        const notify_ctx = self.notifyContext();
         if (parallel and !readmitted_denial) {
-            try runConcurrentBatch(batch, self.ctx, self.allocator, self.rid);
+            try runConcurrentBatchWithSpawnerObserved(batch, self.ctx, self.allocator, self.rid, spawnJob, notify_ctx);
         } else {
             for (batch) |*slot| {
                 if (!parallel) if (self.ctx.readmit) |readmit| try readmit.readmitFn(readmit.ctx, @ptrCast(slot));
                 if (slot.decision != .run) continue;
                 var job = Job{ .slot = slot, .ctx = self.ctx, .parent_allocator = self.allocator, .rid = self.rid };
                 runJob(&job);
+                notifyJobComplete(notify_ctx, &job);
                 if (job.fatal) return error.HostToolFatal;
                 if (job.out_of_memory) return error.OutOfMemory;
                 if (self.ctx.preview.task_verification) {
@@ -1879,12 +1951,35 @@ fn spawnJob(job: *Job) std.Thread.SpawnError!std.Thread {
 
 /// Spawner injection exists solely to make the resource-exhaustion fallback
 /// deterministic in tests. Production always passes `spawnJob`.
+fn disableJobCompletion(job: *Job) void {
+    job.completion = null;
+}
+
+fn notifyJobComplete(ctx: NotifyContext, job: *const Job) void {
+    const obs = ctx.observer orelse return;
+    obs.notify(ctx.slotIndex(job.slot), job.slot, jobFailed(job));
+}
+
 fn runConcurrentBatchWithSpawner(
     batch: []Slot,
     base_ctx: *const ToolContext,
     parent_allocator: std.mem.Allocator,
     rid: log.RequestId,
     spawn_job: SpawnJobFn,
+) error{ HostToolFatal, OutOfMemory }!void {
+    return runConcurrentBatchWithSpawnerObserved(batch, base_ctx, parent_allocator, rid, spawn_job, .{
+        .all_slots = batch,
+        .observer = null,
+    });
+}
+
+fn runConcurrentBatchWithSpawnerObserved(
+    batch: []Slot,
+    base_ctx: *const ToolContext,
+    parent_allocator: std.mem.Allocator,
+    rid: log.RequestId,
+    spawn_job: SpawnJobFn,
+    notify_ctx: NotifyContext,
 ) error{ HostToolFatal, OutOfMemory }!void {
     var locked_parent = LockedAllocator{ .child = parent_allocator };
     const worker_allocator = locked_parent.allocator();
@@ -1893,6 +1988,7 @@ fn runConcurrentBatchWithSpawner(
         for (batch) |*s| {
             var job = Job{ .slot = s, .ctx = base_ctx, .parent_allocator = parent_allocator, .rid = rid };
             runJob(&job);
+            notifyJobComplete(notify_ctx, &job);
             if (job.fatal) return error.HostToolFatal;
             if (job.out_of_memory) return error.OutOfMemory;
         }
@@ -1904,6 +2000,7 @@ fn runConcurrentBatchWithSpawner(
     var threads = parent_allocator.alloc(?std.Thread, batch.len) catch {
         for (jobs) |*job| {
             runJob(job);
+            notifyJobComplete(notify_ctx, job);
             if (job.fatal) return error.HostToolFatal;
             if (job.out_of_memory) return error.OutOfMemory;
         }
@@ -1916,7 +2013,28 @@ fn runConcurrentBatchWithSpawner(
     var started: usize = 0;
     while (started < jobs.len) {
         const window_end = @min(started + MAX_TOOL_CONCURRENCY, jobs.len);
-        const launched = kernel.executor.runWindow(jobs[started..window_end], threads[started..window_end], spawn_job, runJob, jobFailed);
+        const window_jobs = jobs[started..window_end];
+        const window_threads = threads[started..window_end];
+        const launched = if (notify_ctx.observer != null) blk: {
+            var completed_buf: [MAX_TOOL_CONCURRENCY]usize = undefined;
+            var completion = CompletionQueue{ .indices = completed_buf[0..window_jobs.len] };
+            for (window_jobs, 0..) |*job, window_idx| {
+                job.completion = &completion;
+                job.window_index = window_idx;
+            }
+            break :blk kernel.executor.runWindowObserved(
+                window_jobs,
+                window_threads,
+                spawn_job,
+                runJob,
+                jobFailed,
+                &completion,
+                CompletionQueue.pop,
+                disableJobCompletion,
+                notify_ctx,
+                notifyJobComplete,
+            );
+        } else kernel.executor.runWindow(window_jobs, window_threads, spawn_job, runJob, jobFailed);
         const launched_end = started + launched;
         // Sealed handles must not outlive `worker_allocator`: re-home them into
         // the caller's allocator before the fatal check releases anything.

@@ -44450,3 +44450,238 @@ test "L2 a saved session whose unanswered last message alone does not fit stops 
     try std.testing.expect(std.mem.indexOf(u8, body, "a small follow-up") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "OVERSIZE-MARK") == null);
 }
+
+test "L2 parallel host tools emit tool_result before slower sibling finishes (#1845)" {
+    const PARALLEL_HOST_SSE =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_par\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_slow\",\"name\":\"HostSlow\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"role\\\":\\\"slow\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_fast\",\"name\":\"HostFast\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"role\\\":\\\"fast\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_err\",\"name\":\"HostErr\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"role\\\":\\\"err\\\"}\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+
+    const ParallelProbe = struct {
+        expected_session: ?*wire.SessionHandle = null,
+        mutex: sync.Mutex = .{},
+        cond: sync.Condition = .{},
+        fast_result_seen: bool = false,
+        err_result_seen: bool = false,
+        err_result_is_error: bool = false,
+        fast_result_is_error: bool = true,
+        slow_saw_both_early: bool = false,
+        slow_count: u32 = 0,
+        fast_count: u32 = 0,
+        err_count: u32 = 0,
+        order_len: usize = 0,
+        last_id: [16]u8 = undefined,
+        last_id_len: usize = 0,
+        releases: u32 = 0,
+
+        fn event(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+            const run = sdk.validateRunContext(run_ptr) catch return wire.EVENT_FATAL;
+            if (run.session != self.expected_session or run.run_id != 1) return wire.EVENT_FATAL;
+            const encoded = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+            const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, encoded) catch return wire.EVENT_FATAL;
+            defer parsed.deinit();
+            const known = switch (parsed.value) {
+                .known => |value| value,
+                .unknown => return wire.EVENT_CONTINUE,
+            };
+            const result = switch (known) {
+                .tool_result => |value| value,
+                else => return wire.EVENT_CONTINUE,
+            };
+            self.mutex.lock();
+            if (std.mem.eql(u8, result.id, "tu_fast")) {
+                self.fast_count += 1;
+                self.fast_result_seen = true;
+                self.fast_result_is_error = result.is_error;
+            } else if (std.mem.eql(u8, result.id, "tu_err")) {
+                self.err_count += 1;
+                self.err_result_seen = true;
+                self.err_result_is_error = result.is_error;
+            } else if (std.mem.eql(u8, result.id, "tu_slow")) {
+                self.slow_count += 1;
+            }
+            if (result.id.len <= self.last_id.len) {
+                @memcpy(self.last_id[0..result.id.len], result.id);
+                self.last_id_len = result.id.len;
+            }
+            self.order_len += 1;
+            self.cond.broadcast();
+            self.mutex.unlock();
+            return wire.EVENT_CONTINUE;
+        }
+
+        fn slow(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
+            const run = sdk.validateRunContext(run_ptr) catch return wire.HOST_FATAL;
+            if (run.session != self.expected_session or run.run_id != 1) return wire.HOST_FATAL;
+            self.mutex.lock();
+            while (!(self.fast_result_seen and self.err_result_seen)) {
+                if (!self.cond.timedWait(&self.mutex, 5_000_000_000)) break;
+            }
+            self.slow_saw_both_early = self.fast_result_seen and self.err_result_seen;
+            self.mutex.unlock();
+            const result = "slow-done";
+            (out orelse return wire.HOST_FATAL).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+            return wire.HOST_OK;
+        }
+
+        fn fast(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
+            const run = sdk.validateRunContext(run_ptr) catch return wire.HOST_FATAL;
+            if (run.session != self.expected_session or run.run_id != 1) return wire.HOST_FATAL;
+            const result = "fast-done";
+            (out orelse return wire.HOST_FATAL).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+            return wire.HOST_OK;
+        }
+
+        fn fail(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, _: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
+            const run = sdk.validateRunContext(run_ptr) catch return wire.HOST_FATAL;
+            if (run.session != self.expected_session or run.run_id != 1) return wire.HOST_FATAL;
+            const result = "err-early";
+            (out orelse return wire.HOST_FATAL).* = .{ .ptr = @constCast(result.ptr), .len = result.len };
+            return wire.HOST_FAILED;
+        }
+
+        fn releaseHost(raw: ?*anyopaque, result: ?*wire.OwnedBytesV1) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return));
+            if (result) |out| {
+                if (out.ptr != null) {
+                    self.mutex.lock();
+                    self.releases += 1;
+                    self.mutex.unlock();
+                }
+            }
+        }
+    };
+
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bodies = [_][]const u8{ PARALLEL_HOST_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+
+    var probe = ParallelProbe{};
+    const schema = "{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"}},\"required\":[\"role\"]}";
+    var tools: [3]wire.HostToolV1 = undefined;
+    const defs = [_]struct {
+        name: []const u8,
+        exec: *const fn (?*anyopaque, ?*const wire.RunContextV1, wire.BytesViewV1, ?*wire.OwnedBytesV1) callconv(.c) u32,
+    }{
+        .{ .name = "HostSlow", .exec = ParallelProbe.slow },
+        .{ .name = "HostFast", .exec = ParallelProbe.fast },
+        .{ .name = "HostErr", .exec = ParallelProbe.fail },
+    };
+    for (&tools, defs) |*tool, def| {
+        tool.* = std.mem.zeroes(wire.HostToolV1);
+        tool.struct_size = @sizeOf(wire.HostToolV1);
+        tool.ctx = &probe;
+        tool.name = sdk.bytesView(def.name);
+        tool.description = sdk.bytesView("Parallel host tool fixture");
+        tool.input_schema_json = sdk.bytesView(schema);
+        tool.execute = def.exec;
+        tool.release_result = ParallelProbe.releaseHost;
+    }
+
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.host_tools = &tools;
+    runtime_config.host_tool_count = tools.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    const allowed_tools = [_]wire.BytesViewV1{
+        sdk.bytesView("HostSlow"),
+        sdk.bytesView("HostFast"),
+        sdk.bytesView("HostErr"),
+    };
+    var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+    rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+    rules.allow = &allowed_tools;
+    rules.allow_count = allowed_tools.len;
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &allowed_tools;
+    host.allowed_tool_count = allowed_tools.len;
+    host.permission_rules = &rules;
+    var config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = ParallelProbe.event;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    probe.expected_session = session;
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 3;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().runText(
+            session,
+            1,
+            sdk.bytesView("run parallel host tools"),
+            &options,
+            &result,
+            &diagnostic,
+        ),
+    );
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try std.testing.expect(probe.slow_saw_both_early);
+    try std.testing.expectEqual(@as(u32, 1), probe.slow_count);
+    try std.testing.expectEqual(@as(u32, 1), probe.fast_count);
+    try std.testing.expectEqual(@as(u32, 1), probe.err_count);
+    try std.testing.expect(!probe.fast_result_is_error);
+    try std.testing.expect(probe.err_result_is_error);
+    try std.testing.expectEqual(@as(usize, 3), probe.order_len);
+    try std.testing.expectEqualStrings("tu_slow", probe.last_id[0..probe.last_id_len]);
+    try std.testing.expectEqual(@as(u32, 3), probe.releases);
+
+    const follow_up = (provider.requestAt(1) orelse return error.NoRequestCaptured).body();
+    const pos_slow = std.mem.indexOf(u8, follow_up, "\"tool_use_id\":\"tu_slow\"") orelse return error.MissingSlowResult;
+    const pos_fast = std.mem.indexOf(u8, follow_up, "\"tool_use_id\":\"tu_fast\"") orelse return error.MissingFastResult;
+    const pos_err = std.mem.indexOf(u8, follow_up, "\"tool_use_id\":\"tu_err\"") orelse return error.MissingErrResult;
+    try std.testing.expect(pos_slow < pos_fast);
+    try std.testing.expect(pos_fast < pos_err);
+}

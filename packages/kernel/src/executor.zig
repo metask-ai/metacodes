@@ -72,6 +72,41 @@ pub fn runWindow(jobs: anytype, threads: []?std.Thread, spawn: anytype, comptime
     return launched;
 }
 
+pub fn runWindowObserved(
+    jobs: anytype,
+    threads: []?std.Thread,
+    spawn: anytype,
+    comptime run: anytype,
+    comptime should_stop: anytype,
+    completion_ctx: anytype,
+    comptime pop_completed: anytype,
+    comptime disable_queue: anytype,
+    observer_ctx: anytype,
+    comptime on_complete: anytype,
+) usize {
+    var launched: usize = 0;
+    var spawned: usize = 0;
+    for (jobs, threads) |*job, *thread| {
+        thread.* = spawn(job) catch null;
+        launched += 1;
+        if (thread.* != null) {
+            spawned += 1;
+            continue;
+        }
+        disable_queue(job);
+        run(job);
+        on_complete(observer_ctx, job);
+        if (should_stop(job)) break;
+    }
+    var drained: usize = 0;
+    while (drained < spawned) : (drained += 1) {
+        const index = pop_completed(completion_ctx);
+        on_complete(observer_ctx, &jobs[index]);
+    }
+    for (threads[0..launched]) |thread| if (thread) |worker| worker.join();
+    return launched;
+}
+
 pub fn runBatch(gpa: std.mem.Allocator, batch: []Task, abort: *const types.AbortSignal, events: *types.Dispatcher) void {
     var pending: usize = 0;
     for (batch) |*task| {
