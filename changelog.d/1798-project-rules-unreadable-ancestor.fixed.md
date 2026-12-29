@@ -1,0 +1,1 @@
+- Allow runs to proceed when probing an ancestor directory for `.git` encounters a permission or I/O error and every project rules root is cleanly verified to hold no active project rules; keep failing closed with `ProjectRulesLookupUnavailable` whenever any rules root holds active rules or cannot be inspected.
