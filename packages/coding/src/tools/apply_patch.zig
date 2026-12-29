@@ -1024,12 +1024,16 @@ fn capturePreRead(ctx: *const ToolContext, path: []const u8, alias: ?[]const u8,
     };
 }
 
-fn staleMtime(mtime_ns: i128) i128 {
-    return if (mtime_ns == std.math.minInt(i128)) mtime_ns + 1 else mtime_ns - 1;
-}
-
-fn invalidateLiveEntry(rs: *read_state.ReadState, path: []const u8, st: read_state.StatInfo) void {
-    rs.recordLines(path, staleMtime(st.mtime_ns), st.size, 0, .{ .first = 1, .end = 1 }, null) catch {};
+fn recordPatchedPartial(rs: *read_state.ReadState, path: []const u8, st: read_state.StatInfo, new_hash: u64) void {
+    if (rs.get(path)) |prev| {
+        if (prev.seen == .whole) {
+            const flip_size: u64 = if (prev.byte_size == 0) 1 else 0;
+            rs.recordLines(path, st.mtime_ns, flip_size, 0, .{ .first = 1, .end = 1 }, null) catch return;
+        }
+        rs.recordEdited(path, st.mtime_ns, st.size, new_hash) catch {};
+    } else {
+        rs.recordLines(path, st.mtime_ns, st.size, new_hash, .{ .first = 1, .end = 1 }, null) catch {};
+    }
 }
 
 fn invalidateDeletedEntry(rs: *read_state.ReadState, path: []const u8, original: ?Original) void {
@@ -1056,21 +1060,31 @@ fn commitPlanReadState(ctx: *const ToolContext, pl: PlannedWrite, originals: [2]
         .add => rs.recordHashed(pl.path, st.mtime_ns, st.size, new_hash) catch {},
         .update => {
             const pre = if (originals[0]) |target| target.pre_read else .unread;
-            const target_path = if (rs.get(pl.path) != null) pl.path else (pl.alias orelse pl.path);
-            if (pre == .partial or pre == .whole) {
+            const target_path = if (rs.get(pl.path) != null)
+                pl.path
+            else if (pl.alias) |alias|
+                (if (rs.get(alias) != null) alias else pl.path)
+            else
+                pl.path;
+            if (pre == .whole) {
                 rs.recordEdited(target_path, st.mtime_ns, st.size, new_hash) catch {};
-            } else if (rs.get(target_path) != null) {
-                invalidateLiveEntry(rs, target_path, st);
+            } else {
+                recordPatchedPartial(rs, target_path, st, new_hash);
             }
         },
         .rename => {
             const pre = if (originals[1]) |source| source.pre_read else .unread;
             const from_path = pl.move_from orelse pl.path;
-            const target_path = if (rs.get(pl.path) != null) pl.path else from_path;
-            if (pre == .partial or pre == .whole) {
+            const target_path = if (rs.get(pl.path) != null)
+                pl.path
+            else if (rs.get(from_path) != null)
+                from_path
+            else
+                pl.path;
+            if (pre == .whole) {
                 rs.recordEdited(target_path, st.mtime_ns, st.size, new_hash) catch {};
-            } else if (rs.get(target_path) != null) {
-                invalidateLiveEntry(rs, target_path, st);
+            } else {
+                recordPatchedPartial(rs, target_path, st, new_hash);
             }
         },
         .move => {
@@ -1081,7 +1095,7 @@ fn commitPlanReadState(ctx: *const ToolContext, pl: PlannedWrite, originals: [2]
             const dst_original = originals[0];
             switch (src_pre) {
                 .whole => rs.recordHashed(pl.path, st.mtime_ns, st.size, new_hash) catch {},
-                .partial => rs.recordLines(pl.path, st.mtime_ns, st.size, new_hash, .{ .first = 1, .end = 1 }, null) catch {},
+                .partial => recordPatchedPartial(rs, pl.path, st, new_hash),
                 .unread, .stale => {
                     const same_as_read_dst = if (dst_original) |dst|
                         if (dst.contents) |old_dst|
@@ -1092,8 +1106,8 @@ fn commitPlanReadState(ctx: *const ToolContext, pl: PlannedWrite, originals: [2]
                         false;
                     if (same_as_read_dst) {
                         rs.recordHashed(pl.path, st.mtime_ns, st.size, new_hash) catch {};
-                    } else if (rs.get(pl.path) != null) {
-                        invalidateLiveEntry(rs, pl.path, st);
+                    } else {
+                        recordPatchedPartial(rs, pl.path, st, new_hash);
                     }
                 },
             }
@@ -4268,26 +4282,24 @@ test "successful ApplyPatch does not promote unread or partially read files to w
     defer a.free(args);
     a.free(try execute(&ctx, args));
 
-    for ([_][]const u8{ "unread_upd.txt", "unread_dst.txt" }) |name| {
-        const full = try std.fs.path.join(a, &.{ root, name });
+    for ([_]struct { name: []const u8, old: []const u8, new: []const u8, expected: []const u8 }{
+        .{ .name = "unread_upd.txt", .old = "A", .new = "A2", .expected = "A2\nb\nc\n" },
+        .{ .name = "unread_dst.txt", .old = "X", .new = "X2", .expected = "X2\ny\nz\n" },
+        .{ .name = "partial_dst.txt", .old = "P1", .new = "P2", .expected = "P2\np2\np3\n" },
+        .{ .name = "read_dst.txt", .old = "U1", .new = "U2", .expected = "U2\nu2\n" },
+    }) |item| {
+        const full = try std.fs.path.join(a, &.{ root, item.name });
         defer a.free(full);
-        try testing.expect(rs.get(full) == null);
-        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .content = "overwrite\n" }, .{});
+        const entry = rs.get(full) orelse return error.TestExpectedEqual;
+        try testing.expect(entry.seen == .lines);
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .content = "overwrite\n" }, .{});
         defer a.free(w_args);
-        try testing.expectError(error.NotRead, @import("write.zig").execute(&ctx, w_args));
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_args));
+        const e_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .old_string = item.old, .new_string = item.new }, .{});
+        defer a.free(e_args);
+        a.free(try @import("edit.zig").execute(&ctx, e_args));
+        try expectFileHolds(tmp.dir, item.name, item.expected);
     }
-
-    const partial_dst = try std.fs.path.join(a, &.{ root, "partial_dst.txt" });
-    defer a.free(partial_dst);
-    const partial_entry = rs.get(partial_dst) orelse return error.TestExpectedEqual;
-    try testing.expect(partial_entry.seen == .lines);
-    const w_partial = try std.json.Stringify.valueAlloc(a, .{ .file_path = "partial_dst.txt", .content = "overwrite\n" }, .{});
-    defer a.free(w_partial);
-    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_partial));
-
-    const w_over = try std.json.Stringify.valueAlloc(a, .{ .file_path = "read_dst.txt", .content = "overwrite\n" }, .{});
-    defer a.free(w_over);
-    try testing.expectError(error.StaleFile, @import("write.zig").execute(&ctx, w_over));
 
     for ([_][]const u8{ "brand_new.txt", "whole_upd.txt" }) |name| {
         const w_ok = try std.json.Stringify.valueAlloc(a, .{ .file_path = name, .content = "ok\n" }, .{});
@@ -4307,7 +4319,7 @@ fn setTestMtimeNs(dir: std.Io.Dir, sub_path: []const u8, mtime_ns: i128) !void {
     try testing.expectEqual(@as(c_int, 0), std.c.futimens(file.handle, &.{ ts, ts }));
 }
 
-test "delete unbinds identity and moving unread file onto deleted path stays rejected at same mtime" {
+test "delete unbinds identity and moving unread file onto deleted path stays partially read at same mtime" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4345,23 +4357,16 @@ test "delete unbinds identity and moving unread file onto deleted path stays rej
     a.free(try execute(&ctx, move_args));
     try setTestMtimeNs(tmp.dir, "foo.txt", fixed_ns);
 
+    const foo_entry = rs.get(foo_full) orelse return error.TestExpectedEqual;
+    try testing.expect(foo_entry.seen == .lines);
     const w_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "foo.txt", .content = "overwrite\n" }, .{});
     defer a.free(w_foo);
-    if (@import("write.zig").execute(&ctx, w_foo)) |res| {
-        a.free(res);
-        return error.TestExpectedError;
-    } else |err| {
-        try testing.expectEqual(error.StaleFile, err);
-    }
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_foo));
 
     const e_foo = try std.json.Stringify.valueAlloc(a, .{ .file_path = "foo.txt", .old_string = "SECRET-1", .new_string = "EDITED" }, .{});
     defer a.free(e_foo);
-    if (@import("edit.zig").execute(&ctx, e_foo)) |res| {
-        a.free(res);
-        return error.TestExpectedError;
-    } else |err| {
-        try testing.expectEqual(error.StaleFile, err);
-    }
+    a.free(try @import("edit.zig").execute(&ctx, e_foo));
+    try expectFileHolds(tmp.dir, "foo.txt", "EDITED\nsecret-2\n");
 
     a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"ext.txt\"}"));
     try tmp.dir.deleteFile(testing.io, "ext.txt");
@@ -4370,23 +4375,18 @@ test "delete unbinds identity and moving unread file onto deleted path stays rej
     a.free(try execute(&ctx, move_ext));
     try setTestMtimeNs(tmp.dir, "ext.txt", fixed_ns);
 
+    const ext_full = try std.fs.path.join(a, &.{ root, "ext.txt" });
+    defer a.free(ext_full);
+    const ext_entry = rs.get(ext_full) orelse return error.TestExpectedEqual;
+    try testing.expect(ext_entry.seen == .lines);
     const w_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = "ext.txt", .content = "overwrite\n" }, .{});
     defer a.free(w_ext);
-    if (@import("write.zig").execute(&ctx, w_ext)) |res| {
-        a.free(res);
-        return error.TestExpectedError;
-    } else |err| {
-        try testing.expectEqual(error.StaleFile, err);
-    }
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_ext));
 
     const e_ext = try std.json.Stringify.valueAlloc(a, .{ .file_path = "ext.txt", .old_string = "HIDDEN-1", .new_string = "EDITED" }, .{});
     defer a.free(e_ext);
-    if (@import("edit.zig").execute(&ctx, e_ext)) |res| {
-        a.free(res);
-        return error.TestExpectedError;
-    } else |err| {
-        try testing.expectEqual(error.StaleFile, err);
-    }
+    a.free(try @import("edit.zig").execute(&ctx, e_ext));
+    try expectFileHolds(tmp.dir, "ext.txt", "EDITED\nhidden-2\n");
 }
 
 test "rollback of symlink Update preserves target identity and refreshes target entry" {
@@ -4529,5 +4529,191 @@ test "rollback leaves externally modified stale file rejected with StaleFile" {
         } else |err| {
             try testing.expectEqual(error.StaleFile, err);
         }
+    }
+}
+
+test "unread file after ApplyPatch allows Edit and rejects Write with PartiallyRead" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "upd.txt", .data = "a\nb\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src.txt", .data = "m1\nm2\n" });
+    const has_case_fold = try foldsCase(tmp.dir);
+    if (has_case_fold) {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "CaseName.txt", .data = "c1\nc2\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    const patch = if (has_case_fold)
+        "*** Begin Patch\n" ++
+            "*** Update File: upd.txt\n@@\n-a\n+A\n" ++
+            "*** Update File: src.txt\n*** Move to: dst.txt\n@@\n-m1\n+M1\n" ++
+            "*** Update File: CaseName.txt\n*** Move to: CASENAME.TXT\n@@\n-c1\n+C1\n" ++
+            "*** End Patch\n"
+    else
+        "*** Begin Patch\n" ++
+            "*** Update File: upd.txt\n@@\n-a\n+A\n" ++
+            "*** Update File: src.txt\n*** Move to: dst.txt\n@@\n-m1\n+M1\n" ++
+            "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+
+    const e_upd = try std.json.Stringify.valueAlloc(a, .{ .file_path = "upd.txt", .old_string = "A", .new_string = "A2" }, .{});
+    defer a.free(e_upd);
+    a.free(try @import("edit.zig").execute(&ctx, e_upd));
+    try expectFileHolds(tmp.dir, "upd.txt", "A2\nb\n");
+
+    const upd_full = try std.fs.path.join(a, &.{ root, "upd.txt" });
+    defer a.free(upd_full);
+    const upd_entry = rs.get(upd_full) orelse return error.TestExpectedEqual;
+    try testing.expect(upd_entry.seen == .lines);
+    const w_upd = try std.json.Stringify.valueAlloc(a, .{ .file_path = "upd.txt", .content = "overwrite\n" }, .{});
+    defer a.free(w_upd);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_upd));
+
+    const e_dst = try std.json.Stringify.valueAlloc(a, .{ .file_path = "dst.txt", .old_string = "M1", .new_string = "M2" }, .{});
+    defer a.free(e_dst);
+    a.free(try @import("edit.zig").execute(&ctx, e_dst));
+    try expectFileHolds(tmp.dir, "dst.txt", "M2\nm2\n");
+
+    const dst_full = try std.fs.path.join(a, &.{ root, "dst.txt" });
+    defer a.free(dst_full);
+    const dst_entry = rs.get(dst_full) orelse return error.TestExpectedEqual;
+    try testing.expect(dst_entry.seen == .lines);
+    const w_dst = try std.json.Stringify.valueAlloc(a, .{ .file_path = "dst.txt", .content = "overwrite\n" }, .{});
+    defer a.free(w_dst);
+    try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_dst));
+
+    if (has_case_fold) {
+        const e_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "CASENAME.TXT", .old_string = "C1", .new_string = "C2" }, .{});
+        defer a.free(e_case);
+        a.free(try @import("edit.zig").execute(&ctx, e_case));
+        try expectFileHolds(tmp.dir, "CASENAME.TXT", "C2\nc2\n");
+
+        const case_full = try std.fs.path.join(a, &.{ root, "CASENAME.TXT" });
+        defer a.free(case_full);
+        const case_entry = rs.get(case_full) orelse return error.TestExpectedEqual;
+        try testing.expect(case_entry.seen == .lines);
+        const w_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "CASENAME.TXT", .content = "overwrite\n" }, .{});
+        defer a.free(w_case);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_case));
+    }
+}
+
+test "stale file after ApplyPatch becomes partially read, allows Edit, and rejects Write with PartiallyRead" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_upd.txt", .data = "v1\nline2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_same_hash.txt", .data = "same\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_move_src.txt", .data = "s1\ns2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "same_dst.txt", .data = "identical\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "same_src.txt", .data = "before\n" });
+    const has_case_fold = try foldsCase(tmp.dir);
+    if (has_case_fold) {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "StaleCase.txt", .data = "k1\nk2\n" });
+    }
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = root;
+    ctx.resolve_relative_paths = true;
+    ctx.read_state = &rs;
+
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale_upd.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale_same_hash.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"stale_move_src.txt\"}"));
+    a.free(try @import("read.zig").execute(&ctx, "{\"file_path\":\"same_dst.txt\"}"));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_upd.txt", .data = "v2-ext\nline2\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_same_hash.txt", .data = "different\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "stale_move_src.txt", .data = "s1-ext\ns2\n" });
+
+    const patch =
+        "*** Begin Patch\n" ++
+        "*** Update File: stale_upd.txt\n@@\n-v2-ext\n+v3\n" ++
+        "*** Update File: stale_same_hash.txt\n@@\n-different\n+same\n" ++
+        "*** Update File: stale_move_src.txt\n*** Move to: stale_move_dst.txt\n@@\n-s1-ext\n+s1-moved\n" ++
+        "*** Update File: same_src.txt\n*** Move to: same_dst.txt\n@@\n-before\n+identical\n" ++
+        "*** End Patch\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .patch = patch }, .{});
+    defer a.free(args);
+    a.free(try execute(&ctx, args));
+
+    for ([_]struct { name: []const u8, old: []const u8, new: []const u8, expected: []const u8 }{
+        .{ .name = "stale_upd.txt", .old = "v3", .new = "v4", .expected = "v4\nline2\n" },
+        .{ .name = "stale_same_hash.txt", .old = "same", .new = "edited", .expected = "edited\n" },
+        .{ .name = "stale_move_dst.txt", .old = "s1-moved", .new = "s1-edited", .expected = "s1-edited\ns2\n" },
+    }) |item| {
+        const full = try std.fs.path.join(a, &.{ root, item.name });
+        defer a.free(full);
+        const entry = rs.get(full) orelse return error.TestExpectedEqual;
+        try testing.expect(entry.seen == .lines);
+
+        const w_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .content = "overwrite\n" }, .{});
+        defer a.free(w_args);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_args));
+
+        const e_args = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .old_string = item.old, .new_string = item.new }, .{});
+        defer a.free(e_args);
+        a.free(try @import("edit.zig").execute(&ctx, e_args));
+        try expectFileHolds(tmp.dir, item.name, item.expected);
+
+        const w_after = try std.json.Stringify.valueAlloc(a, .{ .file_path = item.name, .content = "overwrite2\n" }, .{});
+        defer a.free(w_after);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx, w_after));
+    }
+
+    const same_dst_full = try std.fs.path.join(a, &.{ root, "same_dst.txt" });
+    defer a.free(same_dst_full);
+    const same_dst_entry = rs.get(same_dst_full) orelse return error.TestExpectedEqual;
+    try testing.expect(same_dst_entry.seen == .whole);
+    const w_same_dst = try std.json.Stringify.valueAlloc(a, .{ .file_path = "same_dst.txt", .content = "allowed\n" }, .{});
+    defer a.free(w_same_dst);
+    a.free(try @import("write.zig").execute(&ctx, w_same_dst));
+    try expectFileHolds(tmp.dir, "same_dst.txt", "allowed\n");
+
+    if (has_case_fold) {
+        var rs_case = read_state.ReadState.init(a);
+        defer rs_case.deinit();
+        var ctx_case = ToolContext.simple(a);
+        ctx_case.cwd_abs = root;
+        ctx_case.resolve_relative_paths = true;
+        ctx_case.read_state = &rs_case;
+
+        a.free(try @import("read.zig").execute(&ctx_case, "{\"file_path\":\"StaleCase.txt\"}"));
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "StaleCase.txt", .data = "k2-ext\nk2\n" });
+
+        const case_patch = "*** Begin Patch\n*** Update File: StaleCase.txt\n*** Move to: STALECASE.TXT\n@@\n-k2-ext\n+k3\n*** End Patch\n";
+        const case_args = try std.json.Stringify.valueAlloc(a, .{ .patch = case_patch }, .{});
+        defer a.free(case_args);
+        a.free(try execute(&ctx_case, case_args));
+
+        try testing.expectEqual(@as(usize, 1), rs_case.map.count());
+        const case_full = try std.fs.path.join(a, &.{ root, "STALECASE.TXT" });
+        defer a.free(case_full);
+        const case_entry = rs_case.get(case_full) orelse return error.TestExpectedEqual;
+        try testing.expect(case_entry.seen == .lines);
+
+        const w_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "STALECASE.TXT", .content = "overwrite\n" }, .{});
+        defer a.free(w_case);
+        try testing.expectError(error.PartiallyRead, @import("write.zig").execute(&ctx_case, w_case));
+
+        const e_case = try std.json.Stringify.valueAlloc(a, .{ .file_path = "STALECASE.TXT", .old_string = "k3", .new_string = "k4" }, .{});
+        defer a.free(e_case);
+        a.free(try @import("edit.zig").execute(&ctx_case, e_case));
+        try expectFileHolds(tmp.dir, "STALECASE.TXT", "k4\nk2\n");
     }
 }
