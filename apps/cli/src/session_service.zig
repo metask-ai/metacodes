@@ -48,7 +48,10 @@ pub const CommandOutcome = struct {
                 std.fmt.bufPrint(buf, "permission mode: {s}", .{@tagName(m)}) catch "permission mode"
             else
                 std.fmt.bufPrint(buf, "permission mode → {s}", .{@tagName(m)}) catch "mode changed",
-            .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
+            .compact => |c| if (c.save_warning) |warning|
+                std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active); warning: {s}", .{ c.dropped, c.before, c.after, warning }) catch warning
+            else
+                std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
             .err_name => |e| std.fmt.bufPrint(buf, "error: {s}", .{e}) catch "error",
             .text => |t| t,
@@ -376,4 +379,37 @@ test "SessionService: model 无参 → unhandled(列候选归 caller)" {
     var svc = SessionService.init(undefined);
     const o = svc.exec(testing.allocator, "model", "");
     try testing.expectEqual(CommandOutcome.Kind.unhandled, o.kind);
+}
+
+test "CommandOutcome: compact renders save_warning when transcript persistence fails" {
+    var buf: [160]u8 = undefined;
+    const plain = CommandOutcome{
+        .kind = .compacted,
+        .ok = true,
+        .data = .{ .compact = .{ .dropped = 3, .before = 6, .after = 3, .context_tokens = 100, .threshold = 50 } },
+    };
+    try testing.expectEqualStrings("compacted 3 messages (6 → 3 active)", plain.render(&buf));
+
+    const warned = CommandOutcome{
+        .kind = .compacted,
+        .ok = true,
+        .data = .{ .compact = .{
+            .dropped = 3,
+            .before = 6,
+            .after = 3,
+            .context_tokens = 100,
+            .threshold = 50,
+            .save_warning = "compaction was not saved to disk; the disk may be full",
+        } },
+    };
+    try testing.expectEqualStrings(
+        "compacted 3 messages (6 → 3 active); warning: compaction was not saved to disk; the disk may be full",
+        warned.render(&buf),
+    );
+
+    var tiny: [16]u8 = undefined;
+    try testing.expectEqualStrings(
+        "compaction was not saved to disk; the disk may be full",
+        warned.render(&tiny),
+    );
 }

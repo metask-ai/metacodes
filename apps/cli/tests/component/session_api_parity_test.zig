@@ -220,6 +220,8 @@ test "SessionService: compact acts past half of the model's input window" {
     const a = std.testing.allocator;
     var app: App = undefined;
     app.conversation = .init(a);
+    app.transcript_writer = null;
+    app.transcript_not_opened = null;
     defer app.conversation.deinit();
     app.api_client.model = "small-window";
     app.api_client.model_context = null;

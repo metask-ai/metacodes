@@ -693,11 +693,13 @@ pub const Writer = struct {
         const compaction_changed = meta_only and self.compactionDiffersFromDisk(conversation);
         if (compaction_changed) {
             if (stage_error) |err| {
+                self.meta_owed = true;
                 taken_back.* = true;
                 return err;
             }
             installStagedMeta(self.dir) catch |err| {
                 discardStagedMeta(self.dir);
+                self.meta_owed = true;
                 taken_back.* = true;
                 return err;
             };
@@ -6098,6 +6100,58 @@ test "pure-projection compaction persists meta.json when free space fits meta bu
     try std.testing.expectEqual(FlushOutcome{ .failed = .no_space }, zero_space);
     try std.testing.expect(!rig.writer.needs_repair);
     try std.testing.expectError(error.OpenFailed, readFileForTest(a, rig.writer.dir, "meta.json.tmp"));
+}
+
+test "failed meta-only compaction marks meta_owed so settleMeta persists meta.json once space returns" {
+    const a = std.testing.allocator;
+    defer testing_hooks.meta_stops_at = null;
+    var rig: ContentRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+
+    for (0..4) |_| {
+        try rig.conversation.appendText(.user, "question");
+        try rig.conversation.appendText(.assistant, "answer");
+    }
+    const before = try rig.flush();
+
+    try rig.conversation.restoreCompactState(4, "deferred summary");
+    testing_hooks.meta_stops_at = .write;
+    const failed = rig.writer.flushWithOutcome(&rig.conversation);
+    testing_hooks.meta_stops_at = null;
+    try std.testing.expectEqual(FlushOutcome{ .failed = .no_space }, failed);
+    try std.testing.expect(rig.writer.meta_owed);
+    try std.testing.expect(!rig.writer.needs_repair);
+    try std.testing.expect(rig.writer.contentId().?.eql(before));
+    try std.testing.expect(before.eql(try rig.onDisk()));
+
+    rig.writer.settleMeta(&rig.conversation);
+    try std.testing.expect(!rig.writer.meta_owed);
+    const settled = rig.writer.contentId().?;
+    try std.testing.expect(!settled.eql(before));
+    try std.testing.expect(settled.eql(try rig.onDisk()));
+
+    var reopened = Conversation.init(a);
+    defer reopened.deinit();
+    try loadTranscript(&reopened, rig.writer.dir, a);
+    try std.testing.expectEqual(@as(usize, 4), reopened.compact_boundary);
+    try std.testing.expectEqualStrings("deferred summary", reopened.compact_summary.?);
+
+    try rig.conversation.restoreCompactState(4, "retried after rename error");
+    testing_hooks.meta_stops_at = .rename;
+    const rename_failed = rig.writer.flushWithOutcome(&rig.conversation);
+    testing_hooks.meta_stops_at = null;
+    try std.testing.expectEqual(FlushOutcome{ .failed = .permission_denied }, rename_failed);
+    try std.testing.expect(rig.writer.meta_owed);
+    try std.testing.expect(!rig.writer.needs_repair);
+
+    rig.writer.settleMeta(&rig.conversation);
+    try std.testing.expect(!rig.writer.meta_owed);
+
+    var reopened_after_rename = Conversation.init(a);
+    defer reopened_after_rename.deinit();
+    try loadTranscript(&reopened_after_rename, rig.writer.dir, a);
+    try std.testing.expectEqualStrings("retried after rename error", reopened_after_rename.compact_summary.?);
 }
 
 test "writeDurableFile removes its tmp file on write failure" {

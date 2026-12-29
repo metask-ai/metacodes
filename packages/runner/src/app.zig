@@ -6140,15 +6140,39 @@ pub const App = struct {
 
     pub const CompactResult = @import("metacodes-base").app.session_commands.CompactResult;
 
+    fn compactSaveWarning(outcome: transcript.FlushOutcome) ?[]const u8 {
+        return switch (outcome) {
+            .written => null,
+            .meta_failed => |err| switch (err) {
+                .no_space, .io_error => "compaction was not saved to disk yet; the disk may be full",
+                inline else => |reason| "compaction was not saved to disk yet (" ++ @tagName(reason) ++ ")",
+            },
+            .failed => |err| switch (err) {
+                .no_space, .io_error => "compaction was not saved to disk; the disk may be full",
+                inline else => |reason| "compaction was not saved to disk (" ++ @tagName(reason) ++ ")",
+            },
+        };
+    }
+
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
     /// U2 S1:抽出原 loop.zig /compact 与 web execCommand /compact 的**逐字重复**逻辑,两源共用。
     pub fn compactWindow(app: *App, threshold: usize) CompactResult {
         const before = app.conversation.activeMessages().len;
         const context_tokens = app.contextTokens();
         const dropped = if (context_tokens > threshold) app.conversation.compact(0) catch 0 else 0;
-        if (dropped > 0) _ = app.saveTranscript();
+        const save_warning = if (dropped > 0) compactSaveWarning(app.saveTranscript()) else null;
+        if (save_warning) |warning| {
+            @import("metacodes-internal").util.log.warn("transcript", "{s}", .{warning});
+        }
         const after = app.conversation.activeMessages().len;
-        return .{ .dropped = dropped, .before = before, .after = after, .context_tokens = context_tokens, .threshold = threshold };
+        return .{
+            .dropped = dropped,
+            .before = before,
+            .after = after,
+            .context_tokens = context_tokens,
+            .threshold = threshold,
+            .save_warning = save_warning,
+        };
     }
 
     /// Ctrl+X Ctrl+K:杀所有 running 后台任务,返回 killed 数。两期共用。
@@ -8249,6 +8273,8 @@ test "compactWindow drops the older half only past the threshold it is given" {
     const a = std.testing.allocator;
     var app: App = undefined;
     app.conversation = Conversation.init(a);
+    app.transcript_writer = null;
+    app.transcript_not_opened = null;
     defer app.conversation.deinit();
     for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
     const used = app.contextTokens();
@@ -8261,6 +8287,43 @@ test "compactWindow drops the older half only past the threshold it is given" {
     try std.testing.expectEqual(@as(usize, 6), r.before);
     try std.testing.expectEqual(@as(usize, 3), r.dropped);
     try std.testing.expectEqual(@as(usize, 3), r.after);
+}
+
+test "compactWindow reports save_warning when transcript persistence fails" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+
+    var app: App = undefined;
+    app.conversation = Conversation.init(a);
+    defer app.conversation.deinit();
+    app.transcript_writer = try transcript.Writer.init(a, "/dummy/cwd", .{ .path = root_buf[0..root_len] }, "test-model", transcript.genSessionId());
+    defer if (app.transcript_writer) |*w| w.deinit();
+    app.transcript_not_opened = null;
+
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    try std.testing.expectEqual(transcript.FlushOutcome.written, app.saveTranscript());
+
+    const blocker = try std.fmt.allocPrintSentinel(a, "{s}/meta.json.tmp", .{app.transcript_writer.?.dir}, 0);
+    defer a.free(blocker);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(blocker.ptr, 0o700));
+    defer _ = pfs.rmdir(blocker.ptr);
+
+    const r = app.compactWindow(0);
+    try std.testing.expectEqual(@as(usize, 3), r.dropped);
+    try std.testing.expect(r.save_warning != null);
+    try std.testing.expect(app.transcript_writer.?.meta_owed);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(blocker.ptr));
+    app.transcript_writer.?.settleMeta(&app.conversation);
+    try std.testing.expect(!app.transcript_writer.?.meta_owed);
+
+    var reopened = Conversation.init(a);
+    defer reopened.deinit();
+    try transcript.loadTranscript(&reopened, app.transcript_writer.?.dir, a);
+    try std.testing.expectEqual(@as(usize, 3), reopened.compact_boundary);
 }
 
 test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写 ctx,工具 setMode 即时反映" {
