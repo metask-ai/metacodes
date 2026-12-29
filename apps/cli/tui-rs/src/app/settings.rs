@@ -13,6 +13,12 @@ use serde_json::value::RawValue;
 pub use crate::kernel::PermissionRules as Rules;
 use crate::transcript::tool_card::printable_text;
 
+pub const MAX_RULES: usize = 1024;
+pub const MAX_RULE_BYTES: usize = 64 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
+const RULE_PREVIEW_COLS: usize = 48;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Startup {
     pub mode: &'static str,
@@ -128,6 +134,134 @@ impl PermissionPlaces {
             }
         }
         rules
+    }
+
+    pub fn load_checked(&self) -> Result<Rules, String> {
+        let mut checked = CheckedRules::default();
+        for (idx, rule) in self.cli.allow.iter().enumerate() {
+            let location = format!("--allowedTools rule #{}", idx + 1);
+            checked.push(RuleList::Allow, &location, rule)?;
+        }
+        for (idx, rule) in self.cli.deny.iter().enumerate() {
+            let location = format!("--disallowedTools rule #{}", idx + 1);
+            checked.push(RuleList::Deny, &location, rule)?;
+        }
+        for path in self.files() {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(layer) = serde_json::from_str::<Layer>(&text) else {
+                continue;
+            };
+            let Some(p) = layer.permissions else {
+                continue;
+            };
+            let source = single_line_printable(&path.display().to_string());
+            for (list, values) in [
+                (RuleList::Allow, p.allow),
+                (RuleList::Ask, p.ask),
+                (RuleList::Deny, p.deny),
+            ] {
+                for (idx, v) in values.into_iter().enumerate() {
+                    if let Some(s) = v.as_str()
+                        && !s.is_empty()
+                    {
+                        let location =
+                            format!("{source}: permissions.{} rule #{}", list.name(), idx + 1);
+                        checked.push(list, &location, s)?;
+                    }
+                }
+            }
+        }
+        Ok(checked.rules)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RuleList {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl RuleList {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+#[derive(Default)]
+struct CheckedRules {
+    rules: Rules,
+    count: usize,
+    total_bytes: usize,
+}
+
+impl CheckedRules {
+    fn push(&mut self, list: RuleList, location: &str, rule: &str) -> Result<(), String> {
+        let target = match list {
+            RuleList::Allow => &mut self.rules.allow,
+            RuleList::Ask => &mut self.rules.ask,
+            RuleList::Deny => &mut self.rules.deny,
+        };
+        if target.iter().any(|existing| existing == rule) {
+            return Ok(());
+        }
+        if rule.is_empty() {
+            return Err(format!("{location} is empty"));
+        }
+        if rule.len() > MAX_RULE_BYTES {
+            return Err(format!(
+                "{location} (\"{}\") is {} bytes, exceeding the {MAX_RULE_BYTES}-byte limit",
+                rule_preview(rule),
+                rule.len()
+            ));
+        }
+        let next_count = self.count + 1;
+        if next_count > MAX_RULES {
+            return Err(format!(
+                "{location} (\"{}\") exceeds the {MAX_RULES}-rule limit",
+                rule_preview(rule)
+            ));
+        }
+        let next_bytes = self.total_bytes.saturating_add(rule.len());
+        if next_bytes > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "{location} (\"{}\") brings total permission rules to {next_bytes} bytes, exceeding the {MAX_TOTAL_BYTES}-byte limit",
+                rule_preview(rule)
+            ));
+        }
+        target.push(rule.to_string());
+        self.count = next_count;
+        self.total_bytes = next_bytes;
+        Ok(())
+    }
+}
+
+fn single_line_printable(text: &str) -> String {
+    printable_text(text).replace(['\n', '\t'], "\u{FFFD}")
+}
+
+fn rule_preview(rule: &str) -> String {
+    let mut prefix = String::new();
+    let mut clipped = false;
+    for (idx, ch) in rule.chars().enumerate() {
+        if idx >= RULE_PREVIEW_COLS * 2 {
+            clipped = true;
+            break;
+        }
+        prefix.push(ch);
+    }
+    let clean = single_line_printable(&prefix);
+    let shown = crate::text::truncate_to_width(&clean, RULE_PREVIEW_COLS);
+    if clipped || shown.len() < clean.len() {
+        format!("{shown}…")
+    } else {
+        shown.to_string()
     }
 }
 
