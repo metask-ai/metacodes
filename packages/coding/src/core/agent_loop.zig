@@ -7846,6 +7846,14 @@ fn runAutoCompactControlled(
             conversation,
             conversation_mod.toolResultContextBytes(provider.maxInputTokensFor(model_override)),
         ));
+        const assistant_reduced = truncateOversizedAssistantText(
+            conversation,
+            conversation_mod.toolResultContextBytes(provider.maxInputTokensFor(model_override)),
+        );
+        if (assistant_reduced.changed()) {
+            log.info("agent", "truncated oversized assistant text bytes={d}->{d} blocks={d} cause={s}", .{ assistant_reduced.bytes_before, assistant_reduced.bytes_after, assistant_reduced.truncated, trigger_cause });
+            reduced.merge(assistant_reduced);
+        }
         if (reduced.changed()) {
             outcome = .compacted;
             log.info("agent", "microcompact: cleared={d} truncated={d} old tool_results bytes={d}->{d} keep_recent_results={d} threshold={d} cause={s}", .{ reduced.cleared, reduced.truncated, reduced.bytes_before, reduced.bytes_after, conversation_mod.DEFAULT_RECENT_TOOL_RESULTS_TO_KEEP, micro_threshold, trigger_cause });
@@ -8105,6 +8113,54 @@ fn blockedByContext(
         if (OutputCrowding.of(provider, model_override, pressure, pressure.current_context_tokens)) |crowding| crowding.report();
     }
     return checked;
+}
+
+fn truncateOversizedAssistantText(
+    conversation: *Conversation,
+    budget_bytes: usize,
+) Conversation.ToolResultReduction {
+    var reduction: Conversation.ToolResultReduction = .{};
+    if (budget_bytes == 0) return reduction;
+    var any_changed = false;
+    const min_keep = @min(budget_bytes, 4096);
+    for (conversation.messages.items) |*message| {
+        if (message.role != .assistant) continue;
+        for (message.blocks) |*block| {
+            switch (block.*) {
+                .text => |text| {
+                    if (text.len <= budget_bytes) continue;
+                    const head_cap = @max(min_keep / 2, budget_bytes / 2);
+                    const tail_cap = budget_bytes / 4;
+                    const head = @import("metacodes-base").util.utf8.pagePrefix(text, head_cap);
+                    var tail_start = text.len -| tail_cap;
+                    while (tail_start < text.len and (text[tail_start] & 0xC0) == 0x80) : (tail_start += 1) {}
+                    const tail = if (tail_start > head.len) text[tail_start..] else "";
+                    const omitted = text.len -| (head.len + tail.len);
+                    const replacement = std.fmt.allocPrint(
+                        conversation.allocator,
+                        "{s}\n\n[truncated {d} bytes of oversized assistant reply to fit context window]\n\n{s}",
+                        .{ head, omitted, tail },
+                    ) catch continue;
+                    if (replacement.len >= text.len) {
+                        conversation.allocator.free(replacement);
+                        continue;
+                    }
+                    reduction.bytes_before +|= text.len;
+                    reduction.bytes_after +|= replacement.len;
+                    reduction.truncated += 1;
+                    conversation.allocator.free(text);
+                    block.* = .{ .text = replacement };
+                    any_changed = true;
+                },
+                else => {},
+            }
+        }
+    }
+    if (any_changed) {
+        conversation.mutation_version +%= 1;
+        conversation.usage_anchor = null;
+    }
+    return reduction;
 }
 
 fn checkContextBlockingLimit(
@@ -13373,6 +13429,27 @@ test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB
     );
     try std.testing.expectEqual(@as(usize, 0), imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, four_mib, four_mib));
     try std.testing.expectEqual(@as(usize, 1024), imageAllowance(1024, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, two_mib));
+}
+
+test "truncateOversizedAssistantText shrinks a 2 MiB reply without touching normal replies" {
+    const a = std.testing.allocator;
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.assistant, "short reply");
+    const huge = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(huge);
+    @memset(huge, 'a');
+    try conv.appendText(.assistant, huge);
+    const version_before = conv.mutation_version;
+    const reduced = truncateOversizedAssistantText(&conv, 128 * 1024);
+    try std.testing.expect(reduced.changed());
+    try std.testing.expectEqual(@as(usize, 1), reduced.truncated);
+    try std.testing.expect(conv.mutation_version != version_before);
+    try std.testing.expect(conv.usage_anchor == null);
+    try std.testing.expectEqualStrings("short reply", conv.messages.items[0].blocks[0].text);
+    const kept = conv.messages.items[1].blocks[0].text;
+    try std.testing.expect(kept.len < 128 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "truncated") != null);
 }
 
 test "admitToolArgs reports unpaired UTF-16 surrogate and generic invalid JSON distinctly" {

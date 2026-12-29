@@ -2346,9 +2346,14 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
             CellKind::Warning,
             crate::l10n::stop_budget(&budget_tokens(&state.usage)),
         )),
-        StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
-            Some((CellKind::Error, crate::l10n::stop_error(&stop.name())))
-        }
+        StopReason::CheckpointResourceLimit => Some((
+            CellKind::Error,
+            "Stopped: the session exceeded its checkpoint size limit. Run /compact or start a new session.".to_string(),
+        )),
+        StopReason::CheckpointBudgetExhausted => Some((
+            CellKind::Error,
+            "Stopped: the session exceeded its checkpoint budget. Run /compact or start a new session.".to_string(),
+        )),
     }
 }
 

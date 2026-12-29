@@ -196,6 +196,7 @@ pub enum Step {
     Redraw,
     Query,
     Close,
+    Cancel,
     Resume(usize),
     RenameSubmit {
         session_id: String,
@@ -293,7 +294,7 @@ impl Picker {
             return Step::None;
         };
         match mapped {
-            Key::Cancel => Step::Close,
+            Key::Cancel => Step::Cancel,
             Key::Escape => {
                 if !self.query.is_empty() {
                     self.query.clear();
@@ -470,7 +471,7 @@ impl Picker {
             return Step::None;
         };
         match mapped {
-            Key::Cancel => Step::Close,
+            Key::Cancel => Step::Cancel,
             Key::Escape => {
                 self.renaming = None;
                 self.notice = None;
@@ -916,6 +917,16 @@ fn apply_step(state: &mut UiState, step: Step) -> Vec<Effect> {
                 Effect::Kernel(Ask::SessionsQuery(picker.request())),
                 Effect::Redraw,
             ]
+        }
+        Step::Cancel => {
+            state.resume_picker = None;
+            if state.start.choosing() {
+                return vec![Effect::Quit];
+            }
+            state.close_segment();
+            state.transcript.push(CellKind::ResultDim, DISMISSED);
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
         }
         Step::Close => {
             state.resume_picker = None;

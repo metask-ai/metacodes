@@ -1156,9 +1156,11 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
     var scanner = std.json.Scanner.initCompleteInput(nesting.allocator(), record);
     defer scanner.deinit();
     if ((scanner.next() catch return null) != .object_begin) return null;
-    var line: BoundedBytes = .{};
+    var name: BoundedBytes = .{};
+    var args: BoundedBytes = .{};
     var value: BoundedBytes = .{};
     var named = false;
+    var saw_args = false;
     while (true) {
         const key = switch (scanner.next() catch return null) {
             .object_end => break,
@@ -1166,12 +1168,11 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
             else => return null,
         };
         if (std.mem.eql(u8, key, "invocation_name")) {
-            if (named or !readJsonString(&scanner, &value)) return null;
-            line.put("/");
-            line.put(value.slice());
+            if (named or !readJsonString(&scanner, &name)) return null;
             named = true;
         } else if (std.mem.eql(u8, key, "arguments")) {
-            if (!named or (scanner.next() catch return null) != .object_begin) return null;
+            if (saw_args or (scanner.next() catch return null) != .object_begin) return null;
+            saw_args = true;
             while (true) {
                 const argument_key = switch (scanner.next() catch return null) {
                     .object_end => break,
@@ -1185,13 +1186,17 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
                 if ((scanner.next() catch return null) != .array_begin) return null;
                 while ((scanner.peekNextTokenType() catch return null) != .array_end) {
                     if (!readJsonString(&scanner, &value)) return null;
-                    appendArgument(&line, &value);
+                    appendArgument(&args, &value);
                 }
                 _ = scanner.next() catch return null;
             }
         } else scanner.skipValue() catch return null;
     }
     if (!named or (scanner.next() catch return null) != .end_of_document) return null;
+    var line: BoundedBytes = .{};
+    line.put("/");
+    line.put(name.slice());
+    line.put(args.slice());
     return utf8.pagePrefix(printableTitle(line.slice(), buf), TITLE_MAX_BYTES);
 }
 
@@ -3559,6 +3564,9 @@ fn applyMetaPatchUnderLocks(
     return true;
 }
 
+const META_LOCK_RETRY_BUDGET_MS: u64 = 250;
+const META_LOCK_RETRY_STEP_MS: u64 = 10;
+
 fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u8, patch: MetaPatch) MetaMutationError!void {
     const dir_z = try allocator.dupeZ(u8, session_dir);
     defer allocator.free(dir_z);
@@ -3578,12 +3586,32 @@ fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u
 
     try checkWritableFormat(session_dir, allocator);
 
-    var held = session_lock.SessionLock.acquire(session_dir) catch |err| return mapSessionLockError(err);
-    defer held.release();
-
     var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{session_dir}) catch return error.PathTooLong;
-    var lock = file_lock.acquire(lock_path, .{}) catch |err| return mapFileLockError(err);
+    const deadline = util_time.nowMs() + META_LOCK_RETRY_BUDGET_MS;
+    var held: session_lock.SessionLock = .{};
+    var lock: file_lock.Lock = undefined;
+    while (true) {
+        held = session_lock.SessionLock.acquire(session_dir) catch |err| {
+            const mapped = mapSessionLockError(err);
+            if ((mapped == error.SessionOpen or mapped == error.LockBusy) and util_time.nowMs() < deadline) {
+                util_time.sleepMs(META_LOCK_RETRY_STEP_MS);
+                continue;
+            }
+            return mapped;
+        };
+        lock = file_lock.acquire(lock_path, .{}) catch |err| {
+            held.release();
+            const mapped = mapFileLockError(err);
+            if ((mapped == error.SessionOpen or mapped == error.LockBusy) and util_time.nowMs() < deadline) {
+                util_time.sleepMs(META_LOCK_RETRY_STEP_MS);
+                continue;
+            }
+            return mapped;
+        };
+        break;
+    }
+    defer held.release();
     defer lock.release();
 
     _ = try applyMetaPatchUnderLocks(allocator, session_dir, patch, null, null);
@@ -4024,7 +4052,16 @@ pub fn deleteSessionIfUnchanged(
         try marker.write();
         if (retained == null) retained = try allocator.dupe(u8, dir);
     };
+    if (legacy_distinct and removed) removeLegacyAgentcoreBlobs(allocator, legacy_root.?.path, id);
     return .{ .legacy_retained = retained };
+}
+
+fn removeLegacyAgentcoreBlobs(allocator: std.mem.Allocator, legacy_root: []const u8, id: SessionId) void {
+    const blob_dir_z = std.fmt.allocPrintSentinel(allocator, "{s}/agentcore/sessions/{s}", .{ legacy_root, id.asSlice() }, 0) catch return;
+    defer allocator.free(blob_dir_z);
+    const st = pfs.statNoFollow(blob_dir_z.ptr) catch return;
+    if (st.kind != .directory) return;
+    util_fs.removeTreeNoFollow(allocator, blob_dir_z, .{ .max_depth = 16 }) catch {};
 }
 
 fn anyIsNoDirectory(dirs: []const []const []u8) bool {
@@ -8002,4 +8039,18 @@ test "a delete that names the version it means removes only that version, wherev
     try std.testing.expect(outcome.legacy_retained == null);
     try std.testing.expect(!hasTranscriptFile(rig.writer.dir));
     try std.testing.expect(isSessionDeleted(shared, id.asSlice()));
+}
+
+test "skillInvocationTitle accepts arbitrary JSON key order and rejects duplicates or missing name (#1795)" {
+    var buf: TitleBuffer = undefined;
+    const reordered = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"extra\":1,\"values\":[\"pr\",\"1795\",\"needs quote\"]},\"invocation_name\":\"review\"}";
+    try std.testing.expectEqualStrings("/review pr 1795 \"needs quote\"", skillInvocationTitle(reordered, &buf).?);
+    const ordered = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"review\",\"arguments\":{\"values\":[\"pr\"]}}";
+    try std.testing.expectEqualStrings("/review pr", skillInvocationTitle(ordered, &buf).?);
+    const dup_args = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]},\"arguments\":{\"values\":[\"b\"]},\"invocation_name\":\"review\"}";
+    try std.testing.expect(skillInvocationTitle(dup_args, &buf) == null);
+    const dup_name = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"a\",\"invocation_name\":\"b\"}";
+    try std.testing.expect(skillInvocationTitle(dup_name, &buf) == null);
+    const missing_name = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]}}";
+    try std.testing.expect(skillInvocationTitle(missing_name, &buf) == null);
 }

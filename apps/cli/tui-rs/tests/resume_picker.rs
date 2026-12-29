@@ -1650,3 +1650,72 @@ fn a_foreign_source_name_is_cleaned_before_it_reaches_the_terminal() {
         "{report:?}"
     );
 }
+
+#[test]
+fn startup_picker_ctrl_c_quits_instead_of_starting_a_new_session() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::load_failure::Start;
+    use metacodes_tui::app::sessions;
+
+    let mut d = driver("");
+    d.state.start = Start::Choosing(None);
+    d.state.resume_picker = Some(sessions::Picker::new(Vec::new(), sessions::now_ns()));
+    let fx = sessions::key(
+        &mut d.state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
+    assert!(d.state.resume_picker.is_none());
+    assert!(fx.iter().any(|e| matches!(e, Effect::Quit)), "{fx:?}");
+
+    let mut d_esc = driver("");
+    d_esc.state.start = Start::Choosing(None);
+    d_esc.state.resume_picker = Some(sessions::Picker::new(Vec::new(), sessions::now_ns()));
+    let fx_esc = sessions::key(
+        &mut d_esc.state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+    assert!(
+        !fx_esc.iter().any(|e| matches!(e, Effect::Quit)),
+        "{fx_esc:?}"
+    );
+    assert_eq!(d_esc.state.start, Start::Settled);
+
+    let mut d_open = driver("");
+    d_open.state.start = Start::Settled;
+    d_open.state.resume_picker = Some(sessions::Picker::new(Vec::new(), sessions::now_ns()));
+    let fx_open = sessions::key(
+        &mut d_open.state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        !fx_open.iter().any(|e| matches!(e, Effect::Quit)),
+        "{fx_open:?}"
+    );
+    assert!(d_open.state.resume_picker.is_none());
+}
+
+#[test]
+fn checkpoint_resource_limit_shows_readable_guidance() {
+    use metacodes_tui::kernel::KernelMsg;
+    use metacodes_tui::kernel::RunEnd;
+    use metacodes_tui::kernel::RunOutcome;
+    use metacodes_tui::kernel::StopReason;
+
+    let mut d = driver("");
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd {
+        outcome: RunOutcome::Completed,
+        error: None,
+        stop: Some(StopReason::CheckpointResourceLimit),
+        turns: 1,
+        tool_calls: 0,
+    })));
+    let shown = screen(&d);
+    assert!(
+        shown.contains("checkpoint size limit"),
+        "expected readable message, got: {shown}"
+    );
+    assert!(
+        !shown.contains("CheckpointResourceLimit"),
+        "should not leak raw stop name: {shown}"
+    );
+}

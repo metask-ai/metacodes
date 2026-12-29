@@ -1012,7 +1012,7 @@ fn a_message_comes_back_when_the_latest_content_cannot_be_loaded() {
     shows(&d, "Could not load the latest content");
     shows(
         &d,
-        "The session was released. Press r to try again. (CHECKPOINT_IO: disk full)",
+        "Could not load the session. Press r to try again. (CHECKPOINT_IO: disk full)",
     );
     shows(&d, "Draft kept: \"typed first\"");
     assert_eq!(count(&d, &Logged::Release(OTHER.into())), 1);
@@ -1294,7 +1294,7 @@ fn a_session_the_engine_cannot_find_is_not_called_deleted() {
     hides(&d, "no saved session");
     assert_eq!(
         share_text::load_failed(NOT_FOUND),
-        "The session was released. Press r to try again. (session not found, or it cannot be read; check permissions)"
+        "Could not load the session. Press r to try again. (session not found, or it cannot be read; check permissions)"
     );
     unharmed(&d);
 }
@@ -1446,7 +1446,7 @@ fn a_session_that_may_not_be_read_any_more_says_which_directory_and_comes_back()
     );
     assert_eq!(
         share_text::load_failed(&refused),
-        "The session was released. Press r to try again. (no permission to read /work/sessions/0001: CoreError: this process may not read them)"
+        "Could not load the session. Press r to try again. (no permission to read /work/sessions/0001: CoreError: this process may not read them)"
     );
     unharmed(&d);
 }
@@ -4119,4 +4119,24 @@ fn choosing_the_session_that_is_already_open_keeps_its_wakeup() {
     assert_eq!(d.kernel.resume_id.as_deref(), Some(OWN));
     assert!(d.state.wakeup_stop_owed);
     unharmed(&d);
+}
+
+#[test]
+fn release_failed_hides_raw_engine_error_names_while_preserving_readable_words() {
+    assert_eq!(
+        share_text::release_failed("CoreError: ReleaseFailed"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("InvalidState: SessionOpen"),
+        "Not released: could not hand over this session; try again in a moment."
+    );
+    assert_eq!(
+        share_text::release_failed("disk is full"),
+        "Not released: disk is full."
+    );
+    assert_eq!(
+        share_text::release_failed("CoreError: OpenFailed"),
+        "Not released: its saved files could not be opened; check that you may read and write them."
+    );
 }

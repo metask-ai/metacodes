@@ -189,6 +189,43 @@ pub const OwnerEvidence = enum {
     no_lease,
 };
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+const ROTATE_HEADROOM_BYTES: usize = 1024 * 1024;
+var test_max_artifact_bytes: ?usize = null;
+
+fn maxArtifactBytes() usize {
+    if (@import("builtin").is_test) if (test_max_artifact_bytes) |limit| return limit;
+    return MAX_ARTIFACT_BYTES;
+}
+
+fn rotateThresholdBytes() usize {
+    const limit = maxArtifactBytes();
+    const headroom = if (limit > ROTATE_HEADROOM_BYTES) ROTATE_HEADROOM_BYTES else limit / 4;
+    return limit - headroom;
+}
+
+fn rotateOversizedJournal(
+    session_dir: []const u8,
+    path_z: [*:0]const u8,
+    run_id: session_id_mod.SessionId,
+    fd: *pfs.Fd,
+) !void {
+    var rotated_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const rotated = try std.fmt.bufPrintZ(&rotated_buf, "{s}/tool-observations.{s}.rotated.jsonl", .{ session_dir, run_id.asSlice() });
+    if (fd.* >= 0) {
+        _ = pfs.close(fd.*);
+        fd.* = -1;
+    }
+    if (pfs.renameReplace(path_z, rotated.ptr) != 0) return error.RenameFailed;
+    try fsyncDirectory(session_dir);
+    const fresh = pfs.open(
+        path_z,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .NOFOLLOW = true },
+        @as(std.c.mode_t, 0o600),
+    );
+    if (fresh < 0) return error.OpenFailed;
+    fd.* = fresh;
+    try pfs.makeCloseOnExec(fresh);
+}
 /// Maximum simultaneously open effects in one durable root Run. This is a
 /// logical guard only: the reducer allocates in proportion to actual overlap.
 /// 8192 covers MAX_AGENT_DEPTH=3 nested 8-way fanout plus each leaf agent's
@@ -508,30 +545,40 @@ pub const Journal = struct {
             "{s}/{s}\x00",
             .{ session_dir, FILE_NAME },
         );
-        const fd = pfs.open(
+        var fd = pfs.open(
             @ptrCast(path.ptr),
             .{ .ACCMODE = .RDWR, .CREAT = true, .APPEND = true, .NOFOLLOW = true },
             @as(std.c.mode_t, 0o600),
         );
         if (fd < 0) return classifyOpenErrno(error.OpenFailed);
-        errdefer _ = pfs.close(fd);
+        errdefer if (fd >= 0) {
+            _ = pfs.close(fd);
+        };
         try pfs.makeCloseOnExec(fd);
 
         // The lease is ours, so no writer is mid-record: a last record without
         // its newline belongs to a dead owner. It is cut only once this init
         // takes the Run, so a refusal leaves the journal as found.
         var torn: ?TornTail = null;
-        const summary = validateFd(fd, session_id, null, null) catch |err| blk: {
+        var rotated_on_open = false;
+        var summary = validateFd(fd, session_id, null, null) catch |err| blk: {
+            if (err == error.ArtifactTooLarge and options.abandoned_run == .record_abandoned) {
+                if (lease.prior == .record and lease.prior.record == .publication_pending) return error.RunPublicationPending;
+                try rotateOversizedJournal(session_dir, @ptrCast(path.ptr), run_id, &fd);
+                rotated_on_open = true;
+                break :blk ValidationSummary{
+                    .records = 0,
+                    .bytes = 0,
+                    .complete = true,
+                    .artifact_sha256 = [_]u8{'0'} ** 64,
+                };
+            }
             if (err != error.PartialRecord or options.abandoned_run != .record_abandoned) return err;
             torn = try planTornTailCut(fd, session_id);
             break :blk torn.?.summary;
         };
-        var abandon: ?OwnerEvidence = null;
-        if (summary.open_run) |open_run| {
-            if (options.report) |report| report.unfinished = open_run;
-            if (options.abandoned_run == .fail_closed) return error.UnfinishedRun;
-            abandon = lease.prior.evidence();
-        } else switch (lease.prior) {
+        var discarded_tail: ?DiscardedTail = null;
+        if (summary.open_run == null) switch (lease.prior) {
             .record => |state| if (state == .publication_pending) return error.RunPublicationPending,
             // An older metacodes kept its marker past a Run's terminal record
             // only when publication failed (or it died in the instant between),
@@ -544,6 +591,27 @@ pub const Journal = struct {
                 if (modified < started) return error.RunPublicationPending;
             },
             .created, .unreadable => {},
+        };
+        if (!rotated_on_open and options.abandoned_run == .record_abandoned and summary.open_run == null and summary.bytes >= rotateThresholdBytes()) {
+            if (torn) |cut| {
+                try applyTornTailCut(fd, cut.kept);
+                if (options.report) |report| report.discarded_tail = cut.tail;
+                discarded_tail = cut.tail;
+                torn = null;
+            }
+            try rotateOversizedJournal(session_dir, @ptrCast(path.ptr), run_id, &fd);
+            summary = ValidationSummary{
+                .records = 0,
+                .bytes = 0,
+                .complete = true,
+                .artifact_sha256 = [_]u8{'0'} ** 64,
+            };
+        }
+        var abandon: ?OwnerEvidence = null;
+        if (summary.open_run) |open_run| {
+            if (options.report) |report| report.unfinished = open_run;
+            if (options.abandoned_run == .fail_closed) return error.UnfinishedRun;
+            abandon = lease.prior.evidence();
         }
 
         // Taking the Run: from here a crash leaves a lease naming this process,
@@ -596,7 +664,7 @@ pub const Journal = struct {
         try journal.appendEvent(.{ .run_started = .{
             .started_wall_ns = started_wall_ns,
             .prompt = prompt_record,
-            .discarded_tail = if (torn) |cut| cut.tail else null,
+            .discarded_tail = discarded_tail orelse if (torn) |cut| cut.tail else null,
         } });
         try fsyncDirectory(session_dir);
         return journal;
@@ -832,7 +900,7 @@ pub const Journal = struct {
         };
         defer std.heap.c_allocator.free(record);
         record[record.len - 1] = '\n';
-        if (record.len > MAX_ARTIFACT_BYTES -| self.file_bytes)
+        if (record.len > maxArtifactBytes() -| self.file_bytes)
             return error.ArtifactTooLarge;
         // 单缓冲提交:record+换行曾是两次 writeAll,SIGKILL 落在两次 syscall 之间
         // 必然留下无终止符的尾行。合并后 kill 窗口关死;short write(ENOSPC 等)
@@ -1277,7 +1345,8 @@ pub fn loadRunDispatches(
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
     const info = pfs.fileInfo(fd) catch return error.StatFailed;
-    if (!info.is_regular or info.link_count != 1 or info.size > MAX_ARTIFACT_BYTES) return error.NotRegularFile;
+    if (!info.is_regular or info.link_count != 1) return error.NotRegularFile;
+    if (info.size > maxArtifactBytes()) return error.ArtifactTooLarge;
     const bytes = try a.alloc(u8, @intCast(info.size));
     var offset: usize = 0;
     while (offset < bytes.len) {
@@ -1582,7 +1651,7 @@ fn validateFd(
 fn readArtifact(fd: pfs.Fd) ![]u8 {
     const info = pfs.fileInfo(fd) catch return error.StatFailed;
     if (!info.is_regular or info.link_count != 1) return error.NotRegularFile;
-    if (info.size > MAX_ARTIFACT_BYTES) return error.ArtifactTooLarge;
+    if (info.size > maxArtifactBytes()) return error.ArtifactTooLarge;
     const size: usize = @intCast(info.size);
     if (pfs.lseek(fd, 0, .set) < 0) return error.SeekFailed;
     const bytes = try std.heap.c_allocator.alloc(u8, size);
@@ -4526,4 +4595,78 @@ test "journal init distinguishes a deleted session directory and full disk from 
     try std.testing.expect(std.mem.indexOf(u8, no_space, "disk space") != null);
     const no_parent = describeRefusal(&buf, error.NoParentDir, &report).?;
     try std.testing.expect(std.mem.indexOf(u8, no_parent, "directory no longer exists") != null);
+}
+
+test "journal rotates aside when full or oversized under record_abandoned and stays fail-closed under fail_closed (#1795)" {
+    const a = std.testing.allocator;
+    const previous_limit = test_max_artifact_bytes;
+    test_max_artifact_bytes = 2048;
+    defer test_max_artifact_bytes = previous_limit;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root = root_buf[0..root_len];
+    const sid = session_id_mod.gen();
+
+    var journal_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const journal_path = try std.fmt.bufPrintZ(&journal_path_buf, "{s}/{s}", .{ root, FILE_NAME });
+    var pre_rotate_size: u64 = 0;
+    var runs: usize = 0;
+    while (runs < 10 and pre_rotate_size < rotateThresholdBytes()) : (runs += 1) {
+        var j = try Journal.initWithOptions(root, sid, .{ .abandoned_run = .record_abandoned });
+        try j.finishRun("end_turn");
+        j.deinit();
+        const size_fd = pfs.open(journal_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+        try std.testing.expect(size_fd >= 0);
+        pre_rotate_size = (try pfs.fileInfo(size_fd)).size;
+        _ = pfs.close(size_fd);
+    }
+    try std.testing.expect(pre_rotate_size >= rotateThresholdBytes());
+
+    var j2 = try Journal.initWithOptions(root, sid, .{ .abandoned_run = .record_abandoned });
+    const run2_id = try a.dupe(u8, j2.runId());
+    defer a.free(run2_id);
+    try j2.finishRun("end_turn");
+    j2.deinit();
+
+    var rotated_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const rotated_path = try std.fmt.bufPrintZ(&rotated_path_buf, "{s}/tool-observations.{s}.rotated.jsonl", .{ root, run2_id });
+    try std.testing.expect(pfs.exists(rotated_path.ptr));
+    const fresh_fd = pfs.open(journal_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
+    try std.testing.expect(fresh_fd >= 0);
+    const summary = validateFd(fresh_fd, sid, null, null) catch |err| {
+        _ = pfs.close(fresh_fd);
+        return err;
+    };
+    _ = pfs.close(fresh_fd);
+    try std.testing.expect(summary.complete);
+    try std.testing.expectEqual(@as(u64, 2), summary.records);
+
+    const bad_fd = pfs.open(journal_path.ptr, .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+    try std.testing.expect(bad_fd >= 0);
+    const big = [_]u8{'x'} ** 3000;
+    try writeAll(bad_fd, &big);
+    _ = pfs.close(bad_fd);
+    try std.testing.expectError(error.ArtifactTooLarge, Journal.initWithOptions(root, sid, .{ .abandoned_run = .fail_closed }));
+    var j3 = try Journal.initWithOptions(root, sid, .{ .abandoned_run = .record_abandoned });
+    const run3_id = try a.dupe(u8, j3.runId());
+    defer a.free(run3_id);
+    try j3.finishRun("end_turn");
+    j3.deinit();
+    var rotated3_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const rotated3_path = try std.fmt.bufPrintZ(&rotated3_path_buf, "{s}/tool-observations.{s}.rotated.jsonl", .{ root, run3_id });
+    try std.testing.expect(pfs.exists(rotated3_path.ptr));
+
+    const over_fd = pfs.open(journal_path.ptr, .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+    try std.testing.expect(over_fd >= 0);
+    try writeAll(over_fd, &big);
+    _ = pfs.close(over_fd);
+    try std.testing.expectError(error.ArtifactTooLarge, loadRunDispatches(a, root, .{
+        .session_id = sid,
+        .run_id = session_id_mod.SessionId.fromSlice(run3_id).?,
+        .first_sequence = 0,
+        .last_sequence = 1,
+    }));
 }

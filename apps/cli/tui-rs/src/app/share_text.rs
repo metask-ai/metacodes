@@ -230,7 +230,7 @@ pub fn handing_over(app: &App) -> String {
 
 pub fn load_failed(why: &str) -> String {
     let why = super::load_failure::in_words(why);
-    format!("The session was released. Press r to try again. ({why})")
+    format!("Could not load the session. Press r to try again. ({why})")
 }
 
 pub fn denied(told: &str) -> String {
@@ -416,6 +416,31 @@ pub fn unsaved_detail(category: &str) -> String {
         "Other apps will not see it. ({})",
         super::sessions::shown(category)
     )
+}
+
+pub fn release_failed(why: &str) -> String {
+    if let Some(problem) = super::load_failure::Problem::of(why) {
+        return format!("Not released: {}.", problem.says().trim_end_matches('.'));
+    }
+    let cleaned = super::sessions::shown(why);
+    let stripped = cleaned
+        .strip_prefix("CoreError: ")
+        .or_else(|| cleaned.strip_prefix("InvalidState: "))
+        .or_else(|| cleaned.strip_prefix("InvalidArgument: "))
+        .unwrap_or(&cleaned)
+        .trim()
+        .trim_end_matches('.');
+    let looks_internal = stripped.is_empty()
+        || (!stripped.contains(' ')
+            && stripped.bytes().any(|b| b.is_ascii_uppercase())
+            && stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    if looks_internal {
+        "Not released: could not hand over this session; try again in a moment.".to_string()
+    } else {
+        format!("Not released: {stripped}.")
+    }
 }
 
 pub fn release_refused(refusal: Option<Refusal>) -> String {
