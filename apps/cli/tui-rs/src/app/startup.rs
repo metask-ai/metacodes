@@ -73,14 +73,11 @@ pub fn ignored_config_notices(state_root: &Path) -> Vec<String> {
             path.display()
         ));
     }
-    if let Some(theme) = keys.get("theme") {
-        let why = match theme.as_str() {
-            Some("mono" | "monochrome") => {
-                "to turn the colors off, start with --no-theme or set NO_COLOR=1"
-            }
-            _ => "the colors follow the terminal background",
-        };
-        notices.push(format!("{}: theme is ignored; {why}", path.display()));
+    if let Some("mono" | "monochrome") = keys.get("theme").and_then(serde_json::Value::as_str) {
+        notices.push(format!(
+            "{}: theme is ignored; to turn the colors off, start with --no-theme or set NO_COLOR=1",
+            path.display()
+        ));
     }
     notices
 }

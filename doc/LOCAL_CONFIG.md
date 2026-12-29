@@ -819,7 +819,8 @@ that still apply in every mode, are in [doc/API.md](API.md#permission-modes-at-s
 The Rust TUI picks dark or light colors from the terminal background.
 `--no-theme` draws without colors and with ASCII rules, and `NO_COLOR=1` draws
 without colors. A `theme` key at the top level of `config.json` is ignored
-with one startup notice that names the file.
+without a notice, except `mono` and `monochrome`, which print one startup
+notice naming the file, `--no-theme`, and `NO_COLOR=1`.
 
 ## `permission_rules` in `config.json`
 
