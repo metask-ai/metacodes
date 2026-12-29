@@ -310,3 +310,70 @@ test "L2 #1746: non-refusal abnormal stops keep the user prompt in subsequent re
     try std.testing.expect(bodyHas(server, 1, "PAUSED-QUESTION"));
     try std.testing.expect(bodyHas(server, 1, "FOLLOWUP-QUESTION"));
 }
+
+test "RefusedTurns tracks refused user turns, merges overlaps, respects retries and truncations, and excludes tokens" {
+    const a = std.testing.allocator;
+    const msg = core.message;
+    const MessagePosition = core.conversation.MessagePosition;
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+
+    try std.testing.expect(!try conv.markLastTurnRefused());
+    try conv.appendHostText("host only");
+    try std.testing.expect(!try conv.markLastTurnRefused());
+
+    try conv.appendText(.user, "prior question");
+    try conv.appendText(.assistant, "prior answer");
+    const tokens_before_refusal = conv.totalTokens();
+
+    try conv.appendText(.user, "refused question with many words");
+    const blocks = try a.alloc(msg.Block, 1);
+    blocks[0] = .{ .tool_use = .{
+        .id = try a.dupe(u8, "t1"),
+        .name = try a.dupe(u8, "Read"),
+        .input = try a.dupe(u8, "{}"),
+    } };
+    try conv.append(.{ .role = .assistant, .blocks = blocks });
+    const res_blocks = try a.alloc(msg.Block, 1);
+    res_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "t1"),
+        .content = try a.dupe(u8, "tool output"),
+    } };
+    try conv.append(.{ .role = .user, .blocks = res_blocks });
+
+    conv.setUsageAnchor(100);
+    try std.testing.expect(try conv.markLastTurnRefused());
+    try std.testing.expect(conv.usageAnchor() == null);
+    try std.testing.expect(!conv.isRefused(0));
+    try std.testing.expect(!conv.isRefused(1));
+    try std.testing.expect(!conv.isRefused(2));
+    try std.testing.expect(conv.isRefused(3));
+    try std.testing.expect(conv.isRefused(4));
+    try std.testing.expect(conv.isRefused(5));
+    try std.testing.expectEqual(tokens_before_refusal, conv.totalTokens());
+
+    var cloned = try conv.cloneInto(a);
+    defer cloned.deinit();
+    try std.testing.expect(cloned.isRefused(3));
+    try std.testing.expect(cloned.isRefused(5));
+
+    try conv.appendHostText("host after refusal");
+    try std.testing.expect(try conv.markLastTurnRefused());
+    try std.testing.expect(conv.isRefused(6));
+    try std.testing.expectEqual(@as(usize, 1), conv.refused_turns.ranges.items.len);
+
+    try conv.appendText(.user, "unrelated question");
+    try conv.appendText(.assistant, "unrelated answer");
+    conv.rollbackForRetry(7);
+    try std.testing.expect(conv.isRefused(3));
+    try std.testing.expect(conv.isRefused(6));
+    try std.testing.expect(!conv.isRefused(7));
+
+    try cloned.rollbackToLastUser();
+    try std.testing.expect(!cloned.isRefused(3));
+    try std.testing.expect(!cloned.isRefused(4));
+    try std.testing.expect(!cloned.isRefused(5));
+
+    try conv.replaceUserMessage(try MessagePosition.fromOrdinal(4), &.{.{ .text = "edited" }});
+    try std.testing.expect(!conv.isRefused(3));
+}
