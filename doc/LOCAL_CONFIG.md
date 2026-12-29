@@ -377,7 +377,8 @@ Offline management commands:
   root has active project rules (what `update` and `install --upgrade` use to
   decide whether to download the new version's kernel).
 - `metacodes lean install [--from <path>]`: download and verify the pinned Lean
-  kernel, or install from a local unpacked directory or archive matching this
+  kernel (writing live progress lines to stderr during network downloads), or
+  install from a local unpacked directory or archive matching this
   build's pin. Development builds without an archive pin reject network
   downloads and unpinned archives and ask for `--from <dir>` (or the
   `METACODES_LEAN_KERNEL_PATH` / `METACODES_LEAN_KERNEL_SHA256` pair). When a

@@ -1084,12 +1084,32 @@ fn refreshLeanOrWarn(arena: std.mem.Allocator, executable: []const u8, version: 
 
 fn firstPrintableLine(arena: std.mem.Allocator, primary: []const u8, secondary: []const u8) []const u8 {
     const text = if (std.mem.trim(u8, primary, " \t\r\n").len > 0) primary else secondary;
-    const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    const line = trimmed[0 .. std.mem.indexOfAny(u8, trimmed, "\r\n") orelse trimmed.len];
-    if (line.len == 0) return "no details";
-    const clean = arena.alloc(u8, @min(line.len, 300)) catch return "no details";
-    for (clean, line[0..clean.len]) |*out, byte| out.* = if (byte < 0x20 or byte >= 0x7f) '?' else byte;
+    var chosen: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        if (chosen.len == 0) chosen = line;
+        if (std.mem.startsWith(u8, line, "error: ")) {
+            chosen = line;
+            break;
+        }
+    }
+    if (chosen.len == 0) return "no details";
+    const clean = arena.alloc(u8, @min(chosen.len, 300)) catch return "no details";
+    for (clean, chosen[0..clean.len]) |*out, byte| out.* = if (byte < 0x20 or byte >= 0x7f) '?' else byte;
     return clean;
+}
+
+test "firstPrintableLine prefers an error line over preceding progress output" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "error: lean install failed (Timeout): Lean download timed out",
+        firstPrintableLine(a, "Preparing the Lean component (0.0 / 5.4 MB)...\nerror: lean install failed (Timeout): Lean download timed out\n", ""),
+    );
+    try testing.expectEqualStrings("plain failure", firstPrintableLine(a, "", "\n  plain failure  \nsecond\n"));
 }
 
 fn removeLegacyTuiWithOps(
