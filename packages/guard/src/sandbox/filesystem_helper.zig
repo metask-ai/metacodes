@@ -132,6 +132,13 @@ fn sendResponse(socket: c_int, fd: ?c_int, errno: c_int) !void {
     if (n < bytes.len) try transfer(socket, bytes[@intCast(n)..], true);
 }
 
+fn isAllowlistedErrno(errno: c_int) bool {
+    const tag = pfs.errnoTag(errno) orelse return false;
+    return tag == .NOENT or tag == .NOSPC or tag == dquot or tag == .ISDIR or tag == .NAMETOOLONG;
+}
+
+const dquot: std.c.E = if (@hasField(std.c.E, "DQUOT")) .DQUOT else .NOSPC;
+
 pub fn receiveResponse(socket: c_int, operation: std.meta.Tag(Operation)) !?pfs.Fd {
     var bytes: [response_size]u8 = undefined;
     var control: [control_size]u8 align(@alignOf(Control)) = @splat(0);
@@ -168,10 +175,17 @@ pub fn receiveResponse(socket: c_int, operation: std.meta.Tag(Operation)) !?pfs.
     if (errno != 0) {
         if (received != null) return error.SandboxHelperProtocol;
         if (errno > std.math.maxInt(c_int)) return error.SandboxHelperProtocol;
-        // Preserve meaningful native open errors without relying on the
-        // parent's unrelated errno left by process/IPC operations.
-        if (pfs.errnoTag(@intCast(errno))) |tag| pfs.setErrno(tag);
-        return if (errno == @intFromEnum(std.c.E.NOENT)) error.FileNotFound else error.SandboxAccessDenied;
+        const errno_c: c_int = @intCast(errno);
+        if (errno_c == @intFromEnum(std.c.E.NOENT)) {
+            pfs.setErrno(.NOENT);
+            return error.FileNotFound;
+        }
+        if (isAllowlistedErrno(errno_c)) {
+            if (pfs.errnoTag(errno_c)) |tag| pfs.setErrno(tag);
+        } else {
+            pfs.setErrno(.ACCES);
+        }
+        return error.SandboxAccessDenied;
     }
     if ((received != null) != (operation == .open)) return error.SandboxHelperProtocol;
     if (received) |fd| try pfs.makeCloseOnExec(fd);
@@ -215,7 +229,10 @@ pub fn serve() !void {
     // Native file tools consume regular files; never transfer directory,
     // device, socket, or FIFO capabilities to the unsandboxed host.
     const info = pfs.fileInfo(fd) catch return sendResponse(0, null, @intFromEnum(std.c.E.ACCES));
-    if (!info.is_regular) return sendResponse(0, null, @intFromEnum(std.c.E.ACCES));
+    if (!info.is_regular) {
+        const deny_errno: c_int = if (info.is_dir) @intFromEnum(std.c.E.ISDIR) else @intFromEnum(std.c.E.ACCES);
+        return sendResponse(0, null, deny_errno);
+    }
     try sendResponse(0, fd, 0);
 }
 

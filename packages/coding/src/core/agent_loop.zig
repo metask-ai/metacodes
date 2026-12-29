@@ -1499,6 +1499,189 @@ const ArgsAdmission = union(enum) {
     rejected: []u8,
 };
 
+fn parseHex4Surrogate(slice: []const u8) ?u16 {
+    if (slice.len < 4) return null;
+    var val: u16 = 0;
+    for (slice[0..4]) |c| {
+        const digit: u16 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        val = (val << 4) | digit;
+    }
+    return val;
+}
+
+fn hasUnpairedSurrogateEscape(input: []const u8) bool {
+    var i: usize = 0;
+    while (i + 5 < input.len) : (i += 1) {
+        if (input[i] != '\\' or input[i + 1] != 'u') continue;
+        var backslashes: usize = 0;
+        var j = i;
+        while (j > 0 and input[j - 1] == '\\') : (j -= 1) backslashes += 1;
+        if (backslashes % 2 == 1) continue;
+        const unit = parseHex4Surrogate(input[i + 2 .. i + 6]) orelse continue;
+        if (unit >= 0xDC00 and unit <= 0xDFFF) return true;
+        if (unit >= 0xD800 and unit <= 0xDBFF) {
+            if (i + 11 >= input.len or input[i + 6] != '\\' or input[i + 7] != 'u') return true;
+            const low = parseHex4Surrogate(input[i + 8 .. i + 12]) orelse return true;
+            if (low < 0xDC00 or low > 0xDFFF) return true;
+            i += 11;
+        }
+    }
+    return false;
+}
+
+fn pathTooLongJson(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}![]u8 {
+    var trunc_buf: [write_target.max_error_path_bytes + 3]u8 = undefined;
+    const shown = write_target.truncatePathForError(path, &trunc_buf);
+    return tool_error.errorToJson(
+        "PathTooLong",
+        "path is too long ({d} bytes, max {d}) for '{s}': shorten directory/file names or use a shallower directory.",
+        .{ path.len, std.fs.max_path_bytes - 1, shown },
+        allocator,
+    );
+}
+
+fn checkOneCandidatePath(allocator: std.mem.Allocator, ctx: *const tools_mod.ToolContext, raw_path: []const u8) error{OutOfMemory}!?[]u8 {
+    if (raw_path.len == 0) return null;
+    if (raw_path.len >= std.fs.max_path_bytes) return try pathTooLongJson(allocator, raw_path);
+    const path_mod = @import("metacodes-base").util.path;
+    const normalized = path_mod.normalizeChecked(allocator, raw_path, .{
+        .home = ctx.home_dir,
+        .base_dir = ctx.cwd_abs,
+        .resolve_relative = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathTooLong => return try pathTooLongJson(allocator, raw_path),
+        else => return null,
+    };
+    defer allocator.free(normalized);
+    const abs = write_target.absolutePath(ctx, allocator, normalized) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer allocator.free(abs);
+    if (abs.len >= std.fs.max_path_bytes) return try pathTooLongJson(allocator, abs);
+    return null;
+}
+
+fn nextRawEscapedLine(raw: []const u8, start: usize) struct { line: []const u8, next: usize } {
+    var i = start;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\n') return .{ .line = raw[start..i], .next = i + 1 };
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            if (raw[i + 1] == 'n') return .{ .line = raw[start..i], .next = i + 2 };
+            i += 1;
+        }
+    }
+    return .{ .line = raw[start..raw.len], .next = raw.len };
+}
+
+fn trimRawPatchLine(line: []const u8) []const u8 {
+    var s = line;
+    while (s.len > 0) {
+        if (s[0] == ' ' or s[0] == '\t' or s[0] == '\r') {
+            s = s[1..];
+        } else if (s.len >= 2 and s[0] == '\\' and (s[1] == 't' or s[1] == 'r')) {
+            s = s[2..];
+        } else break;
+    }
+    while (s.len > 0) {
+        const last = s[s.len - 1];
+        if (last == ' ' or last == '\t' or last == '\r') {
+            s = s[0 .. s.len - 1];
+        } else if (s.len >= 2 and (last == 't' or last == 'r')) {
+            var backslashes: usize = 0;
+            var j = s.len - 1;
+            while (j > 0 and s[j - 1] == '\\') : (j -= 1) backslashes += 1;
+            if (backslashes % 2 == 1) {
+                s = s[0 .. s.len - 2];
+            } else break;
+        } else break;
+    }
+    return s;
+}
+
+fn checkApplyPatchRawPaths(
+    allocator: std.mem.Allocator,
+    ctx: *const tools_mod.ToolContext,
+    patch_raw: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (std.mem.indexOf(u8, patch_raw, "\\u") != null) {
+        const patch_text = util_json.unescapeString(patch_raw, allocator) catch return error.OutOfMemory;
+        defer allocator.free(patch_text);
+        var lines = std.mem.splitScalar(u8, patch_text, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            const prefix: []const u8 = if (std.mem.startsWith(u8, trimmed, "*** Add File: "))
+                "*** Add File: "
+            else if (std.mem.startsWith(u8, trimmed, "*** Update File: "))
+                "*** Update File: "
+            else if (std.mem.startsWith(u8, trimmed, "*** Delete File: "))
+                "*** Delete File: "
+            else if (std.mem.startsWith(u8, trimmed, "*** Move to: "))
+                "*** Move to: "
+            else
+                continue;
+            const target = std.mem.trim(u8, trimmed[prefix.len..], " \t\r");
+            if (try checkOneCandidatePath(allocator, ctx, target)) |rejected| return rejected;
+        }
+        return null;
+    }
+    var pos: usize = 0;
+    while (pos < patch_raw.len) {
+        const part = nextRawEscapedLine(patch_raw, pos);
+        pos = part.next;
+        const trimmed = trimRawPatchLine(part.line);
+        const prefix: []const u8 = if (std.mem.startsWith(u8, trimmed, "*** Add File: "))
+            "*** Add File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Update File: "))
+            "*** Update File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Delete File: "))
+            "*** Delete File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Move to: "))
+            "*** Move to: "
+        else
+            continue;
+        const raw_target = trimRawPatchLine(trimmed[prefix.len..]);
+        const target = util_json.unescapeString(raw_target, allocator) catch return error.OutOfMemory;
+        defer allocator.free(target);
+        if (try checkOneCandidatePath(allocator, ctx, target)) |rejected| return rejected;
+    }
+    return null;
+}
+
+fn rejectOverlongToolPath(
+    allocator: std.mem.Allocator,
+    ctx: *const tools_mod.ToolContext,
+    canonical_name: []const u8,
+    input: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    const base_len = @max(ctx.cwd_abs.len, ctx.home_dir.len);
+    const prefix_len = if (base_len > 0) base_len + 1 else 0;
+    if (prefix_len +| input.len < std.fs.max_path_bytes) return null;
+    if (std.mem.eql(u8, canonical_name, "ApplyPatch")) {
+        const patch_raw = tools_common.extractJsonArg(input, "patch") orelse
+            tools_common.extractJsonArg(input, "input") orelse return null;
+        return checkApplyPatchRawPaths(allocator, ctx, patch_raw);
+    }
+    const raw_opt: ?[]const u8 = if (std.mem.eql(u8, canonical_name, "Read") or
+        std.mem.eql(u8, canonical_name, "Write") or
+        std.mem.eql(u8, canonical_name, "Edit"))
+        tools_common.extractJsonArg(input, "file_path") orelse tools_common.extractJsonArg(input, "path")
+    else if (std.mem.eql(u8, canonical_name, "NotebookEdit"))
+        tools_common.extractJsonArg(input, "notebook_path")
+    else
+        return null;
+    const raw = raw_opt orelse return null;
+    const unescaped = util_json.unescapeString(raw, allocator) catch return error.OutOfMemory;
+    defer allocator.free(unescaped);
+    return checkOneCandidatePath(allocator, ctx, unescaped);
+}
+
 /// Admit one tool call's arguments (issue #494) through
 /// `tools/common.canonicalizeArgs`. The bytes the provider sent stay in the
 /// Conversation unchanged; only what the hook, the permission check and the
@@ -1516,12 +1699,20 @@ fn admitToolArgs(
             .{},
             allocator,
         ),
-        error.InvalidArgumentsJson => try tool_error.errorToJson(
-            "InvalidArgumentsJson",
-            "the arguments are not one well-formed JSON object; send the call again with a JSON object of the tool's parameters",
-            .{},
-            allocator,
-        ),
+        error.InvalidArgumentsJson => if (hasUnpairedSurrogateEscape(input))
+            try tool_error.errorToJson(
+                "InvalidArgumentsJson",
+                "arguments are not valid JSON (unpaired UTF-16 surrogate escape; lone \\uD800-\\uDFFF is invalid): resend valid JSON using raw UTF-8 characters or a valid surrogate pair.",
+                .{},
+                allocator,
+            )
+        else
+            try tool_error.errorToJson(
+                "InvalidArgumentsJson",
+                "arguments are not valid JSON: resend one well-formed JSON object of the tool's parameters.",
+                .{},
+                allocator,
+            ),
         error.ArgumentsTooDeep => try tool_error.errorToJson(
             "ArgumentsTooDeep",
             "the arguments nest arrays and objects more than {d} levels deep; send the call again with a flatter JSON object",
@@ -1831,6 +2022,17 @@ const ToolAdmission = struct {
         if (opts.host_services) |hs| if (hs.workingRoot()) |root| {
             bind_ctx.cwd_abs = root;
         };
+        if (try rejectOverlongToolPath(allocator, &bind_ctx, canonical_name, eff_input)) |rejected| {
+            return .{
+                .decision = .denied,
+                .name = tu.name,
+                .id = tu.id,
+                .input = eff_input,
+                .admitted_input = eff_input,
+                .content = rejected,
+                .is_error = true,
+            };
+        }
         var write_binding = try write_target.bindWriteTarget(&bind_ctx, canonical_name, eff_input, allocator);
         var binding_moved = false;
         const rule_spec = @import("metacodes-guard").permission.rule_spec;
@@ -13147,4 +13349,52 @@ test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB
     );
     try std.testing.expectEqual(@as(usize, 0), imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, four_mib, four_mib));
     try std.testing.expectEqual(@as(usize, 1024), imageAllowance(1024, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, two_mib));
+}
+
+test "admitToolArgs reports unpaired UTF-16 surrogate and generic invalid JSON distinctly" {
+    const a = std.testing.allocator;
+    switch (try admitToolArgs(a, "{\"file_path\":\"a\\ud83db\"}", &.{})) {
+        .admitted => |bytes| {
+            a.free(bytes);
+            return error.TestExpectedRejected;
+        },
+        .rejected => |content| {
+            defer a.free(content);
+            try std.testing.expect(std.mem.indexOf(u8, content, "unpaired UTF-16 surrogate escape") != null);
+        },
+    }
+    switch (try admitToolArgs(a, "{\"file_path\":", &.{})) {
+        .admitted => |bytes| {
+            a.free(bytes);
+            return error.TestExpectedRejected;
+        },
+        .rejected => |content| {
+            defer a.free(content);
+            try std.testing.expect(std.mem.indexOf(u8, content, "arguments are not valid JSON: resend one well-formed JSON object of the tool's parameters.") != null);
+        },
+    }
+}
+
+test "pre-permission path length check rejects overlong relative paths before permission evaluation" {
+    const a = std.testing.allocator;
+    const long_rel = "d" ** (std.fs.max_path_bytes + 32);
+    const input = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"x\"}}", .{long_rel});
+    defer a.free(input);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .cwd_abs = "/tmp/ws" };
+    const rejected = (try rejectOverlongToolPath(a, &ctx, "Write", input)).?;
+    defer a.free(rejected);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "\"code\":\"invalid_args\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "path is too long") != null);
+}
+
+test "pre-permission path length check rejects overlong path containing dot-dot traversal" {
+    const a = std.testing.allocator;
+    const long_traversal = "../" ++ ("e" ** (std.fs.max_path_bytes + 32));
+    const input = try std.fmt.allocPrint(a, "{{\"file_path\":\"{s}\",\"content\":\"x\"}}", .{long_traversal});
+    defer a.free(input);
+    const ctx = tools_mod.ToolContext{ .allocator = a, .cwd_abs = "/tmp/ws" };
+    const rejected = (try rejectOverlongToolPath(a, &ctx, "Write", input)).?;
+    defer a.free(rejected);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "\"code\":\"invalid_args\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rejected, "path is too long") != null);
 }

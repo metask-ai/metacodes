@@ -251,21 +251,201 @@ pub fn openRead(ctx: *const ToolContext, path: []const u8) anyerror!pfs.Fd {
     };
 }
 
+pub fn openReadForWrite(ctx: *const ToolContext, path: []const u8) anyerror!pfs.Fd {
+    if (enabled(ctx)) return requestWithPolicy(ctx, path, .{ .open = .{ .flags = .{ .ACCMODE = .RDONLY }, .mode = 0, .mkdir_parents = false } }, true);
+    const absolute = try absolutePath(ctx, ctx.allocator, path);
+    defer ctx.allocator.free(absolute);
+    if (absolute.len >= std.fs.max_path_bytes) return refusePathTooLong(ctx, absolute, absolute.len, std.fs.max_path_bytes - 1);
+    return switch (try pfs.openForReading(absolute)) {
+        .file => |fd| blk: {
+            if (pfs.fileInfo(fd)) |info| {
+                if (info.is_dir) {
+                    _ = pfs.close(fd);
+                    return refuseDirectory(ctx, path, false);
+                }
+            } else |_| {}
+            break :blk fd;
+        },
+        .special => |kind| refuseSpecial(ctx, path, kind),
+    };
+}
+
 pub fn expectRegularOrMissing(ctx: *const ToolContext, path: []const u8) anyerror!void {
     if (enabled(ctx)) return;
     const absolute = try absolutePath(ctx, ctx.allocator, path);
     defer ctx.allocator.free(absolute);
+    if (absolute.len >= std.fs.max_path_bytes) return refusePathTooLong(ctx, absolute, absolute.len, std.fs.max_path_bytes - 1);
     const absolute_z = try ctx.allocator.dupeZ(u8, absolute);
     defer ctx.allocator.free(absolute_z);
+    if (pfs.statMode(absolute_z.ptr, true)) |mode| {
+        if (pfs.isDirMode(mode)) return refuseDirectory(ctx, path, false);
+    }
     if (pfs.specialFileAt(absolute_z.ptr)) |kind| return refuseSpecial(ctx, path, kind);
 }
 
+pub fn checkPathLength(ctx: *const ToolContext, path: []const u8) error{ OutOfMemory, WriteError, PathTooLong }!void {
+    const absolute = absolutePath(ctx, ctx.allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.WriteError,
+    };
+    defer ctx.allocator.free(absolute);
+    if (absolute.len >= std.fs.max_path_bytes) return refusePathTooLong(ctx, absolute, absolute.len, std.fs.max_path_bytes - 1);
+}
+
+pub const max_error_path_bytes: usize = 256;
+
+pub fn truncatePathForError(path: []const u8, buf: *[max_error_path_bytes + 3]u8) []const u8 {
+    if (path.len <= max_error_path_bytes) return path;
+    @memcpy(buf[0..max_error_path_bytes], path[0..max_error_path_bytes]);
+    @memcpy(buf[max_error_path_bytes .. max_error_path_bytes + 3], "...");
+    return buf[0 .. max_error_path_bytes + 3];
+}
+
+fn replaceDetail(ctx: *const ToolContext, next: ?[]const u8) void {
+    const slot = ctx.error_detail orelse {
+        if (next) |bytes| ctx.allocator.free(bytes);
+        return;
+    };
+    if (slot.*) |previous| ctx.allocator.free(previous);
+    slot.* = next;
+}
+
+pub fn refuseDirectory(ctx: *const ToolContext, path: []const u8, is_read: bool) error{IsADirectory} {
+    var trunc_buf: [max_error_path_bytes + 3]u8 = undefined;
+    const shown = truncatePathForError(path, &trunc_buf);
+    if (ctx.error_detail != null) {
+        const msg = if (is_read)
+            std.fmt.allocPrint(ctx.allocator, "'{s}' is a directory, not a file: list it, then Read a file in it.", .{shown}) catch null
+        else
+            std.fmt.allocPrint(ctx.allocator, "'{s}' is a directory, not a file: pass the path of a file in it.", .{shown}) catch null;
+        replaceDetail(ctx, msg);
+    }
+    return error.IsADirectory;
+}
+
+pub fn refusePathTooLong(ctx: *const ToolContext, path: []const u8, len: usize, max: usize) error{PathTooLong} {
+    var trunc_buf: [max_error_path_bytes + 3]u8 = undefined;
+    const shown = truncatePathForError(path, &trunc_buf);
+    if (ctx.error_detail != null) {
+        const msg = std.fmt.allocPrint(
+            ctx.allocator,
+            "path is too long ({d} bytes, max {d}) for '{s}': shorten directory/file names or use a shallower directory.",
+            .{ len, max, shown },
+        ) catch null;
+        replaceDetail(ctx, msg);
+    }
+    return error.PathTooLong;
+}
+
+pub fn refuseNameTooLong(ctx: *const ToolContext, path: []const u8) error{NameTooLong} {
+    var trunc_buf: [max_error_path_bytes + 3]u8 = undefined;
+    const shown = truncatePathForError(path, &trunc_buf);
+    if (ctx.error_detail != null) {
+        const msg = std.fmt.allocPrint(
+            ctx.allocator,
+            "a file or directory name in '{s}' is too long (ENAMETOOLONG): use a shorter name.",
+            .{shown},
+        ) catch null;
+        replaceDetail(ctx, msg);
+    }
+    return error.NameTooLong;
+}
+
+pub fn formatWriteErrnoDetail(ctx: *const ToolContext, path: []const u8, errno_raw: c_int) bool {
+    const tag = pfs.errnoTag(errno_raw) orelse return false;
+    var trunc_buf: [max_error_path_bytes + 3]u8 = undefined;
+    const shown = truncatePathForError(path, &trunc_buf);
+    if (ctx.error_detail == null) return tag == .NOSPC or tag == dquot or tag == .NAMETOOLONG or tag == .ISDIR;
+    const msg = if (tag == .NOSPC)
+        std.fmt.allocPrint(ctx.allocator, "disk is full writing '{s}' (ENOSPC): free disk space or write to a different filesystem.", .{shown}) catch null
+    else if (tag == dquot)
+        std.fmt.allocPrint(ctx.allocator, "disk quota exceeded writing '{s}' (EDQUOT): free space or write to a different filesystem.", .{shown}) catch null
+    else if (tag == .NAMETOOLONG)
+        std.fmt.allocPrint(ctx.allocator, "a file or directory name in '{s}' is too long (ENAMETOOLONG): use a shorter name.", .{shown}) catch null
+    else if (tag == .ISDIR)
+        std.fmt.allocPrint(ctx.allocator, "'{s}' is a directory, not a file: pass the path of a file in it.", .{shown}) catch null
+    else
+        return false;
+    replaceDetail(ctx, msg);
+    return true;
+}
+
+fn isAllowlistedIoErrno(errno_raw: c_int) ?std.c.E {
+    const tag = pfs.errnoTag(errno_raw) orelse return null;
+    return if (tag == .NOSPC or tag == dquot or tag == .ISDIR or tag == .NAMETOOLONG) tag else null;
+}
+
+fn operationAllowedByPolicy(ctx: *const ToolContext, absolute: []const u8, is_write: bool) error{OutOfMemory}!bool {
+    const sb = ctx.sandbox orelse return false;
+    if (!sb.enabled) return true;
+    var denied = try ReadDenied.init(ctx.allocator, ctx);
+    defer denied.deinit();
+    if (denied.covers(absolute)) return false;
+    const abs_phys = try resolvePhysical(ctx.allocator, absolute, true);
+    defer if (abs_phys) |phys| ctx.allocator.free(phys);
+    if (abs_phys) |phys| {
+        if (denied.covers(phys)) return false;
+    }
+    if (!is_write) return true;
+    const target_phys = abs_phys orelse return false;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse "";
+    if (cwd.len > 0) {
+        const cwd_phys = try resolvePhysical(ctx.allocator, cwd, true);
+        defer if (cwd_phys) |rp| ctx.allocator.free(rp);
+        if (ReadDenied.within(cwd, target_phys)) return true;
+        if (cwd_phys) |rp| {
+            if (ReadDenied.within(rp, target_phys)) return true;
+        }
+    }
+    for (ctx.additional_dirs) |dir| {
+        if (dir.len == 0) continue;
+        const dir_phys = try resolvePhysical(ctx.allocator, dir, true);
+        defer if (dir_phys) |rp| ctx.allocator.free(rp);
+        if (ReadDenied.within(dir, target_phys)) return true;
+        if (dir_phys) |rp| {
+            if (ReadDenied.within(rp, target_phys)) return true;
+        }
+    }
+    return false;
+}
+
+fn handleSandboxAccessDenied(
+    ctx: *const ToolContext,
+    absolute: []const u8,
+    is_write: bool,
+    raw_errno: c_int,
+    refused_with: ?*c_int,
+) anyerror {
+    if (isAllowlistedIoErrno(raw_errno)) |tag| {
+        if (try operationAllowedByPolicy(ctx, absolute, is_write)) {
+            if (tag == .ISDIR) return refuseDirectory(ctx, absolute, !is_write);
+            if (tag == .NAMETOOLONG) return refuseNameTooLong(ctx, absolute);
+            if (formatWriteErrnoDetail(ctx, absolute, raw_errno)) return error.WriteError;
+        }
+        if (refused_with) |slot| slot.* = @intFromEnum(std.c.E.ACCES);
+        pfs.setErrno(.ACCES);
+    }
+    return error.SandboxAccessDenied;
+}
+
+pub fn checkOpenError(ctx: *const ToolContext, path: []const u8, err: anyerror, is_read: bool) anyerror {
+    if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
+    if (err == error.SandboxAccessDenied) return err;
+    if (pfs.lastErrnoIs(.NAMETOOLONG)) return refuseNameTooLong(ctx, path);
+    if (pfs.lastErrnoIs(.ISDIR)) return refuseDirectory(ctx, path, is_read);
+    return err;
+}
+
 pub fn refuseSpecial(ctx: *const ToolContext, path: []const u8, kind: pfs.SpecialFile) error{NotRegularFile} {
-    if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(
-        ctx.allocator,
-        "'{s}' is a {s}, not a regular file. File tools only read and write regular files; opening this one could wait forever or never reach an end.",
-        .{ path, kind.label() },
-    ) catch null;
+    if (ctx.error_detail != null) {
+        const msg = std.fmt.allocPrint(
+            ctx.allocator,
+            "'{s}' is a {s}, not a regular file. File tools only read and write regular files; opening this one could wait forever or never reach an end.",
+            .{ path, kind.label() },
+        ) catch null;
+        replaceDetail(ctx, msg);
+    }
     return error.NotRegularFile;
 }
 
@@ -307,10 +487,12 @@ pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, co
         var appended: usize = 0;
         writeAt(fd, old_len, content[old_len..], .extend, &appended) catch {
             const errno_raw = pfs.lastErrno();
+            const prefix = writeSpacePrefix(errno_raw);
+            const suffix = writeSpaceSuffix(errno_raw);
             if (pfs.setSize(fd, old_len)) |_| {
-                setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed; the file was left as it was.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+                setWriteDetail(ctx, "{s}'{s}' failed (errno {d}, {s}) before any of its existing bytes changed; the file was left as it was.{s}", .{ prefix, path, errno_raw, pfs.errnoName(errno_raw), suffix });
             } else |_| {
-                setWriteDetail(ctx, "writing '{s}' failed (errno {d}, {s}) before any of its existing bytes changed, but the file could not be cut back to its old length, so it may end with part of the new content.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+                setWriteDetail(ctx, "{s}'{s}' failed (errno {d}, {s}) before any of its existing bytes changed, but the file could not be cut back to its old length, so it may end with part of the new content.{s}", .{ prefix, path, errno_raw, pfs.errnoName(errno_raw), suffix });
             }
             return error.WriteError;
         };
@@ -322,7 +504,9 @@ pub fn replaceContents(ctx: *const ToolContext, path: []const u8, fd: pfs.Fd, co
         pfs.setSize(fd, content.len) catch return restoreOriginal(ctx, path, fd, original, kept, old_len, pfs.lastErrno());
         flush(fd) catch {
             const errno_raw = pfs.lastErrno();
-            setWriteDetail(ctx, "writing '{s}': the new content was stored, but cutting the file to its new length could not be confirmed (errno {d}, {s}), so it may still end with part of its old content.", .{ path, errno_raw, pfs.errnoName(errno_raw) });
+            const prefix = writeSpacePrefix(errno_raw);
+            const suffix = writeSpaceSuffix(errno_raw);
+            setWriteDetail(ctx, "{s}'{s}': the new content was stored, but cutting the file to its new length could not be confirmed (errno {d}, {s}), so it may still end with part of its old content.{s}", .{ prefix, path, errno_raw, pfs.errnoName(errno_raw), suffix });
             return error.WriteError;
         };
     }
@@ -385,6 +569,20 @@ fn writeAt(fd: pfs.Fd, offset: usize, bytes: []const u8, phase: WritePhase, writ
     }
 }
 
+fn writeSpacePrefix(errno_raw: c_int) []const u8 {
+    const tag = pfs.errnoTag(errno_raw) orelse return "writing ";
+    if (tag == .NOSPC) return "disk is full writing ";
+    if (tag == dquot) return "disk quota exceeded writing ";
+    return "writing ";
+}
+
+fn writeSpaceSuffix(errno_raw: c_int) []const u8 {
+    const tag = pfs.errnoTag(errno_raw) orelse return "";
+    if (tag == .NOSPC) return " Free disk space or write to a different filesystem.";
+    if (tag == dquot) return " Free space or write to a different filesystem.";
+    return "";
+}
+
 fn restoreOriginal(
     ctx: *const ToolContext,
     path: []const u8,
@@ -395,15 +593,17 @@ fn restoreOriginal(
     errno_raw: c_int,
 ) error{ OutOfMemory, WriteError } {
     const errno_name = pfs.errnoName(errno_raw);
+    const prefix = writeSpacePrefix(errno_raw);
+    const suffix = writeSpaceSuffix(errno_raw);
     const bytes = original orelse {
-        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be read back, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
+        setWriteDetail(ctx, "{s}'{s}' failed partway (errno {d}, {s}) and its original content could not be read back, so the file may hold part of the new content.{s}", .{ prefix, path, errno_raw, errno_name, suffix });
         return error.WriteError;
     };
     var restored: usize = 0;
     if (writeAt(fd, 0, bytes[0..changed], .restore, &restored)) |_| {
         if (pfs.setSize(fd, old_len)) |_| {
             if (flush(fd)) |_| {
-                setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}); its original content was written back, so the file is unchanged.", .{ path, errno_raw, errno_name });
+                setWriteDetail(ctx, "{s}'{s}' failed partway (errno {d}, {s}); its original content was written back, so the file is unchanged.{s}", .{ prefix, path, errno_raw, errno_name, suffix });
                 return error.WriteError;
             } else |_| {}
         } else |_| {}
@@ -411,9 +611,9 @@ fn restoreOriginal(
     const backup = try saveOriginal(ctx, path, fd, bytes, old_len);
     defer if (backup) |saved| ctx.allocator.free(saved);
     if (backup) |saved| {
-        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could not be written back, so the file may hold part of the new content. The original content was saved to '{s}'.", .{ path, errno_raw, errno_name, saved });
+        setWriteDetail(ctx, "{s}'{s}' failed partway (errno {d}, {s}) and its original content could not be written back, so the file may hold part of the new content. The original content was saved to '{s}'.{s}", .{ prefix, path, errno_raw, errno_name, saved, suffix });
     } else {
-        setWriteDetail(ctx, "writing '{s}' failed partway (errno {d}, {s}) and its original content could neither be written back nor saved to the session directory, so the file may hold part of the new content.", .{ path, errno_raw, errno_name });
+        setWriteDetail(ctx, "{s}'{s}' failed partway (errno {d}, {s}) and its original content could neither be written back nor saved to the session directory, so the file may hold part of the new content.{s}", .{ prefix, path, errno_raw, errno_name, suffix });
     }
     return error.WriteError;
 }
@@ -497,9 +697,18 @@ pub fn expectSameFile(ctx: *const ToolContext, path: []const u8, read: OpenedFil
     const physical_z = try allocator.dupeZ(u8, physical);
     defer allocator.free(physical_z);
     const fd = switch (pfs.openForReading(physical_z) catch {
+        const failed = pfs.lastErrno();
         if (pfs.lastErrnoIs(.NOENT)) return refuse(ctx, "editing '{s}' refused: the file it read is no longer at that path.", path);
         if (pfs.lastErrnoIs(.ACCES) or pfs.lastErrnoIs(.PERM)) return expectSamePhysical(ctx, path, read.physical, physical);
-        return refuse(ctx, "editing '{s}' refused: the file it would write is not the file it read.", path);
+        if (ctx.error_detail != null) {
+            const msg = std.fmt.allocPrint(
+                ctx.allocator,
+                "editing '{s}' failed while verifying the file before writing (errno {d}, {s}): check path, permissions, or filesystem state and retry.",
+                .{ path, failed, pfs.errnoName(failed) },
+            ) catch null;
+            replaceDetail(ctx, msg);
+        }
+        return error.PermissionDenied;
     }) {
         .file => |file| file,
         .special => |kind| return refuseSpecial(ctx, path, kind),
@@ -758,6 +967,23 @@ pub fn permissionBits(ctx: *const ToolContext, path: []const u8) ?u32 {
 pub var direct_rename_fails_for_test = false;
 pub var second_rename_fails_for_test = false;
 
+fn recordRenameRollbackFailure(ctx: *const ToolContext, from: []const u8, to: []const u8, step_z: [:0]const u8, cause: ?[]const u8) void {
+    const slot = ctx.error_detail orelse {
+        if (cause) |c| ctx.allocator.free(c);
+        return;
+    };
+    if (slot.*) |rollback_detail| {
+        ctx.allocator.free(rollback_detail);
+        slot.* = null;
+    }
+    const combined = if (cause) |c|
+        std.fmt.allocPrint(ctx.allocator, "{s} renaming '{s}' to '{s}' failed half way; the file is now at '{s}'.", .{ c, from, to, step_z }) catch null
+    else
+        std.fmt.allocPrint(ctx.allocator, "renaming '{s}' to '{s}' failed half way; the file is now at '{s}'.", .{ from, to, step_z }) catch null;
+    if (cause) |c| ctx.allocator.free(c);
+    slot.* = combined;
+}
+
 pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) anyerror!void {
     const allocator = ctx.allocator;
     const abs_from = try absolutePath(ctx, allocator, from);
@@ -777,18 +1003,47 @@ pub fn renameBound(ctx: *const ToolContext, from: []const u8, to: []const u8) an
     const new_z = try allocator.dupeZ(u8, to_entry orelse return refuse(ctx, "renaming to '{s}' refused: the file system reports no path for its directory.", to));
     defer allocator.free(new_z);
 
-    if (!(builtin.is_test and direct_rename_fails_for_test) and try renameEntry(ctx, old_z, new_z, .replacing)) return;
+    if (!(builtin.is_test and direct_rename_fails_for_test)) {
+        var direct_ok = true;
+        renameEntry(ctx, old_z, new_z, .replacing) catch |err| switch (err) {
+            error.WriteError => direct_ok = false,
+            else => return err,
+        };
+        if (direct_ok) return;
+    }
 
     var random: [8]u8 = undefined;
     if (!platform.rng.randomBytes(&random)) return error.WriteError;
     const parent = std.fs.path.dirname(old_z) orelse return error.WriteError;
     const step_z = try std.fmt.allocPrintSentinel(allocator, "{s}{c}.{s}.metacodes-rename-{x}", .{ parent, std.fs.path.sep, std.fs.path.basename(old_z), random[0..] }, 0);
     defer allocator.free(step_z);
-    if (!try renameEntry(ctx, old_z, step_z, .fresh)) return error.WriteError;
-    if (!(builtin.is_test and second_rename_fails_for_test) and try renameEntry(ctx, step_z, new_z, .fresh)) return;
-    if (!try renameEntry(ctx, step_z, old_z, .fresh)) {
-        if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(allocator, "renaming '{s}' to '{s}' failed half way; the file is now at '{s}'.", .{ from, to, step_z }) catch null;
+    try renameEntry(ctx, old_z, step_z, .fresh);
+    if (!(builtin.is_test and second_rename_fails_for_test)) {
+        renameEntry(ctx, step_z, new_z, .fresh) catch |err| {
+            const cause: ?[]const u8 = if (ctx.error_detail) |slot| blk: {
+                const saved = slot.*;
+                slot.* = null;
+                break :blk saved;
+            } else null;
+            renameEntry(ctx, step_z, old_z, .fresh) catch {
+                recordRenameRollbackFailure(ctx, from, to, step_z, cause);
+                return err;
+            };
+            replaceDetail(ctx, cause);
+            return err;
+        };
+        return;
     }
+    const cause: ?[]const u8 = if (ctx.error_detail) |slot| blk: {
+        const saved = slot.*;
+        slot.* = null;
+        break :blk saved;
+    } else null;
+    renameEntry(ctx, step_z, old_z, .fresh) catch {
+        recordRenameRollbackFailure(ctx, from, to, step_z, cause);
+        return error.WriteError;
+    };
+    replaceDetail(ctx, cause);
     return error.WriteError;
 }
 
@@ -818,22 +1073,31 @@ fn renameNonReplacingBound(ctx: *const ToolContext, from: []const u8, to: []cons
     defer allocator.free(old_z);
     const new_z = try allocator.dupeZ(u8, to_entry orelse return error.WriteError);
     defer allocator.free(new_z);
-    if (!try renameEntry(ctx, old_z, new_z, how)) return error.WriteError;
+    try renameEntry(ctx, old_z, new_z, how);
 }
 
 const RenameMode = enum { replacing, fresh, strict_no_replace };
 
-fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: RenameMode) error{OutOfMemory}!bool {
+fn renameEntry(ctx: *const ToolContext, from: [:0]const u8, to: [:0]const u8, how: RenameMode) anyerror!void {
     if (enabled(ctx)) {
-        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing, .strict_no_replace = how == .strict_no_replace } }) catch |err|
-            return if (err == error.OutOfMemory) error.OutOfMemory else false;
-        return true;
+        _ = request(ctx, from, .{ .rename = .{ .to = to, .replace = how == .replacing, .strict_no_replace = how == .strict_no_replace } }) catch |err| switch (err) {
+            error.OutOfMemory, error.IsADirectory, error.NameTooLong, error.PathTooLong, error.PermissionDenied, error.WriteError => return err,
+            else => return error.WriteError,
+        };
+        return;
     }
-    return switch (how) {
+    const ok = switch (how) {
         .replacing => pfs.renameReplace(from.ptr, to.ptr) == 0,
         .fresh => pfs.renameFresh(from.ptr, to.ptr),
         .strict_no_replace => pfs.renameNoOverwrite(from.ptr, to.ptr),
     };
+    if (ok) return;
+    const errno_raw = pfs.lastErrno();
+    const errno_tag = pfs.errnoTag(errno_raw);
+    if (errno_tag == .NAMETOOLONG) return refuseNameTooLong(ctx, to);
+    if (errno_tag == .ISDIR) return refuseDirectory(ctx, to, false);
+    _ = formatWriteErrnoDetail(ctx, to, errno_raw);
+    return error.WriteError;
 }
 
 pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
@@ -901,7 +1165,10 @@ fn recheckPathRules(ctx: *const ToolContext, tool_name: []const u8, path: []cons
 }
 
 fn refuse(ctx: *const ToolContext, comptime fmt: []const u8, path: []const u8) error{PermissionDenied} {
-    if (ctx.error_detail) |slot| slot.* = std.fmt.allocPrint(ctx.allocator, fmt, .{path}) catch null;
+    if (ctx.error_detail != null) {
+        const msg = std.fmt.allocPrint(ctx.allocator, fmt, .{path}) catch null;
+        replaceDetail(ctx, msg);
+    }
     return error.PermissionDenied;
 }
 
@@ -918,9 +1185,36 @@ pub fn open(ctx: *const ToolContext, path: []const u8, flags: pfs.O, mode: c_uin
 
 pub var helper_for_test: ?*const fn (path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd = null;
 
+fn requestWithPolicy(ctx: *const ToolContext, path: []const u8, operation: protocol.Operation, force_write_policy: bool) anyerror!pfs.Fd {
+    const fd = try requestInternal(ctx, path, operation, force_write_policy);
+    return fd orelse error.SandboxHelperProtocol;
+}
+
 fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operation) anyerror!?pfs.Fd {
+    return requestInternal(ctx, path, operation, false);
+}
+
+fn requestInternal(ctx: *const ToolContext, path: []const u8, operation: protocol.Operation, force_write_policy: bool) anyerror!?pfs.Fd {
     if (comptime !protocol.supported) return error.SandboxUnavailable;
-    if (builtin.is_test) if (helper_for_test) |answer| return answer(path, operation);
+    const is_write = force_write_policy or switch (operation) {
+        .open => |op| op.flags.ACCMODE != .RDONLY,
+        .unlink, .rename => true,
+    };
+    if (builtin.is_test) if (helper_for_test) |answer| {
+        return answer(path, operation) catch |err| {
+            if (err == error.SandboxAccessDenied) {
+                var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse "";
+                const absolute = if (std.fs.path.isAbsolute(path) or cwd.len == 0)
+                    try ctx.allocator.dupe(u8, path)
+                else
+                    try std.fs.path.resolve(ctx.allocator, &.{ cwd, path });
+                defer ctx.allocator.free(absolute);
+                return handleSandboxAccessDenied(ctx, absolute, is_write, pfs.lastErrno(), null);
+            }
+            return err;
+        };
+    };
     var refused_with: c_int = 0;
     defer if (refused_with != 0) if (pfs.errnoTag(refused_with)) |tag| pfs.setErrno(tag);
     const allocator = ctx.allocator;
@@ -944,6 +1238,7 @@ fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operat
     const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
     const absolute = try std.fs.path.resolve(allocator, &.{ cwd, path });
     defer allocator.free(absolute);
+    if (absolute.len >= std.fs.max_path_bytes) return refusePathTooLong(ctx, absolute, absolute.len, std.fs.max_path_bytes - 1);
     // Prepare all memory and environment before fork: the child only makes
     // async-signal-safe syscalls, even when called by an AgentCore host thread.
     const env = try platform.paths.environment(allocator);
@@ -1028,6 +1323,9 @@ fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operat
     defer platform.process.forkSerialUnlock();
     return protocol.receiveResponse(pair[0], operation) catch |err| {
         refused_with = pfs.lastErrno();
+        if (err == error.SandboxAccessDenied) {
+            return handleSandboxAccessDenied(ctx, absolute, is_write, refused_with, &refused_with);
+        }
         return err;
     };
 }
@@ -1970,4 +2268,158 @@ test "openForWrite on a FIFO returns an error at once instead of waiting for a r
     const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .error_detail = &detail };
     try std.testing.expectError(error.NotRegularFile, openForWrite(&ctx, "Write", fifo, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false));
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}
+
+test "expectSameFile reports actual errno when verification open fails with non-ENOENT error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var read = try fixture.opened("read.txt");
+    defer read.deinit(std.testing.allocator);
+    fixture.clearDetail();
+    try std.testing.expectError(error.PermissionDenied, expectSameFile(&fixture.ctx, "read.txt/child", read));
+    try std.testing.expect(std.mem.indexOf(u8, fixture.detail.?, "failed while verifying the file before writing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.detail.?, "ENOTDIR") != null);
+}
+
+test "sandboxed directory outside write scope stays SandboxAccessDenied while allowed directory reports IsADirectory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "workspace/inside_dir");
+    try fixture.tmp.dir.createDirPath(std.testing.io, "outside/outside_dir");
+    const inside_dir = try std.fs.path.join(a, &.{ fixture.workspace, "inside_dir" });
+    defer a.free(inside_dir);
+    const outside_dir = try std.fs.path.join(a, &.{ fixture.outside, "outside_dir" });
+    defer a.free(outside_dir);
+    const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true };
+    const Fake = struct {
+        fn answer(_: []const u8, _: protocol.Operation) anyerror!?pfs.Fd {
+            pfs.setErrno(.ISDIR);
+            return error.SandboxAccessDenied;
+        }
+    };
+    const prev = helper_for_test;
+    helper_for_test = Fake.answer;
+    defer helper_for_test = prev;
+    {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = fixture.workspace, .sandbox = &sb, .error_detail = &detail };
+        try std.testing.expectError(error.IsADirectory, openForWrite(&ctx, "Write", inside_dir, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false));
+        try std.testing.expect(std.mem.indexOf(u8, detail.?, "is a directory, not a file") != null);
+    }
+    {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = fixture.workspace, .sandbox = &sb, .error_detail = &detail };
+        try std.testing.expectError(error.SandboxAccessDenied, openForWrite(&ctx, "Write", outside_dir, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false));
+        try std.testing.expect(detail == null);
+    }
+}
+
+test "sandboxed non-allowlisted errno stays SandboxAccessDenied" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true };
+    const Fake = struct {
+        fn answer(_: []const u8, _: protocol.Operation) anyerror!?pfs.Fd {
+            pfs.setErrno(.IO);
+            return error.SandboxAccessDenied;
+        }
+    };
+    const prev = helper_for_test;
+    helper_for_test = Fake.answer;
+    defer helper_for_test = prev;
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = fixture.workspace, .sandbox = &sb, .error_detail = &detail };
+    try std.testing.expectError(error.SandboxAccessDenied, openForWrite(&ctx, "Write", "file.txt", .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, false));
+    try std.testing.expect(detail == null);
+}
+
+test "sandboxed symlink escaping write scope and readable outside directory stay SandboxAccessDenied" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "outside/secret_dir");
+    try fixture.tmp.dir.createDirPath(std.testing.io, "workspace/allowed_dir");
+    const outside_dir = try std.fs.path.join(a, &.{ fixture.outside, "secret_dir" });
+    defer a.free(outside_dir);
+    try fixture.tmp.dir.symLink(std.testing.io, outside_dir, "workspace/escape_link", .{ .is_directory = true });
+    const escape_link = try std.fs.path.join(a, &.{ fixture.workspace, "escape_link" });
+    defer a.free(escape_link);
+    const allowed_dir = try std.fs.path.join(a, &.{ fixture.workspace, "allowed_dir" });
+    defer a.free(allowed_dir);
+    const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true };
+    const Fake = struct {
+        fn answer(_: []const u8, _: protocol.Operation) anyerror!?pfs.Fd {
+            pfs.setErrno(.ISDIR);
+            return error.SandboxAccessDenied;
+        }
+    };
+    const prev = helper_for_test;
+    helper_for_test = Fake.answer;
+    defer helper_for_test = prev;
+    for ([_][]const u8{ escape_link, outside_dir }) |target| {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = fixture.workspace, .sandbox = &sb, .error_detail = &detail };
+        try std.testing.expectError(error.SandboxAccessDenied, openReadForWrite(&ctx, target));
+        try std.testing.expect(detail == null);
+    }
+    {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx: ToolContext = .{ .allocator = a, .cwd_abs = fixture.workspace, .sandbox = &sb, .error_detail = &detail };
+        try std.testing.expectError(error.IsADirectory, openReadForWrite(&ctx, allowed_dir));
+        const expected = try std.fmt.allocPrint(a, "'{s}' is a directory, not a file: pass the path of a file in it.", .{allowed_dir});
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, detail.?);
+    }
+}
+
+test "renameBound rollback failure keeps both ENOSPC cause and temporary file path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture = try TestFixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/from.txt", .data = "old" });
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/to.txt", .data = "new" });
+    const from_path = try std.fs.path.join(a, &.{ fixture.workspace, "from.txt" });
+    defer a.free(from_path);
+    const to_path = try std.fs.path.join(a, &.{ fixture.workspace, "to.txt" });
+    defer a.free(to_path);
+    const sb = @import("metacodes-guard").sandbox.config.SandboxSettings{ .enabled = true };
+    const Fake = struct {
+        var calls: usize = 0;
+        fn answer(_: []const u8, op: protocol.Operation) anyerror!?pfs.Fd {
+            if (op != .rename) return error.TestUnexpectedOperation;
+            calls += 1;
+            if (calls == 1) {
+                pfs.setErrno(.EXIST);
+                return error.SandboxAccessDenied;
+            }
+            if (calls == 2) return null;
+            pfs.setErrno(.NOSPC);
+            return error.SandboxAccessDenied;
+        }
+    };
+    Fake.calls = 0;
+    const prev = helper_for_test;
+    helper_for_test = Fake.answer;
+    defer helper_for_test = prev;
+    var detail: ?[]const u8 = null;
+    defer if (detail) |d| a.free(d);
+    const ctx: ToolContext = .{ .allocator = a, .cwd_abs = fixture.workspace, .sandbox = &sb, .error_detail = &detail };
+    try std.testing.expectError(error.WriteError, renameBound(&ctx, from_path, to_path));
+    try std.testing.expect(detail != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "disk is full") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "ENOSPC") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail.?, "the file is now at '") != null);
 }

@@ -985,7 +985,7 @@ fn applyOnePlan(ctx: *const ToolContext, pl: *PlannedWrite, landed_slot: ?*?Land
                 try deleteFile(ctx, from);
             };
             if (pl.kind == .rename) if (pl.move_from) |from| filesystem.renameBound(ctx, from, pl.path) catch |err| switch (err) {
-                error.PermissionDenied => return err,
+                error.PermissionDenied, error.IsADirectory, error.NameTooLong, error.PathTooLong => return err,
                 else => return error.WriteError,
             };
             // 刷新 read_state(避免紧接着 Edit 报 stale)。
@@ -1067,7 +1067,7 @@ fn targetExists(ctx: *const ToolContext, abs: []const u8) !bool {
 }
 
 fn refuseTarget(ctx: *const ToolContext, comptime verb: []const u8, path: []const u8, err: anyerror) anyerror {
-    if (err == error.NotRegularFile) return err;
+    if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
     if (filesystem.enabled(ctx) and err != error.FileNotFound) {
         setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' in the sandbox ({s}): the sandbox does not let this session read it, or it is not a regular file. No file was changed.", .{ path, @errorName(err) });
         return err;
@@ -1534,8 +1534,14 @@ fn expectMovedCopy(ctx: *const ToolContext, from: []const u8, to: []const u8, si
 }
 
 fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, abs: []const u8) ![]u8 {
-    const fd = filesystem.openRead(ctx, abs) catch |err|
-        return if (err == error.NotRegularFile or filesystem.enabled(ctx)) err else error.FileNotFound;
+    try filesystem.checkPathLength(ctx, abs);
+    try filesystem.expectRegularOrMissing(ctx, abs);
+    const fd = filesystem.openReadForWrite(ctx, abs) catch |err| {
+        if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong or filesystem.enabled(ctx)) return err;
+        if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
+        if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, abs, false);
+        return error.FileNotFound;
+    };
     defer _ = pfs.close(fd);
     if (read_state.statFd(fd) catch null) |s| {
         if (s.size > MAX_PATCH_FILE_SIZE) return error.FileTooLarge;
@@ -1544,14 +1550,24 @@ fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, abs: []const
 }
 
 fn writeFileMkParents(ctx: *const ToolContext, content: []const u8, abs: []const u8, mode: ?u32, landed_slot: ?*?Landed) !void {
+    try filesystem.checkPathLength(ctx, abs);
     const fd = filesystem.openForReplace(ctx, "Write", abs, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644, true) catch |err| switch (err) {
-        error.PermissionDenied => return err,
+        error.PermissionDenied, error.IsADirectory, error.PathTooLong, error.NameTooLong => return err,
         error.MkdirFailed => {
             const errno_raw = pfs.lastErrno();
-            setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
+            if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
+            if (!filesystem.formatWriteErrnoDetail(ctx, abs, errno_raw))
+                setDetail(ctx, ctx.allocator, "cannot create the parent directories of '{s}' (errno {d}, {s}).", .{ abs, errno_raw, pfs.errnoName(errno_raw) });
             return error.WriteError;
         },
-        else => return if (filesystem.enabled(ctx)) err else error.WriteError,
+        else => {
+            if (filesystem.enabled(ctx)) return err;
+            const errno_raw = pfs.lastErrno();
+            if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
+            if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, abs, false);
+            _ = filesystem.formatWriteErrnoDetail(ctx, abs, errno_raw);
+            return error.WriteError;
+        },
     };
     defer _ = pfs.close(fd);
     defer {
