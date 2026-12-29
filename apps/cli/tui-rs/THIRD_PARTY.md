@@ -124,13 +124,17 @@ and `examples/README.md`, plus these patches:
   modifyOtherKeys `ESC[27;5;99~`) breaks out immediately by flushing any
   preceding paste body as `Event::Paste` and emitting `Event::Key(Ctrl+C)`, and
   a nested `ESC[200~` flushes the prior unterminated body and begins a fresh
-  paste. If a delayed paste remainder arrives after the 3 s timeout in a read
-  ending with `ESC[201~`, `after_paste_timeout` absorbs it as `Event::Paste` so
-  embedded CR/LF newlines do not submit a message and `ESC[201~` emits no
-  garbage. The bracketed-paste tests in `mio.rs` cover the parser and source;
+  paste. If a delayed paste remainder arrives after the 3 s timeout as a chunk
+  (multi-byte, containing a newline, or with more input waiting),
+  `after_paste_timeout` re-enters paste state until `ESC[201~` (including a
+  split `ESC[201~` or tails exceeding 1024 bytes across multiple reads) or
+  another 3 s idle, while a single manual keystroke returns to normal input.
+  The bracketed-paste tests in `mio.rs` cover the parser and source;
   `unterminated_bracketed_paste_flushes_after_idle_and_allows_typing_enter_and_ctrl_c`,
-  `ctrl_c_breaks_out_of_unterminated_bracketed_paste_immediately_in_pty`, and
-  `late_paste_tail_with_newline_and_end_marker_after_timeout_does_not_submit_in_pty`
+  `ctrl_c_breaks_out_of_unterminated_bracketed_paste_immediately_in_pty`,
+  `late_paste_tail_with_newline_and_end_marker_after_timeout_does_not_submit_in_pty`,
+  and
+  `late_paste_tail_over_1024_bytes_chunked_and_split_end_marker_does_not_submit_in_pty`
   in `tests/terminal_e2e.rs` cover the TUI end to end.
 
 Drop the directory and the `[patch.crates-io]` entry when an upgrade to a

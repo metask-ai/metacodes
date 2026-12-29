@@ -508,8 +508,8 @@ reaches your clipboard only through OSC 52 (see above). If a terminal or
 transport drops a bracketed-paste closing marker (`ESC[201~`), the input
 parser flushes the buffered paste after 3 s of silence and breaks out
 immediately on `Ctrl+C` or a new `ESC[200~` so later keys still reach the
-prompt; a delayed remainder arriving with `ESC[201~` after the timeout is still
-absorbed as pasted text rather than submitting.
+prompt; a delayed paste chunk arriving after the timeout re-enters paste state
+until `ESC[201~` or another 3 s of silence rather than submitting.
 
 ## Stopping it and dumb terminals
 

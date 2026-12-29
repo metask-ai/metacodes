@@ -671,6 +671,48 @@ fn late_paste_tail_with_newline_and_end_marker_after_timeout_does_not_submit_in_
     quit(&mut s);
 }
 
+#[cfg(unix)]
+#[test]
+fn late_paste_tail_over_1024_bytes_chunked_and_split_end_marker_does_not_submit_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~first");
+    let flushed = s.try_wait_for(Duration::from_secs(6), |s| {
+        s.draft_lines().concat().contains("first")
+    });
+    assert!(
+        flushed,
+        "first half did not flush after idle timeout\n{}",
+        s.dump()
+    );
+    let big_chunk = format!("\r{}\n{}", "x".repeat(700), "y".repeat(600));
+    s.send(big_chunk.as_bytes());
+    std::thread::sleep(Duration::from_millis(30));
+    s.send(b"\rtail-end\x1b[20");
+    std::thread::sleep(Duration::from_millis(30));
+    s.send(b"1~");
+    s.wait_for("late chunked paste inserted into draft", |s| {
+        s.draft_lines().concat().contains("[Pasted text #1")
+    });
+    s.send(b"!");
+    s.wait_for("typing resumes after split closing marker", |s| {
+        s.draft_lines().concat().ends_with('!')
+    });
+    s.settle(Duration::from_millis(400));
+    let screen = s.lines().join("\n");
+    assert!(
+        !screen.contains("hello"),
+        "late chunked paste tail triggered a message submission\n{}",
+        s.dump()
+    );
+    assert!(
+        !screen.contains("201~"),
+        "split closing marker leaked into screen\n{}",
+        s.dump()
+    );
+    quit(&mut s);
+}
+
 #[test]
 fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
     let mut s = launch(Setup::default());
