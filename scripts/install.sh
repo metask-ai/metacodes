@@ -37,9 +37,9 @@ Where the release unit comes from (one of):
 
 What to do:
   (default)           install, or upgrade the install at the prefix in place
-  --uninstall         stop the install's TinyKG service, then remove the install at
-                      the prefix (with the state root inside it) and its launcher;
-                      an outside --state-dir root is kept
+  --uninstall         delegate to <prefix>/bin/metacodes uninstall when available;
+                      otherwise stop TinyKG and remove the prefix only if it does
+                      not overlap ~/.metask/$METASK_HOME or hold project-rules/sessions
   ARCHIVE|UNIT-DIR    a downloaded release archive (.tar.gz or .tar.xz) or an unpacked unit
 
 Where it goes:
@@ -440,16 +440,30 @@ existing_launcher() { # <prefix> <dir>
 }
 
 prefix_processes() {
-  P="$1/"; export P
+  P="$1/"; SELF="$$"; export P SELF
   ps -A -o pid= -o ppid= -o command= 2>/dev/null | awk '
+    function starts_exe(cmd, exe,   n, nextc) {
+      n = length(exe)
+      if (substr(cmd, 1, n) != exe) return 0
+      if (length(cmd) == n) return 1
+      nextc = substr(cmd, n + 1, 1)
+      return nextc == " " || nextc == "\t"
+    }
     {
+      if ($1 == ENVIRON["SELF"] || $2 == ENVIRON["SELF"]) next
       command = $0
       sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
-      if (index(command, ENVIRON["P"] "bin/metacodes") == 1 && command ~ /[ \t]kgd([ \t]|$)/) host[$1] = 1
-      else if (index(command, ENVIRON["P"] "vendor/tinykg/tinykgd") == 1) daemon[$1] = $2
+      if (starts_exe(command, ENVIRON["P"] "vendor/tinykg/tinykgd")) daemon[$1] = $2
+      else if (starts_exe(command, ENVIRON["P"] "bin/metacodes") || starts_exe(command, ENVIRON["P"] "bin/metacodes-runner")) candidate[$1] = 1
       else if (index(command, ENVIRON["P"])) session[$1] = 1
     }
     END {
+      for (pid in daemon) {
+        if (daemon[pid] in candidate) host[daemon[pid]] = 1
+      }
+      for (pid in candidate) {
+        if (!(pid in host)) session[pid] = 1
+      }
       for (pid in session) print "session", pid
       for (pid in host) print "root", pid
       for (pid in daemon) print ((daemon[pid] in host) ? "child" : "root"), pid
@@ -476,34 +490,225 @@ stop_tinykg_service() {
   note "stopped this install's TinyKG service (pids: $service)"
 }
 
-# Remove the install at $prefix: only one that carries this product's install
-# record, never while a process runs from it, and only a launcher this
-# install wrote. A state root outside the prefix (--state-dir) is left alone.
+normalize_posix_path() {
+  P="$1" awk 'BEGIN {
+    p = ENVIRON["P"]
+    n = split(p, parts, "/")
+    depth = 0
+    for (i = 1; i <= n; i++) {
+      seg = parts[i]
+      if (seg == "" || seg == ".") continue
+      if (seg == "..") {
+        if (depth > 0) depth--
+        continue
+      }
+      stack[++depth] = seg
+    }
+    if (depth == 0) { print "/"; exit 0 }
+    out = ""
+    for (i = 1; i <= depth; i++) out = out "/" stack[i]
+    print out
+  }'
+}
+
+path_inside() {
+  pi_base=$1; pi_target=$2
+  [ "$pi_base" = "$pi_target" ] && return 0
+  if [ "$pi_base" = "/" ]; then
+    case "$pi_target" in /*) return 0 ;; *) return 1 ;; esac
+  fi
+  case "$pi_target" in
+    "$pi_base"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+paths_overlap() {
+  path_inside "$1" "$2" || path_inside "$2" "$1"
+}
+
+resolve_physical_strict() {
+  rps_cur=$(normalize_posix_path "$1") || return 1
+  rps_tail=""
+  while :; do
+    if [ -d "$rps_cur" ]; then
+      rps_resolved=$(cd "$rps_cur" 2>/dev/null && pwd -P) || return 1
+      if [ -n "$rps_tail" ]; then
+        if [ "$rps_resolved" = "/" ]; then
+          normalize_posix_path "/$rps_tail"
+        else
+          normalize_posix_path "$rps_resolved/$rps_tail"
+        fi
+      else
+        printf '%s\n' "$rps_resolved"
+      fi
+      return 0
+    fi
+    if [ -e "$rps_cur" ]; then
+      if [ -L "$rps_cur" ]; then
+        return 1
+      fi
+      rps_parent=$(dirname "$rps_cur")
+      rps_base=$(basename "$rps_cur")
+      rps_resolved=$(cd "$rps_parent" 2>/dev/null && pwd -P) || return 1
+      if [ "$rps_resolved" = "/" ]; then
+        rps_cur="/$rps_base"
+      else
+        rps_cur="$rps_resolved/$rps_base"
+      fi
+      if [ -n "$rps_tail" ]; then
+        normalize_posix_path "$rps_cur/$rps_tail"
+      else
+        printf '%s\n' "$rps_cur"
+      fi
+      return 0
+    fi
+    if [ -L "$rps_cur" ]; then
+      return 1
+    fi
+    rps_parent=$(dirname "$rps_cur")
+    [ "$rps_parent" != "$rps_cur" ] || return 1
+    if [ -d "$rps_parent" ] && [ ! -x "$rps_parent" ]; then
+      return 1
+    fi
+    rps_base=$(basename "$rps_cur")
+    if [ -n "$rps_tail" ]; then
+      rps_tail="$rps_base/$rps_tail"
+    else
+      rps_tail="$rps_base"
+    fi
+    rps_cur="$rps_parent"
+  done
+}
+
+check_protected_data() {
+  cpd_root=$1
+  cpd_status=0
+  cpd_hits=$(find "$cpd_root" \( -name project-rules -o -name transcript.jsonl -o -name 'transcript.jsonl.*' -o -name projects -o -name sessions \) 2>/dev/null) || cpd_status=$?
+  [ "$cpd_status" = 0 ] || die "cannot inspect $cpd_root for project rules or session data; fix permissions or inspect and remove $cpd_root manually"
+  [ -n "$cpd_hits" ] || return 0
+  while IFS= read -r cpd_hit; do
+    [ -n "$cpd_hit" ] || continue
+    cpd_leaf=$(basename "$cpd_hit")
+    case "$cpd_leaf" in
+      projects|sessions)
+        if [ -d "$cpd_hit" ] && [ ! -L "$cpd_hit" ]; then
+          cpd_entries=$(ls -Aq "$cpd_hit" 2>/dev/null) || die "cannot inspect $cpd_hit for project rules or session data; fix permissions or inspect and remove $cpd_root manually"
+          [ -n "$cpd_entries" ] || continue
+        fi
+        ;;
+    esac
+    die "$cpd_root contains project rules or session data ($cpd_hit) and $cpd_root/bin/metacodes uninstall is unavailable; back up or move project-rules and session data out of $cpd_root before removing it manually"
+  done <<EOF
+$cpd_hits
+EOF
+}
+
 uninstall() {
   [ -d "$prefix" ] || die "nothing is installed at $prefix"
   record="$prefix/etc/metacodes/install.json"
   grep -q '"schema_version": *"metacodes-install-v1"' "$record" 2>/dev/null ||
     die "$prefix holds no metacodes install record ($record); not removing it"
-  phys=$(cd "$prefix" && pwd -P)
+  phys=$(cd -- "$prefix" && pwd -P)
+  [ "$phys" != "/" ] || die "refusing to remove filesystem root /"
+  if [ ! -L "$phys/bin" ] && [ ! -L "$phys/bin/metacodes" ] && [ -f "$phys/bin/metacodes" ] && [ -x "$phys/bin/metacodes" ]; then
+    if uninstall_help=$("$phys/bin/metacodes" uninstall --help 2>&1 </dev/null); then
+      case "$uninstall_help" in
+        *"usage: metacodes uninstall"*)
+          case "$uninstall_help" in
+            *"keeps its project-rules folder"*)
+              delegate_launcher=""
+              if [ -n "$link" ] && { [ -f "$link/$link_name" ] || [ -L "$link/$link_name" ]; }; then
+                delegate_launcher="$link/$link_name"
+              fi
+              rc=0
+              if [ -n "$delegate_launcher" ]; then
+                (METACODES_LAUNCHER="$delegate_launcher"; export METACODES_LAUNCHER; exec "$phys/bin/metacodes" uninstall </dev/null) || rc=$?
+              else
+                (unset METACODES_LAUNCHER; exec "$phys/bin/metacodes" uninstall </dev/null) || rc=$?
+              fi
+              exit "$rc"
+              ;;
+          esac
+          ;;
+      esac
+    fi
+  fi
+  canon_metask_home=""
+  if [ -n "${METASK_HOME:-}" ]; then
+    case "$METASK_HOME" in
+      /*) ;;
+      *) die "refused to uninstall: METASK_HOME ($METASK_HOME) is not a valid absolute path and cannot be verified safely" ;;
+    esac
+    canon_metask_home=$(resolve_physical_strict "$METASK_HOME") ||
+      die "refused to uninstall $phys: could not safely verify overlap with the shared metask directory"
+    if paths_overlap "$phys" "$canon_metask_home"; then
+      die "refused to uninstall $phys: it overlaps the shared metask directory"
+    fi
+  fi
+  canon_default_metask=""
+  if [ -n "${HOME:-}" ]; then
+    case "$HOME" in
+      /*) ;;
+      *) die "refused to uninstall: HOME ($HOME) is not a valid absolute path and cannot be verified safely" ;;
+    esac
+    canon_default_metask=$(resolve_physical_strict "$HOME/.metask") ||
+      die "refused to uninstall $phys: could not safely verify overlap with the shared metask directory"
+    if paths_overlap "$phys" "$canon_default_metask"; then
+      die "refused to uninstall $phys: it overlaps the shared metask directory"
+    fi
+  fi
   processes=$(prefix_processes "$phys")
   sessions=$(printf '%s\n' "$processes" | awk '$1 == "session" {print $2}' | tr '\n' ' ')
   [ -z "$sessions" ] || die "processes still run from $phys (pids: $sessions); stop them first (open sessions)"
-  stop_tinykg_service "$phys" "$processes"
-  # The path goes to awk through its environment (exported in the
-  # substitution's subshell), so awk's own command line cannot match it.
-  running=$(P="$phys/"; export P; ps -A -o pid= -o command= 2>/dev/null |
-    awk 'ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
-  [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (open sessions)"
   recorded=$(sed -n 's/.*"state_root": *"\([^"]*\)".*/\1/p' "$record" | head -n 1)
-  outside_state=0
+  [ -n "$recorded" ] || die "refused to uninstall $phys: install record has an empty state_root; inspect and remove $phys manually"
   case "$recorded" in
-    "$phys"|"$phys/"*|"$prefix"|"$prefix/"*) ;;
-    /*) outside_state=1 ;;
+    /*) state_norm=$(normalize_posix_path "$recorded") ;;
+    *) state_norm=$(normalize_posix_path "$phys/$recorded") ;;
   esac
+  if [ "$state_norm" = "/" ]; then
+    state_entry_phys="/"
+  else
+    state_parent=$(dirname "$state_norm")
+    state_leaf=$(basename "$state_norm")
+    state_parent_phys=$(resolve_physical_strict "$state_parent") ||
+      die "refused to uninstall $phys: could not safely resolve state_root ($recorded)"
+    if [ "$state_parent_phys" = "/" ]; then
+      state_entry_phys="/$state_leaf"
+    else
+      state_entry_phys="$state_parent_phys/$state_leaf"
+    fi
+  fi
+  canon_state=$(resolve_physical_strict "$state_norm") ||
+    die "refused to uninstall $phys: could not safely resolve state_root ($recorded)"
+  if path_inside "$state_entry_phys" "$phys" || path_inside "$canon_state" "$phys"; then
+    die "refused to uninstall $phys: state_root ($recorded) equals or contains the install prefix; inspect and remove $phys manually"
+  fi
+  outside_state=0
+  inside_state=""
+  if path_inside "$phys" "$state_entry_phys" || path_inside "$phys" "$canon_state"; then
+    inside_state=$state_entry_phys
+  else
+    outside_state=1
+  fi
+  if [ -n "$inside_state" ]; then
+    for shared_home in "$canon_metask_home" "$canon_default_metask"; do
+      [ -n "$shared_home" ] || continue
+      if paths_overlap "$canon_state" "$shared_home"; then
+        die "refused to uninstall $phys: $inside_state overlaps the shared metask directory $shared_home; back up or unlink it before removing $phys manually"
+      fi
+    done
+  fi
   if [ "$outside_state" = 1 ] && [ -d "$phys/state" ] && [ ! -L "$phys/state" ]; then
     legacy_entries=$(ls -Aq "$phys/state") || die "cannot inspect previous state in $phys/state; not removing the install"
     [ -z "$legacy_entries" ] || die "previous state remains in $phys/state; move it outside the install prefix or back it up and remove the original before uninstalling"
   fi
+  check_protected_data "$phys"
+  stop_tinykg_service "$phys" "$processes"
+  running=$(P="$phys/"; SELF="$$"; export P SELF; ps -A -o pid= -o ppid= -o command= 2>/dev/null |
+    awk '$1 != ENVIRON["SELF"] && $2 != ENVIRON["SELF"] && ENVIRON["P"] != "" && index($0, ENVIRON["P"]) {print $1}' | tr '\n' ' ')
+  [ -z "$running" ] || die "processes still run from $phys (pids: $running); stop them first (open sessions)"
   if [ -n "$link" ]; then
     launcher="$link/$link_name"
     if [ -f "$launcher" ] && [ ! -L "$launcher" ] &&
