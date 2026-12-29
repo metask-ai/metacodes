@@ -31416,6 +31416,38 @@ test "L2 run policy: each wire reports exactly the request overrides it leaves o
     }
 }
 
+test "L2 run policy: switching from Bedrock Converse to Anthropic Messages re-emits request_overrides_unsent for response_format" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    const bedrock_reply = try bedrockEndTurn(a, "converse");
+    defer a.free(bedrock_reply);
+    var server = try harness.MockServer.startCassette(&.{ bedrock_reply, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const origin = url[0 .. std.mem.indexOf(u8, url, "/v1/") orelse url.len];
+    var probe = UnsentProbe{ .server = server };
+    var fixture = try PublicSessionFixture.initObservedProviderConfigured(root, origin, "us.anthropic.claude-sonnet-4-6", null, wire.RUN_JOURNAL_EPHEMERAL, wire.PROVIDER_BEDROCK, wire.PROTOCOL_DEFAULT, &.{}, &probe, UnsentProbe.event);
+    defer fixture.deinit();
+
+    try setPolicy(&fixture, RESPONSE_FORMAT_OVERRIDE);
+    _ = try fixture.runText(1, "bedrock turn");
+    try probe.expectLatest(1, "response_format", "bedrock_converse", 0);
+
+    const to_anthropic = try std.fmt.allocPrint(a, "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"anthropic-key\",\"model\":\"claude-model\"}}", .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(url, .{}) });
+    defer a.free(to_anthropic);
+    var out = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer fixture.api.bufferRelease()(&out);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setRoute()(fixture.session, sdk.bytesView(to_anthropic), &out, &fixture.diagnostic));
+
+    _ = try fixture.runText(2, "messages turn");
+    try probe.expectLatest(2, "response_format", "anthropic_messages", 1);
+    try expectNoOverrideField(try requestBody(server, 1));
+}
+
 fn openaiToolSse(comptime id: []const u8, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
     return "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ arguments ++ "\"}}]}}]}\n\n" ++
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++

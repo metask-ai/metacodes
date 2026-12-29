@@ -820,7 +820,7 @@ pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocato
     if (service_intent.unregistered(trimmed)) |line| switch (line) {
         .text => return queuePrompt(wb, web_alloc, trimmed, batch, "prompt", "queued for run"),
         .name => |name| if (!abi.invocableSkill(name)) {
-            var note_buffer: [256]u8 = undefined;
+            var note_buffer: [320]u8 = undefined;
             return queuePrompt(wb, web_alloc, trimmed, batch, name, service_intent.unregisteredNote(&note_buffer, name));
         },
     };

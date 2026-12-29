@@ -494,7 +494,7 @@ Usage:\n
 "message"]}},
 {
 "name":"CronCreate",
-"description":"Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW') OR delaySeconds; prompt (required); recurring (default true). Session-scoped, fires when you return to the prompt. Returns job id.",
+"description":"Schedule a prompt to fire at a future time. Recurring (cron) or one-shot (delaySeconds). Args: cron (5-field 'M H DoM Mon DoW', evaluated in local time; UTC if the system timezone is unavailable) OR delaySeconds; prompt (required); recurring (default true when cron is given; must be false or omitted with delaySeconds only). Session-scoped, fires when you return to the prompt. Returns job id.",
 "input_schema":{
 "type":"object",
 "properties":{
@@ -503,7 +503,7 @@ Usage:\n
 "description":"The prompt to enqueue at each fire time"},
 "cron":{
 "type":"string",
-"description":"5-field cron expression 'M H DoM Mon DoW'"},
+"description":"5-field cron expression 'M H DoM Mon DoW' in local time (UTC if the system timezone is unavailable)"},
 "delaySeconds":{
 "type":"integer",
 "description":"One-shot delay in seconds (alternative to cron)"},

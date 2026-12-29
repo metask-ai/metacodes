@@ -4654,6 +4654,9 @@ pub const AgentSession = struct {
         const previous_auth_scheme = self.auth_scheme;
         const previous_web_search = self.web_search;
         self.provider = provider;
+        if (previous_provider.kind() != route.provider_kind or self.openai_protocol != route.openai_protocol) {
+            self.reported_unsent_overrides = .{};
+        }
         self.model = model;
         self.base_url = base_url;
         self.provider_id = provider_id;

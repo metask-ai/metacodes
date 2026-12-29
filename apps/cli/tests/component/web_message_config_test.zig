@@ -1319,8 +1319,15 @@ test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
     try std.testing.expect(std.mem.indexOf(u8, json, "metacodes.plugin-inventory/v1") != null);
 }
 
-fn unregisteredNote(a: std.mem.Allocator, name: []const u8) ![]u8 {
+fn unregisteredNoteWithSuggestion(a: std.mem.Allocator, name: []const u8, suggestion: ?[]const u8) ![]u8 {
+    if (suggestion) |s| {
+        return std.fmt.allocPrint(a, "{{\"v\":1,\"type\":\"command_result\",\"data\":{{\"command\":\"{s}\",\"ok\":true,\"error_name\":null,\"message\":\"/{s} is not a registered command or skill, so it was sent as a message. Did you mean /{s}?\"}}}}", .{ name, name, s });
+    }
     return std.fmt.allocPrint(a, "{{\"v\":1,\"type\":\"command_result\",\"data\":{{\"command\":\"{s}\",\"ok\":true,\"error_name\":null,\"message\":\"/{s} is not a registered command or skill, so it was sent as a message.\"}}}}", .{ name, name });
+}
+
+fn unregisteredNote(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    return unregisteredNoteWithSuggestion(a, name, null);
 }
 
 fn expectSentAsTyped(host: *DefaultRunHost, line: []const u8, expected: []const u8) !void {
@@ -1393,18 +1400,18 @@ test "parity: web/daemon queue /theme and the other names metacodes-tui does not
     defer host.close() catch unreachable;
     const a = std.testing.allocator;
 
-    const Case = struct { line: []const u8, name: []const u8 };
+    const Case = struct { line: []const u8, name: []const u8, suggestion: ?[]const u8 = null };
     for ([_]Case{
         .{ .line = "/theme light", .name = "theme" },
         .{ .line = "/theme", .name = "theme" },
         .{ .line = "/kg", .name = "kg" },
         .{ .line = "/cost", .name = "cost" },
-        .{ .line = "/models", .name = "models" },
-        .{ .line = "/tools", .name = "tools" },
+        .{ .line = "/models", .name = "models", .suggestion = "model" },
+        .{ .line = "/tools", .name = "tools", .suggestion = "hooks" },
         .{ .line = "/loop on 3", .name = "loop" },
         .{ .line = "/doctor", .name = "doctor" },
         .{ .line = "/config path", .name = "config" },
-        .{ .line = "/btw what changed", .name = "btw" },
+        .{ .line = "/btw what changed", .name = "btw", .suggestion = "bug" },
         .{ .line = "/recap", .name = "recap" },
         .{ .line = "/alias", .name = "alias" },
         .{ .line = "/providers", .name = "providers" },
@@ -1412,7 +1419,7 @@ test "parity: web/daemon queue /theme and the other names metacodes-tui does not
         .{ .line = "/task-test:a label", .name = "task-test:a" },
         .{ .line = "/model:deploy prod", .name = "model:deploy" },
     }) |case| {
-        const note = try unregisteredNote(a, case.name);
+        const note = try unregisteredNoteWithSuggestion(a, case.name, case.suggestion);
         defer a.free(note);
         try expectSentAsTyped(&host, case.line, note);
     }
@@ -1487,6 +1494,30 @@ test "L2 serve parity: an unregistered /name reaches the model as typed and the 
     try std.testing.expectEqual(@as(usize, 0), countLines(lines, "CommandUnsupported"));
     try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
     try std.testing.expect(fx.providerSaw("/frobnicate the widget"));
+}
+
+test "L2 serve parity: a typoed slash command includes Did you mean in the Host note" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+    var before = try getState(a, web.port);
+    defer before.deinit();
+    try postCommand(a, web.port, "/modle");
+    const sse = try eventsFrom(a, web.port, &before, "\"run_done\"");
+    defer a.free(sse);
+    const lines = try dataLines(a, sse);
+    defer a.free(lines);
+    const note = try unregisteredNoteWithSuggestion(a, "modle", "model");
+    defer a.free(note);
+    const noted = try expectLine(lines, note);
+    const echoed = try expectLine(lines, "\"type\":\"user_message\"");
+    try std.testing.expect(noted < echoed);
+    _ = try expectLine(lines, "\"type\":\"run_done\"");
+    try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
 }
 
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
