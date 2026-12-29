@@ -1247,7 +1247,11 @@ install; a development install is replaced by the release (doc/UPDATE_DESIGN.md 
   downloaded one or any project on the machine has active project rules
   (`metacodes lean status --json` reports `active_rules`), unless
   `--skip-lean` or `lean_kernel.auto_download: false`. The two kernels 0.18.2
-  bundles are removed and do not count as a downloaded one. A failed download
+  bundles are removed and do not count as a downloaded one. Before a downgrade
+  (`--allow-downgrade`), any Lean component files under
+  `<prefix>/libexec/metacodes/` that do not match the target release's pin are
+  removed so older releases do not retain stale Lean binaries (`--check` notes
+  this beforehand without changing disk). A failed download
   is a `warning:` line naming `metacodes lean install [--from <archive>]`; the
   update still exits 0. Otherwise no Lean request is made. `metacodes install
   --upgrade` does the same and takes `--skip-lean` too.

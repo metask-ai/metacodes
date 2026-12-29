@@ -307,7 +307,12 @@ member, `update_source`, and only a development install writes it:
    - **Never `--force`.**
    - **`--allow-downgrade`** goes only to a unit whose `install --help` names
      it, and only when the release is older than the installed version (a
-     development build can be ahead of the latest release; §4.3).
+     development build can be ahead of the latest release; §4.3). Before
+     delegating to an older release whose manifest does not pin the currently
+     installed Lean kernel, `update` removes Lean component files under
+     `<prefix>/libexec/metacodes/` (and removes emptied `libexec/` folders) so
+     downgrades do not leave stale Lean binaries behind; `--check` notes this
+     when Lean files are present without modifying disk.
      **`--release-base`** goes to a unit older than 0.18.2, with CloudBase; a
      newer unit records nothing. Units up to 0.5.0 know neither and do not check
      the order, but update has already decided the order itself.

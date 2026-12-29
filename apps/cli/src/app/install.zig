@@ -999,11 +999,97 @@ fn isLeanKernelFile(path: []const u8) bool {
     return false;
 }
 
-fn isLeanOwnedName(name: []const u8) bool {
-    for ([_][]const u8{ lean_kernel_name, lean_kernel_name ++ ".provenance.json", lean_kernel_name ++ ".build-receipt.json", "install.lock", "staging", "downloads" }) |owned| {
+fn isLeanFileName(name: []const u8) bool {
+    for ([_][]const u8{
+        lean_kernel_name,
+        lean_kernel_name ++ ".provenance.json",
+        lean_kernel_name ++ ".build-receipt.json",
+        "install.lock",
+    }) |owned| {
         if (std.mem.eql(u8, name, owned)) return true;
     }
-    return std.mem.startsWith(u8, name, "retired-") or std.mem.startsWith(u8, name, ".tmp-lean-") or std.mem.endsWith(u8, name, ".old");
+    return false;
+}
+
+fn isLeanDirName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "staging") or
+        std.mem.eql(u8, name, "downloads") or
+        std.mem.startsWith(u8, name, "retired-");
+}
+
+fn isLeanTempName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, ".tmp-lean-");
+}
+
+fn isLeanOwnedName(name: []const u8) bool {
+    return isLeanFileName(name) or isLeanDirName(name) or isLeanTempName(name) or std.mem.endsWith(u8, name, ".old");
+}
+
+pub fn hasPrefixLeanFiles(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) bool {
+    const libexec_dir = std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" }) catch return false;
+    const libexec_z = arena.dupeZ(u8, libexec_dir) catch return false;
+    const st = @import("platform").fs.statNoFollow(libexec_z.ptr) catch return false;
+    if (st.kind != .directory) return false;
+    var dir = std.Io.Dir.cwd().openDir(io, libexec_dir, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (isLeanFileName(entry.name) or isLeanDirName(entry.name) or isLeanTempName(entry.name)) return true;
+    }
+    return false;
+}
+
+pub fn removePrefixLeanForDowngrade(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    target_manifest: UnitManifest,
+    log: *std.Io.Writer,
+) !bool {
+    if (try leanMatchesManifest(arena, io, prefix, target_manifest)) return false;
+    const libexec_dir = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" });
+    const libexec_z = try arena.dupeZ(u8, libexec_dir);
+    const pfs = @import("platform").fs;
+    const st = pfs.statNoFollow(libexec_z.ptr) catch return false;
+    if (st.kind != .directory) return false;
+
+    var names: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = std.Io.Dir.cwd().openDir(io, libexec_dir, .{ .iterate = true }) catch return false;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (isLeanFileName(entry.name) or isLeanDirName(entry.name) or isLeanTempName(entry.name)) {
+                try names.append(arena, try arena.dupe(u8, entry.name));
+            }
+        }
+    }
+
+    var removed = false;
+    const cwd = std.Io.Dir.cwd();
+    for (names.items) |name| {
+        const full = try std.fs.path.join(arena, &.{ libexec_dir, name });
+        const full_z = try arena.dupeZ(u8, full);
+        const entry_stat = pfs.statNoFollow(full_z.ptr) catch continue;
+        if (entry_stat.kind == .directory) {
+            if (isLeanDirName(name) or isLeanTempName(name)) {
+                cwd.deleteTree(io, full) catch |err| {
+                    log.print("warning: could not remove Lean directory {s} before downgrade ({s})\n", .{ full, @errorName(err) }) catch {};
+                    continue;
+                };
+                removed = true;
+            }
+        } else {
+            cwd.deleteFile(io, full) catch |err| {
+                log.print("warning: could not remove Lean file {s} before downgrade ({s})\n", .{ full, @errorName(err) }) catch {};
+                continue;
+            };
+            removed = true;
+        }
+    }
+    removeIfEmpty(io, libexec_dir);
+    removeIfEmpty(io, try std.fs.path.join(arena, &.{ prefix, "libexec" }));
+    return removed;
 }
 
 fn onlyEntry(io: std.Io, parent: std.Io.Dir, name: []const u8) ?std.Io.Dir {
