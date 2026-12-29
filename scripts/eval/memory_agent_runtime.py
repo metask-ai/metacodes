@@ -115,7 +115,7 @@ SCRIPTED_LIFECYCLE_MODE = "native-agent-loop-scripted-lifecycle-smoke"
 PRODUCTION_MODEL_FINGERPRINT = hashlib.sha256(
     stable_json(
         {
-            "endpoint": "https://napi.metask-ai.com/v1/messages",
+            "endpoint": "https://www.metask-ai.com/v1/messages",
             "model": PRODUCTION_MODEL_ID,
             "protocol": "anthropic-messages-sse",
             "provider": PRODUCTION_MODEL_PROVIDER,

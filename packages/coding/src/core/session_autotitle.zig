@@ -1316,7 +1316,7 @@ test "S4: inferProviderId rejects custom Anthropic endpoints and metask custom U
     const a = testing.allocator;
 
     try testing.expectEqualStrings("metask", inferProviderId(null, .anthropic, .{}, null).?);
-    try testing.expectEqualStrings("metask", inferProviderId(null, .anthropic, .{}, "https://napi.metask-ai.com/v1/messages").?);
+    try testing.expectEqualStrings("metask", inferProviderId(null, .anthropic, .{}, "https://www.metask-ai.com/v1/messages").?);
     try testing.expect(inferProviderId(null, .anthropic, .{}, "https://custom-anthropic.example.com/v1/messages") == null);
     try testing.expect(inferProviderId(null, .anthropic, .{}, "http://127.0.0.1:9999") == null);
     try testing.expect(inferProviderId(null, .anthropic, .{ .route = .claude }, "https://custom-anthropic.example.com/v1/messages") == null);
@@ -1336,7 +1336,7 @@ test "S4: inferProviderId rejects custom Anthropic endpoints and metask custom U
         .provider_id = "metask",
         .wire = .anthropic_messages,
         .current_model = "claude-sonnet-4-6",
-        .base_url = "https://napi.metask-ai.com/v1/messages",
+        .base_url = "https://www.metask-ai.com/v1/messages",
         .catalog = &cat,
     }).?;
     try testing.expectEqualStrings(METASK_HAIKU_MODEL_ID, metask_default.model);

@@ -30,11 +30,12 @@ const dialect_mod = @import("api/dialect.zig");
 const auth_header_mod = @import("api/auth_header.zig");
 const credential_mod = @import("api/credential_cell.zig");
 const context_pressure = @import("core/context_pressure.zig");
+const metask_profile = @import("provider/profiles/metask.zig");
 
 /// P0:AnthropicProvider 复用中立 Provider 接口(非 generic)。Client.provider() 产出它
 /// (thunk 转调 + StreamResponse.handle() 中立化)。P1 起 agent_loop 等收 Provider 类型。
 pub const AnthropicProvider = provider_mod.Provider;
-pub const ANTHROPIC_API_URL = "https://napi.metask-ai.com/v1/messages";
+pub const ANTHROPIC_API_URL = metask_profile.BASE_URL ++ "/v1/messages";
 
 /// HTTP 请求结果
 const RequestResult = union(enum) {

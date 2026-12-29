@@ -768,7 +768,7 @@ test "the route outlives the catalog it was resolved from" {
         route = outcome.route;
     }
     defer route.deinit();
-    try std.testing.expectEqualStrings("https://napi.metask-ai.com/v1/messages", route.endpoint_url);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/v1/messages", route.endpoint_url);
 }
 
 test "Metask with no model chosen binds none of its compiled entries and says the model is unchosen" {
@@ -809,7 +809,7 @@ test "a model named on Metask that no list has still routes on its default chann
     var route = outcome.route;
     defer route.deinit();
     try std.testing.expectEqualStrings("glm-5", route.request_model_id);
-    try std.testing.expectEqualStrings("https://napi.metask-ai.com/v1/messages", route.endpoint_url);
+    try std.testing.expectEqualStrings("https://www.metask-ai.com/v1/messages", route.endpoint_url);
     try std.testing.expect(route.model_from_user);
 }
 

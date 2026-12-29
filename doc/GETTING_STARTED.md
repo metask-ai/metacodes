@@ -338,10 +338,11 @@ The ledger uses server-reported token usage only and includes both local and
 Records are schema version 1 NDJSON with unix-millisecond `ts`; failed or
 interrupted responses use zero token counts rather than estimates.
 
-For compatibility, `--api-key` or an explicitly set `METASK_API_KEY` can still
-select the historical `napi.metask-ai.com` API-key route. A stored device-flow
-session supplies its authenticated gateway by default; use `--base-url` or
-`METASK_GATEWAY_URL` when deliberately testing a different gateway.
+`--api-key` or an explicitly set `METASK_API_KEY` selects the API-key route
+instead, at `https://www.metask-ai.com` unless an address is given. A stored
+device-flow session supplies its authenticated gateway by default; use
+`--base-url` or `METASK_GATEWAY_URL` when deliberately testing a different
+gateway.
 
 ## Run it
 

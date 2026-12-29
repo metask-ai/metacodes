@@ -772,7 +772,7 @@ test "catalog offers survive the registry that produced them" {
     defer catalog.deinit();
     try std.testing.expect(catalog.items().len > 0);
     try std.testing.expectEqualStrings(
-        "https://napi.metask-ai.com/v1/messages",
+        "https://www.metask-ai.com/v1/messages",
         catalog.items()[0].endpoint_ref,
     );
 }
