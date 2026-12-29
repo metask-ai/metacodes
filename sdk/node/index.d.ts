@@ -146,6 +146,7 @@ export class AgentCoreError extends Error {
   readonly code: string;
   readonly status: number;
   readonly diagnostic: string;
+  readonly refusal?: Record<string, unknown>;
 }
 
 export interface ModelCapability {
@@ -300,15 +301,18 @@ export interface RuntimeSettings {
   logStderr?: 'allowed' | 'suppressed';
 }
 
+export interface RuntimeOptions {
+  tools?: string[];
+  hostTools?: Tool<any>[];
+  library?: string;
+  preview?: boolean;
+  settings?: RuntimeSettings;
+  sessionsDir?: string;
+}
+
 export class Runtime {
-  constructor(options?: {
-    tools?: string[];
-    hostTools?: Tool<any>[];
-    library?: string;
-    preview?: boolean;
-    settings?: RuntimeSettings;
-    sessionsDir?: string;
-  });
+  constructor(options?: RuntimeOptions);
+  static create(options?: RuntimeOptions): Promise<Runtime>;
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;
@@ -316,11 +320,14 @@ export class Runtime {
   connectConfigured(request: { workspace_root: string; cwd?: string; server?: string }): Record<string, unknown>;
   describeMcp(): Record<string, unknown>;
   listSessions(request: Record<string, unknown>): Record<string, unknown>;
+  listSessionsAsync(request: Record<string, unknown>): Promise<Record<string, unknown>>;
   readMessages(request: Record<string, unknown>): Record<string, unknown>;
   resolveSessionId(request: Record<string, unknown>): Record<string, unknown>;
+  resolveSessionIdAsync(request: Record<string, unknown>): Promise<Record<string, unknown>>;
   renameSession(request: Record<string, unknown>): Record<string, unknown>;
   setArchived(request: Record<string, unknown>): Record<string, unknown>;
   migrateSessions(request: Record<string, unknown>): Record<string, unknown>;
+  migrateSessionsAsync(request: Record<string, unknown>): Promise<Record<string, unknown>>;
   sessionOccupancy(request: Record<string, unknown>): Record<string, unknown>;
   requestHandoff(request: Record<string, unknown>): Record<string, unknown>;
   deleteSession(request: Record<string, unknown>): Record<string, unknown>;

@@ -410,28 +410,50 @@ class AgentCoreError extends Error {
   }
 }
 
+const ASYNC_RUNTIME = Symbol('asyncRuntime');
+
+function prepareRuntime({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir } = {}) {
+  if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+  const processSettings = runtimeSettings(settings, sessionsDir);
+  if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
+  const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
+  if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
+  const nativeApi = loadNative(library);
+  const specs = hostTools.map((hostTool) => ({
+    name: hostTool.name,
+    description: hostTool.description,
+    schema: JSON.stringify(hostTool.inputSchema),
+  }));
+  return { nativeApi, tools: [...tools], hostTools: [...hostTools], specs, preview, processSettings };
+}
+
 class Runtime {
-  /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, settings?: object, sessionsDir?: string}} [options]
-   */
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, settings = {}, sessionsDir } = {}) {
-    if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
-    const processSettings = runtimeSettings(settings, sessionsDir);
-    if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
-    const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
-    if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
-    this._native = loadNative(library);
-    this.tools = [...tools];
-    this.hostTools = [...hostTools];
+  constructor(options = {}) {
+    const deferred = options && options[ASYNC_RUNTIME];
+    const prepared = deferred || prepareRuntime(options);
+    this._native = prepared.nativeApi;
+    this.tools = prepared.tools;
+    this.hostTools = prepared.hostTools;
     this.sessions = new Set();
-    const specs = this.hostTools.map((hostTool) => ({
-      name: hostTool.name,
-      description: hostTool.description,
-      schema: JSON.stringify(hostTool.inputSchema),
-    }));
-    this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args, sessionId, runId, jobId) => {
+    this._dispatch = (kind, handle, index, args, sessionId, runId, jobId) => {
       this._dispatchTool(handle, index, args, { sessionId, runId, jobId: jobId === '' ? null : jobId });
-    }, preview, processSettings);
+    };
+    this._handle = deferred
+      ? null
+      : this._native.runtimeCreate(this.tools, prepared.specs, this._dispatch, prepared.preview, prepared.processSettings);
+  }
+
+  static async create(options = {}) {
+    const prepared = prepareRuntime(options);
+    const runtime = new Runtime({ [ASYNC_RUNTIME]: prepared });
+    runtime._handle = await runtime._native.runtimeCreateAsync(
+      runtime.tools,
+      prepared.specs,
+      runtime._dispatch,
+      prepared.preview,
+      prepared.processSettings,
+    );
+    return runtime;
   }
 
   _dispatchTool(handle, index, args, context) {
@@ -495,12 +517,20 @@ class Runtime {
     return JSON.parse(this._native.runtimeTranscriptListSessions(this._handle, toJson(request, 'listSessions request')));
   }
 
+  async listSessionsAsync(request) {
+    return JSON.parse(await this._native.runtimeTranscriptListSessionsAsync(this._handle, toJson(request, 'listSessions request')));
+  }
+
   readMessages(request) {
     return JSON.parse(this._native.runtimeTranscriptReadMessages(this._handle, toJson(request, 'readMessages request')));
   }
 
   resolveSessionId(request) {
     return JSON.parse(this._native.runtimeTranscriptResolveSessionId(this._handle, toJson(request, 'resolveSessionId request')));
+  }
+
+  async resolveSessionIdAsync(request) {
+    return JSON.parse(await this._native.runtimeTranscriptResolveSessionIdAsync(this._handle, toJson(request, 'resolveSessionId request')));
   }
 
   renameSession(request) {
@@ -513,6 +543,10 @@ class Runtime {
 
   migrateSessions(request) {
     return JSON.parse(this._native.runtimeTranscriptMigrateSessions(this._handle, toJson(request, 'migrateSessions request')));
+  }
+
+  async migrateSessionsAsync(request) {
+    return JSON.parse(await this._native.runtimeTranscriptMigrateSessionsAsync(this._handle, toJson(request, 'migrateSessions request')));
   }
 
   sessionOccupancy(request) {

@@ -2554,3 +2554,101 @@ test('a savedSessionId that cannot be opened creates no session', { skip, timeou
     runtime.close();`);
   assert.equal(fs.existsSync(path.join(home, 'escape')), false);
 });
+
+test('Runtime.create and async transcript operations resolve off the main thread and attach refusals', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { tool } = require(process.env.TEST_SDK);
+    const { startMockProvider } = require(process.env.TEST_SDK + '/test/mock_provider.js');
+    (async () => {
+      const legacySrc = path.join(process.cwd(), 'legacy-src');
+      fs.mkdirSync(legacySrc, { recursive: true });
+      const echo = tool({
+        name: 'echo_async',
+        description: 'echo text',
+        inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+        handler: async ({ text }) => ({ echoed: text }),
+      });
+      const provider = await startMockProvider([
+        ['tool', 'echo_async', { text: 'ok' }],
+        ['text', 'first done'],
+        ['text', 'second done'],
+      ]);
+      try {
+        assert.equal(typeof Runtime.create, 'function');
+        const created = Runtime.create({ tools: [], hostTools: [echo], sessionsDir: 'sessions' });
+        assert.equal(typeof created.then, 'function');
+        const runtime = await created;
+        try {
+          assert.ok(runtime instanceof Runtime);
+          const cwd = process.cwd();
+          const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: cwd, persistTranscript: true, autoTitle: false };
+          const first = runtime.session('mock-model', options);
+          const firstResult = await first.run('first prompt');
+          assert.equal(firstResult.text, 'first done');
+          const firstId = first.describe().session_id;
+          first.renameSession('shared title');
+          first.close();
+
+          const second = runtime.session('mock-model', options);
+          const secondResult = await second.run('second prompt');
+          assert.equal(secondResult.text, 'second done');
+          const secondId = second.describe().session_id;
+          second.renameSession('shared title');
+          second.close();
+
+          const listedSync = runtime.listSessions({ cwd });
+          const listedAsync = await runtime.listSessionsAsync({ cwd });
+          assert.deepEqual(listedAsync.sessions.map((s) => s.session_id), listedSync.sessions.map((s) => s.session_id));
+          assert.equal(listedAsync.sessions.length, 2);
+
+          const migrated = await runtime.migrateSessionsAsync({ source_state_dir: legacySrc, dry_run: true });
+          assert.equal(migrated.outcome, 'completed');
+          assert.deepEqual(migrated.migrated, []);
+          assert.deepEqual(migrated.failed, []);
+
+          const latest = await runtime.resolveSessionIdAsync({ cwd, latest: true });
+          assert.equal(latest.session_id, secondId);
+
+          const isAmbiguous = (err) => {
+            assert.equal(err.code, 'INVALID_ARGUMENT');
+            assert.equal(err.refusal.error, 'ambiguous_session');
+            assert.equal(err.refusal.kind, 'ambiguous_session');
+            const ids = err.refusal.candidates.map((c) => c.session_id).sort();
+            assert.deepEqual(ids, [firstId, secondId].sort());
+            return true;
+          };
+          assert.throws(() => runtime.resolveSessionId({ cwd, query: 'shared title' }), isAmbiguous);
+          await assert.rejects(() => runtime.resolveSessionIdAsync({ cwd, query: 'shared title' }), isAmbiguous);
+          await assert.rejects(
+            () => runtime.resolveSessionIdAsync({ cwd, query: 'no-such-session' }),
+            (err) => err.code === 'INVALID_ARGUMENT' && err.refusal && err.refusal.error === 'no_matching_session',
+          );
+        } finally {
+          runtime.close();
+        }
+      } finally {
+        await provider.close();
+      }
+    })().catch((err) => { console.error(err); process.exit(1); });`);
+});
+
+test('Runtime.create rejects invalid options and close refuses while async transcript calls are active', { skip, timeout: TIMEOUT }, (t) => {
+  runtimeChild(t, `
+    (async () => {
+      await assert.rejects(() => Runtime.create(null), TypeError);
+      await assert.rejects(() => Runtime.create({ tools: [], preview: 'yes' }), TypeError);
+      await assert.rejects(
+        () => Runtime.create({ tools: [], settings: { logFile: 'missing/agent.log' } }),
+        (err) => err.code === 'INVALID_ARGUMENT',
+      );
+      const runtime = await Runtime.create({ tools: [], sessionsDir: 'sessions' });
+      const pending = runtime.listSessionsAsync({ cwd: process.cwd() });
+      assert.throws(() => runtime.close(), { code: 'BUSY' });
+      const listed = await pending;
+      assert.deepEqual(listed.sessions, []);
+      runtime.close();
+      await assert.rejects(() => runtime.listSessionsAsync({ cwd: process.cwd() }), TypeError);
+    })().catch((err) => { console.error(err); process.exit(1); });`);
+});

@@ -480,6 +480,7 @@ typedef struct runtime_s {
     tool_ctx_t *tool_contexts;
     owned_t *tool_strings; /* 3 per tool: name, description, schema */
     uint32_t tool_count;
+    uint32_t async_calls;
     int destroyed;
     mutex_t host_mutex;
     host_call_t *host_calls;
@@ -679,11 +680,82 @@ static int get_runtime_settings(napi_env env, napi_value object, runtime_setting
     return 1;
 }
 
+typedef struct {
+    runtime_t *runtime;
+    runtime_settings_t settings;
+    string_list_t builtin;
+    metask_agentcore_host_tool_v1 *host_tools;
+    metask_agentcore_runtime_config_v1 config;
+    uint32_t status;
+    metask_agentcore_owned_bytes_v1 diagnostic;
+    napi_deferred deferred;
+    napi_async_work work;
+} runtime_create_work_t;
+
+static void free_failed_runtime(runtime_t *runtime) {
+    if (runtime->tsfn != NULL) {
+        napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_abort);
+        runtime->tsfn = NULL;
+    }
+    for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
+    free(runtime->tool_strings);
+    free(runtime->tool_contexts);
+    mutex_destroy(&runtime->host_mutex);
+    free(runtime);
+}
+
+static void runtime_create_execute(napi_env env, void *raw) {
+    (void)env;
+    runtime_create_work_t *work = (runtime_create_work_t *)raw;
+    work->status = g_api->runtime->create(&work->config, NULL, &work->runtime->handle, &work->diagnostic);
+}
+
+static void runtime_create_complete(napi_env env, napi_status completion, void *raw) {
+    runtime_create_work_t *work = (runtime_create_work_t *)raw;
+    free_runtime_settings(&work->settings);
+    free_list(&work->builtin);
+    free(work->host_tools);
+    napi_value external = NULL;
+    if (completion == napi_ok && work->status == METASK_AGENTCORE_STATUS_OK &&
+        napi_create_external(env, work->runtime, runtime_finalize, NULL, &external) == napi_ok) {
+        g_api->buffer_release(&work->diagnostic);
+        napi_resolve_deferred(env, work->deferred, external);
+    } else {
+        napi_value error = NULL;
+        int has_exception = 0;
+        if (completion == napi_ok && work->status == METASK_AGENTCORE_STATUS_OK) {
+            napi_valuetype type = napi_undefined;
+            if (napi_get_and_clear_last_exception(env, &error) == napi_ok &&
+                napi_typeof(env, error, &type) == napi_ok && type != napi_undefined) {
+                has_exception = 1;
+            }
+        }
+        if (work->status == METASK_AGENTCORE_STATUS_OK && work->runtime->handle != NULL) {
+            metask_agentcore_owned_bytes_v1 ignored = {NULL, 0};
+            g_api->runtime->destroy(work->runtime->handle, &ignored);
+            g_api->buffer_release(&ignored);
+        }
+        free_failed_runtime(work->runtime);
+        if (has_exception) {
+            g_api->buffer_release(&work->diagnostic);
+        } else {
+            if (completion != napi_ok || work->status == METASK_AGENTCORE_STATUS_OK)
+                work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+            throw_status(env, "runtime.create", work->status, &work->diagnostic);
+            napi_get_and_clear_last_exception(env, &error);
+        }
+        napi_reject_deferred(env, work->deferred, error);
+    }
+    napi_delete_async_work(env, work->work);
+    free(work);
+}
+
 /* runtimeCreate(tools: string[], hostTools: {name, description, schema}[], dispatch, preview, settings: object | null) */
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
     size_t argc = 5;
     napi_value argv[5];
-    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    void *mode = NULL;
+    napi_get_cb_info(env, info, &argc, argv, NULL, &mode);
     bool preview = false;
     if (argc >= 4 && napi_get_value_bool(env, argv[3], &preview) != napi_ok) {
         napi_throw_type_error(env, NULL, "preview must be a boolean");
@@ -765,6 +837,31 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.host_tools = host_tools;
     config.host_tool_count = host_count;
     config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
+    if (mode != NULL) {
+        runtime_create_work_t *work = (runtime_create_work_t *)calloc(1, sizeof(*work));
+        if (work == NULL) {
+            napi_throw_error(env, NULL, "out of memory");
+            goto fail;
+        }
+        work->runtime = runtime;
+        work->settings = settings;
+        work->builtin = builtin;
+        work->host_tools = host_tools;
+        work->config = config;
+        if (work->settings.value.struct_size != 0) work->config.settings = &work->settings.value;
+        work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+        napi_value promise, name;
+        if (napi_create_string_utf8(env, "AgentCore runtime.create", NAPI_AUTO_LENGTH, &name) != napi_ok ||
+            napi_create_promise(env, &work->deferred, &promise) != napi_ok ||
+            napi_create_async_work(env, NULL, name, runtime_create_execute, runtime_create_complete, work, &work->work) != napi_ok ||
+            napi_queue_async_work(env, work->work) != napi_ok) {
+            if (work->work != NULL) napi_delete_async_work(env, work->work);
+            free(work);
+            napi_throw_error(env, NULL, "cannot queue runtime.create work");
+            goto fail;
+        }
+        return promise;
+    }
     if (settings.value.struct_size != 0) config.settings = &settings.value;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
@@ -773,8 +870,6 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     free(host_tools);
     host_tools = NULL;
     if (status != METASK_AGENTCORE_STATUS_OK) {
-        napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_abort);
-        runtime->tsfn = NULL;
         throw_status(env, "runtime.create", status, &diagnostic);
         goto fail_after_list;
     }
@@ -788,10 +883,7 @@ fail:
     free_list(&builtin);
 fail_after_list:
     free(host_tools);
-    for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
-    free(runtime->tool_strings);
-    free(runtime->tool_contexts);
-    free(runtime);
+    free_failed_runtime(runtime);
     return NULL;
 }
 
@@ -848,8 +940,94 @@ static napi_value runtime_transcript_json(
     return json_output(env, operation, status, &output, &diagnostic);
 }
 
+typedef struct {
+    runtime_t *runtime;
+    const char *operation;
+    metask_agentcore_json_request_fn_v1 fn;
+    owned_t request;
+    uint32_t status;
+    metask_agentcore_owned_bytes_v1 output;
+    metask_agentcore_owned_bytes_v1 diagnostic;
+    napi_deferred deferred;
+    napi_async_work work;
+    napi_ref owner;
+} transcript_work_t;
+
+static void transcript_execute(napi_env env, void *raw) {
+    (void)env;
+    transcript_work_t *work = (transcript_work_t *)raw;
+    work->status = work->fn(work->runtime->handle, view_of(&work->request), &work->output, &work->diagnostic);
+}
+
+static void transcript_complete(napi_env env, napi_status completion, void *raw) {
+    transcript_work_t *work = (transcript_work_t *)raw;
+    work->runtime->async_calls--;
+    free(work->request.ptr);
+    work->request.ptr = NULL;
+    if (completion == napi_ok && work->status == METASK_AGENTCORE_STATUS_OK) {
+        g_api->buffer_release(&work->diagnostic);
+        napi_value value;
+        napi_create_string_utf8(env, work->output.ptr ? (const char *)work->output.ptr : "", (size_t)work->output.len, &value);
+        g_api->buffer_release(&work->output);
+        napi_resolve_deferred(env, work->deferred, value);
+    } else {
+        if (completion != napi_ok) work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+        throw_status(env, work->operation, work->status, &work->diagnostic);
+        attach_refusal(env, &work->output);
+        g_api->buffer_release(&work->output);
+        napi_value error;
+        napi_get_and_clear_last_exception(env, &error);
+        napi_reject_deferred(env, work->deferred, error);
+    }
+    napi_delete_reference(env, work->owner);
+    napi_delete_async_work(env, work->work);
+    free(work);
+}
+
+static napi_value runtime_transcript_json_async(napi_env env, napi_callback_info info, const char *operation, metask_agentcore_json_request_fn_v1 fn) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "runtime and request are required"); return NULL; }
+    runtime_t *runtime = get_runtime(env, argv[0]);
+    if (runtime == NULL) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    transcript_work_t *work = (transcript_work_t *)calloc(1, sizeof(*work));
+    if (work == NULL) { free(request.ptr); napi_throw_error(env, NULL, "out of memory"); return NULL; }
+    work->runtime = runtime;
+    work->operation = operation;
+    work->fn = fn;
+    work->request = request;
+    work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;
+    napi_value promise, name;
+    if (napi_create_string_utf8(env, operation, NAPI_AUTO_LENGTH, &name) != napi_ok ||
+        napi_create_promise(env, &work->deferred, &promise) != napi_ok ||
+        napi_create_reference(env, argv[0], 1, &work->owner) != napi_ok ||
+        napi_create_async_work(env, NULL, name, transcript_execute, transcript_complete, work, &work->work) != napi_ok ||
+        napi_queue_async_work(env, work->work) != napi_ok) {
+        if (work->work != NULL) napi_delete_async_work(env, work->work);
+        if (work->owner != NULL) napi_delete_reference(env, work->owner);
+        free(work->request.ptr);
+        free(work);
+        napi_throw_error(env, NULL, "cannot queue transcript work");
+        return NULL;
+    }
+    runtime->async_calls++;
+    return promise;
+}
+
 static napi_value runtime_transcript_list_sessions(napi_env env, napi_callback_info info) {
     return runtime_transcript_json(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
+}
+static napi_value runtime_transcript_list_sessions_async(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json_async(env, info, "transcript.list_sessions", g_api->transcript->list_sessions);
+}
+static napi_value runtime_transcript_resolve_session_id_async(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json_async(env, info, "transcript.resolve_session_id", g_api->transcript->resolve_session_id);
+}
+static napi_value runtime_transcript_migrate_sessions_async(napi_env env, napi_callback_info info) {
+    return runtime_transcript_json_async(env, info, "transcript.migrate_sessions", g_api->transcript->migrate_sessions);
 }
 
 static napi_value runtime_transcript_read_messages(napi_env env, napi_callback_info info) {
@@ -921,6 +1099,10 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     runtime_t *runtime = get_runtime(env, argv[0]);
     if (runtime == NULL) return NULL;
+    if (runtime->async_calls > 0) {
+        napi_throw_error(env, "BUSY", "an async Runtime operation is still active");
+        return NULL;
+    }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->destroy(runtime->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
@@ -2516,15 +2698,21 @@ NAPI_MODULE_INIT() {
 #endif
     EXPORT("load", load_library);
     EXPORT("runtimeCreate", runtime_create);
+    napi_value create_async;
+    napi_create_function(env, "runtimeCreateAsync", NAPI_AUTO_LENGTH, runtime_create, (void *)1, &create_async);
+    napi_set_named_property(env, exports, "runtimeCreateAsync", create_async);
     EXPORT("runtimeDestroy", runtime_destroy);
     EXPORT("runtimeConnectConfigured", runtime_connect_configured);
     EXPORT("runtimeDescribeMcp", runtime_describe_mcp);
     EXPORT("runtimeTranscriptListSessions", runtime_transcript_list_sessions);
+    EXPORT("runtimeTranscriptListSessionsAsync", runtime_transcript_list_sessions_async);
     EXPORT("runtimeTranscriptReadMessages", runtime_transcript_read_messages);
     EXPORT("runtimeTranscriptResolveSessionId", runtime_transcript_resolve_session_id);
+    EXPORT("runtimeTranscriptResolveSessionIdAsync", runtime_transcript_resolve_session_id_async);
     EXPORT("runtimeTranscriptRenameSession", runtime_transcript_rename_session);
     EXPORT("runtimeTranscriptSetArchived", runtime_transcript_set_archived);
     EXPORT("runtimeTranscriptMigrateSessions", runtime_transcript_migrate_sessions);
+    EXPORT("runtimeTranscriptMigrateSessionsAsync", runtime_transcript_migrate_sessions_async);
     EXPORT("runtimeTranscriptSessionOccupancy", runtime_transcript_session_occupancy);
     EXPORT("runtimeTranscriptDeleteSession", runtime_transcript_delete_session);
     EXPORT("runtimeTranscriptRequestHandoff", runtime_transcript_request_handoff);

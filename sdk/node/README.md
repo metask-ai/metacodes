@@ -312,7 +312,7 @@ The library keeps its state under `~/.metacodes` (or `METACODES_HOME`) unless
 the Runtime names another place, and logs to stderr:
 
 ```js
-const runtime = new metacodes.Runtime({
+const runtime = await metacodes.Runtime.create({
   settings: {
     stateDir: path.join(app.getPath('userData'), 'agent'),
     logLevel: 'info',                // else METACODES_LOG decides
@@ -322,6 +322,10 @@ const runtime = new metacodes.Runtime({
   },
 });
 ```
+
+`Runtime.create()` creates the Runtime off the JavaScript main thread so
+first-run legacy session migration does not block the host event loop;
+`new metacodes.Runtime()` remains available for synchronous startup.
 
 `settings.sessionsDir`, which can also be given as `sessionsDir` beside
 `settings`, moves only the saved sessions; without it they go where
@@ -338,12 +342,20 @@ the other's:
 
 ```js
 const cwd = path.resolve('.');
-const { sessions } = runtime.listSessions({ cwd });
+const { sessions } = await runtime.listSessionsAsync({ cwd });
 const { messages, next_offset } = runtime.readMessages({ cwd, session_id: sessions[0].session_id, limit: 50 });
 
 const session = runtime.session('claude-sonnet-4-5', { workspace: cwd, savedSessionId: sessions[0].session_id });
 await session.run('Where were we?');
 ```
+
+`listSessionsAsync()`, `resolveSessionIdAsync()`, and `migrateSessionsAsync()`
+run on a worker thread without blocking the JavaScript main thread, while
+keeping the same request/result shapes and `error.refusal` payloads (such as
+`ambiguous_session` with `candidates`) as `listSessions()`,
+`resolveSessionId()`, and `migrateSessions()`. Calling `runtime.close()` while
+an async Runtime operation is still in flight throws `BUSY` and leaves the
+Runtime open until the pending call settles.
 
 `savedSessionId` opens that session under its own id, with its history, and
 saves later runs to it; it implies `persistTranscript`. The model and every
