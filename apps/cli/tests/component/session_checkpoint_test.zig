@@ -1118,14 +1118,16 @@ test "L2 product checkpoint: a rev 37 checkpoint already open when the session i
     try session.?.close();
     session = null;
 
-    const written = try file.load();
-    defer a.free(written);
-    const detached = try fixture.restore(server, written, wire.PERMISSION_DEFAULT);
-    defer fixture.destroy(detached);
-    var saved_before = try file.open();
-    const digest = saved_before.digest;
-    saved_before.deinit();
-    _ = try file.save(fixture.api, detached, digest);
+    {
+        const written = try file.load();
+        defer a.free(written);
+        const detached = try fixture.restore(server, written, wire.PERMISSION_DEFAULT);
+        defer fixture.destroy(detached);
+        var saved_before = try file.open();
+        const digest = saved_before.digest;
+        saved_before.deinit();
+        _ = try file.save(fixture.api, detached, digest);
+    }
 
     const legacy_bytes = try file.load();
     defer a.free(legacy_bytes);
@@ -1149,7 +1151,7 @@ test "L2 product checkpoint: a rev 37 checkpoint already open when the session i
     host.allowed_tool_count = tools.len;
     var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
     callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
-    callbacks.on_event = event;
+    callbacks.on_event = Fixture.event;
     var report = std.mem.zeroes(wire.OwnedBytesV1);
     defer fixture.api.bufferRelease()(&report);
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
