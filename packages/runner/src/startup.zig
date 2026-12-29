@@ -970,7 +970,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
         const code = headless.resumeSuspended(app, gpa, resp, config.json_output) catch |err| blk: {
-            std.debug.print("error: headless resume setup failed: {s}\n", .{@errorName(err)});
+            std.debug.print("error: headless resume setup failed: {s}\n", .{headlessSetupFailure(err)});
             break :blk 1;
         };
         app.deinit(); // 同上:reap MCP/LSP 子进程(恢复运行已结束,quiescent)
@@ -1003,7 +1003,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
         }
         var model_failure: ?api_model_error.Detail = null;
         const code = headless.run(app, gpa, p, config.images, config.json_output, &model_failure) catch |err| blk: {
-            std.debug.print("error: headless setup failed: {s}\n", .{@errorName(err)});
+            std.debug.print("error: headless setup failed: {s}\n", .{headlessSetupFailure(err)});
             break :blk 1;
         };
         if (model_failure) |*failure| printNextStep(app, allocator, failure);
@@ -1072,6 +1072,14 @@ fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
     if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
     if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
+    if (err == error.NoSpace) return "not enough disk space; free some space and try again";
+    if (err == error.NoParentDir) return "the session directory does not exist";
+    return @errorName(err);
+}
+
+fn headlessSetupFailure(err: anyerror) []const u8 {
+    if (err == error.NoSpace) return "not enough disk space; free some space and try again";
+    if (err == error.NoParentDir) return "the session directory does not exist";
     return @errorName(err);
 }
 
@@ -2178,4 +2186,12 @@ test "METACODES_ANSWERS set while the process runs names a file under a non-ASCI
     try loadAnswers(a, null);
     try std.testing.expect(answer_queue.wasLoaded());
     try std.testing.expectEqualStrings("y", answer_queue.pop().?);
+}
+
+test "resume and headless setup failure helpers explain full disk and missing directory" {
+    try std.testing.expect(std.mem.indexOf(u8, resumeLoadFailure(error.NoSpace), "disk space") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumeLoadFailure(error.NoParentDir), "directory does not exist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headlessSetupFailure(error.NoSpace), "disk space") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headlessSetupFailure(error.NoParentDir), "directory does not exist") != null);
+    try std.testing.expectEqualStrings("OutOfMemory", headlessSetupFailure(error.OutOfMemory));
 }

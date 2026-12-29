@@ -840,8 +840,7 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
     const hidden = hidden_output.hides(credential_store.classify(allocator, raw_command));
     const aliased_command = try withAliasExports(allocator, ctx.path_aliases, raw_command);
     defer allocator.free(aliased_command);
-    const shell_command: []const u8 = if (hidden) try hidden_output.wrapCommand(allocator, bash_readonly.hostDialect(), aliased_command) else aliased_command;
-    defer if (hidden) allocator.free(shell_command);
+    const shell_command: []const u8 = aliased_command;
     var sandbox_wrap: ?@import("metacodes-guard").sandbox.exec.ShellWrap = null;
     defer if (sandbox_wrap) |*sw| sw.deinit();
     const command: []const u8 = blk: {
@@ -887,6 +886,8 @@ fn executeInner(ctx: *const ToolContext, args: []const u8, attachments: *tool_re
         if (std.mem.eql(u8, v, "true")) {
             if (ctx.jobs) |registry| {
                 const cwd_opt: ?[]const u8 = if (ctx.cwd_abs.len > 0) ctx.cwd_abs else null;
+                const prev_hidden = if (hidden) hidden_output.beginNullStdio() else false;
+                defer if (hidden) hidden_output.endNullStdio(prev_hidden);
                 const spawned = if (watchdogLimitMs(ctx, args, .background)) |limit_ms|
                     registry.spawnBackgroundWatched(command, cwd_opt, ctx.session, limit_ms)
                 else
@@ -1028,6 +1029,8 @@ fn runHidden(
     timeout_ms: u64,
     registry: *@import("../core/job_registry.zig").JobRegistry,
 ) anyerror![]u8 {
+    const prev_hidden = hidden_output.beginNullStdio();
+    defer hidden_output.endNullStdio(prev_hidden);
     const job = registry.spawnSynchronousOwned(command, cwd, ctx.session) catch |e| return describeSpawnFailure(ctx, e, cwd);
     const job_id = job.id;
     const start = nowMs();

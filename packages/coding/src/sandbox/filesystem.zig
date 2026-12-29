@@ -841,6 +841,7 @@ pub fn spawnCwd(ctx: *const ToolContext) ?[]const u8 {
 }
 
 pub fn absolutePath(ctx: *const ToolContext, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(allocator, &.{path});
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.WriteError;
     return std.fs.path.resolve(allocator, &.{ cwd, path });
@@ -940,9 +941,13 @@ fn request(ctx: *const ToolContext, path: []const u8, operation: protocol.Operat
     }
     for (wrapped.argv, 0..) |arg, i| argv[i] = (try allocator.dupeZ(u8, arg)).ptr;
 
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
-    const absolute = try std.fs.path.resolve(allocator, &.{ cwd, path });
+    const absolute = if (std.fs.path.isAbsolute(path))
+        try std.fs.path.resolve(allocator, &.{path})
+    else blk: {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = if (ctx.cwd_abs.len != 0) ctx.cwd_abs else pfs.getCwd(&cwd_buf) orelse return error.SandboxUnavailable;
+        break :blk try std.fs.path.resolve(allocator, &.{ cwd, path });
+    };
     defer allocator.free(absolute);
     // Prepare all memory and environment before fork: the child only makes
     // async-signal-safe syscalls, even when called by an AgentCore host thread.
@@ -1970,4 +1975,58 @@ test "openForWrite on a FIFO returns an error at once instead of waiting for a r
     const ctx: ToolContext = .{ .allocator = a, .cwd_abs = root, .error_detail = &detail };
     try std.testing.expectError(error.NotRegularFile, openForWrite(&ctx, "Write", fifo, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644, false));
     try std.testing.expect(std.mem.indexOf(u8, detail.?, "FIFO") != null);
+}
+
+test "absolute Read, Write, and Edit succeed when cwd_abs is empty and process cwd is deleted" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var saved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved = pfs.getCwd(&saved_buf) orelse return error.SkipZigTest;
+    const saved_z = try a.dupeZ(u8, saved);
+    defer a.free(saved_z);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "dead_cwd");
+    try tmp.dir.createDirPath(std.testing.io, "target");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const dead_cwd = try std.fs.path.joinZ(a, &.{ root, "dead_cwd" });
+    defer a.free(dead_cwd);
+    const target_file = try std.fs.path.join(a, &.{ root, "target", "note.txt" });
+    defer a.free(target_file);
+
+    try std.testing.expectEqual(@as(c_int, 0), pfs.chdir(dead_cwd.ptr));
+    defer _ = pfs.chdir(saved_z.ptr);
+    try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(dead_cwd.ptr));
+
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (pfs.getCwd(&probe_buf) != null) return error.SkipZigTest;
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx: ToolContext = .{ .allocator = a, .read_state = &rs };
+
+    const resolved = try absolutePath(&ctx, a, target_file);
+    defer a.free(resolved);
+    try std.testing.expectEqualStrings(target_file, resolved);
+    try std.testing.expectError(error.WriteError, absolutePath(&ctx, a, "relative.txt"));
+
+    const write_args = try std.fmt.allocPrint(a, "{{\"file_path\":{f},\"content\":\"before\\n\"}}", .{std.json.fmt(target_file, .{})});
+    defer a.free(write_args);
+    const written = try @import("../tools/write.zig").execute(&ctx, write_args);
+    defer a.free(written);
+
+    const read_args = try std.fmt.allocPrint(a, "{{\"file_path\":{f}}}", .{std.json.fmt(target_file, .{})});
+    defer a.free(read_args);
+    const read_out = try @import("../tools/read.zig").execute(&ctx, read_args);
+    defer a.free(read_out);
+    try std.testing.expect(std.mem.indexOf(u8, read_out, "before") != null);
+
+    const edit_args = try std.fmt.allocPrint(a, "{{\"file_path\":{f},\"old_string\":\"before\",\"new_string\":\"after\"}}", .{std.json.fmt(target_file, .{})});
+    defer a.free(edit_args);
+    const edited = try @import("../tools/edit.zig").execute(&ctx, edit_args);
+    defer a.free(edited);
+
+    try TestFixture.expectBytes(target_file, "after\n");
 }

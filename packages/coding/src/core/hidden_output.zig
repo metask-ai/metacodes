@@ -1,7 +1,24 @@
 const std = @import("std");
 const process = @import("platform").process;
+const utf8 = @import("metacodes-base").util.utf8;
 const bash_readonly = @import("metacodes-guard").permission.bash_readonly;
 const credential_store = @import("metacodes-guard").permission.credential_store;
+
+threadlocal var null_stdio_active: bool = false;
+
+pub fn beginNullStdio() bool {
+    const previous = null_stdio_active;
+    null_stdio_active = true;
+    return previous;
+}
+
+pub fn endNullStdio(previous: bool) void {
+    null_stdio_active = previous;
+}
+
+pub fn isNullStdio() bool {
+    return null_stdio_active;
+}
 
 pub fn hides(class: credential_store.Class) bool {
     return switch (class) {
@@ -85,9 +102,62 @@ pub fn writeNoteForOs(writer: *std.Io.Writer, exit: Exit, os_tag: std.Target.Os.
 pub fn wrapCommand(allocator: std.mem.Allocator, dialect: bash_readonly.Dialect, command: []const u8) error{OutOfMemory}![]u8 {
     return switch (dialect) {
         .posix_sh => std.fmt.allocPrint(allocator, "exec >/dev/null 2>&1\n{s}", .{command}),
-        .powershell => std.fmt.allocPrint(allocator, "& {{\n{s}\n}} *> $null", .{command}),
-        .cmd => std.fmt.allocPrint(allocator, "({s}) >nul 2>&1", .{command}),
+        .powershell => wrapPowershell(allocator, command),
+        .cmd => wrapCmd(allocator, command),
     };
+}
+
+fn wrapPowershell(allocator: std.mem.Allocator, command: []const u8) error{OutOfMemory}![]u8 {
+    const repaired = try utf8.repairInvalidUtf8(allocator, command);
+    defer allocator.free(repaired);
+    const utf16 = std.unicode.utf8ToUtf16LeAlloc(allocator, repaired) catch return error.OutOfMemory;
+    defer allocator.free(utf16);
+    const raw = std.mem.sliceAsBytes(utf16);
+    const enc = std.base64.standard.Encoder;
+    const b64 = try allocator.alloc(u8, enc.calcSize(raw.len));
+    defer allocator.free(b64);
+    _ = enc.encode(b64, raw);
+    return std.fmt.allocPrint(allocator, "& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand {s} *> $null; exit $LASTEXITCODE", .{b64});
+}
+
+fn wrapCmd(allocator: std.mem.Allocator, command: []const u8) error{OutOfMemory}![]u8 {
+    var normalized: std.ArrayList(u8) = .empty;
+    defer normalized.deinit(allocator);
+    var first_line = true;
+    var lines = std.mem.splitScalar(u8, command, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (!first_line) try normalized.appendSlice(allocator, " & ");
+        first_line = false;
+        var in_quotes = false;
+        var depth: usize = 0;
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const c = line[i];
+            if (c == '"') {
+                in_quotes = !in_quotes;
+                try normalized.append(allocator, c);
+            } else if (!in_quotes and c == '^' and i + 1 < line.len) {
+                try normalized.append(allocator, c);
+                i += 1;
+                try normalized.append(allocator, line[i]);
+            } else if (!in_quotes and c == '(') {
+                depth += 1;
+                try normalized.append(allocator, c);
+            } else if (!in_quotes and c == ')') {
+                if (depth > 0) {
+                    depth -= 1;
+                    try normalized.append(allocator, c);
+                } else {
+                    try normalized.appendSlice(allocator, "^)");
+                }
+            } else {
+                try normalized.append(allocator, c);
+            }
+        }
+    }
+    return std.fmt.allocPrint(allocator, "({s}) >nul 2>&1", .{normalized.items});
 }
 
 test "the note names the exit code when the command has exited, and says so when it has not" {
@@ -163,4 +233,44 @@ test "a POSIX command is sent to the null device, with its own text after the re
     const wrapped = try wrapCommand(std.testing.allocator, .posix_sh, "security find-generic-password -s x -w");
     defer std.testing.allocator.free(wrapped);
     try std.testing.expectEqualStrings("exec >/dev/null 2>&1\nsecurity find-generic-password -s x -w", wrapped);
+}
+
+test "PowerShell and cmd wrappers avoid raw block syntax errors on multiline and parenthesis commands" {
+    const a = std.testing.allocator;
+    const ps_cmd = "using namespace System\n$p = Get-StoredCredential -Target x\n@\"\nline } with braces\n\"@";
+    const ps_wrapped = try wrapCommand(a, .powershell, ps_cmd);
+    defer a.free(ps_wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, ps_wrapped, "-EncodedCommand ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ps_wrapped, "& {\n") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, ps_wrapped, '\n') == null);
+    const prefix = "& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -EncodedCommand ";
+    const suffix = " *> $null; exit $LASTEXITCODE";
+    try std.testing.expect(std.mem.startsWith(u8, ps_wrapped, prefix));
+    try std.testing.expect(std.mem.endsWith(u8, ps_wrapped, suffix));
+    const b64 = ps_wrapped[prefix.len .. ps_wrapped.len - suffix.len];
+    const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+    const decoded = try a.alloc(u8, decoded_len);
+    defer a.free(decoded);
+    try std.base64.standard.Decoder.decode(decoded, b64);
+    const expected_utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, ps_cmd);
+    defer a.free(expected_utf16);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_utf16), decoded);
+
+    const cmd_wrapped = try wrapCommand(a, .cmd, "echo a)\r\ncmdkey /list\n");
+    defer a.free(cmd_wrapped);
+    try std.testing.expectEqualStrings("(echo a^) & cmdkey /list) >nul 2>&1", cmd_wrapped);
+    try std.testing.expect(std.mem.indexOfScalar(u8, cmd_wrapped, '\n') == null);
+
+    const balanced_cmd = try wrapCommand(a, .cmd, "if exist x (echo ok) & cmdkey /list");
+    defer a.free(balanced_cmd);
+    try std.testing.expectEqualStrings("(if exist x (echo ok) & cmdkey /list) >nul 2>&1", balanced_cmd);
+
+    try std.testing.expect(!isNullStdio());
+    const outer = beginNullStdio();
+    defer endNullStdio(outer);
+    try std.testing.expect(isNullStdio());
+    const inner = beginNullStdio();
+    try std.testing.expect(isNullStdio());
+    endNullStdio(inner);
+    try std.testing.expect(isNullStdio());
 }

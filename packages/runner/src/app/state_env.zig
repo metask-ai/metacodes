@@ -1024,3 +1024,12 @@ test "the template lists every built-in provider's canonical variable, without a
     const uncommented = try parse(arena_state.allocator(), line);
     try testing.expectEqualStrings("", uncommented.assignments[0].value);
 }
+
+test "allowlistFrom ignores a config.json nested 300 levels deep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deep = try json_depth.nested(arena, "{\"provider_catalogs\":{\"custom\":{\"credential_env\":\"DEEP_CATALOG_TOKEN\"}},\"x\":", 300, "}");
+    const allowlist = try allowlistFrom(arena, &registry_mod.BUILTIN_PROFILES, null, deep);
+    try testing.expect(!allowlist.accepts("DEEP_CATALOG_TOKEN"));
+}

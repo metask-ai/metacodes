@@ -1,0 +1,2 @@
+- Replace refused over-deep tool-call arguments with `{}` when replaying session history to providers (and drop any signed thinking block tied to those over-deep arguments) instead of sending >100-level JSON back on later turns.
+- Count nesting levels emitted by custom `jsonStringify` implementations in `json_depth.anyExceeds` so bounded JSON writers reject over-deep custom serializer output before hitting Zig's fixed writer stack limit.
