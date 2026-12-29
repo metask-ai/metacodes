@@ -482,12 +482,12 @@ fn runRelease(
     running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
     outcome.running_sessions = running;
 
+    try delegate(arena, io, prefix, argv.items, log);
     if (plan.action == .downgrade or older_than_installed) {
         if (try install.removePrefixLeanForDowngrade(arena, io, prefix, unit_manifest, log.w)) {
-            log.detail("removed Lean component files from {s} before downgrading to {s}", .{ try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" }), plan.tag });
+            log.detail("removed leftover Lean component files from {s} after downgrading to {s}", .{ try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" }), plan.tag });
         }
     }
-    try delegate(arena, io, prefix, argv.items, log);
     install.removeLegacyTui(arena, io, prefix, unit_manifest, log.w);
     outcome.sdk = sdk_root != null;
     try repinTinyKg(arena, io, options, measurement.manifest, unit_manifest, log, &outcome);

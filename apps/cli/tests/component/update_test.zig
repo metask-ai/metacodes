@@ -3533,3 +3533,53 @@ test "update: --allow-downgrade removes empty libexec dirs for older releases wi
     try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
     try testing.expect(!present(try std.fs.path.join(a, &.{ env.prefix, "libexec" })));
 }
+
+test "update: a failed downgrade leaves the existing Lean installation intact" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(try leanRelease(&env, "0.19.0", "lean-0.19.0"), null);
+    try installedLean(&env, "lean-0.19.0");
+    const prov = try libexecPath(&env, LEAN_KERNEL ++ ".provenance.json");
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = prov, .data = "{\"ok\":true}" });
+    try env.publish(.{ .version = "0.18.2", .extra_files = &legacy_kernels }, false);
+
+    platform.paths.setEnv(EXIT_ENV, "1");
+    try testing.expectError(error.InstallFailed, env.run(.{ .version = "0.18.2", .allow_downgrade = true }));
+    platform.paths.unsetEnv(EXIT_ENV);
+
+    try testing.expectEqualStrings("lean-0.19.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expectEqualStrings("{\"ok\":true}", try readText(&env, prov));
+    try testing.expectEqualStrings("0.19.0", (try install.measure(env.arena(), testing.io, env.prefix)).installedVersion());
+}
+
+test "update: cross-version downgrade replaces Lean with the target version's matching kernel and cleans mismatched leftovers" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+
+    try env.installDirect(try leanRelease(&env, "0.20.0", "lean-0.20.0"), null);
+    try installedLean(&env, "lean-0.20.0");
+    const retired = try libexecPath(&env, "retired-old" ++ std.fs.path.sep_str ++ LEAN_KERNEL);
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(retired).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = retired, .data = "old" });
+    const tmp_leftover = try libexecPath(&env, ".tmp-lean-old");
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = tmp_leftover, .data = "tmp" });
+
+    try env.publish(try leanRelease(&env, "0.19.0", "lean-0.19.0"), false);
+    try serveLean(&env, "lean-0.19.0");
+
+    const replaced = try env.run(.{ .version = "0.19.0", .allow_downgrade = true });
+    try testing.expectEqual(update.Action.downgrade, replaced.action);
+    try testing.expect(env.mirror.requested("/lean/kernel"));
+    try testing.expectEqualStrings("lean-0.19.0", try readText(&env, try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expect(!present(try libexecPath(&env, "retired-old")));
+    try testing.expect(!present(tmp_leftover));
+
+    try env.publish(try leanRelease(&env, "0.18.5", "lean-0.18.5"), false);
+    const skipped = try env.run(.{ .version = "0.18.5", .allow_downgrade = true, .skip_lean = true });
+    try testing.expectEqual(update.Action.downgrade, skipped.action);
+    try testing.expect(!present(try libexecPath(&env, LEAN_KERNEL)));
+    try testing.expect(!present(try std.fs.path.join(a, &.{ env.prefix, "libexec" })));
+}

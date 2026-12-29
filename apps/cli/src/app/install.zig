@@ -1046,7 +1046,7 @@ pub fn removePrefixLeanForDowngrade(
     target_manifest: UnitManifest,
     log: *std.Io.Writer,
 ) !bool {
-    if (try leanMatchesManifest(arena, io, prefix, target_manifest)) return false;
+    const keep_kernel = manifestHasPath(target_manifest, lean_kernel_rel) or try leanMatchesManifest(arena, io, prefix, target_manifest);
     const libexec_dir = try std.fs.path.join(arena, &.{ prefix, "libexec", "metacodes" });
     const libexec_z = try arena.dupeZ(u8, libexec_dir);
     const pfs = @import("platform").fs;
@@ -1059,7 +1059,11 @@ pub fn removePrefixLeanForDowngrade(
         defer dir.close(io);
         var it = dir.iterate();
         while (it.next(io) catch null) |entry| {
-            if (isLeanFileName(entry.name) or isLeanDirName(entry.name) or isLeanTempName(entry.name)) {
+            const removable = if (keep_kernel)
+                isLeanDirName(entry.name) or isLeanTempName(entry.name)
+            else
+                isLeanFileName(entry.name) or isLeanDirName(entry.name) or isLeanTempName(entry.name);
+            if (removable) {
                 try names.append(arena, try arena.dupe(u8, entry.name));
             }
         }
@@ -1074,14 +1078,14 @@ pub fn removePrefixLeanForDowngrade(
         if (entry_stat.kind == .directory) {
             if (isLeanDirName(name) or isLeanTempName(name)) {
                 cwd.deleteTree(io, full) catch |err| {
-                    log.print("warning: could not remove Lean directory {s} before downgrade ({s})\n", .{ full, @errorName(err) }) catch {};
+                    log.print("warning: could not remove Lean directory {s} after downgrade ({s})\n", .{ full, @errorName(err) }) catch {};
                     continue;
                 };
                 removed = true;
             }
         } else {
             cwd.deleteFile(io, full) catch |err| {
-                log.print("warning: could not remove Lean file {s} before downgrade ({s})\n", .{ full, @errorName(err) }) catch {};
+                log.print("warning: could not remove Lean file {s} after downgrade ({s})\n", .{ full, @errorName(err) }) catch {};
                 continue;
             };
             removed = true;

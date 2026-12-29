@@ -1,1 +1,1 @@
-- Remove mismatched or unneeded Lean component files under `<prefix>/libexec/metacodes/` before `metacodes update --allow-downgrade` delegates to an older release, and note the pending removal in `metacodes update --check`.
+- Clean mismatched leftover Lean component files under `<prefix>/libexec/metacodes/` after `metacodes update --allow-downgrade` succeeds (preserving the existing Lean install if downgrade fails and letting cross-version downgrades install the target version's matching Lean kernel), and note the pending cleanup in `metacodes update --check`.
