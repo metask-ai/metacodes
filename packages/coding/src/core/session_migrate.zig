@@ -8,6 +8,7 @@ const util_time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
+const goal = @import("metacodes-guard").core.goal;
 const transcript = @import("transcript.zig");
 const session_lock = @import("session_lock.zig");
 const file_lock = @import("metacodes-base").util.file_lock;
@@ -1242,6 +1243,13 @@ fn fingerprintSessionEntries(allocator: std.mem.Allocator, hasher: *std.hash.Wyh
             continue;
         };
         hashStat(hasher, tr_st);
+        const goal_z = std.fmt.bufPrintZ(&transcript_buf, "{s}/goal.json", .{path_z}) catch continue;
+        if (pfs.statNoFollowByHandle(goal_z.ptr)) |goal_st| {
+            hasher.update("\x00goal\x00");
+            hashStat(hasher, goal_st);
+        } else |err| {
+            if (err != error.NotFound) unreadable.* = true;
+        }
     }
 }
 
@@ -2250,8 +2258,9 @@ fn refreshOneCopy(
 ) error{OutOfMemory}!RefreshResult {
     switch (try compareTranscripts(allocator, src_session_dir, dst_session_dir)) {
         .not_comparable => return .{ .kind = .not_comparable },
-        .identical, .target_extends => return .{ .kind = .skipped },
+        .target_extends => return .{ .kind = .skipped },
         .diverged => return .{ .kind = .diverged },
+        .identical => if (!try goalShouldRefresh(allocator, src_session_dir, dst_session_dir, false)) return .{ .kind = .skipped },
         .source_extends => {},
     }
 
@@ -2296,20 +2305,40 @@ fn refreshOneCopy(
 
     const locked_signature = try legacyTranscriptSignature(allocator, src_session_dir);
     switch (try compareTranscripts(allocator, src_session_dir, dst_session_dir)) {
-        .source_extends => {},
+        .source_extends => {
+            var stats: CopyStats = .{ .tracker = tracker };
+            refreshSessionFiles(allocator, src_session_dir, dst_session_dir, &stats) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                builder.compare_incomplete = true;
+                try builder.recordFailed(name, copyErrorReason(err));
+                return .{ .kind = .failed };
+            };
+            return .{ .kind = .refreshed, .signature = locked_signature };
+        },
+        .identical => {
+            if (!try goalShouldRefresh(allocator, src_session_dir, dst_session_dir, false)) {
+                return .{ .kind = .skipped, .signature = locked_signature };
+            }
+            var stats: CopyStats = .{ .tracker = tracker };
+            if (builtin.is_test) if (testing_hooks.before_target_replace) |hook| hook(dst_session_dir);
+            refreshGoal(allocator, src_session_dir, dst_session_dir, false, &stats) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                builder.compare_incomplete = true;
+                try builder.recordFailed(name, copyErrorReason(err));
+                return .{ .kind = .failed };
+            };
+            fsyncDirectory(allocator, dst_session_dir) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                builder.compare_incomplete = true;
+                try builder.recordFailed(name, copyErrorReason(err));
+                return .{ .kind = .failed };
+            };
+            return .{ .kind = .refreshed, .signature = locked_signature };
+        },
         .diverged => return .{ .kind = .diverged, .signature = locked_signature },
-        .identical, .target_extends => return .{ .kind = .skipped, .signature = locked_signature },
+        .target_extends => return .{ .kind = .skipped, .signature = locked_signature },
         .not_comparable => return .{ .kind = .not_comparable },
     }
-
-    var stats: CopyStats = .{ .tracker = tracker };
-    refreshSessionFiles(allocator, src_session_dir, dst_session_dir, &stats) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        builder.compare_incomplete = true;
-        try builder.recordFailed(name, copyErrorReason(err));
-        return .{ .kind = .failed };
-    };
-    return .{ .kind = .refreshed, .signature = locked_signature };
 }
 
 const SIGNATURE_TAIL_BYTES: u64 = 4096;
@@ -2328,7 +2357,16 @@ fn legacyTranscriptSignature(allocator: std.mem.Allocator, session_dir: []const 
         if (pfs.lseek(fd, @intCast(info.size - tail_len), .set) < 0) return null;
         if (!readExact(fd, buf[0..@intCast(tail_len)])) return null;
     }
-    return .{ .size = info.size, .tail = std.hash.Wyhash.hash(HASH_SEED_V2, buf[0..@intCast(tail_len)]) };
+    var hasher = std.hash.Wyhash.init(HASH_SEED_V2);
+    hasher.update(buf[0..@intCast(tail_len)]);
+    const goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{session_dir}, 0);
+    defer allocator.free(goal_z);
+    if (try readSmallFile(allocator, goal_z, MAX_META_READ_BYTES)) |goal_bytes| {
+        defer allocator.free(goal_bytes);
+        hasher.update("\x00goal\x00");
+        hasher.update(goal_bytes);
+    }
+    return .{ .size = info.size, .tail = hasher.final() };
 }
 
 fn compareTranscripts(allocator: std.mem.Allocator, src_session_dir: []const u8, dst_session_dir: []const u8) error{OutOfMemory}!Relation {
@@ -2412,7 +2450,7 @@ fn refreshSessionFiles(allocator: std.mem.Allocator, src_dir: []const u8, dst_di
 
     for (entries) |name| {
         if (isSkippedSessionEntry(0, name) or std.mem.endsWith(u8, name, ".tmp")) continue;
-        if (std.mem.eql(u8, name, "transcript.jsonl") or std.mem.eql(u8, name, "meta.json")) continue;
+        if (std.mem.eql(u8, name, "transcript.jsonl") or std.mem.eql(u8, name, "meta.json") or std.mem.eql(u8, name, "goal.json")) continue;
         const src_child_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ src_dir, name }, 0);
         defer allocator.free(src_child_z);
         const st = pfs.statNoFollow(src_child_z.ptr) catch return error.StatFailed;
@@ -2431,7 +2469,65 @@ fn refreshSessionFiles(allocator: std.mem.Allocator, src_dir: []const u8, dst_di
     if (builtin.is_test) if (testing_hooks.before_target_replace) |hook| hook(dst_dir);
     try installFileCopy(allocator, src_transcript_z, dst_dir, "transcript.jsonl", .replace, null, stats);
     try refreshMeta(allocator, src_dir, dst_dir, stats);
+    try refreshGoal(allocator, src_dir, dst_dir, true, stats);
     try fsyncDirectory(allocator, dst_dir);
+}
+
+fn goalShouldRefresh(
+    allocator: std.mem.Allocator,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    allow_install_missing: bool,
+) error{OutOfMemory}!bool {
+    const src_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{src_dir}, 0);
+    defer allocator.free(src_goal_z);
+    const src_st = pfs.statNoFollow(src_goal_z.ptr) catch return false;
+    if (src_st.kind != .regular) return false;
+    const dst_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{dst_dir}, 0);
+    defer allocator.free(dst_goal_z);
+    const dst_st = pfs.statNoFollow(dst_goal_z.ptr) catch |err| return err == error.NotFound and allow_install_missing;
+    if (dst_st.kind != .regular) return false;
+    const src_bytes = (try readSmallFile(allocator, src_goal_z, MAX_META_READ_BYTES)) orelse return false;
+    defer allocator.free(src_bytes);
+    const dst_bytes = (try readSmallFile(allocator, dst_goal_z, MAX_META_READ_BYTES)) orelse return false;
+    defer allocator.free(dst_bytes);
+    if (std.mem.eql(u8, src_bytes, dst_bytes)) return false;
+    var src_goal = goal.decode(allocator, src_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return false;
+    };
+    defer src_goal.deinit(allocator);
+    var dst_goal = goal.decode(allocator, dst_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return true;
+    };
+    defer dst_goal.deinit(allocator);
+    if (src_goal.updated_at_ms != dst_goal.updated_at_ms) return src_goal.updated_at_ms > dst_goal.updated_at_ms;
+    return if (allow_install_missing) src_st.modified_ns >= dst_st.modified_ns else src_st.modified_ns > dst_st.modified_ns;
+}
+
+fn refreshGoal(
+    allocator: std.mem.Allocator,
+    src_dir: []const u8,
+    dst_dir: []const u8,
+    allow_install_missing: bool,
+    stats: *CopyStats,
+) CopyError!void {
+    const src_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{src_dir}, 0);
+    defer allocator.free(src_goal_z);
+    const src_st = pfs.statNoFollow(src_goal_z.ptr) catch return;
+    if (src_st.kind != .regular) return;
+    const dst_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{dst_dir}, 0);
+    defer allocator.free(dst_goal_z);
+    if (!pfs.exists(dst_goal_z.ptr)) {
+        if (allow_install_missing) {
+            try installFileCopy(allocator, src_goal_z, dst_dir, "goal.json", .no_replace, null, stats);
+        }
+        return;
+    }
+    if (try goalShouldRefresh(allocator, src_dir, dst_dir, allow_install_missing)) {
+        try installFileCopy(allocator, src_goal_z, dst_dir, "goal.json", .replace, null, stats);
+    }
 }
 
 fn refreshMeta(allocator: std.mem.Allocator, src_dir: []const u8, dst_dir: []const u8, stats: *CopyStats) CopyError!void {
@@ -4141,6 +4237,115 @@ test "L2 session_migrate: a moved session keeps its goal and the anchor beside i
     }
     try std.testing.expect(isSkippedSessionEntry(0, session_lock.FILE_NAME));
     try std.testing.expect(!isSkippedSessionEntry(0, "goal.anchor"));
+}
+
+test "L2 session_migrate: refreshing a legacy-extended session updates goal.json when edited during downgrade" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/goal-downgrade");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const dst_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(dst_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"goal\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr1 = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const tr2 = tr1 ++ "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"two\"}]}\n";
+    const tr3 = tr2 ++ "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"three\"}]}\n";
+    const goal_blue = "{\"id\":\"019a00000000000000000001\",\"objective\":\"ship the blue widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":1000}\n";
+    const goal_red = "{\"id\":\"019a00000000000000000001\",\"objective\":\"ship the red widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":2000}\n";
+    const goal_green = "{\"id\":\"019a00000000000000000001\",\"objective\":\"ship the green widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":3000}\n";
+
+    try testWriteFile(allocator, src_dir, "meta.json", meta);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr1);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_blue);
+
+    var first = try runStartupMigration(allocator, old_root, new_root);
+    defer first.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), first.report.migrated.len);
+
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr2);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_red);
+
+    var second = try runStartupMigration(allocator, old_root, new_root);
+    defer second.deinit(allocator);
+    try std.testing.expect(!second.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), second.report.refreshed.len);
+    const dst_goal_red = try testReadFile(allocator, dst_dir, "goal.json");
+    defer allocator.free(dst_goal_red);
+    try std.testing.expectEqualStrings(goal_red, dst_goal_red);
+
+    try testWriteFile(allocator, dst_dir, "goal.json", goal_green);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr3);
+
+    var third = try runStartupMigration(allocator, old_root, new_root);
+    defer third.deinit(allocator);
+    try std.testing.expect(!third.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), third.report.refreshed.len);
+    const dst_goal_kept = try testReadFile(allocator, dst_dir, "goal.json");
+    defer allocator.free(dst_goal_kept);
+    try std.testing.expectEqualStrings(goal_green, dst_goal_kept);
+}
+
+test "L2 session_migrate: editing only goal.json during downgrade refreshes the shared copy without resurrecting a cleared goal" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const old_root = try std.fmt.allocPrint(allocator, "{s}/old", .{base});
+    defer allocator.free(old_root);
+    const new_root = try std.fmt.allocPrint(allocator, "{s}/new", .{base});
+    defer allocator.free(new_root);
+
+    const cwd_hash = transcript.hashCwd("/work/goal-only-downgrade");
+    const sid = transcript.genSessionId();
+    const src_dir = try transcript.sessionDirForHash(allocator, .{ .path = old_root }, cwd_hash[0..], sid);
+    defer allocator.free(src_dir);
+    const dst_dir = try transcript.sessionDirForHash(allocator, .{ .path = new_root }, cwd_hash[0..], sid);
+    defer allocator.free(dst_dir);
+
+    const meta = "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":5,\"message_count\":1,\"title_guess\":\"goal\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const tr = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"one\"}]}\n";
+    const goal_blue = "{\"id\":\"019a00000000000000000002\",\"objective\":\"ship the blue widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":1000}\n";
+    const goal_red = "{\"id\":\"019a00000000000000000002\",\"objective\":\"ship the red widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":2000}\n";
+    const goal_later = "{\"id\":\"019a00000000000000000002\",\"objective\":\"ship the yellow widget\",\"status\":\"active\",\"token_budget\":null,\"tokens_used\":0,\"time_used_ms\":0,\"created_at_ms\":1000,\"updated_at_ms\":2500}\n";
+
+    try testWriteFile(allocator, src_dir, "meta.json", meta);
+    try testWriteFile(allocator, src_dir, "transcript.jsonl", tr);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_blue);
+
+    var first = try runStartupMigration(allocator, old_root, new_root);
+    defer first.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), first.report.migrated.len);
+
+    try testWriteFile(allocator, src_dir, "goal.json", goal_red);
+
+    var second = try runStartupMigration(allocator, old_root, new_root);
+    defer second.deinit(allocator);
+    try std.testing.expect(!second.skipped_unchanged);
+    try std.testing.expectEqual(@as(usize, 1), second.report.refreshed.len);
+    const dst_goal_red = try testReadFile(allocator, dst_dir, "goal.json");
+    defer allocator.free(dst_goal_red);
+    try std.testing.expectEqualStrings(goal_red, dst_goal_red);
+
+    const dst_goal_z = try std.fmt.allocPrintSentinel(allocator, "{s}/goal.json", .{dst_dir}, 0);
+    defer allocator.free(dst_goal_z);
+    try pfs.unlinkPath(dst_goal_z.ptr);
+    try testWriteFile(allocator, src_dir, "goal.json", goal_later);
+
+    var third = try runStartupMigration(allocator, old_root, new_root);
+    defer third.deinit(allocator);
+    try std.testing.expect(!pfs.exists(dst_goal_z.ptr));
 }
 
 test "L2 session_migrate: refresh and heal create and hold the target session.lock and the transcript writer lock while they replace target files" {
