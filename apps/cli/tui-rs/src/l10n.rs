@@ -218,6 +218,32 @@ fn image_limit_notification(message: &str) -> Option<String> {
     if message == english::IMAGE_LIMIT_ABORTED_SHORT {
         return Some(image_limit_aborted_short().to_string());
     }
+    if message == english::IMAGE_LIMIT_REPLACED_ONE_SHORT {
+        return Some(image_limit_replaced_one_short().to_string());
+    }
+    if message == english::IMAGE_LIMIT_REPLACED_MANY_SHORT {
+        return Some(image_limit_replaced_many_short().to_string());
+    }
+    if let Some(rest) = message.strip_prefix(
+        "image limit: replaced 1 earlier image in conversation history with a placeholder (",
+    ) {
+        let body = rest.strip_suffix("-byte image budget")?;
+        let (bytes, budget) = body.split_once(" bytes) to fit the ")?;
+        if !is_digits(bytes) || !is_digits(budget) {
+            return None;
+        }
+        return Some(image_limit_replaced_one(&bytes, &budget));
+    }
+    if let Some(rest) = message.strip_prefix("image limit: replaced ") {
+        let (count, rest) =
+            rest.split_once(" earlier images in conversation history with placeholders (")?;
+        let body = rest.strip_suffix("-byte image budget")?;
+        let (bytes, budget) = body.split_once(" bytes total) to fit the ")?;
+        if !is_digits(count) || !is_digits(bytes) || !is_digits(budget) {
+            return None;
+        }
+        return Some(image_limit_replaced_many(&count, &bytes, &budget));
+    }
     if let Some(rest) = message.strip_prefix(
         "request aborted: message history still exceeds request cap after clearing images (",
     ) {
@@ -242,6 +268,7 @@ fn image_limit_notification(message: &str) -> Option<String> {
         if !is_digits(budget) {
             return None;
         }
+        let rest = rest.strip_suffix(" bytes")?;
         let (rest, bytes) = rest.rsplit_once(", ")?;
         if !is_digits(bytes) {
             return None;
@@ -308,7 +335,10 @@ fn image_limit_notification(message: &str) -> Option<String> {
     None
 }
 
-const LEAN_REFUSAL_REASONS: [(&str, fn() -> &'static str); 23] = [
+type LocalizedText = fn() -> &'static str;
+type LeanRefusalReason = (&'static str, LocalizedText);
+
+const LEAN_REFUSAL_REASONS: [LeanRefusalReason; 23] = [
     (
         english::LEAN_REFUSAL_DIGEST_MISMATCH,
         lean_refusal_digest_mismatch,
