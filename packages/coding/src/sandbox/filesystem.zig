@@ -2280,7 +2280,7 @@ test "expectSameFile reports actual errno when verification open fails with non-
     fixture.clearDetail();
     try std.testing.expectError(error.PermissionDenied, expectSameFile(&fixture.ctx, "read.txt/child", read));
     try std.testing.expect(std.mem.indexOf(u8, fixture.detail.?, "failed while verifying the file before writing") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fixture.detail.?, "ENOTDIR") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fixture.detail.?, "NOTDIR") != null);
 }
 
 test "sandboxed directory outside write scope stays SandboxAccessDenied while allowed directory reports IsADirectory" {

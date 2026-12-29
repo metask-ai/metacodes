@@ -961,7 +961,8 @@ fn targetExists(ctx: *const ToolContext, abs: []const u8) !bool {
 fn refuseTarget(ctx: *const ToolContext, comptime verb: []const u8, path: []const u8, err: anyerror) anyerror {
     if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong) return err;
     if (filesystem.enabled(ctx) and err != error.FileNotFound) {
-        setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' in the sandbox ({s}): the sandbox does not let this session read it, or it is not a regular file. No file was changed.", .{ path, @errorName(err) });
+        const has_detail = if (ctx.error_detail) |slot| slot.* != null else false;
+        if (!has_detail) setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' in the sandbox ({s}): the sandbox does not let this session read it, or it is not a regular file. No file was changed.", .{ path, @errorName(err) });
         return err;
     }
     setDetail(ctx, ctx.allocator, "apply_patch: cannot " ++ verb ++ " '{s}' (not found)", .{path});
@@ -1429,6 +1430,7 @@ fn readFileArena(ctx: *const ToolContext, arena: std.mem.Allocator, abs: []const
     try filesystem.checkPathLength(ctx, abs);
     try filesystem.expectRegularOrMissing(ctx, abs);
     const fd = filesystem.openReadForWrite(ctx, abs) catch |err| {
+        if (err == error.IsADirectory and filesystem.enabled(ctx)) return error.SandboxAccessDenied;
         if (err == error.NotRegularFile or err == error.IsADirectory or err == error.PathTooLong or err == error.NameTooLong or filesystem.enabled(ctx)) return err;
         if (pfs.lastErrnoIs(.NAMETOOLONG)) return filesystem.refuseNameTooLong(ctx, abs);
         if (pfs.lastErrnoIs(.ISDIR)) return filesystem.refuseDirectory(ctx, abs, false);
