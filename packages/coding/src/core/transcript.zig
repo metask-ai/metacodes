@@ -1156,9 +1156,11 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
     var scanner = std.json.Scanner.initCompleteInput(nesting.allocator(), record);
     defer scanner.deinit();
     if ((scanner.next() catch return null) != .object_begin) return null;
-    var line: BoundedBytes = .{};
+    var name: BoundedBytes = .{};
+    var args: BoundedBytes = .{};
     var value: BoundedBytes = .{};
     var named = false;
+    var saw_args = false;
     while (true) {
         const key = switch (scanner.next() catch return null) {
             .object_end => break,
@@ -1166,12 +1168,11 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
             else => return null,
         };
         if (std.mem.eql(u8, key, "invocation_name")) {
-            if (named or !readJsonString(&scanner, &value)) return null;
-            line.put("/");
-            line.put(value.slice());
+            if (named or !readJsonString(&scanner, &name)) return null;
             named = true;
         } else if (std.mem.eql(u8, key, "arguments")) {
-            if (!named or (scanner.next() catch return null) != .object_begin) return null;
+            if (saw_args or (scanner.next() catch return null) != .object_begin) return null;
+            saw_args = true;
             while (true) {
                 const argument_key = switch (scanner.next() catch return null) {
                     .object_end => break,
@@ -1185,13 +1186,17 @@ fn skillInvocationTitle(record: []const u8, buf: *TitleBuffer) ?[]const u8 {
                 if ((scanner.next() catch return null) != .array_begin) return null;
                 while ((scanner.peekNextTokenType() catch return null) != .array_end) {
                     if (!readJsonString(&scanner, &value)) return null;
-                    appendArgument(&line, &value);
+                    appendArgument(&args, &value);
                 }
                 _ = scanner.next() catch return null;
             }
         } else scanner.skipValue() catch return null;
     }
     if (!named or (scanner.next() catch return null) != .end_of_document) return null;
+    var line: BoundedBytes = .{};
+    line.put("/");
+    line.put(name.slice());
+    line.put(args.slice());
     return utf8.pagePrefix(printableTitle(line.slice(), buf), TITLE_MAX_BYTES);
 }
 
@@ -8002,4 +8007,18 @@ test "a delete that names the version it means removes only that version, wherev
     try std.testing.expect(outcome.legacy_retained == null);
     try std.testing.expect(!hasTranscriptFile(rig.writer.dir));
     try std.testing.expect(isSessionDeleted(shared, id.asSlice()));
+}
+
+test "skillInvocationTitle accepts arbitrary JSON key order and rejects duplicates or missing name (#1795)" {
+    var buf: TitleBuffer = undefined;
+    const reordered = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"extra\":1,\"values\":[\"pr\",\"1795\",\"needs quote\"]},\"invocation_name\":\"review\"}";
+    try std.testing.expectEqualStrings("/review pr 1795 \"needs quote\"", skillInvocationTitle(reordered, &buf).?);
+    const ordered = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"review\",\"arguments\":{\"values\":[\"pr\"]}}";
+    try std.testing.expectEqualStrings("/review pr", skillInvocationTitle(ordered, &buf).?);
+    const dup_args = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]},\"arguments\":{\"values\":[\"b\"]},\"invocation_name\":\"review\"}";
+    try std.testing.expect(skillInvocationTitle(dup_args, &buf) == null);
+    const dup_name = "{\"type\":\"metask.skill-invocation/v1\",\"invocation_name\":\"a\",\"invocation_name\":\"b\"}";
+    try std.testing.expect(skillInvocationTitle(dup_name, &buf) == null);
+    const missing_name = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]}}";
+    try std.testing.expect(skillInvocationTitle(missing_name, &buf) == null);
 }

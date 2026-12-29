@@ -65,6 +65,14 @@ pub const JobKind = union(enum) {
 
 pub const INPUT_STALL_QUIET_MS: u64 = 45_000;
 const SWEEP_MAX_WAIT_MS: u64 = 250;
+const MAX_BACKGROUND_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
+const SPOOL_CAP_NOTICE = "\n[metacodes: background job stopped — output exceeded spool cap]\n";
+var test_max_background_spool_bytes: ?u64 = null;
+
+fn maxBackgroundSpoolBytes() u64 {
+    if (@import("builtin").is_test) if (test_max_background_spool_bytes) |limit| return limit;
+    return MAX_BACKGROUND_SPOOL_BYTES;
+}
 const STOP_WAIT_SLICE_MS: u64 = 10;
 
 pub const Supervision = enum {
@@ -356,15 +364,101 @@ pub const JobRegistry = struct {
         self.claimExpired(null, clock.nowMs(), steps);
         self.sendTerm(steps.items, clock);
         self.killDue(clock.nowMs());
+        self.stopSpoolOverflow();
+    }
+
+    const SpoolProbe = struct {
+        id: [12]u8,
+        proc: process.ProcHandle,
+        stdout: pfs.FileRef,
+        stderr: pfs.FileRef,
+    };
+
+    const SpoolOverflow = struct {
+        step: ExpiryStep,
+        target: pfs.FileRef,
+    };
+
+    fn stopSpoolOverflow(self: *JobRegistry) void {
+        const limit = maxBackgroundSpoolBytes();
+        var probes: std.ArrayList(SpoolProbe) = .empty;
+        defer probes.deinit(self.allocator);
+        {
+            self.lock();
+            defer self.unlock();
+            for (self.jobs.items) |*entry| {
+                if (entry.status != .running or entry.stop_in_progress or entry.spool_released) continue;
+                if (entry.retention != .background or entry.kind != .plain) continue;
+                probes.append(self.allocator, .{
+                    .id = entry.id,
+                    .proc = entry.proc,
+                    .stdout = entry.stdoutSpool(),
+                    .stderr = entry.stderrSpool(),
+                }) catch break;
+            }
+        }
+        if (probes.items.len == 0) return;
+
+        var overflows: std.ArrayList(SpoolOverflow) = .empty;
+        defer overflows.deinit(self.allocator);
+        var steps: std.ArrayList(ExpiryStep) = .empty;
+        defer steps.deinit(self.allocator);
+
+        for (probes.items) |probe| {
+            const out_size = spoolFileSize(.{ .ref = probe.stdout }) catch 0;
+            const err_size = spoolFileSize(.{ .ref = probe.stderr }) catch 0;
+            if (out_size +| err_size <= limit) continue;
+            self.lock();
+            const claimed = blk: {
+                const entry = self.getPtrLocked(probe.id[0..]) orelse break :blk false;
+                if (entry.status != .running or entry.stop_in_progress or entry.spool_released) break :blk false;
+                entry.stop_in_progress = true;
+                break :blk true;
+            };
+            self.unlock();
+            if (!claimed) continue;
+            log.warn("job", "bg spool cap reached id={s} stdout={d} stderr={d} limit={d}", .{ probe.id[0..], out_size, err_size, limit });
+            const target = if (err_size > out_size) probe.stderr else probe.stdout;
+            overflows.append(self.allocator, .{
+                .step = .{ .id = probe.id, .proc = probe.proc },
+                .target = target,
+            }) catch {
+                self.lock();
+                if (self.getPtrLocked(probe.id[0..])) |entry| entry.stop_in_progress = false;
+                self.unlock();
+                continue;
+            };
+            steps.append(self.allocator, .{ .id = probe.id, .proc = probe.proc }) catch {
+                _ = overflows.pop();
+                self.lock();
+                if (self.getPtrLocked(probe.id[0..])) |entry| entry.stop_in_progress = false;
+                self.unlock();
+                continue;
+            };
+        }
+        if (steps.items.len == 0) return;
+        self.stopWithGrace(steps.items);
+        for (overflows.items) |item| appendSpoolNotice(item.target);
+    }
+
+    fn appendSpoolNotice(target: pfs.FileRef) void {
+        const fd = target.openAt(.{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+        if (fd < 0) return;
+        defer _ = pfs.close(fd);
+        _ = pfs.writeAll(fd, SPOOL_CAP_NOTICE);
     }
 
     fn nextExpiryWaitLocked(self: *JobRegistry, now_ms: util_time.Millis) ?u64 {
         var next: ?util_time.Millis = null;
+        var has_background_plain = false;
         for (self.jobs.items) |*entry| {
+            if (entry.status == .running and entry.retention == .background and entry.kind == .plain and !entry.spool_released) {
+                has_background_plain = true;
+            }
             const due = expiryStepDue(entry) orelse continue;
             next = if (next) |n| @min(n, due) else due;
         }
-        const due = next orelse return null;
+        const due = next orelse return if (has_background_plain) SWEEP_MAX_WAIT_MS else null;
         if (due <= now_ms) return 0;
         return @min(@as(u64, @intCast(due - now_ms)), SWEEP_MAX_WAIT_MS);
     }
@@ -499,6 +593,9 @@ pub const JobRegistry = struct {
         supervision: Supervision,
     ) !JobEntry {
         if (supervision == .watchdog) try self.ensureSweeper();
+        if (retention == .background and kind == .plain) {
+            self.ensureSweeper() catch |err| log.warn("job", "could not start spool cap sweeper: {s}", .{@errorName(err)});
+        }
         const id = try genId();
 
         const stdout_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}.out", .{ self.base_dir, id[0..] });
@@ -585,6 +682,7 @@ pub const JobRegistry = struct {
             .output_hidden = hide,
         };
         try self.registerEntry(entry);
+        if (retention == .background and kind == .plain) self.wakeSweeper();
         log.info("job", "bg spawn id={s} cmd={s}", .{ id[0..], preview });
         return entry; // 值拷贝(非指针),caller 用快照安全
     }
@@ -3272,4 +3370,28 @@ test "JobRegistry null stdio redirects hidden command stdout and stderr to the n
         util_time.sleepMs(10);
     }
     return error.JobStillRunning;
+}
+
+test "a background plain job exceeding the spool cap is stopped with a truncation notice (#1795)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const previous_limit = test_max_background_spool_bytes;
+    test_max_background_spool_bytes = 256;
+    defer test_max_background_spool_bytes = previous_limit;
+
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+
+    const j = try r.spawnBackground("while :; do printf '0123456789abcdef0123456789abcdef\\n'; sleep 0.01; done", null);
+    var attempts: usize = 0;
+    while (attempts < 400) : (attempts += 1) {
+        if (r.get(j.idSlice()).?.status != .running) break;
+        util_time.sleepMs(20);
+    }
+    const ended = r.get(j.idSlice()).?;
+    try std.testing.expectEqual(JobStatus.killed, ended.status);
+
+    const tail = try readTail(a, .{ .ref = ended.stdoutSpool() }, 4096);
+    defer a.free(tail.bytes);
+    try std.testing.expect(std.mem.indexOf(u8, tail.bytes, SPOOL_CAP_NOTICE) != null);
 }

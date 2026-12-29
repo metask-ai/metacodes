@@ -138,14 +138,66 @@ pub fn importSession(copies: *session_copies.ActiveCopies, request_json: []const
         error.NoSpace => insufficientSpace(failure),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
-    const sessions = transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena) catch return unreadable(failure);
-    const label_info = (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) orelse
-        return unreadable(failure);
-    const entry = sessions[label_info.entry_index];
+    var entry: transcript.SessionListEntry = undefined;
+    var label_info: session_query.DisplayLabelInfo = undefined;
+    if (transcript.listSessionsMerged(cwd.raw, root, legacyRoot(), arena)) |sessions| {
+        if (findDisplayLabelForSession(arena, sessions, imported_id.bytes[0..]) catch return auth.outOfMemory(failure)) |found| {
+            entry = sessions[found.entry_index];
+            label_info = found;
+        } else {
+            entry = try importedFallbackEntry(arena, root, cwd.canonical, imported_id.bytes[0..]);
+            label_info = fallbackDisplayLabel(entry);
+        }
+    } else |_| {
+        entry = try importedFallbackEntry(arena, root, cwd.canonical, imported_id.bytes[0..]);
+        label_info = fallbackDisplayLabel(entry);
+    }
     var out = Writer.init();
     defer out.deinit();
     writeImported(&out, entry, label_info, tool_results) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+fn importedFallbackEntry(
+    arena: std.mem.Allocator,
+    root: transcript.StateRoot,
+    canonical_cwd: []const u8,
+    id: []const u8,
+) Error!transcript.SessionListEntry {
+    const project_dir = transcript.projectDir(arena, root, canonical_cwd) catch return .{ .id = id, .path = "", .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const session_dir = std.fmt.allocPrint(arena, "{s}/{s}", .{ project_dir, id }) catch return .{ .id = id, .path = "", .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const meta = transcript.readSessionMeta(session_dir, arena) catch return .{ .id = id, .path = session_dir, .title = "", .last_modified_ns = 0, .message_count = 0, .model = "" };
+    const title = if (meta.custom_title.len > 0) meta.custom_title else if (meta.auto_title.len > 0) meta.auto_title else meta.title_guess;
+    return .{
+        .id = id,
+        .path = session_dir,
+        .title = title,
+        .last_modified_ns = meta.last_modified_ns,
+        .message_count = meta.message_count,
+        .model = meta.model,
+        .format_version = meta.format_version,
+        .writer_product = meta.writer_product,
+        .kernel_version = meta.kernel_version,
+        .creator_product = meta.creator_product,
+        .title_guess = meta.title_guess,
+        .auto_title = meta.auto_title,
+        .custom_title = meta.custom_title,
+        .created_at_ms = meta.created_at_ms,
+        .archived = meta.archived,
+        .byte_size = meta.byte_size,
+    };
+}
+
+fn fallbackDisplayLabel(entry: transcript.SessionListEntry) session_query.DisplayLabelInfo {
+    const eff = session_query.entryEffectiveTitle(entry);
+    return .{
+        .entry_index = 0,
+        .display_label = eff.text,
+        .time_suffix = "",
+        .has_time_suffix = false,
+        .source = eff.text,
+        .title_source = eff.source,
+    };
 }
 
 fn importForeign(root: transcript.StateRoot, cwd: []const u8, source: session_import.Source, path: []const u8, writer_product: []const u8) !SessionId {
