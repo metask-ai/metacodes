@@ -1,0 +1,2 @@
+- Localized the `/resume` session picker, `/login`, Metask sign-in, `/logout` reports, and unbound-model guidance for Simplified Chinese while keeping provider names, URLs, commands, and original error reasons verbatim.
+- Refactored `route::short_reason` to compute the summary directly instead of stripping an English prefix.

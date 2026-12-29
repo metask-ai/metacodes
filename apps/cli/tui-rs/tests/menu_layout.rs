@@ -67,7 +67,7 @@ fn desc_columns(d: &Driver) -> Vec<usize> {
         .map(|row| {
             let name = row.trim_start().split(' ').next().unwrap();
             let cmd = cmds.iter().find(|c| c.name == name).unwrap();
-            let head: String = cmd.desc.chars().take(6).collect();
+            let head: String = cmd.desc.english().chars().take(6).collect();
             row.rfind(&head).unwrap()
         })
         .collect()

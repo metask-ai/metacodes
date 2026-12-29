@@ -21,16 +21,13 @@ impl ListNote {
 
     pub fn text(self) -> String {
         match self {
-            ListNote::Downloading => {
-                format!("Downloading the models your {DISPLAY_NAME} account can use…")
-            }
+            ListNote::Downloading => crate::l10n::openrouter_downloading(&DISPLAY_NAME),
             ListNote::Failed(Failure::Refused) => {
-                format!("{DISPLAY_NAME} refused the key · /login {PROVIDER}")
+                crate::l10n::openrouter_key_refused(&DISPLAY_NAME, &PROVIDER)
             }
-            ListNote::Failed(failure) => format!(
-                "ctrl+r retries · {DISPLAY_NAME}'s model list did not download ({})",
-                failure.text()
-            ),
+            ListNote::Failed(failure) => {
+                crate::l10n::openrouter_not_downloaded(&DISPLAY_NAME, &failure.text())
+            }
         }
     }
 }
@@ -52,7 +49,7 @@ impl Trigger {
 }
 
 pub fn still_downloading_text() -> String {
-    format!("nothing matches yet — {DISPLAY_NAME}'s models are still downloading")
+    crate::l10n::openrouter_still_downloading(&DISPLAY_NAME)
 }
 
 pub fn sync(state: &mut UiState) {

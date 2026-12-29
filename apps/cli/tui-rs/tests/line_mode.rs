@@ -317,7 +317,7 @@ fn help_report_lists_visible_commands_and_skills() {
         .skill_rows
         .push(metacodes_tui::composer::complete::SlashCmd {
             name: "/deploy",
-            desc: "Ship it",
+            desc: metacodes_tui::composer::complete::Desc::Raw("Ship it"),
             hint: "",
             args: metacodes_tui::composer::complete::Args::None,
             hidden: false,
@@ -782,7 +782,7 @@ fn escape_sequences_in_a_skill_description_reach_the_help_report_inert() {
         .skill_rows
         .push(metacodes_tui::composer::complete::SlashCmd {
             name: "/evil",
-            desc: INJECTED,
+            desc: metacodes_tui::composer::complete::Desc::Raw(INJECTED),
             hint: "",
             args: metacodes_tui::composer::complete::Args::None,
             hidden: false,

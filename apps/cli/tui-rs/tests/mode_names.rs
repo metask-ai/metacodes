@@ -74,7 +74,7 @@ fn menu(d: &Driver) -> Vec<(&'static str, &'static str)> {
     d.state
         .slash_menu()
         .iter()
-        .map(|c| (c.name, c.desc))
+        .map(|c| (c.name, c.desc.english()))
         .collect()
 }
 

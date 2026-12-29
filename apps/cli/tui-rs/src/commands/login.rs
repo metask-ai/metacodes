@@ -32,7 +32,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             say(
                 state,
                 CellKind::ResultDanger,
-                &format!("Unknown /login argument '{arg}'"),
+                &crate::l10n::login_unknown_arg(&arg),
             );
             return say(state, CellKind::CommandResult, USAGE);
         }
@@ -59,7 +59,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         return say(
             state,
             CellKind::ResultDanger,
-            "--reauth goes with the Metask sign-in: /login --reauth, or /login metask --reauth",
+            crate::l10n::login_reauth_flag(),
         );
     }
     vec![reports::ask(

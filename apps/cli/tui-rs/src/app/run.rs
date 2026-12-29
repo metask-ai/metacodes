@@ -144,6 +144,8 @@ where
     if term_env.inside_tmux() {
         crate::term::clipboard::ask_tmux_in_background();
     }
+    let language = crate::l10n::chosen(options.state_root.as_deref());
+    crate::l10n::set(language.lang);
     let backend = Backend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
     let mut terminal = Terminal::new(backend)?;
     let settled = settle_variant(variant, guard.background());
@@ -186,6 +188,11 @@ where
     state.width = settled_size.width;
     state.height = settled_size.height;
     state.theme = crate::view::theme::Theme::new(settled, cap);
+    if let Some(refused) = &language.refused {
+        state
+            .transcript
+            .push(crate::transcript::CellKind::ResultWarn, refused);
+    }
     if let Some(lines) = wordmark {
         state
             .transcript
@@ -1012,7 +1019,8 @@ pub fn resume_hint_for(
         ("", "")
     };
     let mut out = format!(
-        "\n{on}Resume this session with:{off}\n{on}{}{off}\n",
+        "\n{on}{}{off}\n{on}{}{off}\n",
+        crate::l10n::exit_resume_with(),
         resume.command
     );
     if resume.fallback {

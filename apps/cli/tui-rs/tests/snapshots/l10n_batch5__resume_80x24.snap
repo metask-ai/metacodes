@@ -1,0 +1,13 @@
+---
+source: tests/l10n_batch5.rs
+expression: "render(view::sessions::lines(&picker, &HashMap::new(), 80, 24))"
+---
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  恢复会话
+  [全部]  metacodes  metawork   排序：更新时间
+  搜索：
+        ────────────────────────
+  2 个会话 · ↑/↓ 移动 · enter 恢复 · tab 切换来源 · ctrl+s 排序 · ctrl+r 重命…
+
+  ❯ （未命名会话）  刚刚   · metacodes · 12 条消息 · 4KB · deepseek-v4-pro
+    （未命名会话）  2 天前 · metawork  · 3 条消息 · 512B · claude-opus-4-6

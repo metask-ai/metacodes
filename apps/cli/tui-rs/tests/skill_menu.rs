@@ -57,7 +57,7 @@ fn skill_rows_join_the_menu_and_run_with_their_arguments() {
         .iter()
         .find(|c| c.name == "/deploy")
         .expect("deploy row");
-    assert_eq!(deploy.desc, "Deploys the service");
+    assert_eq!(deploy.desc.english(), "Deploys the service");
     assert_eq!(deploy.hint, "<env>");
     assert!(deploy.takes_args());
     for _ in 0..3 {

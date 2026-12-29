@@ -853,7 +853,7 @@ fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions_shift_tab_thre
             "/mode allow rules only",
         ]
     );
-    assert!(menu.iter().all(|c| !c.desc.is_empty()));
+    assert!(menu.iter().all(|c| !c.desc.english().is_empty()));
 }
 
 #[test]
@@ -1049,16 +1049,35 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+const LANGUAGE_PROBE_ENV: &str = "METACODES_TEST_LANGUAGE_PROBE";
+
 #[test]
 fn every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot() {
     use metacodes_tui::commands::REGISTRY;
+    let language_only = std::env::var_os(LANGUAGE_PROBE_ENV).is_some();
     for cmd in metacodes_tui::composer::complete::TABLE {
         let name = cmd.name.strip_prefix('/').unwrap();
+        if language_only && name != "language" {
+            continue;
+        }
+        if !language_only && name == "language" {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "every_command_the_menu_and_help_list_runs_and_none_answers_that_it_cannot",
+                    "--nocapture",
+                ])
+                .env(LANGUAGE_PROBE_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "/language probe failed: {status}");
+            continue;
+        }
         let Some(registered) = REGISTRY.iter().find(|c| c.name == name) else {
             panic!("{} is listed but not registered", cmd.name);
         };
         let mut probes = std::collections::BTreeSet::from([String::new()]);
-        probes.extend(words(cmd.desc));
+        probes.extend(words(cmd.desc.english()));
         probes.extend(words(cmd.hint));
         probes.extend(words(registered.description));
         for args in ["", "zz-unknown"] {

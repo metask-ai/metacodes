@@ -47,9 +47,10 @@ pub fn render(
     unicode: bool,
 ) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     let limit = cols.saturating_sub(1);
-    let prefix_w = 2 + PREFIX.width();
+    let prefix = crate::l10n::picker_search();
+    let prefix_w = 2 + prefix.width();
     let after_prefix = limit.saturating_sub(prefix_w);
-    let mut spans = vec![Span::raw("  "), Span::raw(PREFIX.to_string())];
+    let mut spans = vec![Span::raw("  "), Span::raw(prefix.to_string())];
     let cursor_x = if query.is_empty() {
         prefix_w
     } else {

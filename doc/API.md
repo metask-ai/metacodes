@@ -683,6 +683,14 @@ follow either way.
 `/config`, `/loop`, `/doctor`, `/alias` and `/providers` are not in `metacodes-tui` (use `/status`, `/goal run`/`/goal stop`, `metacodes doctor`, `/model` and `metacodes providers` instead). `/teamwork` is listed only while the `teamwork` preview
 feature is on.
 
+`/language` switches the full-screen interface language between English and Simplified Chinese:
+
+- `/language` (no arguments) lists `English` and `中文` with the current language.
+- `/language zh` switches to Simplified Chinese and saves `"language": "zh-CN"` in `config.json` without changing other settings.
+- `/language en` switches back to English and saves `"language": "en"`.
+
+Changes take effect on the next frame; already-rendered transcript cells are not rewritten, and piped or `TERM=dumb` line mode remains in English. Requests sent to the model are unchanged regardless of interface language. With Chinese enabled, the main screen, slash command menu, `/status`, `/help`, permission and question dialogs, model picker, tool cards, and model-error category headlines (with the provider's original error text on a separate `原文：` line) are translated. Pages still in English include `/resume`, `/login`, `/permissions`, `/mcp`, `/memory`, `/skills`, `/goal`, `/feedback`, `/agents`, `/hooks`, session-sharing notices, and standalone CLI commands.
+
 The picker lists only routes a commit can apply as they are (#488): a route is
 listed when a credential resolves for it now, by the same resolution a commit
 binds with, without a request: the environment, `<state root>/.env`, a key
