@@ -1542,7 +1542,7 @@ fn pathTooLongJson(allocator: std.mem.Allocator, path: []const u8) error{OutOfMe
         "path is too long ({d} bytes, max {d}) for '{s}': shorten directory/file names or use a shallower directory.",
         .{ path.len, std.fs.max_path_bytes - 1, shown },
         allocator,
-    );
+    ) catch return error.OutOfMemory;
 }
 
 fn checkOneCandidatePath(allocator: std.mem.Allocator, ctx: *const tools_mod.ToolContext, raw_path: []const u8) error{OutOfMemory}!?[]u8 {
