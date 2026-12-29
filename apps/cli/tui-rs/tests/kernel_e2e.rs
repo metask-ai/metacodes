@@ -2209,6 +2209,10 @@ fn enter_while_waiting_for_background_job_ends_wait_and_sends_message() {
         "pressing Enter while waiting for background job did not end the wait\n{}",
         s.dump()
     );
-    s.wait_for("idle after follow up", |s| s.status().contains("input"));
+    s.wait_for("waiting for background job again", |s| {
+        s.status().contains("generating") && screen_has(s, "waiting for background job")
+    });
+    s.send(CTRL_C);
+    s.wait_for("idle after interrupt", |s| s.status().contains("input"));
     quit(&mut s);
 }
