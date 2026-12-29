@@ -3220,6 +3220,7 @@ pub fn needs_session(effect: &Effect) -> bool {
         | Effect::StopWakeup
         | Effect::RunFinished
         | Effect::CompactFinished
+        | Effect::ShellFinished
         | Effect::UpdatePermissionRules { .. }
         | Effect::SelectOffer(_)
         | Effect::Abort
@@ -3470,6 +3471,7 @@ fn never_started(state: &mut UiState, effect: Effect) -> Vec<Effect> {
     use super::calls::Ask;
     match effect {
         Effect::RunInput(line) => give_back(state, Held::Line(line)),
+        Effect::RunShell(command) => give_back(state, Held::Line(format!("!{command}"))),
         Effect::RunMacro(prompt) => match crate::commands::macros::command_for(&prompt) {
             Some(command) => give_back(state, Held::Line(command.to_string())),
             None => {

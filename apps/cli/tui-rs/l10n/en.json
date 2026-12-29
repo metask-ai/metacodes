@@ -607,5 +607,6 @@
   "wait.compacting": "Compacting conversation",
   "wait.lean": "Preparing the Lean component…",
   "wait.mcp": "Connecting to MCP servers",
+  "wait.shell": "Running shell command",
   "wait.tinykg": "Starting TinyKG"
 }
