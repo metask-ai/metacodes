@@ -2545,6 +2545,301 @@ class RustTuiTest(unittest.TestCase):
         self.assertEqual(chosen, dataclasses.replace(narrowed, tui_rs=True))
 
 
+ZIG_TUI_SCAN_ROOTS = ("apps/cli/tests", "tests", "packages", "apps/cli/src", "apps/metacodes", "src")
+
+
+def _normalize_zig_path_literal(raw: str) -> str:
+    normalized = raw.replace("\\\\", "/").replace("\\", "/")
+    normalized = re.sub(r"/+", "/", normalized)
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _is_full_tui_rs_path(normalized: str) -> bool:
+    clean = normalized.rstrip("/")
+    return clean == "apps/cli/tui-rs" or clean.startswith("apps/cli/tui-rs/")
+
+
+def _emit_tuple_tui_rs_paths(parts: list[str], found: list[str]) -> None:
+    if len(parts) < 2:
+        return
+    for start in range(len(parts)):
+        segments = []
+        for offset, norm in enumerate(parts[start:]):
+            piece = norm
+            if offset == 0:
+                while piece.startswith("./"):
+                    piece = piece[2:]
+            stripped = piece.strip("/")
+            if stripped:
+                segments.append(stripped)
+        if not segments:
+            continue
+        joined = re.sub(r"/+", "/", "/".join(segments))
+        if _is_full_tui_rs_path(joined):
+            if parts[-1].endswith("/") and not joined.endswith("/"):
+                joined += "/"
+            found.append(joined)
+            return
+
+
+def extract_zig_tui_rs_paths(text: str) -> tuple[str, ...]:
+    if "tui-rs" not in text:
+        return ()
+    tokens = ci_scope.zig_closure.tokenize(text)
+    found: list[str] = []
+    for kind, token in tokens:
+        if kind == "string":
+            norm = _normalize_zig_path_literal(token[1:-1])
+            if _is_full_tui_rs_path(norm):
+                found.append(norm)
+    stack: list[object] = []
+    for index, (kind, token) in enumerate(tokens):
+        if token in ("{", "(", "["):
+            if stack and isinstance(stack[-1], list):
+                _emit_tuple_tui_rs_paths(stack[-1][0], found)
+                stack[-1][0] = []
+                stack[-1][1] = True
+            if token == "{" and index > 0 and tokens[index - 1][1] == ".":
+                stack.append([[], False])
+            else:
+                stack.append(None)
+            continue
+        if token in ("}", ")", "]"):
+            if stack:
+                top = stack.pop()
+                if isinstance(top, list):
+                    _emit_tuple_tui_rs_paths(top[0], found)
+            continue
+        if not stack or not isinstance(stack[-1], list):
+            continue
+        frame = stack[-1]
+        if not frame[1] and kind == "string":
+            norm = _normalize_zig_path_literal(token[1:-1])
+            if _is_full_tui_rs_path(norm):
+                _emit_tuple_tui_rs_paths(frame[0], found)
+                frame[0] = []
+            else:
+                frame[0].append(norm)
+            frame[1] = True
+        elif frame[1] and token == ",":
+            frame[1] = False
+        else:
+            _emit_tuple_tui_rs_paths(frame[0], found)
+            frame[0] = []
+            frame[1] = token != ","
+    return tuple(dict.fromkeys(found))
+
+
+def uncovered_zig_tui_rs_paths(sources: dict[str, str], root: Path = ROOT) -> list[tuple[str, str]]:
+    uncovered: list[tuple[str, str]] = []
+    for rel_path, text in sorted(sources.items()):
+        for ref in extract_zig_tui_rs_paths(text):
+            clean = ref.rstrip("/")
+            if ref.endswith("/") or (root / clean).is_dir():
+                prefix = clean + "/"
+                covered = any(prefix == d or prefix.startswith(d) for d, _ in ci_scope.TUI_CLI_TEST_INPUT_DIRS)
+            else:
+                covered = ci_scope.is_tui_cli_test_input(clean) or clean in ci_scope.TTY_SCREEN_MODEL
+            if not covered:
+                uncovered.append((rel_path, ref))
+    return uncovered
+
+
+class TuiCliTestInputTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        files, read = ci_scope.tree_sources(ROOT, None)
+        cls.graph = ci_scope.suite_graph(files, read, cls.layout)
+
+    def decide_and_select(self, changes):
+        scope, reason = ci_scope.decide(
+            "pull_request",
+            "HEAD^1",
+            "HEAD",
+            lambda base, candidate: changes,
+            layout=lambda: self.layout,
+            requirement=lambda found: ci_scope.ci_requirement(found, lambda path: "", lambda path: ""),
+        )
+        chosen = ci_scope.select(scope, changes, self.layout, graph=self.graph)
+        return scope, reason, chosen
+
+    def assert_selects_cli_and_preserves_tui(self, changes) -> None:
+        scope, reason, chosen = self.decide_and_select(changes)
+        self.assertEqual(scope, "packages", reason)
+        self.assertEqual(chosen.packages, ("cli", "launcher"))
+        self.assertEqual(chosen.package_tests, ("test:cli", "test:launcher"))
+        self.assertTrue(chosen.suites and chosen.units and chosen.integration and chosen.product and chosen.release)
+        self.assertFalse(chosen.offline_eval)
+        self.assertFalse(chosen.sdk)
+        self.assertTrue(chosen.tui_kernel and chosen.tui_rs)
+        self.assertEqual(chosen.skip_tests, ())
+        self.assertIn("apps/cli/tests/suite.zig", ci_scope.suites_run(chosen))
+        outputs = ci_scope.scope_outputs(scope, chosen, reason=reason)
+        workflow = load_workflow()
+        env = {key: outputs.get(key.lower(), "") for key in GATE_ENV}
+        env["FAST_PATH"] = "false"
+        for job_name, os_name, step_name in (
+            ("gates-linux", "Linux", "Offline test suite (affected packages and integration)"),
+            ("gates-macos", "macOS", "Offline test suite (affected packages and integration)"),
+            ("gates-macos-vm", "macOS", "Offline test suite (affected packages and integration)"),
+            ("windows-gates", "Windows", "Offline test suite (affected packages)"),
+            ("windows-gates-vm", "Windows", "Offline test suite (affected packages)"),
+        ):
+            job = workflow["jobs"][job_name]
+            step = next(s for s in job["steps"] if step_label(s) == step_name)
+            units_rows = [row for row in job["strategy"]["matrix"]["include"] if row.get("units")]
+            self.assertTrue(units_rows, job_name)
+            for row in units_rows:
+                with self.subTest(job=job_name, leg=row["leg"]):
+                    self.assertTrue(gate_step_selected(step, row, os_name, **env))
+
+    def test_tui_commands_rs_selects_cli_on_all_platforms_and_keeps_tui_jobs(self) -> None:
+        for changes in (
+            [("M", "apps/cli/tui-rs/src/commands/x.rs")],
+            [("A", "apps/cli/tui-rs/src/commands/new_cmd.rs")],
+            [("D", "apps/cli/tui-rs/src/commands/mod.rs")],
+            [("M", "apps/cli/tui-rs/src/commands/x.rs"), ("M", "apps/cli/tui-rs/src/view/mod.rs")],
+        ):
+            with self.subTest(changes=changes):
+                self.assert_selects_cli_and_preserves_tui(changes)
+
+    def test_tui_l10n_en_json_selects_cli_on_all_platforms_and_keeps_tui_jobs(self) -> None:
+        for status in ("A", "M", "D"):
+            with self.subTest(status=status):
+                self.assert_selects_cli_and_preserves_tui([(status, "apps/cli/tui-rs/l10n/en.json")])
+
+    def test_other_tui_rs_files_keep_baseline_selection_without_cli(self) -> None:
+        changes = [("M", "apps/cli/tui-rs/src/view/mod.rs")]
+        scope, reason, chosen = self.decide_and_select(changes)
+        self.assertEqual(scope, "tests", reason)
+        self.assertTrue(chosen.suites and chosen.tui_kernel and chosen.tui_rs)
+        self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
+                         or chosen.offline_eval or chosen.sdk, chosen)
+        self.assertEqual((chosen.packages, chosen.package_tests, chosen.script_tests), ((), (), ()))
+        self.assertEqual(ci_scope.suites_run(chosen), ())
+
+    def test_every_zig_test_tui_rs_path_is_covered_by_ci_scope(self) -> None:
+        sources: dict[str, str] = {}
+        for rel_root in ZIG_TUI_SCAN_ROOTS:
+            base = ROOT / rel_root
+            if not base.exists():
+                continue
+            for path in sorted(base.rglob("*.zig")):
+                rel = path.relative_to(ROOT).as_posix()
+                sources[rel] = path.read_text(encoding="utf-8", errors="replace")
+        parity = "apps/cli/tests/component/session_api_parity_test.zig"
+        parity_paths = extract_zig_tui_rs_paths(sources[parity])
+        self.assertIn("apps/cli/tui-rs/src/commands", parity_paths)
+        self.assertEqual(uncovered_zig_tui_rs_paths({parity: sources[parity]}), [])
+        self.assertEqual(extract_zig_tui_rs_paths(sources["apps/cli/tests/component/vterm.zig"]), ())
+        self.assertEqual(extract_zig_tui_rs_paths(sources["apps/cli/tests/component/vterm_test.zig"]), ())
+        self.assertEqual(uncovered_zig_tui_rs_paths(sources), [])
+
+    def test_guard_rejects_unregistered_zig_tui_rs_paths(self) -> None:
+        fake_literal = {
+            "apps/cli/tests/component/fake_test.zig": 'const p = "apps/cli/tui-rs/src/foo.rs";\n',
+        }
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths(fake_literal),
+            [("apps/cli/tests/component/fake_test.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        fake_join = {
+            "apps/cli/tests/component/fake_join_test.zig": (
+                'const p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "foo.rs" });\n'
+            ),
+        }
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths(fake_join),
+            [("apps/cli/tests/component/fake_join_test.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        fake_dir = {
+            "apps/cli/tests/component/fake_dir_test.zig": (
+                'const d = try std.fs.path.join(a, &.{ root, "apps", "cli", "tui-rs", "src", "view" });\n'
+            ),
+        }
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths(fake_dir),
+            [("apps/cli/tests/component/fake_dir_test.zig", "apps/cli/tui-rs/src/view")],
+        )
+        registered = {
+            "apps/cli/tests/component/ok_test.zig": (
+                'const a = "apps/cli/tui-rs/l10n/en.json";\n'
+                'const b = &.{ "apps", "cli", "tui-rs", "src", "commands" };\n'
+                '//! apps/cli/tui-rs/src/ignored_comment.rs\n'
+            ),
+        }
+        self.assertEqual(uncovered_zig_tui_rs_paths(registered), [])
+
+    def test_guard_handles_sibling_strings_arrays_non_rs_and_windows_slashes(self) -> None:
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/cmd_json_lit.zig": 'const p = "apps/cli/tui-rs/src/commands/foo.json";\n',
+                "apps/cli/tests/component/cmd_json_join.zig": (
+                    'const p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "commands", "foo.json" });\n'
+                ),
+            }),
+            [
+                ("apps/cli/tests/component/cmd_json_join.zig", "apps/cli/tui-rs/src/commands/foo.json"),
+                ("apps/cli/tests/component/cmd_json_lit.zig", "apps/cli/tui-rs/src/commands/foo.json"),
+            ],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/zh_lit.zig": 'const p = "apps/cli/tui-rs/l10n/zh-CN.json";\n',
+                "apps/cli/tests/component/zh_join.zig": (
+                    'const p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "l10n", "zh-CN.json" });\n'
+                ),
+            }),
+            [
+                ("apps/cli/tests/component/zh_join.zig", "apps/cli/tui-rs/l10n/zh-CN.json"),
+                ("apps/cli/tests/component/zh_lit.zig", "apps/cli/tui-rs/l10n/zh-CN.json"),
+            ],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/call_arg.zig": 'try checkLocale("apps/cli/tui-rs/l10n/en.json", "en");\n',
+            }),
+            [],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/arr_two_paths.zig": (
+                    'const xs = [_][]const u8{ "apps/cli/tui-rs/src/commands/mod.rs", "apps/cli/tui-rs/src/foo.rs" };\n'
+                ),
+            }),
+            [("apps/cli/tests/component/arr_two_paths.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/arr_json_and_rs.zig": (
+                    'const xs = [_][]const u8{ "apps/cli/tui-rs/src/commands/foo.json", "bar.rs" };\n'
+                ),
+            }),
+            [("apps/cli/tests/component/arr_json_and_rs.zig", "apps/cli/tui-rs/src/commands/foo.json")],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/win_slashes.zig": 'const p = "apps\\\\cli\\\\tui-rs\\\\src\\\\foo.rs";\n',
+            }),
+            [("apps/cli/tests/component/win_slashes.zig", "apps/cli/tui-rs/src/foo.rs")],
+        )
+        self.assertEqual(
+            uncovered_zig_tui_rs_paths({
+                "apps/cli/tests/component/nested_tuple.zig": (
+                    'const cfg = .{ .p = try std.fs.path.join(a, &.{ "apps", "cli", "tui-rs", "src", "nested.rs" }) };\n'
+                    'const pair = .{ "apps/cli/tui-rs/src/commands/foo.json", "bar.rs" };\n'
+                ),
+            }),
+            [
+                ("apps/cli/tests/component/nested_tuple.zig", "apps/cli/tui-rs/src/commands/foo.json"),
+                ("apps/cli/tests/component/nested_tuple.zig", "apps/cli/tui-rs/src/nested.rs"),
+            ],
+        )
+
+
 class TuiKernelTest(unittest.TestCase):
     JOB = "tui-kernel"
     SWITCH = "env.TUI_KERNEL != 'false'"
