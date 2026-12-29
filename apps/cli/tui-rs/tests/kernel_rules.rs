@@ -173,3 +173,94 @@ fn no_and_deny_for_the_session_refuses_the_tool_for_every_later_call_of_the_same
         assert!(!second.exists());
     });
 }
+
+#[test]
+fn oversize_and_too_many_settings_rules_name_the_offending_rule() {
+    let run_with_settings = |settings_json: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&home).unwrap();
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(&settings_path, settings_json).unwrap();
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_metacodes-tui"));
+        command
+            .current_dir(dir.path())
+            .args([
+                "--state-dir",
+                &state.display().to_string(),
+                "--settings",
+                &settings_path.display().to_string(),
+                "--no-kitty",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .envs(kernel_support::bundle_tools_env())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(root) = std::env::var_os("SYSTEMROOT") {
+            command.env("SYSTEMROOT", root);
+        }
+        let output = command.output().expect("run metacodes-tui");
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            settings_path,
+        )
+    };
+
+    let big_rule = format!("Bash(echo {})", "a".repeat(64 * 1024));
+    let oversize_json = json!({
+        "permissions": {
+            "allow": ["Read", big_rule]
+        }
+    })
+    .to_string();
+    let (code, stderr, path) = run_with_settings(&oversize_json);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains(&path.display().to_string()),
+        "expected settings path in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("permissions.allow rule #2"),
+        "expected rule location in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("Bash(echo aaaa"),
+        "expected rule preview in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("65536"),
+        "expected byte limit in stderr, got: {stderr}"
+    );
+
+    let many_rules: Vec<String> = (1..=1025).map(|i| format!("Bash(cmd-{i})")).collect();
+    let too_many_json = json!({
+        "permissions": {
+            "deny": many_rules
+        }
+    })
+    .to_string();
+    let (code, stderr, path) = run_with_settings(&too_many_json);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains(&path.display().to_string()),
+        "expected settings path in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("permissions.deny rule #1025"),
+        "expected rule location in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("Bash(cmd-1025)"),
+        "expected rule preview in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("1024"),
+        "expected rule count limit in stderr, got: {stderr}"
+    );
+}

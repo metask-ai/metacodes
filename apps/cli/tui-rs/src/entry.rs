@@ -617,7 +617,14 @@ fn run_kernel(args: Args, handoff: LaunchHandoff) -> i32 {
     config.stall_gate = args.stall_gate;
     config.additional_dirs = add_dirs.clone();
     config.request_overrides = args.request;
-    config.permission_rules = places.load();
+    config.permission_rules = match places.load_checked() {
+        Ok(rules) => rules,
+        Err(why) => {
+            let (line, code) = start_refusal(&why);
+            write_stderr(&line);
+            return code;
+        }
+    };
     config.model_prices = crate::app::pricing::load_configured(&config.state_dir);
     config.preview = crate::app::preview::resolve(args.preview, Some(&config.state_dir));
     let preview_bits = config.preview;
