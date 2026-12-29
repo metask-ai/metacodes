@@ -1433,7 +1433,7 @@ class WorkflowTest(unittest.TestCase):
         # macOS and Windows through their result jobs: a pool job or the hosted legs.
         self.assertEqual(set(job["needs"]), {"release-fast-path", "scope", "gates-linux-result", "gates-macos-result",
                                             "gates-windows-result", "cli-pty", "cli-pty-windows", "sdk-bindings",
-                                            "sdk-bindings-macos-result", "tui-rs-linux"})
+                                            "sdk-bindings-linux-result", "sdk-bindings-macos-result", "tui-rs-linux"})
         self.assertIn(f"length == {len(job['needs'])} and", job["steps"][0]["run"])
         self.assertIn("needs.scope.outputs.scope == 'full'", job["if"])
         self.assertIn("needs.release-fast-path.outputs.fast == 'false'", job["if"])
@@ -2015,6 +2015,7 @@ class WorkflowTest(unittest.TestCase):
         spec = self.jobs["sdk-bindings"]
         self.assertEqual(spec["if"], "${{ !cancelled() }}")
         self.assertEqual(spec["env"]["SDK"], "${{ needs.scope.outputs.sdk }}")
+        self.assertEqual({row["os"] for row in spec["strategy"]["matrix"]["include"]}, {"Windows"})
         for step in spec["steps"]:
             label = step_label(step)
             if label in ECHO_STEPS:
@@ -2024,6 +2025,51 @@ class WorkflowTest(unittest.TestCase):
                     self.assertTrue(step.get("if", "").endswith(" && env.SDK != 'false'"))  # CacheTest
                 else:
                     self.assertEqual(step.get("if"), "env.SDK != 'false'")
+
+    def test_linux_sdk_bindings_split_into_three_legs_with_fail_closed_result(self) -> None:
+        legs = self.jobs["sdk-bindings-linux"]
+        self.assertEqual(legs["needs"], "scope")
+        self.assertEqual(legs["if"], "${{ !cancelled() && needs.scope.outputs.sdk != 'false' }}")
+        self.assertEqual(legs["runs-on"], "ubuntu-latest")
+        rows = legs["strategy"]["matrix"]["include"]
+        self.assertEqual([row["leg"] for row in rows], ["abi-unit", "packages", "rehearsal"])
+        self.assertEqual([row["leg"] for row in rows if row["save_cache"]], ["packages"])
+        self.assertEqual([row["leg"] for row in rows if row["need_lean"]], ["rehearsal"])
+        result = self.jobs["sdk-bindings-linux-result"]
+        self.assertEqual(result["name"], "SDK bindings (Linux)")
+        self.assertEqual(result["needs"], ["scope", "sdk-bindings-linux"])
+        self.assertEqual(result["if"], "${{ always() }}")
+        step = result["steps"][0]
+        self.assertEqual(step["env"]["NEEDS"], "${{ toJSON(needs) }}")
+        if os.name == "nt":
+            return
+        verdict = step["env"]["VERDICT"]
+        for scope_res, sdk_out, leg_res, expect_ok in (
+            ("success", "true", "success", True),
+            ("success", "false", "skipped", True),
+            ("success", "false", "success", True),
+            ("success", "true", "failure", False),
+            ("success", "true", "cancelled", False),
+            ("success", "true", "skipped", False),
+            ("success", "false", "failure", False),
+            ("success", "false", "cancelled", False),
+            ("success", "", "success", False),
+            ("failure", "true", "success", False),
+            ("cancelled", "true", "skipped", False),
+        ):
+            payload = json.dumps({
+                "scope": {"result": scope_res, "outputs": {"sdk": sdk_out}},
+                "sdk-bindings-linux": {"result": leg_res},
+            })
+            with self.subTest(scope=scope_res, sdk=sdk_out, legs=leg_res):
+                ran = subprocess.run(
+                    [*BASH, step["run"]],
+                    env=dict(os.environ, NEEDS=payload, VERDICT=verdict),
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(ran.returncode == 0, expect_ok, ran.stdout + ran.stderr)
 
     def test_the_selection_outputs_reach_the_suite_steps(self) -> None:
         for name in ("sdk", "units", "integration", "product", "release",
@@ -3008,7 +3054,9 @@ class TuiKernelTest(unittest.TestCase):
                                   cwd=temp, capture_output=True, text=True, timeout=60)
 
     def test_the_kernel_tests_get_the_session_peer_built_from_this_tree(self) -> None:
-        self.assertIn('zig build session-peer -Dtarget="$target" -Doptimize=ReleaseSafe', self.session_peer_step())
+        step = self.session_peer_step()
+        self.assertIn('zig build session-peer -Dtarget="$target" --prefix', step)
+        self.assertNotIn("-Doptimize=", step)
         share = (ROOT / "apps/cli/tui-rs/tests/kernel_share.rs").read_text(encoding="utf-8")
         self.assertIn('const PEER_ENV: &str = "METACODES_SESSION_PEER";', share)
         for windows, name in (("0", "session_peer"), ("1", "session_peer.exe")):

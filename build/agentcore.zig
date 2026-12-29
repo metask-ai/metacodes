@@ -238,7 +238,9 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     });
     const agentcore_contract_run = addIsolatedTestRun(b, agentcore_contract_test);
     root.wireTinyKgTestInput(agentcore_contract_run, inputs.tinykg);
-    agentcore_test_step.dependOn(&agentcore_contract_run.step);
+    const agentcore_contract_step = b.step("agentcore:abi-contract", "Run AgentCore binary ABI v1 contract tests");
+    agentcore_contract_step.dependOn(&agentcore_contract_run.step);
+    agentcore_test_step.dependOn(agentcore_contract_step);
 
     const agentcore_lib = b.addLibrary(.{
         .name = "metask_agentcore",

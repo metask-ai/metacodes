@@ -457,6 +457,14 @@ class GateManifestTest(unittest.TestCase):
                          ["units_test_step", "integration_test_step", "product_test_step"])
         self.assertEqual(len(re.findall(r"\btest_step\.dependOn\(", build)), 3)
 
+    def test_agentcore_test_is_exactly_package_unit_and_abi_contract(self):
+        agentcore = (ROOT / "build" / "agentcore.zig").read_text(encoding="utf-8")
+        self.assertIn('const agentcore_package_test_step = b.step("test:agentcore",', agentcore)
+        self.assertIn('const agentcore_contract_step = b.step("agentcore:abi-contract",', agentcore)
+        self.assertEqual(re.findall(r"\bagentcore_test_step\.dependOn\((\w+)\)", agentcore),
+                         ["agentcore_package_test_step", "agentcore_contract_step"])
+        self.assertEqual(len(re.findall(r"\bagentcore_test_step\.dependOn\(", agentcore)), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

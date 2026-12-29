@@ -1635,6 +1635,19 @@ def _seed_rehearsal_changelog(root: Path, needs_migration: bool) -> None:
         common.write(root, f"{contract.SDK_FRAGMENTS_DIR}/rehearsal.migration.md", REHEARSAL_PLACEHOLDER + "\n")
 
 
+def _rehearsal_zig_env(root: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    if env.get("WARM_CACHE") == "true":
+        return env
+    for key in ("ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR"):
+        value = env.get(key)
+        if value and not Path(value).is_absolute():
+            env[key] = str((root / value).resolve())
+    if not env.get("ZIG_LOCAL_CACHE_DIR") and (root / ".zig-cache").is_dir():
+        env["ZIG_LOCAL_CACHE_DIR"] = str((root / ".zig-cache").resolve())
+    return env
+
+
 def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: str = "ReleaseSafe") -> str:
     """Prove the formal path on the real build without releasing anything: in a
     scratch worktree, finalize AgentCore as a cut would, commit and tag locally,
@@ -1660,15 +1673,18 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         common.run(["git", "tag", tag], tree)
         prefix = work / "sdk"
         kernels_prefix = work / "kernels"
+        zig_env = _rehearsal_zig_env(root)
         subprocess.run(
             [zig, "build", "kernels:stage", "-Dlean-kernels=on", f"-Doptimize={optimize}", "--prefix", str(kernels_prefix)],
             cwd=str(tree),
+            env=zig_env,
             check=True,
         )
         pins = kernel_pins.pins(kernels_prefix)
         subprocess.run(
             [zig, "build", "agentcore:archive", "agentcore:runner-archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}", *pins],
             cwd=str(tree),
+            env=zig_env,
             check=True,
         )
         package_languages(prefix, dist, node=True, formal=True, root=tree)
