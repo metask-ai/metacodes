@@ -8,7 +8,7 @@ const util_time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
 const SessionId = @import("metacodes-kernel").session_id.SessionId;
-const goal = @import("metacodes-guard").core.goal;
+const goal_mod = @import("metacodes-guard").core.goal;
 const transcript = @import("transcript.zig");
 const session_lock = @import("session_lock.zig");
 const file_lock = @import("metacodes-base").util.file_lock;
@@ -2583,12 +2583,12 @@ fn goalShouldRefresh(
     const dst_bytes = (try readSmallFile(allocator, dst_goal_z, MAX_META_READ_BYTES)) orelse return false;
     defer allocator.free(dst_bytes);
     if (std.mem.eql(u8, src_bytes, dst_bytes)) return false;
-    var src_goal = goal.decode(allocator, src_bytes) catch |err| {
+    var src_goal = goal_mod.decode(allocator, src_bytes) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return false;
     };
     defer src_goal.deinit(allocator);
-    var dst_goal = goal.decode(allocator, dst_bytes) catch |err| {
+    var dst_goal = goal_mod.decode(allocator, dst_bytes) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return true;
     };
