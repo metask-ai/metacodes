@@ -150,6 +150,7 @@ pub const core = struct {
     pub const shutdown = @import("metacodes-guard").core.shutdown;
     pub const skill_changes = @import("metacodes-coding").core.skill_changes;
     pub const stall_gate = @import("metacodes-coding").core.stall_gate;
+    pub const step_persist = @import("metacodes-coding").core.step_persist;
     pub const subagent = @import("metacodes-coding").core.subagent;
     pub const suspend_state = @import("metacodes-coding").core.suspend_state;
     pub const system_prompt = @import("metacodes-coding").core.system_prompt;

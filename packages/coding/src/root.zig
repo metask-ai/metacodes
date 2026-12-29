@@ -87,6 +87,7 @@ pub const core = struct {
     pub const self_evolution = @import("core/self_evolution.zig");
     pub const skill_changes = @import("core/skill_changes.zig");
     pub const stall_gate = @import("core/stall_gate.zig");
+    pub const step_persist = @import("core/step_persist.zig");
     pub const stream_prefetch = @import("core/stream_prefetch.zig");
     pub const subagent = @import("core/subagent.zig");
     pub const suspend_state = @import("core/suspend_state.zig");

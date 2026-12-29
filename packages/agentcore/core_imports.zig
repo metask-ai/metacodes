@@ -68,6 +68,7 @@ pub const skills_runtime = @import("metacodes-coding").skills.runtime.root;
 pub const skill_projection = @import("metacodes-coding").skills.skill;
 pub const tool_changes = @import("metacodes-coding").core.tool_changes;
 pub const state_root = @import("metacodes-base").util.state_root;
+pub const step_persist = @import("metacodes-coding").core.step_persist;
 pub const subagent = @import("metacodes-coding").core.subagent;
 pub const swarm_tools = @import("metacodes-coding").swarm.tools;
 pub const system_prompt = @import("metacodes-coding").core.system_prompt;

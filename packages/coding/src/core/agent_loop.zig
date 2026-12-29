@@ -71,6 +71,7 @@ const CoreEvent = ui_event.CoreEvent;
 const job_notification_mod = @import("job_notification.zig");
 const run_input_mod = @import("run_input.zig");
 const harnessmm_mod = @import("harnessmm.zig");
+const step_persist = @import("step_persist.zig");
 
 /// `stalled`: the stall gate stopped a run whose tool rounds kept returning
 /// nothing new (stall_gate.zig). A controlled stop like `tool_loop`, with its
@@ -1343,6 +1344,7 @@ fn drainUiEvents(
                 const trimmed = std.mem.trim(u8, text, " \t\r\n");
                 if (trimmed.len == 0) continue;
                 try conversation.appendText(.user, trimmed);
+                step_persist.flush(conversation);
                 log.info("agent", "queued user message consumed at turn {d} boundary bytes={d}", .{ turn, trimmed.len });
             },
         }
@@ -1376,6 +1378,7 @@ fn adoptRunInputs(
         if (abort) |signal| if (signal.isAborted()) return;
         try conversation.appendText(.user, pending.text);
         queue.adopt(pending.sequence);
+        step_persist.flush(conversation);
         log.info("agent", "host input adopted at turn {d} boundary sequence={d} bytes={d}", .{ turn, pending.sequence, pending.text.len });
         backend.emitEvent(sess, .{ .input_adopted = .{
             .input_id = pending.input_id,
@@ -2107,6 +2110,8 @@ pub fn run(
     var failure_capture: model_error.Capture = .{};
     const failure_scope = model_error.Scope.enter(&failure_capture);
     defer failure_scope.exit();
+    const child_persist_scope: ?step_persist.Scope = if (opts.agent_depth > 0) step_persist.Scope.suppress() else null;
+    defer if (child_persist_scope) |scope| scope.exit();
     if (opts.model_error_out) |out| out.* = null;
     if (opts.agent_depth == 0) if (opts.kg) |kg| {
         _ = kg.reconnectIfListening(opts.abort);
@@ -2189,6 +2194,7 @@ fn runCaptured(
     // own isolated sub-request.
     try refuseServerTools(tool_defs, opts);
     try injectProceduralSkill(conversation, opts, opts.model_override orelse provider.model(), allocator);
+    if (opts.agent_depth == 0) step_persist.flush(conversation);
     // Run-wide counters that every return path reports. They live here rather
     // than in each of the loop's many result literals, so no exit can forget one.
     var counters: RunCounters = .{};
@@ -4601,6 +4607,7 @@ const TurnDriver = struct {
                     };
                     try conversation.append(.{ .role = .assistant, .blocks = blocks_slice });
                     blocks_owned = false;
+                    if (opts.agent_depth == 0) step_persist.flush(conversation);
                 }
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns + 1, .tool_calls = total_tool_calls }) };
             }
@@ -4844,6 +4851,7 @@ const TurnDriver = struct {
             try conversation.append(.{ .role = .assistant, .blocks = blocks_slice, .origin = if (fast_action != null) .host else .participant });
             blocks_owned = false;
             settleCandidate(opts.response_observer, &candidate_open, candidate, .committed);
+            if (opts.agent_depth == 0) step_persist.flush(conversation);
         } else {
             settleCandidate(
                 opts.response_observer,
@@ -6140,6 +6148,7 @@ const TurnDriver = struct {
 
         const blocks_owned = try result_blocks.toOwnedSlice(allocator);
         try conversation.append(.{ .role = .user, .blocks = blocks_owned });
+        if (opts.agent_depth == 0) step_persist.flush(conversation);
         if (harnessmm_enabled) {
             var certificate = try harnessmm.observe(conversation.messages.items[conversation.messages.items.len - 1], turns + 1);
             defer if (certificate) |*value| value.deinit();
@@ -7824,6 +7833,7 @@ fn runAutoCompactControlled(
                     .cause = cause,
                 } });
                 if (report.outcome == .degraded) emitSummaryFallbackNotice(allocator, backend, sess, report.summary_failure);
+                if (depth == 0) step_persist.flush(conversation);
                 outcome = .compacted;
                 request_tokens_before = report.after_tokens;
                 pressure = pressureWithReserve(provider, model_override, configured_threshold, request_tokens_before, output_reserve);
@@ -13147,4 +13157,169 @@ test "imageAllowance deducts non-image bytes and headroom from caps below 16 MiB
     );
     try std.testing.expectEqual(@as(usize, 0), imageAllowance(types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, four_mib, four_mib));
     try std.testing.expectEqual(@as(usize, 1024), imageAllowance(1024, types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST, two_mib));
+}
+
+test "step_persist flushes user, assistant, and tool_result to transcript.jsonl before run completes" {
+    const transcript = @import("transcript.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root: transcript.StateRoot = .{ .path = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)] };
+    var writer = try transcript.Writer.init(a, "/dummy/cwd", root, "step-fake", transcript.genSessionId());
+    defer writer.deinit();
+
+    const FlushAdapter = struct {
+        fn onFlush(raw: *anyopaque, conversation: *const Conversation) void {
+            const w: *transcript.Writer = @ptrCast(@alignCast(raw));
+            _ = w.flushWithOutcome(conversation);
+        }
+    };
+
+    const StepFake = struct {
+        allocator: std.mem.Allocator,
+        dir: []const u8,
+        sends: u32 = 0,
+        step: u8 = 0,
+        rid: log.RequestId = undefined,
+        disk_counts: [2]usize = .{ 0, 0 },
+
+        fn loadCount(self: *@This()) usize {
+            var reloaded = Conversation.init(self.allocator);
+            defer reloaded.deinit();
+            transcript.loadTranscript(&reloaded, self.dir, self.allocator) catch return 0;
+            return reloaded.len();
+        }
+
+        fn next(ctx: *anyopaque) anyerror!?api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            if (self.sends == 1 and self.step == 0) {
+                return .{ .tool_use_start = .{
+                    .id = try self.allocator.dupe(u8, "tu_step_1"),
+                    .name = try self.allocator.dupe(u8, "DefinitelyUnknown"),
+                    .input_json = try self.allocator.dupe(u8, "{}"),
+                } };
+            }
+            if (self.sends == 2 and self.step == 0) {
+                return .{ .text = try self.allocator.dupe(u8, "done") };
+            }
+            return null;
+        }
+
+        fn streamDeinit(_: *anyopaque) void {}
+
+        fn stop(ctx: *anyopaque) api_stream.StopReason {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return if (self.sends == 1) .tool_use else .end_turn;
+        }
+
+        fn requestId(ctx: *anyopaque) log.RequestId {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.rid;
+        }
+
+        fn sendStreamRetry(
+            ctx: *anyopaque,
+            _: []const types.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const json_mod.ToolDefinition,
+            _: ?*const AbortSignal,
+            _: ?[]const u8,
+            _: ?json_mod.ToolChoice,
+            _: u32,
+            _: u64,
+            _: ?provider_mod.RetryReporter,
+            _: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.sends < self.disk_counts.len) {
+                self.disk_counts[self.sends] = self.loadCount();
+            }
+            self.sends += 1;
+            self.step = 0;
+            self.rid = log.genRequestId();
+            return .{
+                .ctx = ctx,
+                .nextFn = next,
+                .deinitFn = streamDeinit,
+                .stopReasonFn = stop,
+                .requestIdFn = requestId,
+            };
+        }
+
+        fn sendStream(
+            ctx: *anyopaque,
+            messages: []const types.ApiMessage,
+            system: ?[]const u8,
+            tools: ?[]const json_mod.ToolDefinition,
+            abort: ?*const AbortSignal,
+            model_override: ?[]const u8,
+            tool_choice: ?json_mod.ToolChoice,
+            user_query: []const u8,
+        ) anyerror!provider_mod.StreamHandle {
+            return sendStreamRetry(ctx, messages, system, tools, abort, model_override, tool_choice, 0, 0, null, user_query);
+        }
+
+        fn send(
+            _: *anyopaque,
+            _: []const types.ApiMessage,
+            _: ?[]const u8,
+            _: ?[]const json_mod.ToolDefinition,
+            _: ?[]const u8,
+        ) anyerror!provider_mod.ApiResponse {
+            return error.UnexpectedTestCall;
+        }
+
+        fn model(_: *anyopaque) []const u8 {
+            return "step-fake";
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 16_384;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 200_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?types.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: provider_mod.Capability) bool {
+            return false;
+        }
+
+        fn provider(self: *@This()) provider_mod.Provider {
+            return .{
+                .ctx = @ptrCast(self),
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "hello durable");
+
+    var fake = StepFake{ .allocator = a, .dir = writer.dir };
+    var segments = CandidateSegments{ .allocator = a };
+    defer segments.deinit();
+    const backend = UiBackend{ .ctx = @ptrCast(&segments), .emit = CandidateSegments.emit, .poll = CandidateSegments.poll };
+    const perm = permission_mod.createContext(.bypass_permissions, a);
+
+    {
+        const scope = step_persist.Scope.enter(.{ .ctx = @ptrCast(&writer), .flushFn = FlushAdapter.onFlush });
+        defer scope.exit();
+        const res = try run(&conversation, fake.provider(), &.{}, &perm, .{ .max_turns = 4, .colorize = false }, &backend, a);
+        try std.testing.expectEqual(StopReason.end_turn, res.stop_reason);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), fake.disk_counts[0]);
+    try std.testing.expectEqual(@as(usize, 3), fake.disk_counts[1]);
+    try std.testing.expectEqual(@as(usize, 4), fake.loadCount());
 }

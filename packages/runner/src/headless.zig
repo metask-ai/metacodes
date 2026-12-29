@@ -169,6 +169,11 @@ fn saveTurn(app: *app_mod.App) void {
     std.debug.print("warning: {s}\n", .{unsaved});
 }
 
+fn flushHeadlessStep(raw: *anyopaque, _: *const @import("metacodes-internal").core.conversation.Conversation) void {
+    const app: *app_mod.App = @ptrCast(@alignCast(raw));
+    _ = app.saveTranscript();
+}
+
 /// headless 用 WriterBackend null-sink:吞掉 agent_loop 的流式输出（ANSI + tool 注解），
 /// 只要最终文本。工具卡事件 no-op,text_chunk/颜色括号全丢弃。
 /// 跑单次 prompt。返回进程退出码。
@@ -420,6 +425,11 @@ pub fn run(
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
     printUnsentOverridesNotice(app);
+    const step_persist_scope = @import("metacodes-internal").core.step_persist.Scope.enter(.{
+        .ctx = @ptrCast(app),
+        .flushFn = flushHeadlessStep,
+    });
+    defer step_persist_scope.exit();
     const result = agent_loop.run(
         &app.conversation,
         app.provider(),
@@ -900,6 +910,11 @@ pub fn resumeSuspended(
     printMcpUnavailableNotice(allocator, app.mcp_unavailable);
     printMissingSandboxNotice(app.sandboxPtr());
     printUnsentOverridesNotice(app);
+    const step_persist_scope = @import("metacodes-internal").core.step_persist.Scope.enter(.{
+        .ctx = @ptrCast(app),
+        .flushFn = flushHeadlessStep,
+    });
+    defer step_persist_scope.exit();
     const result = agent_loop.resumeRun(
         &app.conversation,
         app.provider(),

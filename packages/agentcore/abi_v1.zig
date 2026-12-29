@@ -3130,6 +3130,23 @@ const AbiSession = struct {
         self.announcePermissionMode(mode);
     }
 
+    fn stepPersistHook(self: *AbiSession) core.step_persist.Hook {
+        return .{ .ctx = @ptrCast(self), .flushFn = stepPersist };
+    }
+
+    fn stepPersist(raw: *anyopaque, conversation: *const core.conversation.Conversation) void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.hold == .syncing) return;
+        const writer = if (self.transcript_writer) |*writer| writer else return;
+        const outcome: session_authority.TranscriptPersistOutcome = switch (writer.flushWithOutcome(conversation)) {
+            .written => .written,
+            .meta_failed => |err| .{ .meta_failed = err },
+            .failed => |err| .{ .failed = err },
+        };
+        self.last_transcript_outcome = outcome;
+        if (outcome == .written) self.stopped_by_full_disk.store(false, .release);
+    }
+
     fn persistTranscript(self: *AbiSession) session_authority.TranscriptPersistOutcome {
         const writer = if (self.transcript_writer) |*writer| writer else return .none;
         self.core_session.awaitProviderCancelsDrained();
@@ -11106,6 +11123,8 @@ fn sessionRunInputImpl(
             error.InvalidSessionState => wire.STATUS_INVALID_STATE,
             else => wire.STATUS_CORE_ERROR,
         }, err, out_error);
+    const step_persist_scope = core.step_persist.Scope.enter(self.stepPersistHook());
+    defer step_persist_scope.exit();
     const execution: SkillExecution = switch (input.kind_code) {
         wire.RUN_INPUT_CONTINUE_HISTORY => self.runRootWithBoundSkills(
             &runtime.materializations,

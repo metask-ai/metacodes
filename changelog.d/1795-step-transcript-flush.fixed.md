@@ -1,0 +1,1 @@
+- Flush `transcript.jsonl` and `meta.json` incrementally at every turn commit boundary during active Runs (initial user input, queued/adopted inputs, assistant responses, tool results, and auto-compaction) so a hard kill (`SIGKILL`) no longer discards the entire in-progress turn (#1795).
