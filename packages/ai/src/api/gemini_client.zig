@@ -409,8 +409,7 @@ pub const GeminiClient = struct {
     fn doStream(self: *GeminiClient, model: []const u8, body: []const u8, abort: ?*const AbortSignal, image_placeholder_ids: []const []const u8, generation_tokens: u32, retry_hint: *client_mod.RetryHint) !StreamHandle {
         const rid = log.genRequestId();
         model_error.noteSend(body);
-        // {base}/v1beta/models/{model}:streamGenerateContent?alt=sse
-        const url = try std.fmt.allocPrint(self.allocator, "{s}/v1beta/models/{s}:streamGenerateContent?alt=sse", .{ self.base_url, model });
+        const url = try streamGenerateContentUrl(self.allocator, self.base_url, model);
         defer self.allocator.free(url);
         log.infoId("gemini", rid, "POST {s} body_bytes={d} cache_mode={s}", .{ url, body.len, cache.modeFor(.gemini).label() });
         const uri = std.Uri.parse(url) catch return error.InvalidUrl;
@@ -2257,6 +2256,36 @@ test "Gemini finishMessage and blockReasonMessage reach the recorded failure" {
     });
     try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"Blocked.\"}}\n\n", "SAFETY", "Blocked.");
     try replayGeminiAbnormal(a, "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n", "SAFETY", "The model stopped before completing an answer (SAFETY).");
+}
+
+fn normalizedBaseUrl(base_url: []const u8) []const u8 {
+    var trimmed = std.mem.trimEnd(u8, base_url, "/");
+    const suffix = "/v1beta";
+    if (trimmed.len >= suffix.len and std.ascii.eqlIgnoreCase(trimmed[trimmed.len - suffix.len ..], suffix)) {
+        trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - suffix.len], "/");
+    }
+    return trimmed;
+}
+
+fn streamGenerateContentUrl(allocator: std.mem.Allocator, base_url: []const u8, model: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/v1beta/models/{s}:streamGenerateContent?alt=sse", .{ normalizedBaseUrl(base_url), model });
+}
+
+test "streamGenerateContentUrl strips trailing slashes and duplicate /v1beta" {
+    const a = std.testing.allocator;
+    const Case = struct { base: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .base = "https://generativelanguage.googleapis.com", .expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://generativelanguage.googleapis.com/", .expected = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/v1beta", .expected = "https://proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/v1beta/", .expected = "https://proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/prefix/V1BETA/", .expected = "https://proxy.example/prefix/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+        .{ .base = "https://proxy.example/notv1beta", .expected = "https://proxy.example/notv1beta/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" },
+    }) |case| {
+        const got = try streamGenerateContentUrl(a, case.base, "gemini-2.5-pro");
+        defer a.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
 }
 
 test "serializeGeminiRequest synthesizes items for external array schemas and preserves complete schemas" {
