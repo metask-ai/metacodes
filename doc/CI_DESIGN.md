@@ -666,6 +666,19 @@ The gate flags (Windows has no `checks` leg; its version state gate runs on
 | `checks` | The linters (`scripts/lint.py`, Linux), the version state gate, the contract snapshots (`zig build test:contract`, Linux; `tests/README.md`), the coverage audit, the documentation checks and notices (Linux), the script unit suites and `git diff --check` |
 | `core` | Linux only: `zig build test:lib -Doptimize=ReleaseSafe`, split off `checks` so full-scope runs overlap it with contract snapshots and linters |
 
+On both Windows gate jobs, the full and affected-package unit steps and the
+integration step run through `scripts/ci/with-git-bash-anchor.ps1`. The wrapper
+starts the selected Git installation's `usr/bin/sleep.exe` directly, then uses
+Git Bash for a separate readiness probe before the original `cmd` test command
+runs. It checks the sleep process throughout the tests and stops that PID before
+the step ends. Git Bash selection matches the Bash tool:
+`METACODES_GIT_BASH_PATH`, the two standard installation paths, then the
+installation beside `git.exe`. An unavailable anchor warns without changing
+the test result; one that exits during tests writes an error annotation and a
+step summary, but the test command's exit code still determines the step result.
+Keeping start, test and cleanup in one step avoids the runner's process-tree
+cleanup between steps. The product and release steps do not use this wrapper.
+
 Before any of these, every leg on every platform runs `zig build
 gate:static`: `zig fmt --check`, the scans of `http-status:gate`,
 `subsystem:boundary` and `layer:check`, the `scripts/tests/test_*_discipline.py`

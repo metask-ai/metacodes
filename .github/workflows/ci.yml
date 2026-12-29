@@ -1003,7 +1003,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_agentcore_release -v
       - name: Runner plan and VM pool unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
-        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool -v
+        run: python3 -m unittest scripts.tests.test_ci_pool_plan scripts.tests.test_vm_pool scripts.tests.test_git_bash_anchor -v
       - name: Diff whitespace check
         if: matrix.checks && env.FAST_PATH != 'true'
         run: git diff --check
@@ -1912,11 +1912,14 @@ jobs:
       # as the AgentCore gate. --summary all: see `gates-linux`.
       - name: Offline test suite (units)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS == ''
-        shell: cmd
+        shell: pwsh
         id: windows_units
         env:
           METACODES_TEST_RUNNER_TRACE: ${{ runner.temp }}\test-runner-trace
-        run: zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build test:units -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Test runner events
         if: failure() && matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && steps.windows_units.outcome == 'failure'
         shell: pwsh
@@ -1930,12 +1933,18 @@ jobs:
           } else { Write-Output "No test runner events recorded" }
       - name: Offline test suite (affected packages)
         if: matrix.units && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.PACKAGE_TESTS != ''
-        shell: cmd
-        run: zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        shell: pwsh
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build %PACKAGE_TESTS% -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Offline test suite (integration)
         if: matrix.integration && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.UNITS != 'false' && env.INTEGRATION != 'false'
-        shell: cmd
-        run: zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+        shell: pwsh
+        run: |-
+          ./scripts/ci/with-git-bash-anchor.ps1 -TestCommand @'
+          zig build test:integration -j%ZIG_BUILD_JOBS% --test-timeout 5m -Dlean-kernels=on --summary all
+          '@
       - name: Offline test suite (product)
         if: matrix.product && env.FAST_PATH != 'true' && env.SUITES != 'false' && env.PRODUCT != 'false' && env.OFFLINE_EVAL != 'false'
         shell: cmd
