@@ -3958,3 +3958,85 @@ test "PR-3b N1 L2 session_migrate: a fallback run that rewrote the legacy meta w
     try std.testing.expect(parsed.value.object.get("archived").?.bool);
     try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("message_count").?.integer);
 }
+
+test "L2 transcript: renameSessionDir and setArchivedDir retry briefly on transient lock contention (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const sid = transcript.genSessionId();
+    const h = transcript.hashCwd("/work/lock-retry");
+    const dir = try transcript.sessionDirForHash(a, .{ .path = base }, h[0..], sid);
+    defer a.free(dir);
+    try writeFile(a, dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"orig\",\"custom_title\":\"\",\"archived\":false,\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeFile(a, dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"orig\"}]}\n");
+
+    const Holder = struct {
+        path: []const u8,
+        hold_ms: i64,
+        acquired: std.atomic.Value(bool) = .init(false),
+        release_now: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var lock = session_lock.SessionLock.acquire(self.path) catch return;
+            self.acquired.store(true, .release);
+            const until = core.util_time.nowMs() + self.hold_ms;
+            while (!self.release_now.load(.acquire) and core.util_time.nowMs() < until) {
+                core.util_time.sleepMs(5);
+            }
+            lock.release();
+        }
+    };
+
+    var short_holder = Holder{ .path = dir, .hold_ms = 60 };
+    const t1 = try pthread.spawn(.full, Holder.run, .{&short_holder});
+    while (!short_holder.acquired.load(.acquire)) core.util_time.sleepMs(2);
+    try transcript.renameSessionDir(a, dir, "renamed after brief lock");
+    t1.join();
+
+    var long_holder = Holder{ .path = dir, .hold_ms = 2_000 };
+    const t2 = try pthread.spawn(.full, Holder.run, .{&long_holder});
+    while (!long_holder.acquired.load(.acquire)) core.util_time.sleepMs(2);
+    try std.testing.expectError(error.SessionOpen, transcript.setArchivedDir(a, dir, true));
+    long_holder.release_now.store(true, .release);
+    t2.join();
+
+    const meta = try transcript.readSessionMeta(dir, a);
+    defer meta.deinit(a);
+    try std.testing.expectEqualStrings("renamed after brief lock", meta.custom_title);
+    try std.testing.expect(!meta.archived);
+}
+
+test "L2 transcript: deleteSessionWithLegacyRoot cleans leftover agentcore/sessions blobs (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const cwd = "/work/del-blobs";
+    const h = transcript.hashCwd(cwd);
+    const sid = transcript.genSessionId();
+
+    const legacy_dir = try transcript.sessionDirForHash(a, .{ .path = legacy }, h[0..], sid);
+    defer a.free(legacy_dir);
+    try writeFile(a, legacy_dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"model\":\"m\",\"last_modified_ns\":1000,\"message_count\":1,\"title_guess\":\"del\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeFile(a, legacy_dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"del\"}]}\n");
+
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy, sid.asSlice() });
+    defer a.free(blob_dir);
+    try writeFile(a, blob_dir, "abc.blob", "leftover");
+
+    const legacy_session_blobs = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}", .{ legacy, sid.asSlice() });
+    defer a.free(legacy_session_blobs);
+    try std.testing.expect(try pathExists(a, legacy_session_blobs));
+
+    const outcome = try transcript.deleteSessionEverywhere(a, .{ .path = shared }, .{ .path = legacy }, cwd, sid);
+    try std.testing.expect(outcome.legacy_retained == null);
+    try std.testing.expect(!try pathExists(a, legacy_dir));
+    try std.testing.expect(!try pathExists(a, legacy_session_blobs));
+}

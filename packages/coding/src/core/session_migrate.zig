@@ -215,6 +215,8 @@ const testing_hooks = struct {
     var write_override: ?*const fn (fd: pfs.Fd, bytes: []const u8) CopyError!void = null;
     var rename_override: ?*const fn (staging: [*:0]const u8, dst: [*:0]const u8) pfs.RenameDirError!void = null;
     var sleep_override: ?*const fn (ms: u64) void = null;
+    var available_disk_bytes_override: ?u64 = null;
+    var deleted_marker_ttl_ns_override: ?i128 = null;
 };
 
 const ReportBuilder = struct {
@@ -763,29 +765,36 @@ fn runStartupMigrationOnce(
         state = .{};
         state = try readStateForLegacy(allocator, target_sessions_root, legacy_state_root, .with_signatures);
     }
-    var report = try migrate(allocator, legacy_state_root, target_sessions_root, .{
+    var blob_failed_start: usize = 0;
+    var report = try migrateWithBlobSplit(allocator, legacy_state_root, target_sessions_root, .{
         .known_signatures = if (same_legacy) &state.signatures else null,
         .progress = progress,
-    });
+    }, &blob_failed_start);
     errdefer report.deinit(allocator);
 
     if (report.target_unwritable) return fallbackOutcome(allocator, legacy_state_root, target_sessions_root, &report);
     if (report.lock_contended) return .{ .effective_sessions_root = target_sessions_root, .report = report };
 
-    var lines = try buildNoticeLines(allocator, &report, legacy_state_root, target_sessions_root);
+    var lines = try buildNoticeLines(allocator, &report, blob_failed_start, legacy_state_root, target_sessions_root);
     defer lines.deinit(allocator);
     const unmoved_digest = lineDigest(lines.unmoved);
+    const blob_failed_digest = lineDigest(lines.blob_failed);
     const diverged_digest = lineDigest(lines.diverged);
     const show_unmoved = unmoved_digest != 0 and unmoved_digest != state.notified_unmoved;
+    const show_blob_failed = blob_failed_digest != 0;
     const show_diverged = diverged_digest != 0 and diverged_digest != state.notified_diverged;
-    const notice: ?[]u8 = if (show_unmoved and show_diverged)
-        try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ lines.unmoved.?, lines.diverged.? })
-    else if (show_unmoved)
-        try allocator.dupe(u8, lines.unmoved.?)
-    else if (show_diverged)
-        try allocator.dupe(u8, lines.diverged.?)
-    else
-        null;
+    var notice_buf: std.ArrayList(u8) = .empty;
+    errdefer notice_buf.deinit(allocator);
+    if (show_unmoved) try notice_buf.appendSlice(allocator, lines.unmoved.?);
+    if (show_blob_failed) {
+        if (notice_buf.items.len > 0) try notice_buf.append(allocator, '\n');
+        try notice_buf.appendSlice(allocator, lines.blob_failed.?);
+    }
+    if (show_diverged) {
+        if (notice_buf.items.len > 0) try notice_buf.append(allocator, '\n');
+        try notice_buf.appendSlice(allocator, lines.diverged.?);
+    }
+    const notice: ?[]u8 = if (notice_buf.items.len > 0) try notice_buf.toOwnedSlice(allocator) else null;
     errdefer if (notice) |n| allocator.free(n);
 
     updateStateForLegacy(allocator, target_sessions_root, .{
@@ -911,10 +920,12 @@ const MAX_NOTICE_PATHS: usize = 3;
 
 const NoticeLines = struct {
     unmoved: ?[]u8 = null,
+    blob_failed: ?[]u8 = null,
     diverged: ?[]u8 = null,
 
     fn deinit(self: *NoticeLines, allocator: std.mem.Allocator) void {
         if (self.unmoved) |l| allocator.free(l);
+        if (self.blob_failed) |l| allocator.free(l);
         if (self.diverged) |l| allocator.free(l);
         self.* = .{};
     }
@@ -928,29 +939,33 @@ fn lineDigest(line: ?[]const u8) u64 {
 fn buildNoticeLines(
     allocator: std.mem.Allocator,
     report: *const MigrateReport,
+    blob_failed_start: usize,
     legacy_state_root: []const u8,
     target_sessions_root: []const u8,
 ) error{OutOfMemory}!NoticeLines {
+    const split = @min(blob_failed_start, report.failed.len);
     var lines: NoticeLines = .{};
     errdefer lines.deinit(allocator);
-    lines.unmoved = try buildUnmovedLine(allocator, report, legacy_state_root, target_sessions_root);
+    lines.unmoved = try buildUnmovedLine(allocator, report.failed[0..split], report.skipped_anomalous, legacy_state_root, target_sessions_root);
+    lines.blob_failed = try buildBlobFailedLine(allocator, report.failed[split..], legacy_state_root);
     lines.diverged = try buildDivergedLine(allocator, report);
     return lines;
 }
 
 fn buildUnmovedLine(
     allocator: std.mem.Allocator,
-    report: *const MigrateReport,
+    failed: []const FailedEntry,
+    skipped_anomalous: []const AnomalousEntry,
     legacy_state_root: []const u8,
     target_sessions_root: []const u8,
 ) error{OutOfMemory}!?[]u8 {
     var counts = std.enums.EnumArray(NoticeCategory, usize).initFill(0);
     var unmoved: usize = 0;
-    for (report.failed) |f| {
+    for (failed) |f| {
         counts.getPtr(NoticeCategory.of(f.reason)).* += 1;
         unmoved += 1;
     }
-    for (report.skipped_anomalous) |e| {
+    for (skipped_anomalous) |e| {
         counts.getPtr(NoticeCategory.of(e.reason)).* += 1;
         unmoved += 1;
     }
@@ -975,6 +990,26 @@ fn buildUnmovedLine(
         writePrintable(w, legacy_state_root) catch return error.OutOfMemory;
         w.writeAll("/projects'") catch return error.OutOfMemory;
     }
+    return try out.toOwnedSlice();
+}
+
+fn buildBlobFailedLine(
+    allocator: std.mem.Allocator,
+    blob_failed_entries: []const FailedEntry,
+    legacy_state_root: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    const blob_failed = blob_failed_entries.len;
+    if (blob_failed == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.print("note: {d} saved session{s} kept {s} transcript, but tool-result blob copy failed; older blobs stay in '", .{
+        blob_failed,
+        if (blob_failed == 1) "" else "s",
+        if (blob_failed == 1) "its" else "their",
+    }) catch return error.OutOfMemory;
+    writePrintable(w, legacy_state_root) catch return error.OutOfMemory;
+    w.writeAll("/agentcore/sessions'") catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -1455,6 +1490,16 @@ pub fn migrate(
     target_sessions_root: []const u8,
     options: MigrateOptions,
 ) error{OutOfMemory}!MigrateReport {
+    return migrateWithBlobSplit(allocator, source_state_dir, target_sessions_root, options, null);
+}
+
+fn migrateWithBlobSplit(
+    allocator: std.mem.Allocator,
+    source_state_dir: []const u8,
+    target_sessions_root: []const u8,
+    options: MigrateOptions,
+    blob_failed_start: ?*usize,
+) error{OutOfMemory}!MigrateReport {
     var builder: ReportBuilder = .{ .allocator = allocator };
     errdefer builder.deinit();
 
@@ -1486,9 +1531,54 @@ pub fn migrate(
     if (!options.legacy_blobs_only) {
         try migrateProjectsDir(allocator, &builder, source_state_dir, target_sessions_root, options);
     }
+    if (blob_failed_start) |slot| slot.* = builder.failed.items.len;
     try migrateLegacyAgentcoreBlobs(allocator, &builder, source_state_dir, target_sessions_root, options);
+    if (!options.dry_run and !options.legacy_blobs_only and !builder.source_unreadable and !builder.compare_incomplete and builder.skipped_locked.items.len == 0 and !builder.target_unwritable) {
+        pruneStaleDeletedMarkers(allocator, source_state_dir, target_sessions_root) catch {};
+    }
 
     return builder.finish();
+}
+
+const DELETED_MARKER_TTL_NS: i128 = 30 * std.time.ns_per_day;
+
+fn pruneStaleDeletedMarkers(
+    allocator: std.mem.Allocator,
+    legacy_state_root: []const u8,
+    target_sessions_root: []const u8,
+) error{OutOfMemory}!void {
+    const markers_dir = try std.fmt.allocPrint(allocator, "{s}/" ++ transcript.DELETED_MARKERS_DIR, .{target_sessions_root});
+    defer allocator.free(markers_dir);
+    var unreadable = false;
+    const names = try listNoting(allocator, markers_dir, &unreadable);
+    defer freeStringSlice(allocator, names);
+    if (names.len == 0) return;
+
+    var target_index = try buildTargetSessionIndex(allocator, target_sessions_root);
+    defer target_index.deinit(allocator);
+    var legacy_index = try buildTargetSessionIndex(allocator, legacy_state_root);
+    defer legacy_index.deinit(allocator);
+
+    const ttl_ns: i128 = if (builtin.is_test)
+        testing_hooks.deleted_marker_ttl_ns_override orelse DELETED_MARKER_TTL_NS
+    else
+        DELETED_MARKER_TTL_NS;
+    const now_ns = util_time.nowWallNs();
+
+    for (names) |name| {
+        if (!isMigratableSessionName(name)) continue;
+        if (target_index.map.contains(name) or legacy_index.map.contains(name)) continue;
+        const legacy_blob_z = try std.fmt.allocPrintSentinel(allocator, "{s}/agentcore/sessions/{s}", .{ legacy_state_root, name }, 0);
+        defer allocator.free(legacy_blob_z);
+        if (pfs.exists(legacy_blob_z.ptr)) continue;
+
+        const marker_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ markers_dir, name }, 0);
+        defer allocator.free(marker_z);
+        const st = pfs.statNoFollow(marker_z.ptr) catch continue;
+        if (st.kind != .regular) continue;
+        if (now_ns - st.modified_ns < ttl_ns) continue;
+        pfs.unlinkPath(marker_z.ptr) catch {};
+    }
 }
 
 pub fn migrateSingleSession(
@@ -1845,7 +1935,8 @@ fn placeErrorReason(err: PlaceError) []const u8 {
         error.MaxDepthExceeded => "max_depth_exceeded",
         error.OpenFailed => "open_failed",
         error.ReadFailed => "read_failed",
-        error.WriteFailed, error.NoSpace => "write_failed",
+        error.WriteFailed => "write_failed",
+        error.NoSpace => "no_space",
         error.SyncFailed => "sync_failed",
         error.StatFailed => "stat_failed",
         error.VerifyFailed => "verify_failed",
@@ -1853,8 +1944,41 @@ fn placeErrorReason(err: PlaceError) []const u8 {
     };
 }
 
+const FREE_SPACE_HEADROOM_BYTES: u64 = 1024 * 1024;
+
+fn measureTreeBytes(allocator: std.mem.Allocator, dir_path: []const u8, depth: u32) error{OutOfMemory}!u64 {
+    if (depth > MAX_WALK_DEPTH) return 0;
+    const entries = try listEntryNames(allocator, dir_path);
+    defer freeStringSlice(allocator, entries);
+    var total: u64 = 0;
+    for (entries) |name| {
+        if (!isSafeDirComponent(name) or isSkippedSessionEntry(depth, name) or isStagingTempName(name)) continue;
+        const child_z = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, name }, 0);
+        defer allocator.free(child_z);
+        const st = pfs.statNoFollow(child_z.ptr) catch continue;
+        switch (st.kind) {
+            .regular => total +|= st.size,
+            .directory => total +|= try measureTreeBytes(allocator, child_z, depth + 1),
+            else => {},
+        }
+    }
+    return total;
+}
+
+fn checkTargetFreeSpace(allocator: std.mem.Allocator, src_dir: []const u8, dst_project_dir: []const u8) CopyError!void {
+    const dst_project_z = try allocator.dupeZ(u8, dst_project_dir);
+    defer allocator.free(dst_project_z);
+    const available: u64 = if (builtin.is_test and testing_hooks.available_disk_bytes_override != null)
+        testing_hooks.available_disk_bytes_override.?
+    else
+        pfs.freeDiskBytes(dst_project_z.ptr) orelse return;
+    const needed = (try measureTreeBytes(allocator, src_dir, 0)) +| FREE_SPACE_HEADROOM_BYTES;
+    if (available < needed) return error.NoSpace;
+}
+
 fn placeSessionCopy(allocator: std.mem.Allocator, req: PlaceRequest) PlaceError!PlaceOutcome {
     util_fs.mkdirParents(req.dst_project_dir) catch return error.TargetMkdirFailed;
+    try checkTargetFreeSpace(allocator, req.source_session_dir, req.dst_project_dir);
     const staging_z = try makeStagingPathZ(allocator, req.dst_project_dir, req.session_id);
     defer allocator.free(staging_z);
     if (pfs.mkdir(staging_z.ptr, 0o700) != 0) return error.StagingMkdirFailed;
@@ -2914,7 +3038,8 @@ fn copyErrorReason(err: CopyError) []const u8 {
         error.MaxDepthExceeded => "max_depth_exceeded",
         error.OpenFailed => "open_failed",
         error.ReadFailed => "read_failed",
-        error.WriteFailed, error.NoSpace => "write_failed",
+        error.WriteFailed => "write_failed",
+        error.NoSpace => "no_space",
         error.SyncFailed => "sync_failed",
         error.StatFailed => "stat_failed",
         error.VerifyFailed => "verify_failed",
@@ -5772,4 +5897,109 @@ test "L2 session_migrate: alternating startups between two legacy directories sk
     defer r6.deinit(a);
     try std.testing.expect(r6.skipped_unchanged);
     try std.testing.expect(r6.notice == null);
+}
+
+test "free-space check refuses copy before staging when target lacks room (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const h = transcript.hashCwd("/work/nospace");
+    const sid = transcript.genSessionId();
+    const src_dir = try testSeedSession(a, legacy, h[0..], sid.asSlice(), "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n");
+    defer a.free(src_dir);
+
+    testing_hooks.available_disk_bytes_override = 1024;
+    defer testing_hooks.available_disk_bytes_override = null;
+
+    var report = try migrate(a, legacy, shared, .{});
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), report.migrated.len);
+    try std.testing.expectEqual(@as(usize, 1), report.failed.len);
+    try std.testing.expectEqualStrings("no_space", report.failed[0].reason);
+
+    const dst_proj = try std.fmt.allocPrint(a, "{s}/projects/{s}", .{ shared, h[0..] });
+    defer a.free(dst_proj);
+    const names = try listEntryNames(a, dst_proj);
+    defer freeStringSlice(a, names);
+    try std.testing.expectEqual(@as(usize, 0), names.len);
+}
+
+test "stale deletion marker is pruned only when no copy remains anywhere (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const h = transcript.hashCwd("/work/prune");
+
+    const sid_gone = transcript.genSessionId();
+    const sid_legacy = transcript.genSessionId();
+    const sid_blob = transcript.genSessionId();
+
+    const markers_dir = try std.fmt.allocPrint(a, "{s}/" ++ transcript.DELETED_MARKERS_DIR, .{shared});
+    defer a.free(markers_dir);
+    try testWriteFile(a, markers_dir, sid_gone.asSlice(), "");
+    try testWriteFile(a, markers_dir, sid_legacy.asSlice(), "");
+    try testWriteFile(a, markers_dir, sid_blob.asSlice(), "");
+
+    const legacy_dir = try testSeedSession(a, legacy, h[0..], sid_legacy.asSlice(), "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"keep\"}]}\n");
+    defer a.free(legacy_dir);
+    const blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy, sid_blob.asSlice() });
+    defer a.free(blob_dir);
+    try testWriteFile(a, blob_dir, "keep.blob", "data");
+
+    testing_hooks.deleted_marker_ttl_ns_override = 0;
+    defer testing_hooks.deleted_marker_ttl_ns_override = null;
+
+    var report = try migrate(a, legacy, shared, .{});
+    defer report.deinit(a);
+
+    const gone_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_gone.asSlice() }, 0);
+    defer a.free(gone_z);
+    const legacy_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_legacy.asSlice() }, 0);
+    defer a.free(legacy_z);
+    const blob_z = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ markers_dir, sid_blob.asSlice() }, 0);
+    defer a.free(blob_z);
+    try std.testing.expect(!pfs.exists(gone_z.ptr));
+    try std.testing.expect(pfs.exists(legacy_z.ptr));
+    try std.testing.expect(pfs.exists(blob_z.ptr));
+}
+
+test "blob-phase failure is reported separately from unmoved sessions (#1796)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const legacy = try std.fmt.allocPrint(a, "{s}/legacy", .{base});
+    defer a.free(legacy);
+    const shared = try std.fmt.allocPrint(a, "{s}/shared", .{base});
+    defer a.free(shared);
+    const h = transcript.hashCwd("/work/blobfail");
+    const sid = transcript.genSessionId();
+
+    const shared_dir = try testSeedSession(a, shared, h[0..], sid.asSlice(), "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"ok\"}]}\n");
+    defer a.free(shared_dir);
+    const bad_blob_dir = try std.fmt.allocPrint(a, "{s}/agentcore/sessions/{s}/tool-results/sha256", .{ legacy, sid.asSlice() });
+    defer a.free(bad_blob_dir);
+    try testWriteFile(a, bad_blob_dir, "not-a-sha256.blob", "bad");
+
+    var outcome = try runStartupMigration(a, legacy, shared);
+    defer outcome.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), outcome.report.failed.len);
+    try std.testing.expectEqualStrings("invalid_blob_name", outcome.report.failed[0].reason);
+    try std.testing.expect(outcome.notice != null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "was not moved") == null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "were not moved") == null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.notice.?, "tool-result blob copy failed") != null);
 }

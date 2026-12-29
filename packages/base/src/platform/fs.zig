@@ -573,6 +573,29 @@ const WIN32_FILE_ATTRIBUTE_DATA = extern struct {
     nFileSizeLow: u32,
 };
 extern "kernel32" fn GetFileAttributesExW(lpFileName: [*:0]const u16, fInfoLevelId: i32, lpFileInformation: *WIN32_FILE_ATTRIBUTE_DATA) callconv(.winapi) c_int;
+extern "kernel32" fn GetDiskFreeSpaceExW(
+    lpDirectoryName: ?[*:0]const u16,
+    lpFreeBytesAvailableToCaller: *u64,
+    lpTotalNumberOfBytes: ?*u64,
+    lpTotalNumberOfFreeBytes: ?*u64,
+) callconv(.winapi) c_int;
+
+pub fn freeDiskBytes(path_z: [*:0]const u8) ?u64 {
+    if (is_windows) {
+        const path = std.mem.span(path_z);
+        var wbuf: [std.os.windows.PATH_MAX_WIDE + 1]u16 = undefined;
+        const wide = toWide(path, &wbuf) catch return null;
+        var available: u64 = 0;
+        if (GetDiskFreeSpaceExW(wide.ptr, &available, null, null) == 0) return null;
+        return available;
+    }
+    const statvfs_c = @cImport(@cInclude("sys/statvfs.h"));
+    var st: statvfs_c.struct_statvfs = undefined;
+    if (statvfs_c.statvfs(path_z, &st) != 0) return null;
+    const avail: u64 = std.math.cast(u64, st.f_bavail) orelse return null;
+    const block: u64 = std.math.cast(u64, st.f_frsize) orelse return null;
+    return std.math.mul(u64, avail, block) catch null;
+}
 
 pub const StatInfo = struct { mtime_ns: i128, size: u64 };
 

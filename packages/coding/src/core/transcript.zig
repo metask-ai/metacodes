@@ -3564,6 +3564,9 @@ fn applyMetaPatchUnderLocks(
     return true;
 }
 
+const META_LOCK_RETRY_BUDGET_MS: u64 = 250;
+const META_LOCK_RETRY_STEP_MS: u64 = 10;
+
 fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u8, patch: MetaPatch) MetaMutationError!void {
     const dir_z = try allocator.dupeZ(u8, session_dir);
     defer allocator.free(dir_z);
@@ -3583,12 +3586,32 @@ fn mutateInactiveSessionDir(allocator: std.mem.Allocator, session_dir: []const u
 
     try checkWritableFormat(session_dir, allocator);
 
-    var held = session_lock.SessionLock.acquire(session_dir) catch |err| return mapSessionLockError(err);
-    defer held.release();
-
     var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{session_dir}) catch return error.PathTooLong;
-    var lock = file_lock.acquire(lock_path, .{}) catch |err| return mapFileLockError(err);
+    const deadline = util_time.nowMs() + META_LOCK_RETRY_BUDGET_MS;
+    var held: session_lock.SessionLock = .{};
+    var lock: file_lock.Lock = undefined;
+    while (true) {
+        held = session_lock.SessionLock.acquire(session_dir) catch |err| {
+            const mapped = mapSessionLockError(err);
+            if ((mapped == error.SessionOpen or mapped == error.LockBusy) and util_time.nowMs() < deadline) {
+                util_time.sleepMs(META_LOCK_RETRY_STEP_MS);
+                continue;
+            }
+            return mapped;
+        };
+        lock = file_lock.acquire(lock_path, .{}) catch |err| {
+            held.release();
+            const mapped = mapFileLockError(err);
+            if ((mapped == error.SessionOpen or mapped == error.LockBusy) and util_time.nowMs() < deadline) {
+                util_time.sleepMs(META_LOCK_RETRY_STEP_MS);
+                continue;
+            }
+            return mapped;
+        };
+        break;
+    }
+    defer held.release();
     defer lock.release();
 
     _ = try applyMetaPatchUnderLocks(allocator, session_dir, patch, null, null);
@@ -4029,7 +4052,16 @@ pub fn deleteSessionIfUnchanged(
         try marker.write();
         if (retained == null) retained = try allocator.dupe(u8, dir);
     };
+    if (legacy_distinct and removed) removeLegacyAgentcoreBlobs(allocator, legacy_root.?.path, id);
     return .{ .legacy_retained = retained };
+}
+
+fn removeLegacyAgentcoreBlobs(allocator: std.mem.Allocator, legacy_root: []const u8, id: SessionId) void {
+    const blob_dir_z = std.fmt.allocPrintSentinel(allocator, "{s}/agentcore/sessions/{s}", .{ legacy_root, id.asSlice() }, 0) catch return;
+    defer allocator.free(blob_dir_z);
+    const st = pfs.statNoFollow(blob_dir_z.ptr) catch return;
+    if (st.kind != .directory) return;
+    util_fs.removeTreeNoFollow(allocator, blob_dir_z, .{ .max_depth = 16 }) catch {};
 }
 
 fn anyIsNoDirectory(dirs: []const []const []u8) bool {
