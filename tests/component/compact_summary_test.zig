@@ -170,3 +170,85 @@ test "L2 compact abort actively interrupts in-flight provider IO" {
     try std.testing.expect(worker.ended_aborted);
     try std.testing.expect(elapsed >= 0 and elapsed < 1000);
 }
+
+test "L2 compact summary retries HTTP 429, 500, and dropped connection before succeeding" {
+    const ok_sse =
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"test-model\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Recovered compact summary\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const FirstReply = union(enum) {
+        status: struct { line: []const u8, body: []const u8, extra_headers: []const u8 = "" },
+        drop,
+    };
+    const cases = [_]FirstReply{
+        .{ .status = .{ .line = "HTTP/1.1 429 Too Many Requests", .body = "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}", .extra_headers = "retry-after: 0\r\n" } },
+        .{ .status = .{ .line = "HTTP/1.1 500 Internal Server Error", .body = "{\"error\":{\"type\":\"api_error\",\"message\":\"transient\"}}" } },
+        .drop,
+    };
+    for (cases) |first_reply| {
+        const Server = struct {
+            listener: std.Io.net.Server,
+            first: FirstReply,
+            ok_body: []const u8,
+            requests: std.atomic.Value(usize) = .init(0),
+            thread: std.Thread = undefined,
+
+            fn run(self: *@This()) void {
+                var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+                defer threaded.deinit();
+                const io = threaded.io();
+                var req_buf: [16384]u8 = undefined;
+                var idx: usize = 0;
+                while (idx < 2) : (idx += 1) {
+                    var stream = self.listener.accept(io) catch return;
+                    defer stream.close(io);
+                    var r = stream.reader(io, &req_buf);
+                    _ = r.interface.peekByte() catch {};
+                    _ = r.interface.discardDelimiterExclusive('\n') catch {};
+                    _ = self.requests.fetchAdd(1, .release);
+                    var wbuf: [4096]u8 = undefined;
+                    var w = stream.writer(io, &wbuf);
+                    if (idx == 0) switch (self.first) {
+                        .drop => continue,
+                        .status => |st| {
+                            w.interface.print("{s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n{s}\r\n{s}", .{ st.line, st.body.len, st.extra_headers, st.body }) catch {};
+                            w.interface.flush() catch {};
+                        },
+                    } else {
+                        w.interface.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ self.ok_body.len, self.ok_body }) catch {};
+                        w.interface.flush() catch {};
+                    }
+                }
+            }
+        };
+        var io_runtime = @import("platform").signal.threadedIo(std.testing.allocator, .{});
+        defer io_runtime.deinit();
+        const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var srv = Server{
+            .listener = try loopback.listen(io_runtime.io(), .{}),
+            .first = first_reply,
+            .ok_body = ok_sse,
+        };
+        const port = srv.listener.socket.address.getPort();
+        srv.thread = try std.Thread.spawn(.{}, Server.run, .{&srv});
+        defer {
+            srv.thread.join();
+            srv.listener.deinit(io_runtime.io());
+        }
+        var url_buf: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1/messages", .{port});
+        var client = cc.client_mod.Client.initWithBaseUrl(std.testing.allocator, io_runtime.io(), "test-key", "test-model", url);
+        defer client.deinit();
+        var input = try msg.textMessage(.user, "earlier history", std.testing.allocator);
+        defer input.deinit(std.testing.allocator);
+        var abort = cc.abort.AbortSignal.init();
+        var usage: cc.api_stream.UsageDelta = .{};
+        const summary = (try cc.compact_summary.summarizeAbortable(std.testing.allocator, client.provider(), &.{input}, null, &abort, &usage)) orelse return error.TestUnexpectedResult;
+        defer std.testing.allocator.free(summary);
+        try std.testing.expect(std.mem.indexOf(u8, summary, "Recovered compact summary") != null);
+        try std.testing.expectEqual(@as(usize, 2), srv.requests.load(.acquire));
+    }
+}

@@ -36,6 +36,7 @@ const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
+const http_proxy = @import("http_proxy.zig");
 const no_redirects = http_status.no_redirects;
 const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
@@ -343,7 +344,12 @@ pub const BedrockClient = struct {
             return credential_mod.requestError(err);
         };
         defer secure.free(self.allocator, auth.value);
-        req_ptr.* = http_connection.openRequest(&self.http_client, .POST, uri, .{
+        const proxied = http_proxy.openClient(&self.http_client, uri) catch |err| {
+            return client_mod.requestProxyFailure("bedrock", rid, err);
+        };
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = if (proxied) |p| &p.client else &self.http_client;
+        req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
             .keep_alive = false,
             .redirect_behavior = no_redirects,
             // The body is read raw (`response.reader`), so ask for it
@@ -426,6 +432,7 @@ pub const BedrockClient = struct {
             .allocator = self.allocator,
             .image_placeholder_ids = image_placeholder_ids,
             .request = req_ptr,
+            .proxied_client = proxied,
             .response = response,
             .abort = abort,
             .abort_registry = &self.abort_registry,
@@ -705,6 +712,7 @@ const ReasoningBlock = struct {
 const BedrockStream = struct {
     allocator: std.mem.Allocator,
     request: *http.Client.Request,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
     reader: ?*std.Io.Reader = null,
@@ -786,6 +794,7 @@ const BedrockStream = struct {
         if (self.abort_registry) |registry| registry.unregister(self.request);
         self.request.deinit();
         self.allocator.destroy(self.request);
+        http_proxy.releaseClient(self.proxied_client);
     }
 
     fn stalledVerdict(self: *BedrockStream) ?provider_mod.RequestAbortRegistry.Stall {

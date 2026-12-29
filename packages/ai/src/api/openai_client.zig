@@ -43,6 +43,7 @@ const connection_gate = @import("connection_gate.zig");
 const ResponseStatus = @import("http_status.zig").ResponseStatus;
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
+const http_proxy = @import("http_proxy.zig");
 const no_redirects = http_status.no_redirects;
 const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
@@ -532,7 +533,11 @@ pub const OpenAIClient = struct {
         const extra_headers = self.requestHeaders(&headers_buffer, auth, account_fba.allocator(), rid);
         const manager = try http_connection.managerClient(&self.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const transport = manager orelse &self.http_client;
+        const proxied = if (manager == null) http_proxy.openClient(&self.http_client, uri) catch |err| {
+            return client_mod.requestProxyFailure("openai", rid, err);
+        } else null;
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = manager orelse if (proxied) |p| &p.client else &self.http_client;
         req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
             // 保持禁用陈旧池连接；跨 provider 的 process-wide connection_gate 限制并发握手。
             .keep_alive = false,
@@ -630,6 +635,7 @@ pub const OpenAIClient = struct {
             .protocol = self.protocol,
             .request = req_ptr,
             .manager_client = manager,
+            .proxied_client = proxied,
             .response = response,
             .abort = abort,
             .abort_registry = &self.abort_registry,
@@ -690,6 +696,7 @@ const OpenAIStream = struct {
     protocol: types.OpenAIProtocol = .chat_completions,
     request: *http.Client.Request,
     manager_client: ?*http.Client = null,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8 = undefined,
     /// 单行 SSE 超出 transfer_buf(8KB)时的溢出累积缓冲(stream.zig 的 takeSseLine 慢路径,
@@ -795,6 +802,7 @@ const OpenAIStream = struct {
         self.request.deinit();
         self.allocator.destroy(self.request);
         http_connection.releaseManagerClient(self.manager_client);
+        http_proxy.releaseClient(self.proxied_client);
     }
 
     /// 释放解析侧状态(累积槽、未 drain 的 flush 事件、去重键、溢出行缓冲),不碰 HTTP

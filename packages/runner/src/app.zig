@@ -3333,7 +3333,8 @@ pub const App = struct {
                 }
             }
         }
-        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+        const deadline_ms = if (use_cache) metask_listing_mod.LISTING_DEADLINE_MS else client_mod.STARTUP_PROBE_TIMEOUT_MS;
+        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, deadline_ms)) {
             .body => |b| b,
             .refused, .failed => return,
         };
@@ -3560,7 +3561,7 @@ pub const App = struct {
     /// GET the route's `/v1/models` into the client catalog. Failure is silent:
     /// the local tables still answer.
     fn probeModelCatalog(app: *App) void {
-        const body = app.api_client.fetchModelsList() catch |err| {
+        const body = app.api_client.fetchModelsListWithin(client_mod.STARTUP_PROBE_TIMEOUT_MS) catch |err| {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels: {s} (falling back to local table)", .{@errorName(err)});
             return;
         };

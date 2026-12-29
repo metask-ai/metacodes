@@ -26,6 +26,7 @@ const name_lookup = @import("platform").name_lookup;
 const platform_paths = @import("platform").paths;
 const connection_gate = @import("api/connection_gate.zig");
 const http_connection = @import("api/http_connection.zig");
+const http_proxy = @import("api/http_proxy.zig");
 const models_pages = @import("api/models_pages.zig");
 const dialect_mod = @import("api/dialect.zig");
 const auth_header_mod = @import("api/auth_header.zig");
@@ -58,6 +59,7 @@ const RequestResult = union(enum) {
 pub const StreamResult = struct {
     request: *http.Client.Request,
     manager_client: ?*http.Client = null,
+    proxied_client: ?*http_proxy.ProxiedClient = null,
     response: http.Client.Response,
     transfer_buf: [8192]u8,
     id: log.RequestId,
@@ -554,6 +556,14 @@ pub fn requestTransportFailure(comptime module: []const u8, rid: log.RequestId, 
 
 /// A connection-level failure before any response head, for the structured
 /// detail. Shared by the three provider clients.
+pub fn requestProxyFailure(comptime module: []const u8, rid: log.RequestId, err: http_proxy.Error) anyerror {
+    log.errId(module, rid, "proxy setup failed: {s}", .{@errorName(err)});
+    last_error.recordNamed("Proxy setup failed", @errorName(err));
+    var buf: [96]u8 = undefined;
+    model_error.noteTransportFailure(.connection, .not_retryable, std.fmt.bufPrint(&buf, "Invalid proxy configuration: {s}.", .{@errorName(err)}) catch "Invalid proxy configuration.");
+    return error.RequestFailed;
+}
+
 pub fn noteConnectFailure(err: anyerror) void {
     var buf: [96]u8 = undefined;
     model_error.noteTransportFailure(.connection, .retryable, std.fmt.bufPrint(&buf, "Could not reach the model endpoint: {s}.", .{@errorName(err)}) catch "Could not reach the model endpoint.");
@@ -1102,6 +1112,10 @@ pub const Client = struct {
     /// GET <base>/v1/models with this client's route and credential: the body,
     /// owned by `client.allocator`.
     pub fn fetchModelsList(client: *Client) ![]u8 {
+        return client.fetchModelsListWithin(MODELS_PAGE_TIMEOUT_MS);
+    }
+
+    pub fn fetchModelsListWithin(client: *Client, page_timeout_ms: u32) ![]u8 {
         var status: u16 = 0;
         defer if (status != 0) {
             client.last_http_status = status;
@@ -1109,7 +1123,7 @@ pub const Client = struct {
         return getModelsList(client.allocator, &client.http_client, client.base_url, .{ .credential = .{
             .credential = client.credential,
             .scheme = client.auth_scheme,
-        } }, &status, MODELS_PAGE_TIMEOUT_MS);
+        } }, &status, page_timeout_ms);
     }
 
     /// 发送非流式消息请求
@@ -1414,7 +1428,11 @@ pub const Client = struct {
         // 发送失败的连接靠 http_connection 丢弃。
         const manager = try http_connection.managerClient(&client.http_client, uri, auth.value);
         errdefer http_connection.releaseManagerClient(manager);
-        const transport = manager orelse &client.http_client;
+        const proxied = if (manager == null) http_proxy.openClient(&client.http_client, uri) catch |err| {
+            return requestProxyFailure("client", rid, err);
+        } else null;
+        errdefer http_proxy.releaseClient(proxied);
+        const transport = manager orelse if (proxied) |p| &p.client else &client.http_client;
         req_ptr.* = http_connection.openRequest(transport, .POST, uri, .{
             .keep_alive = false,
             // The key rides in a header; a redirect would carry it to another host.
@@ -1555,6 +1573,7 @@ pub const Client = struct {
                 .streaming_response = .{
                     .request = req_ptr,
                     .manager_client = manager,
+                    .proxied_client = proxied,
                     .response = http_response,
                     .transfer_buf = undefined,
                     .id = rid,
@@ -1591,6 +1610,7 @@ pub const Client = struct {
         req_ptr.deinit();
         client.allocator.destroy(req_ptr);
         http_connection.releaseManagerClient(manager);
+        http_proxy.releaseClient(proxied);
         log.infoId("client", rid, "response complete bytes={d} total_ms={d}", .{ response_body.len, timestampMs() - t_start });
         out.* = .{ .full_body = .{ .body = response_body, .id = rid, .server_request_id = client.serverRequestId() } };
     }
@@ -1612,6 +1632,7 @@ pub const ModelsAuth = union(enum) {
 };
 
 pub const MODELS_PAGE_TIMEOUT_MS: u32 = 10_000;
+pub const STARTUP_PROBE_TIMEOUT_MS: u32 = 2_000;
 
 pub fn getModelsList(
     allocator: std.mem.Allocator,
@@ -1700,7 +1721,9 @@ fn getModelsPage(
     };
     const manager = try http_connection.managerClient(http_client, uri, header.value);
     defer http_connection.releaseManagerClient(manager);
-    const transport = manager orelse http_client;
+    const proxied = if (manager == null) http_proxy.openClient(http_client, uri) catch return error.RequestFailed else null;
+    defer http_proxy.releaseClient(proxied);
+    const transport = manager orelse if (proxied) |p| &p.client else http_client;
     var req = transport.request(.GET, uri, .{
         .keep_alive = false, // 同 POST:不复用陈旧连接
         .redirect_behavior = no_redirects, // 同 POST:key 不随重定向去别的主机
@@ -2001,6 +2024,7 @@ pub const StreamResponse = struct {
         self.stream_result.request.deinit();
         self.allocator.destroy(self.stream_result.request);
         http_connection.releaseManagerClient(self.stream_result.manager_client);
+        http_proxy.releaseClient(self.stream_result.proxied_client);
     }
 
     // ── 中立化:把 *堆分配* 的 StreamResponse 包成 provider 无关的 StreamHandle ──

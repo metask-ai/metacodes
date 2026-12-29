@@ -13,6 +13,7 @@
 const std = @import("std");
 const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
+const http_proxy = @import("http_proxy.zig");
 const models_pages = @import("models_pages.zig");
 const auth_header = @import("auth_header.zig");
 const deadline_race = @import("deadline_race.zig");
@@ -167,7 +168,9 @@ fn exchange(
 
     const manager = http_connection.managerClient(&client, uri, if (authorization) |header| header.value else "") catch return error.RequestFailed;
     defer http_connection.releaseManagerClient(manager);
-    const transport = manager orelse &client;
+    const proxied = if (manager == null) http_proxy.openClient(&client, uri) catch return error.RequestFailed else null;
+    defer http_proxy.releaseClient(proxied);
+    const transport = manager orelse if (proxied) |p| &p.client else &client;
     var http_request = transport.request(.GET, uri, .{
         .extra_headers = headers[0..header_count],
         // std's client re-sends `extra_headers` on every redirect hop,

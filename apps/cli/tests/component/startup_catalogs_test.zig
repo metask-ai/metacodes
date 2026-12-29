@@ -855,3 +855,55 @@ test "L2 startup: a Metask sign-in list fetch that fails at the start takes the 
     defer a.free(kept);
     try std.testing.expectEqualStrings(GATEWAY_LIST_GREW_AGAIN, kept);
 }
+
+test "L2 startup: without the models cache, a hung /v1/models endpoint does not block startup for 10s" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+
+    const HangingServer = struct {
+        listener: std.Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(u32) = .init(0),
+        thread: std.Thread = undefined,
+
+        fn run(self: *@This()) void {
+            var threaded = @import("platform").signal.threadedIo(std.heap.c_allocator, .{});
+            defer threaded.deinit();
+            const io = threaded.io();
+            var conn = self.listener.accept(io) catch return;
+            defer conn.close(io);
+            _ = self.accepted.fetchAdd(1, .release);
+            while (!self.stop.load(.acquire)) {
+                core.util_time.sleepMs(20);
+            }
+        }
+    };
+
+    const loopback: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var hs = HangingServer{ .listener = try loopback.listen(fx.io_rt.io(), .{}) };
+    const port = hs.listener.socket.address.getPort();
+    hs.thread = try std.Thread.spawn(.{}, HangingServer.run, .{&hs});
+    defer {
+        hs.stop.store(true, .release);
+        if (std.Io.net.IpAddress.connect(&.{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, fx.io_rt.io(), .{ .mode = .stream })) |stream| {
+            var s = stream;
+            s.close(fx.io_rt.io());
+        } else |_| {}
+        hs.thread.join();
+        hs.listener.deinit(fx.io_rt.io());
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/messages", .{port});
+    defer a.free(url);
+
+    const started_ms = core.util_time.nowMs();
+    const app = try fx.start(url, .{ .models_cache = false });
+    defer app.deinit();
+    const elapsed_ms = core.util_time.nowMs() - started_ms;
+
+    try std.testing.expect(hs.accepted.load(.acquire) >= 1);
+    try std.testing.expect(elapsed_ms < 4_500);
+    try std.testing.expect(app.api_client.resolveMaxTokens() > 0);
+}
