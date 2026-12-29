@@ -1652,3 +1652,53 @@ test "the loopback wait is not pinned by a client that connects and stalls" {
     defer t.join();
     try std.testing.expectError(error.Aborted, server.waitForAuthorizationCode(std.testing.allocator, "s", &signal));
 }
+
+test "buildAuthorizeUrlFromEnv sees runtime wide-char non-ASCII client id and scope" {
+    const a = std.testing.allocator;
+    const client_id = "客户端-甲";
+    const scope = "读取 空间";
+
+    const saved_url = try platform_paths.envUtf8(a, OAUTH_AUTHORIZE_URL_ENV);
+    defer {
+        defer if (saved_url) |v| a.free(v);
+        platform_paths.setEnvUtf8(OAUTH_AUTHORIZE_URL_ENV, saved_url) catch {};
+        if (saved_url == null) platform_paths.unsetEnv(OAUTH_AUTHORIZE_URL_ENV);
+    }
+    const saved_client = try platform_paths.envUtf8(a, OAUTH_CLIENT_ID_ENV);
+    defer {
+        defer if (saved_client) |v| a.free(v);
+        platform_paths.setEnvUtf8(OAUTH_CLIENT_ID_ENV, saved_client) catch {};
+        if (saved_client == null) platform_paths.unsetEnv(OAUTH_CLIENT_ID_ENV);
+    }
+    const saved_scope = try platform_paths.envUtf8(a, OAUTH_SCOPE_ENV);
+    defer {
+        defer if (saved_scope) |v| a.free(v);
+        platform_paths.setEnvUtf8(OAUTH_SCOPE_ENV, saved_scope) catch {};
+        if (saved_scope == null) platform_paths.unsetEnv(OAUTH_SCOPE_ENV);
+    }
+
+    platform_paths.unsetEnv(OAUTH_AUTHORIZE_URL_ENV);
+    platform_paths.unsetEnv(OAUTH_CLIENT_ID_ENV);
+    platform_paths.unsetEnv(OAUTH_SCOPE_ENV);
+    try platform_paths.setEnvUtf8(OAUTH_AUTHORIZE_URL_ENV, null);
+    try platform_paths.setEnvUtf8(OAUTH_CLIENT_ID_ENV, client_id);
+    try platform_paths.setEnvUtf8(OAUTH_SCOPE_ENV, scope);
+
+    const url = try buildAuthorizeUrlFromEnv(a, "http://127.0.0.1:1455/cb", "challenge-1", "state-1");
+    defer a.free(url);
+
+    var expected_client: std.Io.Writer.Allocating = .init(a);
+    defer expected_client.deinit();
+    try appendFormField(&expected_client.writer, "client_id", client_id, false);
+    const client_slice = try expected_client.toOwnedSlice();
+    defer a.free(client_slice);
+
+    var expected_scope: std.Io.Writer.Allocating = .init(a);
+    defer expected_scope.deinit();
+    try appendFormField(&expected_scope.writer, "scope", scope, false);
+    const scope_slice = try expected_scope.toOwnedSlice();
+    defer a.free(scope_slice);
+
+    try std.testing.expect(std.mem.indexOf(u8, url, client_slice) != null);
+    try std.testing.expect(std.mem.indexOf(u8, url, scope_slice) != null);
+}
