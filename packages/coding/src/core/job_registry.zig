@@ -2264,8 +2264,9 @@ test "no time-limited job starts when the deadline sweeper cannot" {
     try std.testing.expectError(error.SystemResources, r.spawnBackgroundWatched(command, null, owner, 60_000));
     try std.testing.expectError(error.SystemResources, r.spawnBackgroundSupervised(command, null, owner, .watchdog));
     try std.testing.expectError(error.SystemResources, r.spawnSynchronousSupervised(command, null, owner, .watchdog));
+    try std.testing.expectError(error.SystemResources, r.spawnBackgroundOwned(command, null, owner));
     try std.testing.expectEqual(@as(usize, 0), r.jobs.items.len);
-    const unwatched = try r.spawnBackgroundOwned("sleep 30", null, owner);
+    const unwatched = try r.spawnSynchronousOwned("sleep 30", null, owner);
     try std.testing.expectError(error.JobUnwatched, r.armWatchdog(unwatched.idSlice(), 60_000));
     try std.testing.expectEqual(@as(?Watchdog, null), r.get(unwatched.idSlice()).?.watchdog);
     try std.testing.expect(r.sweeper == null);
