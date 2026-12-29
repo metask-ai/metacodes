@@ -181,6 +181,16 @@ const SYSTEMTIME = extern struct {
     wMilliseconds: u16,
 };
 
+const TIME_ZONE_INFORMATION = extern struct {
+    Bias: i32,
+    StandardName: [32]u16,
+    StandardDate: SYSTEMTIME,
+    StandardBias: i32,
+    DaylightName: [32]u16,
+    DaylightDate: SYSTEMTIME,
+    DaylightBias: i32,
+};
+
 const DYNAMIC_TIME_ZONE_INFORMATION = extern struct {
     Bias: i32,
     StandardName: [32]u16,
@@ -198,6 +208,11 @@ const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
 const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
 
 extern "kernel32" fn GetDynamicTimeZoneInformation(info: *DYNAMIC_TIME_ZONE_INFORMATION) callconv(.winapi) u32;
+extern "kernel32" fn SystemTimeToTzSpecificLocalTime(
+    lpTimeZoneInformation: ?*const TIME_ZONE_INFORMATION,
+    lpUniversalTime: *const SYSTEMTIME,
+    lpLocalTime: *SYSTEMTIME,
+) callconv(.winapi) i32;
 extern "kernel32" fn SystemTimeToTzSpecificLocalTimeEx(
     lpTimeZoneInformation: ?*const DYNAMIC_TIME_ZONE_INFORMATION,
     lpUniversalTime: *const SYSTEMTIME,
@@ -240,15 +255,25 @@ fn systemTimeToUnix(st: SYSTEMTIME) i64 {
 
 fn windowsOffsetForInfo(info: *const DYNAMIC_TIME_ZONE_INFORMATION, unix_seconds: i64) ?i32 {
     if (builtin.os.tag != .windows) return null;
-    if (utcSystemTime(unix_seconds)) |utc_st| {
-        var local_st: SYSTEMTIME = undefined;
-        if (SystemTimeToTzSpecificLocalTimeEx(info, &utc_st, &local_st) != 0) {
-            const local_unix = systemTimeToUnix(local_st);
-            const offset = @divTrunc(local_unix - unix_seconds, 60);
-            if (offset >= -18 * 60 and offset <= 18 * 60) return @intCast(offset);
-            return null;
-        }
+    const utc_st = utcSystemTime(unix_seconds) orelse return null;
+    var local_st: SYSTEMTIME = undefined;
+    var converted = SystemTimeToTzSpecificLocalTimeEx(info, &utc_st, &local_st) != 0;
+    if (!converted) {
+        const tzi: TIME_ZONE_INFORMATION = .{
+            .Bias = info.Bias,
+            .StandardName = info.StandardName,
+            .StandardDate = info.StandardDate,
+            .StandardBias = info.StandardBias,
+            .DaylightName = info.DaylightName,
+            .DaylightDate = info.DaylightDate,
+            .DaylightBias = info.DaylightBias,
+        };
+        converted = SystemTimeToTzSpecificLocalTime(&tzi, &utc_st, &local_st) != 0;
     }
+    if (!converted) return null;
+    const local_unix = systemTimeToUnix(local_st);
+    const offset = @divTrunc(local_unix - unix_seconds, 60);
+    if (offset >= -18 * 60 and offset <= 18 * 60) return @intCast(offset);
     return null;
 }
 
@@ -302,6 +327,10 @@ test "windowsOffsetForInfo computes DST offsets at queried instants" {
     const jul_15_2026: i64 = daysFromCivil(2026, 7, 15) * std.time.s_per_day + 12 * 3600;
     try std.testing.expectEqual(@as(?i32, -300), windowsOffsetForInfo(&info, jan_15_2026));
     try std.testing.expectEqual(@as(?i32, -240), windowsOffsetForInfo(&info, jul_15_2026));
+    var live_info = std.mem.zeroes(DYNAMIC_TIME_ZONE_INFORMATION);
+    if (GetDynamicTimeZoneInformation(&live_info) != TIME_ZONE_ID_INVALID) {
+        try std.testing.expect(windowsOffsetForInfo(&live_info, jan_15_2026) != null);
+    }
 }
 
 test "zone ids are recognised and rule strings are not" {
