@@ -129,3 +129,73 @@ fn ctrl_c_interrupts_a_running_bang_shell_command() {
     s.wait_for("idle after follow-up", |s| s.status().contains("input"));
     quit(&mut s);
 }
+
+#[test]
+#[cfg(unix)]
+fn force_quit_during_bang_shell_under_no_persist_does_not_hang_in_drop() {
+    use std::time::Instant;
+
+    use metacodes_tui::kernel::Kernel;
+    use metacodes_tui::kernel::real::RealKernel;
+    use metacodes_tui::kernel::share_steps::ExitClock;
+
+    struct KillGuard(Option<libc::pid_t>);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let pid_file = sandbox.workspace.join("shell.pid");
+        let provider = MockProvider::start(Vec::new());
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.persist_transcript = false;
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        let cmd = format!(
+            "echo $$ > '{}' && trap '' TERM && exec sleep 60",
+            pid_file.display()
+        );
+        kernel.start_shell(&cmd).expect("start_shell");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut guard = KillGuard(None);
+        while Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+            {
+                guard.0 = Some(pid);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(guard.0.is_some(), "shell did not write pid file within 5s");
+
+        let started = Instant::now();
+        let ended = kernel.wind_down(&ExitClock::fixed(Duration::from_millis(300)), &mut |wait| {
+            std::thread::sleep(wait);
+            false
+        });
+        if ended && let Some(pid) = guard.0.take() {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            !ended,
+            "wind_down ignored active shell under --no-persist and returned early"
+        );
+        drop(kernel);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "force-quit with active !shell under --no-persist hung in drop: {:?}",
+            started.elapsed()
+        );
+    });
+}
