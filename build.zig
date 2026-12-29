@@ -463,8 +463,8 @@ const tinykg_bundle_table = [_]BundleTableEntry{
     .{ .key = "linux-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-linux-x86_64", .sha256 = "5d8f11e3bfe96a3845aa6d1166ac9341a59b622f355dc5de1c27675f0c5e5614", .targets = &.{"x86_64-linux"} },
     .{ .key = "linux-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-linux-aarch64", .sha256 = "2f601a8d27eba6956f61e87da84f83ad3a247db111233de0d74031bbff87fca0", .targets = &.{"aarch64-linux"} },
     .{ .key = "linux-aarch64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-linux-aarch64", .sha256 = "a5132e77776c607328b5dd7b59b7af643fd406b0ae031dff062d144ac774a3eb", .targets = &.{"aarch64-linux"} },
-    .{ .key = "windows-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-windows-x86_64.exe", .sha256 = "61b9281880dda0eaadadf051e16191ee46b8c454771e4639171dd90aed5e8044", .targets = &.{"x86_64-windows"} },
-    .{ .key = "windows-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-windows-x86_64.exe", .sha256 = "aca73b00590df898c65d0a2741dafd6e7805a78ff3fd4ec6ce7a7495a6481281", .targets = &.{"x86_64-windows"} },
+    .{ .key = "windows-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-windows-x86_64.exe", .sha256 = "2130dbf74be571eedb2f3a99d975a690e4b41cced5a55321e01662163f11a71b", .targets = &.{"x86_64-windows"} },
+    .{ .key = "windows-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-windows-x86_64.exe", .sha256 = "276372433d64c2961efc52f7679722fafdeba52e05bb20a572fff047538689cf", .targets = &.{"x86_64-windows"} },
     .{ .key = "windows-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-windows-aarch64.exe", .sha256 = "55811e7caf1b8e1220589ac2e192a7c88e7b6a4b8eb8b7da571ebd398ad43d31", .targets = &.{"aarch64-windows"} },
     .{ .key = "windows-aarch64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-windows-aarch64.exe", .sha256 = "4f5caca07dd3bbf9a0b8165916d40886e309460e9fd726d016e37df458b12a9b", .targets = &.{"aarch64-windows"} },
 };
