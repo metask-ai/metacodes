@@ -305,8 +305,16 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         }
         try expectDigest(arena, io, destination, file.sha256);
     }
-    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log);
-    if (!in_place) removeLegacyTui(arena, io, prefix, manifest, log);
+    var removed_count: usize = 0;
+    const log_each_removed = detail != .brief;
+    if (previous) |old| try removeDropped(arena, io, prefix, old, manifest, log, log_each_removed, &removed_count);
+    if (!in_place) removeLegacyTuiCounted(arena, io, prefix, manifest, log, log_each_removed, &removed_count);
+    if (!log_each_removed and removed_count > 0) {
+        if (removed_count == 1)
+            try log.writeAll("removed 1 file from the previous version\n")
+        else
+            try log.print("removed {d} files from the previous version\n", .{removed_count});
+    }
     if (!in_place) {
         try placeFile(arena, io, try std.fs.path.join(arena, &.{ source_root, "manifest.json" }), try std.fs.path.join(arena, &.{ prefix, "manifest.json" }));
     }
@@ -878,6 +886,8 @@ const RemoveOps = struct {
     pid: ?u64 = null,
     delete_file: *const fn (*anyopaque, std.Io, []const u8) anyerror!void,
     rename_aside: *const fn (*anyopaque, std.Io, []const u8, []const u8) anyerror!void,
+    removed_count: ?*usize = null,
+    log_removed_files: bool = true,
 };
 
 fn defaultDeleteFile(_: *anyopaque, io: std.Io, path: []const u8) anyerror!void {
@@ -949,7 +959,8 @@ fn removeFileWithOps(
             return replaceError(err);
         },
     };
-    try log.print("removed {s} (not part of this version)\n", .{rel});
+    if (ops.removed_count) |count| count.* += 1;
+    if (ops.log_removed_files) try log.print("removed {s} (not part of this version)\n", .{rel});
 }
 
 fn removeDroppedWithOps(
@@ -1130,22 +1141,47 @@ fn removeLegacyTuiWithOps(
     };
 }
 
-pub fn removeLegacyTui(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, new: UnitManifest, log: *std.Io.Writer) void {
+fn removeLegacyTuiCounted(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    new: UnitManifest,
+    log: *std.Io.Writer,
+    log_removed_files: bool,
+    removed_count: ?*usize,
+) void {
     var dummy: u8 = 0;
     const pid = @as(u64, @intCast(@import("platform").process.currentPid()));
     removeLegacyTuiWithOps(arena, io, prefix, legacy_tui_rel, new, log, .{
         .ctx = @ptrCast(&dummy),
         .delete_file = defaultDeleteFile,
         .rename_aside = defaultRenameAside,
+        .removed_count = removed_count,
+        .log_removed_files = log_removed_files,
     }, pid);
 }
 
-fn removeDropped(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, old: UnitManifest, new: UnitManifest, log: *std.Io.Writer) !void {
+pub fn removeLegacyTui(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, new: UnitManifest, log: *std.Io.Writer) void {
+    removeLegacyTuiCounted(arena, io, prefix, new, log, true, null);
+}
+
+fn removeDropped(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    prefix: []const u8,
+    old: UnitManifest,
+    new: UnitManifest,
+    log: *std.Io.Writer,
+    log_removed_files: bool,
+    removed_count: ?*usize,
+) !void {
     var dummy: u8 = 0;
     try removeDroppedWithOps(arena, io, prefix, old, new, log, .{
         .ctx = @ptrCast(&dummy),
         .delete_file = defaultDeleteFile,
         .rename_aside = defaultRenameAside,
+        .removed_count = removed_count,
+        .log_removed_files = log_removed_files,
     });
 }
 
@@ -4635,4 +4671,84 @@ test "install into a prefix that holds only Lean component files an earlier unin
             try testing.expectEqualStrings("0.4.0", outcome.version);
         }
     }
+}
+
+test "install upgrade summarizes dropped files into one line in brief mode and lists each file under --verbose" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+
+    const writeUnit = struct {
+        fn call(alloc: std.mem.Allocator, dir: []const u8, ver: []const u8, entries: []const [2][]const u8) !void {
+            const c = std.Io.Dir.cwd();
+            var files: std.ArrayList(FileEntry) = .empty;
+            for (entries) |entry| {
+                const full = try std.fs.path.join(alloc, &.{ dir, entry[0] });
+                try c.createDirPath(testing.io, std.fs.path.dirname(full).?);
+                try c.writeFile(testing.io, .{ .sub_path = full, .data = entry[1] });
+                var d: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(entry[1], &d, .{});
+                try files.append(alloc, .{ .path = entry[0], .sha256 = try alloc.dupe(u8, &std.fmt.bytesToHex(d, .lower)) });
+            }
+            const m = try std.json.Stringify.valueAlloc(alloc, .{
+                .schema_version = unit_schema,
+                .name = unit_name,
+                .release = .{ .version = ver, .channel = "stable" },
+                .build = .{ .tui = "embedded" },
+                .files = files.items,
+            }, .{ .whitespace = .indent_2 });
+            try c.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(alloc, &.{ dir, "manifest.json" }), .data = m });
+        }
+    }.call;
+
+    const bin_rel = if (is_windows) "bin/metacodes.exe" else "bin/metacodes";
+    const old_unit = try std.fs.path.join(arena, &.{ root, "old-unit" });
+    const single_old = try std.fs.path.join(arena, &.{ root, "single-old" });
+    const new_unit = try std.fs.path.join(arena, &.{ root, "new-unit" });
+    try writeUnit(arena, old_unit, "0.18.0", &.{
+        .{ bin_rel, "old-bin" },
+        .{ "share/doc/old-1.md", "1" },
+        .{ "share/doc/old-2.md", "2" },
+        .{ "share/doc/old-3.md", "3" },
+        .{ "share/doc/old-4.md", "4" },
+    });
+    try writeUnit(arena, single_old, "0.18.1", &.{
+        .{ bin_rel, "old-bin" },
+        .{ "share/doc/only-old.md", "1" },
+    });
+    try writeUnit(arena, new_unit, "0.19.0", &.{
+        .{ bin_rel, "new-bin" },
+    });
+
+    const brief_prefix = try std.fs.path.join(arena, &.{ root, "brief" });
+    var setup_log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = brief_prefix, .self_check = false }, &setup_log.writer);
+    var brief_log: std.Io.Writer.Allocating = .init(arena);
+    const brief_outcome = try run(arena, testing.io, new_unit, .{ .prefix = brief_prefix, .upgrade = true, .self_check = false }, &brief_log.writer);
+    try testing.expectEqual(Detail.brief, brief_outcome.detail);
+    try testing.expect(std.mem.indexOf(u8, brief_log.written(), "removed 4 files from the previous version\n") != null);
+    try testing.expect(std.mem.indexOf(u8, brief_log.written(), "(not part of this version)") == null);
+    try testing.expect(std.mem.indexOf(u8, brief_log.written(), "share/doc/old-1.md") == null);
+
+    const verbose_prefix = try std.fs.path.join(arena, &.{ root, "verbose" });
+    setup_log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, old_unit, .{ .prefix = verbose_prefix, .self_check = false }, &setup_log.writer);
+    var verbose_log: std.Io.Writer.Allocating = .init(arena);
+    const verbose_outcome = try run(arena, testing.io, new_unit, .{ .prefix = verbose_prefix, .upgrade = true, .verbose = true, .self_check = false }, &verbose_log.writer);
+    try testing.expectEqual(Detail.verbose, verbose_outcome.detail);
+    try testing.expect(std.mem.indexOf(u8, verbose_log.written(), "removed share/doc/old-1.md (not part of this version)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, verbose_log.written(), "removed share/doc/old-4.md (not part of this version)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, verbose_log.written(), "files from the previous version") == null);
+
+    const single_prefix = try std.fs.path.join(arena, &.{ root, "single" });
+    setup_log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, single_old, .{ .prefix = single_prefix, .self_check = false }, &setup_log.writer);
+    var single_log: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, new_unit, .{ .prefix = single_prefix, .upgrade = true, .self_check = false }, &single_log.writer);
+    try testing.expect(std.mem.indexOf(u8, single_log.written(), "removed 1 file from the previous version\n") != null);
+    try testing.expect(std.mem.indexOf(u8, single_log.written(), "(not part of this version)") == null);
 }
