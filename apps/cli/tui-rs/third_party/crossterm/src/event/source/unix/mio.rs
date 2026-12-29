@@ -13,6 +13,8 @@ use crate::event::{
     source::EventSource, sys::unix::parse::parse_event, timeout::PollTimeout, Event, InternalEvent,
     KeyCode,
 };
+#[cfg(feature = "bracketed-paste")]
+use crate::event::{KeyEvent, KeyModifiers};
 use crate::terminal::sys::file_descriptor::{tty_fd, FileDesc};
 
 // Tokens to identify file descriptor
@@ -27,6 +29,26 @@ const WAKE_TOKEN: Token = Token(2);
 const TTY_BUFFER_SIZE: usize = 1_024;
 
 const LONE_ESC_WAIT: Duration = Duration::from_millis(100);
+#[cfg(feature = "bracketed-paste")]
+const PASTE_IDLE_WAIT: Duration = Duration::from_millis(500);
+#[cfg(feature = "bracketed-paste")]
+const PASTE_START: &[u8] = b"\x1B[200~";
+#[cfg(feature = "bracketed-paste")]
+const CTRL_C_KITTY: &[u8] = b"\x1B[99;5u";
+#[cfg(feature = "bracketed-paste")]
+const CTRL_C_KITTY_PRESS: &[u8] = b"\x1B[99;5:1u";
+#[cfg(feature = "bracketed-paste")]
+const CTRL_C_MODIFY_OTHER_KEYS: &[u8] = b"\x1B[27;5;99~";
+
+#[cfg(feature = "bracketed-paste")]
+fn ctrl_c_escape_suffix(body: &[u8]) -> Option<&'static [u8]> {
+    for seq in [CTRL_C_KITTY, CTRL_C_KITTY_PRESS, CTRL_C_MODIFY_OTHER_KEYS] {
+        if body.ends_with(seq) {
+            return Some(seq);
+        }
+    }
+    None
+}
 
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
@@ -89,6 +111,35 @@ impl UnixInternalEventSource {
         }
         self.parser.flush_lone_esc()
     }
+    fn expire_pending(&mut self) -> Option<InternalEvent> {
+        if let Some(event) = self.expire_held_esc() {
+            return Some(event);
+        }
+        self.expire_unterminated_paste()
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn expire_unterminated_paste(&mut self) -> Option<InternalEvent> {
+        if self.parser.paste_idle_wait()? > Duration::ZERO {
+            return None;
+        }
+        if self.input_waiting() {
+            if let Ok(read_count @ 1..) = self.tty_fd.read(&mut self.tty_buffer) {
+                self.parser.advance(
+                    &self.tty_buffer[..read_count],
+                    read_count == TTY_BUFFER_SIZE,
+                );
+                return self.parser.next();
+            }
+        }
+        self.parser.flush_unterminated_paste();
+        self.parser.next()
+    }
+
+    #[cfg(not(feature = "bracketed-paste"))]
+    fn expire_unterminated_paste(&mut self) -> Option<InternalEvent> {
+        None
+    }
 }
 
 impl EventSource for UnixInternalEventSource {
@@ -96,16 +147,16 @@ impl EventSource for UnixInternalEventSource {
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));
         }
-        if let Some(event) = self.expire_held_esc() {
+        if let Some(event) = self.expire_pending() {
             return Ok(Some(event));
         }
 
         let timeout = PollTimeout::new(timeout);
 
         loop {
-            let wait = match (self.parser.lone_esc_wait(), timeout.leftover()) {
-                (Some(esc), Some(left)) => Some(esc.min(left)),
-                (esc, left) => esc.or(left),
+            let wait = match (self.parser.pending_wait(), timeout.leftover()) {
+                (Some(pending), Some(left)) => Some(pending.min(left)),
+                (pending, left) => pending.or(left),
             };
             if let Err(e) = self.poll.poll(&mut self.events, wait) {
                 // Mio will throw an interrupted error in case of cursor position retrieval. We need to retry until it succeeds.
@@ -119,7 +170,7 @@ impl EventSource for UnixInternalEventSource {
             };
 
             if self.events.is_empty() {
-                if let Some(event) = self.expire_held_esc() {
+                if let Some(event) = self.expire_pending() {
                     return Ok(Some(event));
                 }
                 if timeout.elapsed() {
@@ -135,6 +186,7 @@ impl EventSource for UnixInternalEventSource {
                             match self.tty_fd.read(&mut self.tty_buffer) {
                                 Ok(0) => {
                                     self.parser.flush_held_esc();
+                                    self.parser.flush_unterminated_paste();
                                     if let Some(event) = self.parser.next() {
                                         return Ok(Some(event));
                                     }
@@ -161,7 +213,7 @@ impl EventSource for UnixInternalEventSource {
                             if let Some(event) = self.parser.next() {
                                 return Ok(Some(event));
                             }
-                            if self.parser.lone_esc_wait().is_some() && !self.input_waiting() {
+                            if self.parser.pending_wait().is_some() && !self.input_waiting() {
                                 break;
                             }
                         }
@@ -220,6 +272,8 @@ struct Parser {
     buffer: Vec<u8>,
     internal_events: VecDeque<InternalEvent>,
     lone_esc_since: Option<Instant>,
+    #[cfg(feature = "bracketed-paste")]
+    paste_last_byte: Option<Instant>,
 }
 
 impl Default for Parser {
@@ -243,6 +297,8 @@ impl Default for Parser {
             // is processed -> events pushed.
             internal_events: VecDeque::with_capacity(128),
             lone_esc_since: None,
+            #[cfg(feature = "bracketed-paste")]
+            paste_last_byte: None,
         }
     }
 }
@@ -254,12 +310,20 @@ impl Parser {
         }
         for (idx, byte) in buffer.iter().enumerate() {
             self.buffer.push(*byte);
+            #[cfg(feature = "bracketed-paste")]
+            if self.handle_open_paste_byte(*byte) {
+                continue;
+            }
             let more = idx + 1 < buffer.len() || more || self.buffer == b"\x1B";
 
             match parse_event(&self.buffer, more) {
                 Ok(Some(ie)) => {
                     self.internal_events.push_back(ie);
                     self.buffer.clear();
+                    #[cfg(feature = "bracketed-paste")]
+                    {
+                        self.paste_last_byte = None;
+                    }
                 }
                 Ok(None) => {
                     // Event can't be parsed, because we don't have enough bytes for
@@ -269,11 +333,79 @@ impl Parser {
                     // Event can't be parsed (not enough parameters, parameter is not a number, ...).
                     // Clear the buffer and continue with another sequence.
                     self.buffer.clear();
+                    #[cfg(feature = "bracketed-paste")]
+                    {
+                        self.paste_last_byte = None;
+                    }
                 }
             }
         }
         if self.buffer == b"\x1B" {
             self.lone_esc_since = Some(Instant::now());
+        }
+        #[cfg(feature = "bracketed-paste")]
+        {
+            if self.buffer.starts_with(PASTE_START) {
+                self.paste_last_byte = Some(Instant::now());
+            } else {
+                self.paste_last_byte = None;
+            }
+        }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn handle_open_paste_byte(&mut self, byte: u8) -> bool {
+        if self.buffer.len() <= PASTE_START.len() || !self.buffer.starts_with(PASTE_START) {
+            return false;
+        }
+        if byte == 0x03 {
+            let body_end = self.buffer.len() - 1;
+            self.emit_paste_body(body_end);
+            self.emit_ctrl_c();
+            self.buffer.clear();
+            self.paste_last_byte = None;
+            return true;
+        }
+        if let Some(seq) = ctrl_c_escape_suffix(&self.buffer[PASTE_START.len()..]) {
+            let body_end = self.buffer.len() - seq.len();
+            self.emit_paste_body(body_end);
+            self.emit_ctrl_c();
+            self.buffer.clear();
+            self.paste_last_byte = None;
+            return true;
+        }
+        if self.buffer[PASTE_START.len()..].ends_with(PASTE_START) {
+            let body_end = self.buffer.len() - PASTE_START.len();
+            self.emit_paste_body(body_end);
+            self.buffer.truncate(PASTE_START.len());
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn emit_paste_body(&mut self, body_end: usize) {
+        if body_end > PASTE_START.len() {
+            let paste =
+                String::from_utf8_lossy(&self.buffer[PASTE_START.len()..body_end]).into_owned();
+            self.internal_events
+                .push_back(InternalEvent::Event(Event::Paste(paste)));
+        }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn emit_ctrl_c(&mut self) {
+        self.internal_events
+            .push_back(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))));
+    }
+
+    fn pending_wait(&self) -> Option<Duration> {
+        match (self.lone_esc_wait(), self.paste_idle_wait()) {
+            (Some(esc), Some(paste)) => Some(esc.min(paste)),
+            (esc, paste) => esc.or(paste),
         }
     }
 
@@ -281,6 +413,31 @@ impl Parser {
         self.lone_esc_since
             .map(|since| LONE_ESC_WAIT.saturating_sub(since.elapsed()))
     }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn paste_idle_wait(&self) -> Option<Duration> {
+        self.paste_last_byte
+            .map(|since| PASTE_IDLE_WAIT.saturating_sub(since.elapsed()))
+    }
+
+    #[cfg(not(feature = "bracketed-paste"))]
+    fn paste_idle_wait(&self) -> Option<Duration> {
+        None
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn flush_unterminated_paste(&mut self) {
+        if self.paste_last_byte.take().is_none() {
+            return;
+        }
+        if self.buffer.starts_with(PASTE_START) {
+            self.emit_paste_body(self.buffer.len());
+            self.buffer.clear();
+        }
+    }
+
+    #[cfg(not(feature = "bracketed-paste"))]
+    fn flush_unterminated_paste(&mut self) {}
 
     fn flush_lone_esc(&mut self) -> Option<InternalEvent> {
         if self.lone_esc_wait()? > Duration::ZERO {
@@ -469,5 +626,108 @@ mod tests {
             [next(&mut source), next(&mut source)],
             bracket_then_shift_a()
         );
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn unterminated_bracketed_paste_flushes_after_idle_wait() {
+        let (mut source, mut peer) = source_with_peer();
+        peer.write_all(b"\x1B[200~unterminated body").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        assert!(source.parser.paste_idle_wait().is_some());
+        source.parser.paste_last_byte = Instant::now().checked_sub(super::PASTE_IDLE_WAIT);
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::Paste(
+                "unterminated body".to_string()
+            )))
+        );
+        assert_eq!(source.parser.paste_idle_wait(), None);
+        peer.write_all(b"a\r\x03").unwrap();
+        assert_eq!(next(&mut source), Some(plain(KeyCode::Char('a'))));
+        assert_eq!(next(&mut source), Some(plain(KeyCode::Enter)));
+        assert_eq!(
+            next(&mut source),
+            Some(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        );
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn expired_paste_joins_closing_marker_that_already_arrived() {
+        let (mut source, mut peer) = source_with_peer();
+        peer.write_all(b"\x1B[200~chunk").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(20))).unwrap(),
+            None
+        );
+        peer.write_all(b" tail\x1B[201~").unwrap();
+        source.parser.paste_last_byte = Instant::now().checked_sub(super::PASTE_IDLE_WAIT);
+        assert_eq!(
+            source.try_read(Some(Duration::ZERO)).unwrap(),
+            Some(InternalEvent::Event(Event::Paste("chunk tail".to_string())))
+        );
+        assert_eq!(source.parser.paste_idle_wait(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn ctrl_c_variants_break_out_of_unterminated_bracketed_paste_immediately() {
+        for seq in [
+            &b"\x03"[..],
+            b"\x1B[99;5u",
+            b"\x1B[99;5:1u",
+            b"\x1B[27;5;99~",
+        ] {
+            let mut parser = Parser::default();
+            let mut input = b"\x1B[200~body".to_vec();
+            input.extend_from_slice(seq);
+            input.push(b'x');
+            parser.advance(&input, false);
+            assert_eq!(
+                parser.collect::<Vec<_>>(),
+                [
+                    InternalEvent::Event(Event::Paste("body".to_string())),
+                    key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                    plain(KeyCode::Char('x')),
+                ]
+            );
+        }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn nested_bracketed_paste_start_flushes_previous_body() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B[200~first\x1B[200~second\x1B[201~", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            [
+                InternalEvent::Event(Event::Paste("first".to_string())),
+                InternalEvent::Event(Event::Paste("second".to_string())),
+            ]
+        );
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn active_chunked_bracketed_paste_resets_idle_timer() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1B[200~part1", false);
+        let earlier = Instant::now()
+            .checked_sub(Duration::from_millis(400))
+            .unwrap();
+        parser.paste_last_byte = Some(earlier);
+        parser.advance(b"part2", false);
+        assert!(parser.paste_idle_wait().unwrap() > Duration::from_millis(200));
+        parser.advance(b"\x1B[201~", false);
+        assert_eq!(
+            parser.collect::<Vec<_>>(),
+            [InternalEvent::Event(Event::Paste("part1part2".to_string()))]
+        );
+        assert_eq!(parser.paste_idle_wait(), None);
     }
 }

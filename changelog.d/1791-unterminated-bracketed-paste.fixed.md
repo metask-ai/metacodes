@@ -1,0 +1,1 @@
+- Unterminated bracketed paste sequences (when a terminal drops `ESC[201~`) now flush after 500 ms of input silence and break out immediately on `Ctrl+C` or a nested `ESC[200~`, so subsequent typing and `Ctrl+C` are no longer swallowed.

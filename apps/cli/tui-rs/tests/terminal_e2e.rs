@@ -566,6 +566,74 @@ fn esc_cr_inside_a_bracketed_paste_stays_a_line_break_in_pty() {
     quit(&mut s);
 }
 
+#[cfg(unix)]
+#[test]
+fn unterminated_bracketed_paste_flushes_after_idle_and_allows_typing_enter_and_ctrl_c() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~unterminated paste body");
+    let flushed = s.try_wait_for(Duration::from_secs(3), |s| {
+        s.draft_lines().concat().contains("unterminated paste body")
+    });
+    assert!(
+        flushed,
+        "unterminated bracketed paste was not flushed after idle\n{}",
+        s.dump()
+    );
+    s.send(b" more");
+    s.wait_for("typed after flushed paste", |s| {
+        s.draft_lines().concat() == "unterminated paste body more"
+    });
+    s.send(ENTER);
+    s.wait_for("submitted after flushed paste", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("unterminated paste body more"))
+    });
+    s.wait_for("reply after submitted paste", |s| {
+        s.lines().iter().any(|l| l.contains("hello"))
+    });
+    s.send(CTRL_C);
+    let armed = s.try_wait_for(Duration::from_secs(2), |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    assert!(armed, "Ctrl+C was not received after paste\n{}", s.dump());
+    s.send(CTRL_C);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_breaks_out_of_unterminated_bracketed_paste_immediately_in_pty() {
+    let mut s = launch(Setup::default());
+    ready(&mut s);
+    s.send(b"\x1b[200~stuck paste");
+    s.settle(Duration::from_millis(50));
+    s.send(CTRL_C);
+    let armed = s.try_wait_for(Duration::from_secs(2), |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    assert!(
+        armed,
+        "Ctrl+C did not break out of unterminated bracketed paste\n{}",
+        s.dump()
+    );
+    s.send(CTRL_C);
+    let (code, signal) = s.wait_end();
+    assert_eq!(
+        (code, signal.as_deref()),
+        (0, None),
+        "unexpected exit\n{}",
+        s.dump()
+    );
+}
+
 #[test]
 fn a_tab_in_a_paste_without_markers_stays_in_the_draft_in_pty() {
     let mut s = launch(Setup::default());

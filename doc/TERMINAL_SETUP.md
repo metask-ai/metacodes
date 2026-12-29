@@ -504,7 +504,11 @@ name; the question goes through SSH to the terminal you see. On a slow link
 the answer can come after metacodes stopped waiting for it at startup
 (120 ms); the protocol is turned on when it arrives, and until then
 Shift+Enter submits and the footer says `ctrl + j for newline`. Drag-to-copy
-reaches your clipboard only through OSC 52 (see above).
+reaches your clipboard only through OSC 52 (see above). If a terminal or
+transport drops a bracketed-paste closing marker (`ESC[201~`), the input
+parser flushes the buffered paste after 500 ms of silence and breaks out
+immediately on `Ctrl+C` or a new `ESC[200~` so later keys still reach the
+prompt.
 
 ## Stopping it and dumb terminals
 
