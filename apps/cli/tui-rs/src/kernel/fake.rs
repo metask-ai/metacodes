@@ -447,6 +447,7 @@ pub struct FakeKernel {
     shell_outcome: Option<Result<String, String>>,
     pub shell_aborts: usize,
     pub shell_finishes: usize,
+    pub pending_input: bool,
     pub goal: Option<serde_json::Value>,
     pub refuse_goal: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
@@ -574,6 +575,7 @@ impl FakeKernel {
             shell_outcome: None,
             shell_aborts: 0,
             shell_finishes: 0,
+            pending_input: false,
             goal: None,
             refuse_goal: None,
             state_root: None,
@@ -1161,6 +1163,10 @@ impl Kernel for FakeKernel {
 
     fn shell_finished(&mut self) {
         self.shell_finishes += 1;
+    }
+
+    fn set_pending_input(&mut self, pending: bool) {
+        self.pending_input = pending;
     }
 
     fn new_session(&mut self) -> Result<(), String> {

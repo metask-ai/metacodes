@@ -1430,6 +1430,7 @@ pub fn apply_all<K: Kernel>(
         }
         queue = next;
     }
+    kernel.set_pending_input(state.queued.iter().any(|q| !q.sent));
 }
 
 fn run_failed(started: Result<(), String>) -> Option<Event> {
