@@ -1,0 +1,1 @@
+- Running `/logout` when no stored sign-in or key was removed (or when the active route comes from `--api-key`, shell environment variables, or `.env`) no longer clears the active session model.

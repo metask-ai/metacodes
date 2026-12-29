@@ -628,8 +628,10 @@ too (#485, #527); a Metask session it replaced is then revoked at Metask
 both Metask sign-ins (`auth.json` and the session `oauth/metask.json`) and a
 Metask key
 stored with `login --provider metask`, forgets a stored default that resolves
-to Metask, drops every Metask credential the process holds (nothing is sent
-with one again), and moves a session on Metask to what `.env` chooses at
+to Metask, drops stored Metask credentials the process holds (leaving routes
+configured via `--api-key`, shell environment variables, or `.env`, and sessions
+where nothing was stored, untouched), and moves a session on a stored Metask
+sign-in to what `.env` chooses at
 level 6 of the startup order, its `METACODES_PRESET` before its provider
 (`Switched to <provider> (from .env)`, or `Switched to the preset <name>
 (from .env): <provider>` for a preset), or leaves it unbound, naming the key

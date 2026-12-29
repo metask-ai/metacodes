@@ -2654,13 +2654,16 @@ impl Kernel for RealKernel {
     }
 
     fn adopt_metask_sign_out(&mut self) -> super::MetaskSignOut {
+        use crate::route::credentials::Origin;
         use crate::route::start::METASK;
-        let on_metask = self
-            .config
-            .route
-            .as_ref()
-            .is_some_and(|r| r.provider == METASK);
-        if !on_metask {
+        let on_stored_metask = self.config.route.as_ref().is_some_and(|r| {
+            r.provider == METASK
+                && !matches!(
+                    r.origin,
+                    Origin::Flag | Origin::Environment | Origin::LocalConfig
+                )
+        });
+        if !on_stored_metask {
             return super::MetaskSignOut::Kept;
         }
         if self.is_running() {

@@ -1839,6 +1839,48 @@ fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbo
 }
 
 #[test]
+fn logout_when_not_signed_in_keeps_cli_and_env_route() {
+    locked(|| {
+        let mut boot = Boot::new();
+        let origin = boot.provider.origin();
+        boot.flags = Flags {
+            base_url: Some(origin),
+            model: Some("test-model".into()),
+            api_key: Some(Secret::new("dummy-key")),
+            ..Flags::default()
+        };
+        let mut s = boot.start();
+        let before = s.kernel().route_summary().expect("flag route");
+        s.kernel()
+            .call(&Call::Json(
+                Slot::AuthLogout,
+                json!({"provider": "metask"}).to_string(),
+            ))
+            .expect("logout");
+        assert_eq!(s.kernel().adopt_metask_sign_out(), MetaskSignOut::Kept);
+        assert_eq!(s.kernel().route_summary().as_ref(), Some(&before));
+        assert_eq!(s.kernel().session_info().unbound, None);
+
+        let mut env_boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-env-metask-1111");
+        env_boot.flags.model = Some("test-model".into());
+        let mut env_s = env_boot.start();
+        let env_before = env_s.kernel().route_summary().expect("env route");
+        env_s
+            .kernel()
+            .call(&Call::Json(
+                Slot::AuthLogout,
+                json!({"provider": "metask"}).to_string(),
+            ))
+            .expect("logout");
+        assert_eq!(env_s.kernel().adopt_metask_sign_out(), MetaskSignOut::Kept);
+        assert_eq!(env_s.kernel().route_summary().as_ref(), Some(&env_before));
+        assert_eq!(env_s.kernel().session_info().unbound, None);
+    });
+}
+
+#[test]
 fn a_session_left_unbound_by_a_logout_refuses_runs_and_sends_nothing() {
     use metacodes_tui::kernel::real::UNBOUND_REFUSAL;
     locked(|| {
