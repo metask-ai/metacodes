@@ -113,6 +113,31 @@ pub const EvaluationBudget = struct {
         return self.allowsBound(reserve_tokens, reserve_cost_usd);
     }
 
+    pub fn allowsRequestWithPending(
+        self: *const EvaluationBudget,
+        bound: request_gate.RequestBound,
+        pending: request_gate.UsageCharge,
+    ) bool {
+        const pending_tokens = pending.input_tokens +|
+            pending.output_tokens +|
+            pending.cache_read_input_tokens +|
+            pending.cache_creation_input_tokens;
+        const pending_cost_usd = pricing.computeCost(
+            self.rates,
+            pending.input_tokens,
+            pending.output_tokens,
+            pending.cache_read_input_tokens,
+            pending.cache_creation_input_tokens,
+        );
+        const reserve_tokens = bound.max_input_tokens +| bound.max_output_tokens +| pending_tokens;
+        const reserve_cost_usd = reserveCost(
+            self.rates,
+            bound.max_input_tokens,
+            bound.max_output_tokens,
+        ) + pending_cost_usd;
+        return self.allowsBound(reserve_tokens, reserve_cost_usd);
+    }
+
     fn allowsBound(
         self: *const EvaluationBudget,
         reserve_tokens: u64,
@@ -165,12 +190,24 @@ pub const EvaluationBudget = struct {
         return false;
     }
 
+    fn boundedRequestAllowedWithPending(
+        raw: *anyopaque,
+        bound: request_gate.RequestBound,
+        pending: request_gate.UsageCharge,
+    ) bool {
+        const self: *EvaluationBudget = @ptrCast(@alignCast(raw));
+        if (self.allowsRequestWithPending(bound, pending)) return true;
+        if (self.abort) |signal| signal.abort(.evaluation_budget);
+        return false;
+    }
+
     pub fn gate(self: *EvaluationBudget, abort: *AbortSignal) request_gate.Gate {
         self.abort = abort;
         return .{
             .ctx = @ptrCast(self),
             .allows_fn = requestAllowed,
             .allows_request_fn = boundedRequestAllowed,
+            .allows_request_with_pending_fn = boundedRequestAllowedWithPending,
         };
     }
 };

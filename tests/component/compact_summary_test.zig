@@ -364,11 +364,19 @@ test "L2 compact retry rechecks request gate and preserves usage from failed att
         }
         fn allowsRequest(ctx: *anyopaque, bound: cc.request_gate.RequestBound) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.budget.allowsRequest(bound);
+        }
+        fn allowsRequestWithPending(
+            ctx: *anyopaque,
+            bound: cc.request_gate.RequestBound,
+            pending: cc.request_gate.UsageCharge,
+        ) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
             if (self.calls == 1) {
                 self.budget.max_metered_tokens = bound.max_input_tokens + bound.max_output_tokens + 50;
             }
-            if (self.budget.allowsRequest(bound)) return true;
+            if (self.budget.allowsRequestWithPending(bound, pending)) return true;
             self.abort.abort(.evaluation_budget);
             return false;
         }
@@ -387,7 +395,12 @@ test "L2 compact retry rechecks request gate and preserves usage from failed att
         null,
         &abort,
         &usage,
-        .{ .ctx = &probe, .allows_fn = BudgetProbe.allows, .allows_request_fn = BudgetProbe.allowsRequest },
+        .{
+            .ctx = &probe,
+            .allows_fn = BudgetProbe.allows,
+            .allows_request_fn = BudgetProbe.allowsRequest,
+            .allows_request_with_pending_fn = BudgetProbe.allowsRequestWithPending,
+        },
     );
     try std.testing.expectError(error.RequestBudgetDenied, result);
     try std.testing.expectEqual(@as(usize, 1), fake_provider.calls);
@@ -396,4 +409,161 @@ test "L2 compact retry rechecks request gate and preserves usage from failed att
     try std.testing.expectEqual(@as(u64, 120), usage.input_tokens);
     try std.testing.expectEqual(@as(u64, 30), usage.output_tokens);
     try std.testing.expectEqual(@as(u64, 0), probe.budget.used_metered_tokens);
+}
+
+test "L2 compact retry keeps host RequestBound unchanged on mid-stream retry and skips gate on connect retry" {
+    const ScriptedStream = struct {
+        mode: enum { fail_with_usage, succeed },
+        step: u8 = 0,
+        allocator: std.mem.Allocator,
+
+        fn next(ctx: *anyopaque) anyerror!?cc.api_stream.StreamEvent {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            defer self.step += 1;
+            return switch (self.mode) {
+                .fail_with_usage => switch (self.step) {
+                    0 => .{ .usage = .{ .input_tokens = 120, .output_tokens = 30 } },
+                    else => error.StreamIncomplete,
+                },
+                .succeed => switch (self.step) {
+                    0 => .{ .text = try self.allocator.dupe(u8, "ok summary") },
+                    1 => .{ .usage = .{ .input_tokens = 10, .output_tokens = 5 } },
+                    2 => .{ .done = {} },
+                    else => null,
+                },
+            };
+        }
+        fn deinit(_: *anyopaque) void {}
+        fn stopReason(ctx: *anyopaque) cc.api_stream.StopReason {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return switch (self.mode) {
+                .fail_with_usage => .unknown,
+                .succeed => .end_turn,
+            };
+        }
+        fn requestId(_: *anyopaque) cc.util_log.RequestId {
+            return cc.util_log.genRequestId();
+        }
+    };
+    const ScriptedProvider = struct {
+        allocator: std.mem.Allocator,
+        connect_fail_first: bool,
+        calls: usize = 0,
+        stream: ScriptedStream = undefined,
+
+        fn model(_: *anyopaque) []const u8 {
+            return "test-model";
+        }
+        fn sendStream(_: *anyopaque, _: []const cc.types_mod.ApiMessage, _: ?[]const u8, _: ?[]const cc.json_mod.ToolDefinition, _: ?*const cc.abort.AbortSignal, _: ?[]const u8, _: ?cc.json_mod.ToolChoice, _: []const u8) anyerror!cc.api_provider.StreamHandle {
+            return error.TestUnexpectedResult;
+        }
+        fn sendStreamRetry(ctx: *anyopaque, _: []const cc.types_mod.ApiMessage, _: ?[]const u8, _: ?[]const cc.json_mod.ToolDefinition, _: ?*const cc.abort.AbortSignal, _: ?[]const u8, _: ?cc.json_mod.ToolChoice, _: u32, _: u64, _: ?cc.api_provider.RetryReporter, _: []const u8) anyerror!cc.api_provider.StreamHandle {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.connect_fail_first and self.calls == 1) return error.ServerError;
+            self.stream = .{
+                .mode = if (!self.connect_fail_first and self.calls == 1) .fail_with_usage else .succeed,
+                .allocator = self.allocator,
+            };
+            return .{
+                .ctx = &self.stream,
+                .nextFn = ScriptedStream.next,
+                .deinitFn = ScriptedStream.deinit,
+                .stopReasonFn = ScriptedStream.stopReason,
+                .requestIdFn = ScriptedStream.requestId,
+            };
+        }
+        fn send(_: *anyopaque, _: []const cc.types_mod.ApiMessage, _: ?[]const u8, _: ?[]const cc.json_mod.ToolDefinition, _: ?[]const u8) anyerror!cc.api_provider.ApiResponse {
+            return error.TestUnexpectedResult;
+        }
+        fn maxTokens(_: *anyopaque) u32 {
+            return 1024;
+        }
+        fn maxInputTokens(_: *anyopaque) u32 {
+            return 100_000;
+        }
+        fn reasoningEffort(_: *anyopaque) ?cc.types_mod.ReasoningEffort {
+            return null;
+        }
+        fn supports(_: *anyopaque, _: cc.api_provider.Capability) bool {
+            return false;
+        }
+        fn provider(self: *@This()) cc.api_provider.Provider {
+            return .{
+                .ctx = self,
+                .modelFn = model,
+                .sendStreamFn = sendStream,
+                .sendStreamRetryFn = sendStreamRetry,
+                .sendFn = send,
+                .maxTokensFn = maxTokens,
+                .maxInputTokensFn = maxInputTokens,
+                .reasoningEffortFn = reasoningEffort,
+                .supportsFn = supports,
+            };
+        }
+    };
+    const HostGate = struct {
+        bounds: [4]cc.request_gate.RequestBound = undefined,
+        calls: usize = 0,
+
+        fn allows(_: *anyopaque) bool {
+            return false;
+        }
+        fn allowsRequest(ctx: *anyopaque, bound: cc.request_gate.RequestBound) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.calls < self.bounds.len) self.bounds[self.calls] = bound;
+            self.calls += 1;
+            return true;
+        }
+    };
+
+    const a = std.testing.allocator;
+    var input = try msg.textMessage(.user, "earlier history", a);
+    defer input.deinit(a);
+    var abort = cc.abort.AbortSignal.init();
+
+    var mid_provider = ScriptedProvider{ .allocator = a, .connect_fail_first = false };
+    var mid_gate = HostGate{};
+    var mid_usage: cc.api_stream.UsageDelta = .{};
+    const mid_res = cc.compact_summary.attemptSummary(
+        a,
+        mid_provider.provider(),
+        &.{input},
+        null,
+        &abort,
+        &mid_usage,
+        .{ .ctx = &mid_gate, .allows_fn = HostGate.allows, .allows_request_fn = HostGate.allowsRequest },
+    );
+    switch (mid_res) {
+        .summary => |s| a.free(s),
+        .failed => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), mid_provider.calls);
+    try std.testing.expectEqual(@as(usize, 2), mid_gate.calls);
+    try std.testing.expectEqual(mid_gate.bounds[0].max_input_tokens, mid_gate.bounds[1].max_input_tokens);
+    try std.testing.expectEqual(@as(u64, 1024), mid_gate.bounds[0].max_output_tokens);
+    try std.testing.expectEqual(@as(u64, 1024), mid_gate.bounds[1].max_output_tokens);
+    try std.testing.expectEqual(@as(u64, 130), mid_usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 35), mid_usage.output_tokens);
+
+    var conn_provider = ScriptedProvider{ .allocator = a, .connect_fail_first = true };
+    var conn_gate = HostGate{};
+    var conn_usage: cc.api_stream.UsageDelta = .{};
+    const conn_res = cc.compact_summary.attemptSummary(
+        a,
+        conn_provider.provider(),
+        &.{input},
+        null,
+        &abort,
+        &conn_usage,
+        .{ .ctx = &conn_gate, .allows_fn = HostGate.allows, .allows_request_fn = HostGate.allowsRequest },
+    );
+    switch (conn_res) {
+        .summary => |s| a.free(s),
+        .failed => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 2), conn_provider.calls);
+    try std.testing.expectEqual(@as(usize, 1), conn_gate.calls);
+    try std.testing.expectEqual(@as(u64, 10), conn_usage.input_tokens);
+    try std.testing.expectEqual(@as(u64, 5), conn_usage.output_tokens);
 }

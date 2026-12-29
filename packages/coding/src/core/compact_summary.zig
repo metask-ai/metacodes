@@ -353,15 +353,26 @@ fn attemptSummaryWithRetry(
     const effective_max_attempts: u32 = @max(max_attempts, 1);
     usage_out.* = .{};
     var stream_attempt: u32 = 0;
+    var need_admission = true;
     while (true) {
         stream_attempt += 1;
         if (abort.isAborted()) return .{ .failed = .cancelled };
-        if (gate) |request_gate| {
-            const pending_input = usage_out.input_tokens +| usage_out.cache_read_input_tokens +| usage_out.cache_creation_input_tokens;
-            if (!request_gate.allowsRequest(.{
-                .max_input_tokens = reserve +| pending_input,
-                .max_output_tokens = provider.maxTokensFor(model_override) +| usage_out.output_tokens,
-            })) return .{ .failed = .budget };
+        if (need_admission) {
+            if (gate) |request_gate| {
+                if (!request_gate.allowsRequestWithPending(
+                    .{
+                        .max_input_tokens = reserve,
+                        .max_output_tokens = provider.maxTokensFor(model_override),
+                    },
+                    .{
+                        .input_tokens = usage_out.input_tokens,
+                        .output_tokens = usage_out.output_tokens,
+                        .cache_read_input_tokens = usage_out.cache_read_input_tokens,
+                        .cache_creation_input_tokens = usage_out.cache_creation_input_tokens,
+                    },
+                )) return .{ .failed = .budget };
+            }
+            need_admission = false;
         }
         var stream = provider.sendStreamRetry(
             &api_msgs,
@@ -423,6 +434,7 @@ fn attemptSummaryWithRetry(
                 const delay_ms = model_error.responseRetryAfterMs() orelse client_mod.retryDelayMs(stream_attempt, retry_base_ms);
                 log.warn("compact", "summary stream read failed ({s}), retrying {d}/{d} after {d}ms", .{ @errorName(err), stream_attempt, effective_max_attempts, delay_ms });
                 if (!client_mod.interruptibleSleepMs(delay_ms, abort)) return .{ .failed = .cancelled };
+                need_admission = true;
                 continue;
             }
             log.warn("compact", "summary stream read failed: {s} (falling back to keep-recent)", .{@errorName(err)});

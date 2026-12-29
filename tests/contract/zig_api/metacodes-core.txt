@@ -14587,6 +14587,7 @@ metacodes-core.evaluation_backend.EvaluationBudget.abort: ?*AbortSignal = null
 metacodes-core.evaluation_backend.EvaluationBudget.configureRequestReserve: fn configureRequestReserve( self: *EvaluationBudget, max_input_tokens: u64, max_output_tokens: u64, model: []const u8, ) void
 metacodes-core.evaluation_backend.EvaluationBudget.allowsAnotherRequest: fn allowsAnotherRequest(self: *const EvaluationBudget) bool
 metacodes-core.evaluation_backend.EvaluationBudget.allowsRequest: fn allowsRequest(self: *const EvaluationBudget, bound: request_gate.RequestBound) bool
+metacodes-core.evaluation_backend.EvaluationBudget.allowsRequestWithPending: fn allowsRequestWithPending( self: *const EvaluationBudget, bound: request_gate.RequestBound, pending: request_gate.UsageCharge, ) bool
 metacodes-core.evaluation_backend.EvaluationBudget.gate: fn gate(self: *EvaluationBudget, abort: *AbortSignal) request_gate.Gate
 metacodes-core.evaluation_backend.RuntimeConfig: struct
 metacodes-core.evaluation_backend.RuntimeConfig.allocator: std.mem.Allocator
