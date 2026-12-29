@@ -745,7 +745,7 @@ def verify_lean_archive(
         return findings
     if is_windows or binary[:2] == b"MZ":
         findings.extend(_check_pe_binary(binary, rel_bin))
-        if not findings:
+        if not findings and (check_codesign or require_authenticode):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_root = Path(tmp)
                 extracted = tmp_root / rel_bin

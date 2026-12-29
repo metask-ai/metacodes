@@ -314,6 +314,12 @@ class VerifyReleaseBundleTest(unittest.TestCase):
             ):
                 mock_os.name = "posix"
                 self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=True), [])
+            with mock.patch.object(vrb, "check_windows_authenticode") as mock_check:
+                self.assertEqual(vrb.verify_lean_archive(archive, check_codesign=False, require_authenticode=False), [])
+                mock_check.assert_not_called()
+                self.assertEqual(vrb.verify_lean_archive(archive, check_codesign=False, require_authenticode=True), [])
+                mock_check.assert_called_once()
+                self.assertIs(mock_check.call_args.kwargs.get("require"), True)
 
 
 if __name__ == "__main__":
