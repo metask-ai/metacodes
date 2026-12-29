@@ -1499,10 +1499,6 @@ const ArgsAdmission = union(enum) {
     rejected: []u8,
 };
 
-/// Admit one tool call's arguments (issue #494) through
-/// `tools/common.canonicalizeArgs`. The bytes the provider sent stay in the
-/// Conversation unchanged; only what the hook, the permission check and the
-/// executor read is canonical.
 fn parseHex4Surrogate(slice: []const u8) ?u16 {
     if (slice.len < 4) return null;
     var val: u16 = 0;
@@ -1572,15 +1568,49 @@ fn checkOneCandidatePath(allocator: std.mem.Allocator, ctx: *const tools_mod.Too
     return null;
 }
 
-fn rejectOverlongToolPath(
+fn nextRawEscapedLine(raw: []const u8, start: usize) struct { line: []const u8, next: usize } {
+    var i = start;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] == '\n') return .{ .line = raw[start..i], .next = i + 1 };
+        if (raw[i] == '\\' and i + 1 < raw.len) {
+            if (raw[i + 1] == 'n') return .{ .line = raw[start..i], .next = i + 2 };
+            i += 1;
+        }
+    }
+    return .{ .line = raw[start..raw.len], .next = raw.len };
+}
+
+fn trimRawPatchLine(line: []const u8) []const u8 {
+    var s = line;
+    while (s.len > 0) {
+        if (s[0] == ' ' or s[0] == '\t' or s[0] == '\r') {
+            s = s[1..];
+        } else if (s.len >= 2 and s[0] == '\\' and (s[1] == 't' or s[1] == 'r')) {
+            s = s[2..];
+        } else break;
+    }
+    while (s.len > 0) {
+        const last = s[s.len - 1];
+        if (last == ' ' or last == '\t' or last == '\r') {
+            s = s[0 .. s.len - 1];
+        } else if (s.len >= 2 and (last == 't' or last == 'r')) {
+            var backslashes: usize = 0;
+            var j = s.len - 1;
+            while (j > 0 and s[j - 1] == '\\') : (j -= 1) backslashes += 1;
+            if (backslashes % 2 == 1) {
+                s = s[0 .. s.len - 2];
+            } else break;
+        } else break;
+    }
+    return s;
+}
+
+fn checkApplyPatchRawPaths(
     allocator: std.mem.Allocator,
     ctx: *const tools_mod.ToolContext,
-    canonical_name: []const u8,
-    input: []const u8,
+    patch_raw: []const u8,
 ) error{OutOfMemory}!?[]u8 {
-    if (std.mem.eql(u8, canonical_name, "ApplyPatch")) {
-        const patch_raw = tools_common.extractJsonArg(input, "patch") orelse
-            tools_common.extractJsonArg(input, "input") orelse return null;
+    if (std.mem.indexOf(u8, patch_raw, "\\u") != null) {
         const patch_text = util_json.unescapeString(patch_raw, allocator) catch return error.OutOfMemory;
         defer allocator.free(patch_text);
         var lines = std.mem.splitScalar(u8, patch_text, '\n');
@@ -1601,6 +1631,43 @@ fn rejectOverlongToolPath(
         }
         return null;
     }
+    var pos: usize = 0;
+    while (pos < patch_raw.len) {
+        const part = nextRawEscapedLine(patch_raw, pos);
+        pos = part.next;
+        const trimmed = trimRawPatchLine(part.line);
+        const prefix: []const u8 = if (std.mem.startsWith(u8, trimmed, "*** Add File: "))
+            "*** Add File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Update File: "))
+            "*** Update File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Delete File: "))
+            "*** Delete File: "
+        else if (std.mem.startsWith(u8, trimmed, "*** Move to: "))
+            "*** Move to: "
+        else
+            continue;
+        const raw_target = trimRawPatchLine(trimmed[prefix.len..]);
+        const target = util_json.unescapeString(raw_target, allocator) catch return error.OutOfMemory;
+        defer allocator.free(target);
+        if (try checkOneCandidatePath(allocator, ctx, target)) |rejected| return rejected;
+    }
+    return null;
+}
+
+fn rejectOverlongToolPath(
+    allocator: std.mem.Allocator,
+    ctx: *const tools_mod.ToolContext,
+    canonical_name: []const u8,
+    input: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    const base_len = @max(ctx.cwd_abs.len, ctx.home_dir.len);
+    const prefix_len = if (base_len > 0) base_len + 1 else 0;
+    if (prefix_len +| input.len < std.fs.max_path_bytes) return null;
+    if (std.mem.eql(u8, canonical_name, "ApplyPatch")) {
+        const patch_raw = tools_common.extractJsonArg(input, "patch") orelse
+            tools_common.extractJsonArg(input, "input") orelse return null;
+        return checkApplyPatchRawPaths(allocator, ctx, patch_raw);
+    }
     const raw_opt: ?[]const u8 = if (std.mem.eql(u8, canonical_name, "Read") or
         std.mem.eql(u8, canonical_name, "Write") or
         std.mem.eql(u8, canonical_name, "Edit"))
@@ -1615,6 +1682,10 @@ fn rejectOverlongToolPath(
     return checkOneCandidatePath(allocator, ctx, unescaped);
 }
 
+/// Admit one tool call's arguments (issue #494) through
+/// `tools/common.canonicalizeArgs`. The bytes the provider sent stay in the
+/// Conversation unchanged; only what the hook, the permission check and the
+/// executor read is canonical.
 fn admitToolArgs(
     allocator: std.mem.Allocator,
     input: []const u8,
