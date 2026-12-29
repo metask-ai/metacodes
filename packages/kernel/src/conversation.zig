@@ -648,21 +648,19 @@ pub const Conversation = struct {
 
     fn replaceWithOwnedLocked(self: *Conversation, replacement: *Conversation) bool {
         if (!sameAllocator(self.allocator, replacement.allocator)) return false;
+        const changed = !messagesEqual(self.messages.items, replacement.messages.items);
         for (self.messages.items) |m| m.deinit(self.allocator);
         self.messages.deinit(self.allocator);
         self.messages = replacement.messages;
         replacement.messages = .empty;
-        // P1.5 投影:整体采用 replacement 的消息集时,也必须采用它的投影状态(boundary/summary)——
-        // 否则 self.compact_boundary 会指向旧消息数(越界)、compact_summary 描述已被替换的消息(错乱)。
-        // sameAllocator 已校验,summary 指针可安全 move。释放 self 旧摘要防泄漏,replacement 侧置 null 防 double-free。
         if (self.compact_summary) |old| self.allocator.free(old);
         self.compact_summary = replacement.compact_summary;
         self.compact_boundary = replacement.compact_boundary;
         replacement.compact_summary = null;
         replacement.compact_boundary = 0;
         self.mutation_version +%= 1;
-        self.shrink_epoch +%= 1; // 整体替换 = 前缀破坏(transcript 须全量重写)
-        self.usage_anchor = null; // 前缀被丢弃/替换,实计锚点作废
+        if (changed) self.shrink_epoch +%= 1;
+        self.usage_anchor = null;
         return true;
     }
 
@@ -1125,6 +1123,18 @@ fn compactBoundaryForItems(items: []const msg.Message, keep_n: usize) usize {
     }
     if (drop_count >= total) drop_count = total - 1;
     return drop_count;
+}
+
+fn messagesEqual(a: []const msg.Message, b: []const msg.Message) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |am, bm| {
+        if (am.delivered != bm.delivered or !messageEql(am, bm)) return false;
+        for (am.blocks, bm.blocks) |ab, bb| switch (ab) {
+            .tool_result => |at| if (at.delivered != bb.tool_result.delivered) return false,
+            else => {},
+        };
+    }
+    return true;
 }
 
 fn messageEql(a: msg.Message, b: msg.Message) bool {
@@ -2031,4 +2041,36 @@ test "MessagePosition.parse: a 1-based decimal count" {
     try std.testing.expectError(error.InvalidPosition, MessagePosition.parse("six"));
     try std.testing.expectError(error.InvalidPosition, MessagePosition.parse(""));
     try std.testing.expectError(error.PositionOutOfRange, MessagePosition.parse("99999999999999999999999"));
+}
+
+test "pure-projection replaceWithOwnedIfSuffixUnchanged preserves shrink_epoch" {
+    const a = std.testing.allocator;
+    var live = Conversation.init(a);
+    defer live.deinit();
+    try live.appendText(.user, "first");
+    try live.appendText(.assistant, "reply 1");
+    try live.appendText(.user, "second");
+    try live.appendText(.assistant, "reply 2");
+
+    var preview = try live.cloneForCompactPreview(a, 2);
+    defer preview.deinit();
+    const Summarizer = struct {
+        allocator: std.mem.Allocator,
+        fn summarize(self: *@This(), _: []const msg.Message) ?[]u8 {
+            return self.allocator.dupe(u8, "compact summary") catch null;
+        }
+    };
+    var summarizer = Summarizer{ .allocator = a };
+    _ = try preview.conversation.compactWithSummaryReport(2, &summarizer, Summarizer.summarize);
+    const epoch_before = live.shrink_epoch;
+    try std.testing.expect(live.replaceWithOwnedIfSuffixUnchanged(&preview.suffix, &preview.conversation));
+    try std.testing.expectEqual(epoch_before, live.shrink_epoch);
+    try std.testing.expectEqual(@as(usize, 2), live.compact_boundary);
+    try std.testing.expectEqualStrings("compact summary", live.compact_summary.?);
+
+    var mutated = try live.cloneForCompactPreview(a, 2);
+    defer mutated.deinit();
+    try mutated.conversation.appendText(.user, "extra");
+    try std.testing.expect(live.replaceWithOwnedIfSuffixUnchanged(&mutated.suffix, &mutated.conversation));
+    try std.testing.expect(live.shrink_epoch != epoch_before);
 }

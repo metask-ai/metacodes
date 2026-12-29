@@ -1060,18 +1060,35 @@ fn abiAddDirectory(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, 
     wb.journalHost(.{ .command_result = .{ .command = "add-dir", .ok = true, .message = std.fmt.bufPrint(&buf, "added directory: {s}", .{directory}) catch "directory added" } });
 }
 
+fn compactSaveWarning(outcome_code: u32, error_code: u32) ?[]const u8 {
+    if (outcome_code == sdk.types.TRANSCRIPT_OUTCOME_FAILED) {
+        return switch (error_code) {
+            sdk.types.TRANSCRIPT_ERROR_NO_SPACE, sdk.types.TRANSCRIPT_ERROR_IO => " (warning: compaction was not saved to disk; disk may be full)",
+            else => " (warning: compaction was not saved to disk)",
+        };
+    }
+    if (outcome_code == sdk.types.TRANSCRIPT_OUTCOME_WRITTEN and error_code != sdk.types.TRANSCRIPT_ERROR_NONE) {
+        return switch (error_code) {
+            sdk.types.TRANSCRIPT_ERROR_NO_SPACE, sdk.types.TRANSCRIPT_ERROR_IO => " (warning: session metadata was not updated on disk; disk may be full)",
+            else => " (warning: session metadata was not updated on disk)",
+        };
+    }
+    return null;
+}
+
 fn abiCompactResult(abi: *WebAbi, wb: *WebBackend) void {
     abi.compacts += 1;
     const result = abi.session.compact(abi.compacts) catch |err| {
         wb.journalHost(.{ .command_result = .{ .command = "compact", .ok = false, .error_name = @errorName(err), .message = nonEmpty(abi.session.lastRefusal()) } });
         return;
     };
-    var buf: [128]u8 = undefined;
+    var buf: [256]u8 = undefined;
     const ok = result.outcome_code != sdk.types.COMPACT_ABORTED;
+    const warning = compactSaveWarning(result.transcript_outcome_code, result.transcript_error_code) orelse "";
     const message = switch (result.outcome_code) {
         sdk.types.COMPACT_NO_CHANGE => "nothing to compact",
         sdk.types.COMPACT_ABORTED => nonEmpty(abi.session.lastRefusal()) orelse "compact aborted",
-        else => std.fmt.bufPrint(&buf, "compacted ({d} → {d} context tokens)", .{ result.before_context_tokens, result.after_context_tokens }) catch "compacted",
+        else => std.fmt.bufPrint(&buf, "compacted ({d} → {d} context tokens){s}", .{ result.before_context_tokens, result.after_context_tokens, warning }) catch "compacted",
     };
     wb.journalHost(.{ .command_result = .{ .command = "compact", .ok = ok, .error_name = if (ok) null else "CompactAborted", .message = message } });
 }
@@ -1456,4 +1473,15 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     try std.testing.expectEqual(expected.len, lines.len);
     for (expected, lines) |want, got| try std.testing.expectEqualStrings(want, got);
     try std.testing.expectEqual(@as(u64, 0), wb.runId());
+}
+
+test "compactSaveWarning reports failed disk persistence and metadata failures" {
+    try std.testing.expectEqual(@as(?[]const u8, null), compactSaveWarning(sdk.types.TRANSCRIPT_OUTCOME_NONE, sdk.types.TRANSCRIPT_ERROR_NONE));
+    try std.testing.expectEqual(@as(?[]const u8, null), compactSaveWarning(sdk.types.TRANSCRIPT_OUTCOME_WRITTEN, sdk.types.TRANSCRIPT_ERROR_NONE));
+    const no_space = compactSaveWarning(sdk.types.TRANSCRIPT_OUTCOME_FAILED, sdk.types.TRANSCRIPT_ERROR_NO_SPACE).?;
+    try std.testing.expect(std.mem.indexOf(u8, no_space, "disk may be full") != null);
+    const perm = compactSaveWarning(sdk.types.TRANSCRIPT_OUTCOME_FAILED, sdk.types.TRANSCRIPT_ERROR_PERMISSION_DENIED).?;
+    try std.testing.expect(std.mem.indexOf(u8, perm, "not saved to disk") != null);
+    const meta_warn = compactSaveWarning(sdk.types.TRANSCRIPT_OUTCOME_WRITTEN, sdk.types.TRANSCRIPT_ERROR_NO_SPACE).?;
+    try std.testing.expect(std.mem.indexOf(u8, meta_warn, "metadata was not updated") != null);
 }
