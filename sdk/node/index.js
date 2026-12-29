@@ -685,6 +685,7 @@ class Session {
     this._nextInputId = 1n;
     this._nextCompactId = 1n;
     this._compactId = null;
+    this._compactAbortRetry = null;
     this._active = null;
     this._waiting = new Set();
     this._constraintCallbacks = new Map();
@@ -1072,12 +1073,28 @@ class Session {
         ...transcriptStatus({ transcriptOutcomeCode, transcriptErrorCode }),
       };
     } finally {
+      clearImmediate(this._compactAbortRetry);
+      this._compactAbortRetry = null;
       this._compactId = null;
     }
   }
 
   abortCompact(operationId = this._compactId ?? this._nextCompactId - 1n) {
-    coreCall('session_control.abort_compact', this._native.sessionAbortCompact, this._handle, uint64('operationId', operationId));
+    uint64('operationId', operationId);
+    const current = operationId !== 0n && operationId === this._compactId;
+    if (current && this._compactAbortRetry) return;
+    const attempt = (retry) => {
+      if (retry) this._compactAbortRetry = null;
+      try {
+        coreCall('session_control.abort_compact', this._native.sessionAbortCompact, this._handle, operationId);
+      } catch (error) {
+        if (!(error instanceof AgentCoreError)) throw error;
+        if (current && (error.code === 'INVALID_ARGUMENT' || error.code === 'INVALID_STATE')) {
+          this._compactAbortRetry = setImmediate(attempt, true);
+        } else if (!retry) throw error;
+      }
+    };
+    attempt(false);
   }
 
   updatePermissionRules(rules) {

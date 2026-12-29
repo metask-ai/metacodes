@@ -1103,7 +1103,6 @@ typedef struct session_s {
     napi_threadsafe_function tsfn;
     int destroyed;
     int running;
-    struct session_work_s *compact_work;
     uint64_t run_id;
     run_payload_t payload;
     uint32_t max_turns;
@@ -2045,10 +2044,7 @@ static napi_value transcript_table_has_import_progress(napi_env env, napi_callba
     return result;
 }
 
-enum { SESSION_OPERATION = 1, COMPACT_ABORT = 2 };
-
-typedef struct session_work_s {
-    atomic_uint workers;
+typedef struct {
     napi_threadsafe_function completion;
     napi_ref owner;
     napi_deferred deferred;
@@ -2102,7 +2098,6 @@ static void session_work_complete(napi_env env, napi_value callback, void *conte
     } else {
         napi_value result = NULL;
         if (work->session) {
-            work->session->compact_work = NULL;
             work->session->running = 0;
             if (work->status == METASK_AGENTCORE_STATUS_OK) {
                 result = compact_result(env, work);
@@ -2124,50 +2119,19 @@ static void session_work_complete(napi_env env, napi_value callback, void *conte
     free(work);
 }
 
-static void finish_session_worker(session_work_t *work, unsigned worker) {
-    if (atomic_fetch_and(&work->workers, ~worker) != worker) return;
-    napi_threadsafe_function completion = work->completion;
-    napi_status queued = napi_call_threadsafe_function(completion, work, napi_tsfn_blocking);
-    if (queued != napi_ok) session_work_complete(NULL, NULL, NULL, work);
-    if (queued != napi_closing) napi_release_threadsafe_function(completion, napi_tsfn_release);
-}
-
 static THREAD_RESULT session_work_thread(void *arg) {
     session_work_t *work = arg;
+    napi_threadsafe_function completion = work->completion;
     if (work->session) {
         work->status = g_api->session_control->compact(work->session->handle, work->operation_id,
                                                        &work->compact, &work->diagnostic);
     } else {
         work->status = work->transfer(work->runtime->handle, view_of(&work->request), &work->output, &work->diagnostic);
     }
-    finish_session_worker(work, SESSION_OPERATION);
+    napi_status queued = napi_call_threadsafe_function(completion, work, napi_tsfn_blocking);
+    if (queued != napi_ok) session_work_complete(NULL, NULL, NULL, work);
+    if (queued != napi_closing) napi_release_threadsafe_function(completion, napi_tsfn_release);
     return THREAD_DONE;
-}
-
-static bool compact_not_admitted(uint32_t status) {
-    return status == METASK_AGENTCORE_STATUS_INVALID_ARGUMENT || status == METASK_AGENTCORE_STATUS_INVALID_STATE;
-}
-
-static THREAD_RESULT retry_compact_abort(void *arg) {
-    session_work_t *work = arg;
-    while (atomic_load(&work->workers) & SESSION_OPERATION) {
-        metask_agentcore_owned_bytes_v1 diagnostic = {0};
-        uint32_t status = g_api->session_control->abort_compact(work->session->handle, work->operation_id, &diagnostic);
-        g_api->buffer_release(&diagnostic);
-        if (!compact_not_admitted(status)) break;
-        thread_yield();
-    }
-    finish_session_worker(work, COMPACT_ABORT);
-    return THREAD_DONE;
-}
-
-static bool schedule_compact_abort(session_work_t *work) {
-    unsigned expected = SESSION_OPERATION;
-    if (!atomic_compare_exchange_strong(&work->workers, &expected, SESSION_OPERATION | COMPACT_ABORT))
-        return (expected & COMPACT_ABORT) != 0;
-    if (!spawn_detached_thread(retry_compact_abort, work, 1024 * 1024)) return true;
-    finish_session_worker(work, COMPACT_ABORT);
-    return false;
 }
 
 static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
@@ -2180,9 +2144,6 @@ static napi_value session_abort_compact(napi_env env, napi_callback_info info) {
     if (!get_u64(env, argc < 2 ? NULL : argv[1], "operationId", &id)) return NULL;
     metask_agentcore_owned_bytes_v1 diagnostic = {0};
     uint32_t status = g_api->session_control->abort_compact(session->handle, id, &diagnostic);
-    session_work_t *work = session->compact_work;
-    if (work && id && id == work->operation_id && compact_not_admitted(status) && schedule_compact_abort(work))
-        status = METASK_AGENTCORE_STATUS_OK;
     if (status != METASK_AGENTCORE_STATUS_OK) throw_status(env, "session_control.abort_compact", status, &diagnostic);
     else g_api->buffer_release(&diagnostic);
     return NULL;
@@ -2221,12 +2182,8 @@ static napi_value start_session_work(napi_env env, napi_callback_info info, cons
         throw_status(env, operation, METASK_AGENTCORE_STATUS_INTERNAL_ERROR, NULL);
         goto fail;
     }
-    atomic_init(&work->workers, SESSION_OPERATION);
     if (transfer) work->runtime->transfers++;
-    else {
-        work->session->running = 1;
-        work->session->compact_work = work;
-    }
+    else work->session->running = 1;
     if (spawn_detached_thread(session_work_thread, work, 8 * 1024 * 1024)) {
         napi_release_threadsafe_function(work->completion, napi_tsfn_abort);
         work->status = METASK_AGENTCORE_STATUS_INTERNAL_ERROR;

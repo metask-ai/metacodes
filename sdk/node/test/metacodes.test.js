@@ -2612,11 +2612,25 @@ test('manual compact keeps a summary in the next request and resumes its id afte
   assert.equal(provider.requests.length, 8);
 });
 
-for (const timing of ['immediately', 'after setImmediate']) {
-  test(`abortCompact ${timing} preserves history and allows another Run`, { skip, timeout: TIMEOUT }, async (t) => {
+for (const [timing, id, delayAdmission] of [
+  ['immediately', undefined, false],
+  ['after setImmediate', 7n, false],
+  ['immediately', 27n, true],
+  ['after setImmediate', undefined, true],
+]) {
+  const delay = delayAdmission ? ' before admission' : '';
+  test(`abortCompact ${timing}${delay} preserves history and allows another Run`, { skip, timeout: TIMEOUT }, async (t) => {
     const { session, provider } = await compactFixture(t, ['text', '<summary>abridged</summary>']);
     const before = session.describe().conversation;
-    const id = timing === 'immediately' ? undefined : 7n;
+    if (delayAdmission) {
+      const native = session._native;
+      session._native = Object.create(native, {
+        sessionCompact: { value: async (...args) => {
+          for (let i = 0; i < 3; i++) await new Promise(setImmediate);
+          return native.sessionCompact(...args);
+        } },
+      });
+    }
     const pending = session.compact(id);
     if (timing === 'after setImmediate') await new Promise((resolve) => setImmediate(resolve));
     let abort;
@@ -2628,10 +2642,31 @@ for (const timing of ['immediately', 'after setImmediate']) {
     const { outcome, diagnostic } = await pending;
     assert.deepEqual({ abort, outcome, diagnostic }, { abort: undefined, outcome: 'aborted', diagnostic: '' });
     assert.deepEqual(session.describe().conversation, before);
+    assert.throws(() => session.abortCompact(id), { name: 'AgentCoreError', code: 'TOO_LATE' });
     assert.equal((await session.run('continue')).stopReason, 'end_turn');
     assert.match(JSON.stringify(provider.requests.at(-1).messages), /A{128}/);
   });
 }
+
+test('a refused compact clears pending cancellation before the id is reused', { skip, timeout: TIMEOUT }, async (t) => {
+  const { session } = await compactFixture(t, ['text', '<summary>abridged</summary>']);
+  const native = session._native;
+  let attempts = 0;
+  session._native = Object.create(native, {
+    sessionCompact: { value: async () => { throw new metacodes.AgentCoreError('session_control.compact', 3, 'BUSY'); } },
+    sessionAbortCompact: { value: (...args) => {
+      attempts++;
+      return native.sessionAbortCompact(...args);
+    } },
+  });
+  const refused = session.compact(7n);
+  session.abortCompact();
+  session.abortCompact(7n);
+  await assert.rejects(refused, { code: 'BUSY' });
+  assert.equal(attempts, 1);
+  session._native = native;
+  assert.equal((await session.compact(7n)).outcome, 'compacted');
+});
 
 test('abortCompact interrupts a pending summary while the JS thread can still serve requests', { skip, timeout: TIMEOUT }, async (t) => {
   let started;
