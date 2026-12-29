@@ -6618,7 +6618,7 @@ fn noteMkdirFailure(path: []const u8) void {
         if (fd >= 0) {
             defer _ = pfs.close(fd);
             if (pfs.fileInfo(fd)) |info| {
-                if (!info.isDir()) {
+                if (!info.is_dir) {
                     const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s}: path is occupied by a non-directory file (MkdirFailed)", .{pz}) catch return;
                     last_mkdir_diag_len = msg.len;
                     return;
