@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const rng = @import("platform").rng;
+const platform_tz = @import("platform").timezone;
 const util_time = @import("metacodes-base").util.time;
 
 /// A job's id: 12 lowercase hex digits, as `create` makes them. A Host
@@ -330,9 +331,12 @@ pub const CronRegistry = struct {
 // cron 表达式计算(5 字段,本地时间)
 // ============================================================================
 
-/// 计算 from_unix 之后下一个匹配 cron_expr 的 unix 秒。
-/// 简化实现:逐分钟扫描,最多扫 366 天(防死循环)。
 fn computeNextFire(cron_expr: []const u8, from_unix: i64) !i64 {
+    platform_tz.refreshLocal();
+    return computeNextFireWithOffset(cron_expr, from_unix, null);
+}
+
+fn computeNextFireWithOffset(cron_expr: []const u8, from_unix: i64, fixed_offset_minutes: ?i32) !i64 {
     var fields: [5][]const u8 = undefined;
     var it = std.mem.tokenizeAny(u8, cron_expr, " \t");
     var n: usize = 0;
@@ -343,11 +347,20 @@ fn computeNextFire(cron_expr: []const u8, from_unix: i64) !i64 {
     }
     if (n != 5) return error.InvalidCronExpr;
 
-    // 从下一分钟边界开始扫
     var candidate = ((@divFloor(from_unix, 60)) + 1) * 60;
     const limit = candidate + 366 * 24 * 3600;
+    var cached_bucket: i64 = std.math.minInt(i64);
+    var cached_offset: i32 = fixed_offset_minutes orelse 0;
     while (candidate < limit) : (candidate += 60) {
-        const tm = unixToLocal(candidate);
+        const offset_minutes = if (fixed_offset_minutes) |fixed| fixed else blk: {
+            const bucket = @divFloor(candidate, 1800);
+            if (bucket != cached_bucket) {
+                cached_bucket = bucket;
+                cached_offset = platform_tz.localOffsetMinutes(candidate) orelse 0;
+            }
+            break :blk cached_offset;
+        };
+        const tm = unixToZone(candidate, offset_minutes);
         if (matchField(fields[0], tm.minute) and
             matchField(fields[1], tm.hour) and
             matchField(fields[2], tm.day) and
@@ -362,33 +375,19 @@ fn computeNextFire(cron_expr: []const u8, from_unix: i64) !i64 {
 
 const LocalTime = struct { minute: u32, hour: u32, day: u32, month: u32, weekday: u32 };
 
-/// unix 秒 → 本地时间分量。简化:用 UTC(cc-zig 不处理 TZ database)。
-/// 注:Claude Code 用本地 TZ,cc-zig 简化为 UTC — 文档需注明。
-fn unixToLocal(unix: i64) LocalTime {
-    const days_since_epoch = @divFloor(unix, 86400);
-    const secs_of_day = @mod(unix, 86400);
+fn unixToZone(unix: i64, offset_minutes: i32) LocalTime {
+    const local_unix = unix + @as(i64, offset_minutes) * 60;
+    const secs_of_day = @mod(local_unix, 86400);
     const minute: u32 = @intCast(@mod(@divFloor(secs_of_day, 60), 60));
     const hour: u32 = @intCast(@divFloor(secs_of_day, 3600));
-    // weekday:1970-01-01 是周四(4)
-    const weekday: u32 = @intCast(@mod(days_since_epoch + 4, 7)); // 0=Sun
-    // 把 days 转 y/m/d(civil from days 算法)
-    const ymd = civilFromDays(days_since_epoch);
-    return .{ .minute = minute, .hour = hour, .day = ymd.day, .month = ymd.month, .weekday = weekday };
-}
-
-const YMD = struct { year: i64, month: u32, day: u32 };
-fn civilFromDays(z_in: i64) YMD {
-    var z = z_in + 719468;
-    const era = @divFloor(if (z >= 0) z else z - 146096, 146097);
-    const doe = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = if (mp < 10) mp + 3 else mp - 9;
-    z = if (m <= 2) y + 1 else y;
-    return .{ .year = z, .month = @intCast(m), .day = @intCast(d) };
+    const date = platform_tz.civilDate(unix, offset_minutes);
+    return .{
+        .minute = minute,
+        .hour = hour,
+        .day = date.day,
+        .month = date.month,
+        .weekday = date.weekday,
+    };
 }
 
 /// 匹配一个 cron 字段。支持:`*` / 具体值 `5` / 列表 `1,2,3` / 范围 `1-5` / 步进 `*/5`。
@@ -458,6 +457,36 @@ test "computeNextFire: every minute" {
 
 test "computeNextFire: invalid expr" {
     try testing.expectError(error.InvalidCronExpr, computeNextFire("* * *", 0));
+}
+
+test "computeNextFireWithOffset: evaluates hour, minute, day and weekday in target offset" {
+    const base_utc: i64 = 1_768_435_200;
+    const plus8 = try computeNextFireWithOffset("0 9 * * *", base_utc, 8 * 60);
+    try testing.expectEqual(base_utc + 3600, plus8);
+    const minus5 = try computeNextFireWithOffset("0 20 14 1 3", base_utc, -5 * 60);
+    try testing.expectEqual(base_utc + 3600, minus5);
+    const plus530 = try computeNextFireWithOffset("30 6 * * *", base_utc, 5 * 60 + 30);
+    try testing.expectEqual(base_utc + 3600, plus530);
+}
+
+test "computeNextFire: follows POSIX TZ environment variable" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const paths = @import("platform").paths;
+    var saved_buf: [256]u8 = undefined;
+    const saved: ?[:0]const u8 = if (std.c.getenv("TZ")) |raw|
+        std.fmt.bufPrintZ(&saved_buf, "{s}", .{std.mem.span(raw)}) catch return error.SkipZigTest
+    else
+        null;
+    defer {
+        if (saved) |value| paths.setEnv("TZ", value.ptr) else paths.unsetEnv("TZ");
+        platform_tz.refreshLocal();
+    }
+
+    paths.setEnv("TZ", "CST-8");
+    const base_utc: i64 = 1_768_435_200;
+    const next_fire = try computeNextFire("0 9 * * *", base_utc);
+    try testing.expectEqual(base_utc + 3600, next_fire);
 }
 
 test "CronRegistry: create + delete" {

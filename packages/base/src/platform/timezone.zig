@@ -52,6 +52,21 @@ pub fn boundedLocal(unix_seconds: i64) ?LocalZone {
     return zone;
 }
 
+pub fn refreshLocal() void {
+    switch (builtin.os.tag) {
+        .macos, .ios, .linux, .freebsd, .netbsd, .openbsd, .dragonfly => tzset(),
+        else => {},
+    }
+}
+
+pub fn localOffsetMinutes(unix_seconds: i64) ?i32 {
+    return switch (builtin.os.tag) {
+        .windows => if (boundedLocal(unix_seconds)) |zone| zone.offset_minutes else null,
+        .macos, .ios, .linux, .freebsd, .netbsd, .openbsd, .dragonfly => posixOffsetMinutes(unix_seconds),
+        else => null,
+    };
+}
+
 pub const CivilDate = struct {
     year: i32,
     month: u8,
@@ -110,6 +125,15 @@ const Tm = extern struct {
 
 extern "c" fn tzset() void;
 extern "c" fn localtime_r(timep: *const i64, result: *Tm) ?*Tm;
+
+fn posixOffsetMinutes(unix_seconds: i64) ?i32 {
+    if (@sizeOf(usize) != 8 or @sizeOf(c_long) != 8) return null;
+    var tm: Tm = undefined;
+    _ = localtime_r(&unix_seconds, &tm) orelse return null;
+    const offset_minutes: i64 = @divTrunc(@as(i64, tm.tm_gmtoff), 60);
+    if (offset_minutes < min_offset_minutes or offset_minutes > max_offset_minutes) return null;
+    return @intCast(offset_minutes);
+}
 
 fn posixLocal(unix_seconds: i64) ?LocalZone {
     if (@sizeOf(usize) != 8 or @sizeOf(c_long) != 8) return null;

@@ -5026,7 +5026,9 @@ and an unknown one `job_not_found`.
 A Runtime that names any of the cron tools `CronCreate`, `CronDelete`,
 `CronList` and `ScheduleWakeup` in `builtin_tools` admits all four; a
 Session that selects one keeps its cron jobs as long as it lives, outside its
-checkpoint. The library never fires a prompt on its own:
+checkpoint. Five-field cron expressions are evaluated in the process's local
+time zone (falling back to UTC when the platform cannot determine a local time
+zone). The library never fires a prompt on its own:
 the Host calls `take_due` while the Session is idle (BUSY otherwise), which
 returns the prompts due now, oldest job first, at most `limit` (1 to 256), and
 reschedules a recurring job or removes a one-shot one; the Host then runs each
