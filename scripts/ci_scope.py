@@ -23,7 +23,10 @@ Scopes, narrowest first:
   or another file of the `tests` package in layers.zon, which may be a
   fixture several suites read (`units` and `product` run, and the CLI PTY
   jobs with `product`). The Rust TUI (`apps/cli/tui-rs/**`) counts as such a
-  path that no Zig suite belongs to: the TUI kernel job tests it on this
+  path that no Zig suite belongs to, except `TTY_SCREEN_MODEL` (`suite-test`)
+  and files read directly by CLI Zig tests (`TUI_CLI_TEST_INPUT_DIRS`,
+  `TUI_CLI_TEST_INPUT_FILES`), which select the `cli` package while still
+  running the Rust TUI jobs: the TUI kernel job tests it on this
   tree's AgentCore (`tui_kernel`), and so does the CLI PTY (Linux) job, whose
   first-start cases run the TUI built on that AgentCore; the TUI (Rust) jobs
   test it on the released one (`tui_rs`). The gate
@@ -180,6 +183,12 @@ TTY_SCREEN_MODEL = (
     "apps/cli/tui-rs/tests/support/screen.py",
     "apps/cli/tui-rs/tests/support/terminal_width.py",
 )
+TUI_CLI_TEST_INPUT_FILES = (
+    "apps/cli/tui-rs/l10n/en.json",
+)
+TUI_CLI_TEST_INPUT_DIRS = (
+    ("apps/cli/tui-rs/src/commands/", ".rs"),
+)
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
 RUNNER_BINARY = "packages/runner/src/runner_main.zig"
@@ -257,6 +266,13 @@ def is_ci(path: str) -> bool:
 
 def is_rust_tui(path: str) -> bool:
     return path.startswith(RUST_TUI_PREFIX)
+
+
+def is_tui_cli_test_input(path: str) -> bool:
+    if path in TUI_CLI_TEST_INPUT_FILES:
+        return True
+    return any(path.startswith(prefix) and path.endswith(suffix)
+               for prefix, suffix in TUI_CLI_TEST_INPUT_DIRS)
 
 
 def reaches_tui_kernel(path: str) -> bool:
@@ -706,7 +722,7 @@ def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str
         return "ci"
     if path in TTY_SCREEN_MODEL:
         return "suite-test"
-    if is_rust_tui(path):
+    if is_rust_tui(path) and not is_tui_cli_test_input(path):
         return "rust-tui"
     if layout is None:
         return "full"
@@ -1033,7 +1049,9 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "script-test", "rust-tui") and not path.startswith("apps/cli/tests/")
+        kind not in ("docs", "script-test", "rust-tui")
+        and not path.startswith("apps/cli/tests/")
+        and not is_tui_cli_test_input(path)
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
