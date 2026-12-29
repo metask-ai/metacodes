@@ -722,7 +722,12 @@ def _check_pe_binary(image: bytes, rel_bin: str) -> list[str]:
     return []
 
 
-def verify_lean_archive(archive_path: Path, check_codesign: bool = True) -> list[str]:
+def verify_lean_archive(
+    archive_path: Path,
+    check_codesign: bool = True,
+    *,
+    require_authenticode: bool = False,
+) -> list[str]:
     name = archive_path.name
     match = re.fullmatch(r"(metacodes-lean-kernel-[0-9A-Za-z._+-]+)\.(tar\.xz|tar\.gz|zip)", name)
     if match is None:
@@ -740,6 +745,20 @@ def verify_lean_archive(archive_path: Path, check_codesign: bool = True) -> list
         return findings
     if is_windows or binary[:2] == b"MZ":
         findings.extend(_check_pe_binary(binary, rel_bin))
+        if not findings:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_root = Path(tmp)
+                extracted = tmp_root / rel_bin
+                extracted.parent.mkdir(parents=True, exist_ok=True)
+                extracted.write_bytes(binary)
+                try:
+                    check_windows_authenticode(
+                        tmp_root,
+                        {"files": [{"path": rel_bin, "sha256": ""}]},
+                        require=require_authenticode,
+                    )
+                except BundleError as exc:
+                    findings.append(str(exc))
     elif "macos" in coordinate or binary[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe"):
         findings.extend(_check_macho_binary(binary, rel_bin, check_codesign))
     elif "linux" in coordinate or binary[:4] == b"\x7fELF":
@@ -1089,7 +1108,11 @@ def main() -> int:
     if args.self_test:
         return self_test()
     if args.lean_archive is not None:
-        findings = verify_lean_archive(args.lean_archive, check_codesign=not args.skip_codesign)
+        findings = verify_lean_archive(
+            args.lean_archive,
+            check_codesign=not args.skip_codesign,
+            require_authenticode=args.require_authenticode,
+        )
         for finding in findings:
             print(finding)
         if not findings:

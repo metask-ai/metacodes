@@ -296,6 +296,22 @@ class VerifyReleaseBundleTest(unittest.TestCase):
         self.assertIn('"$SIGNTOOL_PATH" sign /f "$SIGNTOOL_CERT" /fd SHA256 /tr "$timestamp_url" /td SHA256 "$output"', script)
         self.assertIn("SIGNTOOL_TIMESTAMP_URL", script)
 
+    def test_verify_lean_archive_enforces_require_authenticode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            coordinate = "metacodes-lean-kernel-0.2.0-x86_64-windows-gnu"
+            archive = Path(tmp) / f"{coordinate}.zip"
+            _write_zip(archive, _lean_members(coordinate, _pe(), is_windows=True))
+            with mock.patch.object(vrb.os, "name", "posix"), mock.patch.object(vrb.shutil, "which", return_value=None):
+                self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=False), [])
+                findings = vrb.verify_lean_archive(archive, require_authenticode=True)
+                self.assertTrue(any("osslsigncode is not installed" in item for item in findings), findings)
+            with (
+                mock.patch.object(vrb.os, "name", "posix"),
+                mock.patch.object(vrb.shutil, "which", return_value="/usr/bin/osslsigncode"),
+                mock.patch.object(vrb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Succeeded", "")),
+            ):
+                self.assertEqual(vrb.verify_lean_archive(archive, require_authenticode=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -321,15 +321,23 @@ pub const Client = struct {
     /// **返回 wait_token = 发送前的 push_counter 快照**——waitForDiagnostics 等 counter 涨过它,
     /// 即"本次 didOpen/didChange 之后到达的新 publishDiagnostics"。不靠 version(zls 等 server 不带 version)。
     /// text 是文件当前全文。
-    pub fn openFile(self: *Client, path: []const u8, text: []const u8) !WaitToken {
-        self.lock();
-        const wait_token: WaitToken = .{ .pushes = self.push_counter, .received = self.received_counter }; // 发送前快照:之后任何 push 都涨过它
-        const existing = self.files.get(path);
-        self.unlock();
-
+    fn normalizePathKey(self: *Client, path: []const u8) ![]u8 {
         const uri = try pathToUri(self.allocator, path);
         defer self.allocator.free(uri);
-        const lang_id = languageIdForPath(path);
+        return uriToPath(self.allocator, uri);
+    }
+
+    pub fn openFile(self: *Client, path: []const u8, text: []const u8) !WaitToken {
+        const key = try self.normalizePathKey(path);
+        defer self.allocator.free(key);
+        self.lock();
+        const wait_token: WaitToken = .{ .pushes = self.push_counter, .received = self.received_counter }; // 发送前快照:之后任何 push 都涨过它
+        const existing = self.files.get(key);
+        self.unlock();
+
+        const uri = try pathToUri(self.allocator, key);
+        defer self.allocator.free(uri);
+        const lang_id = languageIdForPath(key);
 
         if (existing) |ver| {
             const new_ver = ver + 1;
@@ -346,7 +354,7 @@ pub const Client = struct {
             try params.appendSlice(self.allocator, "}]}");
             try self.sendNotification("textDocument/didChange", params.items);
             self.lock();
-            self.files.getEntry(path).?.value_ptr.* = new_ver;
+            self.files.getEntry(key).?.value_ptr.* = new_ver;
             self.unlock();
             return wait_token;
         } else {
@@ -360,7 +368,7 @@ pub const Client = struct {
             try appendJsonStr(&params, self.allocator, text);
             try params.appendSlice(self.allocator, "}}");
             try self.sendNotification("textDocument/didOpen", params.items);
-            const k = try self.allocator.dupe(u8, path);
+            const k = try self.allocator.dupe(u8, key);
             self.lock();
             self.files.put(k, 0) catch self.allocator.free(k);
             self.unlock();
@@ -412,9 +420,12 @@ pub const Client = struct {
     /// **不靠 version**——zls 等 server 的 publishDiagnostics 不带 version,version 谓词会误命中旧诊断。
     /// 单文件 Edit 场景 push 都是本文件的,counter 即足够;多文件并发是 v1 已知局限(登记)。
     pub fn waitForDiagnostics(self: *Client, path: []const u8, wait_token: WaitToken, timeout_ms: u64) DiagnosticsWait {
+        const owned_key = self.normalizePathKey(path) catch null;
+        defer if (owned_key) |k| self.allocator.free(k);
+        const key = owned_key orelse path;
         self.lock();
         defer self.unlock();
-        if (self.server_silent or self.silent_paths.contains(path)) return .skipped_silent;
+        if (self.server_silent or self.silent_paths.contains(key)) return .skipped_silent;
         const deadline = WaitDeadline.after(timeout_ms);
         var slept: SleptTime = .{};
         while (self.running and self.push_counter <= wait_token.pushes and !self.abortedDuringWait()) {
@@ -425,7 +436,7 @@ pub const Client = struct {
         if (self.push_counter > wait_token.pushes) return .published;
         if (!self.running) return .server_exited;
         if (self.abortedDuringWait()) return .aborted;
-        if (!self.receivedSince(path, wait_token)) self.markSilent(path);
+        if (!self.receivedSince(key, wait_token)) self.markSilent(key);
         return .timed_out;
     }
 
@@ -444,9 +455,11 @@ pub const Client = struct {
     /// 拷贝 path 当前诊断到 caller allocator(owned;调用方 free 每条的 message/code/source + 外层)。
     /// 无 → 空 slice。
     pub fn diagnosticsFor(self: *Client, alloc: std.mem.Allocator, path: []const u8) ![]reporter.Diagnostic {
+        const key = try self.normalizePathKey(path);
+        defer self.allocator.free(key);
         self.lock();
         defer self.unlock();
-        const ds = self.diagnostics.get(path) orelse return try alloc.alloc(reporter.Diagnostic, 0);
+        const ds = self.diagnostics.get(key) orelse return try alloc.alloc(reporter.Diagnostic, 0);
         const out = try alloc.alloc(reporter.Diagnostic, ds.diags.len);
         var filled: usize = 0;
         errdefer {
@@ -646,14 +659,13 @@ pub fn uriToPath(alloc: std.mem.Allocator, uri: []const u8) ![]u8 {
         }
     }
     const decoded = try percentDecodeAlloc(alloc, raw_path, false);
-    errdefer alloc.free(decoded);
+    defer alloc.free(decoded);
     if (authority.len > 0 and !std.ascii.eqlIgnoreCase(authority, "localhost")) {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(alloc);
         try out.appendSlice(alloc, "\\\\");
         try out.appendSlice(alloc, authority);
         for (decoded) |c| try out.append(alloc, if (c == '/') '\\' else c);
-        alloc.free(decoded);
         return out.toOwnedSlice(alloc);
     }
     if (decoded.len >= 3 and decoded[0] == '/' and std.ascii.isAlphabetic(decoded[1]) and decoded[2] == ':' and
@@ -664,10 +676,9 @@ pub fn uriToPath(alloc: std.mem.Allocator, uri: []const u8) ![]u8 {
         try out.append(alloc, std.ascii.toUpper(decoded[1]));
         try out.append(alloc, ':');
         for (decoded[3..]) |c| try out.append(alloc, if (c == '/') '\\' else c);
-        alloc.free(decoded);
         return out.toOwnedSlice(alloc);
     }
-    return decoded;
+    return alloc.dupe(u8, decoded);
 }
 
 pub fn pathToUri(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -1085,4 +1096,58 @@ test "pathToUri and uriToPath handle POSIX, Windows drive, UNC, and verbatim pat
     const passthrough = try uriToPath(a, "untitled:buffer-1");
     defer a.free(passthrough);
     try testing.expectEqualStrings("untitled:buffer-1", passthrough);
+
+    const oom_check = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const p1 = try uriToPath(alloc, "file://server/share/a.zig");
+            alloc.free(p1);
+            const p2 = try uriToPath(alloc, "file:///c%3A/proj/a.zig");
+            alloc.free(p2);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, oom_check.run, .{});
+}
+
+test "Client normalizes Windows path variants across publish, diagnosticsFor, and waitForDiagnostics" {
+    const cl = try startMock(testing.allocator, null);
+    defer cl.shutdown();
+
+    const canonical = "C:\\proj\\a.zig";
+    const alt_slash = "c:/proj/a.zig";
+    const alt_verbatim = "\\\\?\\C:\\proj\\a.zig";
+
+    const json_msg =
+        \\{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///c%3A/proj/a.zig","version":1,"diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"message":"boom"}]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_msg, .{});
+    defer parsed.deinit();
+
+    const before_token: WaitToken = blk: {
+        cl.lock();
+        defer cl.unlock();
+        break :blk .{ .pushes = cl.push_counter, .received = cl.received_counter };
+    };
+    cl.handleNotification("textDocument/publishDiagnostics", parsed.value);
+
+    for ([_][]const u8{ canonical, alt_slash, alt_verbatim }) |variant| {
+        const diags = try cl.diagnosticsFor(testing.allocator, variant);
+        defer {
+            for (diags) |d| freeDiag(testing.allocator, d);
+            testing.allocator.free(diags);
+        }
+        try testing.expectEqual(@as(usize, 1), diags.len);
+        try testing.expectEqualStrings("boom", diags[0].message);
+
+        const outcome = cl.waitForDiagnostics(variant, before_token, 50);
+        try testing.expectEqual(DiagnosticsWait.published, outcome);
+    }
+
+    const token_a = try cl.openFile(alt_slash, "const x = 1;\n");
+    _ = token_a;
+    const token_b = try cl.openFile(alt_verbatim, "const x = 2;\n");
+    _ = token_b;
+    cl.lock();
+    defer cl.unlock();
+    try testing.expectEqual(@as(usize, 1), cl.files.count());
+    try testing.expectEqual(@as(i64, 1), cl.files.get(canonical).?);
 }

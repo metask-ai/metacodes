@@ -132,7 +132,6 @@ pub const Service = struct {
         outside_workspace,
     };
 
-    /// 该文件是否应启动 LSP:git workspace 内 + 有对应 server。
     pub fn setCwd(self: *Service, new_cwd: []const u8) !void {
         const owned = try self.allocator.dupe(u8, new_cwd);
         errdefer self.allocator.free(owned);
@@ -142,6 +141,7 @@ pub const Service = struct {
         self.cwd = owned;
     }
 
+    /// 该文件是否应启动 LSP:git workspace 内 + 有对应 server。
     fn resolve(self: *Service, path: []const u8, git_buf: []u8, root_buf: []u8) Resolution {
         const def = servers.findServerForFile(path) orelse return .no_server;
         self.lock();
