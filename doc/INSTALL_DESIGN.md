@@ -496,17 +496,23 @@ install up to date from CloudBase, whatever it was installed from
 
 `metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`
-selection) remains available when selecting another install from the checkout.
-Both remove only a prefix holding this product's install record, never while a
-session runs from it, together with the launcher only when it is this install's
-own. Both stop this install's TinyKG service first, as `metacodes update`
-does: `install.sh --uninstall` sends TERM to the `kgd` the prefix's executable
-runs (and to a `tinykgd` from the prefix whose `kgd` is gone) and waits up to
-10 s for them to exit. `metacodes uninstall` removes only what the installer put there: the
+selection) remains available when selecting another install from the checkout:
+when `<prefix>/bin/metacodes` is a runnable non-symlink binary that supports
+`uninstall`, `install.sh --uninstall` delegates directly to it (passing
+`METACODES_LAUNCHER` when the selected launcher exists, unsetting it otherwise)
+and preserves its output and exit code verbatim. Only when
+`<prefix>/bin/metacodes` is missing, broken, symlinked, or predates
+`metacodes uninstall` does `install.sh --uninstall` fall back to shell removal:
+it identifies the TinyKG service by parentage (`vendor/tinykg/tinykgd` and any
+prefix `bin/metacodes` or `bin/metacodes-runner` that is its direct parent),
+refuses if the prefix or its inside state root overlaps `~/.metask` /
+`$METASK_HOME` or if the prefix contains `project-rules` or session data (or
+uninspectable directories), and removes the prefix only when none of those
+exist. `metacodes uninstall` removes only what the installer put there: the
 files `manifest.json` and an installed SDK manifest list, the install record,
-`.update/`, a state root inside the prefix and the folders that end up empty.
-Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active
-state root. An outside root such as `~/.metacodes` is kept. With an outside
+`.update/`, a state root inside the prefix (except `projects/<hash>/project-rules/`)
+and the folders that end up empty. Anything else is named and kept, and so is
+the prefix folder that holds it. An outside root such as `~/.metacodes` is kept. With an outside
 root, uninstall refuses to remove the prefix while its old `state` directory
 still has files. Move the old state outside the prefix before uninstalling. On
 Windows a running executable cannot be deleted, so `metacodes uninstall`
