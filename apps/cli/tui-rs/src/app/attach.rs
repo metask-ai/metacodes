@@ -2621,7 +2621,7 @@ fn handed_over(state: &mut UiState, outcome: HandedOver) -> Vec<Effect> {
                 HandedOver::Failed(why) if asked_here => say(
                     state,
                     CellKind::ResultDanger,
-                    &format!("Not released: {}.", sessions::shown(&why)),
+                    &super::share_text::release_failed(&why),
                 ),
                 _ => {}
             }

@@ -6607,14 +6607,48 @@ fn fail(status: u32, message: []const u8, out_error: ?*wire.OwnedBytesV1) u32 {
     return status;
 }
 
+threadlocal var last_mkdir_diag: [320]u8 = undefined;
+threadlocal var last_mkdir_diag_len: usize = 0;
+
+fn noteMkdirFailure(path: []const u8) void {
+    var projects_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const projects_z = std.fmt.bufPrintZ(&projects_buf, "{s}/projects", .{std.mem.trimEnd(u8, path, "/\\")}) catch null;
+    if (projects_z) |pz| {
+        const fd = pfs.open(pz.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, @as(std.c.mode_t, 0));
+        if (fd >= 0) {
+            defer _ = pfs.close(fd);
+            if (pfs.fileInfo(fd)) |info| {
+                if (!info.isDir()) {
+                    const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s}: path is occupied by a non-directory file (MkdirFailed)", .{pz}) catch return;
+                    last_mkdir_diag_len = msg.len;
+                    return;
+                }
+            } else |_| {}
+        }
+    }
+    const msg = std.fmt.bufPrint(&last_mkdir_diag, "cannot create directory {s} (MkdirFailed)", .{path}) catch return;
+    last_mkdir_diag_len = msg.len;
+}
+
+fn takeMkdirDiag() ?[]const u8 {
+    if (last_mkdir_diag_len == 0) return null;
+    const n = last_mkdir_diag_len;
+    last_mkdir_diag_len = 0;
+    return last_mkdir_diag[0..n];
+}
+
 fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     var buf: [192]u8 = undefined;
+    if (err == error.MkdirFailed) {
+        if (takeMkdirDiag()) |diag| return fail(status, diag, out_error);
+    }
     const detail: []const u8 = switch (err) {
         error.NoSpace => "not enough disk space; free some space and try again (NoSpace)",
         error.NoParentDir => "the session directory no longer exists (NoParentDir)",
+        error.MkdirFailed => "cannot create session directory (MkdirFailed)",
         else => @errorName(err),
     };
-    const message = if (status == wire.STATUS_CORE_ERROR and (err == error.NoSpace or err == error.NoParentDir))
+    const message = if (status == wire.STATUS_CORE_ERROR and (err == error.NoSpace or err == error.NoParentDir or err == error.MkdirFailed))
         detail
     else
         std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), detail }) catch "AgentCore operation failed";
@@ -9131,7 +9165,10 @@ fn buildAbiSession(
         else if (new_dir) |dir| blk: {
             try core.transcript.checkWritableFormat(dir, allocator);
             try deletion.?.forget();
-            try core.util_fs.mkdirParents(dir);
+            core.util_fs.mkdirParents(dir) catch |err| {
+                if (err == error.MkdirFailed) noteMkdirFailure(persistence.state_root.path);
+                return err;
+            };
             var held_lock = try core.session_lock.SessionLock.acquireWith(dir, lock_options);
             errdefer held_lock.release();
             var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -9146,6 +9183,7 @@ fn buildAbiSession(
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
             if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
+            if (err == error.MkdirFailed) noteMkdirFailure(persistence.state_root.path);
             return err;
         };
         if (self.transcript_writer) |*writer| {
@@ -17042,6 +17080,21 @@ test "failError and reconcileRunFailure name full disk and missing session direc
     try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "session directory no longer exists") != null);
     try std.testing.expect(!std.mem.startsWith(u8, missing_dir_text, STOPPED_BY_FULL_DISK));
     try std.testing.expect(std.mem.indexOf(u8, missing_dir_text, "LeaseOpenFailed") == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "projects", .data = "not a dir" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root_path = root_buf[0..root_len];
+    noteMkdirFailure(root_path);
+    var mkdir_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer bufferRelease(&mkdir_diag);
+    try std.testing.expectEqual(wire.STATUS_CORE_ERROR, failError(wire.STATUS_CORE_ERROR, error.MkdirFailed, &mkdir_diag));
+    const mkdir_text = mkdir_diag.ptr.?[0..@intCast(mkdir_diag.len)];
+    try std.testing.expect(std.mem.indexOf(u8, mkdir_text, "projects") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mkdir_text, "non-directory file") != null);
+    try std.testing.expect(!std.mem.eql(u8, mkdir_text, "AgentCore error: MkdirFailed"));
 }
 
 test "reconcileRunFailure: forwards run_refusal_notice for Lean refusal errors only" {

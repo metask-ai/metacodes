@@ -115,7 +115,7 @@ const PresenceRecord = struct {
 pub fn describeConflict(buf: []u8, holder: LockHolder) []const u8 {
     const owner = switch (holder) {
         .process => |owner| owner,
-        .none, .unknown => return "session is already open in another process; close that process and retry, or copy/fork the session to a new id",
+        .none, .unknown => return "session is already open in another process; close that process and retry",
     };
     if (owner.presence) |presence| if (presence.phase == .busy and presence.phase.busy == .migrating) return std.fmt.bufPrint(
         buf,
@@ -124,17 +124,17 @@ pub fn describeConflict(buf: []u8, holder: LockHolder) []const u8 {
     ) catch "this session is being moved to the shared sessions directory; try again in a moment";
     if (owner.pid == platform_process.currentPid()) return std.fmt.bufPrint(
         buf,
-        "session is already open (pid {d}); close it and retry, or copy/fork the session to a new id",
+        "session is already open (pid {d}); close it and retry",
         .{owner.pid},
     ) catch "session is already open";
     if (owner.presence) |presence| return std.fmt.bufPrint(
         buf,
-        "session is in use in {s} (pid {d}); session is already open in another process; close that process and retry, or copy/fork the session to a new id",
+        "session is in use in {s} (pid {d}); session is already open in another process; close that process and retry",
         .{ presence.product.slice(), owner.pid },
     ) catch "session is already open in another process";
     return std.fmt.bufPrint(
         buf,
-        "session is already open in another process (pid {d}); close that process and retry, or copy/fork the session to a new id",
+        "session is already open in another process (pid {d}); close that process and retry",
         .{owner.pid},
     ) catch "session is already open in another process";
 }
