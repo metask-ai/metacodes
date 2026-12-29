@@ -398,6 +398,7 @@ class InstallShTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
                 '  echo "usage: metacodes uninstall"\n'
+                '  echo "A state root inside the prefix keeps its project-rules folder."\n'
                 "  exit 0\n"
                 "fi\n"
                 'printf \'%s\\n\' "argv:$*" "launcher:${METACODES_LAUNCHER:-}" > "$TRACE_FILE"\n'
@@ -442,6 +443,7 @@ class InstallShTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
                 '  echo "usage: metacodes uninstall"\n'
+                '  echo "A state root inside the prefix keeps its project-rules folder."\n'
                 "  exit 0\n"
                 "fi\n"
                 'printf \'%s\\n\' "argv:$*" "launcher:${METACODES_LAUNCHER:-}" > "$TRACE_FILE"\n'
@@ -482,6 +484,7 @@ class InstallShTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'echo called > "$TRACE_FILE"\n'
                 'echo "usage: metacodes uninstall"\n'
+                'echo "A state root inside the prefix keeps its project-rules folder."\n'
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -493,6 +496,65 @@ class InstallShTest(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertFalse(trace.exists())
             self.assertFalse(prefix.exists())
+
+        with self.subTest("does not delegate to 0.18.x binary lacking project-rules protection"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-legacy-018", version="0.18.2")
+            trace = self.tmp / "delegate-legacy-018.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                "  exit 0\n"
+                "fi\n"
+                'echo delegated > "$TRACE_FILE"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+            rule = prefix / "state" / "custom" / "project-rules" / "rule.md"
+            rule.parent.mkdir(parents=True)
+            rule.write_text("rule", encoding="utf-8")
+
+            code, err, _ = self.install(None, prefix, "--uninstall", env={"TRACE_FILE": str(trace)})
+            self.assertNotEqual(code, 0, err)
+            self.assertFalse(trace.exists())
+            self.assertIn(f"({rule.parent.resolve()})", err)
+            self.assertIn("manually", err)
+            self.assertEqual(rule.read_text(encoding="utf-8"), "rule")
+
+        with self.subTest("does not delegate to 0.18.x binary when METASK_HOME overlaps prefix"):
+            prefix = self.write_install_record(self.tmp / "opt" / "delegate-legacy-metask", version="0.18.2")
+            trace = self.tmp / "delegate-legacy-metask.trace"
+            exe = prefix / "bin" / "metacodes"
+            exe.parent.mkdir(parents=True)
+            exe.write_text(
+                "#!/bin/sh\n"
+                'if [ "${1:-}" = uninstall ] && [ "${2:-}" = --help ]; then\n'
+                '  echo "usage: metacodes uninstall"\n'
+                "  exit 0\n"
+                "fi\n"
+                'echo delegated > "$TRACE_FILE"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+            shared = prefix / "state" / ".metask"
+            marker = shared / "marker.txt"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("keep", encoding="utf-8")
+
+            code, err, _ = self.install(
+                None,
+                prefix,
+                "--uninstall",
+                env={"TRACE_FILE": str(trace), "METASK_HOME": str(shared)},
+            )
+            self.assertNotEqual(code, 0, err)
+            self.assertFalse(trace.exists())
+            self.assertIn("overlaps the shared metask directory", err)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
     def test_uninstall_fallback_refuses_project_rules_and_session_data_and_gives_manual_guidance(self):
         with self.subTest("old binary without uninstall refuses when project-rules exist"):

@@ -615,17 +615,21 @@ uninstall() {
     if uninstall_help=$("$phys/bin/metacodes" uninstall --help 2>&1 </dev/null); then
       case "$uninstall_help" in
         *"usage: metacodes uninstall"*)
-          delegate_launcher=""
-          if [ -n "$link" ] && { [ -e "$link/$link_name" ] || [ -L "$link/$link_name" ]; }; then
-            delegate_launcher="$link/$link_name"
-          fi
-          rc=0
-          if [ -n "$delegate_launcher" ]; then
-            (METACODES_LAUNCHER="$delegate_launcher"; export METACODES_LAUNCHER; exec "$phys/bin/metacodes" uninstall </dev/null) || rc=$?
-          else
-            (unset METACODES_LAUNCHER; exec "$phys/bin/metacodes" uninstall </dev/null) || rc=$?
-          fi
-          exit "$rc"
+          case "$uninstall_help" in
+            *"keeps its project-rules folder"*)
+              delegate_launcher=""
+              if [ -n "$link" ] && { [ -f "$link/$link_name" ] || [ -L "$link/$link_name" ]; }; then
+                delegate_launcher="$link/$link_name"
+              fi
+              rc=0
+              if [ -n "$delegate_launcher" ]; then
+                (METACODES_LAUNCHER="$delegate_launcher"; export METACODES_LAUNCHER; exec "$phys/bin/metacodes" uninstall </dev/null) || rc=$?
+              else
+                (unset METACODES_LAUNCHER; exec "$phys/bin/metacodes" uninstall </dev/null) || rc=$?
+              fi
+              exit "$rc"
+              ;;
+          esac
           ;;
       esac
     fi

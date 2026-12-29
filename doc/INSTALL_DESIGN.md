@@ -497,12 +497,13 @@ install up to date from CloudBase, whatever it was installed from
 `metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`
 selection) remains available when selecting another install from the checkout:
-when `<prefix>/bin/metacodes` is a runnable non-symlink binary that supports
-`uninstall`, `install.sh --uninstall` delegates directly to it (passing
-`METACODES_LAUNCHER` when the selected launcher exists, unsetting it otherwise)
-and preserves its output and exit code verbatim. Only when
-`<prefix>/bin/metacodes` is missing, broken, symlinked, or predates
-`metacodes uninstall` does `install.sh --uninstall` fall back to shell removal:
+when `<prefix>/bin/metacodes` is a runnable non-symlink binary whose
+`uninstall --help` confirms project-rules protection (`keeps its project-rules
+folder`), `install.sh --uninstall` delegates directly to it (passing
+`METACODES_LAUNCHER` when the selected launcher file or symlink exists,
+unsetting it otherwise) and preserves its output and exit code verbatim. Only
+when `<prefix>/bin/metacodes` is missing, broken, symlinked, or predates those
+`metacodes uninstall` protections does `install.sh --uninstall` fall back to shell removal:
 it identifies the TinyKG service by parentage (`vendor/tinykg/tinykgd` and any
 prefix `bin/metacodes` or `bin/metacodes-runner` that is its direct parent),
 refuses if the prefix or its inside state root overlaps `~/.metask` /
