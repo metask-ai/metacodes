@@ -197,23 +197,43 @@ pub fn queryObservationKey(name: []const u8, input: []const u8, content: []const
     return h.final();
 }
 
-fn isPollingOrControlReadTool(name: []const u8) bool {
-    return std.mem.eql(u8, name, "BashOutput") or
-        std.mem.eql(u8, name, "TaskOutput") or
-        std.mem.eql(u8, name, "KillShell");
+const BUILTIN_READ_ONLY_QUERY_TOOLS = [_][]const u8{
+    "Read",
+    "Glob",
+    "Grep",
+    "CodeMap",
+    "FindSymbol",
+    "ReadArtifact",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "CronList",
+    "WebFetch",
+    "WebSearch",
+    "KgRecall",
+    "KgContext",
+    "FormalAuditTask",
+    "TaskGet",
+    "TaskList",
+    "ToolSearch",
+};
+
+fn isBuiltinReadOnlyQueryTool(name: []const u8) bool {
+    for (BUILTIN_READ_ONLY_QUERY_TOOLS) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
 }
 
 pub fn isReadOnlyQueryTool(name: []const u8, dispatcher: ?tools_mod.ToolDispatcher) bool {
-    if (isPollingOrControlReadTool(name)) return false;
     if (dispatcher) |d| {
-        if (d.metadata(name)) |meta| {
-            return meta.category == .read and (meta.kind == .builtin or meta.kind == .host);
-        }
+        const meta = d.metadata(name) orelse return false;
+        return switch (meta.kind) {
+            .builtin => isBuiltinReadOnlyQueryTool(name),
+            .host => meta.category == .read and meta.replay == .read_only,
+            .external => false,
+        };
     }
-    if (tools_mod.getTool(name)) |entry| {
-        return entry.category == .read;
-    }
-    return false;
+    return isBuiltinReadOnlyQueryTool(name);
 }
 
 pub const Reading = struct {
@@ -896,4 +916,204 @@ test "readSlotWithDispatcher: keys read-only builtin and host queries by input w
     const bash_a = tool_exec.Slot{ .decision = .run, .name = "Bash", .id = "9", .input = "{\"command\":\"echo ok #1\"}", .content = &bash_out_a };
     const bash_b = tool_exec.Slot{ .decision = .run, .name = "Bash", .id = "10", .input = "{\"command\":\"echo ok #2\"}", .content = &bash_out_b };
     try testing.expectEqual(readSlotWithDispatcher(&bash_a, null).?.evidence.?, readSlotWithDispatcher(&bash_b, null).?.evidence.?);
+}
+
+test "isReadOnlyQueryTool: allowlists only the 17 built-in read-only query tools and explicitly read-only host tools" {
+    const FakeDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "host_ro")) {
+                return .{ .kind = .host, .category = .read, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_read_never")) {
+                return .{ .kind = .host, .category = .read, .replay = .never, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_exec_ro")) {
+                return .{ .kind = .host, .category = .execute, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "host_exec")) {
+                return .{ .kind = .host, .category = .execute, .replay = .never, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "ext_ro")) {
+                return .{ .kind = .external, .category = .read, .replay = .read_only, .prefetch_safe = false };
+            }
+            if (std.mem.eql(u8, name, "unregistered_read")) {
+                return null;
+            }
+            if (tools_mod.builtinEntry(name)) |entry| {
+                return .{ .kind = .builtin, .category = entry.category, .replay = entry.replay, .prefetch_safe = true };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = FakeDispatcher.dispatch,
+        .metadataFn = FakeDispatcher.metadata,
+        .nameAtFn = FakeDispatcher.nameAt,
+    };
+
+    const allowed = [_][]const u8{
+        "Read",
+        "Glob",
+        "Grep",
+        "CodeMap",
+        "FindSymbol",
+        "ReadArtifact",
+        "ListMcpResourcesTool",
+        "ReadMcpResourceTool",
+        "CronList",
+        "WebFetch",
+        "WebSearch",
+        "KgRecall",
+        "KgContext",
+        "FormalAuditTask",
+        "TaskGet",
+        "TaskList",
+        "ToolSearch",
+    };
+    for (allowed) |name| {
+        try testing.expect(isReadOnlyQueryTool(name, null));
+        try testing.expect(isReadOnlyQueryTool(name, dispatcher));
+    }
+
+    const rejected = [_][]const u8{
+        "ExecuteCode",
+        "TaskStop",
+        "Task",
+        "Agent",
+        "TaskBatch",
+        "SendMessage",
+        "SpawnTeammate",
+        "TeamCreate",
+        "TeamDelete",
+        "TaskCreate",
+        "TaskUpdate",
+        "CronCreate",
+        "CronDelete",
+        "ScheduleWakeup",
+        "PushNotification",
+        "AskUserQuestion",
+        "BashOutput",
+        "TaskOutput",
+        "KillShell",
+        "Bash",
+        "Write",
+        "Edit",
+        "ApplyPatch",
+    };
+    for (rejected) |name| {
+        try testing.expect(!isReadOnlyQueryTool(name, null));
+        try testing.expect(!isReadOnlyQueryTool(name, dispatcher));
+    }
+
+    try testing.expect(isReadOnlyQueryTool("host_ro", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("host_read_never", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("host_exec_ro", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("host_exec", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("ext_ro", dispatcher));
+    try testing.expect(!isReadOnlyQueryTool("unregistered_read", dispatcher));
+}
+
+test "stall_gate: varied inputs with identical results still stall for non-query read-category builtins and non-read-only host tools" {
+    const HostReadNeverDispatcher = struct {
+        fn dispatch(_: *const anyopaque, _: *const tools_mod.ToolContext, _: []const u8, _: []const u8) anyerror!tools_mod.ToolDispatchOutcome {
+            return error.UnknownTool;
+        }
+
+        fn metadata(_: *const anyopaque, name: []const u8) ?tools_mod.ToolMeta {
+            if (std.mem.eql(u8, name, "host_read_never")) {
+                return .{ .kind = .host, .category = .read, .replay = .never, .prefetch_safe = false };
+            }
+            return null;
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var sentinel: u8 = 0;
+    const dispatcher = tools_mod.ToolDispatcher{
+        .ctx = @ptrCast(&sentinel),
+        .dispatchFn = HostReadNeverDispatcher.dispatch,
+        .metadataFn = HostReadNeverDispatcher.metadata,
+        .nameAtFn = HostReadNeverDispatcher.nameAt,
+    };
+
+    const non_query_builtins = [_][]const u8{
+        "ExecuteCode",
+        "Agent",
+        "SendMessage",
+        "TaskStop",
+        "Task",
+        "TaskBatch",
+        "CronCreate",
+        "ScheduleWakeup",
+        "PushNotification",
+        "AskUserQuestion",
+    };
+
+    for (non_query_builtins) |tool_name| {
+        var s = State{};
+        var round: u32 = 0;
+        while (round <= DEFAULT_STALE_ROUNDS) : (round += 1) {
+            var input_buf: [32]u8 = undefined;
+            const input = try std.fmt.bufPrint(&input_buf, "{{\"n\":{d}}}", .{round});
+            var content = "unchanged".*;
+            const slot = tool_exec.Slot{
+                .decision = .run,
+                .name = tool_name,
+                .id = "id",
+                .input = input,
+                .content = &content,
+            };
+            const tag = s.observeSlotsWithDispatcher(&.{slot}, null);
+            if (round == 0) {
+                try testing.expectEqual(Tag.progress, tag);
+                try testing.expectEqual(@as(?Cause, null), s.decide(.{}));
+            } else if (round < DEFAULT_STALE_ROUNDS) {
+                try testing.expectEqual(Tag.stale, tag);
+                try testing.expectEqual(@as(?Cause, null), s.decide(.{}));
+            } else {
+                try testing.expectEqual(Tag.stale, tag);
+                try testing.expectEqual(@as(?Cause, .stale), s.decide(.{}));
+            }
+        }
+    }
+
+    var s_host = State{};
+    var round: u32 = 0;
+    while (round <= DEFAULT_STALE_ROUNDS) : (round += 1) {
+        var input_buf: [32]u8 = undefined;
+        const input = try std.fmt.bufPrint(&input_buf, "{{\"n\":{d}}}", .{round});
+        var content = "unchanged".*;
+        const slot = tool_exec.Slot{
+            .decision = .run,
+            .name = "host_read_never",
+            .id = "id",
+            .input = input,
+            .content = &content,
+        };
+        const tag = s_host.observeSlotsWithDispatcher(&.{slot}, dispatcher);
+        if (round == 0) {
+            try testing.expectEqual(Tag.progress, tag);
+            try testing.expectEqual(@as(?Cause, null), s_host.decide(.{}));
+        } else if (round < DEFAULT_STALE_ROUNDS) {
+            try testing.expectEqual(Tag.stale, tag);
+            try testing.expectEqual(@as(?Cause, null), s_host.decide(.{}));
+        } else {
+            try testing.expectEqual(Tag.stale, tag);
+            try testing.expectEqual(@as(?Cause, .stale), s_host.decide(.{}));
+        }
+    }
 }

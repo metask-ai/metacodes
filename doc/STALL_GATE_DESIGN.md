@@ -53,12 +53,19 @@ Each counted slot yields:
     action itself. The acknowledgement text carries nothing the model did not
     choose, and two different edits can return byte-identical
     acknowledgements, which would wrongly look like a repeat.
-  * A read-only query tool (built-in `.read` tools other than polling/control
-    tools `BashOutput`, `TaskOutput`, and `KillShell`, plus Host tools
-    declared with `.read` category) gets `H('Q' ‖ tool ‖ 0 ‖ input ‖ 0 ‖ normalize(content))`,
+  * A read-only query tool (an explicit built-in allowlist: `Read`, `Glob`,
+    `Grep`, `CodeMap`, `FindSymbol`, `ReadArtifact`, `ListMcpResourcesTool`,
+    `ReadMcpResourceTool`, `CronList`, `WebFetch`, `WebSearch`, `KgRecall`,
+    `KgContext`, `FormalAuditTask`, `TaskGet`, `TaskList`, `ToolSearch`; plus
+    Host tools explicitly declared read-only with `category == .read` and
+    `replay == .read_only`) gets `H('Q' ‖ tool ‖ 0 ‖ input ‖ 0 ‖ normalize(content))`,
     so querying distinct targets that happen to return identical text (such as
     `AVAILABLE` or empty search results) counts as progress while repeating
-    the same query and answer stays stale.
+    the same query and answer stays stale. Non-query built-ins that happen to
+    use `.read` permission routing (such as `ExecuteCode`, `TaskStop`, `Task`,
+    `Agent`, `SendMessage`), polling tools (`BashOutput`, `TaskOutput`,
+    `KillShell`), Host tools without an explicit read-only declaration, and
+    external tools keep result-only observation keying.
   * Any other result gets `H('O' ‖ tool ‖ 0 ‖ normalize(content))`.
     `normalize` drops the digits of numeric fields that are the host's own
     bookkeeping, not facts about the job; the field names stay in the key.
