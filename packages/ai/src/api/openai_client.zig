@@ -4462,7 +4462,7 @@ test "serializeOpenAIRequest and Responses replace over-deep tool_use arguments 
     try std.testing.expect(std.mem.indexOf(u8, chat_body, "\"arguments\":\"{}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, chat_body, "[[[[[") == null);
 
-    const resp_body = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{}, dialect_mod.defaultDialect());
+    const resp_body = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{}, dialect_mod.dialectFor(.openai, "gpt-5"));
     defer a.free(resp_body);
     try std.testing.expect(std.mem.indexOf(u8, resp_body, "\"arguments\":\"{}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp_body, "[[[[[") == null);
