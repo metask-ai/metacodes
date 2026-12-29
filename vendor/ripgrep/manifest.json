@@ -55,7 +55,7 @@
       "format": "pe",
       "key": "windows-x86_64",
       "path": "bin/rg-windows-x86_64.exe",
-      "sha256": "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64",
+      "sha256": "8554b7f3039640077734a3dc2c42bc99b8ef7fd19a5ff2be069ab8efa2bf186b",
       "targets": [
         "x86_64-windows"
       ]
