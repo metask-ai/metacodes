@@ -477,9 +477,10 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     const start_key = routing.StartKey.at(startup_decision);
     var pending_model: ?provider_ids_mod.Slug = null;
     if (config.provider_profile) |profile_name| {
-        const session_model_waits_for_list = config.model_explicit and teammate_key == null and !metask_legacy_requested and
-            start_key == .from_config and startup_facts.metask_session and std.ascii.eqlIgnoreCase(profile_name, "metask");
-        if (session_model_waits_for_list) {
+        const metask_model_waits_for_list = config.model_explicit and teammate_key == null and
+            start_key == .from_config and std.ascii.eqlIgnoreCase(profile_name, "metask") and
+            (startup_facts.metask_session or metask_legacy_requested);
+        if (metask_model_waits_for_list) {
             pending_model = provider_ids_mod.Slug.lit("metask");
             config.resolved_provider_id = try allocator.dupe(u8, "metask");
         } else switch (routing.applyStartRoute(&config, allocator, profile_name, start_key)) {
@@ -766,9 +767,9 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
     if (pending_model) |provider| if (unbound == null and !introspection_only) {
         const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
-        const lists_at_start = !config.model_explicit or config.metask_oauth_selected;
+        const lists_at_start = !config.model_explicit or config.metask_oauth_selected or metask_legacy_explicit;
         if (start_secret != null and lists_at_start) {
-            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit);
+            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, start_secret.?, !config.model_explicit or !config.metask_oauth_selected);
             metask_start_listing = listed.handed;
             if (headless_sign_in_unchosen) chooseListedDefault(&config, allocator, listed);
             switch (listed.handed) {
@@ -1831,7 +1832,7 @@ fn metaskDefaultModel(channels: []const provider_profile.ChannelDescriptor) ?[]c
 const ListedAtStart = struct {
     handed: app_mod.App.MetaskStartListing,
     gateway: []const u8 = "",
-    wires: provider_host.Host.MetaskWires = .messages,
+    wires: provider_host.Host.MetaskWires = .messages_and_chat,
 };
 
 const listing_not_kept = "METACODES_NO_PROBE is set and no copy is kept on this machine";
@@ -1860,7 +1861,7 @@ fn listMetaskAtStart(
         const origin = metask_listing.gatewayOrigin(messages_url) orelse
             return .{ .handed = .{ .failed = "the Metask address is not a Messages endpoint" } };
         const gateway = allocator.dupe(u8, origin) catch return .{ .handed = .{ .failed = "out of memory" } };
-        break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages };
+        break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages_and_chat };
     };
     var why: []const u8 = listing_not_kept;
     if (!honors_no_probe or !platform_paths.envIsPresent("METACODES_NO_PROBE")) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {

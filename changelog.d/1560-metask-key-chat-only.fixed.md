@@ -1,0 +1,1 @@
+- Metask API-key route now ingests gateway `/v1/models` catalogs on both Messages and Chat Completions (`messages_and_chat`), offering chat-only models on `<gateway>/v1/chat/completions` while preferring `/v1/messages` for models served on both wires (#1560).

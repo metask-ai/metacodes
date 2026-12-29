@@ -39036,6 +39036,42 @@ test "L2 models: a cold Metask list with no sign-in in memory is the list kept o
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
 }
 
+test "L2 models #1560: a Metask API-key list offers a chat-only model on /v1/chat/completions and keeps Messages for both-wire models" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassette(&.{COLD_CHAT_ONLY_LISTING}, 0);
+    defer gateway.stop();
+    const messages_url = try gateway.urlOwned(a);
+    const req = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-key-chat-only\",\"base_url\":{f}}}}}", .{std.json.fmt(messages_url, .{})});
+
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), req));
+    const offers = listed.get("offers").?.array.items;
+    var chat_only: usize = 0;
+    var both_messages: usize = 0;
+    var both_chat: usize = 0;
+    for (offers) |item| {
+        const obj = item.object;
+        if (!std.mem.eql(u8, obj.get("provider").?.string, "metask")) continue;
+        const model = obj.get("model").?.string;
+        const protocol = obj.get("protocol").?.string;
+        const endpoint = obj.get("endpoint").?.string;
+        if (std.mem.eql(u8, model, "GLM-5.3-Flash-Nice")) {
+            chat_only += 1;
+            try std.testing.expectEqualStrings("openai_chat", protocol);
+            try std.testing.expect(std.mem.endsWith(u8, endpoint, "/v1/chat/completions"));
+        } else if (std.mem.eql(u8, model, "glm-5")) {
+            if (std.mem.eql(u8, protocol, "anthropic_messages")) both_messages += 1;
+            if (std.mem.eql(u8, protocol, "openai_chat")) both_chat += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), chat_only);
+    try std.testing.expectEqual(@as(usize, 1), both_messages);
+    try std.testing.expectEqual(@as(usize, 1), both_chat);
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}
+
 const SEARCH_ROUTE_KEY = "route-key-1551";
 const SEARCH_BACKEND_KEY = "backend-key-1551";
 const SEARCH_BACKEND_MODEL = "search-model-1551";

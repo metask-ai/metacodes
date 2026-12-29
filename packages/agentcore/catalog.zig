@@ -53,8 +53,7 @@ const ListingRoute = union(enum) {
 
     fn wires(self: ListingRoute) provider_host.Host.MetaskWires {
         return switch (self) {
-            .session => .messages_and_chat,
-            .key => .messages,
+            .session, .key => .messages_and_chat,
         };
     }
 };

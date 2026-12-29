@@ -2235,7 +2235,7 @@ pub const App = struct {
             restoreMetaskOffers(host, previous_profile, previous_selection);
         }
 
-        try host.ingestMetask(attempt.route.gateway_origin, document, .messages);
+        try host.ingestMetask(attempt.route.gateway_origin, document, .messages_and_chat);
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
             if (candidate.provider_id.eqlText("metask") and
                 std.mem.eql(u8, candidate.request_model_id, sign_in.model) and
@@ -3613,7 +3613,7 @@ pub const App = struct {
     fn applyMetaskKeyCatalog(app: *App, host: *provider_host_mod.Host) void {
         const route = app.metask_key_route orelse return;
         const document = route.models_json orelse return;
-        host.ingestMetask(route.gateway_origin, document, .messages) catch |err| {
+        host.ingestMetask(route.gateway_origin, document, .messages_and_chat) catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "Metask gateway models not offered ({s}); the picker keeps the previous list", .{@errorName(err)});
         };
     }
@@ -4056,6 +4056,9 @@ pub const App = struct {
         var routes = try app.liveModelRoutes(selector);
         var best: ?LiveRoutes.Route = null;
         var tied = false;
+        var tied_metask_messages: ?LiveRoutes.Route = null;
+        var tied_metask_same_channel = true;
+        var tied_metask_messages_count: usize = 0;
         var total: usize = 0;
         while (routes.next()) |route| {
             if (total < candidates.len) candidates[total] = route.offer_id.render();
@@ -4063,15 +4066,36 @@ pub const App = struct {
             if (best) |previous| {
                 if (route.affinity == previous.affinity) {
                     tied = true;
+                    const same_metask_channel = std.mem.eql(u8, previous.provider, "metask") and
+                        std.mem.eql(u8, route.provider, "metask") and
+                        std.mem.eql(u8, previous.channel, route.channel);
+                    if (!same_metask_channel) {
+                        tied_metask_same_channel = false;
+                    } else if (std.mem.eql(u8, route.protocol, "anthropic_messages")) {
+                        tied_metask_messages = route;
+                        tied_metask_messages_count += 1;
+                    }
                     continue;
                 }
                 if (previous.affinity == .channel or route.affinity == .other) continue;
             }
             best = route;
             tied = false;
+            tied_metask_same_channel = std.mem.eql(u8, route.provider, "metask");
+            if (tied_metask_same_channel and std.mem.eql(u8, route.protocol, "anthropic_messages")) {
+                tied_metask_messages = route;
+                tied_metask_messages_count = 1;
+            } else {
+                tied_metask_messages = null;
+                tied_metask_messages_count = 0;
+            }
         }
-        const chosen = best orelse return .not_in_catalog;
-        if (tied) return .{ .ambiguous = total };
+        const chosen = if (tied and tied_metask_same_channel and tied_metask_messages_count == 1)
+            tied_metask_messages.?
+        else if (tied)
+            return .{ .ambiguous = total }
+        else
+            best orelse return .not_in_catalog;
         return .{ .result = try app.commitModelSelection(.{
             .offer_id = chosen.offer_id,
             .offer_revision = chosen.offer_revision,

@@ -358,14 +358,8 @@ pub const Host = struct {
         return entries.len;
     }
 
-    /// Which wire protocols an ingested Metask inventory offers.
     pub const MetaskWires = enum {
-        /// The historical Messages route only: the API-key path, whose
-        /// session transport is Messages and whose key was never shown to
-        /// serve Chat Completions. One route per model also keeps
-        /// `/model use <id>` unambiguous there.
         messages,
-        /// Messages and Chat Completions: the authenticated session gateway.
         messages_and_chat,
     };
 
@@ -482,9 +476,6 @@ pub const Host = struct {
         const channel = try scratch.create(profile_mod.ChannelDescriptor);
         channel.* = metask_profile.PROFILE.channels[0];
         channel.base_url = try scratch.dupe(u8, std.mem.trimEnd(u8, gateway_origin, "/"));
-        // The compiled profile intentionally retains only the historical
-        // Messages route so model-only legacy selections stay unambiguous.
-        // An authenticated session gateway opts into both wire protocols.
         const routes = try scratch.alloc(profile_mod.ProtocolRoute, switch (wires) {
             .messages => 1,
             .messages_and_chat => 2,
@@ -1003,7 +994,7 @@ test "the www gateway's catalog leaves out a model it serves on neither route, a
     try std.testing.expectEqual(@as(usize, 2), seen);
 }
 
-test "the www gateway offers a model it serves only on Chat Completions on the Chat route alone; the API-key route leaves it out" {
+test "the www gateway offers a model it serves only on Chat Completions on the Chat route alone; .messages leaves it out" {
     const a = std.testing.allocator;
     const document =
         \\{"object":"list","data":[
