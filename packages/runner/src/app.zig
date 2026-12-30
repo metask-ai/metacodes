@@ -3242,7 +3242,8 @@ pub const App = struct {
                 };
                 return;
             },
-            .not_needed, .failed => {},
+            .failed => return,
+            .not_needed => {},
         }
         if (!use_cache) return app.probeModelCatalog();
         const auth = app.routeAuthHeader() orelse return app.probeModelCatalog();
@@ -3307,7 +3308,8 @@ pub const App = struct {
         const handed: ?[]const u8 = switch (start_listing) {
             .live => |live| live.body,
             .kept => |body| body,
-            .not_needed, .failed => null,
+            .failed => return,
+            .not_needed => null,
         };
         if (handed) |body| {
             app.adoptStartModels(body);

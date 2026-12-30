@@ -1034,12 +1034,12 @@ test "L2 startup: explicit Metask API-key hanging /v1/models falls back within t
     defer a.free(result.stdout);
     defer a.free(result.stderr);
 
-    try std.testing.expect(hs.models_accepted.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(u32, 1), hs.models_accepted.load(.acquire));
     try std.testing.expect(hs.messages_accepted.load(.acquire) >= 1);
     const models_at = hs.models_accepted_ms.load(.acquire);
     const messages_at = hs.messages_accepted_ms.load(.acquire);
     try std.testing.expect(models_at > 0 and messages_at >= models_at);
-    try std.testing.expect(messages_at - models_at < 4_200);
+    try std.testing.expect(messages_at - models_at < 3_500);
     try std.testing.expect(elapsed_ms < 8_000);
     try std.testing.expect(result.term == .exited and result.term.exited == 0);
 }
