@@ -394,6 +394,7 @@ typedef struct {
     cond_t cond;
     int done;
     uint32_t status;
+    uint32_t media;
     owned_t result;
 } pending_t;
 
@@ -402,14 +403,16 @@ static void pending_init(pending_t *pending) {
     cond_init(&pending->cond);
     pending->done = 0;
     pending->status = 0;
+    pending->media = 0;
     pending->result.ptr = NULL;
     pending->result.len = 0;
 }
 
-static void pending_finish(pending_t *pending, uint32_t status, owned_t result) {
+static void pending_finish_media(pending_t *pending, uint32_t status, owned_t result, uint32_t media) {
     mutex_lock(&pending->mutex);
     if (!pending->done) {
         pending->status = status;
+        pending->media = media;
         pending->result = result;
         pending->done = 1;
         result.ptr = NULL;
@@ -417,6 +420,10 @@ static void pending_finish(pending_t *pending, uint32_t status, owned_t result) 
     cond_signal(&pending->cond);
     mutex_unlock(&pending->mutex);
     free(result.ptr);
+}
+
+static void pending_finish(pending_t *pending, uint32_t status, owned_t result) {
+    pending_finish_media(pending, status, result, 0);
 }
 
 static int pending_finished(pending_t *pending) {
@@ -434,14 +441,11 @@ static void pending_wait(pending_t *pending) {
     cond_destroy(&pending->cond);
 }
 
-static void pending_await(pending_t *pending) {
-    mutex_lock(&pending->mutex);
-    while (!pending->done) cond_wait(&pending->cond, &pending->mutex);
-    mutex_unlock(&pending->mutex);
-}
-
 typedef struct host_call_s {
     pending_t pending;
+    uint64_t max_bytes;
+    const metask_agentcore_bytes_view_v1 *chunk;
+    uint32_t write_status;
     metask_agentcore_session *session;
     owned_t session_id;
     uint64_t run_id;
@@ -502,6 +506,10 @@ static host_call_t *host_call_create(const metask_agentcore_run_context_v1 *run)
     call->session_id = copy_bytes(run->session_id.ptr, (size_t)run->session_id.len);
     call->job_id = copy_bytes(run->job_id.ptr, (size_t)run->job_id.len);
     atomic_init(&call->refs, 1);
+    if (call->session_id.len != run->session_id.len || call->job_id.len != run->job_id.len) {
+        host_call_release(call);
+        return NULL;
+    }
     return call;
 }
 
@@ -703,7 +711,7 @@ static void mcp_release(void *ctx) {
     napi_release_threadsafe_function(ctx, napi_tsfn_release);
 }
 
-static bool mcp_bytes(napi_env env, napi_value value, metask_agentcore_bytes_view_v1 *view) {
+static bool get_byte_view(napi_env env, napi_value value, metask_agentcore_bytes_view_v1 *view) {
     napi_typedarray_type type;
     size_t len;
     void *data;
@@ -727,7 +735,7 @@ static napi_value complete_mcp(napi_env env, napi_callback_info info) {
     if (call->message.kind == MCP_REQUEST && status == METASK_AGENTCORE_MCP_EXCHANGE_RESPONSE) {
         metask_agentcore_bytes_view_v1 bytes;
         if (argc != 4 || napi_get_value_uint32(env, argv[2], &http_status) != napi_ok ||
-            !mcp_bytes(env, argv[3], &bytes) || bytes.len > METASK_AGENTCORE_MAX_MCP_FRAME_BYTES_V1 ||
+            !get_byte_view(env, argv[3], &bytes) || bytes.len > METASK_AGENTCORE_MAX_MCP_FRAME_BYTES_V1 ||
             (body = copy_bytes(bytes.ptr, bytes.len)).len != bytes.len)
             status = METASK_AGENTCORE_MCP_EXCHANGE_FATAL;
     }
@@ -753,7 +761,7 @@ static napi_value write_mcp(napi_env env, napi_callback_info info) {
     metask_agentcore_bytes_view_v1 chunk;
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     if (argc != 2 || napi_get_value_external(env, argv[0], &data) != napi_ok ||
-        !mcp_bytes(env, argv[1], &chunk)) return NULL;
+        !get_byte_view(env, argv[1], &chunk)) return NULL;
     mcp_call_t *call = data;
     uint32_t status = METASK_AGENTCORE_HOST_SINK_CLOSED;
     mutex_lock(&call->pending.mutex);
@@ -768,7 +776,7 @@ static bool mcp_identity(napi_env env, napi_value object, const char *name, uint
     napi_value value;
     metask_agentcore_bytes_view_v1 bytes;
     if (napi_get_named_property(env, object, name, &value) != napi_ok) return false;
-    if (!mcp_bytes(env, value, &bytes) || bytes.len != 32) {
+    if (!get_byte_view(env, value, &bytes) || bytes.len != 32) {
         char message[96];
         snprintf(message, sizeof(message), "%s must be a 32-byte Uint8Array", name);
         napi_throw_type_error(env, NULL, message);
@@ -925,8 +933,6 @@ typedef struct runtime_s {
     metask_agentcore_runtime *handle;
     napi_threadsafe_function tsfn;
     tool_ctx_t *tool_contexts;
-    owned_t *tool_strings; /* 3 per tool: name, description, schema */
-    uint32_t tool_count;
     size_t transfers;
     struct catalog_s *catalogs;
     int destroyed;
@@ -959,15 +965,59 @@ static int refuse_inside_handler(napi_env env, metask_agentcore_session *session
     return 1;
 }
 
-static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
-                             metask_agentcore_bytes_view_v1 arguments,
-                             metask_agentcore_owned_bytes_v1 *out) {
+static napi_value write_host(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2], result;
+    void *data;
+    metask_agentcore_bytes_view_v1 chunk;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2 || napi_get_value_external(env, argv[0], &data) != napi_ok ||
+        !get_byte_view(env, argv[1], &chunk)) {
+        napi_throw_type_error(env, NULL, "expected a stream handle and Uint8Array");
+        return NULL;
+    }
+    host_call_t *call = data;
+    pending_t *pending = &call->pending;
+    uint32_t status = METASK_AGENTCORE_HOST_SINK_CLOSED;
+    mutex_lock(&pending->mutex);
+    if (!pending->done) {
+        call->chunk = &chunk;
+        cond_signal(&pending->cond);
+        while (call->chunk) cond_wait(&pending->cond, &pending->mutex);
+        status = call->write_status;
+    }
+    mutex_unlock(&pending->mutex);
+    napi_create_uint32(env, status, &result);
+    return result;
+}
+
+static void host_await(host_call_t *call, const metask_agentcore_host_result_sink_v1 *sink) {
+    pending_t *pending = &call->pending;
+    mutex_lock(&pending->mutex);
+    while (!pending->done || call->chunk) {
+        if (call->chunk) {
+            call->write_status = pending->done || !sink ? METASK_AGENTCORE_HOST_SINK_CLOSED :
+                                 sink->write(sink->ctx, *call->chunk);
+            call->chunk = NULL;
+            cond_signal(&pending->cond);
+        } else {
+            cond_wait(&pending->cond, &pending->mutex);
+        }
+    }
+    mutex_unlock(&pending->mutex);
+}
+
+static uint32_t host_invoke(void *ctx, const metask_agentcore_run_context_v1 *run,
+                            metask_agentcore_bytes_view_v1 arguments,
+                            const metask_agentcore_host_result_sink_v1 *sink, uint32_t *media,
+                            metask_agentcore_owned_bytes_v1 *out) {
     tool_ctx_t *tool = (tool_ctx_t *)ctx;
     runtime_t *runtime = tool->runtime;
     out->ptr = NULL;
     out->len = 0;
     host_call_t *call = host_call_create(run);
     if (call == NULL) return METASK_AGENTCORE_HOST_FAILED;
+    if (sink) call->max_bytes = sink->max_bytes;
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) {
         host_call_release(call);
@@ -975,36 +1025,36 @@ static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *r
     }
     message->kind = MSG_TOOL;
     message->data = copy_bytes(arguments.ptr, (size_t)arguments.len);
+    if (message->data.len != arguments.len) {
+        free(message);
+        host_call_release(call);
+        return METASK_AGENTCORE_HOST_FAILED;
+    }
     message->pending = &call->pending;
     message->host_call = call;
     host_call_retain(call);
     message->tool_index = tool->index;
+    napi_status sent = napi_closing;
     mutex_lock(&runtime->host_mutex);
     const char *closing = host_session_closing_locked(runtime, run->session);
-    if (closing == NULL) {
+    if (!closing && runtime->tsfn) {
         call->next = runtime->host_calls;
         runtime->host_calls = call;
         call->linked = 1;
+        sent = napi_call_threadsafe_function(runtime->tsfn, message, napi_tsfn_nonblocking);
+        if (sent == napi_closing) runtime->tsfn = NULL;
     }
     mutex_unlock(&runtime->host_mutex);
-    if (closing != NULL) {
-        free(message->data.ptr);
-        free(message);
-        host_call_release(call);
-        host_call_release(call);
-        owned_t answer = copy_bytes(closing, strlen(closing));
-        out->ptr = answer.ptr;
-        out->len = answer.len;
-        return METASK_AGENTCORE_HOST_FAILED;
-    }
-    if (napi_call_threadsafe_function(runtime->tsfn, message, napi_tsfn_blocking) != napi_ok) {
+    if (sent != napi_ok) {
         free(message->data.ptr);
         host_call_release(call);
         free(message);
-        pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes("runtime is closing", 18));
+        const char *reason = closing ? closing : "runtime is closing";
+        pending_finish(&call->pending, METASK_AGENTCORE_HOST_FAILED, copy_bytes(reason, strlen(reason)));
     }
-    pending_await(&call->pending);
+    host_await(call, sink);
     host_calls_unlink(runtime, call);
+    if (media) *media = call->pending.media;
     out->ptr = call->pending.result.ptr;
     out->len = call->pending.result.len;
     call->pending.result.ptr = NULL;
@@ -1012,6 +1062,19 @@ static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *r
     uint32_t status = call->pending.status;
     host_call_release(call);
     return status;
+}
+
+static uint32_t host_execute(void *ctx, const metask_agentcore_run_context_v1 *run,
+                             metask_agentcore_bytes_view_v1 arguments,
+                             metask_agentcore_owned_bytes_v1 *out) {
+    return host_invoke(ctx, run, arguments, NULL, NULL, out);
+}
+
+static uint32_t host_execute_stream(void *ctx, const metask_agentcore_run_context_v1 *run,
+                                    metask_agentcore_bytes_view_v1 arguments,
+                                    const metask_agentcore_host_result_sink_v1 *sink, uint32_t *media,
+                                    metask_agentcore_owned_bytes_v1 *detail) {
+    return host_invoke(ctx, run, arguments, sink, media, detail);
 }
 
 static void host_release(void *ctx, metask_agentcore_owned_bytes_v1 *owned) {
@@ -1038,10 +1101,10 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
         free(message);
         return;
     }
-    napi_value argv[7];
+    napi_value argv[8];
     napi_value undefined;
     napi_get_undefined(env, &undefined);
-    napi_create_string_utf8(env, "tool", NAPI_AUTO_LENGTH, &argv[0]);
+    napi_create_string_utf8(env, call->max_bytes ? "stream" : "tool", NAPI_AUTO_LENGTH, &argv[0]);
     host_call_retain(call);
     if (napi_create_external(env, message->pending, host_call_finalize, call, &argv[1]) != napi_ok) {
         host_call_release(call);
@@ -1056,9 +1119,10 @@ static void runtime_call_js(napi_env env, napi_value callback, void *context, vo
     argv[4] = make_string(env, &call->session_id);
     napi_create_bigint_uint64(env, call->run_id, &argv[5]);
     argv[6] = make_string(env, &call->job_id);
+    napi_create_bigint_uint64(env, call->max_bytes, &argv[7]);
     metask_agentcore_session *outer = handler_session;
     handler_session = call->session;
-    napi_status called = napi_call_function(env, undefined, callback, 7, argv, NULL);
+    napi_status called = napi_call_function(env, undefined, callback, 8, argv, NULL);
     handler_session = outer;
     if (called != napi_ok) {
         /* The JS wrapper never throws synchronously; if it does, fail the call. */
@@ -1157,6 +1221,94 @@ static bool get_runtime_settings(napi_env env, napi_value object, metask_agentco
            get_owned_view(env, object, "writerProduct", &out->writer_product);
 }
 
+typedef struct {
+    metask_agentcore_runtime_plugin_config_v1 plugins;
+    metask_agentcore_host_tool_v1 *host_tools;
+    owned_t *strings;
+    size_t count;
+} runtime_tools_t;
+
+static void free_runtime_tools(runtime_tools_t *tools) {
+    for (uint64_t i = 0; i < tools->plugins.process_plugin_count; i++)
+        free((void *)tools->plugins.process_plugins[i].root.ptr);
+    free((void *)tools->plugins.process_plugins);
+    free((void *)tools->plugins.host_stream_tools);
+    free(tools->host_tools);
+    for (size_t i = 0; i < tools->count * 3; i++) free(tools->strings[i].ptr);
+    free(tools->strings);
+}
+
+static bool get_process_plugins(napi_env env, napi_value config, metask_agentcore_runtime_plugin_config_v1 *plugins) {
+    napi_value array;
+    uint32_t count;
+    if (napi_get_named_property(env, config, "processPlugins", &array) != napi_ok ||
+        napi_get_array_length(env, array, &count) != napi_ok) return false;
+    if (!count) return true;
+    metask_agentcore_process_plugin_source_v1 *sources = calloc(count, sizeof(*sources));
+    if (!sources) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    plugins->process_plugins = sources;
+    plugins->process_plugin_count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_value spec;
+        sources[i].struct_size = sizeof(*sources);
+        if (napi_get_element(env, array, i, &spec) != napi_ok ||
+            !get_property_u32(env, spec, "layerCode", &sources[i].layer_code) ||
+            !get_owned_view(env, spec, "root", &sources[i].root)) return false;
+    }
+    return true;
+}
+
+static bool get_host_tools(napi_env env, napi_value hosts, napi_value streams, runtime_t *runtime,
+                           runtime_tools_t *tools, metask_agentcore_runtime_config_v1 *config) {
+    uint32_t host_count, stream_count = 0;
+    if (napi_get_array_length(env, hosts, &host_count) != napi_ok ||
+        (streams && napi_get_array_length(env, streams, &stream_count) != napi_ok)) return false;
+    size_t count = (size_t)host_count + stream_count;
+    if (!count) return true;
+    runtime->tool_contexts = calloc(count, sizeof(tool_ctx_t));
+    tools->strings = calloc(count * 3, sizeof(owned_t));
+    if (host_count) tools->host_tools = calloc(host_count, sizeof(*tools->host_tools));
+    metask_agentcore_host_stream_tool_v1 *stream_tools = stream_count ? calloc(stream_count, sizeof(*stream_tools)) : NULL;
+    tools->plugins.host_stream_tools = stream_tools;
+    if (!runtime->tool_contexts || !tools->strings || (host_count && !tools->host_tools) || (stream_count && !stream_tools)) {
+        napi_throw_error(env, NULL, "out of memory");
+        return false;
+    }
+    tools->count = count;
+    config->host_tools = tools->host_tools;
+    config->host_tool_count = host_count;
+    tools->plugins.host_stream_tool_count = stream_count;
+    for (size_t i = 0; i < count; i++) {
+        bool stream = i >= host_count;
+        uint32_t index = (uint32_t)(stream ? i - host_count : i);
+        napi_value spec;
+        owned_t *strings = &tools->strings[i * 3];
+        if (napi_get_element(env, stream ? streams : hosts, index, &spec) != napi_ok ||
+            !get_property_string(env, spec, "name", &strings[0]) ||
+            !get_property_string(env, spec, "description", &strings[1]) ||
+            !get_property_string(env, spec, "schema", &strings[2])) return false;
+        tool_ctx_t *ctx = &runtime->tool_contexts[i];
+        *ctx = (tool_ctx_t){ .runtime = runtime, .index = index };
+        if (stream) {
+            stream_tools[index] = (metask_agentcore_host_stream_tool_v1){
+                .struct_size = sizeof(*stream_tools), .ctx = ctx, .name = view_of(&strings[0]),
+                .description = view_of(&strings[1]), .input_schema_json = view_of(&strings[2]),
+                .execute_stream = host_execute_stream, .release_detail = host_release,
+            };
+        } else {
+            tools->host_tools[index] = (metask_agentcore_host_tool_v1){
+                .struct_size = sizeof(*tools->host_tools), .ctx = ctx, .name = view_of(&strings[0]),
+                .description = view_of(&strings[1]), .input_schema_json = view_of(&strings[2]),
+                .execute = host_execute, .release_result = host_release,
+            };
+        }
+    }
+    return true;
+}
+
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
     size_t argc = 6;
     napi_value argv[6];
@@ -1189,10 +1341,10 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         return NULL;
     }
 
-    uint32_t host_count = 0;
-    napi_get_array_length(env, argv[1], &host_count);
     runtime_t *runtime = (runtime_t *)calloc(1, sizeof(runtime_t));
-    metask_agentcore_host_tool_v1 *host_tools = NULL;
+    runtime_tools_t tools = {0};
+    metask_agentcore_runtime_config_v1 config = {0};
+    napi_value streams = NULL, external = NULL;
     metask_agentcore_mcp_configuration_v1 mcp = {0};
     metask_agentcore_mcp_catalog_limits_v1 limits = {0};
     if (runtime != NULL) mutex_init(&runtime->host_mutex);
@@ -1202,86 +1354,54 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
     }
-    metask_agentcore_runtime_config_v1 config = {0};
     if (argc >= 6 && (!mcp_catalog_limits(env, argv[5], &limits) || !get_mcp_servers(env, argv[5], &mcp) ||
                       !get_required_u64(env, argv[5], "enableTeams", &config.enable_teams) ||
-                      !get_required_u64(env, argv[5], "progressUpdates", &config.progress_updates))) goto fail;
-    if (host_count > 0) {
-        runtime->tool_contexts = (tool_ctx_t *)calloc(host_count, sizeof(tool_ctx_t));
-        runtime->tool_strings = (owned_t *)calloc((size_t)host_count * 3, sizeof(owned_t));
-        host_tools = (metask_agentcore_host_tool_v1 *)calloc(host_count, sizeof(metask_agentcore_host_tool_v1));
-        if (runtime->tool_contexts == NULL || runtime->tool_strings == NULL || host_tools == NULL) {
-            napi_throw_error(env, NULL, "out of memory");
-            goto fail;
-        }
-    }
-    for (uint32_t i = 0; i < host_count; i++) {
-        napi_value spec;
-        napi_get_element(env, argv[1], i, &spec);
-        if (!get_property_string(env, spec, "name", &runtime->tool_strings[i * 3]) ||
-            !get_property_string(env, spec, "description", &runtime->tool_strings[i * 3 + 1]) ||
-            !get_property_string(env, spec, "schema", &runtime->tool_strings[i * 3 + 2]))
-            goto fail;
-        runtime->tool_count = i + 1;
-        runtime->tool_contexts[i].runtime = runtime;
-        runtime->tool_contexts[i].index = i;
-        host_tools[i].struct_size = (uint32_t)sizeof(host_tools[i]);
-        host_tools[i].ctx = &runtime->tool_contexts[i];
-        host_tools[i].name = view_of(&runtime->tool_strings[i * 3]);
-        host_tools[i].description = view_of(&runtime->tool_strings[i * 3 + 1]);
-        host_tools[i].input_schema_json = view_of(&runtime->tool_strings[i * 3 + 2]);
-        host_tools[i].execute = host_execute;
-        host_tools[i].release_result = host_release;
-    }
+                      !get_required_u64(env, argv[5], "progressUpdates", &config.progress_updates) ||
+                      !get_process_plugins(env, argv[5], &tools.plugins) ||
+                      napi_get_named_property(env, argv[5], "hostStreamTools", &streams) != napi_ok)) goto done;
+    if (!get_host_tools(env, argv[1], streams, runtime, &tools, &config)) goto done;
 
     napi_value resource_name;
     napi_create_string_utf8(env, "metacodes.runtime", NAPI_AUTO_LENGTH, &resource_name);
     if (napi_create_threadsafe_function(env, argv[2], NULL, resource_name, 0, 1, NULL, NULL,
                                         runtime, runtime_call_js, &runtime->tsfn) != napi_ok) {
         napi_throw_error(env, NULL, "cannot create the tool dispatcher");
-        goto fail;
+        goto done;
     }
     napi_unref_threadsafe_function(env, runtime->tsfn);
 
     config.struct_size = (uint32_t)sizeof(config);
     config.builtin_tools = builtin.views;
     config.builtin_tool_count = builtin.count;
-    config.host_tools = host_tools;
-    config.host_tool_count = host_count;
     config.mcp_servers = mcp.servers;
     config.mcp_server_count = mcp.server_count;
     if (limits.struct_size) config.mcp_catalog_limits = &limits;
     config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
     if (settings.struct_size) config.settings = &settings;
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
-    uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
-    free_mcp_servers(&mcp);
-    free_runtime_settings(&settings);
-    free_list(&builtin);
-    free(host_tools);
-    host_tools = NULL;
+    tools.plugins.struct_size = sizeof(tools.plugins);
+    bool has_plugins = tools.plugins.process_plugin_count || tools.plugins.host_stream_tool_count;
+    uint32_t status = g_api->runtime->create(&config, has_plugins ? &tools.plugins : NULL, &runtime->handle, &diagnostic);
     if (status != METASK_AGENTCORE_STATUS_OK) {
         napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_abort);
         runtime->tsfn = NULL;
         throw_status(env, "runtime.create", status, &diagnostic);
-        goto fail_after_list;
+        goto done;
     }
     g_api->buffer_release(&diagnostic);
-    napi_value external;
     napi_create_external(env, runtime, runtime_finalize, NULL, &external);
-    return external;
 
-fail:
+done:
+    free_runtime_tools(&tools);
     free_mcp_servers(&mcp);
     free_runtime_settings(&settings);
     free_list(&builtin);
-fail_after_list:
-    free(host_tools);
-    for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
-    free(runtime->tool_strings);
-    free(runtime->tool_contexts);
-    free(runtime);
-    return NULL;
+    if (!runtime->handle) {
+        free(runtime->tool_contexts);
+        mutex_destroy(&runtime->host_mutex);
+        free(runtime);
+    }
+    return external;
 }
 
 static void attach_refusal(napi_env env, const metask_agentcore_owned_bytes_v1 *refusal) {
@@ -1513,11 +1633,8 @@ static napi_value runtime_destroy(napi_env env, napi_callback_info info) {
     g_api->buffer_release(&diagnostic);
     runtime->destroyed = 1;
     runtime->handle = NULL;
-    napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_release);
-    for (uint32_t i = 0; i < runtime->tool_count * 3; i++) free(runtime->tool_strings[i].ptr);
-    free(runtime->tool_strings);
+    if (runtime->tsfn) napi_release_threadsafe_function(runtime->tsfn, napi_tsfn_release);
     free(runtime->tool_contexts);
-    runtime->tool_strings = NULL;
     runtime->tool_contexts = NULL;
     return NULL;
 }
@@ -3665,20 +3782,20 @@ static napi_value session_lifecycle_async(napi_env env, napi_callback_info info)
     return promise;
 }
 
-/* completeCall(pendingExternal, status, text?) answers a tool call or UI request. */
 static napi_value complete_call(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
+    size_t argc = 4;
+    napi_value argv[4];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     void *data = NULL;
-    uint32_t status = 0;
+    uint32_t status = 0, media = 0;
     owned_t text;
-    if (napi_get_value_external(env, argv[0], &data) != napi_ok || data == NULL ||
+    if (argc < 3 || napi_get_value_external(env, argv[0], &data) != napi_ok || data == NULL ||
+        (argc == 4 && napi_get_value_uint32(env, argv[3], &media) != napi_ok) ||
         napi_get_value_uint32(env, argv[1], &status) != napi_ok || !get_string(env, argv[2], &text)) {
         napi_throw_type_error(env, NULL, "invalid completion");
         return NULL;
     }
-    pending_finish((pending_t *)data, status, text);
+    pending_finish_media((pending_t *)data, status, text, media);
     return NULL;
 }
 
@@ -3787,6 +3904,7 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionUpdateMcpSelection", session_update_mcp_selection);
     EXPORT("completeMcp", complete_mcp);
     EXPORT("writeMcp", write_mcp);
+    EXPORT("writeHost", write_host);
     EXPORT("runtimeTranscriptListSessions", runtime_transcript_list_sessions);
     EXPORT("runtimeTranscriptReadMessages", runtime_transcript_read_messages);
     EXPORT("runtimeTranscriptImportSession", runtime_transcript_import_session);

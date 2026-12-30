@@ -69,6 +69,28 @@ export interface Tool<Args = Record<string, unknown>> {
   handler: (args: Args, context: ToolCallContext) => unknown | Promise<unknown>;
 }
 
+export interface HostResultSink {
+  readonly maxBytes: bigint;
+  write(chunk: Uint8Array): 'ok' | 'aborted' | 'too_large' | 'failed' | 'closed';
+}
+
+export type HostStreamResult =
+  | { status: 'ok'; media: 'text_utf8' | 'json' | 'binary'; detail?: never }
+  | { status: 'failed' | 'rejected'; detail?: string; media?: never }
+  | { status: 'fatal'; detail?: never; media?: never };
+
+export interface HostStreamTool<Args = Record<string, unknown>> {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  handler: (args: Args, context: ToolCallContext & { sink: HostResultSink }) => HostStreamResult | Promise<HostStreamResult>;
+}
+
+export interface ProcessPluginSource {
+  layer: 'builtin' | 'personal' | 'project' | 'session' | 'managed';
+  root: string;
+}
+
 export function tool<Args = Record<string, unknown>>(spec: {
   name: string;
   description?: string;
@@ -336,10 +358,7 @@ export interface McpRequest<C> {
   timeoutMs: number;
   signal: AbortSignal;
 }
-export interface McpResultSink {
-  readonly maxBytes: bigint;
-  write(chunk: Uint8Array): 'ok' | 'aborted' | 'too_large' | 'failed' | 'closed';
-}
+export interface McpResultSink extends HostResultSink {}
 type McpCallback<T> = T | Promise<T>;
 export interface McpConnector<C = unknown> {
   open(options: {
@@ -671,6 +690,8 @@ export class Runtime {
   constructor(options?: {
     tools?: string[];
     hostTools?: Tool<any>[];
+    hostStreamTools?: readonly HostStreamTool<any>[];
+    processPlugins?: readonly ProcessPluginSource[];
     enableTeams?: bigint;
     progressUpdates?: bigint;
     library?: string;
@@ -682,6 +703,7 @@ export class Runtime {
   });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
+  readonly hostStreamTools: readonly HostStreamTool<any>[];
   session(model: string, options?: SessionOptions): Session;
   restoreSession(options: RestoreOptions): Session;
   resolveWorkspaceSkillCatalog(query: SkillCatalogQuery): Promise<{ catalog: SkillCatalog; descriptor: SkillCatalogDescriptor }>;
