@@ -26,6 +26,7 @@ const json_depth = @import("metacodes-base").util.json_depth;
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const ppaths = @import("platform").paths;
+const platform_process = @import("platform").process;
 const msg_mod = @import("metacodes-kernel").message;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const types = @import("metacodes-ai").types;
@@ -53,6 +54,11 @@ pub const StateRoot = @import("metacodes-base").util.state_root.StateRoot;
 pub const FORMAT_VERSION: u32 = 1;
 pub const DEFAULT_WRITER_PRODUCT: []const u8 = "metacodes";
 pub const KERNEL_VERSION: []const u8 = version.semver;
+pub const FOLDER_META_NAME: []const u8 = "folder.json";
+pub const FOLDER_META_SCHEMA: []const u8 = "metacodes.project_folder.v1";
+pub const MAX_FOLDER_META_BYTES: usize = 16 * 1024;
+
+var folder_meta_tmp_seq: std.atomic.Value(u64) = .init(0);
 
 pub const FormatInfo = struct {
     format_version: u32 = FORMAT_VERSION,
@@ -333,6 +339,163 @@ pub fn sessionDir(
     return sessionDirForHash(allocator, state_root, cwd_hash[0..], sid);
 }
 
+pub fn isWindowsStylePath(path: []const u8) bool {
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and (path[2] == '\\' or path[2] == '/')) return true;
+    if (path.len >= 2 and path[0] == '\\' and path[1] == '\\') return true;
+    return false;
+}
+
+fn isAbsoluteFolderPath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    return path[0] == '/' or isWindowsStylePath(path);
+}
+
+pub fn verifyFolderPathMatchesHash(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    dir_hash: []const u8,
+) error{OutOfMemory}!bool {
+    if (path.len == 0 or path.len >= std.fs.max_path_bytes) return false;
+    if (dir_hash.len != 16) return false;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
+    if (!isAbsoluteFolderPath(path)) return false;
+    const windows_style = @import("builtin").os.tag == .windows or isWindowsStylePath(path);
+    const hashes = try sessionCwdHashesForStyle(allocator, path, null, windows_style);
+    if (std.mem.eql(u8, &hashes.canonical, dir_hash)) return true;
+    for (hashes.legacySlice()) |legacy| {
+        if (std.mem.eql(u8, &legacy, dir_hash)) return true;
+    }
+    return false;
+}
+
+pub fn readVerifiedFolderPath(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    dir_hash: []const u8,
+) error{OutOfMemory}!?[]u8 {
+    if (dir_hash.len != 16) return null;
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const file_z = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ project_dir, FOLDER_META_NAME }) catch return null;
+    const st = pfs.statNoFollow(file_z.ptr) catch return null;
+    if (st.kind != .regular or st.size == 0 or st.size > MAX_FOLDER_META_BYTES) return null;
+
+    const fd = pfs.openReadSharedNoFollow(file_z.ptr);
+    if (fd < 0) return null;
+    defer _ = pfs.close(fd);
+
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, &chunk);
+        if (n < 0) return null;
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (raw.items.len + count > MAX_FOLDER_META_BYTES) return null;
+        try raw.appendSlice(allocator, chunk[0..count]);
+    }
+    if (!std.unicode.utf8ValidateSlice(raw.items)) return null;
+
+    var parsed = json_depth.parseFromSlice(std.json.Value, allocator, raw.items, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    const schema_val = obj.get("schema_version") orelse return null;
+    if (schema_val != .string or !std.mem.eql(u8, schema_val.string, FOLDER_META_SCHEMA)) return null;
+    const path_val = obj.get("path") orelse return null;
+    if (path_val != .string) return null;
+    if (!try verifyFolderPathMatchesHash(allocator, path_val.string, dir_hash)) return null;
+    return try allocator.dupe(u8, path_val.string);
+}
+
+fn canonicalFolderPathForRecord(allocator: std.mem.Allocator, raw_cwd: []const u8) error{OutOfMemory}!?[]u8 {
+    if (canonicalSessionCwd(allocator, raw_cwd)) |canon| {
+        return canon;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => {},
+    }
+    const windows_style = @import("builtin").os.tag == .windows or isWindowsStylePath(raw_cwd);
+    if (!isAbsoluteFolderPath(raw_cwd)) return null;
+    if (normalizeCanonicalSessionCwd(allocator, raw_cwd, windows_style)) |norm| {
+        return norm;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCwd => return null,
+    }
+}
+
+fn writeFolderRecordAtomic(
+    allocator: std.mem.Allocator,
+    project_dir: []const u8,
+    dir_hash: []const u8,
+    canonical_path: []const u8,
+) void {
+    if (dir_hash.len != 16) return;
+    if (!(verifyFolderPathMatchesHash(allocator, canonical_path, dir_hash) catch return)) return;
+
+    var dir_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const dir_z = std.fmt.bufPrintZ(&dir_buf, "{s}", .{project_dir}) catch return;
+    const dir_st = pfs.statNoFollow(dir_z.ptr) catch return;
+    if (dir_st.kind != .directory) return;
+
+    if (readVerifiedFolderPath(allocator, project_dir, dir_hash) catch return) |existing| {
+        allocator.free(existing);
+        return;
+    }
+
+    const encoded = std.json.Stringify.valueAlloc(allocator, .{
+        .schema_version = FOLDER_META_SCHEMA,
+        .path = canonical_path,
+    }, .{}) catch return;
+    defer allocator.free(encoded);
+
+    const payload = std.fmt.allocPrint(allocator, "{s}\n", .{encoded}) catch return;
+    defer allocator.free(payload);
+
+    const seq = folder_meta_tmp_seq.fetchAdd(1, .monotonic);
+    var tmp_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const tmp_z = std.fmt.bufPrintZ(&tmp_buf, "{s}/{s}.{d}.{d}.tmp", .{
+        project_dir,
+        FOLDER_META_NAME,
+        platform_process.currentPid(),
+        seq,
+    }) catch return;
+    const fd = pfs.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return;
+
+    const ok = pfs.writeAll(fd, payload) and (blk: {
+        pfs.fsyncChecked(fd) catch break :blk false;
+        break :blk true;
+    });
+    _ = pfs.close(fd);
+    if (!ok) {
+        pfs.unlinkPath(tmp_z.ptr) catch {};
+        return;
+    }
+
+    var dst_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const dst_z = std.fmt.bufPrintZ(&dst_buf, "{s}/{s}", .{ project_dir, FOLDER_META_NAME }) catch {
+        pfs.unlinkPath(tmp_z.ptr) catch {};
+        return;
+    };
+    if (pfs.renameReplace(tmp_z.ptr, dst_z.ptr) != 0) {
+        pfs.unlinkPath(tmp_z.ptr) catch {};
+    }
+}
+
+pub fn ensureFolderRecord(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) void {
+    const canonical = (canonicalFolderPathForRecord(allocator, cwd) catch return) orelse return;
+    defer allocator.free(canonical);
+    const cwd_hash = hashCwd(canonical);
+    const proj_dir = projectDirForHash(allocator, state_root, cwd_hash[0..]) catch return;
+    defer allocator.free(proj_dir);
+    writeFolderRecordAtomic(allocator, proj_dir, cwd_hash[0..], canonical);
+}
+
 pub const Metadata = struct {
     model: []const u8, // borrowed slice; don't free
     last_modified_ns: i128,
@@ -453,6 +616,7 @@ pub const Writer = struct {
     session_lock: session_lock.SessionLock = .{},
     digest: ?content_id.Transcript = null,
     content: ?ContentId = null,
+    folder_cwd: ?[]u8 = null,
 
     /// "fd 未打开" 哨兵值。POSIX 约定负 fd 无效。
     const FD_UNSET: pfs.Fd = -1;
@@ -491,6 +655,14 @@ pub const Writer = struct {
         const is_new = !hasTranscriptFile(dir);
         if (is_new) try deletion.forget();
 
+        const folder_cwd = canonicalFolderPathForRecord(allocator, cwd) catch null;
+        if (folder_cwd) |canon| {
+            if (std.fs.path.dirname(dir)) |proj_dir| {
+                const dir_hash = std.fs.path.basename(proj_dir);
+                writeFolderRecordAtomic(allocator, proj_dir, dir_hash, canon);
+            }
+        }
+
         log.info("transcript", "session dir={s}", .{dir});
         return .{
             .allocator = allocator,
@@ -501,6 +673,7 @@ pub const Writer = struct {
             .session_lock = held_lock,
             .digest = if (is_new) .{} else null,
             .content = if (is_new) .none else null,
+            .folder_cwd = folder_cwd,
         };
     }
 
@@ -535,6 +708,27 @@ pub const Writer = struct {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
         self.model = model;
+    }
+
+    pub fn setFolderCwd(self: *Writer, cwd: []const u8) void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        const canon = (canonicalFolderPathForRecord(self.allocator, cwd) catch return) orelse return;
+        if (self.folder_cwd) |prev| self.allocator.free(prev);
+        self.folder_cwd = canon;
+        const proj_dir = std.fs.path.dirname(self.dir) orelse return;
+        const dir_hash = std.fs.path.basename(proj_dir);
+        writeFolderRecordAtomic(self.allocator, proj_dir, dir_hash, canon);
+    }
+
+    fn ensureFolderRecordBestEffort(self: *const Writer) void {
+        const canon = self.folder_cwd orelse return;
+        const proj_dir = std.fs.path.dirname(self.dir) orelse return;
+        var dst_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const dst_z = std.fmt.bufPrintZ(&dst_buf, "{s}/{s}", .{ proj_dir, FOLDER_META_NAME }) catch return;
+        if (pfs.exists(dst_z.ptr)) return;
+        const dir_hash = std.fs.path.basename(proj_dir);
+        writeFolderRecordAtomic(self.allocator, proj_dir, dir_hash, canon);
     }
 
     pub fn openExistingWithLock(
@@ -588,6 +782,7 @@ pub const Writer = struct {
     pub fn deinit(self: *Writer) void {
         if (self.fd != FD_UNSET) _ = pfs.close(self.fd);
         self.session_lock.release();
+        if (self.folder_cwd) |cwd| self.allocator.free(cwd);
         self.allocator.free(self.dir);
     }
 
@@ -719,6 +914,7 @@ pub const Writer = struct {
         }
         self.meta_owed = false;
         self.content = if (self.digest) |*digest| digest.with(conversation.compact_boundary, conversation.compact_summary) else null;
+        self.ensureFolderRecordBestEffort();
         return null;
     }
 
@@ -8053,4 +8249,162 @@ test "skillInvocationTitle accepts arbitrary JSON key order and rejects duplicat
     try std.testing.expect(skillInvocationTitle(dup_name, &buf) == null);
     const missing_name = "{\"type\":\"metask.skill-invocation/v1\",\"arguments\":{\"values\":[\"a\"]}}";
     try std.testing.expect(skillInvocationTitle(missing_name, &buf) == null);
+}
+
+test "folder.json is recorded on save, backfilled only for existing project dirs, and ignored by listSessions" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const state_path = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(state_path);
+    const work_a = try std.fmt.allocPrint(a, "{s}/proj-a", .{base});
+    defer a.free(work_a);
+    const work_b = try std.fmt.allocPrint(a, "{s}/proj-b", .{base});
+    defer a.free(work_b);
+    const work_c = try std.fmt.allocPrint(a, "{s}/proj-c", .{base});
+    defer a.free(work_c);
+    try util_fs.mkdirParents(state_path);
+    try util_fs.mkdirParents(work_a);
+    try util_fs.mkdirParents(work_b);
+    try util_fs.mkdirParents(work_c);
+    const state_root: StateRoot = .{ .path = state_path };
+
+    ensureFolderRecord(a, state_root, work_c);
+    const proj_c = try projectDir(a, state_root, work_c);
+    defer a.free(proj_c);
+    const proj_c_z = try a.dupeZ(u8, proj_c);
+    defer a.free(proj_c_z);
+    try std.testing.expect(!pfs.exists(proj_c_z.ptr));
+
+    const sid_a = genSessionId();
+    var writer = try Writer.init(a, work_a, state_root, "test-model", sid_a);
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hello from proj a");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    const proj_a = try projectDir(a, state_root, work_a);
+    defer a.free(proj_a);
+    const hash_a = try sessionCwdHash(a, work_a);
+    const canon_a = try canonicalSessionCwd(a, work_a);
+    defer a.free(canon_a);
+    const recorded_a = (try readVerifiedFolderPath(a, proj_a, hash_a[0..])).?;
+    defer a.free(recorded_a);
+    try std.testing.expectEqualStrings(canon_a, recorded_a);
+
+    const listed = try listSessions(work_a, state_root, a);
+    defer freeSessionList(listed, a);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqualStrings(sid_a.asSlice(), listed[0].id);
+
+    const proj_b = try projectDir(a, state_root, work_b);
+    defer a.free(proj_b);
+    try util_fs.mkdirParents(proj_b);
+    ensureFolderRecord(a, state_root, work_b);
+    const hash_b = try sessionCwdHash(a, work_b);
+    const canon_b = try canonicalSessionCwd(a, work_b);
+    defer a.free(canon_b);
+    const recorded_b = (try readVerifiedFolderPath(a, proj_b, hash_b[0..])).?;
+    defer a.free(recorded_b);
+    try std.testing.expectEqualStrings(canon_b, recorded_b);
+}
+
+test "folder.json rejects corrupted, mismatched, wrong-schema, relative, and symlinked files without breaking saves" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const state_path = try std.fmt.allocPrint(a, "{s}/sessions", .{base});
+    defer a.free(state_path);
+    const work = try std.fmt.allocPrint(a, "{s}/real-work", .{base});
+    defer a.free(work);
+    const other = try std.fmt.allocPrint(a, "{s}/other-work", .{base});
+    defer a.free(other);
+    try util_fs.mkdirParents(work);
+    try util_fs.mkdirParents(other);
+    const state_root: StateRoot = .{ .path = state_path };
+
+    const proj = try projectDir(a, state_root, work);
+    defer a.free(proj);
+    const dir_hash = try sessionCwdHash(a, work);
+    try util_fs.mkdirParents(proj);
+
+    const bad_cases = [_][]const u8{
+        "{not json",
+        "[]",
+        "{\"schema_version\":\"wrong.v1\",\"path\":\"/tmp/x\"}",
+        "{\"schema_version\":\"metacodes.project_folder.v1\",\"path\":\"relative/path\"}",
+        "{\"schema_version\":\"metacodes.project_folder.v1\",\"path\":\"\"}",
+    };
+    for (bad_cases) |body| {
+        try writeTestFile(a, proj, FOLDER_META_NAME, body);
+        try std.testing.expect((try readVerifiedFolderPath(a, proj, dir_hash[0..])) == null);
+    }
+
+    const tampered = try std.json.Stringify.valueAlloc(a, .{
+        .schema_version = FOLDER_META_SCHEMA,
+        .path = other,
+    }, .{});
+    defer a.free(tampered);
+    try writeTestFile(a, proj, FOLDER_META_NAME, tampered);
+    try std.testing.expect((try readVerifiedFolderPath(a, proj, dir_hash[0..])) == null);
+
+    if (@import("builtin").os.tag != .windows) {
+        const folder_file = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ proj, FOLDER_META_NAME }, 0);
+        defer a.free(folder_file);
+        pfs.unlinkPath(folder_file.ptr) catch {};
+        const decoy = try std.fmt.allocPrint(a, "{s}/decoy.json", .{base});
+        defer a.free(decoy);
+        const valid_for_work = try std.json.Stringify.valueAlloc(a, .{
+            .schema_version = FOLDER_META_SCHEMA,
+            .path = work,
+        }, .{});
+        defer a.free(valid_for_work);
+        try writeTestFile(a, base, "decoy.json", valid_for_work);
+        const rel_link = try std.fmt.allocPrint(a, "sessions/projects/{s}/{s}", .{ dir_hash[0..], FOLDER_META_NAME });
+        defer a.free(rel_link);
+        try tmp.dir.symLink(io, decoy, rel_link, .{});
+        try std.testing.expect((try readVerifiedFolderPath(a, proj, dir_hash[0..])) == null);
+        pfs.unlinkPath(folder_file.ptr) catch {};
+    }
+
+    if (@import("builtin").os.tag != .windows and ppaths.uid() != 0) {
+        const sid = genSessionId();
+        var writer = try Writer.init(a, work, state_root, "test-model", sid);
+        defer writer.deinit();
+        const folder_file = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ proj, FOLDER_META_NAME }, 0);
+        defer a.free(folder_file);
+        pfs.unlinkPath(folder_file.ptr) catch {};
+
+        const proj_z = try a.dupeZ(u8, proj);
+        defer a.free(proj_z);
+        _ = pfs.chmod(proj_z.ptr, 0o500);
+        defer _ = pfs.chmod(proj_z.ptr, 0o700);
+
+        ensureFolderRecord(a, state_root, work);
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "save still succeeds");
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try std.testing.expect(!pfs.exists(folder_file.ptr));
+    }
+}
+
+test "verifyFolderPathMatchesHash matches Windows drive letter case and slash variants consistently" {
+    const a = std.testing.allocator;
+    const h_canon = (try sessionCwdHashesForStyle(a, "C:\\Users\\Dev\\Project", null, true)).canonical;
+    try std.testing.expect(try verifyFolderPathMatchesHash(a, "C:\\Users\\Dev\\Project", h_canon[0..]));
+    try std.testing.expect(try verifyFolderPathMatchesHash(a, "c:\\Users\\Dev\\Project", h_canon[0..]));
+    try std.testing.expect(try verifyFolderPathMatchesHash(a, "C:/Users/Dev/Project", h_canon[0..]));
+    try std.testing.expect(try verifyFolderPathMatchesHash(a, "c:/Users/Dev/Project/", h_canon[0..]));
+    try std.testing.expect(!try verifyFolderPathMatchesHash(a, "D:\\Users\\Dev\\Project", h_canon[0..]));
+    try std.testing.expect(!try verifyFolderPathMatchesHash(a, "C:\\Users\\Dev\\Other", h_canon[0..]));
 }

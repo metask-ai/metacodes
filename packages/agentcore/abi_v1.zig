@@ -9184,6 +9184,7 @@ fn buildAbiSession(
         };
         if (self.transcript_writer) |*writer| {
             writer.setWriterProduct(runtime_settings.writerProduct());
+            writer.setFolderCwd(session_cwd);
             self.presence.adopt(lock_options.presence, writer.session_lock.acquired_wall_ns);
         }
     }

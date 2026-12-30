@@ -376,6 +376,7 @@ pub fn restoreCopy(
     const dir = try transcript.sessionDir(arena, state_root, session_cwd, sid);
     if (std.fs.path.dirname(dir)) |project_dir| _ = try session_copy.removeAbandoned(gpa, project_dir);
     util_fs.mkdirParents(dir) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
+    transcript.ensureFolderRecord(arena, state_root, session_cwd);
     errdefer discard(gpa, dir, sid);
     var held = session_lock.SessionLock.acquire(dir) catch return if (pfs.lastErrnoIsNoSpace()) error.NoSpace else error.WriteFailed;
     defer held.release();
